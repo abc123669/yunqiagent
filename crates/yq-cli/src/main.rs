@@ -17,6 +17,7 @@
 //!     cargo run -p yq-cli -- --debug-cache-prefix repl
 
 mod agent;
+mod delivery;
 mod notify;
 mod stop;
 mod sysmon;
@@ -776,6 +777,9 @@ async fn cmd_serve_official(probe: bool) -> Result<()> {
     let pool = pool().await?;
     let memories = Memories::new(pool.clone());
 
+    // 投递台账：保证"已生成未送达"的回复不丢
+    let ledger = Arc::new(crate::delivery::DeliveryLedger::new(pool.clone()));
+
     // ── 共享状态（支持并发处理 + 中断）──
     //
     // 每条消息在独立 task 中处理，因此会话状态必须共享加锁；
@@ -822,6 +826,70 @@ async fn cmd_serve_official(probe: bool) -> Result<()> {
 
     let mut events = gateway::connect(&official_cfg).await?;
     println!("✅ 已连接，等待事件（模型: {}）", agent.model());
+
+    // ── 补发上次进程遗留的未投递回复 ──
+    //
+    // 这些是"生成好了但没能送出去"的消息（上个进程在发送过程中崩溃/重启）。
+    // pending 的补发不带标记（发送没开始过）；attempting/failed 带「补发」标记
+    // （平台可能已收到，必须诚实标明，绝不静默重复）。
+    match ledger.sweep_orphans().await {
+        Ok(orphans) if !orphans.is_empty() => {
+            println!("🔁 发现 {} 条上次未投递的回复，正在补发…", orphans.len());
+            let api_for_sweep = api.clone();
+            let ledger_for_sweep = ledger.clone();
+            let seq_for_sweep = msg_seq_counter.clone();
+            for rec in orphans {
+                if rec.attempts >= crate::delivery::MAX_DELIVERY_ATTEMPTS {
+                    let _ = ledger_for_sweep.mark_abandoned(rec.id).await;
+                    tracing::warn!("投递记录 #{} 重试耗尽，已放弃", rec.id);
+                    continue;
+                }
+
+                let text = crate::delivery::DeliveryLedger::with_recovery_marker(&rec);
+                let scene = match rec.scene.as_str() {
+                    "group" => yq_qqofficial::adapter::Scene::Group,
+                    _ => yq_qqofficial::adapter::Scene::C2c,
+                };
+                let group = if scene == yq_qqofficial::adapter::Scene::Group {
+                    Some(rec.target.as_str())
+                } else {
+                    None
+                };
+
+                let _ = ledger_for_sweep.mark_attempting(rec.id).await;
+                match send_with_ledger(
+                    None, // 补发本身不再重复登记（已有记录）
+                    &api_for_sweep,
+                    scene,
+                    group,
+                    &rec.target,
+                    rec.reply_to_msg_id.as_deref().unwrap_or(""),
+                    &seq_for_sweep,
+                    &rec.chat_key,
+                    &text,
+                )
+                .await
+                {
+                    Ok(()) => {
+                        let _ = ledger_for_sweep.mark_delivered(rec.id).await;
+                        println!("   ✅ 补发成功 #{}", rec.id);
+                    }
+                    Err(e) => {
+                        let _ = ledger_for_sweep.mark_failed(rec.id).await;
+                        println!("   ❌ 补发失败 #{}: {}", rec.id, e);
+                    }
+                }
+            }
+        }
+        Ok(_) => tracing::debug!("无遗留未投递记录"),
+        Err(e) => tracing::warn!("扫描投递台账失败（不影响服务）: {}", e),
+    }
+
+    // 顺手清理过期台账记录（尽力而为）
+    match ledger.cleanup(24).await {
+        Ok(n) if n > 0 => tracing::info!("已清理 {} 条过期投递记录", n),
+        _ => {}
+    }
     println!("   可用命令：/new /model /usage /compress /verbose /stop /help");
 
     // Agent 包成 Arc 以便跨 task 共享
@@ -979,6 +1047,7 @@ async fn cmd_serve_official(probe: bool) -> Result<()> {
             let histories = histories.clone();
             let verbose_flag = official_verbose.clone();
             let seq_counter = msg_seq_counter.clone();
+            let ledger = ledger.clone();
 
             tokio::spawn(async move {
                 // ── panic 保护 ──
@@ -997,7 +1066,7 @@ async fn cmd_serve_official(probe: bool) -> Result<()> {
 
                 let fut = handle_official_message(
                     msg, agent, api, pool, memories, sessions, histories, signal, verbose_flag,
-                    seq_counter,
+                    seq_counter, ledger,
                 );
 
                 use futures_util::FutureExt;
@@ -1033,6 +1102,7 @@ async fn handle_official_message(
     stop_signal: crate::stop::StopSignal,
     verbose_flag: Arc<std::sync::atomic::AtomicBool>,
     seq_counter: Arc<std::sync::atomic::AtomicU32>,
+    ledger: Arc<crate::delivery::DeliveryLedger>,
 ) {
     let text = msg.stripped_content();
     let key = msg.session_key();
@@ -1200,44 +1270,120 @@ async fn handle_official_message(
         }
     }
 
-    // ── 发送回复：先转纯文本（QQ 消息不支持 Markdown 渲染）──
-    //
-    // 用 Notifier 发送（带重试）——若最终仍失败，用户至少能在服务日志里
-    // 看到「有一条回复没送出去」，而不是彻底石沉大海。
-    let plain = yq_qq::markdown_to_plain(&reply.text);
+    // ── 发送回复（经台账，保证不无痕丢失）──
+    if let Err(e) = send_with_ledger(
+        Some(&ledger),
+        &api,
+        msg.scene,
+        msg.group_openid.as_deref(),
+        &msg.user_openid,
+        &msg.message_id,
+        &seq_counter,
+        &key,
+        &reply.text,
+    )
+    .await
+    {
+        // 发送失败没法再"通知用户"（渠道就是它本身），只能记 error 日志；
+        // 但台账里留着 pending/attempting 记录，重启后会尝试补发。
+        tracing::error!("回复发送失败（已记入台账，重启后将尝试补发）: {}", e);
+    }
+}
+
+/// 发送一批分片，并**用台账记录每一次投递**。
+///
+/// 台账是「已生成但未确认送达」的保险：发送前记 pending，发送中记 attempting，
+/// 成功记 delivered。若进程在这一过程中崩溃，重启后 sweep 会把这些孤儿捞出来
+/// 补发（attempting/failed 的补发会带可见标记）。
+///
+/// **台账故障绝不影响真实发送**（尽力而为）——所有台账调用失败都只记日志。
+async fn send_with_ledger(
+    ledger: Option<&crate::delivery::DeliveryLedger>,
+    api: &yq_qqofficial::api::OfficialApi,
+    scene: yq_qqofficial::adapter::Scene,
+    group_openid: Option<&str>,
+    user_openid: &str,
+    reply_to: &str,
+    seq_counter: &std::sync::atomic::AtomicU32,
+    chat_key: &str,
+    text: &str,
+) -> Result<(), String> {
+    let plain = yq_qq::markdown_to_plain(text);
     let parts = yq_qq::format_reply_with_limit(&plain, yq_qq::QQ_OFFICIAL_MAX_CHARS);
+
+    let scene_str = match scene {
+        yq_qqofficial::adapter::Scene::Group => "group",
+        yq_qqofficial::adapter::Scene::C2c => "c2c",
+        yq_qqofficial::adapter::Scene::Guild => "guild",
+    };
+    let target = group_openid.unwrap_or(user_openid);
+
     for (idx, part) in parts.iter().enumerate() {
-        let body = if idx == 0 && !msg.message_id.is_empty() {
+        // ① 发送前：登记待投递（即使这之后立刻崩溃，也能被找回）
+        let mut ledger_id = None;
+        if let Some(l) = ledger {
+            match l
+                .record_pending(
+                    chat_key,
+                    scene_str,
+                    target,
+                    if reply_to.is_empty() { None } else { Some(reply_to) },
+                    part,
+                )
+                .await
+            {
+                Ok(id) => ledger_id = Some(id),
+                Err(e) => tracing::debug!("台账登记失败（不影响发送）: {}", e),
+            }
+        }
+
+        // ② 发送中：标记 attempting（崩在这里，重启后会带「补发」标记重投）
+        if let (Some(l), Some(id)) = (ledger, ledger_id) {
+            if let Err(e) = l.mark_attempting(id).await {
+                tracing::debug!("台账标记 attempting 失败: {}", e);
+            }
+        }
+
+        let body = if idx == 0 && !reply_to.is_empty() {
             yq_qqofficial::api::SendMessageBody::reply(
                 part,
-                &msg.message_id,
-                next_seq(&seq_counter),
+                reply_to,
+                next_seq(seq_counter),
             )
         } else {
             yq_qqofficial::api::SendMessageBody::text(part)
         };
 
-        let r = match msg.scene {
+        let result = match scene {
             yq_qqofficial::adapter::Scene::Group => {
-                api.send_group_message(msg.group_openid.as_deref().unwrap_or(""), &body)
-                    .await
+                api.send_group_message(group_openid.unwrap_or(""), &body).await
             }
-            yq_qqofficial::adapter::Scene::C2c | yq_qqofficial::adapter::Scene::Guild => {
-                api.send_c2c_message(&msg.user_openid, &body).await
-            }
+            _ => api.send_c2c_message(user_openid, &body).await,
         };
 
-        if let Err(e) = r {
-            // 发送失败没法再"通知用户"（渠道就是它本身），只能记 error 日志
-            tracing::error!(
-                "❌ 回复发送失败（第 {}/{} 片）—— 用户不会收到这条: {}",
-                idx + 1,
-                parts.len(),
-                e
-            );
-            break;
+        // ③ 收尾：成功记 delivered，失败记 failed
+        match (result, ledger, ledger_id) {
+            (Ok(_), Some(l), Some(id)) => {
+                if let Err(e) = l.mark_delivered(id).await {
+                    tracing::debug!("台账标记 delivered 失败: {}", e);
+                }
+            }
+            (Err(ref e), Some(l), Some(id)) => {
+                tracing::error!("❌ 回复发送失败（第 {}/{} 片）: {}", idx + 1, parts.len(), e);
+                if let Err(le) = l.mark_failed(id).await {
+                    tracing::debug!("台账标记 failed 失败: {}", le);
+                }
+                return Err(e.to_string());
+            }
+            (Err(ref e), _, _) => {
+                tracing::error!("❌ 回复发送失败（第 {}/{} 片）: {}", idx + 1, parts.len(), e);
+                return Err(e.to_string());
+            }
+            (Ok(_), _, _) => {}
         }
     }
+
+    Ok(())
 }
 
 /// 场景的中文名（日志用）。
