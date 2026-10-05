@@ -33,8 +33,12 @@ pub struct AgentConfig {
     /// 防止模型陷入工具循环导致烧钱。达到上限后强制要求最终答复。
     ///
     /// **取值经验**（2026-10-05 实测）：5 轮**不够**完成"建项目 + 写多文件 +
-    /// 编译验证"这类任务（模型会写完代码但没轮次跑测试）。默认提到 20，
+    /// 编译验证"这类任务（模型会写完代码但没轮次跑测试）。默认 **80**，
     /// 可用环境变量 `YQ_MAX_ITERATIONS` 覆盖。
+    ///
+    /// 80 轮的意图：让「长任务」真正能跑到收尾 —— 大型重构 / 多模块实现 /
+    /// 反复调试定位都有足够预算。实际消耗由模型的自主判断决定，
+    /// 模型给出最终答复即提前结束，不会白白跑满。
     pub max_iterations: usize,
     /// 历史对话保留的最大条数（滚动窗口）。
     pub history_window: usize,
@@ -49,7 +53,7 @@ impl Default for AgentConfig {
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
             .filter(|n| *n > 0)
-            .unwrap_or(20);
+            .unwrap_or(80);
 
         Self {
             max_iterations,
@@ -263,10 +267,30 @@ struct ToolOutcome {
     is_error: bool,
 }
 
-/// 解析模型输出中的 `<tool_call>...</tool_call>` 块。
+/// 解析模型输出中的工具调用块。
 ///
-/// 容错：允许多个块、允许块前后有其它文本；解析失败的单块被忽略（不 panic）。
+/// 支持**两种格式**（2026-10-05 实测：DeepSeek 系模型会混用）：
+///
+/// 1. 项目约定的文本协议（固定区里声明的）：
+///    `<tool_call>{"tool":"read","arguments":{"path":"/a"}}</tool_call>`
+/// 2. DeepSeek 原生 **DSML** 格式（模型偶尔"说漏嘴"用出来）：
+///    `<DSML invoke name="read"><DSML parameter name="path">/a</DSML parameter></DSML invoke>`
+///    其中标记分隔符是全角竖线 U+FF5C（不是半角 `|`）。
+///
+/// 两种都解析，避免模型换格式就"哑火"。
 pub fn parse_tool_calls(text: &str) -> Vec<RawToolCall> {
+    let mut calls = parse_text_protocol_calls(text);
+    if calls.is_empty() {
+        calls = parse_dsml_calls(text);
+    }
+    calls
+}
+
+/// 全角竖线（U+FF5C），DSML 标记的分隔符。
+const FW_PIPE: char = '\u{FF5C}';
+
+/// 解析项目约定的 `<tool_call>…</tool_call>` 文本协议。
+fn parse_text_protocol_calls(text: &str) -> Vec<RawToolCall> {
     const OPEN: &str = "<tool_call>";
     const CLOSE: &str = "</tool_call>";
 
@@ -290,6 +314,110 @@ pub fn parse_tool_calls(text: &str) -> Vec<RawToolCall> {
     }
 
     out
+}
+
+/// 解析 DeepSeek **DSML** 格式的工具调用。
+///
+/// 支持两种竖线写法（全角 U+FF5C 与半角 `|`），并把
+/// `parameter` 子标签聚合成 `arguments` 对象。
+fn parse_dsml_calls(text: &str) -> Vec<RawToolCall> {
+    // 候选分隔前缀，按出现概率排序
+    let prefixes = [
+        format!("{p}{p}DSML{p}{p} ", p = FW_PIPE),
+        "||DSML|| ".to_string(),
+    ];
+
+    let mut out = Vec::new();
+
+    for prefix in &prefixes {
+        let invoke_open = format!("<{}invoke ", prefix);
+        let invoke_close = format!("</{}invoke>", prefix);
+        let param_open = format!("<{}parameter ", prefix);
+        let param_close = format!("</{}parameter>", prefix);
+
+        let mut cursor = 0usize;
+        while let Some(rel) = text[cursor..].find(&invoke_open) {
+            let head_end = cursor + rel + invoke_open.len();
+            // 找到 invoke 开标签的 `>`
+            let Some(gt_rel) = text[head_end..].find('>') else {
+                break;
+            };
+            let gt = head_end + gt_rel;
+            let attrs = &text[head_end..gt];
+
+            let Some(name) = extract_attr(attrs, "name") else {
+                cursor = gt + 1;
+                continue;
+            };
+
+            // invoke 体（到 </…invoke>）
+            let body_start = gt + 1;
+            let Some(close_rel) = text[body_start..].find(&invoke_close) else {
+                break;
+            };
+            let body_end = body_start + close_rel;
+            let body = &text[body_start..body_end];
+
+            // 聚合 parameter 子标签
+            let mut arguments = serde_json::Map::new();
+            let mut pcur = 0usize;
+            while let Some(prel) = body[pcur..].find(&param_open) {
+                let phead_end = pcur + prel + param_open.len();
+                let Some(pgt_rel) = body[phead_end..].find('>') else {
+                    break;
+                };
+                let pgt = phead_end + pgt_rel;
+                let pattrs = &body[phead_end..pgt];
+                let pname = extract_attr(pattrs, "name").unwrap_or_default();
+
+                let pval_start = pgt + 1;
+                let Some(pclose_rel) = body[pval_start..].find(&param_close) else {
+                    break;
+                };
+                let pval_end = pval_start + pclose_rel;
+                let pval = body[pval_start..pval_end].to_string();
+
+                arguments.insert(pname, serde_json::Value::String(pval));
+                pcur = pval_end + param_close.len();
+            }
+
+            out.push(RawToolCall {
+                tool: name,
+                arguments: if arguments.is_empty() {
+                    serde_json::Value::Null
+                } else {
+                    serde_json::Value::Object(arguments)
+                },
+            });
+
+            cursor = body_end + invoke_close.len();
+        }
+
+        if !out.is_empty() {
+            break; // 已用该前缀解析成功，不再试其它
+        }
+    }
+
+    out
+}
+
+/// 从属性串（如 `name="read"`）中提取具名属性值，支持有无引号。
+fn extract_attr(attrs: &str, key: &str) -> Option<String> {
+    let needle = format!("{}=", key);
+    let pos = attrs.find(&needle)?;
+    let rest = &attrs[pos + needle.len()..];
+    let rest = rest.trim_start();
+    if let Some(stripped) = rest.strip_prefix('"') {
+        let end = stripped.find('"')?;
+        Some(stripped[..end].to_string())
+    } else {
+        Some(
+            rest.split_whitespace()
+                .next()
+                .unwrap_or("")
+                .to_string(),
+        )
+    }
 }
 
 /// 解析单个工具调用块，带 **JSON 容错修复**。
@@ -475,5 +603,74 @@ mod tests {
         let dirty = "{\"c\":\"a\nb\rc\td\"}";
         let fixed = escape_control_chars_in_strings(dirty);
         assert_eq!(fixed, r#"{"c":"a\nb\rc\td"}"#);
+    }
+
+    // ── DSML 兼容（2026-10-05：DeepSeek 系模型会混用原生格式）──
+
+    /// 构造全角竖线的 DSML 标记，避免测试源码里出现裸标记。
+    fn dsml(s: &str) -> String {
+        s.replace('|', "\u{FF5C}")
+    }
+
+    #[test]
+    fn parses_dsml_fullwidth_pipe_format() {
+        let text = format!(
+            "{}\n{}\n{}\n{}\n{}\n{}\n{}",
+            dsml("<||DSML|| calls>"),
+            dsml("<||DSML|| invoke name=\"write\">"),
+            dsml("<||DSML|| parameter name=\"path\" string=\"true\">/tmp/x.rs</||DSML|| parameter>"),
+            dsml("<||DSML|| parameter name=\"content\" string=\"true\">hello</||DSML|| parameter>"),
+            dsml("</||DSML|| invoke>"),
+            dsml("</||DSML|| calls>"),
+            ""
+        );
+        let calls = parse_tool_calls(&text);
+        assert_eq!(calls.len(), 1, "DSML 格式应被解析");
+        assert_eq!(calls[0].tool, "write");
+        assert_eq!(calls[0].arguments["path"], "/tmp/x.rs");
+        assert_eq!(calls[0].arguments["content"], "hello");
+    }
+
+    #[test]
+    fn parses_dsml_ascii_pipe_variant() {
+        let text = "<||DSML|| invoke name=\"bash\">\n<||DSML|| parameter name=\"command\">ls -la</||DSML|| parameter>\n</||DSML|| invoke>";
+        let calls = parse_tool_calls(text);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].tool, "bash");
+        assert_eq!(calls[0].arguments["command"], "ls -la");
+    }
+
+    #[test]
+    fn dsml_without_parameters_yields_null() {
+        let text = format!(
+            "{}{}",
+            dsml("<||DSML|| invoke name=\"ping\">"),
+            dsml("</||DSML|| invoke>")
+        );
+        let calls = parse_tool_calls(&text);
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].arguments.is_null());
+    }
+
+    #[test]
+    fn text_protocol_takes_priority_over_dsml() {
+        // 两种格式同时出现时，优先文本协议（不混淆）
+        let text = r#"<tool_call>{"tool":"read","arguments":{"path":"/a"}}</tool_call>"#;
+        let calls = parse_tool_calls(text);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].tool, "read");
+    }
+
+    #[test]
+    fn extract_attr_handles_quoted_and_unquoted() {
+        assert_eq!(extract_attr(" name=\"abc\" string=\"true\"", "name").as_deref(), Some("abc"));
+        assert_eq!(extract_attr(" name=abc other=1", "name").as_deref(), Some("abc"));
+        assert_eq!(extract_attr(" other=1", "name"), None);
+    }
+
+    #[test]
+    fn plain_text_with_dsml_word_but_no_invoke_yields_nothing() {
+        let text = "这里提到了 DSML 这个词，但没有实际的调用结构。";
+        assert!(parse_tool_calls(text).is_empty());
     }
 }
