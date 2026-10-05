@@ -17,7 +17,9 @@
 //!     cargo run -p yq-cli -- --debug-cache-prefix repl
 
 mod agent;
+mod notify;
 mod stop;
+mod sysmon;
 mod config;
 
 use std::io::{self, BufRead, Write};
@@ -398,7 +400,7 @@ async fn cmd_repl(session: Option<String>, debug_cache_prefix: bool) -> Result<(
             continue;
         }
         if input == "exit" || input == "quit" {
-            println!("👋 再见，大导演！");
+            println!("👋 呀吼！那本堂主先告退啦，旅行者～");
             break;
         }
 
@@ -797,6 +799,27 @@ async fn cmd_serve_official(probe: bool) -> Result<()> {
     let msg_seq_counter = Arc::new(std::sync::atomic::AtomicU32::new(1));
 
     println!("连接官方网关...（Ctrl-C 退出）");
+
+    // ── 系统健康：内存监控 + 启动循环守卫 ──
+    //
+    // 两者都在正式服务前启动：
+    //   · 内存监控：给长跑留下 RSS 时间序列（泄漏只有看曲线才能发现）
+    //   · 启动守卫：若检测到崩溃循环，跳过"会致崩的恢复动作"以打破循环
+    crate::sysmon::spawn_memory_monitor(crate::sysmon::MemoryMonitorConfig::default());
+
+    let guard = crate::sysmon::RestartGuard::new(
+        format!("{}/restart_history.txt", yq_home()),
+        crate::sysmon::RestartGuardConfig::default(),
+    );
+    let verdict = guard.record_boot();
+    if verdict.is_loop() {
+        // 醒目告警 + 留档，让人能立刻发现
+        tracing::error!("⚠️ {}", verdict.describe());
+        println!("⚠️ {}", verdict.describe());
+    } else {
+        tracing::debug!("{}", verdict.describe());
+    }
+
     let mut events = gateway::connect(&official_cfg).await?;
     println!("✅ 已连接，等待事件（模型: {}）", agent.model());
     println!("   可用命令：/new /model /usage /compress /verbose /stop /help");
@@ -958,11 +981,36 @@ async fn cmd_serve_official(probe: bool) -> Result<()> {
             let seq_counter = msg_seq_counter.clone();
 
             tokio::spawn(async move {
-                handle_official_message(
+                // ── panic 保护 ──
+                //
+                // 处理逻辑万一 panic（unwrap 失败、索引越界等），
+                // 用户本来会「什么都收不到」。这里捕获它并如实汇报，
+                // 至少让用户知道"这次请求崩了"，而不是傻等。
+                let panic_notifier = crate::notify::Notifier::new(
+                    api.clone(),
+                    msg.scene,
+                    msg.group_openid.clone(),
+                    msg.user_openid.clone(),
+                    msg.message_id.clone(),
+                    seq_counter.clone(),
+                );
+
+                let fut = handle_official_message(
                     msg, agent, api, pool, memories, sessions, histories, signal, verbose_flag,
                     seq_counter,
-                )
-                .await;
+                );
+
+                use futures_util::FutureExt;
+                let outcome = std::panic::AssertUnwindSafe(fut).catch_unwind().await;
+
+                if outcome.is_err() {
+                    panic_notifier
+                        .error(
+                            "任务处理意外崩溃",
+                            "内部发生未预期的错误（panic），本次请求已中断。详情见服务日志。",
+                        )
+                        .await;
+                }
             });
         }
     }
@@ -989,20 +1037,41 @@ async fn handle_official_message(
     let text = msg.stripped_content();
     let key = msg.session_key();
 
+    // 错误上报器（所有关键失败都推回这个对话）
+    let notifier = crate::notify::Notifier::new(
+        api.clone(),
+        msg.scene,
+        msg.group_openid.clone(),
+        msg.user_openid.clone(),
+        msg.message_id.clone(),
+        seq_counter.clone(),
+    );
+
     // 会话 + 历史（读）
     let (session_id, history) = {
         let mut sess = sessions.lock().await;
         let hist = histories.lock().await;
-        (sess.get_or_create(&key), hist.get(&key).cloned().unwrap_or_default())
+        (
+            sess.get_or_create(&key),
+            hist.get(&key).cloned().unwrap_or_default(),
+        )
     };
 
-    // 记忆注入
+    // 记忆注入（失败时降级但不静默）
     let injected: Vec<String> = match memories.list_all(agent_config_memory_limit()).await {
         Ok(rows) => rows
             .into_iter()
             .map(|m| format!("[{}] {}", m.kind, m.content))
             .collect(),
-        Err(_) => Vec::new(),
+        Err(e) => {
+            notifier
+                .warn(&format!(
+                    "记忆检索失败，本次对话将不带历史记忆\n原因：{}",
+                    e
+                ))
+                .await;
+            Vec::new()
+        }
     };
 
     // ── 实时进度推送：闭包内非阻塞投递，独立 task 负责发送 ──
@@ -1093,19 +1162,30 @@ async fn handle_official_message(
         }
     };
 
-    // 归档
-    let _ = sqlx::query("INSERT INTO sessions (session_id, role, content) VALUES ($1, 'user', $2)")
-        .bind(session_id)
-        .bind(&text)
-        .execute(&pool)
-        .await;
-    let _ = sqlx::query(
+    // 归档（失败时告知——否则用户以为对话被记录了，实际没有）
+    if let Err(e) = sqlx::query(
+        "INSERT INTO sessions (session_id, role, content) VALUES ($1, 'user', $2)",
+    )
+    .bind(session_id)
+    .bind(&text)
+    .execute(&pool)
+    .await
+    {
+        notifier
+            .warn(&format!("用户消息归档失败（不影响本次回答，但历史会缺这条）\n原因：{e}"))
+            .await;
+    }
+
+    if let Err(e) = sqlx::query(
         "INSERT INTO sessions (session_id, role, content) VALUES ($1, 'assistant', $2)",
     )
     .bind(session_id)
     .bind(&reply.text)
     .execute(&pool)
-    .await;
+    .await
+    {
+        tracing::warn!("助手回复归档失败: {}", e);
+    }
 
     // 更新历史窗口
     {
@@ -1121,6 +1201,9 @@ async fn handle_official_message(
     }
 
     // ── 发送回复：先转纯文本（QQ 消息不支持 Markdown 渲染）──
+    //
+    // 用 Notifier 发送（带重试）——若最终仍失败，用户至少能在服务日志里
+    // 看到「有一条回复没送出去」，而不是彻底石沉大海。
     let plain = yq_qq::markdown_to_plain(&reply.text);
     let parts = yq_qq::format_reply_with_limit(&plain, yq_qq::QQ_OFFICIAL_MAX_CHARS);
     for (idx, part) in parts.iter().enumerate() {
@@ -1145,7 +1228,13 @@ async fn handle_official_message(
         };
 
         if let Err(e) = r {
-            tracing::warn!("发送回复失败: {}", e);
+            // 发送失败没法再"通知用户"（渠道就是它本身），只能记 error 日志
+            tracing::error!(
+                "❌ 回复发送失败（第 {}/{} 片）—— 用户不会收到这条: {}",
+                idx + 1,
+                parts.len(),
+                e
+            );
             break;
         }
     }

@@ -4289,6 +4289,7 @@ dependencies = [
  "chrono",
  "clap",
  "dotenvy",
+ "futures-util",
  "serde",
  "serde_json",
  "sqlx",
