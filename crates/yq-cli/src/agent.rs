@@ -152,16 +152,23 @@ impl Agent {
 
     /// 处理一条用户消息，返回最终答复。
     ///
-    /// `on_delta` 在流式生成期间被逐片回调（用于 REPL/TUI 实时渲染）。
-    pub async fn respond<F>(
+    /// 参数：
+    ///   · `on_delta` —— 流式文本增量回调（用于实时渲染）
+    ///   · `on_tool`  —— **工具调用通知回调**，签名为 `(工具名, 参数摘要, 是否成功)`
+    ///
+    /// `on_tool` 的用途：让上层把"调用了什么工具"简短地告知用户，
+    /// 以便观察 agent 在干什么，同时**不需要**暴露完整的工具参数与结果（防刷屏）。
+    pub async fn respond<F, G>(
         &self,
         history: &[Message],
         memories: &[String],
         user: &str,
         mut on_delta: F,
+        mut on_tool: G,
     ) -> Result<AgentReply>
     where
         F: FnMut(&str),
+        G: FnMut(&str, &str, bool),
     {
         // 滚动窗口：只保留最近 N 条历史
         let window = if history.len() > self.config.history_window {
@@ -209,6 +216,35 @@ impl Agent {
 
             let text = response.first_text().unwrap_or_default();
 
+            // 推理模型兼容：思维链吃满 token 时 `content` 可能为空，
+            // 此时用思维链末尾兜底（避免"模型有输出却回空"）
+            let text = if text.trim().is_empty() {
+                if let Some(reasoning) = response.first_reasoning() {
+                    if !reasoning.trim().is_empty() {
+                        tracing::warn!("模型正文为空（推理模型 token 用尽？），降级使用思维链");
+                        let finish = response.finish_reason().unwrap_or_default();
+                        format!(
+                            "（模型思考过程未产出正式答复，finish_reason={}）\n{}",
+                            finish,
+                            tail_chars(&reasoning, 400)
+                        )
+                    } else {
+                        text
+                    }
+                } else {
+                    text
+                }
+            } else {
+                text
+            };
+
+            let text = if text.trim().is_empty() {
+                // 彻底空响应：明确告知，不静默
+                "（模型未返回任何内容，请重试或换模型）".to_string()
+            } else {
+                text
+            };
+
             // 调试探针：落盘模型原始响应，便于诊断工具调用解析问题
             if std::env::var("YQ_DEBUG_RAW").is_ok() {
                 let path = format!("/tmp/yq_raw_round{}.txt", iteration);
@@ -248,6 +284,10 @@ impl Agent {
             for call in calls {
                 tool_invocations += 1;
                 let result = self.execute_tool(&call).await;
+
+                // 通知上层「调用了什么工具」（简短摘要，不含完整参数/结果）
+                let args_summary = summarize_args(&call.arguments);
+                on_tool(&call.tool, &args_summary, !result.is_error);
 
                 let rendered = format!(
                     "[TOOL_RESULT tool={} ok={}]\n{}\n[/TOOL_RESULT]",
@@ -318,6 +358,71 @@ impl Agent {
 struct ToolOutcome {
     content: String,
     is_error: bool,
+}
+
+/// 取字符串末尾 `n` 个字符（保留推理模型思考的收尾部分）。
+fn tail_chars(s: &str, n: usize) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() <= n {
+        return s.to_string();
+    }
+    chars[chars.len() - n..].iter().collect()
+}
+
+/// 生成工具参数的**简短摘要**（用于通知用户，不暴露完整内容）。
+///
+/// 规则：
+///   · `read` / `write` / `edit` → 显示文件路径
+///   · `bash` → 显示命令前 40 字符
+///   · `delegate` → 显示目标前 30 字符
+///   · 其他 → 显示键名列表
+///
+/// **不返回完整参数**，避免刷屏与信息泄露。
+pub fn summarize_args(args: &serde_json::Value) -> String {
+    let obj = match args.as_object() {
+        Some(o) => o,
+        None => return String::new(),
+    };
+
+    // 优先取语义明确的字段
+    for key in ["path", "command", "goal", "query", "pattern"] {
+        if let Some(v) = obj.get(key).and_then(|v| v.as_str()) {
+            let limit = if key == "command" { 40 } else { 50 };
+            return truncate_chars(v, limit);
+        }
+    }
+
+    // 兜底：列出参数名
+    let keys: Vec<&str> = obj.keys().map(|k| k.as_str()).collect();
+    if keys.is_empty() {
+        String::new()
+    } else {
+        keys.join(", ")
+    }
+}
+
+/// 按字符数截断（中文安全）。
+fn truncate_chars(s: &str, max: usize) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() <= max {
+        s.to_string()
+    } else {
+        let mut t: String = chars[..max].iter().collect();
+        t.push('…');
+        t
+    }
+}
+
+/// 把工具调用格式化成一条**简短通知**（发给用户的形态）。
+///
+/// 示例：`🔧 read（/tmp/a.txt）`、`🔧 bash（cargo test）`、`🔧 delegate（分析日志）`
+pub fn format_tool_notice(tool: &str, args_summary: &str, ok: bool) -> String {
+    let mark = if ok { "🔧" } else { "⚠️" };
+    if args_summary.is_empty() {
+        format!("{} {}", mark, tool)
+    } else {
+        format!("{} {}（{}）", mark, tool, args_summary)
+    }
 }
 
 /// 解析模型输出中的工具调用块。

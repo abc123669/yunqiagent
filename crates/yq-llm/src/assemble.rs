@@ -76,6 +76,7 @@ pub fn build_chat_request(
         messages.push(ChatMessage {
             role: h.role.as_str().to_string(),
             content: h.content.clone(),
+            reasoning_content: None,
         });
     }
 

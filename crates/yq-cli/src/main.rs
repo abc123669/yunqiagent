@@ -433,6 +433,9 @@ async fn cmd_repl(session: Option<String>, debug_cache_prefix: bool) -> Result<(
             .respond(&history, &injected, input, |delta| {
                 print!("{}", delta);
                 io::stdout().flush().ok();
+            }, |tool, args, ok| {
+                // REPL 里直接打印工具调用提示（同一终端，不会刷屏）
+                println!("\n   {}", crate::agent::format_tool_notice(tool, args, ok));
             })
             .await
         {
@@ -626,7 +629,12 @@ async fn cmd_serve(
         let history = histories.get(&key).cloned().unwrap_or_default();
 
         // 7) 调 Agent
-        let reply = match agent.respond(&history, &injected, &msg.text, |_| {}).await {
+        let reply = match agent
+            .respond(&history, &injected, &msg.text, |_| {}, |tool, args, ok| {
+                tracing::info!("工具调用: {}", crate::agent::format_tool_notice(tool, args, ok));
+            })
+            .await
+        {
             Ok(r) => r,
             Err(e) => {
                 tracing::error!("Agent 调用失败: {}", e);
@@ -840,21 +848,70 @@ async fn cmd_serve_official(probe: bool) -> Result<()> {
             Err(_) => Vec::new(),
         };
 
-        let reply = match agent.respond(&history, &injected, &text, |_| {}).await {
-            Ok(r) => r,
-            Err(e) => {
-                tracing::error!("Agent 调用失败: {}", e);
-                // 失败也要给用户一个回应，避免"石沉大海"
-                let notice = yq_qq::markdown_to_plain(&format!("（调用模型失败：{}）", e));
-                let body = yq_qqofficial::api::SendMessageBody::reply(&notice, &msg.message_id, 1);
-                let _ = match msg.scene {
-                    yq_qqofficial::adapter::Scene::Group => {
-                        api.send_group_message(msg.group_openid.as_deref().unwrap_or(""), &body)
-                            .await
+        let reply = {
+            // 收集本轮的工具调用通知（合并成一条发送，避免刷屏）
+            let mut tool_notes: Vec<String> = Vec::new();
+
+            let result = agent
+                .respond(&history, &injected, &text, |_| {}, |tool, args, ok| {
+                    tool_notes.push(crate::agent::format_tool_notice(tool, args, ok));
+                })
+                .await;
+
+            match result {
+                Ok(r) => {
+                    // 先发工具通知（若有），再发正式回复
+                    if !tool_notes.is_empty() {
+                        let notice = if tool_notes.len() == 1 {
+                            tool_notes[0].clone()
+                        } else {
+                            format!("本轮调用了 {} 个工具：\n{}", tool_notes.len(), tool_notes.join("\n"))
+                        };
+                        let plain = yq_qq::markdown_to_plain(&notice);
+                        let parts = yq_qq::format_reply(&plain);
+                        for (i, part) in parts.iter().enumerate() {
+                            let body = if i == 0 && !msg.message_id.is_empty() {
+                                yq_qqofficial::api::SendMessageBody::reply(
+                                    part,
+                                    &msg.message_id,
+                                    (i as u32 + 1) * 100,
+                                )
+                            } else {
+                                yq_qqofficial::api::SendMessageBody::text(part)
+                            };
+                            let sent = match msg.scene {
+                                yq_qqofficial::adapter::Scene::Group => {
+                                    api.send_group_message(
+                                        msg.group_openid.as_deref().unwrap_or(""),
+                                        &body,
+                                    )
+                                    .await
+                                }
+                                _ => api.send_c2c_message(&msg.user_openid, &body).await,
+                            };
+                            if let Err(e) = sent {
+                                tracing::warn!("发送工具通知失败: {}", e);
+                                break;
+                            }
+                        }
                     }
-                    _ => api.send_c2c_message(&msg.user_openid, &body).await,
-                };
-                continue;
+                    r
+                }
+                Err(e) => {
+                    tracing::error!("Agent 调用失败: {}", e);
+                    // 失败也要给用户一个回应，避免"石沉大海"
+                    let notice = yq_qq::markdown_to_plain(&format!("（调用模型失败：{}）", e));
+                    let body =
+                        yq_qqofficial::api::SendMessageBody::reply(&notice, &msg.message_id, 1);
+                    let _ = match msg.scene {
+                        yq_qqofficial::adapter::Scene::Group => {
+                            api.send_group_message(msg.group_openid.as_deref().unwrap_or(""), &body)
+                                .await
+                        }
+                        _ => api.send_c2c_message(&msg.user_openid, &body).await,
+                    };
+                    continue;
+                }
             }
         };
 
@@ -1000,7 +1057,7 @@ fn handle_official_command(
             // 用 Agent 跑一次（此时不用历史，避免递归）
             let rt = tokio::runtime::Handle::current();
             let result = tokio::task::block_in_place(|| {
-                rt.block_on(agent.respond(&[], &[], &prompt, |_| {}))
+                rt.block_on(agent.respond(&[], &[], &prompt, |_| {}, |_, _, _| {}))
             });
 
             match result {

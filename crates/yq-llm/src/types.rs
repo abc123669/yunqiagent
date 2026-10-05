@@ -10,7 +10,14 @@ pub struct ChatMessage {
     /// 角色：system / user / assistant / tool
     pub role: String,
     /// 文本内容
+    #[serde(default)]
     pub content: String,
+    /// **思维链内容**（推理模型专用，如 LongCat-2.5-Preview / deepseek-reasoner）
+    ///
+    /// 推理模型把思考过程放在这个字段，正文仍在 `content`。
+    /// 只读性字段：我们不回传它，仅用于展示与诊断。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
 }
 
 impl ChatMessage {
@@ -19,6 +26,7 @@ impl ChatMessage {
         Self {
             role: "system".to_string(),
             content: content.into(),
+            reasoning_content: None,
         }
     }
 
@@ -27,6 +35,7 @@ impl ChatMessage {
         Self {
             role: "user".to_string(),
             content: content.into(),
+            reasoning_content: None,
         }
     }
 
@@ -35,6 +44,7 @@ impl ChatMessage {
         Self {
             role: "assistant".to_string(),
             content: content.into(),
+            reasoning_content: None,
         }
     }
 }
@@ -126,12 +136,27 @@ pub struct Choice {
 }
 
 impl ChatResponse {
-    /// 取出第一个 choice 的文本内容。
+    /// 取出第一个 choice 的文本内容（正文）。
+    ///
+    /// 推理模型的思考过程在 `reasoning_content`，**不**作为答复返回。
     pub fn first_text(&self) -> Option<String> {
         self.choices
             .first()
             .and_then(|c| c.message.as_ref())
             .map(|m| m.content.clone())
+    }
+
+    /// 取出第一个 choice 的思维链（若有）。
+    pub fn first_reasoning(&self) -> Option<String> {
+        self.choices
+            .first()
+            .and_then(|c| c.message.as_ref())
+            .and_then(|m| m.reasoning_content.clone())
+    }
+
+    /// 结束原因（`stop` / `length` / `tool_calls` 等）。
+    pub fn finish_reason(&self) -> Option<String> {
+        self.choices.first().and_then(|c| c.finish_reason.clone())
     }
 }
 
@@ -169,18 +194,29 @@ pub struct Delta {
     /// 角色（首个 chunk 携带）
     #[serde(default)]
     pub role: Option<String>,
-    /// 增量文本
+    /// 增量文本（正文）
     #[serde(default)]
     pub content: Option<String>,
+    /// 增量思维链（推理模型）
+    #[serde(default)]
+    pub reasoning_content: Option<String>,
 }
 
 impl StreamEvent {
-    /// 提取增量文本。
+    /// 提取增量文本（**正文**，不含思维链）。
     pub fn delta_text(&self) -> Option<&str> {
         self.choices
             .first()
             .and_then(|c| c.delta.as_ref())
             .and_then(|d| d.content.as_deref())
+    }
+
+    /// 提取增量思维链（推理模型）。
+    pub fn delta_reasoning(&self) -> Option<&str> {
+        self.choices
+            .first()
+            .and_then(|c| c.delta.as_ref())
+            .and_then(|d| d.reasoning_content.as_deref())
     }
 
     /// 是否是最后一个有效 chunk（finish_reason 出现）。
