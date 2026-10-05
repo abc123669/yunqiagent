@@ -90,6 +90,28 @@ pub struct Agent {
     tools: ToolRegistry,
     prefix: Arc<StaticPrefix>,
     config: AgentConfig,
+    /// 累计用量（跨轮次累加，供 `/usage` 查询）
+    usage: Arc<std::sync::Mutex<UsageStats>>,
+}
+
+/// 累计 token 用量统计。
+#[derive(Debug, Clone, Default)]
+pub struct UsageStats {
+    /// 累计输入 token
+    pub prompt_tokens: u64,
+    /// 累计输出 token
+    pub completion_tokens: u64,
+    /// 已完成的对话轮数
+    pub rounds: u64,
+}
+
+impl UsageStats {
+    /// 记一轮用量。
+    pub fn record(&mut self, prompt: u32, completion: u32) {
+        self.prompt_tokens += prompt as u64;
+        self.completion_tokens += completion as u64;
+        self.rounds += 1;
+    }
 }
 
 impl Agent {
@@ -105,7 +127,27 @@ impl Agent {
             tools: ToolRegistry::new_default(),
             prefix,
             config,
+            usage: Arc::new(std::sync::Mutex::new(UsageStats::default())),
         })
+    }
+
+    /// 当前模型名（可能随 `/model` 切换变化）。
+    pub fn model(&self) -> String {
+        self.llm.model()
+    }
+
+    /// 切换模型（运行时生效，立即影响后续对话）。
+    pub fn set_model(&self, model: &str) -> Result<()> {
+        self.llm.set_model(model)?;
+        Ok(())
+    }
+
+    /// 查询累计用量。
+    pub fn usage(&self) -> UsageStats {
+        self.usage
+            .lock()
+            .map(|u| u.clone())
+            .unwrap_or_default()
     }
 
     /// 处理一条用户消息，返回最终答复。
@@ -144,16 +186,27 @@ impl Agent {
                 user.to_string()
             };
 
+            // 每轮都取最新配置快照 —— 这样 `/model` 切换能立即生效
+            let llm_cfg = self.llm.snapshot()?;
+
             let assembled = build_chat_request(
                 &self.prefix,
                 memories,
                 &working_history,
                 &user_prompt,
-                self.llm.config(),
+                &llm_cfg,
                 false,
             );
 
             let response = self.llm.complete(assembled.request).await?;
+
+            // 记录用量（供 /usage 查询）
+            if let Some(usage) = &response.usage {
+                if let Ok(mut u) = self.usage.lock() {
+                    u.record(usage.prompt_tokens, usage.completion_tokens);
+                }
+            }
+
             let text = response.first_text().unwrap_or_default();
 
             // 调试探针：落盘模型原始响应，便于诊断工具调用解析问题

@@ -3,7 +3,7 @@
 //! 流式接口返回 `mpsc::Receiver<TokenChunk>`，与 TUI 的 mock 驱动**同构**，
 //! 便于把 mock 无缝替换为真实模型输出。
 
-use std::time::Duration;
+use std::sync::{Arc, RwLock};
 
 use futures_util::StreamExt;
 use tokio::sync::mpsc;
@@ -37,10 +37,13 @@ pub enum LlmError {
 }
 
 /// LLM 客户端。
+///
+/// 内部配置放在 `RwLock` 里，支持**运行时切换模型**（`/model` 命令需要），
+/// 同时复用同一个 `reqwest::Client`（保留连接池）。
 #[derive(Clone)]
 pub struct LlmClient {
     http: reqwest::Client,
-    config: LlmConfig,
+    config: Arc<RwLock<LlmConfig>>,
 }
 
 impl LlmClient {
@@ -48,14 +51,52 @@ impl LlmClient {
     pub fn new(config: LlmConfig) -> Result<Self, LlmError> {
         config.validate()?;
         let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(config.timeout_secs))
+            .timeout(config.timeout())
             .build()?;
-        Ok(Self { http, config })
+        Ok(Self {
+            http,
+            config: Arc::new(RwLock::new(config)),
+        })
     }
 
-    /// 当前配置。
-    pub fn config(&self) -> &LlmConfig {
-        &self.config
+    /// 当前配置快照。
+    ///
+    /// 返回值可能随 `/model` 切换而变化，故用 `String` 返回模型名。
+    pub fn model(&self) -> String {
+        self.config
+            .read()
+            .map(|c| c.model.clone())
+            .unwrap_or_default()
+    }
+
+    /// 当前 base_url。
+    pub fn base_url(&self) -> String {
+        self.config
+            .read()
+            .map(|c| c.base_url.clone())
+            .unwrap_or_default()
+    }
+
+    /// 切换模型（运行时生效）。
+    pub fn set_model(&self, model: impl Into<String>) -> Result<(), LlmError> {
+        let mut cfg = self
+            .config
+            .write()
+            .map_err(|_| LlmError::Config("配置锁已毒化".to_string()))?;
+        let model = model.into();
+        if model.trim().is_empty() {
+            return Err(LlmError::Config("模型名不能为空".to_string()));
+        }
+        cfg.model = model.trim().to_string();
+        Ok(())
+    }
+
+    /// 以只读快照方式取配置（构造请求用；会随 `/model` 切换变化）。
+    pub fn snapshot(&self) -> Result<LlmConfig, LlmError> {
+        self.config
+            .read()
+            .map(|c| c.clone())
+            .map_err(|_| LlmError::Config("配置锁已毒化".to_string()))
     }
 
     /// 非流式补全。
@@ -64,10 +105,12 @@ impl LlmClient {
         request.stream = None;
         request.stream_options = None;
 
+        let cfg = self.snapshot()?;
+
         let resp = self
             .http
-            .post(self.config.completions_endpoint())
-            .bearer_auth(&self.config.api_key)
+            .post(cfg.completions_endpoint())
+            .bearer_auth(&cfg.api_key)
             .json(&request)
             .send()
             .await?;
@@ -99,10 +142,12 @@ impl LlmClient {
             include_usage: true,
         });
 
+        let cfg = self.snapshot()?;
+
         let resp = self
             .http
-            .post(self.config.completions_endpoint())
-            .bearer_auth(&self.config.api_key)
+            .post(cfg.completions_endpoint())
+            .bearer_auth(&cfg.api_key)
             .json(&request)
             .send()
             .await?;

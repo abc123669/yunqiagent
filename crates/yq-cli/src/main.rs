@@ -758,7 +758,6 @@ async fn cmd_serve_official(probe: bool) -> Result<()> {
 
     // ── 正式服务：连网关 + 处理事件 ──
     let agent = build_agent(build_static_prefix())?;
-    let llm_cfg = AppConfig::load().llm.clone();
     let pool = pool().await?;
     let memories = Memories::new(pool.clone());
 
@@ -768,7 +767,8 @@ async fn cmd_serve_official(probe: bool) -> Result<()> {
 
     println!("连接官方网关...（Ctrl-C 退出）");
     let mut events = gateway::connect(&official_cfg).await?;
-    println!("✅ 已连接，等待事件（模型: {}）", llm_cfg.model);
+    println!("✅ 已连接，等待事件（模型: {}）", agent.model());
+    println!("   可用命令：/new /model /usage /compress /help");
 
     while let Some(ev) = events.recv().await {
         let Some(msg) = adapter::official_to_incoming(ev.event_type, &ev.data) else {
@@ -778,7 +778,10 @@ async fn cmd_serve_official(probe: bool) -> Result<()> {
 
         // 触发判定：群聊必须 @机器人（公域群机器人会推送所有群消息）
         if !adapter::should_respond(&msg) {
-            tracing::debug!("未 @机器人，跳过（群 {}）", msg.group_openid.clone().unwrap_or_default());
+            tracing::debug!(
+                "未 @机器人，跳过（群 {}）",
+                msg.group_openid.clone().unwrap_or_default()
+            );
             continue;
         }
 
@@ -789,8 +792,42 @@ async fn cmd_serve_official(probe: bool) -> Result<()> {
 
         println!("📨 [{}] {}: {}", msg.scene_str(), msg.user_openid, text);
 
-        // 会话 + 历史
         let key = msg.session_key();
+
+        // ── 斜杠命令：优先拦截，不进 Agent ──
+        if yq_qq::looks_like_command(&text) {
+            let response = handle_official_command(&text, &agent, &mut sessions, &mut histories, &key);
+
+            // 命令回复统一转纯文本后发送
+            let plain = yq_qq::markdown_to_plain(&response);
+            let parts = yq_qq::format_reply(&plain);
+            for (idx, part) in parts.iter().enumerate() {
+                let body = if idx == 0 && !msg.message_id.is_empty() {
+                    yq_qqofficial::api::SendMessageBody::reply(
+                        part,
+                        &msg.message_id,
+                        (idx as u32 + 1) * 100,
+                    )
+                } else {
+                    yq_qqofficial::api::SendMessageBody::text(part)
+                };
+                let r = match msg.scene {
+                    yq_qqofficial::adapter::Scene::Group => {
+                        api.send_group_message(msg.group_openid.as_deref().unwrap_or(""), &body)
+                            .await
+                    }
+                    yq_qqofficial::adapter::Scene::C2c | yq_qqofficial::adapter::Scene::Guild => {
+                        api.send_c2c_message(&msg.user_openid, &body).await
+                    }
+                };
+                if let Err(e) = r {
+                    tracing::warn!("发送命令回复失败: {}", e);
+                    break;
+                }
+            }
+            continue;
+        }
+
         let session_id = sessions.get_or_create(&key);
         let history = histories.get(&key).cloned().unwrap_or_default();
 
@@ -807,11 +844,21 @@ async fn cmd_serve_official(probe: bool) -> Result<()> {
             Ok(r) => r,
             Err(e) => {
                 tracing::error!("Agent 调用失败: {}", e);
+                // 失败也要给用户一个回应，避免"石沉大海"
+                let notice = yq_qq::markdown_to_plain(&format!("（调用模型失败：{}）", e));
+                let body = yq_qqofficial::api::SendMessageBody::reply(&notice, &msg.message_id, 1);
+                let _ = match msg.scene {
+                    yq_qqofficial::adapter::Scene::Group => {
+                        api.send_group_message(msg.group_openid.as_deref().unwrap_or(""), &body)
+                            .await
+                    }
+                    _ => api.send_c2c_message(&msg.user_openid, &body).await,
+                };
                 continue;
             }
         };
 
-        // 归档
+        // 归档（存原始文本，便于日后回溯）
         let _ = sqlx::query(
             "INSERT INTO sessions (session_id, role, content) VALUES ($1, 'user', $2)",
         )
@@ -837,8 +884,9 @@ async fn cmd_serve_official(probe: bool) -> Result<()> {
             entry.drain(..cut);
         }
 
-        // 发送回复（分片，被动回复携带 msg_id）
-        let parts = yq_qq::format_reply(&reply.text);
+        // ── 发送回复：先转纯文本（QQ 消息不支持 Markdown 渲染）──
+        let plain = yq_qq::markdown_to_plain(&reply.text);
+        let parts = yq_qq::format_reply(&plain);
         for (idx, part) in parts.iter().enumerate() {
             let body = if idx == 0 && !msg.message_id.is_empty() {
                 yq_qqofficial::api::SendMessageBody::reply(
@@ -883,6 +931,103 @@ impl SceneLabel for yq_qqofficial::adapter::OfficialMessage {
             Scene::Group => "群",
             Scene::C2c => "私聊",
             Scene::Guild => "频道",
+        }
+    }
+}
+
+/// 处理官方机器人收到的斜杠命令。
+///
+/// 返回面向用户的文本（由调用方转纯文本后发送）。
+fn handle_official_command(
+    text: &str,
+    agent: &Agent,
+    sessions: &mut yq_qq::SessionMap,
+    histories: &mut std::collections::BTreeMap<String, Vec<Message>>,
+    key: &str,
+) -> String {
+    use yq_qq::{Command, ParseResult};
+
+    let cmd = match yq_qq::parse(text) {
+        ParseResult::Command(c) => c,
+        ParseResult::NotACommand => return String::new(),
+    };
+
+    match cmd {
+        Command::New => {
+            sessions.reset(key);
+            histories.remove(key);
+            "已开启新对话。之前的上下文已清空。".to_string()
+        }
+
+        Command::ShowModel => {
+            format!(
+                "当前模型：{}\n（用 /model <名称> 切换）",
+                agent.model()
+            )
+        }
+
+        Command::SetModel(name) => match agent.set_model(&name) {
+            Ok(()) => format!("已切换到模型：{}", agent.model()),
+            Err(e) => format!("切换失败：{}", e),
+        },
+
+        Command::Usage => {
+            let u = agent.usage();
+            yq_qq::format_usage(&agent.model(), u.prompt_tokens, u.completion_tokens, u.rounds)
+        }
+
+        Command::Compress => {
+            let history = histories.get(key).cloned().unwrap_or_default();
+            if history.is_empty() {
+                return "当前会话没有可压缩的历史。".to_string();
+            }
+
+            let before = history.len();
+
+            // 把历史拼成一段文本，交给模型总结
+            let mut transcript = String::new();
+            for m in &history {
+                transcript.push_str(&format!("[{}] {}\n", m.role.as_str(), m.content));
+            }
+
+            let prompt = format!(
+                "请把下面这段对话压缩成一份**要点摘要**（不超过 200 字），\
+                 保留：用户的关键信息、已确认的结论、待办事项。不要加任何前言后语。\n\n\
+                 === 对话 ===\n{}",
+                transcript
+            );
+
+            // 用 Agent 跑一次（此时不用历史，避免递归）
+            let rt = tokio::runtime::Handle::current();
+            let result = tokio::task::block_in_place(|| {
+                rt.block_on(agent.respond(&[], &[], &prompt, |_| {}))
+            });
+
+            match result {
+                Ok(reply) => {
+                    let summary = reply.text.trim().to_string();
+                    // 用摘要替换历史（保留为用户+助手两条，维持结构）
+                    histories.insert(
+                        key.to_string(),
+                        vec![Message::user("（此前对话已压缩为摘要）"), Message::assistant(summary.clone())],
+                    );
+                    format!(
+                        "已压缩会话：{} 条历史 → 1 条摘要。\n\n摘要：\n{}",
+                        before, summary
+                    )
+                }
+                Err(e) => format!("压缩失败：{}", e),
+            }
+        }
+
+        Command::Help => yq_qq::help_text(),
+
+        Command::Unknown(name) => {
+            format!(
+                "未知命令：/{}\n\n{}",
+                name,
+                yq_qq::help_text()
+            )
         }
     }
 }
