@@ -14,6 +14,33 @@ use serde::{Deserialize, Serialize};
 
 use crate::client::LlmError;
 
+/// 降级链中的一档。
+///
+/// 主模型失败时按顺序尝试这些备用档。`base_url` / `api_key` 为空时
+/// **继承主配置**（同一网关换个模型名的常见场景）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FallbackEntry {
+    /// 备用模型名
+    pub model: String,
+    /// 备用接口地址（留空则继承主配置）
+    #[serde(default)]
+    pub base_url: Option<String>,
+    /// 备用密钥（留空则继承主配置）
+    #[serde(default)]
+    pub api_key: Option<String>,
+}
+
+impl FallbackEntry {
+    /// 仅指定模型名（继承地址与密钥）。
+    pub fn model_only(model: impl Into<String>) -> Self {
+        Self {
+            model: model.into(),
+            base_url: None,
+            api_key: None,
+        }
+    }
+}
+
 /// LLM 配置。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LlmConfig {
@@ -29,6 +56,9 @@ pub struct LlmConfig {
     pub max_tokens: u32,
     /// 请求超时（秒）
     pub timeout_secs: u64,
+    /// **降级链**：主模型失败时按序尝试
+    #[serde(default)]
+    pub fallback: Vec<FallbackEntry>,
 }
 
 impl Default for LlmConfig {
@@ -40,11 +70,47 @@ impl Default for LlmConfig {
             temperature: 0.7,
             max_tokens: 4096,
             timeout_secs: 120,
+            fallback: Vec::new(),
         }
     }
 }
 
 impl LlmConfig {
+    /// 按降级链生成候选配置列表（第 0 个是主配置）。
+    ///
+    /// 每档继承主配置里未覆写的字段。
+    ///
+    /// **注意**：返回的每个候选都**不带 fallback**（含第 0 档）——
+    /// 否则拿候选去再展开就会无限递归。
+    pub fn candidates(&self) -> Vec<LlmConfig> {
+        // 主配置也要清空链，避免"候选自带链"的隐患
+        let mut main = self.clone();
+        main.fallback = Vec::new();
+        let mut out = vec![main];
+
+        for entry in &self.fallback {
+            let mut c = self.clone();
+            c.model = entry.model.clone();
+            if let Some(u) = &entry.base_url {
+                if !u.trim().is_empty() {
+                    c.base_url = u.trim().to_string();
+                }
+            }
+            if let Some(k) = &entry.api_key {
+                if !k.trim().is_empty() {
+                    c.api_key = k.trim().to_string();
+                }
+            }
+            c.fallback = Vec::new();
+            out.push(c);
+        }
+        out
+    }
+
+    /// 降级链长度（不含主配置）。
+    pub fn fallback_count(&self) -> usize {
+        self.fallback.len()
+    }
     /// 从环境变量读取（缺失项用默认值）。
     pub fn from_env() -> Self {
         let mut cfg = Self::default();
