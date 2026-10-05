@@ -1,0 +1,63 @@
+# ═══════════════════════════════════════════════════════════════
+#  yunqiagent 官方 QQ 机器人服务（QQ 开放平台）
+#
+#  安装（需要 sudo，请自行执行）：
+#    sudo install -m 755 target/release/yunqiagent /usr/local/bin/yunqiagent
+#    sudo cp systemd/yunqiagent-official.service /etc/systemd/system/
+#    sudo systemctl daemon-reload
+#    sudo systemctl enable --now yunqiagent-official
+#
+#  查看日志：
+#    journalctl -u yunqiagent-official -f
+#
+#  凭据：~/.yunqiagent/config.toml 的 [qq_official] 段（600 权限）
+#
+#  ⚠️ 与 OneBot11 模式（yunqiagent.service）互斥使用时注意：
+#     同一 AppID 只能有一个 WebSocket 连接，勿让两个进程抢同一个 bot。
+# ═══════════════════════════════════════════════════════════════
+
+[Unit]
+Description=yunqiagent —— 云栖 AI Agent（QQ 官方机器人）
+Documentation=https://git.lt123.cloud/yunqi-dev/yunqiagent
+After=network-online.target docker.service
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+Type=simple
+User=yq
+Group=yq
+WorkingDirectory=/home/yq
+
+# 配置与密钥来自 ~/.yunqiagent/config.toml（不由 unit 携带明文）
+Environment=RUST_LOG=yq_qqofficial=debug,yq_cli=info,info
+# 内网网关（192.168.0.99:3020）直连，绕过代理；
+# 官方 API（api.sgroup.qq.com）走直连，故一并排除
+Environment=NO_PROXY=192.168.0.99,127.0.0.1,localhost
+Environment=no_proxy=192.168.0.99,127.0.0.1,localhost
+
+ExecStart=/usr/local/bin/yunqiagent serve-official
+
+# 崩溃自动重启
+Restart=always
+RestartSec=5s
+
+# ── 内存约束（树莓派 4B / 4GB，剩约 1GB）──
+MemoryHigh=120M
+MemoryMax=150M
+MemoryAccounting=true
+
+# ── 安全加固 ──
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+# 唯一可写路径：配置、会话映射、心跳归档、备份
+ReadWritePaths=/home/yq/.yunqiagent
+
+# ── 日志 ──
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
