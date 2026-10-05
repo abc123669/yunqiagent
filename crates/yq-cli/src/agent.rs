@@ -31,6 +31,10 @@ pub struct AgentConfig {
     /// 单轮对话中「调用模型 → 执行工具」的最大迭代次数。
     ///
     /// 防止模型陷入工具循环导致烧钱。达到上限后强制要求最终答复。
+    ///
+    /// **取值经验**（2026-10-05 实测）：5 轮**不够**完成"建项目 + 写多文件 +
+    /// 编译验证"这类任务（模型会写完代码但没轮次跑测试）。默认提到 20，
+    /// 可用环境变量 `YQ_MAX_ITERATIONS` 覆盖。
     pub max_iterations: usize,
     /// 历史对话保留的最大条数（滚动窗口）。
     pub history_window: usize,
@@ -40,8 +44,15 @@ pub struct AgentConfig {
 
 impl Default for AgentConfig {
     fn default() -> Self {
+        // 允许通过环境变量调整迭代预算（长任务需要更多轮次）
+        let max_iterations = std::env::var("YQ_MAX_ITERATIONS")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|n| *n > 0)
+            .unwrap_or(20);
+
         Self {
-            max_iterations: 5,
+            max_iterations,
             history_window: 20,
             memory_limit: 20,
         }
@@ -141,11 +152,35 @@ impl Agent {
             let response = self.llm.complete(assembled.request).await?;
             let text = response.first_text().unwrap_or_default();
 
+            // 调试探针：落盘模型原始响应，便于诊断工具调用解析问题
+            if std::env::var("YQ_DEBUG_RAW").is_ok() {
+                let path = format!("/tmp/yq_raw_round{}.txt", iteration);
+                let _ = std::fs::write(&path, &text);
+                tracing::info!("原始响应已落盘: {} ({} 字节)", path, text.len());
+            }
+
             // 解析工具调用块
             let calls = parse_tool_calls(&text);
 
             if calls.is_empty() {
                 // 无工具调用 → 这是最终答复；用流式重放给 UI 做逐字渲染
+                //
+                // 但要警惕：回复里**出现了 tool_call 标签却解析失败**的情况。
+                // 这说明模型想调工具但格式有问题，必须回灌错误让它重试，
+                // 否则它会误以为任务已完成（2026-10-05 实测踩到的坑）。
+                if text.contains("<tool_call>") {
+                    tracing::warn!("检测到 tool_call 标签但解析失败，回灌错误请模型重试");
+                    working_history.push(Message::assistant(text.clone()));
+                    working_history.push(Message::user(
+                        "【系统提示】你上一条回复中的 <tool_call> 块无法被解析。常见原因：\n\
+                         1. JSON 字符串内出现了未转义的换行（必须写成 \\n）\n\
+                         2. JSON 结构不完整或被截断\n\
+                         3. 使用了除 <tool_call>…</tool_call> 以外的标记\n\
+                         请重新输出**格式合法**的工具调用，或直接给出最终答复。"
+                            .to_string(),
+                    ));
+                    continue;
+                }
                 final_text = text;
                 break;
             }
@@ -246,12 +281,92 @@ pub fn parse_tool_calls(text: &str) -> Vec<RawToolCall> {
         let end = start + end_rel;
         let payload = text[start..end].trim();
 
-        match serde_json::from_str::<RawToolCall>(payload) {
+        match parse_tool_call_payload(payload) {
             Ok(call) => out.push(call),
             Err(e) => tracing::debug!("工具调用块解析失败（已忽略）: {} | {}", payload, e),
         }
 
         cursor = end + CLOSE.len();
+    }
+
+    out
+}
+
+/// 解析单个工具调用块，带 **JSON 容错修复**。
+///
+/// ## 为什么需要修复（2026-10-05 实测）
+///
+/// 模型在 `content` 字段里写多行代码时，会直接输出**真实换行**而不是 `\n` 转义：
+///
+/// ```text
+/// <tool_call>{"tool":"write","arguments":{"content":"第一行
+/// 第二行"}}</tool_call>
+/// ```
+///
+/// JSON 规范禁止字符串内出现裸控制字符，严格解析必然失败 —— 表现为
+/// **小文件能写、大文件（多行）全废**。
+///
+/// 修复策略：先严格解析；失败则做一次「字符串内控制字符转义」再重试。
+fn parse_tool_call_payload(payload: &str) -> Result<RawToolCall, String> {
+    // 1) 先试严格解析（绝大多数情况走这条）
+    if let Ok(call) = serde_json::from_str::<RawToolCall>(payload) {
+        return Ok(call);
+    }
+
+    // 2) 宽松解析：修掉字符串内的裸控制字符
+    let repaired = escape_control_chars_in_strings(payload);
+    serde_json::from_str::<RawToolCall>(&repaired)
+        .map_err(|e| format!("严格与宽松解析均失败: {}", e))
+}
+
+/// 把 JSON 文本中**字符串内部**的裸控制字符转义。
+///
+/// 逐字符扫描并跟踪「是否在字符串内」（正确处理 `\"` 与 `\\` 转义），
+/// 在字符串内部把：
+///   · 裸 `\n` → `\\n`
+///   · 裸 `\r` → `\\r`
+///   · 裸 `\t` → `\\t`
+///   · 其它控制字符 → `\uXXXX`
+/// 字符串外部原样保留（换行是 JSON 合法的结构空白）。
+pub fn escape_control_chars_in_strings(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 64);
+    let mut in_string = false;
+    let mut escaped = false;
+
+    for ch in input.chars() {
+        if !in_string {
+            if ch == '"' {
+                in_string = true;
+            }
+            out.push(ch);
+            continue;
+        }
+
+        // ── 字符串内部 ──
+        if escaped {
+            // 上一个字符是反斜杠：这个字符已被转义，原样保留
+            out.push(ch);
+            escaped = false;
+            continue;
+        }
+
+        match ch {
+            '\\' => {
+                out.push('\\');
+                escaped = true;
+            }
+            '"' => {
+                out.push('"');
+                in_string = false;
+            }
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
     }
 
     out
@@ -305,5 +420,60 @@ mod tests {
         let calls = parse_tool_calls(text);
         assert_eq!(calls.len(), 1);
         assert!(calls[0].arguments.is_null());
+    }
+
+    /// 核心回归：模型在 content 里写**真实换行**的多行代码（实测踩到的坑）。
+    #[test]
+    fn repairs_raw_newlines_inside_string() {
+        let text = "<tool_call>{\"tool\":\"write\",\"arguments\":{\"path\":\"/tmp/x.rs\",\"content\":\"第一行\n第二行\n第三行\"}}</tool_call>";
+        let calls = parse_tool_calls(text);
+        assert_eq!(calls.len(), 1, "含裸换行的 JSON 应被修复并解析成功");
+        assert_eq!(calls[0].tool, "write");
+        let content = calls[0].arguments["content"].as_str().unwrap();
+        assert_eq!(content, "第一行\n第二行\n第三行");
+    }
+
+    /// 裸制表符同样要修。
+    #[test]
+    fn repairs_raw_tabs_inside_string() {
+        let text = "<tool_call>{\"tool\":\"write\",\"arguments\":{\"content\":\"缩进\t内容\"}}</tool_call>";
+        let calls = parse_tool_calls(text);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0].arguments["content"].as_str().unwrap(),
+            "缩进\t内容"
+        );
+    }
+
+    /// 已经正确转义的 `\n` 不能被二次转义（否则内容会多出反斜杠）。
+    #[test]
+    fn does_not_double_escape_existing_escapes() {
+        let text = r#"<tool_call>{"tool":"write","arguments":{"content":"第一行\n第二行 \"引号\" 和 反斜杠\\ 结尾"}}</tool_call>"#;
+        let calls = parse_tool_calls(text);
+        assert_eq!(calls.len(), 1);
+        let content = calls[0].arguments["content"].as_str().unwrap();
+        assert_eq!(content, "第一行\n第二行 \"引号\" 和 反斜杠\\ 结尾");
+    }
+
+    /// 字符串外的换行（JSON 结构空白）不应被改动。
+    #[test]
+    fn keeps_structural_whitespace_outside_strings() {
+        let text = "<tool_call>{\n  \"tool\": \"bash\",\n  \"arguments\": {\n    \"command\": \"ls\"\n  }\n}</tool_call>";
+        let calls = parse_tool_calls(text);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].arguments["command"], "ls");
+    }
+
+    #[test]
+    fn escape_helper_is_identity_when_clean() {
+        let clean = r#"{"a":"b\nc","d":1}"#;
+        assert_eq!(escape_control_chars_in_strings(clean), clean);
+    }
+
+    #[test]
+    fn escape_helper_handles_multiple_lines() {
+        let dirty = "{\"c\":\"a\nb\rc\td\"}";
+        let fixed = escape_control_chars_in_strings(dirty);
+        assert_eq!(fixed, r#"{"c":"a\nb\rc\td"}"#);
     }
 }
