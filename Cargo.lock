@@ -4298,6 +4298,7 @@ dependencies = [
  "yq-memory",
  "yq-onebot",
  "yq-qq",
+ "yq-qqofficial",
  "yq-tui",
 ]
 
@@ -4412,6 +4413,22 @@ dependencies = [
  "uuid",
  "yq-core",
  "yq-onebot",
+]
+
+[[package]]
+name = "yq-qqofficial"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "futures-util",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-tungstenite",
+ "tracing",
 ]
 
 [[package]]

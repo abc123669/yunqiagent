@@ -31,4 +31,5 @@ yq-tui             = { workspace = true }
 yq-llm             = { workspace = true }
 yq-onebot          = { workspace = true }
 yq-qq              = { workspace = true }
+yq-qqofficial      = { workspace = true }
 yq-heartbeat       = { workspace = true }

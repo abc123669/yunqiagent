@@ -25,6 +25,7 @@ members = [
     "crates/yq-llm",
     "crates/yq-qq",
     "crates/yq-plugin",
+    "crates/yq-qqofficial",
 ]
 
 [workspace.package]
@@ -83,6 +84,7 @@ yq-tui    = { path = "crates/yq-tui" }
 yq-llm    = { path = "crates/yq-llm" }
 yq-onebot = { path = "crates/yq-onebot" }
 yq-qq     = { path = "crates/yq-qq" }
+yq-qqofficial = { path = "crates/yq-qqofficial" }
 yq-heartbeat = { path = "crates/yq-heartbeat" }
 
 # ── 发布 / 性能 ──

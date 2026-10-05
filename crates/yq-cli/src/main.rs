@@ -74,6 +74,13 @@ enum Command {
         heartbeat: Option<String>,
     },
 
+    /// 启动 **QQ 开放平台官方机器人**服务（无需 QQ 客户端）
+    ServeOfficial {
+        /// 只测试连通性：获取 token + 查机器人信息后退出
+        #[arg(long)]
+        probe: bool,
+    },
+
     /// 记忆相关操作
     Mem {
         #[command(subcommand)]
@@ -140,6 +147,7 @@ async fn main() -> Result<()> {
         } => cmd_serve(mode, endpoint, heartbeat, cli.debug_cache_prefix).await,
         Command::Mem { action } => cmd_mem(action).await,
         Command::Config { init } => cmd_config(init),
+        Command::ServeOfficial { probe } => cmd_serve_official(probe).await,
     }
 }
 
@@ -679,6 +687,204 @@ async fn cmd_serve(
     }
 
     Ok(())
+}
+
+/// `serve-official`：启动 QQ **开放平台官方机器人**服务。
+///
+/// 与 `serve`（OneBot11）并列的另一条接入路径：无需 QQ 客户端，
+/// 直接走腾讯官方 WebSocket 网关 + REST API。
+///
+/// 凭据来自 `~/.yunqiagent/config.toml` 的 `[qq_official]` 段
+/// （或环境变量 `QQ_OPEN_APPID` / `QQ_OPEN_SECRET`）。
+async fn cmd_serve_official(probe: bool) -> Result<()> {
+    use yq_qqofficial::{adapter, api::OfficialApi, gateway};
+
+    let app_cfg = AppConfig::load();
+
+    // 配置文件优先，其次环境变量
+    let official_cfg = if app_cfg.qq_official.is_configured() {
+        app_cfg.qq_official.to_official()
+    } else {
+        yq_qqofficial::OfficialConfig::from_env()
+            .context("未配置官方机器人：请在 ~/.yunqiagent/config.toml 的 [qq_official] 段填写 app_id / client_secret，或设置 QQ_OPEN_APPID / QQ_OPEN_SECRET 环境变量")?
+    };
+    official_cfg.validate()?;
+
+    println!("═══════════════════════════════════════════");
+    println!("  yunqiagent QQ 官方机器人服务");
+    println!("  AppID: {}", official_cfg.app_id);
+    println!("  intents: {}", official_cfg.intents);
+    println!("  沙箱: {}", official_cfg.sandbox);
+    println!("═══════════════════════════════════════════");
+
+    // ── 连通性探测：取 token + 查机器人信息 ──
+    let api = OfficialApi::new(&official_cfg)?;
+
+    let token = match api.auth_header().await {
+        Ok(h) => h,
+        Err(e) => {
+            println!("❌ 获取 Access Token 失败: {}", e);
+            return Err(e.into());
+        }
+    };
+    println!(
+        "✅ Access Token 获取成功（{}，前缀 {}...）",
+        if token.len() > 20 { "已就绪" } else { "异常短" },
+        &token[..token.len().min(16)]
+    );
+
+    match api.bot_identity().await {
+        Ok(id) => {
+            println!("✅ 机器人身份: {}（id={}）", id.username, id.id);
+            if !id.share_url.is_empty() {
+                println!("   分享链接: {}", id.share_url);
+            }
+        }
+        Err(e) => println!("⚠️ 查询机器人信息失败（不影响连接）: {}", e),
+    }
+
+    match api.gateway_url().await {
+        Ok(url) => println!("✅ 网关地址: {}", url),
+        Err(e) => {
+            println!("❌ 获取网关地址失败: {}", e);
+            return Err(e.into());
+        }
+    }
+
+    if probe {
+        println!("\n（--probe 模式：连通性验证完成，退出）");
+        return Ok(());
+    }
+
+    // ── 正式服务：连网关 + 处理事件 ──
+    let agent = build_agent(build_static_prefix())?;
+    let llm_cfg = AppConfig::load().llm.clone();
+    let pool = pool().await?;
+    let memories = Memories::new(pool.clone());
+
+    let mut sessions = yq_qq::SessionMap::open(format!("{}/official_sessions.json", yq_home()));
+    let mut histories: std::collections::BTreeMap<String, Vec<Message>> =
+        std::collections::BTreeMap::new();
+
+    println!("连接官方网关...（Ctrl-C 退出）");
+    let mut events = gateway::connect(&official_cfg).await?;
+    println!("✅ 已连接，等待事件（模型: {}）", llm_cfg.model);
+
+    while let Some(ev) = events.recv().await {
+        let Some(msg) = adapter::official_to_incoming(ev.event_type, &ev.data) else {
+            tracing::debug!("非消息事件（{}），跳过", ev.raw_type);
+            continue;
+        };
+
+        // 触发判定：群聊必须 @机器人（公域群机器人会推送所有群消息）
+        if !adapter::should_respond(&msg) {
+            tracing::debug!("未 @机器人，跳过（群 {}）", msg.group_openid.clone().unwrap_or_default());
+            continue;
+        }
+
+        let text = msg.stripped_content();
+        if text.is_empty() {
+            continue;
+        }
+
+        println!("📨 [{}] {}: {}", msg.scene_str(), msg.user_openid, text);
+
+        // 会话 + 历史
+        let key = msg.session_key();
+        let session_id = sessions.get_or_create(&key);
+        let history = histories.get(&key).cloned().unwrap_or_default();
+
+        // 记忆注入
+        let injected: Vec<String> = match memories.list_all(agent_config_memory_limit()).await {
+            Ok(rows) => rows
+                .into_iter()
+                .map(|m| format!("[{}] {}", m.kind, m.content))
+                .collect(),
+            Err(_) => Vec::new(),
+        };
+
+        let reply = match agent.respond(&history, &injected, &text, |_| {}).await {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::error!("Agent 调用失败: {}", e);
+                continue;
+            }
+        };
+
+        // 归档
+        let _ = sqlx::query(
+            "INSERT INTO sessions (session_id, role, content) VALUES ($1, 'user', $2)",
+        )
+        .bind(session_id)
+        .bind(&text)
+        .execute(&pool)
+        .await;
+        let _ = sqlx::query(
+            "INSERT INTO sessions (session_id, role, content) VALUES ($1, 'assistant', $2)",
+        )
+        .bind(session_id)
+        .bind(&reply.text)
+        .execute(&pool)
+        .await;
+
+        // 更新历史窗口
+        let entry = histories.entry(key.clone()).or_default();
+        entry.push(Message::user(text.clone()));
+        entry.push(Message::assistant(reply.text.clone()));
+        let window = AgentConfig::default().history_window;
+        if entry.len() > window {
+            let cut = entry.len() - window;
+            entry.drain(..cut);
+        }
+
+        // 发送回复（分片，被动回复携带 msg_id）
+        let parts = yq_qq::format_reply(&reply.text);
+        for (idx, part) in parts.iter().enumerate() {
+            let body = if idx == 0 && !msg.message_id.is_empty() {
+                yq_qqofficial::api::SendMessageBody::reply(
+                    part,
+                    &msg.message_id,
+                    (idx as u32 + 1) * 100,
+                )
+            } else {
+                yq_qqofficial::api::SendMessageBody::text(part)
+            };
+
+            let result = match msg.scene {
+                yq_qqofficial::adapter::Scene::Group => {
+                    api.send_group_message(msg.group_openid.as_deref().unwrap_or(""), &body)
+                        .await
+                }
+                yq_qqofficial::adapter::Scene::C2c | yq_qqofficial::adapter::Scene::Guild => {
+                    api.send_c2c_message(&msg.user_openid, &body).await
+                }
+            };
+
+            if let Err(e) = result {
+                tracing::warn!("发送回复失败: {}", e);
+                break;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// 场景的中文名（日志用）。
+trait SceneLabel {
+    /// 场景名
+    fn scene_str(&self) -> &'static str;
+}
+
+impl SceneLabel for yq_qqofficial::adapter::OfficialMessage {
+    fn scene_str(&self) -> &'static str {
+        use yq_qqofficial::adapter::Scene;
+        match self.scene {
+            Scene::Group => "群",
+            Scene::C2c => "私聊",
+            Scene::Guild => "频道",
+        }
+    }
 }
 
 /// 最近活跃群号缓存（心跳投递目标）。

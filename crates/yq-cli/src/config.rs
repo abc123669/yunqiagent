@@ -52,6 +52,45 @@ impl Default for QqConfig {
     }
 }
 
+/// QQ **开放平台官方机器人**配置。
+///
+/// 与 `QqConfig`（OneBot11 / NapCat）是两条**并列**的接入路径：
+///   · OneBot11 —— 第三方客户端，需要跑 QQ 桌面端
+///   · 官方平台  —— 腾讯服务端 API，无需客户端
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QqOfficialConfig {
+    /// 机器人 AppID
+    pub app_id: String,
+    /// ClientSecret（**不是**已废弃的 Token）
+    pub client_secret: String,
+    /// 是否沙箱环境
+    #[serde(default)]
+    pub sandbox: bool,
+}
+
+impl Default for QqOfficialConfig {
+    fn default() -> Self {
+        Self {
+            app_id: String::new(),
+            client_secret: String::new(),
+            sandbox: false,
+        }
+    }
+}
+
+impl QqOfficialConfig {
+    /// 是否有可用凭据。
+    pub fn is_configured(&self) -> bool {
+        !self.app_id.trim().is_empty() && !self.client_secret.trim().is_empty()
+    }
+
+    /// 转换为 `yq-qqofficial` 的配置。
+    pub fn to_official(&self) -> yq_qqofficial::OfficialConfig {
+        yq_qqofficial::OfficialConfig::new(&self.app_id, &self.client_secret)
+            .with_sandbox(self.sandbox)
+    }
+}
+
 /// 顶层应用配置。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
@@ -59,9 +98,12 @@ pub struct AppConfig {
     pub database: DatabaseConfig,
     /// 模型层
     pub llm: LlmConfig,
-    /// QQ 接入
+    /// QQ 接入（OneBot11）
     #[serde(default)]
     pub qq: QqConfig,
+    /// QQ 官方机器人接入
+    #[serde(default)]
+    pub qq_official: QqOfficialConfig,
 }
 
 impl Default for AppConfig {
@@ -70,6 +112,7 @@ impl Default for AppConfig {
             database: DatabaseConfig::default(),
             llm: LlmConfig::default(),
             qq: QqConfig::default(),
+            qq_official: QqOfficialConfig::default(),
         }
     }
 }
