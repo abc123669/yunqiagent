@@ -4324,6 +4324,7 @@ dependencies = [
  "tokio",
  "toml",
  "tracing",
+ "yq-memory",
 ]
 
 [[package]]

@@ -17,4 +17,5 @@ thiserror   = { workspace = true }
 anyhow      = { workspace = true }
 tracing     = { workspace = true }
 async-trait = "0.1"
+yq-memory   = { workspace = true }
 sha2        = "0.10"

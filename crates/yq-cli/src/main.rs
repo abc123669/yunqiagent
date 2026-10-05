@@ -233,8 +233,9 @@ fn mask_secret(s: &str) -> String {
 
 /// 构建固定区前缀（供 debug 输出与 TUI 状态栏使用）。
 fn build_static_prefix() -> Arc<StaticPrefix> {
-    let registry = ToolRegistry::new_default();
-    let tools_prefix = registry.render_for_prefix();
+    // 用**含 memory** 的完整定义渲染固定区 —— 否则模型看不到 memory 的参数
+    // schema，只能靠 STATIC_RULES 的自然语言猜（容易调错）。
+    let tools_prefix = ToolRegistry::render_for_prefix_with_memory();
     let persona = load_persona();
     Arc::new(StaticPrefix::build(
         SYSTEM_PROMPT,
@@ -284,11 +285,14 @@ async fn pool() -> Result<sqlx::PgPool> {
 }
 
 /// 构造 Agent（LLM 配置来自 ~/.yunqiagent/config.toml）。
-fn build_agent(prefix: Arc<StaticPrefix>) -> Result<Agent> {
+///
+/// `memories` 透传给 `Agent::new`，使 `memory` 工具对模型可用
+/// （模型因此能主动 add/replace/remove/list 长期记忆）。
+fn build_agent(prefix: Arc<StaticPrefix>, memories: Memories) -> Result<Agent> {
     let cfg = AppConfig::load();
     // 启动即校验：密钥缺失/为空时给出可操作的报错，而不是等到第一次对话才失败
     cfg.validate()?;
-    Agent::new(cfg.llm, prefix, AgentConfig::default())
+    Agent::new(cfg.llm, prefix, memories, AgentConfig::default())
 }
 
 /// `migrate`：执行迁移。
@@ -356,12 +360,14 @@ async fn cmd_repl(session: Option<String>, debug_cache_prefix: bool) -> Result<(
         print_cache_prefix(&prefix);
     }
 
-    let agent = build_agent(prefix.clone())?;
     let app_cfg = AppConfig::load();
     let llm_cfg = app_cfg.llm.clone();
 
     let pool = pool().await?;
     let memories = Memories::new(pool.clone());
+
+    // 记忆仓储先建好再构造 Agent —— memory 工具需要它
+    let agent = build_agent(prefix.clone(), memories.clone())?;
 
     let session_id = match session {
         Some(s) => Uuid::parse_str(&s).context("session 参数不是合法 UUID")?,
@@ -418,11 +424,28 @@ async fn cmd_repl(session: Option<String>, debug_cache_prefix: bool) -> Result<(
         }
 
         // 2) 检索相关记忆（阶段一为基础实现：按重要度取最近若干条）
+        //
+        // 用 build_memory_block 做**字符预算裁剪**：记忆条数会随使用增长，
+        // 全量注入迟早吃爆 context。这里只把预算内的条目拼成一段文本。
         let injected: Vec<String> = match memories.list_all(agent_config_memory_limit()).await {
-            Ok(rows) => rows
-                .into_iter()
-                .map(|m| format!("[{}] {}", m.kind, m.content))
-                .collect(),
+            Ok(rows) => {
+                let items: Vec<(String, String)> = rows
+                    .iter()
+                    .map(|m| (m.kind.clone(), m.content.clone()))
+                    .collect();
+                let (block, taken) = yq_core::tools::memory::build_memory_block(
+                    &items,
+                    yq_core::tools::memory::INJECTION_CHAR_BUDGET,
+                );
+                if taken < rows.len() {
+                    tracing::debug!("记忆注入裁剪：{} 条中纳入 {} 条", rows.len(), taken);
+                }
+                if block.trim().is_empty() {
+                    Vec::new()
+                } else {
+                    vec![block]
+                }
+            }
             Err(e) => {
                 tracing::warn!("记忆检索失败（已跳过注入）: {}", e);
                 Vec::new()
@@ -511,11 +534,13 @@ async fn cmd_serve(
         print_cache_prefix(&prefix);
     }
 
-    let agent = build_agent(prefix.clone())?;
     let llm_cfg = app_cfg.llm.clone();
 
     let pool = pool().await?;
     let memories = Memories::new(pool.clone());
+
+    // 记忆仓储先建好再构造 Agent —— memory 工具需要它
+    let agent = build_agent(prefix.clone(), memories.clone())?;
 
     // 会话映射（群/私聊 → agent 会话 UUID）
     let mut session_map = SessionMap::open(format!("{}/sessions.json", yq_home()));
@@ -619,12 +644,26 @@ async fn cmd_serve(
         let key = msg.session_key();
         let session_id = session_map.get_or_create(&key);
 
-        // 5) 检索记忆注入
+        // 5) 检索记忆注入（同样按字符预算裁剪，避免长会话吃爆 context）
         let injected: Vec<String> = match memories.list_all(agent_config_memory_limit()).await {
-            Ok(rows) => rows
-                .into_iter()
-                .map(|m| format!("[{}] {}", m.kind, m.content))
-                .collect(),
+            Ok(rows) => {
+                let items: Vec<(String, String)> = rows
+                    .iter()
+                    .map(|m| (m.kind.clone(), m.content.clone()))
+                    .collect();
+                let (block, taken) = yq_core::tools::memory::build_memory_block(
+                    &items,
+                    yq_core::tools::memory::INJECTION_CHAR_BUDGET,
+                );
+                if taken < rows.len() {
+                    tracing::debug!("记忆注入裁剪：{} 条中纳入 {} 条", rows.len(), taken);
+                }
+                if block.trim().is_empty() {
+                    Vec::new()
+                } else {
+                    vec![block]
+                }
+            }
             Err(e) => {
                 tracing::warn!("记忆检索失败（已跳过注入）: {}", e);
                 Vec::new()
@@ -773,9 +812,11 @@ async fn cmd_serve_official(probe: bool) -> Result<()> {
     }
 
     // ── 正式服务：连网关 + 处理事件 ──
-    let agent = build_agent(build_static_prefix())?;
     let pool = pool().await?;
     let memories = Memories::new(pool.clone());
+
+    // 记忆仓储先建好再构造 Agent —— memory 工具需要它
+    let agent = build_agent(build_static_prefix(), memories.clone())?;
 
     // 投递台账：保证"已生成未送达"的回复不丢
     let ledger = Arc::new(crate::delivery::DeliveryLedger::new(pool.clone()));
@@ -1128,11 +1169,27 @@ async fn handle_official_message(
     };
 
     // 记忆注入（失败时降级但不静默）
+    //
+    // 按字符预算裁剪后再注入：官方 QQ 通道上下文更紧，全量记忆尤其危险。
     let injected: Vec<String> = match memories.list_all(agent_config_memory_limit()).await {
-        Ok(rows) => rows
-            .into_iter()
-            .map(|m| format!("[{}] {}", m.kind, m.content))
-            .collect(),
+        Ok(rows) => {
+            let items: Vec<(String, String)> = rows
+                .iter()
+                .map(|m| (m.kind.clone(), m.content.clone()))
+                .collect();
+            let (block, taken) = yq_core::tools::memory::build_memory_block(
+                &items,
+                yq_core::tools::memory::INJECTION_CHAR_BUDGET,
+            );
+            if taken < rows.len() {
+                tracing::debug!("记忆注入裁剪：{} 条中纳入 {} 条", rows.len(), taken);
+            }
+            if block.trim().is_empty() {
+                Vec::new()
+            } else {
+                vec![block]
+            }
+        }
         Err(e) => {
             notifier
                 .warn(&format!(

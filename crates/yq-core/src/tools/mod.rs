@@ -11,6 +11,7 @@
 pub mod bash;
 pub mod delegate;
 pub mod edit;
+pub mod memory;
 pub mod read;
 pub mod write;
 
@@ -79,6 +80,16 @@ impl ToolRegistry {
         Self { tools }
     }
 
+    /// 注册全部工具（含 `memory`）—— **顺序写死，永不重排**。
+    ///
+    /// `memory` 追加在**最后**：加它会使固定区前缀变化一次（缓存失效一次），
+    /// 但此后永久稳定；放在末尾可让前五个工具的定义字节**完全不变**。
+    pub fn with_memory(memories: yq_memory::Memories) -> Self {
+        let mut reg = Self::new_default();
+        reg.tools.push(Box::new(memory::MemoryTool::new(memories)));
+        reg
+    }
+
     /// 工具定义列表，顺序即注册顺序。
     pub fn definitions(&self) -> Vec<ToolDefinition> {
         self.tools.iter().map(|t| t.definition()).collect()
@@ -124,6 +135,37 @@ impl ToolRegistry {
             out.push_str(def.input_schema);
             out.push('\n');
         }
+        out
+    }
+
+    /// 渲染**含 `memory`** 的完整工具定义串，供固定区使用。
+    ///
+    /// ## 为什么单独一个方法
+    ///
+    /// `memory` 工具需要数据库连接池才能**实例化**，但固定区只需要它的
+    /// **定义**（name / description / input_schema 全是编译期常量）。
+    /// 因此这里直接拼 `memory::MEMORY_SCHEMA`，**不需要建池** ——
+    /// 否则 `build_static_prefix()` 就得先连数据库，启动顺序会变得脆弱。
+    ///
+    /// ## 顺序（写死，永不重排）
+    ///
+    /// 前五个工具保持原索引 0..4，`memory` 固定为索引 5 ——
+    /// 这样加它只让前缀**变长一次**，前五个工具的字节完全不变。
+    pub fn render_for_prefix_with_memory() -> String {
+        let base = Self::new_default();
+        let mut out = base.render_for_prefix();
+
+        // 索引 5 = memory（与 with_memory() 的追加顺序一致）
+        out.push_str("[tool 5] name=");
+        out.push_str("memory");
+        out.push('\n');
+        out.push_str("description=");
+        out.push_str("读写长期记忆。你可以主动记住用户偏好、环境事实、踩过的坑与可复用流程——它们会在后续对话中自动注入，让你跨会话不忘事。用法：action=add 新增，replace/remove 用一段唯一短文本定位既有记忆。");
+        out.push('\n');
+        out.push_str("input_schema=");
+        out.push_str(memory::MEMORY_SCHEMA);
+        out.push('\n');
+
         out
     }
 }

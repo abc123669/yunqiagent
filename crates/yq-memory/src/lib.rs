@@ -126,6 +126,33 @@ impl Memories {
         Ok(row.0)
     }
 
+    /// 按 id 更新记忆正文（供 `memory` 工具做 replace）。
+    ///
+    /// 返回受影响行数：0 表示 id 不存在。
+    pub async fn update_content(&self, id: i64, content: &str) -> Result<u64, MemoryError> {
+        let res = sqlx::query(
+            "UPDATE memories SET content = $1, updated_at = now() WHERE id = $2",
+        )
+        .bind(content)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+
+        tracing::debug!("更新记忆 id={} 影响 {} 行", id, res.rows_affected());
+        Ok(res.rows_affected())
+    }
+
+    /// 按 id 删除记忆（供 `memory` 工具做 remove）。
+    pub async fn delete(&self, id: i64) -> Result<u64, MemoryError> {
+        let res = sqlx::query("DELETE FROM memories WHERE id = $1")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+
+        tracing::debug!("删除记忆 id={} 影响 {} 行", id, res.rows_affected());
+        Ok(res.rows_affected())
+    }
+
     /// 按 kind 过滤列出记忆（按更新时间倒序）。
     pub async fn list_by_kind(
         &self,

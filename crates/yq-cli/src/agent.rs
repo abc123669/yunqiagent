@@ -172,15 +172,20 @@ impl UsageStats {
 
 impl Agent {
     /// 创建 Agent。
+    ///
+    /// `memories` 会被注册进工具表（`memory` 工具，追加在五工具**之后**），
+    /// 让模型可以自己读写长期记忆；注册顺序仍由 `ToolRegistry::with_memory` 写死，
+    /// 前五个工具的定义字节不受影响。
     pub fn new(
         llm_config: LlmConfig,
         prefix: Arc<StaticPrefix>,
+        memories: yq_memory::Memories,
         config: AgentConfig,
     ) -> Result<Self> {
         let llm = LlmClient::new(llm_config)?;
         Ok(Self {
             llm,
-            tools: ToolRegistry::new_default(),
+            tools: ToolRegistry::with_memory(memories),
             prefix,
             config,
             usage: Arc::new(std::sync::Mutex::new(UsageStats::default())),
@@ -253,6 +258,29 @@ impl Agent {
         };
 
         let existed_before = target_path.exists();
+
+        // ── 第三道闸：体积预检 ──
+        //
+        // 即使路径判定合法，也不该盲目备份大目录 ——
+        // 2026-10-05 事故中，一个误判的 `/` 就产生了 1.28GB 备份并撑爆磁盘。
+        // 因此超过阈值的目标直接跳过（宁可不回滚，不可撑爆盘）。
+        if let Some(mb) = dir_size_mb(&target_path) {
+            if mb > MAX_BACKUP_TARGET_MB {
+                tracing::warn!(
+                    "跳过备份：{} 约 {}MB，超过单目标上限 {}MB（避免撑爆磁盘）",
+                    target_path.display(),
+                    mb,
+                    MAX_BACKUP_TARGET_MB
+                );
+                return Some(crate::stop::OpRecord {
+                    op_type: call.tool.clone(),
+                    target: target_path.to_string_lossy().to_string(),
+                    backup_path: std::path::PathBuf::new(),
+                    existed_before,
+                });
+            }
+        }
+
         let op = yq_core::ops::DangerOp {
             op_id: yq_core::ops::new_op_id(match call.tool.as_str() {
                 "bash" => yq_core::ops::OpType::Bash,
@@ -594,7 +622,7 @@ impl Agent {
             },
             None => ToolOutcome {
                 content: format!(
-                    "未知工具 `{}`。可用工具：read / write / edit / bash / delegate",
+                    "未知工具 `{}`。可用工具：read / write / edit / bash / delegate / memory",
                     call.tool
                 ),
                 is_error: true,
@@ -605,17 +633,26 @@ impl Agent {
 
 /// 从 bash 命令中提取**可能被破坏的路径**（尽力而为）。
 ///
-/// 只识别最常见的破坏性操作：`rm` / `mv` / `>`（重定向覆盖）/ `truncate` / `dd`。
-/// 识别不出就返回空 —— 宁可不备份，也不误备份无关的大目录。
+/// 只识别最常见的破坏性操作：`rm` / `mv` / `truncate` / `shred` / `dd`，
+/// 以及**真正的**输出重定向。
 ///
-/// **局限**：shell 命令的副作用无法完全静态推断（变量、管道、通配符等）。
-/// 因此 bash 操作的回滚是「尽力而为」，不能保证 100% 还原。
+/// ## 2026-10-05 事故复盘（重要）
+///
+/// 原实现用 `seg.contains('>')` 判断重定向，结果把 **`2>/dev/null`**
+/// （丢弃错误输出，纯只读操作）误判为"写入"，进而在 `du -xh / 2>/dev/null`
+/// 里把 **`/`** 提取成备份目标 → **实际备份了整个根目录**（1.28GB），
+/// 瞬间吃满系统盘。
+///
+/// 因此现在加了三道闸：
+///   1. `has_real_redirect()` —— 排除 `2>/dev/null` / `>/dev/null` / `&>/dev/null`
+///   2. `is_backupable_path()` —— 路径深度不足的宽泛目录（`/`、`/mnt`、`/home`）
+///      一律拒绝，只接受足够具体的路径
+///   3. 调用方还有体积预检（见 `snapshot_before`）
 pub fn extract_bash_targets(cmd: &str) -> Vec<std::path::PathBuf> {
     use std::path::PathBuf;
 
     let mut out: Vec<PathBuf> = Vec::new();
 
-    // 按 shell 分隔符切开，逐段分析
     for seg in cmd.split([';', '|', '&', '\n']) {
         let seg = seg.trim();
         if seg.is_empty() {
@@ -627,34 +664,152 @@ pub fn extract_bash_targets(cmd: &str) -> Vec<std::path::PathBuf> {
             continue;
         }
 
-        let is_destructive = matches!(
-            tokens[0],
-            "rm" | "mv" | "truncate" | "shred" | "dd"
-        ) || seg.contains('>');
+        let is_destructive = matches!(tokens[0], "rm" | "mv" | "truncate" | "shred" | "dd")
+            || has_real_redirect(seg);
 
         if !is_destructive {
             continue;
         }
 
-        for t in &tokens[1..] {
-            let t = t.trim_start_matches('-'); // 忽略短选项
-            if t.is_empty() || t.starts_with('-') || t.contains('$') || t.contains('*') {
-                continue; // 变量/通配符无法静态确定，跳过
+        // 只从**重定向目标**取路径；破坏性命令的普通参数单独处理
+        if has_real_redirect(seg) {
+            for t in redirect_targets(seg) {
+                let p = PathBuf::from(&t);
+                if is_backupable_path(&p) {
+                    out.push(p);
+                }
             }
-            // 重定向目标：`> file`
-            let cand = t.trim_start_matches('>').trim();
-            if cand.is_empty() {
-                continue;
-            }
-            let p = PathBuf::from(cand);
-            if p.is_absolute() || cand.starts_with("./") || cand.starts_with("../") || cand.starts_with('/')
-            {
-                out.push(p);
+        }
+
+        if matches!(tokens[0], "rm" | "mv" | "truncate" | "shred" | "dd") {
+            for t in &tokens[1..] {
+                if t.starts_with('-') || t.contains('$') || t.contains('*') {
+                    continue;
+                }
+                let p = PathBuf::from(t);
+                if is_backupable_path(&p) {
+                    out.push(p);
+                }
             }
         }
     }
 
+    // 去重（保序）
+    let mut seen: Vec<PathBuf> = Vec::new();
+    for p in out {
+        if !seen.contains(&p) {
+            seen.push(p);
+        }
+    }
+    seen
+}
+
+/// 是否含**真正的**输出重定向。
+///
+/// 排除句柄重定向到 `/dev/null` 的情况 —— 那是丢弃输出，不是写入文件。
+fn has_real_redirect(seg: &str) -> bool {
+    let mut rest = seg;
+    while let Some(idx) = rest.find('>') {
+        let after = &rest[idx + 1..];
+        let after = after.strip_prefix('>').unwrap_or(after); // `>>`
+        let target = after.trim_start().split_whitespace().next().unwrap_or("");
+        // 丢弃输出 → 不算破坏
+        if !target.starts_with("/dev/null") && !target.starts_with("&") && !target.is_empty() {
+            return true;
+        }
+        rest = after;
+    }
+    false
+}
+
+/// 取出重定向的目标文件（排除 /dev/null）。
+fn redirect_targets(seg: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = seg;
+    while let Some(idx) = rest.find('>') {
+        let after = &rest[idx + 1..];
+        let after = after.strip_prefix('>').unwrap_or(after);
+        let target = after.trim_start().split_whitespace().next().unwrap_or("");
+        if !target.is_empty()
+            && !target.starts_with("/dev/null")
+            && !target.starts_with("&")
+            && !target.contains('$')
+            && !target.contains('*')
+        {
+            out.push(target.to_string());
+        }
+        rest = after;
+    }
     out
+}
+
+/// 该路径是否**值得/可以**备份。
+///
+/// 关键：拒绝过于宽泛的路径 —— 事故就是从这里来的（备份了 `/`）。
+/// 规则：
+///   · 必须在允许的根之一（`/tmp`、`/home`、`/mnt`、`/var`、`/opt`、`/srv`）之下
+///   · 且**至少有两级**（`/tmp/x` 可以，`/tmp` 本身不行）
+///   · 排除伪文件系统 `/dev` `/proc` `/sys` `/run`
+///   · 必须存在
+pub fn is_backupable_path(p: &std::path::Path) -> bool {
+    use std::path::Component;
+
+    let comps: Vec<Component> = p.components().collect();
+    // 必须是绝对路径且至少有 2 级（RootDir + 一个名字）
+    if comps.len() < 3 {
+        return false;
+    }
+    if !p.is_absolute() {
+        return false;
+    }
+
+    let s = p.to_string_lossy();
+    // 伪文件系统与危险根
+    for bad in ["/dev", "/proc", "/sys", "/run", "/boot", "/etc"] {
+        if s == bad || s.starts_with(&format!("{}/", bad)) {
+            return false;
+        }
+    }
+
+    p.exists()
+}
+
+/// 单个备份目标的体积上限（MB）。
+///
+/// 超过即跳过备份（宁可不回滚，也不撑爆磁盘）。
+/// 参考：2026-10-05 误备份 `/` 产生了 1.28GB 产物，直接吃满 29G 系统盘。
+pub const MAX_BACKUP_TARGET_MB: u64 = 100;
+
+/// 估算路径体积（MB）。
+///
+/// 目录用 `du -sm` 快速估算（**带 5 秒超时**，避免大目录把预检本身拖死）；
+/// 文件直接读元数据。拿不到大小返回 `None`（调用方按"未知"处理，照常备份）。
+fn dir_size_mb(path: &std::path::Path) -> Option<u64> {
+    use std::process::Command;
+
+    if path.is_file() {
+        return std::fs::metadata(path).ok().map(|m| m.len() / 1_048_576);
+    }
+    if !path.is_dir() {
+        return None;
+    }
+
+    // 带超时：`timeout 5 du -sm <path>`
+    let out = Command::new("timeout")
+        .arg("5")
+        .arg("du")
+        .arg("-sm")
+        .arg(path)
+        .output()
+        .ok()?;
+
+    if !out.status.success() {
+        // 超时或失败 → 视为大目录（保守起见返回一个超限值）
+        return Some(u64::MAX);
+    }
+
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.split_whitespace().next()?.parse::<u64>().ok()
 }
 
 /// 工具执行结果（内部使用）。

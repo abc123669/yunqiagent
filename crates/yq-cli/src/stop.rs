@@ -467,9 +467,21 @@ mod tests {
 
     #[test]
     fn bash_target_extraction_finds_absolute_paths() {
-        let paths = crate::agent::extract_bash_targets("rm -rf /tmp/aaa /tmp/bbb");
-        assert!(paths.contains(&PathBuf::from("/tmp/aaa")));
-        assert!(paths.contains(&PathBuf::from("/tmp/bbb")));
+        // 新逻辑要求目标**真实存在**（不存在的文件没什么可备份的），
+        // 因此这里建真实文件。
+        let dir = std::env::temp_dir().join(format!("yq_rm_paths_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let a = dir.join("aaa");
+        let b = dir.join("bbb");
+        std::fs::write(&a, "x").unwrap();
+        std::fs::write(&b, "x").unwrap();
+
+        let cmd = format!("rm -rf {} {}", a.display(), b.display());
+        let paths = crate::agent::extract_bash_targets(&cmd);
+        assert!(paths.contains(&a), "应识别 {}，实得 {:?}", a.display(), paths);
+        assert!(paths.contains(&b), "应识别 {}，实得 {:?}", b.display(), paths);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -480,8 +492,15 @@ mod tests {
 
     #[test]
     fn bash_target_extraction_handles_redirect() {
-        let paths = crate::agent::extract_bash_targets("echo hi > /tmp/out.txt");
-        assert!(paths.contains(&PathBuf::from("/tmp/out.txt")));
+        // 同上：目标需真实存在
+        let f = std::env::temp_dir().join(format!("yq_redir_{}.txt", std::process::id()));
+        std::fs::write(&f, "x").unwrap();
+
+        let cmd = format!("echo hi > {}", f.display());
+        let paths = crate::agent::extract_bash_targets(&cmd);
+        assert!(paths.contains(&f), "应识别重定向目标，实得 {:?}", paths);
+
+        let _ = std::fs::remove_file(&f);
     }
 
     #[test]
@@ -489,5 +508,100 @@ mod tests {
         // 变量和通配符无法静态确定，不应返回
         assert!(crate::agent::extract_bash_targets("rm -rf $DIR").is_empty());
         assert!(crate::agent::extract_bash_targets("rm -rf /tmp/*").is_empty());
+    }
+
+    /// ⚠️ 事故回归：`2>/dev/null` 是**丢弃输出**，绝不能被当成"写入"。
+    ///
+    /// 2026-10-05：`du -xh --max-depth=1 / 2>/dev/null` 被误判为破坏性操作，
+    /// 把 `/` 提取成备份目标并真的备份了根目录（1.28GB），撑爆系统盘。
+    #[test]
+    fn dev_null_redirect_is_not_destructive() {
+        let paths = crate::agent::extract_bash_targets("du -xh --max-depth=1 / 2>/dev/null");
+        assert!(
+            paths.is_empty(),
+            "2>/dev/null 不应产生任何备份目标，实得 {:?}",
+            paths
+        );
+
+        // 常见变体也都要安全
+        for cmd in [
+            "ls -la / > /dev/null",
+            "df -h 2>/dev/null",
+            "du -sh /var &>/dev/null",
+            "find / -name x 2>/dev/null",
+        ] {
+            let p = crate::agent::extract_bash_targets(cmd);
+            assert!(p.is_empty(), "`{}` 不应触发备份，实得 {:?}", cmd, p);
+        }
+    }
+
+    /// ⚠️ 事故回归：宽泛目录一律拒绝备份。
+    #[test]
+    fn broad_directories_are_never_backupable() {
+        use std::path::Path;
+        for bad in ["/", "/mnt", "/home", "/var", "/usr"] {
+            assert!(
+                !crate::agent::is_backupable_path(Path::new(bad)),
+                "`{}` 不该被当作可备份目标",
+                bad
+            );
+        }
+    }
+
+    /// 伪文件系统与敏感目录也拒绝。
+    #[test]
+    fn pseudo_filesystems_are_not_backupable() {
+        use std::path::Path;
+        for bad in ["/dev/null", "/proc/self", "/sys/kernel", "/run/x", "/etc/passwd"] {
+            assert!(
+                !crate::agent::is_backupable_path(Path::new(bad)),
+                "`{}` 不该被当作可备份目标",
+                bad
+            );
+        }
+    }
+
+    /// 真正的重定向仍要能识别（不能因噎废食）。
+    #[test]
+    fn real_redirect_still_detected() {
+        let tmp = std::env::temp_dir().join("yq_redirect_probe.txt");
+        std::fs::write(&tmp, "x").unwrap();
+
+        let cmd = format!("echo hi > {}", tmp.display());
+        let paths = crate::agent::extract_bash_targets(&cmd);
+        assert!(
+            paths.iter().any(|p| p == &tmp),
+            "真重定向目标应被识别，实得 {:?}",
+            paths
+        );
+
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    /// `rm` 具体文件仍要能识别。
+    #[test]
+    fn rm_specific_file_still_detected() {
+        let tmp = std::env::temp_dir().join("yq_rm_probe.txt");
+        std::fs::write(&tmp, "x").unwrap();
+
+        let cmd = format!("rm -f {}", tmp.display());
+        let paths = crate::agent::extract_bash_targets(&cmd);
+        assert!(
+            paths.iter().any(|p| p == &tmp),
+            "rm 的具体文件应被识别，实得 {:?}",
+            paths
+        );
+
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    /// 体积上限常量合理（不能太大，否则又可能撑爆盘）。
+    #[test]
+    fn backup_size_cap_is_sane() {
+        assert!(
+            crate::agent::MAX_BACKUP_TARGET_MB <= 500,
+            "单目标备份上限不该超过 500MB"
+        );
+        assert!(crate::agent::MAX_BACKUP_TARGET_MB >= 10, "也不该小到没意义");
     }
 }

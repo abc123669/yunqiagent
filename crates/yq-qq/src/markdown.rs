@@ -54,13 +54,12 @@ pub fn markdown_to_plain(input: &str) -> String {
         i += 1;
     }
 
-    // 去掉结尾多余空行，但保留单个结尾换行
-    let trimmed = out.trim_end_matches('\n');
-    let mut result = trimmed.to_string();
-    if !result.is_empty() {
-        result.push('\n');
-    }
-    result
+    // 去掉结尾多余空行。
+    //
+    // **注意**：这里**不能**再补回换行 —— 消息是发给 QQ 的，
+    // 尾部换行会让每条消息凭空多一个空行（用户实测反馈）。
+    // 行间的结构性换行在循环里已经保留了。
+    out.trim_end_matches('\n').to_string()
 }
 
 /// 判断是否为表格行（以 `|` 开头且含至少两个 `|`）。
