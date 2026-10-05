@@ -1,0 +1,22 @@
+//! yq-qq —— QQ 业务层
+//!
+//! **解耦纪律**（SPEC 第十五节）：本 crate 依赖 `yq-onebot`（协议）与 `yq-core`（核心），
+//! 但 `yq-core` **绝不依赖本 crate** —— QQ 是接入方式之一，不是核心的一部分。
+//!
+//! 模块：
+//!   · `filter`  触发判定（群聊仅被 @ 或私聊触发）
+//!   · `router`  事件 → 会话路由（谁在哪个会话里说话）
+//!   · `format`  响应格式化（[心跳] 前缀、≤200 字分片）
+//!   · `session` 会话映射（群/私聊 → agent 会话 ID）
+
+pub mod filter;
+pub mod format;
+pub mod router;
+pub mod session;
+
+pub use filter::{TriggerDecision, TriggerPolicy};
+pub use format::{
+    format_heartbeat_message, format_reply, split_for_qq, QQ_MAX_MESSAGE_CHARS,
+};
+pub use router::{IncomingMessage, MessageKind, Router};
+pub use session::SessionMap;

@@ -1,0 +1,12 @@
+# ═══════════════════════════════════════════════════════════════
+#  .cargo/config.toml —— 构建目标与链接器配置
+# ═══════════════════════════════════════════════════════════════
+
+# musl 静态目标：使用 aarch64-linux-musl-gcc 作为链接器
+# （本机为 aarch64，target 与 host 同架构，直接本地编译即可）
+[target.aarch64-unknown-linux-musl]
+linker = "aarch64-linux-musl-gcc"
+
+# 树莓派本地构建时，为避免系统盘吃紧，
+# 建议通过环境变量 CARGO_TARGET_DIR 指定 U 盘上的目标目录，例如：
+#   export CARGO_TARGET_DIR=/mnt/kingston-data/yunqiagent-target

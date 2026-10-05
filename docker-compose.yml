@@ -1,0 +1,42 @@
+# ═══════════════════════════════════════════════════════════════
+#  yunqiagent 生产数据库 —— PostgreSQL 16 + pgvector
+#  目标环境：树莓派 4B / 4GB 内存（SPEC 第五节激进调优）
+#
+#  启动：  docker compose up -d
+#  停止：  docker compose down
+#  注意：  pgdata 建议放在系统盘（随机 IO 敏感），U 盘会拖慢检索
+# ═══════════════════════════════════════════════════════════════
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: yunqiagent-pg
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-yunqi}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?请设置 POSTGRES_PASSWORD 环境变量或 .env}
+      POSTGRES_DB: ${POSTGRES_DB:-yunqiagent}
+      # 树莓派内存预算：PostgreSQL 常驻 < 150MB
+      POSTGRES_INITDB_ARGS: "--encoding=UTF8 --locale=C"
+    ports:
+      - "5432:5432"
+    volumes:
+      - ./pgdata:/var/lib/postgresql/data
+    # SPEC 第五节：树莓派 4B 激进调优
+    command: >
+      postgres
+      -c shared_buffers=64MB
+      -c work_mem=2MB
+      -c maintenance_work_mem=32MB
+      -c max_connections=20
+      -c effective_cache_size=256MB
+      -c jit=off
+      -c max_parallel_workers=2
+      -c max_worker_processes=4
+      -c wal_buffers=4MB
+      -c checkpoint_timeout=30min
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U yunqi -d yunqiagent"]
+      interval: 30s
+      timeout: 5s
+      retries: 3

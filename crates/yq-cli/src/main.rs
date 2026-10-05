@@ -1,0 +1,748 @@
+//! yq-cli —— yunqiagent 主二进制
+//!
+//! 命令：
+//!   migrate                    运行数据库迁移
+//!   repl                       交互式 REPL（已接入真实 LLM）
+//!   tui                        全屏 TUI（ratatui 流式界面）
+//!   serve                      启动 QQ 服务（OneBot11 正向/反向 WS + 心跳）
+//!   mem add <kind> <content>   写入一条记忆
+//!   mem list [--kind <k>]      列出记忆
+//!
+//! 全局开关：
+//!   --debug-cache-prefix       输出固定区前缀 SHA256，验证 KV-cache 命中
+//!
+//! 运行示例：
+//!   DATABASE_URL=postgres://yunqi:***@127.0.0.1:5432/yunqiagent \
+//!     YQ_LLM_BASE_URL=http://127.0.0.1:3000/v1 YQ_LLM_API_KEY=sk-xxx \
+//!     cargo run -p yq-cli -- --debug-cache-prefix repl
+
+mod agent;
+mod config;
+
+use std::io::{self, BufRead, Write};
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand};
+use uuid::Uuid;
+use yq_core::message::Message;
+use yq_core::persona::Persona;
+use yq_core::prompt::{StaticPrefix, STATIC_RULES, SYSTEM_PROMPT};
+use yq_core::tools::ToolRegistry;
+use yq_memory::Memories;
+
+use crate::agent::{Agent, AgentConfig};
+use crate::config::AppConfig;
+
+/// 云栖 Agent —— 整合五家精华的 AI Agent
+#[derive(Parser, Debug)]
+#[command(name = "yunqiagent", version, about = "yunqiagent：整合五家精华的 AI Agent")]
+struct Cli {
+    /// 输出固定区前缀的 SHA256，便于验证 KV-cache 命中
+    #[arg(long, global = true)]
+    debug_cache_prefix: bool,
+
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand, Debug)]
+enum Command {
+    /// 运行数据库迁移
+    Migrate,
+
+    /// 启动交互式 REPL（真实 LLM）
+    Repl {
+        /// 指定会话 ID（默认随机生成）
+        #[arg(long)]
+        session: Option<String>,
+    },
+
+    /// 启动全屏 TUI（ratatui 流式界面）
+    Tui,
+
+    /// 启动 QQ 服务（OneBot11 + 心跳）
+    Serve {
+        /// 连接模式：forward（客户端连出）| reverse（服务端监听）；缺省读配置文件
+        #[arg(long)]
+        mode: Option<String>,
+        /// 端点：forward 为 ws://host:port；reverse 为 0.0.0.0:port；缺省读配置文件
+        #[arg(long)]
+        endpoint: Option<String>,
+        /// 心跳间隔（如 30m / 0m 禁用）；缺省读配置文件
+        #[arg(long)]
+        heartbeat: Option<String>,
+    },
+
+    /// 记忆相关操作
+    Mem {
+        #[command(subcommand)]
+        action: MemAction,
+    },
+
+    /// 配置管理（生成模板 / 查看当前配置）
+    Config {
+        /// 生成配置模板到 ~/.yunqiagent/config.toml（已存在则不覆盖）
+        #[arg(long)]
+        init: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum MemAction {
+    /// 写入一条记忆
+    Add {
+        /// 记忆类型：user / env / skill / session_summary / heartbeat
+        kind: String,
+        /// 记忆内容
+        content: String,
+        /// 重要度（0.0 ~ 1.0，默认 0.5）
+        #[arg(long, default_value_t = 0.5)]
+        importance: f32,
+        /// 作用域（默认全局）
+        #[arg(long)]
+        scope: Option<String>,
+    },
+    /// 列出记忆
+    List {
+        /// 仅列出指定类型
+        #[arg(long)]
+        kind: Option<String>,
+        /// 返回条数上限
+        #[arg(long, default_value_t = 20)]
+        limit: i64,
+    },
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .with_target(false)
+        .init();
+
+    // 尝试加载 .env（缺失不报错；主要用于 CI / 临时调试）
+    let _ = dotenvy::dotenv();
+
+    let cli = Cli::parse();
+
+    match cli.command {
+        Command::Migrate => cmd_migrate().await,
+        Command::Repl { session } => cmd_repl(session, cli.debug_cache_prefix).await,
+        Command::Tui => cmd_tui(cli.debug_cache_prefix).await,
+        Command::Serve {
+            mode,
+            endpoint,
+            heartbeat,
+        } => cmd_serve(mode, endpoint, heartbeat, cli.debug_cache_prefix).await,
+        Command::Mem { action } => cmd_mem(action).await,
+        Command::Config { init } => cmd_config(init),
+    }
+}
+
+/// `config --init`：生成配置模板（照 Hermes 章法，配置住家目录）。
+fn cmd_config(init: bool) -> Result<()> {
+    let path = AppConfig::default_path();
+
+    if !init {
+        // 不带 --init：只展示当前生效的配置（密钥遮蔽）
+        let cfg = AppConfig::load();
+        println!("配置文件: {}", path.display());
+        println!(
+            "  是否存在: {}",
+            if path.exists() { "是" } else { "否（使用环境变量回退）" }
+        );
+        println!("数据库: {}", mask_url(&cfg.database.url));
+        println!("LLM base_url: {}", cfg.llm.base_url);
+        println!("LLM model: {}", cfg.llm.model);
+        println!("LLM api_key: {}", mask_secret(&cfg.llm.api_key));
+        println!("QQ mode: {}  端点: {}", cfg.qq.mode, cfg.qq.endpoint);
+        println!("心跳: {}", cfg.qq.heartbeat);
+        return Ok(());
+    }
+
+    if path.exists() {
+        println!("⚠️ 配置文件已存在，未覆盖: {}", path.display());
+        println!("   如需重建，请先手动备份并删除。");
+        return Ok(());
+    }
+
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).context("无法创建 ~/.yunqiagent 目录")?;
+    }
+
+    let cfg = AppConfig::default();
+    let text = format!(
+        "# yunqiagent 配置（照 Hermes 章法：配置与代码分离）\n\
+         # 权限应为 600。密钥只住此文件，绝不进项目目录。\n\
+         # 生成后请把 [llm].api_key 填成你的 NewAPI 调用令牌。\n\n{}",
+        cfg.to_toml_string()
+    );
+
+    std::fs::write(&path, &text).context("写入配置失败")?;
+
+    // 收紧权限（Unix）
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+
+    println!("✅ 已生成配置模板: {}", path.display());
+    println!("   请编辑 [llm].api_key 后即可运行 repl / serve。");
+    Ok(())
+}
+
+/// 遮蔽连接串中的密码。
+fn mask_url(url: &str) -> String {
+    match (url.find("://"), url.rfind('@')) {
+        (Some(scheme_end), Some(at)) if at > scheme_end => {
+            let head = &url[..scheme_end + 3];
+            let tail = &url[at..];
+            format!("{}***{}", head, tail)
+        }
+        _ => url.to_string(),
+    }
+}
+
+/// 遮蔽密钥（只留前后各 4 字符）。
+fn mask_secret(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() <= 8 {
+        return "***".to_string();
+    }
+    let head: String = chars[..4].iter().collect();
+    let tail: String = chars[chars.len() - 4..].iter().collect();
+    format!("{}****{}", head, tail)
+}
+
+/// 构建固定区前缀（供 debug 输出与 TUI 状态栏使用）。
+fn build_static_prefix() -> Arc<StaticPrefix> {
+    let registry = ToolRegistry::new_default();
+    let tools_prefix = registry.render_for_prefix();
+    let persona = load_persona();
+    Arc::new(StaticPrefix::build(
+        SYSTEM_PROMPT,
+        &tools_prefix,
+        &persona,
+        STATIC_RULES,
+    ))
+}
+
+/// 加载 persona：优先 `~/.yunqiagent/persona.toml`，缺失则用默认。
+fn load_persona() -> Persona {
+    let path = dirs_persona_path();
+    match std::fs::read_to_string(&path) {
+        Ok(text) => toml::from_str(&text).unwrap_or_else(|e| {
+            tracing::warn!("persona 解析失败（{}），使用默认 persona", e);
+            Persona::default()
+        }),
+        Err(_) => Persona::default(),
+    }
+}
+
+/// persona 文件路径：`~/.yunqiagent/persona.toml`。
+fn dirs_persona_path() -> String {
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    format!("{}/.yunqiagent/persona.toml", home)
+}
+
+/// `~/.yunqiagent` 目录路径。
+fn yq_home() -> String {
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    format!("{}/.yunqiagent", home)
+}
+
+/// 若开启 --debug-cache-prefix，打印前缀诊断信息。
+fn print_cache_prefix(prefix: &StaticPrefix) {
+    println!("[cache-prefix] 固定区字节长度: {}", prefix.len());
+    println!("[cache-prefix] SHA256={}", prefix.sha256());
+}
+
+/// 建立连接池（配置来自 ~/.yunqiagent/config.toml，回退环境变量）。
+async fn pool() -> Result<sqlx::PgPool> {
+    let cfg = AppConfig::load();
+    let pool = yq_db::connect(&cfg.database.url)
+        .await
+        .context("无法连接数据库，请检查 ~/.yunqiagent/config.toml 的 [database].url")?;
+    Ok(pool)
+}
+
+/// 构造 Agent（LLM 配置来自 ~/.yunqiagent/config.toml）。
+fn build_agent(prefix: Arc<StaticPrefix>) -> Result<Agent> {
+    let cfg = AppConfig::load();
+    // 启动即校验：密钥缺失/为空时给出可操作的报错，而不是等到第一次对话才失败
+    cfg.validate()?;
+    Agent::new(cfg.llm, prefix, AgentConfig::default())
+}
+
+/// `migrate`：执行迁移。
+async fn cmd_migrate() -> Result<()> {
+    let pool = pool().await?;
+    yq_db::run_migrations(&pool).await?;
+    println!("✅ 数据库迁移完成");
+    Ok(())
+}
+
+/// `mem add` / `mem list`。
+async fn cmd_mem(action: MemAction) -> Result<()> {
+    let pool = pool().await?;
+    let memories = Memories::new(pool);
+
+    match action {
+        MemAction::Add {
+            kind,
+            content,
+            importance,
+            scope,
+        } => {
+            let kind = Memories::parse_kind(&kind)?;
+            let id = memories
+                .insert(kind, scope.as_deref(), &content, importance)
+                .await?;
+            println!("✅ 已写入记忆 id={} kind={} content={}", id, kind, content);
+        }
+        MemAction::List { kind, limit } => {
+            let rows = match kind {
+                Some(k) => memories.list_by_kind(Memories::parse_kind(&k)?, limit).await?,
+                None => memories.list_all(limit).await?,
+            };
+            if rows.is_empty() {
+                println!("（暂无记忆）");
+            } else {
+                println!("共 {} 条：", rows.len());
+                for m in rows {
+                    let scope = m.scope.unwrap_or_else(|| "全局".to_string());
+                    println!(
+                        "  [{}] id={} 重要度={:.2} 作用域={} | {}",
+                        m.kind, m.id, m.importance, scope, m.content
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `tui`：启动全屏 TUI。
+async fn cmd_tui(debug_cache_prefix: bool) -> Result<()> {
+    let prefix = build_static_prefix();
+    if debug_cache_prefix {
+        print_cache_prefix(&prefix);
+    }
+    let sha = prefix.sha256().to_string();
+    yq_tui::run_tui(sha).await
+}
+
+/// `repl`：交互循环（接入真实 LLM + 记忆注入闭环）。
+async fn cmd_repl(session: Option<String>, debug_cache_prefix: bool) -> Result<()> {
+    let prefix = build_static_prefix();
+    if debug_cache_prefix {
+        print_cache_prefix(&prefix);
+    }
+
+    let agent = build_agent(prefix.clone())?;
+    let app_cfg = AppConfig::load();
+    let llm_cfg = app_cfg.llm.clone();
+
+    let pool = pool().await?;
+    let memories = Memories::new(pool.clone());
+
+    let session_id = match session {
+        Some(s) => Uuid::parse_str(&s).context("session 参数不是合法 UUID")?,
+        None => Uuid::new_v4(),
+    };
+
+    println!("═══════════════════════════════════════════");
+    println!("  yunqiagent REPL");
+    println!("  会话 ID: {}", session_id);
+    println!("  模型: {} @ {}", llm_cfg.model, llm_cfg.base_url);
+    println!("  输入内容开始对话；输入 exit / quit 或 Ctrl-D 退出");
+    println!("═══════════════════════════════════════════");
+
+    let stdin = io::stdin();
+    let mut lines = stdin.lock().lines();
+    // 本会话的历史（滚动窗口由 Agent 内部管理）
+    let mut history: Vec<Message> = Vec::new();
+
+    loop {
+        print!("> ");
+        io::stdout().flush().ok();
+
+        let line = match lines.next() {
+            Some(Ok(l)) => l,
+            Some(Err(e)) => {
+                eprintln!("读取输入出错: {e}");
+                break;
+            }
+            None => {
+                println!("\n（输入结束，退出）");
+                break;
+            }
+        };
+
+        let input = line.trim();
+        if input.is_empty() {
+            continue;
+        }
+        if input == "exit" || input == "quit" {
+            println!("👋 再见，大导演！");
+            break;
+        }
+
+        // 1) 写入用户消息（原始会话归档）
+        if let Err(e) = sqlx::query(
+            "INSERT INTO sessions (session_id, role, content) VALUES ($1, 'user', $2)",
+        )
+        .bind(session_id)
+        .bind(input)
+        .execute(&pool)
+        .await
+        {
+            tracing::warn!("写入用户消息失败: {}", e);
+        }
+
+        // 2) 检索相关记忆（阶段一为基础实现：按重要度取最近若干条）
+        let injected: Vec<String> = match memories.list_all(agent_config_memory_limit()).await {
+            Ok(rows) => rows
+                .into_iter()
+                .map(|m| format!("[{}] {}", m.kind, m.content))
+                .collect(),
+            Err(e) => {
+                tracing::warn!("记忆检索失败（已跳过注入）: {}", e);
+                Vec::new()
+            }
+        };
+
+        // 3) 调用 Agent（流式回调直接打印）
+        print!("🤖 ");
+        io::stdout().flush().ok();
+
+        let reply = match agent
+            .respond(&history, &injected, input, |delta| {
+                print!("{}", delta);
+                io::stdout().flush().ok();
+            })
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                println!("\n（调用模型失败: {}）", e);
+                continue;
+            }
+        };
+        println!();
+
+        if debug_cache_prefix {
+            println!(
+                "   [cache] prefix={} 工具调用={} 次",
+                &reply.prefix_sha256[..8.min(reply.prefix_sha256.len())],
+                reply.tool_invocations
+            );
+        }
+
+        // 4) 写入助手消息
+        if let Err(e) = sqlx::query(
+            "INSERT INTO sessions (session_id, role, content) VALUES ($1, 'assistant', $2)",
+        )
+        .bind(session_id)
+        .bind(&reply.text)
+        .execute(&pool)
+        .await
+        {
+            tracing::warn!("写入助手消息失败: {}", e);
+        }
+
+        // 5) 维护本地历史窗口
+        history.push(Message::user(input));
+        history.push(Message::assistant(reply.text.clone()));
+    }
+
+    Ok(())
+}
+
+/// REPL 记忆注入条数上限。
+fn agent_config_memory_limit() -> i64 {
+    AgentConfig::default().memory_limit
+}
+
+/// `serve`：启动 QQ 服务（OneBot11 + 非阻塞心跳）。
+///
+/// 参数缺省时从 `~/.yunqiagent/config.toml` 的 `[qq]` 段读取，
+/// 命令行参数仅作临时覆盖。
+async fn cmd_serve(
+    mode: Option<String>,
+    endpoint: Option<String>,
+    heartbeat: Option<String>,
+    debug_cache_prefix: bool,
+) -> Result<()> {
+    use yq_onebot::ws::{connect, Mode};
+    use yq_qq::{Router, SessionMap, TriggerPolicy};
+
+    let app_cfg = AppConfig::load();
+
+    // 命令行参数覆盖配置文件的 [qq] 段
+    let mode_str = mode.unwrap_or_else(|| app_cfg.qq.mode.clone());
+    let endpoint = endpoint.unwrap_or_else(|| app_cfg.qq.endpoint.clone());
+    let heartbeat = heartbeat.unwrap_or_else(|| app_cfg.qq.heartbeat.clone());
+
+    let prefix = build_static_prefix();
+    if debug_cache_prefix {
+        print_cache_prefix(&prefix);
+    }
+
+    let agent = build_agent(prefix.clone())?;
+    let llm_cfg = app_cfg.llm.clone();
+
+    let pool = pool().await?;
+    let memories = Memories::new(pool.clone());
+
+    // 会话映射（群/私聊 → agent 会话 UUID）
+    let mut session_map = SessionMap::open(format!("{}/sessions.json", yq_home()));
+
+    // 每个会话的历史（内存态；重启后靠 sessions 表回溯）
+    let mut histories: std::collections::BTreeMap<String, Vec<Message>> =
+        std::collections::BTreeMap::new();
+
+    let mode = match mode_str.as_str() {
+        "forward" => Mode::Forward,
+        "reverse" => Mode::Reverse,
+        other => anyhow::bail!("未知模式 `{}`（应为 forward 或 reverse）", other),
+    };
+
+    let conn = connect(mode, &endpoint).await?;
+    let mut events = conn.events;
+    let actions = conn.actions.clone();
+
+    println!("═══════════════════════════════════════════");
+    println!("  yunqiagent QQ 服务");
+    println!("  模式: {:?}  端点: {}", mode, endpoint);
+    println!("  模型: {} @ {}", llm_cfg.model, llm_cfg.base_url);
+    println!("  心跳间隔: {}", heartbeat);
+    println!("═══════════════════════════════════════════");
+
+    // ── 非阻塞心跳：独立 task，结果经 mpsc 投递 ──
+    let mut hb_config = yq_heartbeat::HeartbeatConfig::default();
+    hb_config.every = parse_interval(&heartbeat);
+    let mut heartbeat_handle = yq_heartbeat::spawn(hb_config);
+
+    let policy = TriggerPolicy::default();
+    let mut self_id: i64 = 0;
+
+    loop {
+        // 1) 非阻塞取心跳产出（绝不 await，绝不阻塞消息处理）
+        while let Some(tick) = heartbeat_handle.try_recv() {
+            if tick.should_deliver {
+                if let Some(msg) = &tick.message {
+                    let parts = yq_qq::format_heartbeat_message(msg);
+                    for part in parts {
+                        // 心跳默认发往最近活跃的群；无群则仅落盘
+                        match last_group_id(&events_group_cache()) {
+                            Some(gid) => {
+                                let _ = actions
+                                    .send(yq_onebot::Action::send_group_msg(gid, part))
+                                    .await;
+                            }
+                            None => {}
+                        }
+                    }
+                }
+                // 归档（target=both 时也走这里）
+                let now = chrono::Local::now();
+                let hb_dir = std::path::PathBuf::from(format!("{}/heartbeat", yq_home()));
+                if let Some(msg) = &tick.message {
+                    let _ = yq_heartbeat::archive_to_local(&hb_dir, &now, msg).await;
+                }
+            }
+            tracing::info!(
+                "心跳: status={:?} deliver={}",
+                tick.status,
+                tick.should_deliver
+            );
+        }
+
+        // 2) 等事件（带超时，保证心跳队列被及时消费）
+        let event = match tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            events.recv(),
+        )
+        .await
+        {
+            Ok(Some(ev)) => ev,
+            Ok(None) => break, // 连接关闭
+            Err(_) => continue, // 超时：回到循环顶部消费心跳
+        };
+
+        if let Some(id) = event.self_id {
+            self_id = id;
+        }
+
+        // 3) 触发判定
+        let decision = policy.decide(&event, self_id);
+        let kind = match decision {
+            yq_qq::TriggerDecision::Respond { kind } => kind,
+            yq_qq::TriggerDecision::Ignore { reason } => {
+                tracing::debug!("忽略消息: {}", reason);
+                continue;
+            }
+        };
+
+        let kind: yq_qq::MessageKind = kind.into();
+        let Some(msg) = Router::build(&event, kind) else {
+            continue;
+        };
+        if Router::is_empty_text(&msg) {
+            continue;
+        }
+
+        // 4) 会话路由
+        let key = msg.session_key();
+        let session_id = session_map.get_or_create(&key);
+
+        // 5) 检索记忆注入
+        let injected: Vec<String> = match memories.list_all(agent_config_memory_limit()).await {
+            Ok(rows) => rows
+                .into_iter()
+                .map(|m| format!("[{}] {}", m.kind, m.content))
+                .collect(),
+            Err(e) => {
+                tracing::warn!("记忆检索失败（已跳过注入）: {}", e);
+                Vec::new()
+            }
+        };
+
+        // 6) 取该会话历史
+        let history = histories.get(&key).cloned().unwrap_or_default();
+
+        // 7) 调 Agent
+        let reply = match agent.respond(&history, &injected, &msg.text, |_| {}).await {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::error!("Agent 调用失败: {}", e);
+                let _ = actions
+                    .send(yq_onebot::Action::send_group_msg(
+                        msg.group_id.unwrap_or(0),
+                        format!("（出错了：{}）", e),
+                    ))
+                    .await;
+                continue;
+            }
+        };
+
+        // 8) 归档会话消息
+        let _ = sqlx::query(
+            "INSERT INTO sessions (session_id, role, content) VALUES ($1, 'user', $2)",
+        )
+        .bind(session_id)
+        .bind(&msg.text)
+        .execute(&pool)
+        .await;
+        let _ = sqlx::query(
+            "INSERT INTO sessions (session_id, role, content) VALUES ($1, 'assistant', $2)",
+        )
+        .bind(session_id)
+        .bind(&reply.text)
+        .execute(&pool)
+        .await;
+
+        // 9) 更新历史窗口
+        let entry = histories.entry(key.clone()).or_default();
+        entry.push(Message::user(msg.text.clone()));
+        entry.push(Message::assistant(reply.text.clone()));
+        let window = AgentConfig::default().history_window;
+        if entry.len() > window {
+            let cut = entry.len() - window;
+            entry.drain(..cut);
+        }
+
+        // 10) 分片发送
+        let parts = yq_qq::format_reply(&reply.text);
+        for part in parts {
+            let action = match msg.kind {
+                yq_qq::MessageKind::Group => {
+                    yq_onebot::Action::send_group_msg(msg.group_id.unwrap_or(0), part)
+                }
+                yq_qq::MessageKind::Private => {
+                    yq_onebot::Action::send_private_msg(msg.user_id, part)
+                }
+            };
+            if let Err(e) = actions.send(action).await {
+                tracing::warn!("发送消息失败: {}", e);
+                break;
+            }
+        }
+
+        tracing::info!("已回复 [{}] 会话 {}", msg.user_id, key);
+    }
+
+    Ok(())
+}
+
+/// 最近活跃群号缓存（心跳投递目标）。
+fn events_group_cache() -> Option<i64> {
+    // 简化实现：由环境变量指定心跳目标群
+    std::env::var("YQ_HEARTBEAT_GROUP")
+        .ok()
+        .and_then(|s| s.trim().parse::<i64>().ok())
+}
+
+/// 从缓存的群号中取目标。
+fn last_group_id(cache: &Option<i64>) -> Option<i64> {
+    *cache
+}
+
+/// 解析间隔字符串：`30m` / `2h` / `45s` / `0m`（禁用）。
+fn parse_interval(s: &str) -> Option<std::time::Duration> {
+    let s = s.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let (num, unit) = s.split_at(s.len().saturating_sub(1));
+    let n: u64 = num.trim().parse().ok()?;
+    if n == 0 {
+        return None; // 0 表示禁用
+    }
+    match unit {
+        "s" => Some(std::time::Duration::from_secs(n)),
+        "m" => Some(std::time::Duration::from_secs(n * 60)),
+        "h" => Some(std::time::Duration::from_secs(n * 3600)),
+        _ => {
+            // 纯数字按秒
+            let n: u64 = s.parse().ok()?;
+            if n == 0 {
+                None
+            } else {
+                Some(std::time::Duration::from_secs(n))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_interval_minutes() {
+        assert_eq!(parse_interval("30m"), Some(std::time::Duration::from_secs(1800)));
+    }
+
+    #[test]
+    fn parse_interval_hours() {
+        assert_eq!(parse_interval("2h"), Some(std::time::Duration::from_secs(7200)));
+    }
+
+    #[test]
+    fn parse_interval_zero_disables() {
+        assert_eq!(parse_interval("0m"), None);
+    }
+
+    #[test]
+    fn parse_interval_seconds_fallback() {
+        assert_eq!(parse_interval("45s"), Some(std::time::Duration::from_secs(45)));
+        assert_eq!(parse_interval("12"), Some(std::time::Duration::from_secs(12)));
+    }
+}

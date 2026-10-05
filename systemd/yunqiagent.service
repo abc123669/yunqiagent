@@ -1,0 +1,60 @@
+# ═══════════════════════════════════════════════════════════════
+#  yunqiagent systemd 服务单元（QQ 服务模式）
+#
+#  安装：
+#    sudo cp systemd/yunqiagent.service /etc/systemd/system/
+#    sudo systemctl daemon-reload
+#    sudo systemctl enable --now yunqiagent
+#
+#  查看日志：
+#    journalctl -u yunqiagent -f
+#
+#  配置：~/.yunqiagent/config.toml（密钥住此文件，权限 600）
+#  内存上限 MemoryMax=150M 对应 SPEC 第十七节性能目标
+# ═══════════════════════════════════════════════════════════════
+
+[Unit]
+Description=yunqiagent —— 云栖 AI Agent（QQ 服务）
+Documentation=https://git.lt123.cloud/yunqi-dev/yunqiagent
+After=network-online.target docker.service
+Wants=network-online.target
+# 数据库由 docker 容器承载
+Requires=docker.service
+
+[Service]
+Type=simple
+User=yq
+Group=yq
+WorkingDirectory=/home/yq
+
+# 配置与密钥从 ~/.yunqiagent/config.toml 读取（不由 unit 携带明文）
+Environment=RUST_LOG=info
+# 内网网关（192.168.0.99:3020）直连，绕过代理
+Environment=NO_PROXY=192.168.0.99,127.0.0.1,localhost
+Environment=no_proxy=192.168.0.99,127.0.0.1,localhost
+
+ExecStart=/usr/local/bin/yunqiagent serve
+
+# 崩溃自动重启
+Restart=on-failure
+RestartSec=5s
+
+# ── 内存约束（树莓派 4B / 4GB，剩约 1GB）──
+MemoryHigh=120M
+MemoryMax=150M
+MemoryAccounting=true
+
+# ── 安全加固 ──
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+# 唯一可写路径：配置、会话映射、心跳归档、备份
+ReadWritePaths=/home/yq/.yunqiagent
+
+# ── 日志 ──
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
