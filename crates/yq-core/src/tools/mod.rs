@@ -20,6 +20,42 @@ use serde_json::Value;
 
 use crate::error::ToolError;
 
+/// 展开路径开头的 `~` 为用户家目录。
+///
+/// ## 为什么需要（2026-10-05 实测）
+///
+/// 模型很自然地会写 `~/wordfreq/main.py` 这样的路径，但 `std::path::PathBuf`
+/// **不会**展开 `~` —— 结果是创建一个**名为 `~` 的字面量目录**，
+/// 文件写到 `./~/wordfreq/main.py`，模型随后发现"文件找不到"，
+/// 白费一轮去排查。
+///
+/// 实测对照评测中，我们这边的 agent 自己发现了这个问题并改用绝对路径绕开，
+/// 但工具层本就该处理它 —— 让模型不必操心这种 shell 惯例。
+///
+/// 规则：
+///   · `~`      → `$HOME`
+///   · `~/x/y`  → `$HOME/x/y`
+///   · 其它      → 原样返回
+///   · `$HOME` 取不到时原样返回（不猜）
+pub fn expand_tilde(path: &str) -> std::path::PathBuf {
+    use std::path::PathBuf;
+
+    let trimmed = path.trim();
+    if trimmed == "~" || trimmed.starts_with("~/") {
+        if let Some(home) = std::env::var_os("HOME") {
+            let rest = trimmed.trim_start_matches('~').trim_start_matches('/');
+            let mut p = PathBuf::from(home);
+            if !rest.is_empty() {
+                for part in rest.split('/').filter(|s| !s.is_empty()) {
+                    p.push(part);
+                }
+            }
+            return p;
+        }
+    }
+    PathBuf::from(trimmed)
+}
+
 /// 工具定义的元数据。
 ///
 /// 所有字段均为编译期常量，天然保证固定区字节级稳定。
@@ -167,5 +203,67 @@ impl ToolRegistry {
         out.push('\n');
 
         out
+    }
+}
+#[cfg(test)]
+mod tilde_tests {
+    use super::*;
+
+    /// 取当前 HOME（测试环境必有）。
+    fn home() -> std::path::PathBuf {
+        std::path::PathBuf::from(std::env::var("HOME").expect("测试环境应有 HOME"))
+    }
+
+    #[test]
+    fn expands_bare_tilde() {
+        assert_eq!(expand_tilde("~"), home());
+    }
+
+    #[test]
+    fn expands_tilde_with_path() {
+        assert_eq!(expand_tilde("~/wordfreq/main.py"), home().join("wordfreq/main.py"));
+    }
+
+    #[test]
+    fn handles_nested_and_redundant_slashes() {
+        assert_eq!(expand_tilde("~/a/b/c.txt"), home().join("a/b/c.txt"));
+        // 多余斜杠应被规整
+        assert_eq!(expand_tilde("~//a//b"), home().join("a/b"));
+    }
+
+    #[test]
+    fn leaves_absolute_paths_alone() {
+        assert_eq!(expand_tilde("/tmp/x.txt"), std::path::PathBuf::from("/tmp/x.txt"));
+        assert_eq!(expand_tilde("/home/yq/x"), std::path::PathBuf::from("/home/yq/x"));
+    }
+
+    #[test]
+    fn leaves_relative_paths_alone() {
+        assert_eq!(
+            expand_tilde("wordfreq/main.py"),
+            std::path::PathBuf::from("wordfreq/main.py")
+        );
+        assert_eq!(expand_tilde("./x"), std::path::PathBuf::from("./x"));
+    }
+
+    #[test]
+    fn does_not_expand_tilde_in_the_middle() {
+        // 只展开**开头**的 ~
+        assert_eq!(
+            expand_tilde("/tmp/~weird"),
+            std::path::PathBuf::from("/tmp/~weird")
+        );
+        assert_eq!(expand_tilde("a~b"), std::path::PathBuf::from("a~b"));
+    }
+
+    #[test]
+    fn other_users_tilde_is_left_alone() {
+        // ~someone 是别的用户的家目录，不猜
+        assert_eq!(expand_tilde("~other/x"), std::path::PathBuf::from("~other/x"));
+    }
+
+    #[test]
+    fn trims_surrounding_whitespace() {
+        assert_eq!(expand_tilde("  ~/x.txt  "), home().join("x.txt"));
     }
 }

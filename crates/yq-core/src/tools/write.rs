@@ -23,10 +23,16 @@ impl Tool for WriteTool {
     }
 
     async fn execute(&self, args: Value) -> Result<String, ToolError> {
-        let path = args
+        let raw_path = args
             .get("path")
             .and_then(|v| v.as_str())
             .ok_or(ToolError::MissingArgument("path"))?;
+
+        // 展开开头的 `~`（模型很自然会写 ~/xxx，PathBuf 不认）
+        let path_buf = super::expand_tilde(raw_path);
+        let path = path_buf.to_str().ok_or_else(|| {
+            ToolError::InvalidArguments("路径包含非 UTF-8 字符".to_string())
+        })?;
         let content = args
             .get("content")
             .and_then(|v| v.as_str())
