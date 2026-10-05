@@ -19,9 +19,10 @@
 | 三 | yq-heartbeat + yq-onebot + yq-qq + 备份队列 | ✅ |
 | 四 | yq-plugin（双轨）+ yq-llm（真实模型）+ RRF 混合检索 | ✅ |
 | 五 | 可观测性 + 性能调优 | 待做 |
+| 追加 | **yq-qqofficial**（QQ 开放平台官方机器人接入） | ✅ |
 
-**当前状态：可运行、可上线。** 全 workspace 编译通过，77 个单元/集成测试全绿，
-REPL 与工具调用已接真实模型端到端验证。
+**当前状态：可运行、可上线。** 全 workspace 编译通过，**131 个测试全绿**，
+REPL 与工具调用已接真实模型端到端验证；官方 QQ 机器人链路已用真实腾讯 API 验证。
 
 ## 环境要求
 
@@ -46,10 +47,11 @@ yunqiagent/
 │   ├── yq-llm/                # 模型层：OpenAI 兼容 + 流式 SSE + KV-cache 友好组装
 │   ├── yq-heartbeat/          # 非阻塞心跳调度
 │   ├── yq-onebot/             # OneBot11 协议层（正向 + 反向 WS）
+│   ├── yq-qqofficial/         # QQ 开放平台官方机器人（Access Token + WS 网关 + REST）
 │   ├── yq-qq/                 # QQ 业务层（触发判定 / 路由 / 分片）
 │   ├── yq-plugin/             # 插件宿主（WASM feature + 外部进程轨）
 │   ├── yq-tui/                # ratatui 全屏界面
-│   └── yq-cli/                # 主二进制（migrate/repl/tui/serve/mem/config）
+│   └── yq-cli/                # 主二进制（migrate/repl/tui/serve/serve-official/mem/config）
 └── .env.example
 ```
 
@@ -88,7 +90,9 @@ yunqiagent migrate           # 数据库迁移
 yunqiagent repl              # 交互式对话（真实模型）
 yunqiagent tui               # 全屏 TUI
 yunqiagent serve             # QQ 服务（OneBot11 + 心跳）
+yunqiagent serve-official    # QQ 官方机器人服务
 yunqiagent mem list          # 记忆列表
+yunqiagent config            # 查看生效配置（密钥遮蔽）
 ```
 
 **KV-cache 诊断**：
@@ -179,6 +183,39 @@ messages[1..] = 动态区（记忆 / 历史 / 当前消息）  ← 随便变，�
 ```bash
 cargo build -p yq-plugin --features wasm
 ```
+
+### QQ 接入：两条并列路径
+
+| | OneBot11（`yq-onebot`） | **官方平台**（`yq-qqofficial`） |
+|---|---|---|
+| 对端 | 第三方客户端（NapCat 等） | 腾讯官方服务端 |
+| 需要 QQ 客户端 | 是 | **否** |
+| 鉴权 | Token / 无 | Access Token（2h，自动续期） |
+| 启动命令 | `yunqiagent serve` | `yunqiagent serve-official` |
+
+**官方机器人用法**：
+
+```toml
+# ~/.yunqiagent/config.toml
+[qq_official]
+app_id = "你的AppID"
+client_secret = "你的ClientSecret"   # 不是已废弃的 Token
+sandbox = false
+```
+
+```bash
+yunqiagent serve-official --probe   # 只验连通性：token + 身份 + 网关地址
+yunqiagent serve-official           # 正式服务
+```
+
+实现要点（踩坑换来的）：
+
+- **Token 必须是 `QQBot {access_token}`** —— 不是 `Bearer`，也不是已废弃的 `Bot {appid}.{token}`
+- **群聊 intent 是 `1 << 25`**（=`33554432`），不是频道用的那些位
+- **`group_openid` 不是 QQ 群号** —— 只能从消息事件里拿，无法用群号反查
+- **关闭码 4009 必须重新 Identify**，不能 Resume（会话已失效）
+- **@ 判定用 `mentions[].bot`**，不要用 `<@` 字符串匹配（@ 普通用户也会产生 `<@xxx>`）
+- ⚠️ **同一 AppID 只能有一个 WebSocket 连接** —— 与 Hermes 网关共用同一 bot 会互相抢事件
 
 ### 记忆系统
 
