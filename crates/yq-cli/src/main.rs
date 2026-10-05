@@ -17,6 +17,7 @@
 //!     cargo run -p yq-cli -- --debug-cache-prefix repl
 
 mod agent;
+mod stop;
 mod config;
 
 use std::io::{self, BufRead, Write};
@@ -433,10 +434,12 @@ async fn cmd_repl(session: Option<String>, debug_cache_prefix: bool) -> Result<(
             .respond(&history, &injected, input, |delta| {
                 print!("{}", delta);
                 io::stdout().flush().ok();
-            }, |tool, args, ok| {
-                // REPL 里直接打印工具调用提示（同一终端，不会刷屏）
-                println!("\n   {}", crate::agent::format_tool_notice(tool, args, ok));
-            })
+            }, |progress| {
+                // REPL：把每轮进度直接打印（同一终端，不会刷屏）
+                if let Some(text) = progress.render(true) {
+                    println!("\n   {}", text.replace('\n', "\n   "));
+                }
+            }, crate::stop::StopSignal::new())
             .await
         {
             Ok(r) => r,
@@ -630,9 +633,11 @@ async fn cmd_serve(
 
         // 7) 调 Agent
         let reply = match agent
-            .respond(&history, &injected, &msg.text, |_| {}, |tool, args, ok| {
-                tracing::info!("工具调用: {}", crate::agent::format_tool_notice(tool, args, ok));
-            })
+            .respond(&history, &injected, &msg.text, |_| {}, |progress| {
+                if let Some(text) = progress.render(false) {
+                    tracing::info!("进度: {}", text.replace('\n', " | "));
+                }
+            }, crate::stop::StopSignal::new())
             .await
         {
             Ok(r) => r,
@@ -769,14 +774,35 @@ async fn cmd_serve_official(probe: bool) -> Result<()> {
     let pool = pool().await?;
     let memories = Memories::new(pool.clone());
 
-    let mut sessions = yq_qq::SessionMap::open(format!("{}/official_sessions.json", yq_home()));
-    let mut histories: std::collections::BTreeMap<String, Vec<Message>> =
-        std::collections::BTreeMap::new();
+    // ── 共享状态（支持并发处理 + 中断）──
+    //
+    // 每条消息在独立 task 中处理，因此会话状态必须共享加锁；
+    // 同时为每个会话维护一个「停止标志」，供 `/stop` 设置。
+    let sessions = Arc::new(tokio::sync::Mutex::new(yq_qq::SessionMap::open(format!(
+        "{}/official_sessions.json",
+        yq_home()
+    ))));
+    let histories: Arc<tokio::sync::Mutex<std::collections::BTreeMap<String, Vec<Message>>>> =
+        Arc::new(tokio::sync::Mutex::new(std::collections::BTreeMap::new()));
+    let stop_flags: Arc<
+        tokio::sync::Mutex<std::collections::HashMap<String, crate::stop::StopSignal>>,
+    > = Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
+
+    // 详细模式开关（/verbose 控制）：开启后连思维链一起汇报
+    let official_verbose = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+    // msg_seq 计数器：QQ 官方 API 靠它区分「同一条消息的多次被动回复」，
+    // 用固定值会被判定为重复并丢弃（实测 code=40054005）。
+    // 用全局递增计数器，范围 1..=10000（官方限制）。
+    let msg_seq_counter = Arc::new(std::sync::atomic::AtomicU32::new(1));
 
     println!("连接官方网关...（Ctrl-C 退出）");
     let mut events = gateway::connect(&official_cfg).await?;
     println!("✅ 已连接，等待事件（模型: {}）", agent.model());
-    println!("   可用命令：/new /model /usage /compress /help");
+    println!("   可用命令：/new /model /usage /compress /verbose /stop /help");
+
+    // Agent 包成 Arc 以便跨 task 共享
+    let agent = Arc::new(agent);
 
     while let Some(ev) = events.recv().await {
         let Some(msg) = adapter::official_to_incoming(ev.event_type, &ev.data) else {
@@ -802,19 +828,88 @@ async fn cmd_serve_official(probe: bool) -> Result<()> {
 
         let key = msg.session_key();
 
-        // ── 斜杠命令：优先拦截，不进 Agent ──
-        if yq_qq::looks_like_command(&text) {
-            let response = handle_official_command(&text, &agent, &mut sessions, &mut histories, &key);
+        // ── /stop：立即设置中断标志（不走 agent，也不排队）──
+        //
+        // 这条必须在「spawn 消息处理」之前同步处理，否则任务跑着时
+        // 主循环读不到它（这正是之前 /stop 无效的原因）。
+        if text.trim().eq_ignore_ascii_case("/stop") {
+            // 1) 触发中断信号（立即打断正在执行的工具）
+            let signal = {
+                let mut flags = stop_flags.lock().await;
+                flags
+                    .entry(key.clone())
+                    .or_insert_with(crate::stop::StopSignal::new)
+                    .clone()
+            };
+            signal.trigger();
 
-            // 命令回复统一转纯文本后发送
+            // 2) 回滚本轮已执行的操作（恢复快照）
+            let journal = agent.journal_snapshot();
+            let report = if journal.is_empty() {
+                None
+            } else {
+                Some(crate::stop::rollback(&journal).await)
+            };
+            agent.clear_journal();
+
+            let notice = match &report {
+                Some(r) => format!(
+                    "已中断当前任务。\n回滚结果：{}{}",
+                    r.summary(),
+                    if r.is_clean() {
+                        String::new()
+                    } else {
+                        format!(
+                            "\n（失败项：{}）",
+                            r.failures
+                                .iter()
+                                .map(|(t, e)| format!("{} — {}", t, e))
+                                .collect::<Vec<_>>()
+                                .join("；")
+                        )
+                    }
+                ),
+                None => "已中断当前任务（本轮没有需要回滚的操作）。".to_string(),
+            };
+            let plain = yq_qq::markdown_to_plain(&notice);
+            let body = yq_qqofficial::api::SendMessageBody::reply(
+                &plain,
+                &msg.message_id,
+                next_seq(&msg_seq_counter),
+            );
+            let _ = match msg.scene {
+                yq_qqofficial::adapter::Scene::Group => {
+                    api.send_group_message(msg.group_openid.as_deref().unwrap_or(""), &body)
+                        .await
+                }
+                _ => api.send_c2c_message(&msg.user_openid, &body).await,
+            };
+            continue;
+        }
+
+        // ── 其他斜杠命令：同步处理 ──
+        if yq_qq::looks_like_command(&text) {
+            let response = {
+                let mut sess = sessions.lock().await;
+                let mut hist = histories.lock().await;
+                handle_official_command(
+                    &text,
+                    &agent,
+                    &mut sess,
+                    &mut hist,
+                    &key,
+                    &official_verbose,
+                )
+            };
+
             let plain = yq_qq::markdown_to_plain(&response);
-            let parts = yq_qq::format_reply(&plain);
+            let parts = yq_qq::format_reply_with_limit(&plain, yq_qq::QQ_OFFICIAL_MAX_CHARS);
             for (idx, part) in parts.iter().enumerate() {
                 let body = if idx == 0 && !msg.message_id.is_empty() {
                     yq_qqofficial::api::SendMessageBody::reply(
                         part,
                         &msg.message_id,
-                        (idx as u32 + 1) * 100,
+                        next_seq(&msg_seq_counter),
                     )
                 } else {
                     yq_qqofficial::api::SendMessageBody::text(part)
@@ -836,103 +931,186 @@ async fn cmd_serve_official(probe: bool) -> Result<()> {
             continue;
         }
 
-        let session_id = sessions.get_or_create(&key);
-        let history = histories.get(&key).cloned().unwrap_or_default();
+        // ── 普通消息：spawn 独立 task 处理 ──
+        //
+        // 必须并发处理，否则 agent 跑长任务时主循环被占住，
+        // /stop 与 /new 这类命令无法及时生效。
+        {
+            // 新消息进来时清除该会话的中断标志（上一轮的 stop 不该影响本轮）
+            let signal = {
+                let mut flags = stop_flags.lock().await;
+                flags
+                    .entry(key.clone())
+                    .or_insert_with(crate::stop::StopSignal::new)
+                    .clone()
+            };
+            signal.reset();
+            // 新一轮开始，清空上一轮的操作日志
+            agent.clear_journal();
 
-        // 记忆注入
-        let injected: Vec<String> = match memories.list_all(agent_config_memory_limit()).await {
-            Ok(rows) => rows
-                .into_iter()
-                .map(|m| format!("[{}] {}", m.kind, m.content))
-                .collect(),
-            Err(_) => Vec::new(),
-        };
+            let agent = agent.clone();
+            let api = api.clone();
+            let pool = pool.clone();
+            let memories = memories.clone();
+            let sessions = sessions.clone();
+            let histories = histories.clone();
+            let verbose_flag = official_verbose.clone();
+            let seq_counter = msg_seq_counter.clone();
 
-        let reply = {
-            // 收集本轮的工具调用通知（合并成一条发送，避免刷屏）
-            let mut tool_notes: Vec<String> = Vec::new();
-
-            let result = agent
-                .respond(&history, &injected, &text, |_| {}, |tool, args, ok| {
-                    tool_notes.push(crate::agent::format_tool_notice(tool, args, ok));
-                })
+            tokio::spawn(async move {
+                handle_official_message(
+                    msg, agent, api, pool, memories, sessions, histories, signal, verbose_flag,
+                    seq_counter,
+                )
                 .await;
+            });
+        }
+    }
 
-            match result {
-                Ok(r) => {
-                    // 先发工具通知（若有），再发正式回复
-                    if !tool_notes.is_empty() {
-                        let notice = if tool_notes.len() == 1 {
-                            tool_notes[0].clone()
-                        } else {
-                            format!("本轮调用了 {} 个工具：\n{}", tool_notes.len(), tool_notes.join("\n"))
-                        };
-                        let plain = yq_qq::markdown_to_plain(&notice);
-                        let parts = yq_qq::format_reply(&plain);
-                        for (i, part) in parts.iter().enumerate() {
-                            let body = if i == 0 && !msg.message_id.is_empty() {
-                                yq_qqofficial::api::SendMessageBody::reply(
-                                    part,
-                                    &msg.message_id,
-                                    (i as u32 + 1) * 100,
-                                )
-                            } else {
-                                yq_qqofficial::api::SendMessageBody::text(part)
-                            };
-                            let sent = match msg.scene {
-                                yq_qqofficial::adapter::Scene::Group => {
-                                    api.send_group_message(
-                                        msg.group_openid.as_deref().unwrap_or(""),
-                                        &body,
-                                    )
-                                    .await
-                                }
-                                _ => api.send_c2c_message(&msg.user_openid, &body).await,
-                            };
-                            if let Err(e) = sent {
-                                tracing::warn!("发送工具通知失败: {}", e);
-                                break;
-                            }
-                        }
+    Ok(())
+}
+
+/// 处理一条普通（非命令）消息：调 Agent、推送进度、回发结果。
+///
+/// 抽成独立函数以便在 task 中并发执行（不影响主循环接收 `/stop`）。
+#[allow(clippy::too_many_arguments)]
+async fn handle_official_message(
+    msg: yq_qqofficial::adapter::OfficialMessage,
+    agent: Arc<Agent>,
+    api: yq_qqofficial::api::OfficialApi,
+    pool: sqlx::PgPool,
+    memories: Memories,
+    sessions: Arc<tokio::sync::Mutex<yq_qq::SessionMap>>,
+    histories: Arc<tokio::sync::Mutex<std::collections::BTreeMap<String, Vec<Message>>>>,
+    stop_signal: crate::stop::StopSignal,
+    verbose_flag: Arc<std::sync::atomic::AtomicBool>,
+    seq_counter: Arc<std::sync::atomic::AtomicU32>,
+) {
+    let text = msg.stripped_content();
+    let key = msg.session_key();
+
+    // 会话 + 历史（读）
+    let (session_id, history) = {
+        let mut sess = sessions.lock().await;
+        let hist = histories.lock().await;
+        (sess.get_or_create(&key), hist.get(&key).cloned().unwrap_or_default())
+    };
+
+    // 记忆注入
+    let injected: Vec<String> = match memories.list_all(agent_config_memory_limit()).await {
+        Ok(rows) => rows
+            .into_iter()
+            .map(|m| format!("[{}] {}", m.kind, m.content))
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+
+    // ── 实时进度推送：闭包内非阻塞投递，独立 task 负责发送 ──
+    let (progress_tx, mut progress_rx) = tokio::sync::mpsc::channel::<String>(32);
+
+    let api_for_progress = api.clone();
+    let seq_for_progress = seq_counter.clone();
+    let scene = msg.scene;
+    let group_openid = msg.group_openid.clone();
+    let user_openid = msg.user_openid.clone();
+    let msg_id = msg.message_id.clone();
+
+    let sender = tokio::spawn(async move {
+        let mut first = true;
+        while let Some(t) = progress_rx.recv().await {
+            if t.trim().is_empty() {
+                continue;
+            }
+            let plain = yq_qq::markdown_to_plain(&t);
+            let parts = yq_qq::format_reply_with_limit(&plain, yq_qq::QQ_OFFICIAL_MAX_CHARS);
+            for part in parts {
+                let body = if first && !msg_id.is_empty() {
+                    first = false;
+                    yq_qqofficial::api::SendMessageBody::reply(
+                        &part,
+                        &msg_id,
+                        next_seq(&seq_for_progress),
+                    )
+                } else {
+                    yq_qqofficial::api::SendMessageBody::text(&part)
+                };
+                let r = match scene {
+                    yq_qqofficial::adapter::Scene::Group => {
+                        api_for_progress
+                            .send_group_message(group_openid.as_deref().unwrap_or(""), &body)
+                            .await
                     }
-                    r
-                }
-                Err(e) => {
-                    tracing::error!("Agent 调用失败: {}", e);
-                    // 失败也要给用户一个回应，避免"石沉大海"
-                    let notice = yq_qq::markdown_to_plain(&format!("（调用模型失败：{}）", e));
-                    let body =
-                        yq_qqofficial::api::SendMessageBody::reply(&notice, &msg.message_id, 1);
-                    let _ = match msg.scene {
-                        yq_qqofficial::adapter::Scene::Group => {
-                            api.send_group_message(msg.group_openid.as_deref().unwrap_or(""), &body)
-                                .await
-                        }
-                        _ => api.send_c2c_message(&msg.user_openid, &body).await,
-                    };
-                    continue;
+                    _ => api_for_progress.send_c2c_message(&user_openid, &body).await,
+                };
+                if let Err(e) = r {
+                    tracing::warn!("发送进度失败: {}", e);
+                    break;
                 }
             }
-        };
+        }
+    });
 
-        // 归档（存原始文本，便于日后回溯）
-        let _ = sqlx::query(
-            "INSERT INTO sessions (session_id, role, content) VALUES ($1, 'user', $2)",
+    let verbose = verbose_flag.load(std::sync::atomic::Ordering::Relaxed);
+
+    let result = agent
+        .respond(
+            &history,
+            &injected,
+            &text,
+            |_| {},
+            |progress| {
+                if let Some(t) = progress.render(verbose) {
+                    if progress_tx.try_send(t).is_err() {
+                        tracing::debug!("进度队列已满，丢弃一条进度");
+                    }
+                }
+            },
+            stop_signal,
         )
+        .await;
+
+    drop(progress_tx);
+    let _ = sender.await;
+
+    let reply = match result {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::error!("Agent 调用失败: {}", e);
+            let notice = yq_qq::markdown_to_plain(&format!("（调用模型失败：{}）", e));
+            let body = yq_qqofficial::api::SendMessageBody::reply(
+                &notice,
+                &msg.message_id,
+                next_seq(&seq_counter),
+            );
+            let _ = match msg.scene {
+                yq_qqofficial::adapter::Scene::Group => {
+                    api.send_group_message(msg.group_openid.as_deref().unwrap_or(""), &body)
+                        .await
+                }
+                _ => api.send_c2c_message(&msg.user_openid, &body).await,
+            };
+            return;
+        }
+    };
+
+    // 归档
+    let _ = sqlx::query("INSERT INTO sessions (session_id, role, content) VALUES ($1, 'user', $2)")
         .bind(session_id)
         .bind(&text)
         .execute(&pool)
         .await;
-        let _ = sqlx::query(
-            "INSERT INTO sessions (session_id, role, content) VALUES ($1, 'assistant', $2)",
-        )
-        .bind(session_id)
-        .bind(&reply.text)
-        .execute(&pool)
-        .await;
+    let _ = sqlx::query(
+        "INSERT INTO sessions (session_id, role, content) VALUES ($1, 'assistant', $2)",
+    )
+    .bind(session_id)
+    .bind(&reply.text)
+    .execute(&pool)
+    .await;
 
-        // 更新历史窗口
-        let entry = histories.entry(key.clone()).or_default();
+    // 更新历史窗口
+    {
+        let mut hist = histories.lock().await;
+        let entry = hist.entry(key.clone()).or_default();
         entry.push(Message::user(text.clone()));
         entry.push(Message::assistant(reply.text.clone()));
         let window = AgentConfig::default().history_window;
@@ -940,39 +1118,37 @@ async fn cmd_serve_official(probe: bool) -> Result<()> {
             let cut = entry.len() - window;
             entry.drain(..cut);
         }
-
-        // ── 发送回复：先转纯文本（QQ 消息不支持 Markdown 渲染）──
-        let plain = yq_qq::markdown_to_plain(&reply.text);
-        let parts = yq_qq::format_reply(&plain);
-        for (idx, part) in parts.iter().enumerate() {
-            let body = if idx == 0 && !msg.message_id.is_empty() {
-                yq_qqofficial::api::SendMessageBody::reply(
-                    part,
-                    &msg.message_id,
-                    (idx as u32 + 1) * 100,
-                )
-            } else {
-                yq_qqofficial::api::SendMessageBody::text(part)
-            };
-
-            let result = match msg.scene {
-                yq_qqofficial::adapter::Scene::Group => {
-                    api.send_group_message(msg.group_openid.as_deref().unwrap_or(""), &body)
-                        .await
-                }
-                yq_qqofficial::adapter::Scene::C2c | yq_qqofficial::adapter::Scene::Guild => {
-                    api.send_c2c_message(&msg.user_openid, &body).await
-                }
-            };
-
-            if let Err(e) = result {
-                tracing::warn!("发送回复失败: {}", e);
-                break;
-            }
-        }
     }
 
-    Ok(())
+    // ── 发送回复：先转纯文本（QQ 消息不支持 Markdown 渲染）──
+    let plain = yq_qq::markdown_to_plain(&reply.text);
+    let parts = yq_qq::format_reply_with_limit(&plain, yq_qq::QQ_OFFICIAL_MAX_CHARS);
+    for (idx, part) in parts.iter().enumerate() {
+        let body = if idx == 0 && !msg.message_id.is_empty() {
+            yq_qqofficial::api::SendMessageBody::reply(
+                part,
+                &msg.message_id,
+                next_seq(&seq_counter),
+            )
+        } else {
+            yq_qqofficial::api::SendMessageBody::text(part)
+        };
+
+        let r = match msg.scene {
+            yq_qqofficial::adapter::Scene::Group => {
+                api.send_group_message(msg.group_openid.as_deref().unwrap_or(""), &body)
+                    .await
+            }
+            yq_qqofficial::adapter::Scene::C2c | yq_qqofficial::adapter::Scene::Guild => {
+                api.send_c2c_message(&msg.user_openid, &body).await
+            }
+        };
+
+        if let Err(e) = r {
+            tracing::warn!("发送回复失败: {}", e);
+            break;
+        }
+    }
 }
 
 /// 场景的中文名（日志用）。
@@ -992,6 +1168,15 @@ impl SceneLabel for yq_qqofficial::adapter::OfficialMessage {
     }
 }
 
+/// 取下一个 msg_seq（1..=10000 循环）。
+///
+/// QQ 官方 API 用 `msg_seq` 区分「同一条消息的多次被动回复」，
+/// 固定值会被判定为重复并**直接丢弃**（实测 code=40054005）。
+fn next_seq(counter: &std::sync::atomic::AtomicU32) -> u32 {
+    let n = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    (n % 10_000) + 1
+}
+
 /// 处理官方机器人收到的斜杠命令。
 ///
 /// 返回面向用户的文本（由调用方转纯文本后发送）。
@@ -1001,8 +1186,30 @@ fn handle_official_command(
     sessions: &mut yq_qq::SessionMap,
     histories: &mut std::collections::BTreeMap<String, Vec<Message>>,
     key: &str,
+    verbose: &std::sync::atomic::AtomicBool,
 ) -> String {
+    use std::sync::atomic::Ordering;
     use yq_qq::{Command, ParseResult};
+
+    // `/verbose on|off` 单独处理（不在 yq-qq 的 Command 枚举里，
+    // 因为它属于「服务层开关」而非通用命令）
+    let trimmed = text.trim().to_lowercase();
+    if trimmed == "/verbose" {
+        let cur = verbose.load(Ordering::Relaxed);
+        return format!(
+            "详细汇报当前：{}\n（/verbose on 开启，/verbose off 关闭）\n\
+             开启后每轮会把模型的思考片段一起发给你。",
+            if cur { "开启" } else { "关闭" }
+        );
+    }
+    if trimmed == "/verbose on" || trimmed == "/verbose 1" {
+        verbose.store(true, Ordering::Relaxed);
+        return "详细汇报已开启：之后每轮会附带模型思考片段。".to_string();
+    }
+    if trimmed == "/verbose off" || trimmed == "/verbose 0" {
+        verbose.store(false, Ordering::Relaxed);
+        return "详细汇报已关闭：之后只报工具调用。".to_string();
+    }
 
     let cmd = match yq_qq::parse(text) {
         ParseResult::Command(c) => c,
@@ -1057,7 +1264,7 @@ fn handle_official_command(
             // 用 Agent 跑一次（此时不用历史，避免递归）
             let rt = tokio::runtime::Handle::current();
             let result = tokio::task::block_in_place(|| {
-                rt.block_on(agent.respond(&[], &[], &prompt, |_| {}, |_, _, _| {}))
+                rt.block_on(agent.respond(&[], &[], &prompt, |_| {}, |_| {}, crate::stop::StopSignal::new()))
             });
 
             match result {
@@ -1077,7 +1284,10 @@ fn handle_official_command(
             }
         }
 
-        Command::Help => yq_qq::help_text(),
+        Command::Help => format!(
+            "{}\n· /verbose on|off —— 详细汇报（连思考片段一起发）\n· /stop —— 中断正在执行的任务",
+            yq_qq::help_text()
+        ),
 
         Command::Unknown(name) => {
             format!(

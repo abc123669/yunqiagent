@@ -20,7 +20,10 @@ pub mod session;
 
 pub use commands::{format_usage, help_text, looks_like_command, parse, Command, ParseResult};
 pub use filter::{TriggerDecision, TriggerPolicy};
-pub use format::{format_heartbeat_message, format_reply, split_for_qq, QQ_MAX_MESSAGE_CHARS};
+pub use format::{
+    format_heartbeat_message, format_reply, format_reply_with_limit, split_for_qq,
+    QQ_MAX_MESSAGE_CHARS, QQ_OFFICIAL_MAX_CHARS,
+};
 pub use markdown::markdown_to_plain;
 pub use router::{IncomingMessage, MessageKind, Router};
 pub use session::SessionMap;

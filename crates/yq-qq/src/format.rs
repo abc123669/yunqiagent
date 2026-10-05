@@ -6,8 +6,16 @@
 //!   · 心跳消息加 `[心跳]` 前缀区分
 //!   · 不用特殊字符堆砌，不刷屏
 
-/// QQ 单条消息最大字符数。
+/// QQ 单条消息最大字符数（**OneBot11 / NapCat 路径**）。
+///
+/// 这是给第三方客户端路径的保守值（NapCat 风控较严）。
 pub const QQ_MAX_MESSAGE_CHARS: usize = 200;
+
+/// QQ **官方开放平台** 单条消息的字符上限。
+///
+/// 官方限制为 **2000 字**（远宽于 NapCat 路径的 200）。
+/// 用这个值可让正常长度的回复一条发完，避免无谓的分片。
+pub const QQ_OFFICIAL_MAX_CHARS: usize = 2000;
 
 /// 心跳消息前缀（与 yq-heartbeat 保持一致）。
 pub const HEARTBEAT_PREFIX: &str = "[心跳] ";
@@ -85,6 +93,15 @@ fn split_line_for_qq(line: &str, max_chars: usize) -> Vec<String> {
 /// 格式化一次普通回复（分片 + 续条标记）。
 pub fn format_reply(text: &str) -> Vec<String> {
     let parts = split_for_qq(text, QQ_MAX_MESSAGE_CHARS);
+    mark_continuation(parts)
+}
+
+/// 格式化回复（指定单条上限）。
+///
+/// 官方开放平台路径应传 [`QQ_OFFICIAL_MAX_CHARS`]（900），
+/// 避免正常长度的回复被无谓切分。
+pub fn format_reply_with_limit(text: &str, max_chars: usize) -> Vec<String> {
+    let parts = split_for_qq(text, max_chars);
     mark_continuation(parts)
 }
 

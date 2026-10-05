@@ -84,6 +84,56 @@ pub struct RawToolCall {
     arguments: serde_json::Value,
 }
 
+/// 连续工具调用格式错误的容忍上限。
+///
+/// 超过此值说明模型「改不过来」，继续重试只是浪费 token（实测 LongCat
+/// 曾连续 14 次输出非法格式），此时应当停止并如实说明，而不是死循环。
+const MAX_MALFORMED_ROUNDS: usize = 3;
+
+/// 单轮进度（用于实时汇报）。
+#[derive(Debug, Clone)]
+pub struct RoundProgress {
+    /// 本轮的思维链片段（推理模型才有）
+    pub reasoning: Option<String>,
+    /// 本轮调用的工具通知（已格式化）
+    pub tool_notes: Vec<String>,
+}
+
+impl RoundProgress {
+    /// 渲染成一条发给人看的简短进度消息。
+    ///
+    /// `verbose=false` 时只报工具；`true` 时连思维链一起报。
+    pub fn render(&self, verbose: bool) -> Option<String> {
+        let mut lines: Vec<String> = Vec::new();
+
+        if verbose {
+            if let Some(r) = &self.reasoning {
+                let preview = truncate_chars(r.trim(), 200);
+                if !preview.is_empty() {
+                    lines.push(format!("💭 {}", preview));
+                }
+            }
+        }
+
+        if !self.tool_notes.is_empty() {
+            if self.tool_notes.len() == 1 {
+                lines.push(self.tool_notes[0].clone());
+            } else {
+                lines.push(format!("本轮 {} 个工具：", self.tool_notes.len()));
+                lines.extend(self.tool_notes.iter().cloned());
+            }
+        }
+
+        if lines.is_empty() {
+            return None;
+        }
+
+        // 不加轮次前缀：进度消息本身就是简短的一段，
+        // 加 [第 N 轮] 显得冗余（用户反馈）。
+        Some(lines.join("\n"))
+    }
+}
+
 /// Agent 循环驱动器。
 pub struct Agent {
     llm: LlmClient,
@@ -92,6 +142,12 @@ pub struct Agent {
     config: AgentConfig,
     /// 累计用量（跨轮次累加，供 `/usage` 查询）
     usage: Arc<std::sync::Mutex<UsageStats>>,
+    /// 后台备份队列（SPEC 第十节：危险操作执行前入队）
+    backup_queue: yq_core::ops::BackupQueue,
+    /// 本会话的可回滚操作日志（供 `/stop` 回滚）
+    journal: Arc<std::sync::Mutex<crate::stop::OpJournal>>,
+    /// 是否启用操作前备份（关闭可省 IO，但 /stop 无法回滚）
+    backup_enabled: bool,
 }
 
 /// 累计 token 用量统计。
@@ -128,6 +184,115 @@ impl Agent {
             prefix,
             config,
             usage: Arc::new(std::sync::Mutex::new(UsageStats::default())),
+            backup_queue: yq_core::ops::BackupQueue::spawn(
+                yq_core::ops::BackupConfig::default(),
+            ),
+            journal: Arc::new(std::sync::Mutex::new(crate::stop::OpJournal::new())),
+            backup_enabled: true,
+        })
+    }
+
+    /// 取本会话的操作日志快照（供 `/stop` 回滚）。
+    pub fn journal_snapshot(&self) -> crate::stop::OpJournal {
+        let mut out = crate::stop::OpJournal::new();
+        if let Ok(j) = self.journal.lock() {
+            for r in j.records() {
+                out.push(r.clone());
+            }
+        }
+        out
+    }
+
+    /// 清空操作日志（新一轮开始时调用）。
+    pub fn clear_journal(&self) {
+        if let Ok(mut j) = self.journal.lock() {
+            j.clear();
+        }
+    }
+
+    /// 危险操作执行前做快照备份。
+    ///
+    /// 返回 `Some(OpRecord)` 表示已备份、可回滚；
+    /// `None` 表示该操作无需备份（如 read）或无法备份。
+    ///
+    /// 判定规则（SPEC 第十节）：
+    ///   · `write` / `edit` 覆盖已有文件 → 备份该文件
+    ///   · `bash` 含删除/移动/覆盖语义 → 尽力备份相关路径
+    async fn snapshot_before(&self, call: &RawToolCall) -> Option<crate::stop::OpRecord> {
+        if !self.backup_enabled {
+            return None;
+        }
+
+        let (op_type, target_path) = match call.tool.as_str() {
+            "write" | "edit" => {
+                let p = call.arguments.get("path").and_then(|v| v.as_str())?;
+                let pb = std::path::PathBuf::from(p);
+                // 只备份**已存在**的文件（新建文件无需备份，回滚=删除）
+                if !pb.exists() {
+                    return Some(crate::stop::OpRecord {
+                        op_type: call.tool.clone(),
+                        target: p.to_string(),
+                        backup_path: std::path::PathBuf::new(),
+                        existed_before: false,
+                    });
+                }
+                (call.tool.clone(), pb)
+            }
+            "bash" => {
+                let cmd = call.arguments.get("command").and_then(|v| v.as_str())?;
+                // 只对含破坏性语义的命令备份
+                let paths = extract_bash_targets(cmd);
+                if paths.is_empty() {
+                    return None;
+                }
+                // 取第一个可备份路径作为代表
+                let first = paths.into_iter().find(|p| p.exists())?;
+                ("bash".to_string(), first)
+            }
+            _ => return None,
+        };
+
+        let existed_before = target_path.exists();
+        let op = yq_core::ops::DangerOp {
+            op_id: yq_core::ops::new_op_id(match call.tool.as_str() {
+                "bash" => yq_core::ops::OpType::Bash,
+                "edit" => yq_core::ops::OpType::Edit,
+                _ => yq_core::ops::OpType::Write,
+            }),
+            op_type: match call.tool.as_str() {
+                "bash" => yq_core::ops::OpType::Bash,
+                "edit" => yq_core::ops::OpType::Edit,
+                _ => yq_core::ops::OpType::Write,
+            },
+            target: target_path.to_string_lossy().to_string(),
+            backup_state: yq_core::ops::BackupState::Pending,
+            backup_path: None,
+            notified: false,
+        };
+
+        // 同步等备份完成（要拿到产物路径才能记日志）
+        let outcome = self
+            .backup_queue
+            .enqueue_and_wait(op, target_path.clone())
+            .await?;
+
+        let backup_path = outcome.artifact.unwrap_or_default();
+        if backup_path.as_os_str().is_empty() {
+            tracing::warn!(
+                "备份未产出产物（{}），该操作无法回滚: {:?}",
+                target_path.display(),
+                outcome.error
+            );
+            return None;
+        }
+
+        tracing::info!("已备份 {} → {}", target_path.display(), backup_path.display());
+
+        Some(crate::stop::OpRecord {
+            op_type,
+            target: target_path.to_string_lossy().to_string(),
+            backup_path,
+            existed_before,
         })
     }
 
@@ -153,22 +318,24 @@ impl Agent {
     /// 处理一条用户消息，返回最终答复。
     ///
     /// 参数：
-    ///   · `on_delta` —— 流式文本增量回调（用于实时渲染）
-    ///   · `on_tool`  —— **工具调用通知回调**，签名为 `(工具名, 参数摘要, 是否成功)`
+    ///   · `on_delta`    —— 流式文本增量回调（用于实时渲染）
+    ///   · `on_progress` —— **每轮进度回调**，携带该轮的思维链片段与工具调用
+    ///   · `stop`        —— **中断信号**：信号一到立即停止，包括打断正在执行的工具
     ///
-    /// `on_tool` 的用途：让上层把"调用了什么工具"简短地告知用户，
-    /// 以便观察 agent 在干什么，同时**不需要**暴露完整的工具参数与结果（防刷屏）。
-    pub async fn respond<F, G>(
+    /// `stop` 是**立即生效**的（不是等当前轮结束）——
+    /// 用户发 `/stop` 往往意味着任务跑偏或做了危险操作，必须马上收手。
+    pub async fn respond<F, H>(
         &self,
         history: &[Message],
         memories: &[String],
         user: &str,
         mut on_delta: F,
-        mut on_tool: G,
+        mut on_progress: H,
+        stop: crate::stop::StopSignal,
     ) -> Result<AgentReply>
     where
         F: FnMut(&str),
-        G: FnMut(&str, &str, bool),
+        H: FnMut(&RoundProgress),
     {
         // 滚动窗口：只保留最近 N 条历史
         let window = if history.len() > self.config.history_window {
@@ -180,8 +347,21 @@ impl Agent {
         let mut working_history: Vec<Message> = window.to_vec();
         let mut tool_invocations = 0usize;
         let mut final_text = String::new();
+        // 连续的工具调用格式错误计数（防止模型改不过来时无限重试）
+        let mut malformed_rounds = 0usize;
 
         for iteration in 0..self.config.max_iterations {
+            // ── 中断检查：用户发了 /stop 就立即收手 ──
+            if stop.is_stopped() {
+                tracing::info!("检测到中断请求，停止本轮任务");
+                final_text = if final_text.trim().is_empty() {
+                    "（已被 /stop 中断）".to_string()
+                } else {
+                    final_text
+                };
+                break;
+            }
+
             // 最后一轮：明确要求收尾，避免无限工具循环
             let last_round = iteration + 1 == self.config.max_iterations;
             let user_prompt = if last_round {
@@ -254,22 +434,52 @@ impl Agent {
 
             // 解析工具调用块
             let calls = parse_tool_calls(&text);
+            let reasoning = response.first_reasoning();
 
             if calls.is_empty() {
-                // 无工具调用 → 这是最终答复；用流式重放给 UI 做逐字渲染
+                // 无工具调用 → 这是最终答复
                 //
                 // 但要警惕：回复里**出现了 tool_call 标签却解析失败**的情况。
                 // 这说明模型想调工具但格式有问题，必须回灌错误让它重试，
                 // 否则它会误以为任务已完成（2026-10-05 实测踩到的坑）。
                 if text.contains("<tool_call>") {
-                    tracing::warn!("检测到 tool_call 标签但解析失败，回灌错误请模型重试");
+                    malformed_rounds += 1;
+                    tracing::warn!(
+                        "检测到 tool_call 标签但解析失败（第 {} 次），回灌错误请模型重试",
+                        malformed_rounds
+                    );
+
+                    // 把失败情况也汇报给用户（否则用户只看到"没反应"）
+                    on_progress(&RoundProgress {
+                        reasoning: reasoning.clone(),
+                        tool_notes: vec![format!(
+                            "⚠️ 工具调用格式错误，正在重试（第 {} 次）",
+                            malformed_rounds
+                        )],
+                    });
+
+                    // 连续多次失败说明模型改不过来，不再无限重试
+                    if malformed_rounds >= MAX_MALFORMED_ROUNDS {
+                        tracing::error!(
+                            "连续 {} 次工具调用格式错误，放弃重试并返回说明",
+                            malformed_rounds
+                        );
+                        final_text = format!(
+                            "（模型连续 {} 次输出格式非法的工具调用，已停止重试）\n\n\
+                             模型最后一段输出：\n{}",
+                            malformed_rounds,
+                            truncate_chars(text.trim(), 500)
+                        );
+                        break;
+                    }
+
                     working_history.push(Message::assistant(text.clone()));
                     working_history.push(Message::user(
-                        "【系统提示】你上一条回复中的 <tool_call> 块无法被解析。常见原因：\n\
-                         1. JSON 字符串内出现了未转义的换行（必须写成 \\n）\n\
-                         2. JSON 结构不完整或被截断\n\
-                         3. 使用了除 <tool_call>…</tool_call> 以外的标记\n\
-                         请重新输出**格式合法**的工具调用，或直接给出最终答复。"
+                        "【系统提示】你上一条回复中的 <tool_call> 块无法被解析。\n\
+                         请严格按下列格式输出，**不要**加任何其它包装：\n\
+                         <tool_call>{\"tool\":\"工具名\",\"arguments\":{...}}</tool_call>\n\
+                         注意：JSON 字符串内的换行必须写成 \\n，不要输出裸换行。\n\
+                         若无需工具，请直接给出最终答复。"
                             .to_string(),
                     ));
                     continue;
@@ -281,13 +491,41 @@ impl Agent {
             // 有工具调用：把助手消息（含调用块）记入历史，再执行工具
             working_history.push(Message::assistant(text.clone()));
 
-            for call in calls {
-                tool_invocations += 1;
-                let result = self.execute_tool(&call).await;
+            // 本轮的工具通知（供进度汇报）
+            let mut round_tools: Vec<String> = Vec::new();
 
-                // 通知上层「调用了什么工具」（简短摘要，不含完整参数/结果）
+            for call in calls {
+                // 中断检查：工具执行前也看一眼（一轮内可能有多条）
+                if stop.is_stopped() {
+                    tracing::info!("检测到中断请求，跳过剩余工具调用");
+                    break;
+                }
+
+                tool_invocations += 1;
+
+                // ── 危险操作：执行前做快照备份（供 /stop 回滚）──
+                if let Some(record) = self.snapshot_before(&call).await {
+                    if let Ok(mut j) = self.journal.lock() {
+                        j.push(record);
+                    }
+                }
+
+                // ── 执行工具，并与中断信号竞争（立即停止，不等本轮跑完）──
+                let result = tokio::select! {
+                    biased;
+                    r = self.execute_tool(&call) => r,
+                    _ = stop.wait() => {
+                        tracing::warn!("工具执行被 /stop 打断（{}）", call.tool);
+                        ToolOutcome {
+                            content: "（执行被 /stop 中断）".to_string(),
+                            is_error: true,
+                        }
+                    }
+                };
+
+                // 「调用了什么工具」的简短通知（不含完整参数/结果）
                 let args_summary = summarize_args(&call.arguments);
-                on_tool(&call.tool, &args_summary, !result.is_error);
+                round_tools.push(format_tool_notice(&call.tool, &args_summary, !result.is_error));
 
                 let rendered = format!(
                     "[TOOL_RESULT tool={} ok={}]\n{}\n[/TOOL_RESULT]",
@@ -303,7 +541,18 @@ impl Agent {
                 // role=tool 的消息**必须**携带配对的 `tool_call_id`，否则 422 拒绝。
                 // 以 user 角色承载文本结果是文本协议的通行做法，且同样只进动态区。
                 working_history.push(Message::user(rendered));
+
+                // 被打断后不再继续本轮剩余工具
+                if stop.is_stopped() {
+                    break;
+                }
             }
+
+            // ── 本轮进度汇报（实时推送的关键）──
+            on_progress(&RoundProgress {
+                reasoning: reasoning.clone(),
+                tool_notes: round_tools,
+            });
 
             if last_round {
                 // 到达上限仍想调工具：用已有内容兜底
@@ -352,6 +601,60 @@ impl Agent {
             },
         }
     }
+}
+
+/// 从 bash 命令中提取**可能被破坏的路径**（尽力而为）。
+///
+/// 只识别最常见的破坏性操作：`rm` / `mv` / `>`（重定向覆盖）/ `truncate` / `dd`。
+/// 识别不出就返回空 —— 宁可不备份，也不误备份无关的大目录。
+///
+/// **局限**：shell 命令的副作用无法完全静态推断（变量、管道、通配符等）。
+/// 因此 bash 操作的回滚是「尽力而为」，不能保证 100% 还原。
+pub fn extract_bash_targets(cmd: &str) -> Vec<std::path::PathBuf> {
+    use std::path::PathBuf;
+
+    let mut out: Vec<PathBuf> = Vec::new();
+
+    // 按 shell 分隔符切开，逐段分析
+    for seg in cmd.split([';', '|', '&', '\n']) {
+        let seg = seg.trim();
+        if seg.is_empty() {
+            continue;
+        }
+
+        let tokens: Vec<&str> = seg.split_whitespace().collect();
+        if tokens.is_empty() {
+            continue;
+        }
+
+        let is_destructive = matches!(
+            tokens[0],
+            "rm" | "mv" | "truncate" | "shred" | "dd"
+        ) || seg.contains('>');
+
+        if !is_destructive {
+            continue;
+        }
+
+        for t in &tokens[1..] {
+            let t = t.trim_start_matches('-'); // 忽略短选项
+            if t.is_empty() || t.starts_with('-') || t.contains('$') || t.contains('*') {
+                continue; // 变量/通配符无法静态确定，跳过
+            }
+            // 重定向目标：`> file`
+            let cand = t.trim_start_matches('>').trim();
+            if cand.is_empty() {
+                continue;
+            }
+            let p = PathBuf::from(cand);
+            if p.is_absolute() || cand.starts_with("./") || cand.starts_with("../") || cand.starts_with('/')
+            {
+                out.push(p);
+            }
+        }
+    }
+
+    out
 }
 
 /// 工具执行结果（内部使用）。
@@ -413,6 +716,11 @@ fn truncate_chars(s: &str, max: usize) -> String {
     }
 }
 
+/// 截断日志文本（保留换行的可见形式，便于诊断格式问题）。
+fn truncate_for_log(s: &str, max: usize) -> String {
+    truncate_chars(s, max).replace('\n', "\\n")
+}
+
 /// 把工具调用格式化成一条**简短通知**（发给用户的形态）。
 ///
 /// 示例：`🔧 read（/tmp/a.txt）`、`🔧 bash（cargo test）`、`🔧 delegate（分析日志）`
@@ -465,7 +773,15 @@ fn parse_text_protocol_calls(text: &str) -> Vec<RawToolCall> {
 
         match parse_tool_call_payload(payload) {
             Ok(call) => out.push(call),
-            Err(e) => tracing::debug!("工具调用块解析失败（已忽略）: {} | {}", payload, e),
+            Err(e) => {
+                // 提到 WARN 级并打印原始片段 —— 解析失败时必须留下现场，
+                // 否则只能看到「解析失败」却不知道对方到底输出了什么格式。
+                tracing::warn!(
+                    "工具调用块解析失败（已忽略）。原因: {} | 原文片段: {}",
+                    e,
+                    truncate_for_log(payload, 300)
+                );
+            }
         }
 
         cursor = end + CLOSE.len();
