@@ -373,8 +373,23 @@ impl Agent {
         };
 
         let mut working_history: Vec<Message> = window.to_vec();
+
+        // ── 原始任务**只进历史一次**（关键修复）──
+        //
+        // 2026-10-05 对照评测踩到的坑：原实现每轮都把 `user` 当参数传给
+        // `build_chat_request`，而那个函数会无条件把它追加为**最后一条消息**。
+        // 结果每轮 messages 末尾都重复出现原始任务，模型被"重置"，
+        // 反复重述计划、陷入循环（实测同一模型在 DSH 上顺利完成任务）。
+        //
+        // 正确做法（pi-mono / Hermes 同款）：任务作为对话流的**第一条 user 消息**
+        // 留在历史里，后续轮次不再重复注入。
+        working_history.push(Message::user(user.to_string()));
+
         let mut tool_invocations = 0usize;
         let mut final_text = String::new();
+        // 循环检测：上一次的工具调用指纹 + 连续重复次数
+        let mut last_fingerprint: Option<String> = None;
+        let mut consecutive_repeats = 0usize;
         // 连续的工具调用格式错误计数（防止模型改不过来时无限重试）
         let mut malformed_rounds = 0usize;
 
@@ -392,13 +407,16 @@ impl Agent {
 
             // 最后一轮：明确要求收尾，避免无限工具循环
             let last_round = iteration + 1 == self.config.max_iterations;
+
+            // 注入内容（**不再重复注入原始任务**）：
+            //   · 首轮：任务已在 working_history 里，无需再传
+            //   · 最后一轮：追加收尾提示
+            //   · 其余轮：空字符串（build_chat_request 会跳过追加）
             let user_prompt = if last_round {
-                format!(
-                    "{}\n\n【系统提示】已达到工具调用上限，请立即基于已有信息给出最终答复，不要再调用工具。",
-                    user
-                )
+                "【系统提示】已达到工具调用上限，请立即基于已有信息给出最终答复，不要再调用工具。"
+                    .to_string()
             } else {
-                user.to_string()
+                String::new()
             };
 
             // 每轮都取最新配置快照 —— 这样 `/model` 切换能立即生效
@@ -531,6 +549,20 @@ impl Agent {
 
                 tool_invocations += 1;
 
+                // ── 重复调用统计（用于在结果里提示模型"这步做过了"）──
+                //
+                // 评测教训：模型常反复执行同一个命令，因为它分不清"做没做"。
+                // 统计连续相同调用并在结果里明确告知，能显著减少空转。
+                let fp = call_fingerprint(&call);
+                let repeat_count = if last_fingerprint.as_deref() == Some(fp.as_str()) {
+                    consecutive_repeats += 1;
+                    consecutive_repeats
+                } else {
+                    last_fingerprint = Some(fp);
+                    consecutive_repeats = 1;
+                    1
+                };
+
                 // ── 危险操作：执行前做快照备份（供 /stop 回滚）──
                 if let Some(record) = self.snapshot_before(&call).await {
                     if let Ok(mut j) = self.journal.lock() {
@@ -555,12 +587,9 @@ impl Agent {
                 let args_summary = summarize_args(&call.arguments);
                 round_tools.push(format_tool_notice(&call.tool, &args_summary, !result.is_error));
 
-                let rendered = format!(
-                    "[TOOL_RESULT tool={} ok={}]\n{}\n[/TOOL_RESULT]",
-                    call.tool,
-                    !result.is_error,
-                    result.content
-                );
+                // 用带截断 + 重复标注的方式渲染结果
+                let rendered =
+                    render_tool_result(&call, &result.content, result.is_error, repeat_count);
 
                 // 注意：工具结果以 **user 角色**回传，而非 role=tool。
                 //
@@ -576,6 +605,27 @@ impl Agent {
                 }
             }
 
+            // ── 循环检测：连续多轮重复同一调用 → 强制打断 ──
+            //
+            // 评测中模型曾连续 10+ 次喊同一个 `mkdir`，白耗 8 分钟。
+            // 这里在轮次粒度兜底：达到阈值就明确告知并停止，
+            // 而不是等 max_iterations 耗尽。
+            if consecutive_repeats >= MAX_CONSECUTIVE_REPEATS {
+                tracing::warn!(
+                    "检测到循环：连续 {} 次相同的工具调用（{}），强制打断",
+                    consecutive_repeats,
+                    last_fingerprint.clone().unwrap_or_default()
+                );
+                final_text = format!(
+                    "（检测到循环：连续 {} 次执行完全相同的工具调用，已停止以免空转）\n\
+                     最后一次调用是：{}\n\
+                     如果你认为这一步确实需要重试，请换一个命令或参数再试。",
+                    consecutive_repeats,
+                    last_fingerprint.clone().unwrap_or_default()
+                );
+                break;
+            }
+
             // ── 本轮进度汇报（实时推送的关键）──
             on_progress(&RoundProgress {
                 reasoning: reasoning.clone(),
@@ -583,9 +633,14 @@ impl Agent {
             });
 
             if last_round {
-                // 到达上限仍想调工具：用已有内容兜底
+                // 到达上限仍想调工具：**汇报现状**而不是硬截断
+                //
+                // 参考 pi-mono / Hermes 的「汇报+继续」模式：
+                // 硬截断会让用户不知道发生了什么，也无法继续。
+                // 这里给出已完成的动作清单 + 明确的继续方式。
                 final_text = format!(
-                    "（已达工具调用上限 {} 轮，以下为阶段性结论）\n{}",
+                    "（已达工具调用上限 {} 轮，以下是阶段性结论）\n{}\n\n\
+                     —— 如需继续，回复「继续」即可。",
                     self.config.max_iterations, text
                 );
             }
@@ -812,7 +867,95 @@ fn dir_size_mb(path: &std::path::Path) -> Option<u64> {
     text.split_whitespace().next()?.parse::<u64>().ok()
 }
 
-/// 工具执行结果（内部使用）。
+/// 单个工具结果进入上下文的最大字符数。
+///
+/// ## 为什么必须截断（2026-10-05 对照评测的教训）
+///
+/// 评测中同一个模型（LongCat）在 DSH 上顺利完成 13 个测试的项目，
+/// 在我们框架上却陷入「反复重述计划 + 幻觉」。
+/// 复盘发现根因：**工具结果原样全量塞进历史**——
+/// 几次 `ls -la` / `find` 的输出累积几百行噪声，模型被淹没，
+/// 分不清"这一步做了没"，于是重述计划。
+///
+/// 参考 pi-mono / Hermes 的做法：工具输出截断到几千字符。
+/// 4KB 足够容纳绝大多数有用信息（报错原文、命令结果），
+/// 又不会让单条结果霸占上下文。
+pub const MAX_TOOL_RESULT_CHARS: usize = 4000;
+
+/// 连续重复同一工具调用的容忍上限。
+///
+/// 超过即判定为「循环」并强制打断 —— 评测中模型曾连续 10+ 次喊同一个命令，
+/// 白耗 8 分钟。设 5 次：既容忍偶发的合理重试，又能及时止损。
+pub const MAX_CONSECUTIVE_REPEATS: usize = 5;
+
+/// 把工具结果裁剪到上限内。
+///
+/// 策略：**保留头尾、中间省略** —— 因为命令输出的关键信息
+/// 常在开头（命令回显/表头）与结尾（错误/统计），中间是重复行。
+fn shrink_tool_result(content: &str, max: usize) -> String {
+    let total = content.chars().count();
+    if total <= max {
+        return content.to_string();
+    }
+
+    let head_len = max * 6 / 10; // 60% 给头部
+    let tail_len = max - head_len - 40; // 其余给尾部（留出省略标记空间）
+
+    let head: String = content.chars().take(head_len).collect();
+    let tail: String = content
+        .chars()
+        .rev()
+        .take(tail_len)
+        .collect::<Vec<char>>()
+        .into_iter()
+        .rev()
+        .collect();
+
+    format!(
+        "{}\n\n…（中间省略 {} 字符，原文共 {} 字符。若需完整内容请用更精确的命令或读文件）…\n\n{}",
+        head,
+        total - head_len - tail_len,
+        total,
+        tail
+    )
+}
+
+/// 一次工具调用的指纹（工具名 + 参数），用于识别重复调用。
+fn call_fingerprint(call: &RawToolCall) -> String {
+    let args = serde_json::to_string(&call.arguments).unwrap_or_default();
+    format!("{}::{}", call.tool, args)
+}
+
+/// 把工具结果包成回传给模型的文本。
+///
+/// 除截断外，还标注是否为**重复调用** —— 重复时提示模型
+/// 「这个命令刚执行过，结果未变」，避免它以为没执行而反复重试。
+fn render_tool_result(
+    call: &RawToolCall,
+    content: &str,
+    is_error: bool,
+    repeat_count: usize,
+) -> String {
+    let body = shrink_tool_result(content, MAX_TOOL_RESULT_CHARS);
+
+    let mut out = format!(
+        "[TOOL_RESULT tool={} ok={}]\n{}",
+        call.tool,
+        !is_error,
+        body
+    );
+
+    if repeat_count > 1 {
+        out.push_str(&format!(
+            "\n（注意：这是第 {} 次执行**完全相同**的调用，结果与上次一致。\
+             如果这一步已经完成，请直接进行下一步，不要重复调用。）",
+            repeat_count
+        ));
+    }
+
+    out.push_str("\n[/TOOL_RESULT]");
+    out
+}
 struct ToolOutcome {
     content: String,
     is_error: bool,
@@ -890,21 +1033,122 @@ pub fn format_tool_notice(tool: &str, args_summary: &str, ok: bool) -> String {
 
 /// 解析模型输出中的工具调用块。
 ///
-/// 支持**两种格式**（2026-10-05 实测：DeepSeek 系模型会混用）：
+/// 支持**三种格式**（实测各家模型会混用，全都要认）：
 ///
 /// 1. 项目约定的文本协议（固定区里声明的）：
 ///    `<tool_call>{"tool":"read","arguments":{"path":"/a"}}</tool_call>`
-/// 2. DeepSeek 原生 **DSML** 格式（模型偶尔"说漏嘴"用出来）：
+/// 2. DeepSeek 原生 **DSML** 格式：
 ///    `<DSML invoke name="read"><DSML parameter name="path">/a</DSML parameter></DSML invoke>`
-///    其中标记分隔符是全角竖线 U+FF5C（不是半角 `|`）。
+///    （标记分隔符是全角竖线 U+FF5C）
+/// 3. **LongCat 原生格式**（2026-10-05 实测）：
+///    ```text
+///    <longcat_tool_call>bash
+///    <longcat_arg_key>command</longcat_arg_key>
+///    <longcat_arg_value>ls -la</longcat_arg_value>
+///    </longcat_tool_call>
+///    ```
+///    即：工具名直接跟在开标签后，参数用 key/value 成对标签表示。
 ///
-/// 两种都解析，避免模型换格式就"哑火"。
+/// 三者都解析，避免模型换格式就"哑火"。
 pub fn parse_tool_calls(text: &str) -> Vec<RawToolCall> {
     let mut calls = parse_text_protocol_calls(text);
+    if calls.is_empty() {
+        calls = parse_longcat_calls(text);
+    }
     if calls.is_empty() {
         calls = parse_dsml_calls(text);
     }
     calls
+}
+
+/// 解析 **LongCat 原生**格式的工具调用。
+///
+/// 形如：
+/// ```text
+/// <longcat_tool_call>bash
+/// <longcat_arg_key>command</longcat_arg_key>
+/// <longcat_arg_value>ls -la</longcat_arg_value>
+/// </longcat_tool_call>
+/// ```
+///
+/// 要点：
+///   · 工具名紧跟在 `<longcat_tool_call>` 之后（同一行，可能带空白）
+///   · 参数由 `<longcat_arg_key>K</longcat_arg_key>` +
+///     `<longcat_arg_value>V</longcat_arg_value>` 成对出现
+///   · 一次回复可能有多个 `<longcat_tool_call>` 块
+fn parse_longcat_calls(text: &str) -> Vec<RawToolCall> {
+    const OPEN: &str = "<longcat_tool_call>";
+    const CLOSE: &str = "</longcat_tool_call>";
+    const KEY_OPEN: &str = "<longcat_arg_key>";
+    const KEY_CLOSE: &str = "</longcat_arg_key>";
+    const VAL_OPEN: &str = "<longcat_arg_value>";
+    const VAL_CLOSE: &str = "</longcat_arg_value>";
+
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+
+    while let Some(rel) = text[cursor..].find(OPEN) {
+        let body_start = cursor + rel + OPEN.len();
+        let Some(close_rel) = text[body_start..].find(CLOSE) else {
+            break;
+        };
+        let body_end = body_start + close_rel;
+        let body = &text[body_start..body_end];
+
+        // 工具名：开标签之后的第一个词
+        let tool = body
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+
+        if !tool.is_empty() {
+            // 收集 key/value 对
+            let mut args = serde_json::Map::new();
+            let mut pcursor = 0usize;
+
+            while let Some(krel) = body[pcursor..].find(KEY_OPEN) {
+                let kstart = pcursor + krel + KEY_OPEN.len();
+                let Some(kclose_rel) = body[kstart..].find(KEY_CLOSE) else {
+                    break;
+                };
+                let kend = kstart + kclose_rel;
+                let key = body[kstart..kend].trim().to_string();
+
+                // 在 key 之后找 value
+                let after_key = kend + KEY_CLOSE.len();
+                let Some(vrel) = body[after_key..].find(VAL_OPEN) else {
+                    break;
+                };
+                let vstart = after_key + vrel + VAL_OPEN.len();
+                let Some(vclose_rel) = body[vstart..].find(VAL_CLOSE) else {
+                    break;
+                };
+                let vend = vstart + vclose_rel;
+                let value = body[vstart..vend].trim().to_string();
+
+                if !key.is_empty() {
+                    args.insert(key, serde_json::Value::String(value));
+                }
+
+                pcursor = vend + VAL_CLOSE.len();
+            }
+
+            out.push(RawToolCall {
+                tool,
+                arguments: if args.is_empty() {
+                    serde_json::Value::Null
+                } else {
+                    serde_json::Value::Object(args)
+                },
+            });
+        }
+
+        cursor = body_end + CLOSE.len();
+    }
+
+    out
 }
 
 /// 全角竖线（U+FF5C），DSML 标记的分隔符。
@@ -1301,5 +1545,106 @@ mod tests {
     fn plain_text_with_dsml_word_but_no_invoke_yields_nothing() {
         let text = "这里提到了 DSML 这个词，但没有实际的调用结构。";
         assert!(parse_tool_calls(text).is_empty());
+    }
+
+    // ── LongCat 原生格式（2026-10-05 实测抓到的真实输出）──
+
+    #[test]
+    fn parses_longcat_native_format() {
+        // 逐字复刻实测抓到的格式
+        let text = "<longcat_tool_call>bash\n<longcat_arg_key>command</longcat_arg_key>\n<longcat_arg_value>mkdir -p wordfreq/wordfreq wordfreq/tests</longcat_arg_value>\n</longcat_tool_call>";
+        let calls = parse_tool_calls(text);
+        assert_eq!(calls.len(), 1, "LongCat 格式应被解析");
+        assert_eq!(calls[0].tool, "bash");
+        assert_eq!(
+            calls[0].arguments["command"],
+            "mkdir -p wordfreq/wordfreq wordfreq/tests"
+        );
+    }
+
+    #[test]
+    fn parses_longcat_multiple_blocks() {
+        let text = "<longcat_tool_call>read\n<longcat_arg_key>path</longcat_arg_key>\n<longcat_arg_value>/tmp/a</longcat_arg_value>\n</longcat_tool_call>\n<longcat_tool_call>write\n<longcat_arg_key>path</longcat_arg_key>\n<longcat_arg_value>/tmp/b</longcat_arg_value>\n</longcat_tool_call>";
+        let calls = parse_tool_calls(text);
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].tool, "read");
+        assert_eq!(calls[1].tool, "write");
+        assert_eq!(calls[1].arguments["path"], "/tmp/b");
+    }
+
+    #[test]
+    fn parses_longcat_multiple_params() {
+        let text = "<longcat_tool_call>memory\n<longcat_arg_key>action</longcat_arg_key>\n<longcat_arg_value>add</longcat_arg_value>\n<longcat_arg_key>content</longcat_arg_key>\n<longcat_arg_value>用户喜欢 neovim</longcat_arg_value>\n</longcat_tool_call>";
+        let calls = parse_tool_calls(text);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].tool, "memory");
+        assert_eq!(calls[0].arguments["action"], "add");
+        assert_eq!(calls[0].arguments["content"], "用户喜欢 neovim");
+    }
+
+    #[test]
+    fn text_protocol_priority_over_longcat() {
+        let text = r#"<tool_call>{"tool":"read","arguments":{"path":"/a"}}</tool_call>"#;
+        let calls = parse_tool_calls(text);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].tool, "read");
+    }
+    // ── 工具结果截断与循环检测（2026-10-05 对照评测的教训）──
+
+    #[test]
+    fn tool_result_under_limit_is_unchanged() {
+        let content = "短输出";
+        assert_eq!(shrink_tool_result(content, 4000), content);
+    }
+
+    #[test]
+    fn tool_result_over_limit_is_truncated_with_marker() {
+        let content = "行
+".repeat(5000); // 1 万字符
+        let out = shrink_tool_result(&content, 1000);
+        assert!(out.chars().count() < 1200, "应被压到上限附近");
+        assert!(out.contains("中间省略"), "应有省略标记: {}", &out[..200.min(out.len())]);
+        assert!(out.contains("原文共"), "应告知原文大小");
+    }
+
+    #[test]
+    fn tool_result_keeps_head_and_tail() {
+        let content = format!("HEAD{}TAIL", "x".repeat(10000));
+        let out = shrink_tool_result(&content, 500);
+        assert!(out.starts_with("HEAD"), "头部应保留");
+        assert!(out.ends_with("TAIL"), "尾部应保留");
+    }
+
+    #[test]
+    fn fingerprint_differs_by_args() {
+        let a = RawToolCall { tool: "bash".into(), arguments: serde_json::json!({"command": "ls"}) };
+        let b = RawToolCall { tool: "bash".into(), arguments: serde_json::json!({"command": "pwd"}) };
+        let c = RawToolCall { tool: "read".into(), arguments: serde_json::json!({"command": "ls"}) };
+        assert_ne!(call_fingerprint(&a), call_fingerprint(&b), "参数不同应对应不同指纹");
+        assert_ne!(call_fingerprint(&a), call_fingerprint(&c), "工具名不同应对应不同指纹");
+        assert_eq!(call_fingerprint(&a), call_fingerprint(&a));
+    }
+
+    #[test]
+    fn repeated_call_is_annotated_in_result() {
+        let call = RawToolCall { tool: "bash".into(), arguments: serde_json::json!({"command": "mkdir -p a"}) };
+        let first = render_tool_result(&call, "ok", false, 1);
+        assert!(!first.contains("第 2 次"), "首次调用不该有重复标注");
+
+        let third = render_tool_result(&call, "ok", false, 3);
+        assert!(third.contains("第 3 次"), "重复时应标注次数: {}", third);
+        assert!(third.contains("不要重复调用"), "应提示不要重复");
+    }
+
+    #[test]
+    fn repeat_threshold_is_sane() {
+        assert!(MAX_CONSECUTIVE_REPEATS >= 3, "阈值太小会误杀合理重试");
+        assert!(MAX_CONSECUTIVE_REPEATS <= 10, "阈值太大就来不及止损");
+    }
+
+    #[test]
+    fn tool_result_char_limit_is_sane() {
+        assert!(MAX_TOOL_RESULT_CHARS >= 2000, "太小会丢有用信息");
+        assert!(MAX_TOOL_RESULT_CHARS <= 8000, "太大会让噪声淹没模型");
     }
 }

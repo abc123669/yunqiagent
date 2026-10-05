@@ -81,7 +81,14 @@ pub fn build_chat_request(
     }
 
     // ── 动态区末位：当前用户消息 ──
-    messages.push(ChatMessage::user(user));
+    // ── messages[1..]：动态区 ──
+    //
+    // 注意：`user` 为**空**时跳过追加 —— agent 循环只在首轮注入原始任务
+    // （任务已在 `history` 里），后续轮次不应重复追加，
+    // 否则模型每轮都被末尾的重复任务"重置"，陷入反复重述计划的循环。
+    if !user.is_empty() {
+        messages.push(ChatMessage::user(user));
+    }
 
     let dynamic_messages = messages.len() - 1;
     let request = ChatRequest {
