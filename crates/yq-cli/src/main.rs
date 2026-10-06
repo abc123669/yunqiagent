@@ -78,6 +78,15 @@ enum Command {
         heartbeat: Option<String>,
     },
 
+    /// 启动 **Kenkin Chat** 接入服务（好友自研聊天软件，OneBot v11）
+    ///
+    /// 凭据从 ~/.yunqiagent/config.toml 的 [kenkin] 段读取。
+    ServeKenkin {
+        /// 心跳间隔（如 30m / 0m 禁用）；缺省读配置文件
+        #[arg(long)]
+        heartbeat: Option<String>,
+    },
+
     /// 启动 **QQ 开放平台官方机器人**服务（无需 QQ 客户端）
     ServeOfficial {
         /// 只测试连通性：获取 token + 查机器人信息后退出
@@ -148,7 +157,11 @@ async fn main() -> Result<()> {
             mode,
             endpoint,
             heartbeat,
-        } => cmd_serve(mode, endpoint, heartbeat, cli.debug_cache_prefix).await,
+        } => cmd_serve(mode, endpoint, heartbeat, cli.debug_cache_prefix, false).await,
+
+        Command::ServeKenkin { heartbeat } => {
+            cmd_serve(None, None, heartbeat, cli.debug_cache_prefix, true).await
+        }
         Command::Mem { action } => cmd_mem(action).await,
         Command::Config { init } => cmd_config(init),
         Command::ServeOfficial { probe } => cmd_serve_official(probe).await,
@@ -518,16 +531,43 @@ async fn cmd_serve(
     endpoint: Option<String>,
     heartbeat: Option<String>,
     debug_cache_prefix: bool,
+    use_kenkin: bool,
 ) -> Result<()> {
-    use yq_onebot::ws::{connect, Mode};
+    use yq_onebot::ws::{connect_with_token, Mode};
     use yq_qq::{Router, SessionMap, TriggerPolicy};
 
     let app_cfg = AppConfig::load();
 
-    // 命令行参数覆盖配置文件的 [qq] 段
-    let mode_str = mode.unwrap_or_else(|| app_cfg.qq.mode.clone());
-    let endpoint = endpoint.unwrap_or_else(|| app_cfg.qq.endpoint.clone());
-    let heartbeat = heartbeat.unwrap_or_else(|| app_cfg.qq.heartbeat.clone());
+    // Kenkin Chat：从 [kenkin] 段读凭据，固定走 forward + Bearer token
+    let (mode_str, endpoint, heartbeat, bearer) = if use_kenkin {
+        let k = &app_cfg.kenkin;
+        if !k.is_ready() {
+            anyhow::bail!(
+                "[kenkin] 配置不完整：需要 enabled=true、token、ws_url\n\
+                 当前：enabled={} token={} ws_url={}",
+                k.enabled,
+                if k.token.is_empty() { "（空）" } else { "已设置" },
+                k.ws_url
+            );
+        }
+        println!("── Kenkin Chat 接入 ──");
+        println!("  机器人: {} ", k.name);
+        println!("  端点:   {}", k.ws_url);
+        println!("  令牌:   {}…", &k.token.chars().take(10).collect::<String>());
+        (
+            "forward".to_string(),
+            k.ws_url.clone(),
+            heartbeat.unwrap_or_else(|| app_cfg.qq.heartbeat.clone()),
+            Some(k.token.clone()),
+        )
+    } else {
+        (
+            mode.unwrap_or_else(|| app_cfg.qq.mode.clone()),
+            endpoint.unwrap_or_else(|| app_cfg.qq.endpoint.clone()),
+            heartbeat.unwrap_or_else(|| app_cfg.qq.heartbeat.clone()),
+            None,
+        )
+    };
 
     let prefix = build_static_prefix();
     if debug_cache_prefix {
@@ -555,7 +595,7 @@ async fn cmd_serve(
         other => anyhow::bail!("未知模式 `{}`（应为 forward 或 reverse）", other),
     };
 
-    let conn = connect(mode, &endpoint).await?;
+    let conn = connect_with_token(mode, &endpoint, bearer).await?;
     let mut events = conn.events;
     let actions = conn.actions.clone();
 
@@ -1217,7 +1257,7 @@ async fn handle_official_message(
             if t.trim().is_empty() {
                 continue;
             }
-            let plain = yq_qq::markdown_to_plain(&t);
+            let plain = yq_qq::markdown_to_plain(&yq_qq::sanitize_or_replace(&t));
             let parts = yq_qq::format_reply_with_limit(&plain, yq_qq::QQ_OFFICIAL_MAX_CHARS);
             for part in parts {
                 let body = if first && !msg_id.is_empty() {
@@ -1365,7 +1405,12 @@ async fn send_with_ledger(
     chat_key: &str,
     text: &str,
 ) -> Result<(), String> {
-    let plain = yq_qq::markdown_to_plain(text);
+    // ── 净化：拦截模型"说漏嘴"的框架元信息（见 yq_qq::sanitize）──
+    //
+    // 实测模型偶发输出 Hermes 风格的会话压缩摘要（训练数据里见过类似产物），
+    // 对用户来说是"bot 突然说莫名其妙的话"。这里在发送前拦下并换成诚实说明。
+    let sanitized = yq_qq::sanitize_or_replace(text);
+    let plain = yq_qq::markdown_to_plain(&sanitized);
     let parts = yq_qq::format_reply_with_limit(&plain, yq_qq::QQ_OFFICIAL_MAX_CHARS);
 
     let scene_str = match scene {

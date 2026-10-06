@@ -104,6 +104,58 @@ pub struct AppConfig {
     /// QQ 官方机器人接入
     #[serde(default)]
     pub qq_official: QqOfficialConfig,
+    /// Kenkin Chat 接入（好友自研聊天软件，OneBot v11 反向 WS）
+    #[serde(default)]
+    pub kenkin: KenkinConfig,
+}
+
+/// Kenkin Chat 接入配置。
+///
+/// KEN 是 OICQ 生态的 OneBot v11 服务端：
+///   · 我们**主动连**它的反向 WS 端点（如 `/bot/v11/ws/3`）
+///   · 用 `Authorization: Bearer <token>` 鉴权
+///   · **路径编号 = 机器人槽位**，同编号后到踢先到，不同编号可同时在线
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct KenkinConfig {
+    /// 是否启用
+    #[serde(default)]
+    pub enabled: bool,
+    /// 机器人名称（仅用于日志/展示）
+    #[serde(default = "default_kenkin_name")]
+    pub name: String,
+    /// 接入令牌（KEN 平台发放）
+    #[serde(default)]
+    pub token: String,
+    /// 反向 WS 端点。**建议带路径编号**（如 `/bot/v11/ws/3`）——
+    /// 不带编号会让服务端把你路由到默认槽位，容易与别的客户端互踢。
+    #[serde(default = "default_kenkin_ws")]
+    pub ws_url: String,
+}
+
+fn default_kenkin_name() -> String {
+    "YQBot".to_string()
+}
+
+fn default_kenkin_ws() -> String {
+    "wss://chat.kenkin.top:65533/bot/v11/ws".to_string()
+}
+
+impl Default for KenkinConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            name: default_kenkin_name(),
+            token: String::new(),
+            ws_url: default_kenkin_ws(),
+        }
+    }
+}
+
+impl KenkinConfig {
+    /// 配置是否完整可用。
+    pub fn is_ready(&self) -> bool {
+        self.enabled && !self.token.trim().is_empty() && !self.ws_url.trim().is_empty()
+    }
 }
 
 impl Default for AppConfig {
@@ -113,6 +165,7 @@ impl Default for AppConfig {
             llm: LlmConfig::default(),
             qq: QqConfig::default(),
             qq_official: QqOfficialConfig::default(),
+            kenkin: KenkinConfig::default(),
         }
     }
 }

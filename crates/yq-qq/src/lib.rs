@@ -15,6 +15,7 @@ pub mod commands;
 pub mod filter;
 pub mod format;
 pub mod markdown;
+pub mod sanitize;
 pub mod router;
 pub mod session;
 
@@ -25,5 +26,6 @@ pub use format::{
     QQ_MAX_MESSAGE_CHARS, QQ_OFFICIAL_MAX_CHARS,
 };
 pub use markdown::markdown_to_plain;
+pub use sanitize::{sanitize_or_replace, SanitizeVerdict};
 pub use router::{IncomingMessage, MessageKind, Router};
 pub use session::SessionMap;

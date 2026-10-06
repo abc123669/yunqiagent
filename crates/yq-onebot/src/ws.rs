@@ -41,19 +41,30 @@ pub struct OneBotConnection {
     pub mode: Mode,
 }
 
-/// 启动 OneBot 连接。
-///
-/// 正向模式：`endpoint` 形如 `ws://127.0.0.1:3001`。
-/// 反向模式：`endpoint` 形如 `0.0.0.0:6700`（监听地址）。
+/// 启动 OneBot 连接（无鉴权，兼容 NapCat 等本地实现）。
 pub async fn connect(mode: Mode, endpoint: &str) -> Result<OneBotConnection> {
+    connect_with_token(mode, endpoint, None).await
+}
+
+/// 启动 OneBot 连接，可带 Bearer token。
+///
+/// 正向模式：`endpoint` 形如 `ws://127.0.0.1:3001`；
+///          需要鉴权的服务端（如 Kenkin Chat）用 `token` 传令牌。
+/// 反向模式：`endpoint` 形如 `0.0.0.0:6700`（监听地址）；`token` 忽略。
+pub async fn connect_with_token(
+    mode: Mode,
+    endpoint: &str,
+    token: Option<String>,
+) -> Result<OneBotConnection> {
     let (event_tx, event_rx) = mpsc::channel::<Event>(64);
     let (action_tx, action_rx) = mpsc::channel::<Action>(64);
 
     match mode {
         Mode::Forward => {
             let url = endpoint.to_string();
+            let token = token.clone();
             tokio::spawn(async move {
-                if let Err(e) = forward_loop(&url, event_tx, action_rx).await {
+                if let Err(e) = forward_loop(&url, token, event_tx, action_rx).await {
                     tracing::error!("正向 WS 连接结束: {}", e);
                 }
             });
@@ -78,12 +89,40 @@ pub async fn connect(mode: Mode, endpoint: &str) -> Result<OneBotConnection> {
 }
 
 /// 正向连接循环。
+///
+/// `bearer_token` 非空时，会用 `Authorization: Bearer <token>` 完成握手。
+///
+/// ## 为什么需要自定义 header（2026-10-06 加）
+///
+/// Kenkin Chat 的反向 WS 端点要求 `Authorization: Bearer <token>` 鉴权；
+/// 而 NapCat 之类的本地 OneBot 实现通常不需要。因此把 token 做成可选参数，
+/// 两种场景共用同一条正向连接路径。
 async fn forward_loop(
     url: &str,
+    bearer_token: Option<String>,
     event_tx: mpsc::Sender<Event>,
     mut action_rx: ActionStream,
 ) -> Result<()> {
-    let (ws_stream, _) = tokio_tungstenite::connect_async(url)
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    let mut request = url
+        .into_client_request()
+        .with_context(|| format!("构造 WS 请求失败: {}", url))?;
+
+    if let Some(token) = bearer_token.as_deref() {
+        if !token.trim().is_empty() {
+            let value = format!("Bearer {}", token.trim());
+            request.headers_mut().insert(
+                "Authorization",
+                value
+                    .parse()
+                    .context("Authorization 头构造失败（token 含非法字符？）")?,
+            );
+            tracing::debug!("正向 WS 已附加 Authorization 头");
+        }
+    }
+
+    let (ws_stream, _) = tokio_tungstenite::connect_async(request)
         .await
         .with_context(|| format!("无法连接正向 WS: {}", url))?;
     tracing::info!("正向 WS 已连接: {}", url);
