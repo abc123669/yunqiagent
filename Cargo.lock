@@ -4438,6 +4438,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "tracing",
+ "yq-core",
 ]
 
 [[package]]

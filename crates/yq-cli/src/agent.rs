@@ -1054,16 +1054,9 @@ pub fn summarize_args(args: &serde_json::Value) -> String {
     }
 }
 
-/// 按字符数截断（中文安全）。
+/// 按字符数截断（中文安全），超长时追加省略号。
 fn truncate_chars(s: &str, max: usize) -> String {
-    let chars: Vec<char> = s.chars().collect();
-    if chars.len() <= max {
-        s.to_string()
-    } else {
-        let mut t: String = chars[..max].iter().collect();
-        t.push('…');
-        t
-    }
+    yq_core::truncate_ellipsis(s, max)
 }
 
 /// 截断日志文本（保留换行的可见形式，便于诊断格式问题）。

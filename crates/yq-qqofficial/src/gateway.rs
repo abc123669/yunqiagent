@@ -322,7 +322,7 @@ async fn run_once(
         let payload: Payload = match serde_json::from_str(&text) {
             Ok(p) => p,
             Err(e) => {
-                tracing::debug!("无法解析的下行消息（已忽略）: {} | {}", truncate(&text, 200), e);
+                tracing::debug!("无法解析的下行消息（已忽略）: {} | {}", yq_core::truncate(&text, 200), e);
                 continue;
             }
         };
@@ -445,16 +445,6 @@ where
         .map_err(|e| GatewayError::Ws(e.to_string()))
 }
 
-/// 截断日志文本。
-fn truncate(s: &str, max: usize) -> String {
-    let chars: Vec<char> = s.chars().collect();
-    if chars.len() <= max {
-        s.to_string()
-    } else {
-        chars[..max].iter().collect()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -488,12 +478,6 @@ mod tests {
         assert_eq!(p.backoff(0), Duration::from_millis(500));
         assert_eq!(p.backoff(1), Duration::from_secs(1));
         assert_eq!(p.backoff(5), Duration::from_secs(5));
-    }
-
-    #[test]
-    fn truncate_helper_handles_cjk() {
-        assert_eq!(truncate("你好世界", 2), "你好");
-        assert_eq!(truncate("短", 10), "短");
     }
 
     // ── 退避重置纪律（回归测试，2026-10-06）──

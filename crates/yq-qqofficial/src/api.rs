@@ -242,7 +242,7 @@ impl OfficialApi {
             let text = resp.text().await.unwrap_or_default();
             return Err(ApiError::Api {
                 code: Some(status.as_u16() as i64),
-                message: truncate(&text, 300),
+                message: yq_core::truncate_ellipsis(&text, 300),
             });
         }
 
@@ -288,18 +288,6 @@ impl OfficialApi {
         }
 
         Ok(resp.url)
-    }
-}
-
-/// 截断过长文本（错误信息用）。
-fn truncate(s: &str, max: usize) -> String {
-    let chars: Vec<char> = s.chars().collect();
-    if chars.len() <= max {
-        s.to_string()
-    } else {
-        let mut t: String = chars[..max].iter().collect();
-        t.push_str("…");
-        t
     }
 }
 
@@ -366,17 +354,5 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, ApiError::MissingGroupOpenid));
-    }
-
-    #[test]
-    fn truncate_keeps_short_text_intact() {
-        assert_eq!(truncate("短", 10), "短");
-    }
-
-    #[test]
-    fn truncate_cuts_long_text() {
-        let long = "啊".repeat(500);
-        let out = truncate(&long, 10);
-        assert_eq!(out.chars().count(), 11); // 10 + 省略号
     }
 }

@@ -8,6 +8,8 @@ use std::sync::{Arc, RwLock};
 use futures_util::StreamExt;
 use tokio::sync::mpsc;
 
+use yq_core::truncate_with_marker;
+
 use crate::config::LlmConfig;
 use crate::types::{ChatRequest, ChatResponse, StreamEvent, TokenChunk};
 
@@ -171,7 +173,7 @@ impl LlmClient {
                     let body = r.text().await.unwrap_or_default();
                     LlmError::Status {
                         status,
-                        body: truncate(&body, 500),
+                        body: truncate_with_marker(&body, 500, "…(截断)"),
                     }
                 }
                 Err(e) => LlmError::Http(e),
@@ -225,7 +227,7 @@ impl LlmClient {
             let body = resp.text().await.unwrap_or_default();
             return Err(LlmError::Status {
                 status: status.as_u16(),
-                body: truncate(&body, 500),
+                body: truncate_with_marker(&body, 500, "…(截断)"),
             });
         }
 
@@ -337,18 +339,6 @@ impl LlmClient {
             on_delta(&chunk.text);
         }
         Ok(out)
-    }
-}
-
-/// 截断过长的错误体，避免日志爆炸。
-fn truncate(s: &str, max: usize) -> String {
-    let chars: Vec<char> = s.chars().collect();
-    if chars.len() <= max {
-        s.to_string()
-    } else {
-        let mut t: String = chars[..max].iter().collect();
-        t.push_str("…(截断)");
-        t
     }
 }
 
