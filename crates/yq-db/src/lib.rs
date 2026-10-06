@@ -4,6 +4,7 @@
 //!   · 构建 PostgreSQL 连接池（sqlx）
 //!   · 运行数据库迁移（sqlx::migrate!，迁移文件内嵌进二进制）
 //!   · 统一错误类型
+//!   · 工具调用审计落库（audit 模块，写 `op_audit` 表）
 //!
 //! 规范：
 //!   · 所有标识符一律 snake_case
@@ -12,6 +13,8 @@
 use std::time::Duration;
 
 use sqlx::postgres::{PgPool, PgPoolOptions};
+
+pub mod audit;
 
 /// yq-db 统一错误类型。
 #[derive(Debug, thiserror::Error)]

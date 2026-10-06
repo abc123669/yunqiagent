@@ -162,6 +162,11 @@ pub struct Agent {
     journal: Arc<std::sync::Mutex<crate::stop::OpJournal>>,
     /// 是否启用操作前备份（关闭可省 IO，但 /stop 无法回滚）
     backup_enabled: bool,
+    /// 数据库连接池（仅用于工具调用审计）。
+    ///
+    /// **可选**是有意为之：`repl` / `tui` 等路径可能没有池，
+    /// 此时审计降级为「只打日志」，不影响 Agent 其余行为。
+    pool: Option<sqlx::PgPool>,
 }
 
 /// 累计 token 用量统计。
@@ -190,11 +195,13 @@ impl Agent {
     /// `memories` 会被注册进工具表（`memory` 工具，追加在五工具**之后**），
     /// 让模型可以自己读写长期记忆；注册顺序仍由 `ToolRegistry::with_memory` 写死，
     /// 前五个工具的定义字节不受影响。
+    /// `pool` 为工具调用审计提供落库能力；传 `None` 则只记日志。
     pub fn new(
         llm_config: LlmConfig,
         prefix: Arc<StaticPrefix>,
         memories: yq_memory::Memories,
         config: AgentConfig,
+        pool: Option<sqlx::PgPool>,
     ) -> Result<Self> {
         let llm = LlmClient::new(llm_config)?;
         Ok(Self {
@@ -208,6 +215,7 @@ impl Agent {
             ),
             journal: Arc::new(std::sync::Mutex::new(crate::stop::OpJournal::new())),
             backup_enabled: true,
+            pool,
         })
     }
 
@@ -580,24 +588,39 @@ impl Agent {
                 };
 
                 // ── 危险操作：执行前做快照备份（供 /stop 回滚）──
-                if let Some(record) = self.snapshot_before(&call).await {
+                //
+                // 这里**只登记内存日志**，落库由下面的审计统一负责，
+                // 避免同一件事写两遍、字段还各说各话。
+                let snapshot = self.snapshot_before(&call).await;
+                if let Some(record) = &snapshot {
                     if let Ok(mut j) = self.journal.lock() {
-                        j.push(record);
+                        j.push(record.clone());
                     }
                 }
 
                 // ── 执行工具，并与中断信号竞争（立即停止，不等本轮跑完）──
-                let result = tokio::select! {
+                let (result, was_interrupted) = tokio::select! {
                     biased;
-                    r = self.execute_tool(&call) => r,
+                    r = self.execute_tool(&call) => (r, false),
                     _ = stop.wait() => {
                         tracing::warn!("工具执行被 /stop 打断（{}）", call.tool);
-                        ToolOutcome {
-                            content: "（执行被 /stop 中断）".to_string(),
-                            is_error: true,
-                        }
+                        (
+                            ToolOutcome {
+                                content: "（执行被 /stop 中断）".to_string(),
+                                is_error: true,
+                            },
+                            true,
+                        )
                     }
                 };
+
+                // ── 工具调用审计：每一次执行都留痕（不只是危险操作）──
+                //
+                // 放在 select 之后而非之前，才能同时覆盖「结果如何」与
+                // 「被 /stop 打断」两种结局。审计写失败不影响工具循环
+                // （见 yq-db::audit 的 fail-open 说明）。
+                self.audit_tool_call(&call, &result.content, result.is_error, was_interrupted, snapshot.as_ref())
+                    .await;
 
                 // 「调用了什么工具」的简短通知（不含完整参数/结果）
                 let args_summary = summarize_args(&call.arguments);
@@ -680,6 +703,58 @@ impl Agent {
             tool_invocations,
             prefix_sha256: self.prefix.sha256().to_string(),
         })
+    }
+
+    /// 把一次工具执行写进 `op_audit`（**fail-open**）。
+    ///
+    /// 五个工具都会走到这里：`read` / `delegate` 虽不破坏文件，但
+    /// 「它读了哪些文件、委派了什么任务」同样是最常被追问的问题，
+    /// 只记危险操作等于留下半截轨迹。
+    ///
+    /// 这里刻意**不返回 `Result`**：审计是观测手段，不是业务逻辑。
+    /// 一次工具执行成功了但审计写失败，正确做法是把成功照样还给模型、
+    /// 再留一条 WARN；反过来让审计去中断工具循环，等于让次要功能
+    /// 把主功能拖垮。详见 `yq-db::audit` 模块文档。
+    ///
+    /// `snapshot` 存在说明这是危险操作且已备份 —— 把备份状态一并带进
+    /// 审计行，便于运维在库里一眼看出「哪些操作还留着可回滚的备份」。
+    async fn audit_tool_call(
+        &self,
+        call: &RawToolCall,
+        content: &str,
+        is_error: bool,
+        was_interrupted: bool,
+        snapshot: Option<&crate::stop::OpRecord>,
+    ) {
+        use yq_core::ops::{
+            audit_error_summary, audit_target, AuditOutcome, AuditTool,
+        };
+
+        let tool = AuditTool::from_tool_name(&call.tool);
+        let target = audit_target(&call.tool, &call.arguments);
+        let outcome = AuditOutcome::from_is_error(is_error);
+        let error = audit_error_summary(is_error, content, was_interrupted);
+
+        let mut rec = yq_db::audit::AuditRecord::new(tool.as_str(), target, outcome.as_str());
+        if let Some(e) = error {
+            rec = rec.with_error(e);
+        }
+        // 只有真的产出了备份产物才登记路径：空 PathBuf 意味着「没备份成功」
+        // 或「本就不需要备份」，写进库里会误导运维以为有回滚点。
+        if let Some(snap) = snapshot {
+            let has_artifact = !snap.backup_path.as_os_str().is_empty();
+            let state = if has_artifact {
+                yq_core::ops::BackupState::Done
+            } else {
+                yq_core::ops::BackupState::Failed
+            };
+            rec = rec.with_backup(
+                state.as_str(),
+                has_artifact.then(|| snap.backup_path.to_string_lossy().to_string()),
+            );
+        }
+
+        yq_db::audit::record_tool_call(self.pool.as_ref(), rec).await;
     }
 
     /// 执行单个工具调用。

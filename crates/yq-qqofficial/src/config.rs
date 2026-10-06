@@ -8,6 +8,7 @@
 
 use std::time::Duration;
 
+use crate::auth::DEFAULT_TIMEOUT;
 use crate::protocol::Intents;
 
 /// 官方机器人 API 基础地址（REST）。
@@ -52,7 +53,7 @@ impl OfficialConfig {
             // 默认订阅群聊 + C2C 私聊事件
             intents: Intents::GROUP_AND_C2C,
             sandbox,
-            timeout: Duration::from_secs(30),
+            timeout: DEFAULT_TIMEOUT,
         })
     }
 
@@ -63,7 +64,7 @@ impl OfficialConfig {
             client_secret: client_secret.into(),
             intents: Intents::GROUP_AND_C2C,
             sandbox: false,
-            timeout: Duration::from_secs(30),
+            timeout: DEFAULT_TIMEOUT,
         }
     }
 

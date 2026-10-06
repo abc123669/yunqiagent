@@ -198,6 +198,12 @@ impl TokenManager {
     }
 }
 
+/// 默认 HTTP 请求超时。
+///
+/// [`crate::config::OfficialConfig`] 的默认超时以此为准，
+/// 避免同一个 30 秒在两处各写一遍、改一处忘另一处。
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// 供测试：构造一个已预置令牌的管理器（不发网络请求）。
 #[cfg(test)]
 pub(crate) fn manager_with_token(app_id: &str, secret: &str, token: &str, ttl_secs: i64) -> TokenManager {
@@ -293,6 +299,3 @@ mod tests {
         assert_eq!(mgr.token().await.unwrap(), "CACHED");
     }
 }
-
-/// 默认请求超时的说明（供调用方参考）。
-pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);

@@ -301,11 +301,18 @@ async fn pool() -> Result<sqlx::PgPool> {
 ///
 /// `memories` 透传给 `Agent::new`，使 `memory` 工具对模型可用
 /// （模型因此能主动 add/replace/remove/list 长期记忆）。
-fn build_agent(prefix: Arc<StaticPrefix>, memories: Memories) -> Result<Agent> {
+///
+/// `pool` 透传给 `Agent` 用于**工具调用审计**落库（`op_audit` 表）。
+/// 传 `None` 时审计降级为「只打日志」，Agent 其余行为完全不受影响。
+fn build_agent(
+    prefix: Arc<StaticPrefix>,
+    memories: Memories,
+    pool: Option<sqlx::PgPool>,
+) -> Result<Agent> {
     let cfg = AppConfig::load();
     // 启动即校验：密钥缺失/为空时给出可操作的报错，而不是等到第一次对话才失败
     cfg.validate()?;
-    Agent::new(cfg.llm, prefix, memories, AgentConfig::default())
+    Agent::new(cfg.llm, prefix, memories, AgentConfig::default(), pool)
 }
 
 /// `migrate`：执行迁移。
@@ -380,7 +387,8 @@ async fn cmd_repl(session: Option<String>, debug_cache_prefix: bool) -> Result<(
     let memories = Memories::new(pool.clone());
 
     // 记忆仓储先建好再构造 Agent —— memory 工具需要它
-    let agent = build_agent(prefix.clone(), memories.clone())?;
+    // pool 已有（供 Memories 用），顺带交给 Agent 做审计落库
+    let agent = build_agent(prefix.clone(), memories.clone(), Some(pool.clone()))?;
 
     let session_id = match session {
         Some(s) => Uuid::parse_str(&s).context("session 参数不是合法 UUID")?,
@@ -580,7 +588,7 @@ async fn cmd_serve(
     let memories = Memories::new(pool.clone());
 
     // 记忆仓储先建好再构造 Agent —— memory 工具需要它
-    let agent = build_agent(prefix.clone(), memories.clone())?;
+    let agent = build_agent(prefix.clone(), memories.clone(), Some(pool.clone()))?;
 
     // 会话映射（群/私聊 → agent 会话 UUID）
     let mut session_map = SessionMap::open(format!("{}/sessions.json", yq_home()));
@@ -853,7 +861,7 @@ async fn cmd_serve_official(probe: bool) -> Result<()> {
     let memories = Memories::new(pool.clone());
 
     // 记忆仓储先建好再构造 Agent —— memory 工具需要它
-    let agent = build_agent(build_static_prefix(), memories.clone())?;
+    let agent = build_agent(build_static_prefix(), memories.clone(), Some(pool.clone()))?;
 
     // 投递台账：保证"已生成未送达"的回复不丢
     let ledger = Arc::new(crate::delivery::DeliveryLedger::new(pool.clone()));
