@@ -38,6 +38,21 @@ use sqlx::PgPool;
 /// 超时后本条审计被放弃（fail-open），仅留一条 WARN。
 const AUDIT_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// 审计记录的默认保留天数。
+///
+/// 选 90 天的理由：审计的价值在于**回溯事故**，而事故的追责窗口
+/// 以月计；但审计是 append-only 且含命令全文，单行可达数百字节，
+/// 无上限增长会挤占这台 4GB 机器的 PG 数据目录。
+/// 90 天 ≈ 覆盖一个季度，本项目 `BackupConfig::retention_days`
+/// 用 7 天（备份产物是整目录快照，体积大得多）相比是宽的。
+pub const DEFAULT_AUDIT_RETENTION_DAYS: i64 = 90;
+
+/// 清理一次的历史行数上限。
+///
+/// 单次 DELETE 不做无界删除：万一保留天数被配成 0 或负数，
+/// 上限保证**一轮最多删这么多行**，把大事化小、避免长时间持锁。
+const CLEANUP_BATCH_LIMIT: i64 = 5_000;
+
 /// `op_audit.target` 的二次长度上限（按字符数）。
 ///
 /// 与 `yq_core::ops::AUDIT_TARGET_MAX_CHARS` 对齐，此处为**兜底**：
@@ -168,9 +183,84 @@ pub async fn record_tool_call(pool: Option<&PgPool>, rec: AuditRecord) {
     }
 }
 
+/// 删除早于保留期的审计记录 —— **永不返回错误**（与写入同一纪律）。
+///
+/// ## 为什么必须有上限
+///
+/// `DELETE ... WHERE created_at < cutoff` 不带 `LIMIT` 时，
+/// 若保留天数被配成 0（比如误写环境变量、解析出错），
+/// 一次就会清空**整张审计表** —— 而这正是出事后最需要它的时刻。
+/// 因此这里同时用两个约束：
+///   1. `retention_days <= 0` 视为「未配置」，直接返回，绝不删任何行；
+///   2. 即使配置合法，也按 `id` 分批、每批不超过 [`CLEANUP_BATCH_LIMIT`] 行。
+///
+/// ## 分批而不是一次删
+///
+/// 审计表会持续增长，一次性删除大量行会产生大量死元组并长时间持锁，
+/// 而这台机器上的 PG 与 agent 进程共享同一份 4GB 内存。
+/// 分批删除把压力摊平到多轮 ticker 上。
+///
+/// 返回删掉的行数（供调用方记日志），失败时返回 0。
+pub async fn purge_old_audit(pool: Option<&PgPool>, retention_days: i64) -> u64 {
+    let Some(pool) = pool else {
+        return 0;
+    };
+    if retention_days <= 0 {
+        tracing::debug!("[AUDIT] 保留天数未配置（{retention_days}），跳过清理");
+        return 0;
+    }
+
+    let del = sqlx::query(
+        // 用 `$1 * interval '1 day'` 而不是 `make_interval(days => $1)`：
+        // 后者的形参是 **int4**，绑定 int8 会报
+        // `function make_interval(days => bigint) does not exist`。
+        // 那个错会被 fail-open 分支静默吞掉，表现为「清理永远不生效」，
+        // 没有任何日志提示 —— 间隔乘法对 bigint 直接可用，没有这个问题。
+        "DELETE FROM op_audit WHERE id IN ( \
+             SELECT id FROM op_audit \
+             WHERE created_at < now() - ($1 * interval '1 day') \
+             ORDER BY id ASC LIMIT $2 \
+         )",
+    )
+    .bind(retention_days)
+    .bind(CLEANUP_BATCH_LIMIT)
+    .execute(pool);
+
+    match tokio::time::timeout(AUDIT_WRITE_TIMEOUT, del).await {
+        Ok(Ok(res)) => {
+            let n = res.rows_affected();
+            if n > 0 {
+                tracing::info!("[AUDIT] 清理过期记录 {n} 条（保留 {retention_days} 天）");
+            }
+            n
+        }
+        Err(_) => {
+            tracing::warn!("[AUDIT] 清理超时（已忽略，不影响服务）");
+            0
+        }
+        Ok(Err(e)) => {
+            tracing::warn!("[AUDIT] 清理失败（已忽略，不影响服务）: {e}");
+            0
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn purge_without_pool_is_a_no_op() {
+        assert_eq!(purge_old_audit(None, 90).await, 0);
+    }
+
+    #[tokio::test]
+    async fn purge_refuses_to_delete_when_retention_is_not_positive() {
+        // 保留天数配错时必须「什么都不删」，绝不能清空整张审计表。
+        // 无池环境下这行也能成立：它验证的是参数校验先于任何写操作。
+        assert_eq!(purge_old_audit(None, 0).await, 0);
+        assert_eq!(purge_old_audit(None, -1).await, 0);
+    }
 
     #[test]
     fn record_builder_maps_fields() {

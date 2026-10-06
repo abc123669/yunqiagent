@@ -619,6 +619,30 @@ async fn cmd_serve(
     hb_config.every = parse_interval(&heartbeat);
     let mut heartbeat_handle = yq_heartbeat::spawn(hb_config);
 
+    // ── 审计保留清理：独立 task，主循环零感知 ──
+    //
+    // op_audit 语义上是 append-only（审计记录不能被随意抹掉），
+    // 长期跑必然增长，因此在独立 task 里按天清理。
+    // 与心跳一样遵守项目硬性约束：任何旁路都不许阻塞主流程。
+    {
+        let pool = pool.clone();
+        let retention = std::env::var("YQ_AUDIT_RETENTION_DAYS")
+            .ok()
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .filter(|d| *d > 0)
+            .unwrap_or(yq_db::audit::DEFAULT_AUDIT_RETENTION_DAYS);
+        tokio::spawn(async move {
+            // 先空跑一拍：把第一次清理推到 24 小时后，
+            // 避免与启动阶段的迁移、连接池建立抢资源。
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(24 * 60 * 60));
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                yq_db::audit::purge_old_audit(Some(&pool), retention).await;
+            }
+        });
+    }
+
     let policy = TriggerPolicy::default();
     let mut self_id: i64 = 0;
 
