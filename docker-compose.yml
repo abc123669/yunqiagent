@@ -19,7 +19,8 @@ services:
       # 树莓派内存预算：PostgreSQL 常驻 < 150MB
       POSTGRES_INITDB_ARGS: "--encoding=UTF8 --locale=C"
     ports:
-      - "5432:5432"
+      # 只监听回环，数据库不对局域网暴露
+      - "127.0.0.1:5432:5432"
     volumes:
       - ./pgdata:/var/lib/postgresql/data
     # SPEC 第五节：树莓派 4B 激进调优

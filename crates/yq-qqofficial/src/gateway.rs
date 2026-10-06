@@ -132,7 +132,11 @@ async fn run_supervisor(config: OfficialConfig, tx: mpsc::Sender<OfficialEvent>)
             return;
         }
 
-        match run_once(&config, &tx, session_id.clone(), last_seq).await {
+        // 「本轮是否连通过」要跨 Err 分支回传，故用共享 AtomicBool 而非返回值。
+        // 必须是 Sync 类型：run_once 里的 await 点要求整个 future 可 Send。
+        let connected = std::sync::atomic::AtomicBool::new(false);
+
+        match run_once(&config, &tx, session_id.clone(), last_seq, &connected).await {
             Ok(state) => {
                 // 正常结束（接收端关闭）
                 if tx.is_closed() {
@@ -160,7 +164,7 @@ async fn run_supervisor(config: OfficialConfig, tx: mpsc::Sender<OfficialEvent>)
                         last_seq = None;
                     }
                 }
-                attempt += 1;
+                attempt = next_attempt(attempt, connected.load(std::sync::atomic::Ordering::Relaxed));
                 let backoff = policy.backoff(attempt);
                 tracing::warn!("连接断开（{:?} {}），{} 秒后重连", code, reason, backoff.as_secs());
                 tokio::time::sleep(backoff).await;
@@ -169,7 +173,7 @@ async fn run_supervisor(config: OfficialConfig, tx: mpsc::Sender<OfficialEvent>)
                 if tx.is_closed() {
                     return;
                 }
-                attempt += 1;
+                attempt = next_attempt(attempt, connected.load(std::sync::atomic::Ordering::Relaxed));
                 let backoff = policy.backoff(attempt);
                 tracing::warn!("网关错误: {}；{} 秒后重连", e, backoff.as_secs());
                 tokio::time::sleep(backoff).await;
@@ -184,12 +188,36 @@ struct SessionState {
     last_seq: Option<i64>,
 }
 
+/// 依据「本轮是否连通过」与「累计失败次数」决定下一档退避。
+///
+/// ## 为什么要单独抽出来
+///
+/// 退避计数器只在「正常结束」时归零是个陷阱：服务端主动重连（op=7）
+/// 会让 `run_once` 以 `Err` 返回，于是**一条完全健康的长连接**每天被
+/// 多罚一次退避：2s → 4s → 8s → … → 60s 上限后永久卡住。
+/// 真正该被累加退避的只有「压根没连上」的失败。
+///
+/// 这个纯函数让该纪律可被单测覆盖（见 `backoff_resets_after_healthy_session`）。
+fn next_attempt(attempt: u32, connected: bool) -> u32 {
+    if connected {
+        // 连通过 → 链路是通的，回到起点，别为服务端主动重连惩罚退避
+        0
+    } else {
+        attempt.saturating_add(1)
+    }
+}
+
 /// 单次连接生命周期。
+///
+/// `connected` 是给监督循环回传「本轮是否真的连通过」的出口：连接一旦
+/// 收到 READY 就置位，之后即使以 `Err` 结束（服务端 op=7 主动重连、
+/// 会话失效 4009……），监督循环也能据此把退避计数归零。
 async fn run_once(
     config: &OfficialConfig,
     tx: &mpsc::Sender<OfficialEvent>,
     resume_session: Option<String>,
     resume_seq: Option<i64>,
+    connected: &std::sync::atomic::AtomicBool,
 ) -> Result<SessionState, GatewayError> {
     let api = OfficialApi::new(config).map_err(|e| GatewayError::Protocol(e.to_string()))?;
 
@@ -312,6 +340,8 @@ async fn run_once(
 
                 // READY 事件携带 session_id
                 if raw_type == "READY" {
+                    // 链路已确认可用 —— 退避计数可以归零
+                    connected.store(true, std::sync::atomic::Ordering::Relaxed);
                     if let Some(d) = &payload.d {
                         session_id = d
                             .get("session_id")
@@ -464,5 +494,70 @@ mod tests {
     fn truncate_helper_handles_cjk() {
         assert_eq!(truncate("你好世界", 2), "你好");
         assert_eq!(truncate("短", 10), "短");
+    }
+
+    // ── 退避重置纪律（回归测试，2026-10-06）──
+    //
+    // 生产实测：健康连接被服务端每小时要求重连一次（op=7），
+    // 退避档位逐日 2s → 4s → 8s 递增，几天后永久卡在 60s 上限。
+    // 根因是计数器只在 Ok 分支归零，而 op=7 走的是 Err 分支。
+
+    #[test]
+    fn backoff_resets_after_healthy_session() {
+        // 服务端主动重连：连通过 → 计数归零
+        assert_eq!(next_attempt(0, true), 0);
+        assert_eq!(next_attempt(1, true), 0);
+        assert_eq!(next_attempt(5, true), 0);
+        assert_eq!(next_attempt(59, true), 0);
+    }
+
+    #[test]
+    fn backoff_grows_only_when_never_connected() {
+        // 压根没连上（DNS 失败 / 被墙 / 鉴权前断线）→ 继续累加
+        assert_eq!(next_attempt(0, false), 1);
+        assert_eq!(next_attempt(1, false), 2);
+        assert_eq!(next_attempt(5, false), 6);
+    }
+
+    #[test]
+    fn hourly_server_reconnect_never_escalates() {
+        // 复现生产场景：每小时一次服务端主动重连，连一天都不该涨退避
+        let mut attempt = 0u32;
+        for _ in 0..24 {
+            attempt = next_attempt(attempt, true);
+        }
+        assert_eq!(attempt, 0, "健康连接下退避计数必须始终为 0");
+        assert_eq!(
+            ReconnectPolicy::default().backoff(attempt),
+            Duration::from_secs(1),
+            "第一档退避不应被累积惩罚"
+        );
+    }
+
+    #[test]
+    fn genuine_outage_still_escalates_then_recovers() {
+        // 真断网：连续失败应当逐级退避（别把真故障也压成 1s 硬重连）
+        let mut attempt = 0u32;
+        for _ in 0..4 {
+            attempt = next_attempt(attempt, false);
+        }
+        assert_eq!(attempt, 4);
+        // 网络恢复（这一轮连上了）→ 立刻回到起点
+        assert_eq!(next_attempt(attempt, true), 0);
+    }
+
+    #[test]
+    fn backoff_does_not_overflow_on_pathological_repeat() {
+        // 连不上又连不上很久：饱和而非回绕
+        let mut attempt = 0u32;
+        for _ in 0..10_000 {
+            attempt = next_attempt(attempt, false);
+        }
+        assert_eq!(attempt, 10_000);
+        // 上限依然生效
+        assert_eq!(
+            ReconnectPolicy::default().backoff(attempt),
+            Duration::from_secs(60)
+        );
     }
 }

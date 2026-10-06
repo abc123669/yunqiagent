@@ -21,8 +21,10 @@ use tokio::sync::mpsc;
 /// 心跳投递目标。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum Target {
     /// 发往 QQ
+    #[default]
     Qq,
     /// 仅本地落盘
     Local,
@@ -30,11 +32,6 @@ pub enum Target {
     Both,
 }
 
-impl Default for Target {
-    fn default() -> Self {
-        Target::Qq
-    }
-}
 
 /// 心跳配置。
 #[derive(Debug, Clone)]

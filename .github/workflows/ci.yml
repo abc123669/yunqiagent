@@ -1,0 +1,63 @@
+# ═══════════════════════════════════════════════════════════════
+#  yunqiagent 持续集成 —— 格式检查 / 静态检查 / 单元测试
+#
+#  触发时机：
+#    push / pull_request 到 master
+#
+#  关于 clippy 的 -D warnings：
+#    当前代码仍有约 35 条 clippy 警告（全部是既有存量），若此刻加上
+#    -D warnings，第一次 CI 就会直接红掉，掩盖真正的新问题。
+#    因此本文件暂不启用 -D warnings，只保证 clippy 能跑通。
+#    待存量警告清理完毕后，把下面 clippy 一行的 -D warnings 加回去，
+#    就能把它变成一道真正的"回归红线"。
+#
+#  关于构建目标：
+#    仓库里的 .cargo/config.toml 只针对 aarch64-unknown-linux-musl 指定了
+#    musl 链接器，本文件不传 --target，因此普通 x86_64 runner 会走原生
+#    x86_64-unknown-linux-gnu，不需要任何交叉编译工具链。
+# ═══════════════════════════════════════════════════════════════
+
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+
+# 同一分支连续推送时取消上一轮，避免排队浪费配额
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: fmt + clippy + test
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      # 用 stable 工具链拉齐本地与 CI 的编译器版本；
+      # components 里补上 clippy 与 rustfmt，dtolnay action 不会自带
+      - name: 安装 Rust 工具链
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      # 缓存 ~/.cargo 与 target/，由 Cargo.lock 哈希作为 key 自动失效，
+      # 省掉每次重编全部依赖的时间
+      - name: 依赖缓存
+        uses: Swatinem/rust-cache@v2
+
+      # 快速反馈：格式问题最先暴露，不必等编译
+      - name: 格式检查
+        run: cargo fmt --check
+
+      # 静态检查。注意这里故意不加 -D warnings（见文件头说明）
+      - name: 静态检查
+        run: cargo clippy --workspace --all-targets
+
+      - name: 单元测试
+        run: cargo test --workspace

@@ -553,7 +553,7 @@ async fn cmd_serve(
         println!("── Kenkin Chat 接入 ──");
         println!("  机器人: {} ", k.name);
         println!("  端点:   {}", k.ws_url);
-        println!("  令牌:   {}…", &k.token.chars().take(10).collect::<String>());
+        println!("  令牌:   {}…", k.token.chars().take(10).collect::<String>());
         (
             "forward".to_string(),
             k.ws_url.clone(),
@@ -622,13 +622,10 @@ async fn cmd_serve(
                     let parts = yq_qq::format_heartbeat_message(msg);
                     for part in parts {
                         // 心跳默认发往最近活跃的群；无群则仅落盘
-                        match last_group_id(&events_group_cache()) {
-                            Some(gid) => {
-                                let _ = actions
-                                    .send(yq_onebot::Action::send_group_msg(gid, part))
-                                    .await;
-                            }
-                            None => {}
+                        if let Some(gid) = last_group_id(&events_group_cache()) {
+                            let _ = actions
+                                .send(yq_onebot::Action::send_group_msg(gid, part))
+                                .await;
                         }
                     }
                 }

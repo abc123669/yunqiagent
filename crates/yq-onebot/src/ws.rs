@@ -149,7 +149,7 @@ async fn forward_loop(
     // 写循环
     while let Some(action) = action_rx.recv().await {
         let text = serde_json::to_string(&action)?;
-        if write.send(WsMessage::Text(text.into())).await.is_err() {
+        if write.send(WsMessage::Text(text)).await.is_err() {
             break;
         }
     }
@@ -212,7 +212,7 @@ where
 {
     while let Some(action) = action_rx.recv().await {
         let text = serde_json::to_string(&action)?;
-        write.send(WsMessage::Text(text.into())).await?;
+        write.send(WsMessage::Text(text)).await?;
     }
     Ok(())
 }

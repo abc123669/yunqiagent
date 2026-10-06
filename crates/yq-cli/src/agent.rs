@@ -42,6 +42,12 @@ pub struct AgentConfig {
     pub max_iterations: usize,
     /// 历史对话保留的最大条数（滚动窗口）。
     pub history_window: usize,
+    /// 工具循环内动态区的条数上限（含首条原始任务锚点）。
+    ///
+    /// 与 `history_window` 分工：后者裁的是**进入本轮前**的会话历史，
+    /// 本项裁的是**本轮循环中**不断追加的助手回复与工具结果。
+    /// 默认见 [`MAX_WORKING_HISTORY`]。
+    pub max_working_history: usize,
     /// 检索注入的记忆条数上限。
     pub memory_limit: i64,
 }
@@ -55,9 +61,17 @@ impl Default for AgentConfig {
             .filter(|n| *n > 0)
             .unwrap_or(80);
 
+        // 动态区上限：留个环境变量口子，长任务可临时放宽
+        let max_working_history = std::env::var("YQ_MAX_WORKING_HISTORY")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|n| *n > 1)
+            .unwrap_or(MAX_WORKING_HISTORY);
+
         Self {
             max_iterations,
             history_window: 20,
+            max_working_history,
             memory_limit: 20,
         }
     }
@@ -528,6 +542,7 @@ impl Agent {
                          若无需工具，请直接给出最终答复。"
                             .to_string(),
                     ));
+                    cap_working_history(&mut working_history, self.config.max_working_history);
                     continue;
                 }
                 final_text = text;
@@ -536,6 +551,7 @@ impl Agent {
 
             // 有工具调用：把助手消息（含调用块）记入历史，再执行工具
             working_history.push(Message::assistant(text.clone()));
+            cap_working_history(&mut working_history, self.config.max_working_history);
 
             // 本轮的工具通知（供进度汇报）
             let mut round_tools: Vec<String> = Vec::new();
@@ -598,6 +614,10 @@ impl Agent {
                 // role=tool 的消息**必须**携带配对的 `tool_call_id`，否则 422 拒绝。
                 // 以 user 角色承载文本结果是文本协议的通行做法，且同样只进动态区。
                 working_history.push(Message::user(rendered));
+
+                // 动态区封顶（见 `cap_working_history`）：本轮每条工具结果都会
+                // 被下一轮全量重发，不封顶则 prompt token 随轮次线性膨胀。
+                cap_working_history(&mut working_history, self.config.max_working_history);
 
                 // 被打断后不再继续本轮剩余工具
                 if stop.is_stopped() {
@@ -767,7 +787,7 @@ fn has_real_redirect(seg: &str) -> bool {
     while let Some(idx) = rest.find('>') {
         let after = &rest[idx + 1..];
         let after = after.strip_prefix('>').unwrap_or(after); // `>>`
-        let target = after.trim_start().split_whitespace().next().unwrap_or("");
+        let target = after.split_whitespace().next().unwrap_or("");
         // 丢弃输出 → 不算破坏
         if !target.starts_with("/dev/null") && !target.starts_with("&") && !target.is_empty() {
             return true;
@@ -784,7 +804,7 @@ fn redirect_targets(seg: &str) -> Vec<String> {
     while let Some(idx) = rest.find('>') {
         let after = &rest[idx + 1..];
         let after = after.strip_prefix('>').unwrap_or(after);
-        let target = after.trim_start().split_whitespace().next().unwrap_or("");
+        let target = after.split_whitespace().next().unwrap_or("");
         if !target.is_empty()
             && !target.starts_with("/dev/null")
             && !target.starts_with("&")
@@ -887,6 +907,38 @@ pub const MAX_TOOL_RESULT_CHARS: usize = 4000;
 /// 超过即判定为「循环」并强制打断 —— 评测中模型曾连续 10+ 次喊同一个命令，
 /// 白耗 8 分钟。设 5 次：既容忍偶发的合理重试，又能及时止损。
 pub const MAX_CONSECUTIVE_REPEATS: usize = 5;
+
+/// 工具循环内动态区（`working_history`）的条数上限。
+///
+/// ## 为什么 `history_window` 在这里不够
+///
+/// `history_window` 只在进入 `respond()` 时裁剪**一次**，而循环体里每轮都在
+/// 追加（助手回复 + 工具结果）。`max_iterations` 默认 80，于是长任务的动态区
+/// 可以涨到远超 `history_window = 20` 的规模。
+///
+/// 后果是实打实的：动态区每轮都会被**全量重发**（`messages[1..]`），于是
+/// prompt token 与延迟随轮次线性增长；单条工具结果虽有 4KB 上限，
+/// 但条数没上限，几十条叠起来照样把模型淹掉。
+///
+/// ## 为什么不直接套用 `history_window`
+///
+/// 朴素滑动窗口会把**第一条（原始任务）**挤出去 —— 而任务恰恰是模型
+/// 长程执行的锚点，丢了它就会重演 e81e65d 修掉的「模型忘记目标、反复
+/// 重述计划」的老问题。所以这里保留首条作为锚点，只裁中间的旧内容。
+pub const MAX_WORKING_HISTORY: usize = 40;
+
+/// 裁剪 `working_history`：保留首条（原始任务锚点）与最近若干条。
+///
+/// 纯函数，便于单测。`max <= 1` 时原样返回（没有可裁剪的中间段）。
+fn cap_working_history(hist: &mut Vec<Message>, max: usize) {
+    if hist.len() <= max || max <= 1 {
+        return;
+    }
+    // 首条是原始任务，必须保留；其余保留最近 max-1 条
+    let tail_keep = max - 1;
+    let overflow = hist.len() - tail_keep;
+    hist.drain(1..overflow);
+}
 
 /// 把工具结果裁剪到上限内。
 ///
@@ -1646,5 +1698,88 @@ mod tests {
     fn tool_result_char_limit_is_sane() {
         assert!(MAX_TOOL_RESULT_CHARS >= 2000, "太小会丢有用信息");
         assert!(MAX_TOOL_RESULT_CHARS <= 8000, "太大会让噪声淹没模型");
+    }
+
+    // ── 动态区封顶（回归测试，2026-10-06）──
+
+    fn hist(n: usize) -> Vec<Message> {
+        (0..n)
+            .map(|i| Message::user(format!("m{i}")))
+            .collect()
+    }
+
+    #[test]
+    fn cap_leaves_short_history_untouched() {
+        let mut h = hist(5);
+        cap_working_history(&mut h, 40);
+        assert_eq!(h.len(), 5, "未超限不该动");
+    }
+
+    #[test]
+    fn cap_trims_to_limit() {
+        let mut h = hist(100);
+        cap_working_history(&mut h, 40);
+        assert_eq!(h.len(), 40, "应裁到上限");
+    }
+
+    #[test]
+    fn cap_preserves_task_anchor() {
+        // 关键不变量：首条（原始任务）绝不能被裁掉，
+        // 否则会重演 e81e65d 修掉的「模型忘记目标」问题。
+        let mut h = hist(100);
+        let anchor = h[0].content.clone();
+        cap_working_history(&mut h, MAX_WORKING_HISTORY);
+        assert_eq!(h[0].content, anchor, "首条原始任务必须保留");
+    }
+
+    #[test]
+    fn cap_keeps_newest_tail() {
+        // 应保留最近的若干条，而不是最旧的
+        let mut h = hist(100);
+        cap_working_history(&mut h, 40);
+        let last = h.last().unwrap().content.clone();
+        assert_eq!(last, "m99", "最新一条必须还在");
+    }
+
+    #[test]
+    fn cap_drops_middle_not_head() {
+        let mut h = hist(10);
+        cap_working_history(&mut h, 4); // 保留 m0 + m7,m8,m9
+        let texts: Vec<&str> = h.iter().map(|m| m.content.as_str()).collect();
+        assert_eq!(texts, vec!["m0", "m7", "m8", "m9"]);
+    }
+
+    #[test]
+    fn cap_is_idempotent() {
+        // Message 没实现 PartialEq，这里比对内容序列
+        let texts = |v: &[Message]| v.iter().map(|m| m.content.clone()).collect::<Vec<_>>();
+        let mut h = hist(100);
+        cap_working_history(&mut h, 40);
+        let once = texts(&h);
+        cap_working_history(&mut h, 40);
+        assert_eq!(texts(&h), once, "重复裁剪不应继续改变结果");
+    }
+
+    #[test]
+    fn cap_handles_degenerate_limits() {
+        let mut h = hist(10);
+        cap_working_history(&mut h, 1); // 无中间段可裁
+        assert_eq!(h.len(), 10, "max=1 时不该误删内容");
+        cap_working_history(&mut h, 0); // 下界守卫
+        assert_eq!(h.len(), 10);
+    }
+
+    #[test]
+    fn cap_bound_is_sane() {
+        // 上限要明显大于单轮工具数（否则一次多工具调用就触发裁剪），
+        // 又要明显小于 max_iterations 默认值（否则封顶形同虚设）。
+        assert!(
+            MAX_WORKING_HISTORY >= 20,
+            "太小：一次多工具轮就可能触发裁剪"
+        );
+        assert!(
+            MAX_WORKING_HISTORY <= 60,
+            "太大：80 轮迭代下封顶失去意义"
+        );
     }
 }

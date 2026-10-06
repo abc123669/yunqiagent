@@ -58,6 +58,7 @@ impl Default for QqConfig {
 ///   · OneBot11 —— 第三方客户端，需要跑 QQ 桌面端
 ///   · 官方平台  —— 腾讯服务端 API，无需客户端
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Default)]
 pub struct QqOfficialConfig {
     /// 机器人 AppID
     pub app_id: String,
@@ -68,15 +69,6 @@ pub struct QqOfficialConfig {
     pub sandbox: bool,
 }
 
-impl Default for QqOfficialConfig {
-    fn default() -> Self {
-        Self {
-            app_id: String::new(),
-            client_secret: String::new(),
-            sandbox: false,
-        }
-    }
-}
 
 impl QqOfficialConfig {
     /// 是否有可用凭据。
@@ -93,6 +85,7 @@ impl QqOfficialConfig {
 
 /// 顶层应用配置。
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Default)]
 pub struct AppConfig {
     /// 数据库
     pub database: DatabaseConfig,
@@ -158,17 +151,6 @@ impl KenkinConfig {
     }
 }
 
-impl Default for AppConfig {
-    fn default() -> Self {
-        Self {
-            database: DatabaseConfig::default(),
-            llm: LlmConfig::default(),
-            qq: QqConfig::default(),
-            qq_official: QqOfficialConfig::default(),
-            kenkin: KenkinConfig::default(),
-        }
-    }
-}
 
 impl AppConfig {
     /// yunqiagent 配置目录：`~/.yunqiagent`。
