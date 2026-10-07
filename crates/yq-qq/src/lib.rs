@@ -19,7 +19,13 @@ pub mod router;
 pub mod sanitize;
 pub mod session;
 
-pub use commands::{Command, ParseResult, format_usage, help_text, looks_like_command, parse};
+pub use commands::{
+    COMPRESS_PLACEHOLDER, Command, CommandEffect, ParseResult, compress_done_text,
+    compress_empty_text, compress_failed_text, compress_prompt, format_usage, handle_command,
+    help_text, help_text_full, looks_like_command, model_switch_failed_text, model_switched_text,
+    model_text, needs_agent_state, new_conversation_text, parse, unknown_command_text,
+    verbose_off_text, verbose_on_text, verbose_state_text,
+};
 pub use filter::{TriggerDecision, TriggerPolicy};
 pub use format::{
     QQ_MAX_MESSAGE_CHARS, QQ_OFFICIAL_MAX_CHARS, format_heartbeat_message, format_reply,

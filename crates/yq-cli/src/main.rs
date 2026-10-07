@@ -555,6 +555,8 @@ async fn cmd_repl(session: Option<String>, debug_cache_prefix: bool) -> Result<(
     println!("  会话 ID: {}", session_id);
     println!("  模型: {} @ {}", llm_cfg.model, llm_cfg.base_url);
     println!("  输入内容开始对话；输入 exit / quit 或 Ctrl-D 退出");
+    // 让用户知道 REPL 也认这些命令（此前打了会被当普通消息喂给模型）
+    println!("  可用命令：/new /model /usage /compress /help");
     if mode == InputMode::Pipe {
         // 管道里没有回车即发送的直觉，必须明说怎么分隔多条消息
         println!("  （管道输入：空行分隔多行消息）");
@@ -587,6 +589,30 @@ async fn cmd_repl(session: Option<String>, debug_cache_prefix: bool) -> Result<(
             }
         };
         let input = input.as_str();
+
+        // ── 斜杠命令：本地处理，不进 LLM、不入库 ──
+        //
+        // 为什么必须在入库和调模型之前拦下：REPL 此前**完全没有**命令处理，
+        // 打 `/help` 会被当普通消息发给模型，让它即兴编一份帮助文本
+        // （内容不可信，还可能漏掉真实命令）。文案一律取自 yq_qq 的共享
+        // 构造函数，与 QQ serve 路径同一来源，绝不各写一份。
+        match handle_repl_command(input, &agent) {
+            ReplCommand::Handled(text) => {
+                println!("{}", text);
+                continue;
+            }
+            ReplCommand::ResetHistory(text) => {
+                history.clear();
+                println!("{}", text);
+                continue;
+            }
+            ReplCommand::Compress => {
+                let text = repl_compress(&agent, &mut history).await;
+                println!("{}", text);
+                continue;
+            }
+            ReplCommand::PassThrough => {}
+        }
 
         // 1) 写入用户消息（原始会话归档）
         if let Err(e) =
@@ -1786,6 +1812,142 @@ fn next_seq(counter: &std::sync::atomic::AtomicU32) -> u32 {
     (n % 10_000) + 1
 }
 
+/// REPL 对一条输入的处理结果。
+///
+/// 与 QQ serve 路径共用 `yq_qq` 的命令解析与文案构造函数，
+/// 但「怎么执行」因前端而异（REPL 清内存 vec，serve 清数据库 + 缓存）。
+#[derive(Debug, PartialEq, Eq)]
+enum ReplCommand {
+    /// 已生成回复文本，直接打印，不进 LLM
+    Handled(String),
+    /// 重置对话历史（`/new`），文本是要打印的确认
+    ResetHistory(String),
+    /// 压缩历史（`/compress`）——需要跑一次模型，故单独一支
+    Compress,
+    /// 不是命令，按普通消息走 LLM
+    PassThrough,
+}
+
+/// REPL 对一条输入的**意图判定**（纯函数，不碰 Agent）。
+///
+/// 与执行分离是为了可测：`Agent` 需要 LLM 配置与连接池才能构造，
+/// 而「这条输入该走哪条路」是纯字符串判断，值得单独锁住。
+#[derive(Debug, PartialEq, Eq)]
+enum ReplIntent {
+    /// `/verbose*`：REPL 无此概念，明确说明
+    VerboseUnsupported,
+    /// `/model` 查询当前模型
+    ShowModel,
+    /// `/model <名称>` 切换
+    SetModel(String),
+    /// `/usage` 查看用量
+    Usage,
+    /// `/compress` 压缩历史
+    Compress,
+    /// `/new` 重置对话
+    ResetHistory,
+    /// `/help`
+    Help,
+    /// 未知斜杠命令
+    Unknown(String),
+    /// 不是命令，按普通消息走 LLM
+    PassThrough,
+}
+
+/// 判定一条 REPL 输入的意图。
+fn classify_repl_input(input: &str) -> ReplIntent {
+    use yq_qq::{Command, ParseResult};
+
+    // `/verbose` 是 QQ 服务端的进度汇报开关；REPL 里进度本来就直接打印，
+    // 故明确回绝而不是当普通消息（否则模型会编一段关于 verbose 的胡话）。
+    let trimmed = input.trim().to_lowercase();
+    if matches!(
+        trimmed.as_str(),
+        "/verbose" | "/verbose on" | "/verbose 1" | "/verbose off" | "/verbose 0"
+    ) {
+        return ReplIntent::VerboseUnsupported;
+    }
+
+    match yq_qq::parse(input) {
+        ParseResult::NotACommand => ReplIntent::PassThrough,
+        ParseResult::Command(Command::New) => ReplIntent::ResetHistory,
+        ParseResult::Command(Command::Help) => ReplIntent::Help,
+        ParseResult::Command(Command::ShowModel) => ReplIntent::ShowModel,
+        ParseResult::Command(Command::SetModel(name)) => ReplIntent::SetModel(name),
+        ParseResult::Command(Command::Usage) => ReplIntent::Usage,
+        ParseResult::Command(Command::Compress) => ReplIntent::Compress,
+        ParseResult::Command(Command::Unknown(name)) => ReplIntent::Unknown(name),
+    }
+}
+
+/// 判定并处理 REPL 里的斜杠命令。
+///
+/// 文案一律取自 `yq_qq` 的共享构造函数，与 QQ serve 路径同一来源。
+/// `/stop` 由主循环更早处处理，不到这里。
+fn handle_repl_command(input: &str, agent: &Agent) -> ReplCommand {
+    match classify_repl_input(input) {
+        ReplIntent::PassThrough => ReplCommand::PassThrough,
+        ReplIntent::VerboseUnsupported => ReplCommand::Handled(
+            "详细汇报是 QQ 服务端专属功能，REPL 里每轮进度本来就直接打印，无需开关。".to_string(),
+        ),
+        ReplIntent::ShowModel => ReplCommand::Handled(yq_qq::model_text(&agent.model())),
+        ReplIntent::SetModel(name) => match agent.set_model(&name) {
+            Ok(()) => ReplCommand::Handled(yq_qq::model_switched_text(&agent.model())),
+            Err(e) => ReplCommand::Handled(yq_qq::model_switch_failed_text(&e.to_string())),
+        },
+        ReplIntent::Usage => {
+            let u = agent.usage();
+            ReplCommand::Handled(yq_qq::format_usage(
+                &agent.model(),
+                u.prompt_tokens,
+                u.completion_tokens,
+                u.rounds,
+            ))
+        }
+        ReplIntent::Compress => ReplCommand::Compress,
+        ReplIntent::ResetHistory => ReplCommand::ResetHistory(yq_qq::new_conversation_text()),
+        ReplIntent::Help => ReplCommand::Handled(yq_qq::help_text()),
+        ReplIntent::Unknown(name) => ReplCommand::Handled(yq_qq::unknown_command_text(&name)),
+    }
+}
+
+/// REPL 的 `/compress`：与 serve 路径共用提示词与文案，把历史压成一条摘要。
+async fn repl_compress(agent: &Agent, history: &mut Vec<Message>) -> String {
+    if history.is_empty() {
+        return yq_qq::compress_empty_text();
+    }
+    let before = history.len();
+
+    let mut transcript = String::new();
+    for m in history.iter() {
+        transcript.push_str(&format!("[{}] {}\n", m.role.as_str(), m.content));
+    }
+    let prompt = yq_qq::compress_prompt(&transcript);
+
+    // REPL 已在 async 上下文，直接 await（serve 那边在同步上下文里才需要 block_in_place）
+    match agent
+        .respond(
+            &[],
+            &[],
+            &prompt,
+            |_| {},
+            |_| {},
+            crate::stop::StopSignal::new(),
+        )
+        .await
+    {
+        Ok(reply) => {
+            let summary = reply.text.trim().to_string();
+            *history = vec![
+                Message::user(yq_qq::COMPRESS_PLACEHOLDER),
+                Message::assistant(summary.clone()),
+            ];
+            yq_qq::compress_done_text(before, &summary)
+        }
+        Err(e) => yq_qq::compress_failed_text(&e.to_string()),
+    }
+}
+
 /// 处理官方机器人收到的斜杠命令。
 ///
 /// 返回面向用户的文本（由调用方转纯文本后发送）。
@@ -1804,20 +1966,15 @@ fn handle_official_command(
     // 因为它属于「服务层开关」而非通用命令）
     let trimmed = text.trim().to_lowercase();
     if trimmed == "/verbose" {
-        let cur = verbose.load(Ordering::Relaxed);
-        return format!(
-            "详细汇报当前：{}\n（/verbose on 开启，/verbose off 关闭）\n\
-             开启后每轮会把模型的思考片段一起发给你。",
-            if cur { "开启" } else { "关闭" }
-        );
+        return yq_qq::verbose_state_text(verbose.load(Ordering::Relaxed));
     }
     if trimmed == "/verbose on" || trimmed == "/verbose 1" {
         verbose.store(true, Ordering::Relaxed);
-        return "详细汇报已开启：之后每轮会附带模型思考片段。".to_string();
+        return yq_qq::verbose_on_text();
     }
     if trimmed == "/verbose off" || trimmed == "/verbose 0" {
         verbose.store(false, Ordering::Relaxed);
-        return "详细汇报已关闭：之后只报工具调用。".to_string();
+        return yq_qq::verbose_off_text();
     }
 
     let cmd = match yq_qq::parse(text) {
@@ -1829,16 +1986,14 @@ fn handle_official_command(
         Command::New => {
             sessions.reset(key);
             histories.remove(key);
-            "已开启新对话。之前的上下文已清空。".to_string()
+            yq_qq::new_conversation_text()
         }
 
-        Command::ShowModel => {
-            format!("当前模型：{}\n（用 /model <名称> 切换）", agent.model())
-        }
+        Command::ShowModel => yq_qq::model_text(&agent.model()),
 
         Command::SetModel(name) => match agent.set_model(&name) {
-            Ok(()) => format!("已切换到模型：{}", agent.model()),
-            Err(e) => format!("切换失败：{}", e),
+            Ok(()) => yq_qq::model_switched_text(&agent.model()),
+            Err(e) => yq_qq::model_switch_failed_text(&e.to_string()),
         },
 
         Command::Usage => {
@@ -1854,7 +2009,7 @@ fn handle_official_command(
         Command::Compress => {
             let history = histories.get(key).cloned().unwrap_or_default();
             if history.is_empty() {
-                return "当前会话没有可压缩的历史。".to_string();
+                return yq_qq::compress_empty_text();
             }
 
             let before = history.len();
@@ -1865,12 +2020,7 @@ fn handle_official_command(
                 transcript.push_str(&format!("[{}] {}\n", m.role.as_str(), m.content));
             }
 
-            let prompt = format!(
-                "请把下面这段对话压缩成一份**要点摘要**（不超过 200 字），\
-                 保留：用户的关键信息、已确认的结论、待办事项。不要加任何前言后语。\n\n\
-                 === 对话 ===\n{}",
-                transcript
-            );
+            let prompt = yq_qq::compress_prompt(&transcript);
 
             // 用 Agent 跑一次（此时不用历史，避免递归）
             let rt = tokio::runtime::Handle::current();
@@ -1892,27 +2042,19 @@ fn handle_official_command(
                     histories.insert(
                         key.to_string(),
                         vec![
-                            Message::user("（此前对话已压缩为摘要）"),
+                            Message::user(yq_qq::COMPRESS_PLACEHOLDER),
                             Message::assistant(summary.clone()),
                         ],
                     );
-                    format!(
-                        "已压缩会话：{} 条历史 → 1 条摘要。\n\n摘要：\n{}",
-                        before, summary
-                    )
+                    yq_qq::compress_done_text(before, &summary)
                 }
-                Err(e) => format!("压缩失败：{}", e),
+                Err(e) => yq_qq::compress_failed_text(&e.to_string()),
             }
         }
 
-        Command::Help => format!(
-            "{}\n· /verbose on|off —— 详细汇报（连思考片段一起发）\n· /stop —— 中断正在执行的任务",
-            yq_qq::help_text()
-        ),
+        Command::Help => yq_qq::help_text_full(),
 
-        Command::Unknown(name) => {
-            format!("未知命令：/{}\n\n{}", name, yq_qq::help_text())
-        }
+        Command::Unknown(name) => yq_qq::unknown_command_text(&name),
     }
 }
 
@@ -2150,5 +2292,69 @@ mod tests {
             vec!["MSG:一句话", "QUIT"]
         );
         assert_eq!(drain(&mut tty(&[])), vec!["EOF"]);
+    }
+
+    // ── REPL 斜杠命令路由（此前 REPL 完全没有命令处理）──
+
+    #[test]
+    fn repl_routes_every_known_command() {
+        assert_eq!(classify_repl_input("/new"), ReplIntent::ResetHistory);
+        assert_eq!(classify_repl_input("/help"), ReplIntent::Help);
+        assert_eq!(classify_repl_input("/model"), ReplIntent::ShowModel);
+        assert_eq!(
+            classify_repl_input("/model gpt-4o"),
+            ReplIntent::SetModel("gpt-4o".to_string())
+        );
+        assert_eq!(classify_repl_input("/usage"), ReplIntent::Usage);
+        assert_eq!(classify_repl_input("/compress"), ReplIntent::Compress);
+        assert_eq!(
+            classify_repl_input("/nope"),
+            ReplIntent::Unknown("nope".to_string())
+        );
+    }
+
+    #[test]
+    fn repl_does_not_send_commands_to_the_model() {
+        // 关键回归：这些曾经全都被当普通消息发给 LLM，模型会即兴编造
+        // 帮助文本或模型名。任何以 / 开头的已知命令都不得 PassThrough。
+        for cmd in ["/new", "/help", "/model", "/usage", "/compress", "/verbose"] {
+            assert_ne!(
+                classify_repl_input(cmd),
+                ReplIntent::PassThrough,
+                "{cmd} 被漏成普通消息了"
+            );
+        }
+    }
+
+    #[test]
+    fn repl_leaves_ordinary_text_alone() {
+        // 正文里出现斜杠不能被误判成命令
+        for text in [
+            "帮我看看 /tmp 目录",
+            "访问 https://example.com 行吗",
+            "cd /var/log 然后 tail",
+            "你好啊",
+        ] {
+            assert_eq!(
+                classify_repl_input(text),
+                ReplIntent::PassThrough,
+                "{text} 被误判成命令"
+            );
+        }
+    }
+
+    #[test]
+    fn repl_is_case_insensitive_like_serve() {
+        assert_eq!(classify_repl_input("/NEW"), ReplIntent::ResetHistory);
+        assert_eq!(classify_repl_input("/Help"), ReplIntent::Help);
+        assert_eq!(classify_repl_input("/MODEL"), ReplIntent::ShowModel);
+    }
+
+    #[test]
+    fn repl_verbose_is_refused_explicitly_not_passed_through() {
+        // /verbose 在 REPL 无意义，但必须明确回绝，不能喂给模型
+        for text in ["/verbose", "/verbose on", "/verbose off"] {
+            assert_eq!(classify_repl_input(text), ReplIntent::VerboseUnsupported);
+        }
     }
 }

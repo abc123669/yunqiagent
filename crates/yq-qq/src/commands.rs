@@ -92,8 +92,13 @@ pub fn parse(text: &str) -> ParseResult {
 ///
 /// 为什么是这样三种效应？
 ///   - `Reply(String)`：直接回文本给前端，不进 LLM（如/help 的文案固定）
-///   - `ResetHistory`：调用方自己决定如何清空历史（REPL 清本地 vec，Serve 清 DB+ 内存缓存）
+///   - `ResetHistory`：调用方自己决定如何清空历史（REPL 清本地 vec，Serve 清 DB + 内存缓存）
 ///   - `NotACommand`：交回主流程走 LLM（让模型自己去理解用户的自然语言）
+///
+/// **注意**：只有「不需要外部状态就能回答」的命令走这里（`/new` `/help`
+/// 以及未知命令）。`/model` `/usage` `/compress` 需要 Agent 的实时状态，
+/// 由调用方在拿到 `Command` 后用本模块的 `*_text()` 系列函数组装回复 ——
+/// 那些函数同样是**唯一文案来源**，REPL 与 Serve 都调它们，不各自抄一份。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommandEffect {
     /// 直接回复给定文本，不调用 LLM
@@ -114,49 +119,123 @@ impl fmt::Display for CommandEffect {
     }
 }
 
-/// 纯函数：将一条命令文本转换为效应。
+/// 纯函数：把「不需要外部状态」的命令文本转换为效应。
 ///
 /// **不依赖任何外部状态**，只依赖输入的字符串本身。
 /// Serve 与 REPL 共享此实现，保证行为完全一致。
 ///
-/// `/verbose on/off` 在这里处理吗？
-///   - **不在**！因为 verbose 是 serve-only 的开关，repl 不需要它。
-///   - 若要在 repl 支持类似功能，应新增独立的纯常量（如 HELP_TEXT_REPL），
-///     而不是硬塞进这个通用入口。
+/// 需要 Agent 实时状态的命令（`/model` `/usage` `/compress`）在这里返回
+/// [`CommandEffect::NotACommand`] **不是**「交回 LLM」，而是明确告知调用方
+/// 「这条得你自己拿 Agent 状态来答」。调用方应当先用 [`parse`] 判断，
+/// 再对这三个命令调用对应的 `*_text()` 函数。见 [`needs_agent_state`]。
 pub fn handle_command(text: &str) -> CommandEffect {
     match parse(text) {
         ParseResult::NotACommand => CommandEffect::NotACommand,
 
         ParseResult::Command(cmd) => match cmd {
             Command::New => CommandEffect::ResetHistory,
-
-            Command::ShowModel => {
-                // 这里没有 agent 参数，所以无法返回实际模型名
-                // Serve 路径需要在拿到 effect 后再补充模型信息
-                CommandEffect::Reply(
-                    "尚不支持在纯函数模式查询模型；请在 serve 模式使用 /model。".to_string(),
-                )
-            }
-
-            Command::SetModel(_name) => CommandEffect::Reply(
-                "尚不支持在纯函数模式切换模型；请在 serve 模式使用 /model <名称>。".to_string(),
-            ),
-
-            Command::Usage => CommandEffect::Reply(
-                "尚不支持在纯函数模式查看用量；请在 serve 模式使用 /usage。".to_string(),
-            ),
-
-            Command::Compress => CommandEffect::Reply(
-                "压缩会话暂不支持于 repl 模式，请在 serve 模式使用 /compress。".to_string(),
-            ),
-
             Command::Help => CommandEffect::Reply(help_text()),
+            Command::Unknown(name) => CommandEffect::Reply(unknown_command_text(&name)),
 
-            Command::Unknown(name) => {
-                CommandEffect::Reply(format!("未知命令：/{}\n\n{}", name, help_text()))
+            // 需要 Agent 状态 —— 调用方用 needs_agent_state() 判出来后再走
+            // model_text / usage_text / compress 系列。这里返回 NotACommand
+            // 会被 needs_agent_state() 拦住，不会被误当普通消息发给模型。
+            Command::ShowModel | Command::SetModel(_) | Command::Usage | Command::Compress => {
+                CommandEffect::NotACommand
             }
         },
     }
+}
+
+/// 该命令是否需要 Agent 的实时状态才能回答。
+///
+/// REPL 与 Serve 都必须在把文本交给 LLM **之前**调用它 ——
+/// 否则 `/model` 会被当成普通消息发给模型，让它编一段关于模型名的胡话。
+pub fn needs_agent_state(cmd: &Command) -> bool {
+    matches!(
+        cmd,
+        Command::ShowModel | Command::SetModel(_) | Command::Usage | Command::Compress
+    )
+}
+
+/// 开启新对话的回复。
+pub fn new_conversation_text() -> String {
+    "已开启新对话。之前的上下文已清空。".to_string()
+}
+
+/// 查看当前模型。
+pub fn model_text(model: &str) -> String {
+    format!("当前模型：{model}\n（用 /model <名称> 切换）")
+}
+
+/// 切换模型成功。
+pub fn model_switched_text(model: &str) -> String {
+    format!("已切换到模型：{model}")
+}
+
+/// 切换模型失败。
+pub fn model_switch_failed_text(err: &str) -> String {
+    format!("切换失败：{err}")
+}
+
+/// 未知命令。
+pub fn unknown_command_text(name: &str) -> String {
+    format!("未知命令：/{name}\n\n{}", help_text())
+}
+
+/// 会话没有可压缩的历史。
+pub fn compress_empty_text() -> String {
+    "当前会话没有可压缩的历史。".to_string()
+}
+
+/// 压缩完成。
+pub fn compress_done_text(before: usize, summary: &str) -> String {
+    format!("已压缩会话：{before} 条历史 → 1 条摘要。\n\n摘要：\n{summary}")
+}
+
+/// 压缩失败。
+pub fn compress_failed_text(err: &str) -> String {
+    format!("压缩失败：{err}")
+}
+
+/// 交给模型做压缩的提示词 —— REPL 与 Serve 必须用同一份，
+/// 否则两个入口压出来的摘要格式会不一致。
+pub fn compress_prompt(transcript: &str) -> String {
+    format!(
+        "请把下面这段对话压缩成一份**要点摘要**（不超过 200 字），\
+         保留：用户的关键信息、已确认的结论、待办事项。不要加任何前言后语。\n\n\
+         === 对话 ===\n{transcript}"
+    )
+}
+
+/// 压缩后替换历史的占位用户消息。
+pub const COMPRESS_PLACEHOLDER: &str = "（此前对话已压缩为摘要）";
+
+/// 完整帮助（含只在 serve 路径生效的 `/verbose` `/stop`）。
+pub fn help_text_full() -> String {
+    format!(
+        "{}\n· /verbose on|off —— 详细汇报（连思考片段一起发）\n· /stop —— 中断正在执行的任务",
+        help_text()
+    )
+}
+
+/// `/verbose` 查询当前状态。
+pub fn verbose_state_text(on: bool) -> String {
+    format!(
+        "详细汇报当前：{}\n（/verbose on 开启，/verbose off 关闭）\n\
+         开启后每轮会把模型的思考片段一起发给你。",
+        if on { "开启" } else { "关闭" }
+    )
+}
+
+/// `/verbose on` 的回复。
+pub fn verbose_on_text() -> String {
+    "详细汇报已开启：之后每轮会附带模型思考片段。".to_string()
+}
+
+/// `/verbose off` 的回复。
+pub fn verbose_off_text() -> String {
+    "详细汇报已关闭：之后只报工具调用。".to_string()
 }
 
 /// 命令帮助文本（纯文本，可直接发到 QQ 或在 REPL 打印）。
@@ -316,36 +395,57 @@ mod tests {
     }
 
     #[test]
-    fn handle_usage_returns_reply() {
-        let effect = handle_command("/usage");
-        assert!(matches!(effect, CommandEffect::Reply(_)));
-        if let CommandEffect::Reply(text) = effect {
-            assert!(text.contains("serve 模式"), "应说明需在 serve 模式使用");
+    fn stateful_commands_are_flagged_not_answered_with_a_lie() {
+        // /model /usage /compress 需要 Agent 实时状态。曾经它们在这里被
+        // 硬编码成「尚不支持…请在 serve 模式使用」，一旦 REPL 接上就会
+        // 对用户撒谎（功能其实可用）。现在必须由 needs_agent_state 拦下，
+        // 交给调用方用真实状态回答。
+        for text in ["/model", "/model gpt-4", "/usage", "/compress"] {
+            let cmd = match parse(text) {
+                ParseResult::Command(c) => c,
+                other => panic!("{text} 应解析为命令，实际 {other:?}"),
+            };
+            assert!(
+                needs_agent_state(&cmd),
+                "{text} 必须标记为需要 Agent 状态，否则会被当普通消息发给模型"
+            );
+            // 且 handle_command 不能给出带误导性的答复
+            assert_eq!(
+                handle_command(text),
+                CommandEffect::NotACommand,
+                "{text} 不应由纯函数回答"
+            );
         }
     }
 
     #[test]
-    fn handle_model_show_returns_reply() {
-        let effect = handle_command("/model");
-        assert!(matches!(effect, CommandEffect::Reply(_)));
+    fn stateless_commands_are_answered_directly() {
+        assert_eq!(handle_command("/new"), CommandEffect::ResetHistory);
+        let help = handle_command("/help");
+        assert!(matches!(help, CommandEffect::Reply(t) if t.contains("/model")));
+        let unknown = handle_command("/nope");
+        assert!(matches!(unknown, CommandEffect::Reply(t) if t.contains("未知命令")));
     }
 
     #[test]
-    fn handle_set_model_returns_reply() {
-        let effect = handle_command("/model gpt-4");
-        assert!(matches!(effect, CommandEffect::Reply(_)));
-        if let CommandEffect::Reply(text) = effect {
-            assert!(text.contains("serve 模式"));
-        }
-    }
-
-    #[test]
-    fn handle_compress_returns_reply() {
-        let effect = handle_command("/compress");
-        assert!(matches!(effect, CommandEffect::Reply(_)));
-        if let CommandEffect::Reply(text) = effect {
-            assert!(text.contains("repl"), "应说明 repl 暂不支持");
-        }
+    fn shared_text_builders_are_the_single_source() {
+        // 这些文案由 REPL 与 Serve 共用；测试锁住关键信息，防止某一侧被改跑偏
+        assert!(new_conversation_text().contains("清空"));
+        assert!(model_text("m1").contains("m1"));
+        assert!(model_switched_text("m2").contains("m2"));
+        assert!(model_switch_failed_text("boom").contains("boom"));
+        assert!(compress_empty_text().contains("没有可压缩"));
+        assert!(compress_done_text(5, "摘要内容").contains("5 条历史"));
+        assert!(compress_done_text(5, "摘要内容").contains("摘要内容"));
+        assert!(compress_failed_text("bad").contains("bad"));
+        assert!(verbose_state_text(true).contains("开启"));
+        assert!(verbose_state_text(false).contains("关闭"));
+        // 完整帮助必须包含 serve 专属命令
+        let full = help_text_full();
+        assert!(full.contains("/verbose") && full.contains("/stop"));
+        // 压缩提示词两侧共用同一份
+        assert!(compress_prompt("对话内容").contains("对话内容"));
+        assert!(compress_prompt("x").contains("200 字"));
     }
 
     #[test]
