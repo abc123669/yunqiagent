@@ -23,7 +23,7 @@ mod stop;
 mod sysmon;
 mod config;
 
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, IsTerminal, Write};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -373,6 +373,142 @@ async fn cmd_tui(debug_cache_prefix: bool) -> Result<()> {
     yq_tui::run_tui(sha).await
 }
 
+/// REPL 输入模式：终端交互（单行回车即发送）还是管道/重定向（段落累积）。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InputMode {
+    /// TTY：人一行一行敲，必须保持「单行回车即发送」的手感（既有约束，不能改）。
+    Tty,
+    /// 非 TTY（`cat task.txt | yunqiagent repl` 之类）：连续行合成一条消息。
+    Pipe,
+}
+
+/// `ReplInput::next_message` 的一次结果。
+enum NextInput {
+    /// 一条待提交的用户消息（已整体 trim，保证非空）
+    Message(String),
+    /// 用户显式输入了 exit / quit（应提交的累积块已先提交完）
+    Quit,
+    /// 输入流结束（EOF / Ctrl-D）
+    Eof,
+}
+
+/// 把「逐行 stdin」翻译成「一条条用户消息」的读取器。
+///
+/// 为什么分模式（生产事故）：`repl` 原先逐行成消息，用
+/// `(cat task.txt; printf '\n/exit\n') | yunqiagent repl` 喂多行任务书时，
+/// 整份任务书被切成 ~20 条独立消息，模型对每行都答一句「写好了，下一个要求？」，
+/// 最后还编造了从未执行的测试输出。因此非 TTY 改为段落累积：
+/// 连续行合成一条，空行才提交；而 TTY 路径**逐行语义原样保留**。
+struct ReplInput<I>
+where
+    I: Iterator<Item = io::Result<String>>,
+{
+    lines: I,
+    mode: InputMode,
+    /// 段落累积缓冲，只在 Pipe 模式使用；每项都是 trim 后非空的行
+    buf: Vec<String>,
+    /// 已决定退出、但还欠一条「先提交累积块」的结果（exit/quit 或 EOF 触发）
+    pending: Option<NextInput>,
+}
+
+impl<I> ReplInput<I>
+where
+    I: Iterator<Item = io::Result<String>>,
+{
+    fn new(lines: I, mode: InputMode) -> Self {
+        Self {
+            lines,
+            mode,
+            buf: Vec::new(),
+            pending: None,
+        }
+    }
+
+    /// 取下一条要提交的消息；`Quit` / `Eof` 表示应当退出。
+    fn next_message(&mut self) -> io::Result<NextInput> {
+        // exit/quit、EOF 可能带着一条必须先提交的累积块：先还债，再退出
+        if let Some(p) = self.pending.take() {
+            return Ok(p);
+        }
+        match self.mode {
+            InputMode::Tty => self.next_tty(),
+            InputMode::Pipe => self.next_pipe(),
+        }
+    }
+
+    /// TTY：单行即发，空行忽略，exit / quit 退出 —— 与历史行为逐字一致。
+    fn next_tty(&mut self) -> io::Result<NextInput> {
+        loop {
+            let line = match self.lines.next() {
+                Some(Ok(l)) => l,
+                Some(Err(e)) => return Err(e),
+                None => return Ok(NextInput::Eof),
+            };
+            let trimmed = line.trim();
+            // 现状：空行 continue 忽略，不产生空消息
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed == "exit" || trimmed == "quit" {
+                return Ok(NextInput::Quit);
+            }
+            return Ok(NextInput::Message(trimmed.to_string()));
+        }
+    }
+
+    /// 非 TTY：连续行累积成一条消息，空行提交、exit/quit 与 EOF 先提交再退出。
+    fn next_pipe(&mut self) -> io::Result<NextInput> {
+        loop {
+            let line = match self.lines.next() {
+                Some(Ok(l)) => l,
+                Some(Err(e)) => return Err(e),
+                // EOF：有累积块就先交出去，下一轮再返回 Eof
+                None => return Ok(self.settle(NextInput::Eof)),
+            };
+
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                // 空行 = 段落分隔符；累积块为空则忽略，绝不产生空消息
+                if let Some(msg) = self.take_buf() {
+                    return Ok(NextInput::Message(msg));
+                }
+                continue;
+            }
+            if trimmed == "exit" || trimmed == "quit" {
+                // 顺序约束：先把当前非空累积块提交出去，再退出
+                // （与单行模式「先处理输入、再退出」的语义一致）
+                return Ok(self.settle(NextInput::Quit));
+            }
+            self.buf.push(line);
+        }
+    }
+
+    /// 若有累积块则把它变成待返回的消息，退出结果挂到 pending；否则直接返回退出结果。
+    fn settle(&mut self, exit: NextInput) -> NextInput {
+        match self.take_buf() {
+            Some(msg) => {
+                self.pending = Some(exit);
+                NextInput::Message(msg)
+            }
+            None => exit,
+        }
+    }
+
+    /// 取出并清空累积块：整体 trim（多行保留内部换行与缩进），空块返回 None。
+    fn take_buf(&mut self) -> Option<String> {
+        if self.buf.is_empty() {
+            return None;
+        }
+        let joined = self.buf.join("\n");
+        self.buf.clear();
+        let trimmed = joined.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        Some(trimmed.to_string())
+    }
+}
+
 /// `repl`：交互循环（接入真实 LLM + 记忆注入闭环）。
 async fn cmd_repl(session: Option<String>, debug_cache_prefix: bool) -> Result<()> {
     let prefix = build_static_prefix();
@@ -395,15 +531,26 @@ async fn cmd_repl(session: Option<String>, debug_cache_prefix: bool) -> Result<(
         None => Uuid::new_v4(),
     };
 
+    // 先判定输入模式：TTY 单行即发，管道则按段落累积（见 ReplInput 注释）
+    let mode = if io::stdin().is_terminal() {
+        InputMode::Tty
+    } else {
+        InputMode::Pipe
+    };
+
     println!("═══════════════════════════════════════════");
     println!("  yunqiagent REPL");
     println!("  会话 ID: {}", session_id);
     println!("  模型: {} @ {}", llm_cfg.model, llm_cfg.base_url);
     println!("  输入内容开始对话；输入 exit / quit 或 Ctrl-D 退出");
+    if mode == InputMode::Pipe {
+        // 管道里没有回车即发送的直觉，必须明说怎么分隔多条消息
+        println!("  （管道输入：空行分隔多行消息）");
+    }
     println!("═══════════════════════════════════════════");
 
     let stdin = io::stdin();
-    let mut lines = stdin.lock().lines();
+    let mut input_src = ReplInput::new(stdin.lock().lines(), mode);
     // 本会话的历史（滚动窗口由 Agent 内部管理）
     let mut history: Vec<Message> = Vec::new();
 
@@ -411,26 +558,23 @@ async fn cmd_repl(session: Option<String>, debug_cache_prefix: bool) -> Result<(
         print!("> ");
         io::stdout().flush().ok();
 
-        let line = match lines.next() {
-            Some(Ok(l)) => l,
-            Some(Err(e)) => {
-                eprintln!("读取输入出错: {e}");
+        // 到这里拿到的就是「一条完整消息」——后续入库 / 记忆注入 / respond 完全不变
+        let input = match input_src.next_message() {
+            Ok(NextInput::Message(m)) => m,
+            Ok(NextInput::Quit) => {
+                println!("👋 呀吼！那本堂主先告退啦，旅行者～");
                 break;
             }
-            None => {
+            Ok(NextInput::Eof) => {
                 println!("\n（输入结束，退出）");
                 break;
             }
+            Err(e) => {
+                eprintln!("读取输入出错: {e}");
+                break;
+            }
         };
-
-        let input = line.trim();
-        if input.is_empty() {
-            continue;
-        }
-        if input == "exit" || input == "quit" {
-            println!("👋 呀吼！那本堂主先告退啦，旅行者～");
-            break;
-        }
+        let input = input.as_str();
 
         // 1) 写入用户消息（原始会话归档）
         if let Err(e) = sqlx::query(
@@ -1728,5 +1872,152 @@ mod tests {
     fn parse_interval_seconds_fallback() {
         assert_eq!(parse_interval("45s"), Some(std::time::Duration::from_secs(45)));
         assert_eq!(parse_interval("12"), Some(std::time::Duration::from_secs(12)));
+    }
+
+    // ---------- ReplInput：段落累积逻辑（本次事故的核心验收） ----------
+
+    /// 用一串固定行构造 Pipe 模式读取器（不碰真实 stdin，离线可测）。
+    fn pipe(lines: &[&str]) -> ReplInput<std::vec::IntoIter<io::Result<String>>> {
+        let rows: Vec<io::Result<String>> = lines.iter().map(|l| Ok(l.to_string())).collect();
+        ReplInput::new(rows.into_iter(), InputMode::Pipe)
+    }
+
+    /// 同上，TTY 模式。
+    fn tty(lines: &[&str]) -> ReplInput<std::vec::IntoIter<io::Result<String>>> {
+        let rows: Vec<io::Result<String>> = lines.iter().map(|l| Ok(l.to_string())).collect();
+        ReplInput::new(rows.into_iter(), InputMode::Tty)
+    }
+
+    /// 把读取器读干，按顺序收集全部结果。
+    fn drain(r: &mut ReplInput<std::vec::IntoIter<io::Result<String>>>) -> Vec<String> {
+        let mut out = Vec::new();
+        loop {
+            match r.next_message() {
+                Ok(NextInput::Message(m)) => out.push(format!("MSG:{m}")),
+                Ok(NextInput::Quit) => {
+                    out.push("QUIT".into());
+                    break;
+                }
+                Ok(NextInput::Eof) => {
+                    out.push("EOF".into());
+                    break;
+                }
+                Err(e) => {
+                    out.push(format!("ERR:{e}"));
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    /// 管道单行：整块就是一条消息（与 TTY 单行结果一致）。
+    #[test]
+    fn pipe_single_line_message() {
+        let mut r = pipe(&["你好"]);
+        assert!(matches!(r.next_message(), Ok(NextInput::Message(m)) if m == "你好"));
+        assert!(matches!(r.next_message(), Ok(NextInput::Eof)));
+    }
+
+    /// 管道多行 + 空行提交：多行合成**一条**消息 —— 事故场景的最小复现。
+    #[test]
+    fn pipe_multiline_committed_by_blank_line() {
+        let mut r = pipe(&["第一行", "第二行", "", "第二条消息"]);
+        assert!(matches!(r.next_message(), Ok(NextInput::Message(m)) if m == "第一行\n第二行"));
+        // 第二条消息直到 EOF 才提交
+        assert!(matches!(r.next_message(), Ok(NextInput::Message(m)) if m == "第二条消息"));
+        assert!(matches!(r.next_message(), Ok(NextInput::Eof)));
+    }
+
+    /// 整体 trim：首尾空白去掉，块内部换行和缩进原样保留。
+    #[test]
+    fn pipe_trims_block_edges_only() {
+        let mut r = pipe(&["  缩进行", "    保留缩进", "  "]);
+        assert!(matches!(r.next_message(), Ok(NextInput::Message(m)) if m == "缩进行\n    保留缩进"));
+    }
+
+    /// 连续空行只提交一次，且绝不产生空消息。
+    #[test]
+    fn pipe_consecutive_blank_lines_never_produce_empty_message() {
+        assert_eq!(
+            drain(&mut pipe(&["", "   ", "内容", "", "", "尾巴", "", ""])),
+            vec!["MSG:内容", "MSG:尾巴", "EOF"]
+        );
+        // 全是空行：一次消息都没有，直接 EOF
+        assert_eq!(drain(&mut pipe(&["", "  ", ""])), vec!["EOF"]);
+        // 完全空输入：EOF
+        assert_eq!(drain(&mut pipe(&[])), vec!["EOF"]);
+    }
+
+    /// exit：先提交非空累积块，再退出（顺序是硬约束）。
+    #[test]
+    fn pipe_exit_commits_block_then_quits() {
+        assert_eq!(
+            drain(&mut pipe(&["任务第一行", "任务第二行", "exit"])),
+            vec!["MSG:任务第一行\n任务第二行", "QUIT"]
+        );
+        // 累积块为空时直接退出，不产生空消息
+        assert_eq!(drain(&mut pipe(&["exit"])), vec!["QUIT"]);
+        // quit 同义
+        assert_eq!(drain(&mut pipe(&["quit"])), vec!["QUIT"]);
+        // exit 前的空行先提交掉，退出不吞掉已提交内容
+        assert_eq!(
+            drain(&mut pipe(&["已提交", "", "exit"])),
+            vec!["MSG:已提交", "QUIT"]
+        );
+    }
+
+    /// 只有整行（trim 后）等于 exit / quit 才算退出；正文里出现不误判。
+    #[test]
+    fn pipe_only_bare_exit_line_quits() {
+        assert_eq!(
+            drain(&mut pipe(&["echo exit && true", ""])),
+            vec!["MSG:echo exit && true", "EOF"]
+        );
+        assert_eq!(drain(&mut pipe(&["say quit to exit"])), vec!["MSG:say quit to exit", "EOF"]);
+        // 首尾空白不影响判定：trim 后仍是裸 quit
+        assert_eq!(drain(&mut pipe(&["  quit  "])), vec!["QUIT"]);
+    }
+
+    /// EOF：先把累积块交出去，然后才退出（防止最后一段任务书被吞）。
+    #[test]
+    fn pipe_eof_commits_block_then_ends() {
+        assert_eq!(
+            drain(&mut pipe(&["没有空行结尾的任务书", "第二行"])),
+            vec!["MSG:没有空行结尾的任务书\n第二行", "EOF"]
+        );
+    }
+
+    /// 读取错误原样向上传（交给 cmd_repl 打印退出）。
+    #[test]
+    fn pipe_propagates_read_error() {
+        let rows: Vec<io::Result<String>> = vec![Err(io::Error::new(io::ErrorKind::InvalidData, "坏了"))];
+        let mut r = ReplInput::new(rows.into_iter(), InputMode::Pipe);
+        assert!(r.next_message().is_err());
+    }
+
+    /// TTY 单行即发：历史行为不变（多行输入不会被攒起来）。
+    #[test]
+    fn tty_single_line_immediately() {
+        let mut r = tty(&["第一行", "第二行"]);
+        assert!(matches!(r.next_message(), Ok(NextInput::Message(m)) if m == "第一行"));
+        assert!(matches!(r.next_message(), Ok(NextInput::Message(m)) if m == "第二行"));
+        assert!(matches!(r.next_message(), Ok(NextInput::Eof)));
+    }
+
+    /// TTY 空行仍被忽略（不产生空消息），trim 规则不变。
+    #[test]
+    fn tty_blank_lines_still_ignored() {
+        assert_eq!(drain(&mut tty(&["", "  ", "  你好  ", ""])), vec!["MSG:你好", "EOF"]);
+    }
+
+    /// TTY 的 exit / quit / EOF 语义不变。
+    #[test]
+    fn tty_exit_quit_eof_unchanged() {
+        assert_eq!(drain(&mut tty(&["exit"])), vec!["QUIT"]);
+        assert_eq!(drain(&mut tty(&["quit"])), vec!["QUIT"]);
+        // exit 之前的普通行照常提交
+        assert_eq!(drain(&mut tty(&["一句话", "exit"])), vec!["MSG:一句话", "QUIT"]);
+        assert_eq!(drain(&mut tty(&[])), vec!["EOF"]);
     }
 }
