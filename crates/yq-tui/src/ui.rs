@@ -11,11 +11,11 @@
 //!   │  状态栏：心跳 / 记忆 / 前缀 SHA256 前 8 位 │
 //!   └───────────────────────────────────────────┘
 
+use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
-use ratatui::Frame;
 
 use crate::app::AppState;
 
@@ -126,9 +126,7 @@ fn render_plan(frame: &mut Frame, area: Rect, app: &AppState) {
     } else {
         app.plan
             .iter()
-            .map(|item| {
-                Line::from(format!("{} {}", item.status.icon(), item.title))
-            })
+            .map(|item| Line::from(format!("{} {}", item.status.icon(), item.title)))
             .collect()
     };
     let para = Paragraph::new(lines)

@@ -130,13 +130,11 @@ impl Memories {
     ///
     /// 返回受影响行数：0 表示 id 不存在。
     pub async fn update_content(&self, id: i64, content: &str) -> Result<u64, MemoryError> {
-        let res = sqlx::query(
-            "UPDATE memories SET content = $1, updated_at = now() WHERE id = $2",
-        )
-        .bind(content)
-        .bind(id)
-        .execute(&self.pool)
-        .await?;
+        let res = sqlx::query("UPDATE memories SET content = $1, updated_at = now() WHERE id = $2")
+            .bind(content)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
 
         tracing::debug!("更新记忆 id={} 影响 {} 行", id, res.rows_affected());
         Ok(res.rows_affected())
@@ -159,7 +157,18 @@ impl Memories {
         kind: MemoryKind,
         limit: i64,
     ) -> Result<Vec<Memory>, MemoryError> {
-        let rows = sqlx::query_as::<_, (i64, String, Option<String>, String, f32, DateTime<Utc>, DateTime<Utc>)>(
+        let rows = sqlx::query_as::<
+            _,
+            (
+                i64,
+                String,
+                Option<String>,
+                String,
+                f32,
+                DateTime<Utc>,
+                DateTime<Utc>,
+            ),
+        >(
             "SELECT id, kind, scope, content, importance, created_at, updated_at \
              FROM memories WHERE kind = $1 ORDER BY updated_at DESC LIMIT $2",
         )
@@ -184,7 +193,18 @@ impl Memories {
 
     /// 列出全部记忆（按更新时间倒序）。
     pub async fn list_all(&self, limit: i64) -> Result<Vec<Memory>, MemoryError> {
-        let rows = sqlx::query_as::<_, (i64, String, Option<String>, String, f32, DateTime<Utc>, DateTime<Utc>)>(
+        let rows = sqlx::query_as::<
+            _,
+            (
+                i64,
+                String,
+                Option<String>,
+                String,
+                f32,
+                DateTime<Utc>,
+                DateTime<Utc>,
+            ),
+        >(
             "SELECT id, kind, scope, content, importance, created_at, updated_at \
              FROM memories ORDER BY updated_at DESC LIMIT $1",
         )
@@ -216,7 +236,6 @@ impl Memories {
 
     /// 解析用户输入的 kind 字符串。
     pub fn parse_kind(s: &str) -> Result<MemoryKind, MemoryError> {
-        MemoryKind::from_str_opt(s)
-            .ok_or_else(|| MemoryError::InvalidKind(s.to_string()))
+        MemoryKind::from_str_opt(s).ok_or_else(|| MemoryError::InvalidKind(s.to_string()))
     }
 }

@@ -20,6 +20,6 @@ pub use error::{CoreError, ToolError};
 pub use message::{Message, Role, ToolCall, ToolResult};
 pub use ops::{BackupConfig, BackupQueue, DangerOp, OpType};
 pub use persona::Persona;
-pub use prompt::{BuiltContext, ContextBuilder, StaticPrefix, STATIC_RULES, SYSTEM_PROMPT};
+pub use prompt::{BuiltContext, ContextBuilder, STATIC_RULES, SYSTEM_PROMPT, StaticPrefix};
 pub use text::{truncate, truncate_ellipsis, truncate_with_marker};
 pub use tools::{Tool, ToolDefinition, ToolRegistry};

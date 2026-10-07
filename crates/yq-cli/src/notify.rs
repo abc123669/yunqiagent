@@ -21,8 +21,8 @@
 //! · 仍然失败 → 记 error 级日志（供事后排查），并放弃
 //!   （继续重试只会堆积，反而拖垮后续消息）
 
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use yq_qqofficial::adapter::Scene;
 use yq_qqofficial::api::{OfficialApi, SendMessageBody};
@@ -156,9 +156,8 @@ mod tests {
     #[test]
     fn next_seq_stays_in_official_range() {
         let counter = Arc::new(AtomicU32::new(0));
-        let api = yq_qqofficial::api::OfficialApi::new(
-            &yq_qqofficial::OfficialConfig::new("1", "s"),
-        );
+        let api =
+            yq_qqofficial::api::OfficialApi::new(&yq_qqofficial::OfficialConfig::new("1", "s"));
         // OfficialApi::new 需要能构造出来（不发请求）
         if let Ok(api) = api {
             let n = Notifier::new(api, Scene::C2c, None, "u".into(), "m".into(), counter);

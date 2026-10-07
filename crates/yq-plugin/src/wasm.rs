@@ -73,7 +73,10 @@ pub struct WasmPlugin {
 
 impl WasmPlugin {
     /// 从清单加载 WASM 插件。
-    pub fn from_manifest(manifest: &PluginManifest, base_dir: &std::path::Path) -> Result<Self, WasmError> {
+    pub fn from_manifest(
+        manifest: &PluginManifest,
+        base_dir: &std::path::Path,
+    ) -> Result<Self, WasmError> {
         let wasm_rel = manifest
             .wasm_path
             .as_deref()
@@ -115,11 +118,7 @@ impl WasmPlugin {
     ///
     /// 每次调用创建全新的 `Store` 与实例，**不跨调用保留状态** ——
     /// 这从根本上杜绝了「卸载后副作用残留」的问题。
-    pub async fn call(
-        &self,
-        req: RpcRequest,
-        timeout_secs: u64,
-    ) -> Result<RpcResponse, WasmError> {
+    pub async fn call(&self, req: RpcRequest, timeout_secs: u64) -> Result<RpcResponse, WasmError> {
         let engine = self.engine.clone();
         let module = self.module.clone();
         let allowed = self.allowed_dirs.clone();
@@ -212,15 +211,17 @@ mod tests {
 
         // 不实际加载 wasm 文件（避免测试依赖二进制产物），只验证权限传递逻辑
         let caps = CapabilitySet::from_decl(&manifest.permissions);
-        assert!(caps
-            .check(&crate::capability::Capability::FilePath(
+        assert!(
+            caps.check(&crate::capability::Capability::FilePath(
                 "/tmp/yq-wasm/x.txt".to_string()
             ))
-            .is_ok());
-        assert!(caps
-            .check(&crate::capability::Capability::FilePath(
+            .is_ok()
+        );
+        assert!(
+            caps.check(&crate::capability::Capability::FilePath(
                 "/etc/passwd".to_string()
             ))
-            .is_err());
+            .is_err()
+        );
     }
 }

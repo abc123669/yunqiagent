@@ -261,10 +261,12 @@ mod tests {
     async fn end_to_end_stdio_rpc_with_real_process() {
         // 一个最简单的"插件"：读一行，原样回一个合法 JSON-RPC 响应
         let script = r#"while IFS= read -r line; do id=$(echo "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p'); echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":\"pong\"}"; done"#;
-        let mut plugin =
-            ProcessPlugin::spawn("echo_plugin", &["bash".to_string(), "-c".to_string(), script.to_string()])
-                .await
-                .expect("应能启动");
+        let mut plugin = ProcessPlugin::spawn(
+            "echo_plugin",
+            &["bash".to_string(), "-c".to_string(), script.to_string()],
+        )
+        .await
+        .expect("应能启动");
 
         let resp = plugin
             .call_tool("ping", serde_json::json!({}))

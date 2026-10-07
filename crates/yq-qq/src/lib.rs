@@ -15,17 +15,17 @@ pub mod commands;
 pub mod filter;
 pub mod format;
 pub mod markdown;
-pub mod sanitize;
 pub mod router;
+pub mod sanitize;
 pub mod session;
 
-pub use commands::{format_usage, help_text, looks_like_command, parse, Command, ParseResult};
+pub use commands::{Command, ParseResult, format_usage, help_text, looks_like_command, parse};
 pub use filter::{TriggerDecision, TriggerPolicy};
 pub use format::{
-    format_heartbeat_message, format_reply, format_reply_with_limit, split_for_qq,
-    QQ_MAX_MESSAGE_CHARS, QQ_OFFICIAL_MAX_CHARS,
+    QQ_MAX_MESSAGE_CHARS, QQ_OFFICIAL_MAX_CHARS, format_heartbeat_message, format_reply,
+    format_reply_with_limit, split_for_qq,
 };
 pub use markdown::markdown_to_plain;
-pub use sanitize::{sanitize_or_replace, SanitizeVerdict};
 pub use router::{IncomingMessage, MessageKind, Router};
+pub use sanitize::{SanitizeVerdict, sanitize_or_replace};
 pub use session::SessionMap;

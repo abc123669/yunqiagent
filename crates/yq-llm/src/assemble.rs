@@ -153,8 +153,7 @@ mod tests {
                 .collect();
             let user = format!("第 {round} 轮提问 ts={}", round * 104729);
 
-            let assembled =
-                build_chat_request(&prefix, &memories, &history, &user, &cfg, false);
+            let assembled = build_chat_request(&prefix, &memories, &history, &user, &cfg, false);
 
             // 首个消息必须是固定区
             assert_eq!(assembled.request.messages[0].role, "system");
@@ -166,7 +165,8 @@ mod tests {
 
         for (i, f) in firsts.iter().enumerate() {
             assert_eq!(
-                f, &firsts[0],
+                f,
+                &firsts[0],
                 "第 {} 轮的 messages[0] 与首轮不一致 —— KV-cache 前缀漂移！",
                 i + 1
             );

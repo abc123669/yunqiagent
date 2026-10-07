@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use yq_core::message::Message;
 use yq_core::persona::Persona;
-use yq_core::prompt::{ContextBuilder, StaticPrefix, STATIC_RULES, SYSTEM_PROMPT};
+use yq_core::prompt::{ContextBuilder, STATIC_RULES, SYSTEM_PROMPT, StaticPrefix};
 use yq_core::tools::ToolRegistry;
 
 /// 构造测试用 persona（常量内容，不读外部文件）。
@@ -85,7 +85,10 @@ fn cache_prefix_stable_over_10_rounds() {
 
         println!(
             "轮 {:2} | 前缀 SHA256={} | 前缀字节={} | 动态区字节={}",
-            round, h, prefix.len(), dynamic_len
+            round,
+            h,
+            prefix.len(),
+            dynamic_len
         );
 
         hashes.push(h);
@@ -99,16 +102,14 @@ fn cache_prefix_stable_over_10_rounds() {
     if !all_same {
         for (idx, h) in hashes.iter().enumerate() {
             if h != first {
-                eprintln!(
-                    "❌ 第 {} 轮前缀 SHA256 漂移：{} != {}",
-                    idx + 1,
-                    h,
-                    first
-                );
+                eprintln!("❌ 第 {} 轮前缀 SHA256 漂移：{} != {}", idx + 1, h, first);
             }
         }
     }
-    println!("一致轮数 : {}/10", hashes.iter().filter(|h| *h == first).count());
+    println!(
+        "一致轮数 : {}/10",
+        hashes.iter().filter(|h| *h == first).count()
+    );
     println!("================================================================");
 
     assert!(

@@ -108,8 +108,9 @@ impl CapabilitySet {
 
     /// 命令校验：首词（可执行名）必须命中白名单。
     fn check_command(&self, requested: &str) -> Result<(), CapabilityError> {
+        // split_whitespace 本身就会跳过首尾空白并按任意空白串切分，
+        // 前置 trim() 是多余的中间遍历。
         let first = requested
-            .trim()
             .split_whitespace()
             .next()
             .unwrap_or("")
@@ -121,11 +122,7 @@ impl CapabilitySet {
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_else(|| first.clone());
 
-        if self
-            .commands
-            .iter()
-            .any(|c| c == &first || c == &base)
-        {
+        if self.commands.iter().any(|c| c == &first || c == &base) {
             return Ok(());
         }
 
@@ -182,84 +179,102 @@ mod tests {
     #[test]
     fn allows_path_inside_declared_prefix() {
         let set = sample_set();
-        assert!(set
-            .check(&Capability::FilePath("/tmp/yq-plugin/data.json".to_string()))
-            .is_ok());
+        assert!(
+            set.check(&Capability::FilePath(
+                "/tmp/yq-plugin/data.json".to_string()
+            ))
+            .is_ok()
+        );
     }
 
     #[test]
     fn denies_path_outside_prefix() {
         let set = sample_set();
-        assert!(set
-            .check(&Capability::FilePath("/etc/passwd".to_string()))
-            .is_err());
+        assert!(
+            set.check(&Capability::FilePath("/etc/passwd".to_string()))
+                .is_err()
+        );
     }
 
     #[test]
     fn denies_directory_traversal() {
         let set = sample_set();
         // /tmp/yq-plugin/../../etc/passwd → /etc/passwd → 拒绝
-        assert!(set
-            .check(&Capability::FilePath(
+        assert!(
+            set.check(&Capability::FilePath(
                 "/tmp/yq-plugin/../../etc/passwd".to_string()
             ))
-            .is_err());
+            .is_err()
+        );
     }
 
     #[test]
     fn allows_exact_domain() {
         let set = sample_set();
-        assert!(set
-            .check(&Capability::NetworkDomain("api.example.com".to_string()))
-            .is_ok());
+        assert!(
+            set.check(&Capability::NetworkDomain("api.example.com".to_string()))
+                .is_ok()
+        );
     }
 
     #[test]
     fn denies_unlisted_domain() {
         let set = sample_set();
-        assert!(set
-            .check(&Capability::NetworkDomain("evil.com".to_string()))
-            .is_err());
+        assert!(
+            set.check(&Capability::NetworkDomain("evil.com".to_string()))
+                .is_err()
+        );
     }
 
     #[test]
     fn wildcard_domain_matches_subdomain_but_not_bare() {
         let set = sample_set();
-        assert!(set
-            .check(&Capability::NetworkDomain("a.trusted.org".to_string()))
-            .is_ok());
-        assert!(set
-            .check(&Capability::NetworkDomain("trusted.org".to_string()))
-            .is_err());
+        assert!(
+            set.check(&Capability::NetworkDomain("a.trusted.org".to_string()))
+                .is_ok()
+        );
+        assert!(
+            set.check(&Capability::NetworkDomain("trusted.org".to_string()))
+                .is_err()
+        );
     }
 
     #[test]
     fn allows_whitelisted_command() {
         let set = sample_set();
-        assert!(set
-            .check(&Capability::Command("python3 plugin.py".to_string()))
-            .is_ok());
-        assert!(set
-            .check(&Capability::Command("/usr/bin/python3 plugin.py".to_string()))
-            .is_ok());
+        assert!(
+            set.check(&Capability::Command("python3 plugin.py".to_string()))
+                .is_ok()
+        );
+        assert!(
+            set.check(&Capability::Command(
+                "/usr/bin/python3 plugin.py".to_string()
+            ))
+            .is_ok()
+        );
     }
 
     #[test]
     fn denies_non_whitelisted_command() {
         let set = sample_set();
-        assert!(set
-            .check(&Capability::Command("rm -rf /".to_string()))
-            .is_err());
+        assert!(
+            set.check(&Capability::Command("rm -rf /".to_string()))
+                .is_err()
+        );
     }
 
     #[test]
     fn empty_set_denies_everything() {
         let set = CapabilitySet::default();
         assert!(set.is_empty());
-        assert!(set.check(&Capability::FilePath("/tmp".to_string())).is_err());
-        assert!(set
-            .check(&Capability::NetworkDomain("a.com".to_string()))
-            .is_err());
+        assert!(
+            set.check(&Capability::FilePath("/tmp".to_string()))
+                .is_err()
+        );
+        assert!(
+            set.check(&Capability::NetworkDomain("a.com".to_string()))
+                .is_err()
+        );
         assert!(set.check(&Capability::Command("ls".to_string())).is_err());
     }
 

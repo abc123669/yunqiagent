@@ -1,0 +1,64 @@
+# ═══════════════════════════════════════════════════════════════
+#  yunqiagent Kenkin Chat 接入服务（好友自研聊天软件，OneBot v11）
+#
+#  安装：
+#    sudo cp systemd/yunqiagent-kenkin.service /etc/systemd/system/
+#    sudo systemctl daemon-reload
+#    sudo systemctl enable --now yunqiagent-kenkin
+#
+#  查看日志：
+#    journalctl -u yunqiagent-kenkin -f
+#
+#  凭据：~/.yunqiagent/config.toml 的 [kenkin] 段（600 权限）
+#
+#  ⚠️ 与 yunqiagent-official.service 是**独立**的两个 bot 通道，
+#    互不影响，可同时运行。
+# ═══════════════════════════════════════════════════════════════
+
+[Unit]
+Description=yunqiagent —— 云栖 AI Agent（Kenkin Chat 接入）
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=yq
+Group=yq
+WorkingDirectory=/home/yq
+
+# ── 环境 ──
+# 内网网关（192.168.0.99:3020）绕开代理直连；KEN 走代理更稳
+Environment=RUST_LOG=yq_kenkin=info,yq_cli=info,info
+Environment=NO_PROXY=192.168.0.99,127.0.0.1,localhost
+Environment=no_proxy=192.168.0.99,127.0.0.1,localhost
+
+ExecStart=/usr/local/bin/yunqiagent serve-kenkin
+
+# 崩溃自动重启（配合启动循环守卫：连续重启会被记入 restart_history.txt 并告警）
+Restart=always
+RestartSec=5s
+
+# ── 内存约束（树莓派 4B / 4GB）──
+MemoryHigh=120M
+MemoryMax=180M
+MemoryAccounting=true
+
+# ── 安全加固 ──
+# 与 official 服务同策略：ProtectSystem=full / ProtectHome=no，
+# 保证 agent 仍能跑 shell 命令 + 读写 home 与 U盘。
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=no
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+ReadWritePaths=/home/yq /mnt/kingston-data
+
+# ── 日志 ──
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

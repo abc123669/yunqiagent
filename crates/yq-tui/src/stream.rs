@@ -27,10 +27,7 @@ pub fn mock_token_stream(text: &str) -> mpsc::Receiver<TokenChunk> {
 }
 
 /// 同上，可指定字符间隔。
-pub fn mock_token_stream_with_delay(
-    text: &str,
-    delay: Duration,
-) -> mpsc::Receiver<TokenChunk> {
+pub fn mock_token_stream_with_delay(text: &str, delay: Duration) -> mpsc::Receiver<TokenChunk> {
     let (tx, rx) = mpsc::channel(64);
     let owned = text.to_string();
 

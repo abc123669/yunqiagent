@@ -5,11 +5,11 @@
 #    push / pull_request 到 master
 #
 #  关于 clippy 的 -D warnings：
-#    当前代码仍有约 35 条 clippy 警告（全部是既有存量），若此刻加上
-#    -D warnings，第一次 CI 就会直接红掉，掩盖真正的新问题。
-#    因此本文件暂不启用 -D warnings，只保证 clippy 能跑通。
-#    待存量警告清理完毕后，把下面 clippy 一行的 -D warnings 加回去，
-#    就能把它变成一道真正的"回归红线"。
+#    2026-10-07 已把存量 clippy 警告清零（曾经 50 条），因此这里**启用**
+#    -D warnings —— 它现在是一道真正的"回归红线"：任何新引入的警告都会
+#    让 CI 直接红掉，而不是像以前那样淹没在既有噪声里。
+#    极少数刻意为之的告警（如常量范围守卫断言）已在源码处用
+#    #[allow(...)] 显式放行，并附中文说明，不依赖 CI 的宽容。
 #
 #  关于构建目标：
 #    仓库里的 .cargo/config.toml 只针对 aarch64-unknown-linux-musl 指定了
@@ -55,9 +55,9 @@ jobs:
       - name: 格式检查
         run: cargo fmt --check
 
-      # 静态检查。注意这里故意不加 -D warnings（见文件头说明）
+      # 静态检查：-D warnings 让任何新警告直接失败（存量已清零）
       - name: 静态检查
-        run: cargo clippy --workspace --all-targets
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: 单元测试
         run: cargo test --workspace

@@ -30,9 +30,9 @@ impl Tool for EditTool {
 
         // 展开开头的 `~`（模型很自然会写 ~/xxx，PathBuf 不认）
         let path_buf = super::expand_tilde(raw_path);
-        let path = path_buf.to_str().ok_or_else(|| {
-            ToolError::InvalidArguments("路径包含非 UTF-8 字符".to_string())
-        })?;
+        let path = path_buf
+            .to_str()
+            .ok_or_else(|| ToolError::InvalidArguments("路径包含非 UTF-8 字符".to_string()))?;
         let old_string = args
             .get("old_string")
             .and_then(|v| v.as_str())
@@ -52,7 +52,9 @@ impl Tool for EditTool {
             ));
         }
 
-        let content = tokio::fs::read_to_string(path).await.map_err(ToolError::Io)?;
+        let content = tokio::fs::read_to_string(path)
+            .await
+            .map_err(ToolError::Io)?;
 
         let occurrences = content.matches(old_string).count();
         if occurrences == 0 {

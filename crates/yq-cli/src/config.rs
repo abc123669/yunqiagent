@@ -57,8 +57,7 @@ impl Default for QqConfig {
 /// 与 `QqConfig`（OneBot11 / NapCat）是两条**并列**的接入路径：
 ///   · OneBot11 —— 第三方客户端，需要跑 QQ 桌面端
 ///   · 官方平台  —— 腾讯服务端 API，无需客户端
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[derive(Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct QqOfficialConfig {
     /// 机器人 AppID
     pub app_id: String,
@@ -68,7 +67,6 @@ pub struct QqOfficialConfig {
     #[serde(default)]
     pub sandbox: bool,
 }
-
 
 impl QqOfficialConfig {
     /// 是否有可用凭据。
@@ -84,8 +82,7 @@ impl QqOfficialConfig {
 }
 
 /// 顶层应用配置。
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[derive(Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct AppConfig {
     /// 数据库
     pub database: DatabaseConfig,
@@ -150,7 +147,6 @@ impl KenkinConfig {
         self.enabled && !self.token.trim().is_empty() && !self.ws_url.trim().is_empty()
     }
 }
-
 
 impl AppConfig {
     /// yunqiagent 配置目录：`~/.yunqiagent`。

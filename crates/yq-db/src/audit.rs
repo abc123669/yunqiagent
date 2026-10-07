@@ -80,7 +80,11 @@ pub struct AuditRecord {
 
 impl AuditRecord {
     /// 构造一条最小审计记录（`backup_state` 留空 → 用表默认值）。
-    pub fn new(op_type: impl Into<String>, target: impl Into<String>, outcome: impl Into<String>) -> Self {
+    pub fn new(
+        op_type: impl Into<String>,
+        target: impl Into<String>,
+        outcome: impl Into<String>,
+    ) -> Self {
         Self {
             op_type: op_type.into(),
             target: target.into(),
@@ -98,11 +102,7 @@ impl AuditRecord {
     }
 
     /// 附上备份状态与产物路径。
-    pub fn with_backup(
-        mut self,
-        state: impl Into<String>,
-        path: Option<String>,
-    ) -> Self {
+    pub fn with_backup(mut self, state: impl Into<String>, path: Option<String>) -> Self {
         self.backup_state = Some(state.into());
         self.backup_path = path;
         self

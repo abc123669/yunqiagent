@@ -74,9 +74,7 @@ fn is_table_separator(line: &str) -> bool {
     if !t.starts_with('|') {
         return false;
     }
-    t.chars()
-        .all(|c| matches!(c, '|' | '-' | ':' | ' '))
-        && t.contains('-')
+    t.chars().all(|c| matches!(c, '|' | '-' | ':' | ' ')) && t.contains('-')
 }
 
 /// 把表格渲染成缩进列表。
@@ -199,7 +197,11 @@ fn convert_inline(line: &str) -> String {
 
     // 水平线 `---` / `***` → 短横线
     let t = s.trim();
-    if t.len() >= 3 && (t.chars().all(|c| c == '-') || t.chars().all(|c| c == '*') || t.chars().all(|c| c == '_')) {
+    if t.len() >= 3
+        && (t.chars().all(|c| c == '-')
+            || t.chars().all(|c| c == '*')
+            || t.chars().all(|c| c == '_'))
+    {
         s = "────────".to_string();
     }
 
@@ -408,7 +410,10 @@ mod tests {
     #[test]
     fn keeps_underscore_identifiers_intact() {
         // snake_case 不能被当成强调
-        assert_eq!(markdown_to_plain("字段名 tool_call_id").trim(), "字段名 tool_call_id");
+        assert_eq!(
+            markdown_to_plain("字段名 tool_call_id").trim(),
+            "字段名 tool_call_id"
+        );
     }
 
     #[test]
@@ -419,7 +424,10 @@ mod tests {
 
     #[test]
     fn strips_inline_code_backticks() {
-        assert_eq!(markdown_to_plain("用 `cargo test` 验证").trim(), "用 cargo test 验证");
+        assert_eq!(
+            markdown_to_plain("用 `cargo test` 验证").trim(),
+            "用 cargo test 验证"
+        );
     }
 
     #[test]

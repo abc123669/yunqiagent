@@ -136,7 +136,10 @@ mod tests {
 
     #[test]
     fn clean_text_passes_through() {
-        assert_eq!(inspect("服务器已经修好了，玩家可以进。"), SanitizeVerdict::Clean);
+        assert_eq!(
+            inspect("服务器已经修好了，玩家可以进。"),
+            SanitizeVerdict::Clean
+        );
         assert!(!inspect("正常回复").should_replace());
     }
 

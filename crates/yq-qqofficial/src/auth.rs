@@ -101,9 +101,7 @@ pub struct TokenManager {
 impl TokenManager {
     /// 由配置创建。
     pub fn new(config: &OfficialConfig) -> anyhow::Result<Self> {
-        let http = reqwest::Client::builder()
-            .timeout(config.timeout)
-            .build()?;
+        let http = reqwest::Client::builder().timeout(config.timeout).build()?;
         Ok(Self {
             http,
             app_id: Arc::from(config.app_id.as_str()),
@@ -206,7 +204,12 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// 供测试：构造一个已预置令牌的管理器（不发网络请求）。
 #[cfg(test)]
-pub(crate) fn manager_with_token(app_id: &str, secret: &str, token: &str, ttl_secs: i64) -> TokenManager {
+pub(crate) fn manager_with_token(
+    app_id: &str,
+    secret: &str,
+    token: &str,
+    ttl_secs: i64,
+) -> TokenManager {
     let http = reqwest::Client::new();
     TokenManager {
         http,

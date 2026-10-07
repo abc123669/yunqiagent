@@ -58,7 +58,11 @@ impl PluginEntry {
 
     /// 插件暴露的工具名列表。
     pub fn tool_names(&self) -> Vec<&str> {
-        self.manifest.tools.iter().map(|t| t.name.as_str()).collect()
+        self.manifest
+            .tools
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect()
     }
 }
 
@@ -115,7 +119,12 @@ impl PluginRegistry {
                     if self.entries.contains_key(&name) {
                         continue; // 已发现过
                     }
-                    tracing::info!("发现插件: {} v{}（{}）", name, manifest.version, manifest.kind);
+                    tracing::info!(
+                        "发现插件: {} v{}（{}）",
+                        name,
+                        manifest.version,
+                        manifest.kind
+                    );
                     self.entries.insert(
                         name,
                         PluginEntry {

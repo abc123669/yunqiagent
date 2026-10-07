@@ -261,11 +261,7 @@ mod tests {
 
     fn tmp_history(tag: &str) -> PathBuf {
         let mut p = std::env::temp_dir();
-        p.push(format!(
-            "yq_sysmon_test_{}_{}.txt",
-            tag,
-            std::process::id()
-        ));
+        p.push(format!("yq_sysmon_test_{}_{}.txt", tag, std::process::id()));
         let _ = std::fs::remove_file(&p);
         p
     }
@@ -339,7 +335,10 @@ mod tests {
         let path = tmp_history("stale");
         // 手工写入 10 条"很久以前"的记录（窗口外）
         let old = unix_now().saturating_sub(10_000);
-        let body = (0..10).map(|_| old.to_string()).collect::<Vec<_>>().join("\n");
+        let body = (0..10)
+            .map(|_| old.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
         std::fs::write(&path, body).unwrap();
 
         let guard = RestartGuard::new(

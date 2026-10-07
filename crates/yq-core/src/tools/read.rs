@@ -30,12 +30,20 @@ impl Tool for ReadTool {
 
         // 展开开头的 `~`（模型很自然会写 ~/xxx，PathBuf 不认）
         let path_buf = super::expand_tilde(raw_path);
-        let path = path_buf.to_str().ok_or_else(|| {
-            ToolError::InvalidArguments("路径包含非 UTF-8 字符".to_string())
-        })?;
+        let path = path_buf
+            .to_str()
+            .ok_or_else(|| ToolError::InvalidArguments("路径包含非 UTF-8 字符".to_string()))?;
 
-        let offset = args.get("offset").and_then(|v| v.as_i64()).unwrap_or(1).max(1) as usize;
-        let limit = args.get("limit").and_then(|v| v.as_i64()).unwrap_or(2000).max(1) as usize;
+        let offset = args
+            .get("offset")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(1)
+            .max(1) as usize;
+        let limit = args
+            .get("limit")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(2000)
+            .max(1) as usize;
 
         let content = tokio::fs::read_to_string(path)
             .await

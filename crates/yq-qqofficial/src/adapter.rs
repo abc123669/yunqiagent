@@ -137,9 +137,7 @@ impl OfficialMessage {
     /// 用 `mentions[].bot` 精确判断 —— **不要**用 `<@` 字符串匹配
     /// （@ 群里的普通用户同样会产生 `<@xxx>`，会误触发）。
     pub fn mentions_bot(&self) -> bool {
-        self.mentions
-            .iter()
-            .any(|m| m.bot && !m.id.is_empty())
+        self.mentions.iter().any(|m| m.bot && !m.id.is_empty())
     }
 
     /// 会话键（用于 session 映射）。
@@ -262,7 +260,10 @@ mod tests {
             .expect("应解析成功");
         assert_eq!(msg.scene, Scene::Group);
         assert_eq!(msg.message_id, "ROBOT1.0_abc");
-        assert_eq!(msg.group_openid.as_deref(), Some("F7E0840EC8EC1BC6B19AF8DBEE1EEEA5"));
+        assert_eq!(
+            msg.group_openid.as_deref(),
+            Some("F7E0840EC8EC1BC6B19AF8DBEE1EEEA5")
+        );
         assert_eq!(msg.user_openid, "USER_OPENID_1");
         assert!(msg.timestamp.is_some());
         assert!(msg.mentions_bot());
@@ -276,8 +277,8 @@ mod tests {
 
     #[test]
     fn strips_at_mention_from_content() {
-        let msg = OfficialMessage::from_event(EventType::GroupAtMessageCreate, &group_payload())
-            .unwrap();
+        let msg =
+            OfficialMessage::from_event(EventType::GroupAtMessageCreate, &group_payload()).unwrap();
         assert_eq!(msg.stripped_content(), "帮我看看服务器状态");
     }
 
@@ -317,7 +318,8 @@ mod tests {
 
     #[test]
     fn session_key_distinguishes_scenes() {
-        let g = OfficialMessage::from_event(EventType::GroupAtMessageCreate, &group_payload()).unwrap();
+        let g =
+            OfficialMessage::from_event(EventType::GroupAtMessageCreate, &group_payload()).unwrap();
         assert_eq!(g.session_key(), "qqgroup:F7E0840EC8EC1BC6B19AF8DBEE1EEEA5");
 
         let c2c = OfficialMessage::from_event(

@@ -32,7 +32,6 @@ pub enum Target {
     Both,
 }
 
-
 /// 心跳配置。
 #[derive(Debug, Clone)]
 pub struct HeartbeatConfig {
@@ -66,11 +65,16 @@ impl Default for HeartbeatConfig {
 }
 
 impl HeartbeatConfig {
-    /// 从 TOML 风格字符串读取（阶段三简化：仅支持 `every = "30m"` 等，实际由 CLI 构造）。
+    /// 关闭心跳的配置（`every = None` 即不触发）。
+    ///
+    /// 用 struct update 语法而非「default() 后逐字段赋值」：
+    /// 前者让编译器帮忙锁定「只改这一个字段」的意图，
+    /// 后者会让 `field_reassign_with_default` 类误用（改漏/改多）无感通过。
     pub fn disabled() -> Self {
-        let mut c = Self::default();
-        c.every = None;
-        c
+        Self {
+            every: None,
+            ..Self::default()
+        }
     }
 }
 
@@ -234,7 +238,11 @@ pub async fn read_checklist(path: &PathBuf) -> Result<Vec<String>, HeartbeatErro
         if let Some(parent) = path.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
-        tokio::fs::write(path, "# HEARTBEAT 检查清单\n\n<!-- 每行一条待办；空行与 # 开头忽略 -->\n").await?;
+        tokio::fs::write(
+            path,
+            "# HEARTBEAT 检查清单\n\n<!-- 每行一条待办；空行与 # 开头忽略 -->\n",
+        )
+        .await?;
         return Ok(Vec::new());
     }
 

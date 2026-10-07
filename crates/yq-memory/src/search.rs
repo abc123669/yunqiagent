@@ -112,10 +112,7 @@ pub fn rank_by<F>(candidates: &[Candidate], score_fn: F) -> Vec<(i64, usize)>
 where
     F: Fn(&Candidate) -> f64,
 {
-    let mut scored: Vec<(i64, f64)> = candidates
-        .iter()
-        .map(|c| (c.id, score_fn(c)))
-        .collect();
+    let mut scored: Vec<(i64, f64)> = candidates.iter().map(|c| (c.id, score_fn(c))).collect();
 
     // 分数降序；同分按 id 升序（稳定、可复现）
     scored.sort_by(|a, b| {
@@ -131,6 +128,27 @@ where
         .collect()
 }
 
+/// 一条 RRF 融合结果。
+///
+/// 三路名次用 `Option` 表示「该路未命中此文档」——这是可解释性的关键：
+/// 排查「为什么这条排在前面」时，需要能看出它是三路通吃还是单路独中。
+/// 用结构体而非五元组，是因为 `(i64, f64, Option<usize>, Option<usize>,
+/// Option<usize>)` 这种类型一旦写错顺序编译器抓不到（三个 Option 同型），
+/// 命名字段把这类错误变成编译错误。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FusedDoc {
+    /// 记忆 id
+    pub id: i64,
+    /// 融合得分（降序排列依据）
+    pub score: f64,
+    /// 向量路名次（未命中为 None）
+    pub vector_rank: Option<usize>,
+    /// 全文路名次
+    pub fulltext_rank: Option<usize>,
+    /// 时间路名次
+    pub recency_rank: Option<usize>,
+}
+
 /// RRF 融合 —— **纯函数**，三路名次表 → 融合得分。
 ///
 /// 参数为三路各自的 `id → rank`：
@@ -138,17 +156,20 @@ where
 ///   · `fulltext` 全文路名次
 ///   · `recency`  时间路名次
 ///
-/// 返回按融合得分降序的 `(id, score, 三路名次)`。
+/// 返回按融合得分降序的 [`FusedDoc`]。
 pub fn rrf_fuse(
     vector: &[(i64, usize)],
     fulltext: &[(i64, usize)],
     recency: &[(i64, usize)],
     weights: RouteWeights,
-) -> Vec<(i64, f64, Option<usize>, Option<usize>, Option<usize>)> {
+) -> Vec<FusedDoc> {
     use std::collections::BTreeMap;
 
-    // id → (向量名次, 全文名次, 时间名次)
-    let mut table: BTreeMap<i64, (Option<usize>, Option<usize>, Option<usize>)> = BTreeMap::new();
+    /// 三枚名次（向量 / 全文 / 时间），None = 该路未命中
+    type Ranks = (Option<usize>, Option<usize>, Option<usize>);
+
+    // id → 三枚名次
+    let mut table: BTreeMap<i64, Ranks> = BTreeMap::new();
 
     for (id, rank) in vector {
         table.entry(*id).or_insert((None, None, None)).0 = Some(*rank);
@@ -160,7 +181,7 @@ pub fn rrf_fuse(
         table.entry(*id).or_insert((None, None, None)).2 = Some(*rank);
     }
 
-    let mut out: Vec<(i64, f64, Option<usize>, Option<usize>, Option<usize>)> = table
+    let mut out: Vec<FusedDoc> = table
         .into_iter()
         .map(|(id, (v, f, r))| {
             let mut score = 0.0;
@@ -173,15 +194,22 @@ pub fn rrf_fuse(
             if let Some(rank) = r {
                 score += weights.recency / (RRF_K + rank as f64);
             }
-            (id, score, v, f, r)
+            FusedDoc {
+                id,
+                score,
+                vector_rank: v,
+                fulltext_rank: f,
+                recency_rank: r,
+            }
         })
         .collect();
 
     // 得分降序；同分按 id 升序（可复现）
     out.sort_by(|a, b| {
-        b.1.partial_cmp(&a.1)
+        b.score
+            .partial_cmp(&a.score)
             .unwrap_or(std::cmp::Ordering::Equal)
-            .then(a.0.cmp(&b.0))
+            .then(a.id.cmp(&b.id))
     });
 
     out
@@ -331,15 +359,15 @@ impl Searcher {
         let hits = fused
             .into_iter()
             .take(top_k)
-            .filter_map(|(id, score, v, f, r)| {
-                by_id.get(&id).map(|c| SearchHit {
-                    id,
+            .filter_map(|doc| {
+                by_id.get(&doc.id).map(|c| SearchHit {
+                    id: doc.id,
                     kind: c.kind.clone(),
                     content: c.content.clone(),
-                    score,
-                    vector_rank: v,
-                    fulltext_rank: f,
-                    recency_rank: r,
+                    score: doc.score,
+                    vector_rank: doc.vector_rank,
+                    fulltext_rank: doc.fulltext_rank,
+                    recency_rank: doc.recency_rank,
                 })
             })
             .collect();
@@ -416,8 +444,8 @@ mod tests {
         let recency = vec![];
 
         let fused = rrf_fuse(&vector, &fulltext, &recency, RouteWeights::default());
-        assert_eq!(fused[0].0, 1, "多路命中的文档应排第一");
-        assert!(fused[0].1 > fused[1].1, "融合得分应更高");
+        assert_eq!(fused[0].id, 1, "多路命中的文档应排第一");
+        assert!(fused[0].score > fused[1].score, "融合得分应更高");
     }
 
     #[test]
@@ -430,7 +458,10 @@ mod tests {
     fn rrf_fuse_single_route_preserves_order() {
         let recency = vec![(3, 1), (2, 2), (1, 3)];
         let fused = rrf_fuse(&[], &[], &recency, RouteWeights::default());
-        assert_eq!(fused.iter().map(|x| x.0).collect::<Vec<_>>(), vec![3, 2, 1]);
+        assert_eq!(
+            fused.iter().map(|x| x.id).collect::<Vec<_>>(),
+            vec![3, 2, 1]
+        );
     }
 
     #[test]
@@ -444,7 +475,7 @@ mod tests {
             recency: 0.0,
         };
         let fused = rrf_fuse(&vector, &fulltext, &[], vec_heavy);
-        assert_eq!(fused[0].0, 1, "向量权重高时向量路文档应胜出");
+        assert_eq!(fused[0].id, 1, "向量权重高时向量路文档应胜出");
 
         let ft_heavy = RouteWeights {
             vector: 0.1,
@@ -452,7 +483,7 @@ mod tests {
             recency: 0.0,
         };
         let fused2 = rrf_fuse(&vector, &fulltext, &[], ft_heavy);
-        assert_eq!(fused2[0].0, 2, "全文权重高时全文路文档应胜出");
+        assert_eq!(fused2[0].id, 2, "全文权重高时全文路文档应胜出");
     }
 
     #[test]
@@ -460,6 +491,6 @@ mod tests {
         // 名次 1 应比名次 10 得分高
         let a = rrf_fuse(&[], &[(1, 1)], &[], RouteWeights::default());
         let b = rrf_fuse(&[], &[(1, 10)], &[], RouteWeights::default());
-        assert!(a[0].1 > b[0].1);
+        assert!(a[0].score > b[0].score);
     }
 }

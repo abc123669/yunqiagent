@@ -152,11 +152,7 @@ impl AuditOutcome {
 
     /// 由工具执行层的 `is_error` 判定。
     pub fn from_is_error(is_error: bool) -> Self {
-        if is_error {
-            Self::Error
-        } else {
-            Self::Ok
-        }
+        if is_error { Self::Error } else { Self::Ok }
     }
 }
 
@@ -336,11 +332,7 @@ impl BackupQueue {
     }
 
     /// 入队并等待完成（仅用于测试 / 手动 `yq rollback` 前的同步备份）。
-    pub async fn enqueue_and_wait(
-        &self,
-        op: DangerOp,
-        source: PathBuf,
-    ) -> Option<BackupOutcome> {
+    pub async fn enqueue_and_wait(&self, op: DangerOp, source: PathBuf) -> Option<BackupOutcome> {
         let (done_tx, done_rx) = oneshot::channel();
         let task = BackupTask {
             op,
@@ -489,7 +481,10 @@ mod audit_tests {
 
     #[test]
     fn bash_target_is_the_command() {
-        let t = audit_target("bash", &json!({"command": "rm -rf /tmp/x", "timeout_secs": 60}));
+        let t = audit_target(
+            "bash",
+            &json!({"command": "rm -rf /tmp/x", "timeout_secs": 60}),
+        );
         assert_eq!(t, "rm -rf /tmp/x");
     }
 
@@ -503,7 +498,10 @@ mod audit_tests {
 
     #[test]
     fn delegate_target_is_the_goal() {
-        let t = audit_target("delegate", &json!({"goal": "分析磁盘占用", "context": "忽略"}));
+        let t = audit_target(
+            "delegate",
+            &json!({"goal": "分析磁盘占用", "context": "忽略"}),
+        );
         assert_eq!(t, "分析磁盘占用");
     }
 
@@ -524,7 +522,11 @@ mod audit_tests {
         // 模型可能吐出超长命令（管道、base64 粘贴）；审计表绝不能跟着膨胀
         let long = "a".repeat(20_000);
         let t = audit_target("bash", &json!({ "command": long }));
-        assert!(t.chars().count() <= AUDIT_TARGET_MAX_CHARS + 1, "实得 {}", t.chars().count());
+        assert!(
+            t.chars().count() <= AUDIT_TARGET_MAX_CHARS + 1,
+            "实得 {}",
+            t.chars().count()
+        );
         assert!(t.ends_with('…'), "被截断时应留下可见标记");
     }
 

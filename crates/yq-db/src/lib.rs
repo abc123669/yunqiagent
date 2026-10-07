@@ -57,7 +57,10 @@ pub async fn connect(database_url: &str) -> Result<PgPool, DbError> {
         .connect(database_url)
         .await?;
 
-    tracing::info!("数据库连接池已建立（max_connections={}）", DEFAULT_MAX_CONNECTIONS);
+    tracing::info!(
+        "数据库连接池已建立（max_connections={}）",
+        DEFAULT_MAX_CONNECTIONS
+    );
     Ok(pool)
 }
 

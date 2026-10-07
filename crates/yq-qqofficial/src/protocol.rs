@@ -165,8 +165,12 @@ pub enum EventType {
 }
 
 impl EventType {
-    /// 由事件名解析。
-    pub fn from_str(s: &str) -> Self {
+    /// 由事件名解析（未识别一律归入 `EventType::Other`，不返回错误）。
+    ///
+    /// 命名说明：刻意不叫 `from_str` —— 那是 `std::str::FromStr::from_str`
+    /// 的约定名，而那个 trait 要求返回 `Result`。这里返回 `Self`（总有兜底
+    /// 分支），同名会让调用方误以为可以 `?` 传播错误。
+    pub fn from_event_name(s: &str) -> Self {
         match s {
             "GROUP_AT_MESSAGE_CREATE" => EventType::GroupAtMessageCreate,
             "GROUP_MESSAGE_CREATE" => EventType::GroupMessageCreate,
@@ -334,18 +338,18 @@ mod tests {
     #[test]
     fn event_type_parsing_and_classification() {
         assert_eq!(
-            EventType::from_str("GROUP_AT_MESSAGE_CREATE"),
+            EventType::from_event_name("GROUP_AT_MESSAGE_CREATE"),
             EventType::GroupAtMessageCreate
         );
         assert_eq!(
-            EventType::from_str("GROUP_MESSAGE_CREATE"),
+            EventType::from_event_name("GROUP_MESSAGE_CREATE"),
             EventType::GroupMessageCreate
         );
         assert_eq!(
-            EventType::from_str("C2C_MESSAGE_CREATE"),
+            EventType::from_event_name("C2C_MESSAGE_CREATE"),
             EventType::C2cMessageCreate
         );
-        assert_eq!(EventType::from_str("WHATEVER"), EventType::Other);
+        assert_eq!(EventType::from_event_name("WHATEVER"), EventType::Other);
 
         assert!(EventType::GroupAtMessageCreate.is_message());
         assert!(EventType::GroupMessageCreate.is_group());

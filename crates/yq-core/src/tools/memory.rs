@@ -91,10 +91,7 @@ impl MemoryTool {
     /// 新增一条记忆。
     async fn add(&self, args: &Value) -> Result<String, ToolError> {
         let content = required_str(args, "content")?;
-        let kind = args
-            .get("kind")
-            .and_then(|v| v.as_str())
-            .unwrap_or("env");
+        let kind = args.get("kind").and_then(|v| v.as_str()).unwrap_or("env");
 
         // 长度护栏
         let n = content.chars().count();
@@ -183,7 +180,10 @@ impl MemoryTool {
             .await
             .map_err(|e| ToolError::Other(format!("更新失败: {}", e)))?;
         if n == 0 {
-            return Err(ToolError::Other(format!("id={} 不存在（可能已被删除）", id)));
+            return Err(ToolError::Other(format!(
+                "id={} 不存在（可能已被删除）",
+                id
+            )));
         }
 
         Ok(format!(
@@ -205,7 +205,10 @@ impl MemoryTool {
             .await
             .map_err(|e| ToolError::Other(format!("删除失败: {}", e)))?;
         if n == 0 {
-            return Err(ToolError::Other(format!("id={} 不存在（可能已被删除）", id)));
+            return Err(ToolError::Other(format!(
+                "id={} 不存在（可能已被删除）",
+                id
+            )));
         }
 
         Ok(format!(
@@ -236,7 +239,11 @@ impl MemoryTool {
                 m.kind,
                 m.importance,
                 preview,
-                if m.content.chars().count() > 60 { "…" } else { "" }
+                if m.content.chars().count() > 60 {
+                    "…"
+                } else {
+                    ""
+                }
             ));
         }
         out.push_str(&self.status_line().await);
@@ -258,10 +265,8 @@ impl MemoryTool {
             .await
             .map_err(|e| ToolError::Other(format!("查询失败: {}", e)))?;
 
-        let hits: Vec<&yq_memory::Memory> = rows
-            .iter()
-            .filter(|m| m.content.contains(needle))
-            .collect();
+        let hits: Vec<&yq_memory::Memory> =
+            rows.iter().filter(|m| m.content.contains(needle)).collect();
 
         match hits.len() {
             0 => Err(ToolError::Other(format!(

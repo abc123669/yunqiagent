@@ -30,9 +30,9 @@ impl Tool for WriteTool {
 
         // 展开开头的 `~`（模型很自然会写 ~/xxx，PathBuf 不认）
         let path_buf = super::expand_tilde(raw_path);
-        let path = path_buf.to_str().ok_or_else(|| {
-            ToolError::InvalidArguments("路径包含非 UTF-8 字符".to_string())
-        })?;
+        let path = path_buf
+            .to_str()
+            .ok_or_else(|| ToolError::InvalidArguments("路径包含非 UTF-8 字符".to_string()))?;
         let content = args
             .get("content")
             .and_then(|v| v.as_str())
@@ -50,7 +50,9 @@ impl Tool for WriteTool {
             }
         }
 
-        tokio::fs::write(path, content).await.map_err(ToolError::Io)?;
+        tokio::fs::write(path, content)
+            .await
+            .map_err(ToolError::Io)?;
 
         let action = if existed { "覆盖" } else { "新建" };
         Ok(format!(

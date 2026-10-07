@@ -5,7 +5,7 @@
 
 use yq_onebot::protocol::Event;
 
-use crate::filter::{strip_mention, TriggerKind};
+use crate::filter::{TriggerKind, strip_mention};
 
 /// 消息来源类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

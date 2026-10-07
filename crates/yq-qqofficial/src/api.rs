@@ -19,7 +19,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::auth::{TokenError, TokenManager};
-use crate::config::{OfficialConfig, API_BASE};
+use crate::config::{API_BASE, OfficialConfig};
 
 /// REST 调用错误。
 #[derive(Debug, thiserror::Error)]
@@ -145,9 +145,7 @@ pub struct OfficialApi {
 impl OfficialApi {
     /// 由配置创建。
     pub fn new(config: &OfficialConfig) -> anyhow::Result<Self> {
-        let http = reqwest::Client::builder()
-            .timeout(config.timeout)
-            .build()?;
+        let http = reqwest::Client::builder().timeout(config.timeout).build()?;
         Ok(Self {
             http,
             tokens: TokenManager::new(config)?,

@@ -273,10 +273,7 @@ impl DeliveryLedger {
     /// 因为平台可能已经收到过，静默重复会造成"为什么发了两遍"的困惑。
     pub fn with_recovery_marker(record: &DeliveryRecord) -> String {
         if record.state.needs_recovery_marker() {
-            format!(
-                "（补发 · 此前这条可能未送达成功）\n{}",
-                record.content
-            )
+            format!("（补发 · 此前这条可能未送达成功）\n{}", record.content)
         } else {
             // pending：发送根本没开始过，不带标记
             record.content.clone()
@@ -351,6 +348,11 @@ mod tests {
         assert!(out.contains("正文内容"), "原文必须保留");
     }
 
+    // 这是**故意的常量范围守卫**：断言对象是编译期常量，
+    // 目的是常量被改坏时立刻失败。
+    // clippy::assertions_on_constants 针对的是恒真/恒假的废断言，
+    // 不适用于守卫，故显式放行。
+    #[allow(clippy::assertions_on_constants)]
     #[test]
     fn max_attempts_is_positive() {
         assert!(MAX_DELIVERY_ATTEMPTS > 0);

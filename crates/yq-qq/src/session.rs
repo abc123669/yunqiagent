@@ -83,7 +83,11 @@ mod tests {
 
     fn tmp_path(name: &str) -> PathBuf {
         let mut p = std::env::temp_dir();
-        p.push(format!("yq_qq_sessionmap_test_{}_{}.json", name, std::process::id()));
+        p.push(format!(
+            "yq_qq_sessionmap_test_{}_{}.json",
+            name,
+            std::process::id()
+        ));
         let _ = std::fs::remove_file(&p);
         p
     }

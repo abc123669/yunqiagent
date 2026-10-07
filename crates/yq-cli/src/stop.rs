@@ -20,8 +20,8 @@
 //! 本模块负责**在工具执行前调用它**，并登记可回滚的操作日志。
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use tokio::sync::Notify;
 
@@ -193,10 +193,9 @@ pub async fn rollback(journal: &OpJournal) -> RollbackReport {
                         report.deleted += 1;
                         tracing::info!("回滚[{}]：删除新建的 {}", rec.op_type, target.display());
                     }
-                    Err(e) => report.failures.push((
-                        rec.target.clone(),
-                        format!("删除失败: {}", e),
-                    )),
+                    Err(e) => report
+                        .failures
+                        .push((rec.target.clone(), format!("删除失败: {}", e))),
                 }
             }
             continue;
@@ -478,8 +477,18 @@ mod tests {
 
         let cmd = format!("rm -rf {} {}", a.display(), b.display());
         let paths = crate::agent::extract_bash_targets(&cmd);
-        assert!(paths.contains(&a), "应识别 {}，实得 {:?}", a.display(), paths);
-        assert!(paths.contains(&b), "应识别 {}，实得 {:?}", b.display(), paths);
+        assert!(
+            paths.contains(&a),
+            "应识别 {}，实得 {:?}",
+            a.display(),
+            paths
+        );
+        assert!(
+            paths.contains(&b),
+            "应识别 {}，实得 {:?}",
+            b.display(),
+            paths
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -552,7 +561,13 @@ mod tests {
     #[test]
     fn pseudo_filesystems_are_not_backupable() {
         use std::path::Path;
-        for bad in ["/dev/null", "/proc/self", "/sys/kernel", "/run/x", "/etc/passwd"] {
+        for bad in [
+            "/dev/null",
+            "/proc/self",
+            "/sys/kernel",
+            "/run/x",
+            "/etc/passwd",
+        ] {
             assert!(
                 !crate::agent::is_backupable_path(Path::new(bad)),
                 "`{}` 不该被当作可备份目标",
@@ -596,6 +611,11 @@ mod tests {
     }
 
     /// 体积上限常量合理（不能太大，否则又可能撑爆盘）。
+    // 这是**故意的常量范围守卫**：断言对象是编译期常量，
+    // 目的是常量被改坏时立刻失败。
+    // clippy::assertions_on_constants 针对的是恒真/恒假的废断言，
+    // 不适用于守卫，故显式放行。
+    #[allow(clippy::assertions_on_constants)]
     #[test]
     fn backup_size_cap_is_sane() {
         assert!(

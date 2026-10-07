@@ -103,7 +103,9 @@ impl ReconnectPolicy {
 ///
 /// 内部起一个**长驻后台任务**负责：连接 → 鉴权 → 心跳 → 读事件 → 断线重连。
 /// 调用方只需消费返回的 `Receiver`。
-pub async fn connect(config: &OfficialConfig) -> Result<mpsc::Receiver<OfficialEvent>, GatewayError> {
+pub async fn connect(
+    config: &OfficialConfig,
+) -> Result<mpsc::Receiver<OfficialEvent>, GatewayError> {
     config
         .validate()
         .map_err(|e| GatewayError::Protocol(e.to_string()))?;
@@ -164,16 +166,27 @@ async fn run_supervisor(config: OfficialConfig, tx: mpsc::Sender<OfficialEvent>)
                         last_seq = None;
                     }
                 }
-                attempt = next_attempt(attempt, connected.load(std::sync::atomic::Ordering::Relaxed));
+                attempt = next_attempt(
+                    attempt,
+                    connected.load(std::sync::atomic::Ordering::Relaxed),
+                );
                 let backoff = policy.backoff(attempt);
-                tracing::warn!("连接断开（{:?} {}），{} 秒后重连", code, reason, backoff.as_secs());
+                tracing::warn!(
+                    "连接断开（{:?} {}），{} 秒后重连",
+                    code,
+                    reason,
+                    backoff.as_secs()
+                );
                 tokio::time::sleep(backoff).await;
             }
             Err(e) => {
                 if tx.is_closed() {
                     return;
                 }
-                attempt = next_attempt(attempt, connected.load(std::sync::atomic::Ordering::Relaxed));
+                attempt = next_attempt(
+                    attempt,
+                    connected.load(std::sync::atomic::Ordering::Relaxed),
+                );
                 let backoff = policy.backoff(attempt);
                 tracing::warn!("网关错误: {}；{} 秒后重连", e, backoff.as_secs());
                 tokio::time::sleep(backoff).await;
@@ -236,7 +249,11 @@ async fn run_once(
     tracing::info!("收到 Hello，心跳间隔: {:?}", heartbeat_interval);
 
     // ── 4. Identify 或 Resume ──
-    let access_token = api.auth_header().await?.trim_start_matches("QQBot ").to_string();
+    let access_token = api
+        .auth_header()
+        .await?
+        .trim_start_matches("QQBot ")
+        .to_string();
 
     let payload = match (&resume_session, resume_seq) {
         (Some(sid), Some(seq)) => {
@@ -322,7 +339,11 @@ async fn run_once(
         let payload: Payload = match serde_json::from_str(&text) {
             Ok(p) => p,
             Err(e) => {
-                tracing::debug!("无法解析的下行消息（已忽略）: {} | {}", yq_core::truncate(&text, 200), e);
+                tracing::debug!(
+                    "无法解析的下行消息（已忽略）: {} | {}",
+                    yq_core::truncate(&text, 200),
+                    e
+                );
                 continue;
             }
         };
@@ -336,7 +357,7 @@ async fn run_once(
                 }
 
                 let raw_type = payload.t.clone().unwrap_or_default();
-                let event_type = EventType::from_str(&raw_type);
+                let event_type = EventType::from_event_name(&raw_type);
 
                 // READY 事件携带 session_id
                 if raw_type == "READY" {
@@ -408,7 +429,12 @@ where
         let msg = match tokio::time::timeout(remaining, read.next()).await {
             Ok(Some(Ok(m))) => m,
             Ok(Some(Err(e))) => return Err(GatewayError::Ws(e.to_string())),
-            Ok(None) => return Err(GatewayError::Closed { code: None, reason: "连接在 Hello 前关闭".to_string() }),
+            Ok(None) => {
+                return Err(GatewayError::Closed {
+                    code: None,
+                    reason: "连接在 Hello 前关闭".to_string(),
+                });
+            }
             Err(_) => return Err(GatewayError::Protocol("等待 Hello 超时".to_string())),
         };
 
@@ -422,9 +448,12 @@ where
 
         if payload.op == OpCode::Hello as u8 {
             let data: HelloData = match payload.d {
-                Some(d) => serde_json::from_value(d)
-                    .unwrap_or(HelloData { heartbeat_interval: 41250 }),
-                None => HelloData { heartbeat_interval: 41250 },
+                Some(d) => serde_json::from_value(d).unwrap_or(HelloData {
+                    heartbeat_interval: 41250,
+                }),
+                None => HelloData {
+                    heartbeat_interval: 41250,
+                },
             };
             return Ok(data.interval());
         }
@@ -440,7 +469,8 @@ where
     let text = serde_json::to_string(payload)
         .map_err(|e| GatewayError::Protocol(format!("序列化失败: {}", e)))?;
     write
-        .send(WsMessage::Text(text.into()))
+        // 此处 WsMessage::Text 的载荷类型就是 String，`.into()` 是同型转换（空动作）
+        .send(WsMessage::Text(text))
         .await
         .map_err(|e| GatewayError::Ws(e.to_string()))
 }

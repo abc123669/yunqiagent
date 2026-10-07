@@ -221,7 +221,10 @@ mod tilde_tests {
 
     #[test]
     fn expands_tilde_with_path() {
-        assert_eq!(expand_tilde("~/wordfreq/main.py"), home().join("wordfreq/main.py"));
+        assert_eq!(
+            expand_tilde("~/wordfreq/main.py"),
+            home().join("wordfreq/main.py")
+        );
     }
 
     #[test]
@@ -233,8 +236,14 @@ mod tilde_tests {
 
     #[test]
     fn leaves_absolute_paths_alone() {
-        assert_eq!(expand_tilde("/tmp/x.txt"), std::path::PathBuf::from("/tmp/x.txt"));
-        assert_eq!(expand_tilde("/home/yq/x"), std::path::PathBuf::from("/home/yq/x"));
+        assert_eq!(
+            expand_tilde("/tmp/x.txt"),
+            std::path::PathBuf::from("/tmp/x.txt")
+        );
+        assert_eq!(
+            expand_tilde("/home/yq/x"),
+            std::path::PathBuf::from("/home/yq/x")
+        );
     }
 
     #[test]
@@ -259,7 +268,10 @@ mod tilde_tests {
     #[test]
     fn other_users_tilde_is_left_alone() {
         // ~someone 是别的用户的家目录，不猜
-        assert_eq!(expand_tilde("~other/x"), std::path::PathBuf::from("~other/x"));
+        assert_eq!(
+            expand_tilde("~other/x"),
+            std::path::PathBuf::from("~other/x")
+        );
     }
 
     #[test]

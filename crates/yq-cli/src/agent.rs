@@ -23,7 +23,7 @@ use yq_core::message::Message;
 use yq_core::prompt::StaticPrefix;
 use yq_core::tools::ToolRegistry;
 use yq_llm::client::LlmClient;
-use yq_llm::{assemble::build_chat_request, LlmConfig};
+use yq_llm::{LlmConfig, assemble::build_chat_request};
 
 /// Agent 运行配置。
 #[derive(Debug, Clone)]
@@ -238,9 +238,7 @@ impl Agent {
             prefix,
             config,
             usage: Arc::new(std::sync::Mutex::new(UsageStats::default())),
-            backup_queue: yq_core::ops::BackupQueue::spawn(
-                yq_core::ops::BackupConfig::default(),
-            ),
+            backup_queue: yq_core::ops::BackupQueue::spawn(yq_core::ops::BackupConfig::default()),
             journal: Arc::new(std::sync::Mutex::new(crate::stop::OpJournal::new())),
             backup_enabled: true,
             pool,
@@ -364,7 +362,11 @@ impl Agent {
             return None;
         }
 
-        tracing::info!("已备份 {} → {}", target_path.display(), backup_path.display());
+        tracing::info!(
+            "已备份 {} → {}",
+            target_path.display(),
+            backup_path.display()
+        );
 
         Some(crate::stop::OpRecord {
             op_type,
@@ -387,10 +389,7 @@ impl Agent {
 
     /// 查询累计用量。
     pub fn usage(&self) -> UsageStats {
-        self.usage
-            .lock()
-            .map(|u| u.clone())
-            .unwrap_or_default()
+        self.usage.lock().map(|u| u.clone()).unwrap_or_default()
     }
 
     /// 处理一条用户消息，返回最终答复。
@@ -651,8 +650,14 @@ impl Agent {
                 // 放在 select 之后而非之前，才能同时覆盖「结果如何」与
                 // 「被 /stop 打断」两种结局。审计写失败不影响工具循环
                 // （见 yq-db::audit 的 fail-open 说明）。
-                self.audit_tool_call(&call, &result.content, result.is_error, was_interrupted, snapshot.as_ref())
-                    .await;
+                self.audit_tool_call(
+                    &call,
+                    &result.content,
+                    result.is_error,
+                    was_interrupted,
+                    snapshot.as_ref(),
+                )
+                .await;
 
                 // ── 工具证据串：与上面的审计同一时机记录，但只进对话历史 ──
                 //
@@ -667,7 +672,11 @@ impl Agent {
 
                 // 「调用了什么工具」的简短通知（不含完整参数/结果）
                 let args_summary = summarize_args(&call.arguments);
-                round_tools.push(format_tool_notice(&call.tool, &args_summary, !result.is_error));
+                round_tools.push(format_tool_notice(
+                    &call.tool,
+                    &args_summary,
+                    !result.is_error,
+                ));
 
                 // 用带截断 + 重复标注的方式渲染结果
                 let rendered =
@@ -771,9 +780,7 @@ impl Agent {
         was_interrupted: bool,
         snapshot: Option<&crate::stop::OpRecord>,
     ) {
-        use yq_core::ops::{
-            audit_error_summary, audit_target, AuditOutcome, AuditTool,
-        };
+        use yq_core::ops::{AuditOutcome, AuditTool, audit_error_summary, audit_target};
 
         let tool = AuditTool::from_tool_name(&call.tool);
         let target = audit_target(&call.tool, &call.arguments);
@@ -1112,9 +1119,7 @@ fn render_tool_result(
 
     let mut out = format!(
         "[TOOL_RESULT tool={} ok={}]\n{}",
-        call.tool,
-        !is_error,
-        body
+        call.tool, !is_error, body
     );
 
     if repeat_count > 1 {
@@ -1449,12 +1454,7 @@ fn extract_attr(attrs: &str, key: &str) -> Option<String> {
         let end = stripped.find('"')?;
         Some(stripped[..end].to_string())
     } else {
-        Some(
-            rest.split_whitespace()
-                .next()
-                .unwrap_or("")
-                .to_string(),
-        )
+        Some(rest.split_whitespace().next().unwrap_or("").to_string())
     }
 }
 
@@ -1583,12 +1583,7 @@ fn trace_arg_summary(tool: &str, args: &serde_json::Value) -> String {
 }
 
 /// 组装一条证据：`{tool}({参数摘要}){标记}`。
-fn trace_entry(
-    tool: &str,
-    args: &serde_json::Value,
-    is_error: bool,
-    interrupted: bool,
-) -> String {
+fn trace_entry(tool: &str, args: &serde_json::Value, is_error: bool, interrupted: bool) -> String {
     format!(
         "{}({}){}",
         tool,
@@ -1733,7 +1728,9 @@ mod tests {
             "{}\n{}\n{}\n{}\n{}\n{}\n{}",
             dsml("<||DSML|| calls>"),
             dsml("<||DSML|| invoke name=\"write\">"),
-            dsml("<||DSML|| parameter name=\"path\" string=\"true\">/tmp/x.rs</||DSML|| parameter>"),
+            dsml(
+                "<||DSML|| parameter name=\"path\" string=\"true\">/tmp/x.rs</||DSML|| parameter>"
+            ),
             dsml("<||DSML|| parameter name=\"content\" string=\"true\">hello</||DSML|| parameter>"),
             dsml("</||DSML|| invoke>"),
             dsml("</||DSML|| calls>"),
@@ -1778,8 +1775,14 @@ mod tests {
 
     #[test]
     fn extract_attr_handles_quoted_and_unquoted() {
-        assert_eq!(extract_attr(" name=\"abc\" string=\"true\"", "name").as_deref(), Some("abc"));
-        assert_eq!(extract_attr(" name=abc other=1", "name").as_deref(), Some("abc"));
+        assert_eq!(
+            extract_attr(" name=\"abc\" string=\"true\"", "name").as_deref(),
+            Some("abc")
+        );
+        assert_eq!(
+            extract_attr(" name=abc other=1", "name").as_deref(),
+            Some("abc")
+        );
         assert_eq!(extract_attr(" other=1", "name"), None);
     }
 
@@ -1842,10 +1845,15 @@ mod tests {
     #[test]
     fn tool_result_over_limit_is_truncated_with_marker() {
         let content = "行
-".repeat(5000); // 1 万字符
+"
+        .repeat(5000); // 1 万字符
         let out = shrink_tool_result(&content, 1000);
         assert!(out.chars().count() < 1200, "应被压到上限附近");
-        assert!(out.contains("中间省略"), "应有省略标记: {}", &out[..200.min(out.len())]);
+        assert!(
+            out.contains("中间省略"),
+            "应有省略标记: {}",
+            &out[..200.min(out.len())]
+        );
         assert!(out.contains("原文共"), "应告知原文大小");
     }
 
@@ -1859,17 +1867,37 @@ mod tests {
 
     #[test]
     fn fingerprint_differs_by_args() {
-        let a = RawToolCall { tool: "bash".into(), arguments: serde_json::json!({"command": "ls"}) };
-        let b = RawToolCall { tool: "bash".into(), arguments: serde_json::json!({"command": "pwd"}) };
-        let c = RawToolCall { tool: "read".into(), arguments: serde_json::json!({"command": "ls"}) };
-        assert_ne!(call_fingerprint(&a), call_fingerprint(&b), "参数不同应对应不同指纹");
-        assert_ne!(call_fingerprint(&a), call_fingerprint(&c), "工具名不同应对应不同指纹");
+        let a = RawToolCall {
+            tool: "bash".into(),
+            arguments: serde_json::json!({"command": "ls"}),
+        };
+        let b = RawToolCall {
+            tool: "bash".into(),
+            arguments: serde_json::json!({"command": "pwd"}),
+        };
+        let c = RawToolCall {
+            tool: "read".into(),
+            arguments: serde_json::json!({"command": "ls"}),
+        };
+        assert_ne!(
+            call_fingerprint(&a),
+            call_fingerprint(&b),
+            "参数不同应对应不同指纹"
+        );
+        assert_ne!(
+            call_fingerprint(&a),
+            call_fingerprint(&c),
+            "工具名不同应对应不同指纹"
+        );
         assert_eq!(call_fingerprint(&a), call_fingerprint(&a));
     }
 
     #[test]
     fn repeated_call_is_annotated_in_result() {
-        let call = RawToolCall { tool: "bash".into(), arguments: serde_json::json!({"command": "mkdir -p a"}) };
+        let call = RawToolCall {
+            tool: "bash".into(),
+            arguments: serde_json::json!({"command": "mkdir -p a"}),
+        };
         let first = render_tool_result(&call, "ok", false, 1);
         assert!(!first.contains("第 2 次"), "首次调用不该有重复标注");
 
@@ -1878,12 +1906,22 @@ mod tests {
         assert!(third.contains("不要重复调用"), "应提示不要重复");
     }
 
+    // 这是**故意的常量范围守卫**：断言对象是编译期常量，
+    // 目的是常量被改坏时立刻失败。
+    // clippy::assertions_on_constants 针对的是恒真/恒假的废断言，
+    // 不适用于守卫，故显式放行。
+    #[allow(clippy::assertions_on_constants)]
     #[test]
     fn repeat_threshold_is_sane() {
         assert!(MAX_CONSECUTIVE_REPEATS >= 3, "阈值太小会误杀合理重试");
         assert!(MAX_CONSECUTIVE_REPEATS <= 10, "阈值太大就来不及止损");
     }
 
+    // 这是**故意的常量范围守卫**：断言对象是编译期常量，
+    // 目的是常量被改坏时立刻失败。
+    // clippy::assertions_on_constants 针对的是恒真/恒假的废断言，
+    // 不适用于守卫，故显式放行。
+    #[allow(clippy::assertions_on_constants)]
     #[test]
     fn tool_result_char_limit_is_sane() {
         assert!(MAX_TOOL_RESULT_CHARS >= 2000, "太小会丢有用信息");
@@ -1893,9 +1931,7 @@ mod tests {
     // ── 动态区封顶（回归测试，2026-10-06）──
 
     fn hist(n: usize) -> Vec<Message> {
-        (0..n)
-            .map(|i| Message::user(format!("m{i}")))
-            .collect()
+        (0..n).map(|i| Message::user(format!("m{i}"))).collect()
     }
 
     #[test]
@@ -1959,6 +1995,11 @@ mod tests {
         assert_eq!(h.len(), 10);
     }
 
+    // 这是**故意的常量范围守卫**：断言对象是编译期常量，
+    // 目的是常量被改坏时立刻失败。
+    // clippy::assertions_on_constants 针对的是恒真/恒假的废断言，
+    // 不适用于守卫，故显式放行。
+    #[allow(clippy::assertions_on_constants)]
     #[test]
     fn cap_bound_is_sane() {
         // 上限要明显大于单轮工具数（否则一次多工具调用就触发裁剪），
@@ -1967,10 +2008,7 @@ mod tests {
             MAX_WORKING_HISTORY >= 20,
             "太小：一次多工具轮就可能触发裁剪"
         );
-        assert!(
-            MAX_WORKING_HISTORY <= 60,
-            "太大：80 轮迭代下封顶失去意义"
-        );
+        assert!(MAX_WORKING_HISTORY <= 60, "太大：80 轮迭代下封顶失去意义");
     }
 
     // ── [TOOL_TRACE] 证据串 ──────────────────────────────────────
@@ -1984,8 +2022,18 @@ mod tests {
     #[test]
     fn trace_joins_entries_with_separator_and_prefix() {
         let entries = vec![
-            trace_entry("bash", &serde_json::json!({"command": "mkdir -p /tmp/probe2"}), false, false),
-            trace_entry("write", &serde_json::json!({"path": "/tmp/x.py"}), false, false),
+            trace_entry(
+                "bash",
+                &serde_json::json!({"command": "mkdir -p /tmp/probe2"}),
+                false,
+                false,
+            ),
+            trace_entry(
+                "write",
+                &serde_json::json!({"path": "/tmp/x.py"}),
+                false,
+                false,
+            ),
         ];
         assert_eq!(
             assemble_tool_trace(&entries),
@@ -2019,9 +2067,19 @@ mod tests {
         assert_eq!(trace_mark(false, true), "stop");
         assert_eq!(trace_mark(true, true), "stop");
 
-        let e = trace_entry("bash", &serde_json::json!({"command": "false"}), true, false);
+        let e = trace_entry(
+            "bash",
+            &serde_json::json!({"command": "false"}),
+            true,
+            false,
+        );
         assert_eq!(e, "bash(false)err");
-        let e = trace_entry("bash", &serde_json::json!({"command": "sleep 9"}), true, true);
+        let e = trace_entry(
+            "bash",
+            &serde_json::json!({"command": "sleep 9"}),
+            true,
+            true,
+        );
         assert_eq!(e, "bash(sleep 9)stop");
     }
 
@@ -2038,7 +2096,10 @@ mod tests {
             "/etc/hosts"
         );
         assert_eq!(
-            trace_arg_summary("write", &serde_json::json!({"path": "/tmp/x.py", "content": "abc"})),
+            trace_arg_summary(
+                "write",
+                &serde_json::json!({"path": "/tmp/x.py", "content": "abc"})
+            ),
             "/tmp/x.py"
         );
         assert_eq!(
@@ -2053,7 +2114,10 @@ mod tests {
         );
 
         // 其他工具 → 参数键名列表（不泄露正文）
-        let s = trace_arg_summary("memory", &serde_json::json!({"query": "秘密内容", "limit": 3}));
+        let s = trace_arg_summary(
+            "memory",
+            &serde_json::json!({"query": "秘密内容", "limit": 3}),
+        );
         assert!(s.contains("query") && s.contains("limit"), "实际: {}", s);
 
         // 缺参兜底 → 键名列表/无参数，绝不 panic

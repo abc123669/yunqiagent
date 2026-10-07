@@ -72,9 +72,8 @@ impl SubagentSummary {
 
     /// 序列化为紧凑 JSON（返回给主 Agent 的内容）。
     pub fn to_json(&self) -> String {
-        serde_json::to_string(self).unwrap_or_else(|_| {
-            format!("{{\"goal\":\"{}\",\"status\":\"failed\"}}", self.goal)
-        })
+        serde_json::to_string(self)
+            .unwrap_or_else(|_| format!("{{\"goal\":\"{}\",\"status\":\"failed\"}}", self.goal))
     }
 }
 

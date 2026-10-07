@@ -17,11 +17,11 @@
 //!     cargo run -p yq-cli -- --debug-cache-prefix repl
 
 mod agent;
+mod config;
 mod delivery;
 mod notify;
 mod stop;
 mod sysmon;
-mod config;
 
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::sync::Arc;
@@ -31,7 +31,7 @@ use clap::{Parser, Subcommand};
 use uuid::Uuid;
 use yq_core::message::Message;
 use yq_core::persona::Persona;
-use yq_core::prompt::{StaticPrefix, STATIC_RULES, SYSTEM_PROMPT};
+use yq_core::prompt::{STATIC_RULES, SYSTEM_PROMPT, StaticPrefix};
 use yq_core::tools::ToolRegistry;
 use yq_memory::Memories;
 
@@ -40,7 +40,11 @@ use crate::config::AppConfig;
 
 /// 云栖 Agent —— 整合五家精华的 AI Agent
 #[derive(Parser, Debug)]
-#[command(name = "yunqiagent", version, about = "yunqiagent：整合五家精华的 AI Agent")]
+#[command(
+    name = "yunqiagent",
+    version,
+    about = "yunqiagent：整合五家精华的 AI Agent"
+)]
 struct Cli {
     /// 输出固定区前缀的 SHA256，便于验证 KV-cache 命中
     #[arg(long, global = true)]
@@ -178,7 +182,11 @@ fn cmd_config(init: bool) -> Result<()> {
         println!("配置文件: {}", path.display());
         println!(
             "  是否存在: {}",
-            if path.exists() { "是" } else { "否（使用环境变量回退）" }
+            if path.exists() {
+                "是"
+            } else {
+                "否（使用环境变量回退）"
+            }
         );
         println!("数据库: {}", mask_url(&cfg.database.url));
         println!("LLM base_url: {}", cfg.llm.base_url);
@@ -343,7 +351,11 @@ async fn cmd_mem(action: MemAction) -> Result<()> {
         }
         MemAction::List { kind, limit } => {
             let rows = match kind {
-                Some(k) => memories.list_by_kind(Memories::parse_kind(&k)?, limit).await?,
+                Some(k) => {
+                    memories
+                        .list_by_kind(Memories::parse_kind(&k)?, limit)
+                        .await?
+                }
                 None => memories.list_all(limit).await?,
             };
             if rows.is_empty() {
@@ -577,13 +589,12 @@ async fn cmd_repl(session: Option<String>, debug_cache_prefix: bool) -> Result<(
         let input = input.as_str();
 
         // 1) 写入用户消息（原始会话归档）
-        if let Err(e) = sqlx::query(
-            "INSERT INTO sessions (session_id, role, content) VALUES ($1, 'user', $2)",
-        )
-        .bind(session_id)
-        .bind(input)
-        .execute(&pool)
-        .await
+        if let Err(e) =
+            sqlx::query("INSERT INTO sessions (session_id, role, content) VALUES ($1, 'user', $2)")
+                .bind(session_id)
+                .bind(input)
+                .execute(&pool)
+                .await
         {
             tracing::warn!("写入用户消息失败: {}", e);
         }
@@ -622,15 +633,22 @@ async fn cmd_repl(session: Option<String>, debug_cache_prefix: bool) -> Result<(
         io::stdout().flush().ok();
 
         let reply = match agent
-            .respond(&history, &injected, input, |delta| {
-                print!("{}", delta);
-                io::stdout().flush().ok();
-            }, |progress| {
-                // REPL：把每轮进度直接打印（同一终端，不会刷屏）
-                if let Some(text) = progress.render(true) {
-                    println!("\n   {}", text.replace('\n', "\n   "));
-                }
-            }, crate::stop::StopSignal::new())
+            .respond(
+                &history,
+                &injected,
+                input,
+                |delta| {
+                    print!("{}", delta);
+                    io::stdout().flush().ok();
+                },
+                |progress| {
+                    // REPL：把每轮进度直接打印（同一终端，不会刷屏）
+                    if let Some(text) = progress.render(true) {
+                        println!("\n   {}", text.replace('\n', "\n   "));
+                    }
+                },
+                crate::stop::StopSignal::new(),
+            )
             .await
         {
             Ok(r) => r,
@@ -693,7 +711,7 @@ async fn cmd_serve(
     debug_cache_prefix: bool,
     use_kenkin: bool,
 ) -> Result<()> {
-    use yq_onebot::ws::{connect_with_token, Mode};
+    use yq_onebot::ws::{Mode, connect_with_token};
     use yq_qq::{Router, SessionMap, TriggerPolicy};
 
     let app_cfg = AppConfig::load();
@@ -706,14 +724,21 @@ async fn cmd_serve(
                 "[kenkin] 配置不完整：需要 enabled=true、token、ws_url\n\
                  当前：enabled={} token={} ws_url={}",
                 k.enabled,
-                if k.token.is_empty() { "（空）" } else { "已设置" },
+                if k.token.is_empty() {
+                    "（空）"
+                } else {
+                    "已设置"
+                },
                 k.ws_url
             );
         }
         println!("── Kenkin Chat 接入 ──");
         println!("  机器人: {} ", k.name);
         println!("  端点:   {}", k.ws_url);
-        println!("  令牌:   {}…", k.token.chars().take(10).collect::<String>());
+        println!(
+            "  令牌:   {}…",
+            k.token.chars().take(10).collect::<String>()
+        );
         (
             "forward".to_string(),
             k.ws_url.clone(),
@@ -767,8 +792,10 @@ async fn cmd_serve(
     println!("═══════════════════════════════════════════");
 
     // ── 非阻塞心跳：独立 task，结果经 mpsc 投递 ──
-    let mut hb_config = yq_heartbeat::HeartbeatConfig::default();
-    hb_config.every = parse_interval(&heartbeat);
+    let hb_config = yq_heartbeat::HeartbeatConfig {
+        every: parse_interval(&heartbeat),
+        ..yq_heartbeat::HeartbeatConfig::default()
+    };
     let mut heartbeat_handle = yq_heartbeat::spawn(hb_config);
 
     // ── 审计保留清理：独立 task，主循环零感知 ──
@@ -828,14 +855,11 @@ async fn cmd_serve(
         }
 
         // 2) 等事件（带超时，保证心跳队列被及时消费）
-        let event = match tokio::time::timeout(
-            std::time::Duration::from_millis(500),
-            events.recv(),
-        )
-        .await
+        let event = match tokio::time::timeout(std::time::Duration::from_millis(500), events.recv())
+            .await
         {
             Ok(Some(ev)) => ev,
-            Ok(None) => break, // 连接关闭
+            Ok(None) => break,  // 连接关闭
             Err(_) => continue, // 超时：回到循环顶部消费心跳
         };
 
@@ -896,11 +920,18 @@ async fn cmd_serve(
 
         // 7) 调 Agent
         let reply = match agent
-            .respond(&history, &injected, &msg.text, |_| {}, |progress| {
-                if let Some(text) = progress.render(false) {
-                    tracing::info!("进度: {}", text.replace('\n', " | "));
-                }
-            }, crate::stop::StopSignal::new())
+            .respond(
+                &history,
+                &injected,
+                &msg.text,
+                |_| {},
+                |progress| {
+                    if let Some(text) = progress.render(false) {
+                        tracing::info!("进度: {}", text.replace('\n', " | "));
+                    }
+                },
+                crate::stop::StopSignal::new(),
+            )
             .await
         {
             Ok(r) => r,
@@ -917,13 +948,12 @@ async fn cmd_serve(
         };
 
         // 8) 归档会话消息
-        let _ = sqlx::query(
-            "INSERT INTO sessions (session_id, role, content) VALUES ($1, 'user', $2)",
-        )
-        .bind(session_id)
-        .bind(&msg.text)
-        .execute(&pool)
-        .await;
+        let _ =
+            sqlx::query("INSERT INTO sessions (session_id, role, content) VALUES ($1, 'user', $2)")
+                .bind(session_id)
+                .bind(&msg.text)
+                .execute(&pool)
+                .await;
         let _ = sqlx::query(
             "INSERT INTO sessions (session_id, role, content) VALUES ($1, 'assistant', $2)",
         )
@@ -1011,7 +1041,11 @@ async fn cmd_serve_official(probe: bool) -> Result<()> {
     };
     println!(
         "✅ Access Token 获取成功（{}，前缀 {}...）",
-        if token.len() > 20 { "已就绪" } else { "异常短" },
+        if token.len() > 20 {
+            "已就绪"
+        } else {
+            "异常短"
+        },
         &token[..token.len().min(16)]
     );
 
@@ -1129,11 +1163,13 @@ async fn cmd_serve_official(probe: bool) -> Result<()> {
                     None, // 补发本身不再重复登记（已有记录）
                     &api_for_sweep,
                     scene,
-                    group,
-                    &rec.target,
-                    rec.reply_to_msg_id.as_deref().unwrap_or(""),
+                    SendRoute {
+                        group_openid: group,
+                        user_openid: &rec.target,
+                        reply_to: rec.reply_to_msg_id.as_deref().unwrap_or(""),
+                        chat_key: &rec.chat_key,
+                    },
                     &seq_for_sweep,
-                    &rec.chat_key,
                     &text,
                 )
                 .await
@@ -1333,8 +1369,17 @@ async fn cmd_serve_official(probe: bool) -> Result<()> {
                 );
 
                 let fut = handle_official_message(
-                    msg, agent, api, pool, memories, sessions, histories, signal, verbose_flag,
-                    seq_counter, ledger,
+                    msg,
+                    agent,
+                    api,
+                    pool,
+                    memories,
+                    sessions,
+                    histories,
+                    signal,
+                    verbose_flag,
+                    seq_counter,
+                    ledger,
                 );
 
                 use futures_util::FutureExt;
@@ -1517,26 +1562,26 @@ async fn handle_official_message(
     };
 
     // 归档（失败时告知——否则用户以为对话被记录了，实际没有）
-    if let Err(e) = sqlx::query(
-        "INSERT INTO sessions (session_id, role, content) VALUES ($1, 'user', $2)",
-    )
-    .bind(session_id)
-    .bind(&text)
-    .execute(&pool)
-    .await
+    if let Err(e) =
+        sqlx::query("INSERT INTO sessions (session_id, role, content) VALUES ($1, 'user', $2)")
+            .bind(session_id)
+            .bind(&text)
+            .execute(&pool)
+            .await
     {
         notifier
-            .warn(&format!("用户消息归档失败（不影响本次回答，但历史会缺这条）\n原因：{e}"))
+            .warn(&format!(
+                "用户消息归档失败（不影响本次回答，但历史会缺这条）\n原因：{e}"
+            ))
             .await;
     }
 
-    if let Err(e) = sqlx::query(
-        "INSERT INTO sessions (session_id, role, content) VALUES ($1, 'assistant', $2)",
-    )
-    .bind(session_id)
-    .bind(&reply.text)
-    .execute(&pool)
-    .await
+    if let Err(e) =
+        sqlx::query("INSERT INTO sessions (session_id, role, content) VALUES ($1, 'assistant', $2)")
+            .bind(session_id)
+            .bind(&reply.text)
+            .execute(&pool)
+            .await
     {
         tracing::warn!("助手回复归档失败: {}", e);
     }
@@ -1564,11 +1609,13 @@ async fn handle_official_message(
         Some(&ledger),
         &api,
         msg.scene,
-        msg.group_openid.as_deref(),
-        &msg.user_openid,
-        &msg.message_id,
+        SendRoute {
+            group_openid: msg.group_openid.as_deref(),
+            user_openid: &msg.user_openid,
+            reply_to: &msg.message_id,
+            chat_key: &key,
+        },
         &seq_counter,
-        &key,
         &reply.text,
     )
     .await
@@ -1586,17 +1633,39 @@ async fn handle_official_message(
 /// 补发（attempting/failed 的补发会带可见标记）。
 ///
 /// **台账故障绝不影响真实发送**（尽力而为）——所有台账调用失败都只记日志。
+/// 一次发送的**路由信息**（去往哪个会话、回复谁）。
+///
+/// 把这些参数打成一个结构体，是因为 `send_with_ledger` 曾经有 9 个位置参数：
+/// 其中 `group_openid` 与 `user_openid`、`reply_to` 与 `chat_key` 都是
+/// 同类型 `&str`，**顺序写错编译器抓不到**，而写错的后果是消息发到错误的
+/// 会话（生产事故）。命名字段把这类错误变成编译错误。
+#[derive(Clone, Copy)]
+struct SendRoute<'a> {
+    /// 群聊 openid（私聊时为 None）
+    group_openid: Option<&'a str>,
+    /// 用户 openid（群聊时是发送者，私聊时是接收者）
+    user_openid: &'a str,
+    /// 要回复的消息 id（空串表示不引用回复）
+    reply_to: &'a str,
+    /// 会话标识（台账主键的一部分）
+    chat_key: &'a str,
+}
+
 async fn send_with_ledger(
     ledger: Option<&crate::delivery::DeliveryLedger>,
     api: &yq_qqofficial::api::OfficialApi,
     scene: yq_qqofficial::adapter::Scene,
-    group_openid: Option<&str>,
-    user_openid: &str,
-    reply_to: &str,
+    route: SendRoute<'_>,
     seq_counter: &std::sync::atomic::AtomicU32,
-    chat_key: &str,
     text: &str,
 ) -> Result<(), String> {
+    let SendRoute {
+        group_openid,
+        user_openid,
+        reply_to,
+        chat_key,
+    } = route;
+
     // ── 净化：拦截模型"说漏嘴"的框架元信息（见 yq_qq::sanitize）──
     //
     // 实测模型偶发输出 Hermes 风格的会话压缩摘要（训练数据里见过类似产物），
@@ -1621,7 +1690,11 @@ async fn send_with_ledger(
                     chat_key,
                     scene_str,
                     target,
-                    if reply_to.is_empty() { None } else { Some(reply_to) },
+                    if reply_to.is_empty() {
+                        None
+                    } else {
+                        Some(reply_to)
+                    },
                     part,
                 )
                 .await
@@ -1639,18 +1712,15 @@ async fn send_with_ledger(
         }
 
         let body = if idx == 0 && !reply_to.is_empty() {
-            yq_qqofficial::api::SendMessageBody::reply(
-                part,
-                reply_to,
-                next_seq(seq_counter),
-            )
+            yq_qqofficial::api::SendMessageBody::reply(part, reply_to, next_seq(seq_counter))
         } else {
             yq_qqofficial::api::SendMessageBody::text(part)
         };
 
         let result = match scene {
             yq_qqofficial::adapter::Scene::Group => {
-                api.send_group_message(group_openid.unwrap_or(""), &body).await
+                api.send_group_message(group_openid.unwrap_or(""), &body)
+                    .await
             }
             _ => api.send_c2c_message(user_openid, &body).await,
         };
@@ -1663,14 +1733,24 @@ async fn send_with_ledger(
                 }
             }
             (Err(ref e), Some(l), Some(id)) => {
-                tracing::error!("❌ 回复发送失败（第 {}/{} 片）: {}", idx + 1, parts.len(), e);
+                tracing::error!(
+                    "❌ 回复发送失败（第 {}/{} 片）: {}",
+                    idx + 1,
+                    parts.len(),
+                    e
+                );
                 if let Err(le) = l.mark_failed(id).await {
                     tracing::debug!("台账标记 failed 失败: {}", le);
                 }
                 return Err(e.to_string());
             }
             (Err(ref e), _, _) => {
-                tracing::error!("❌ 回复发送失败（第 {}/{} 片）: {}", idx + 1, parts.len(), e);
+                tracing::error!(
+                    "❌ 回复发送失败（第 {}/{} 片）: {}",
+                    idx + 1,
+                    parts.len(),
+                    e
+                );
                 return Err(e.to_string());
             }
             (Ok(_), _, _) => {}
@@ -1753,10 +1833,7 @@ fn handle_official_command(
         }
 
         Command::ShowModel => {
-            format!(
-                "当前模型：{}\n（用 /model <名称> 切换）",
-                agent.model()
-            )
+            format!("当前模型：{}\n（用 /model <名称> 切换）", agent.model())
         }
 
         Command::SetModel(name) => match agent.set_model(&name) {
@@ -1766,7 +1843,12 @@ fn handle_official_command(
 
         Command::Usage => {
             let u = agent.usage();
-            yq_qq::format_usage(&agent.model(), u.prompt_tokens, u.completion_tokens, u.rounds)
+            yq_qq::format_usage(
+                &agent.model(),
+                u.prompt_tokens,
+                u.completion_tokens,
+                u.rounds,
+            )
         }
 
         Command::Compress => {
@@ -1793,7 +1875,14 @@ fn handle_official_command(
             // 用 Agent 跑一次（此时不用历史，避免递归）
             let rt = tokio::runtime::Handle::current();
             let result = tokio::task::block_in_place(|| {
-                rt.block_on(agent.respond(&[], &[], &prompt, |_| {}, |_| {}, crate::stop::StopSignal::new()))
+                rt.block_on(agent.respond(
+                    &[],
+                    &[],
+                    &prompt,
+                    |_| {},
+                    |_| {},
+                    crate::stop::StopSignal::new(),
+                ))
             });
 
             match result {
@@ -1802,7 +1891,10 @@ fn handle_official_command(
                     // 用摘要替换历史（保留为用户+助手两条，维持结构）
                     histories.insert(
                         key.to_string(),
-                        vec![Message::user("（此前对话已压缩为摘要）"), Message::assistant(summary.clone())],
+                        vec![
+                            Message::user("（此前对话已压缩为摘要）"),
+                            Message::assistant(summary.clone()),
+                        ],
                     );
                     format!(
                         "已压缩会话：{} 条历史 → 1 条摘要。\n\n摘要：\n{}",
@@ -1819,11 +1911,7 @@ fn handle_official_command(
         ),
 
         Command::Unknown(name) => {
-            format!(
-                "未知命令：/{}\n\n{}",
-                name,
-                yq_qq::help_text()
-            )
+            format!("未知命令：/{}\n\n{}", name, yq_qq::help_text())
         }
     }
 }
@@ -1874,12 +1962,18 @@ mod tests {
 
     #[test]
     fn parse_interval_minutes() {
-        assert_eq!(parse_interval("30m"), Some(std::time::Duration::from_secs(1800)));
+        assert_eq!(
+            parse_interval("30m"),
+            Some(std::time::Duration::from_secs(1800))
+        );
     }
 
     #[test]
     fn parse_interval_hours() {
-        assert_eq!(parse_interval("2h"), Some(std::time::Duration::from_secs(7200)));
+        assert_eq!(
+            parse_interval("2h"),
+            Some(std::time::Duration::from_secs(7200))
+        );
     }
 
     #[test]
@@ -1889,8 +1983,14 @@ mod tests {
 
     #[test]
     fn parse_interval_seconds_fallback() {
-        assert_eq!(parse_interval("45s"), Some(std::time::Duration::from_secs(45)));
-        assert_eq!(parse_interval("12"), Some(std::time::Duration::from_secs(12)));
+        assert_eq!(
+            parse_interval("45s"),
+            Some(std::time::Duration::from_secs(45))
+        );
+        assert_eq!(
+            parse_interval("12"),
+            Some(std::time::Duration::from_secs(12))
+        );
     }
 
     // ---------- ReplInput：段落累积逻辑（本次事故的核心验收） ----------
@@ -1952,7 +2052,9 @@ mod tests {
     #[test]
     fn pipe_trims_block_edges_only() {
         let mut r = pipe(&["  缩进行", "    保留缩进", "  "]);
-        assert!(matches!(r.next_message(), Ok(NextInput::Message(m)) if m == "缩进行\n    保留缩进"));
+        assert!(
+            matches!(r.next_message(), Ok(NextInput::Message(m)) if m == "缩进行\n    保留缩进")
+        );
     }
 
     /// 连续空行只提交一次，且绝不产生空消息。
@@ -1993,7 +2095,10 @@ mod tests {
             drain(&mut pipe(&["echo exit && true", ""])),
             vec!["MSG:echo exit && true", "EOF"]
         );
-        assert_eq!(drain(&mut pipe(&["say quit to exit"])), vec!["MSG:say quit to exit", "EOF"]);
+        assert_eq!(
+            drain(&mut pipe(&["say quit to exit"])),
+            vec!["MSG:say quit to exit", "EOF"]
+        );
         // 首尾空白不影响判定：trim 后仍是裸 quit
         assert_eq!(drain(&mut pipe(&["  quit  "])), vec!["QUIT"]);
     }
@@ -2010,7 +2115,8 @@ mod tests {
     /// 读取错误原样向上传（交给 cmd_repl 打印退出）。
     #[test]
     fn pipe_propagates_read_error() {
-        let rows: Vec<io::Result<String>> = vec![Err(io::Error::new(io::ErrorKind::InvalidData, "坏了"))];
+        let rows: Vec<io::Result<String>> =
+            vec![Err(io::Error::new(io::ErrorKind::InvalidData, "坏了"))];
         let mut r = ReplInput::new(rows.into_iter(), InputMode::Pipe);
         assert!(r.next_message().is_err());
     }
@@ -2027,7 +2133,10 @@ mod tests {
     /// TTY 空行仍被忽略（不产生空消息），trim 规则不变。
     #[test]
     fn tty_blank_lines_still_ignored() {
-        assert_eq!(drain(&mut tty(&["", "  ", "  你好  ", ""])), vec!["MSG:你好", "EOF"]);
+        assert_eq!(
+            drain(&mut tty(&["", "  ", "  你好  ", ""])),
+            vec!["MSG:你好", "EOF"]
+        );
     }
 
     /// TTY 的 exit / quit / EOF 语义不变。
@@ -2036,7 +2145,10 @@ mod tests {
         assert_eq!(drain(&mut tty(&["exit"])), vec!["QUIT"]);
         assert_eq!(drain(&mut tty(&["quit"])), vec!["QUIT"]);
         // exit 之前的普通行照常提交
-        assert_eq!(drain(&mut tty(&["一句话", "exit"])), vec!["MSG:一句话", "QUIT"]);
+        assert_eq!(
+            drain(&mut tty(&["一句话", "exit"])),
+            vec!["MSG:一句话", "QUIT"]
+        );
         assert_eq!(drain(&mut tty(&[])), vec!["EOF"]);
     }
 }
