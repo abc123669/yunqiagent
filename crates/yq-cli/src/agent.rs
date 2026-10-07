@@ -86,6 +86,34 @@ pub struct AgentReply {
     pub tool_invocations: usize,
     /// 固定区前缀 SHA256（验证缓存命中用）
     pub prefix_sha256: String,
+    /// 本轮工具执行的**一行式证据串**（没调用工具时为空串）。
+    ///
+    /// 形如 `[TOOL_TRACE] bash(mkdir -p /tmp/probe2)✓; write(/tmp/x.py)✓`。
+    ///
+    /// **只进对话历史，绝不拼进 `text`** —— 用户看到的文本必须一个字节不变。
+    /// 为什么要它：只存最终文本时，第二轮模型看不到上一轮真实跑过什么工具，
+    /// 面对自己第一轮「测试通过」的声称查无实据，会按执行纪律自我定罪
+    /// 「我编造了」并把活重干一遍（2026-10 生产实测的假认错事故）。
+    /// 工具证据是防假报闭环的最后一块拼图，与审计表 `op_audit`（id62-66）
+    /// 的证据链同源，只是这份只在内存历史里给模型看。
+    pub tool_trace: String,
+}
+
+impl AgentReply {
+    /// 写进**内存对话历史**的助手消息文本：正文 + 工具证据串。
+    ///
+    /// 三个历史写入点（cmd_repl 与两个 serve 路径）统一走这里：
+    /// 没有工具调用时与 `text` 完全一致；有则追加换行 + `[TOOL_TRACE]`。
+    ///
+    /// **不入库**：`sessions` 表归档的是用户可见的原始对话，
+    /// 内部证据不掺进去（见 main.rs 三处写入的中文注释）。
+    pub fn history_text(&self) -> String {
+        if self.tool_trace.is_empty() {
+            self.text.clone()
+        } else {
+            format!("{}\n{}", self.text, self.tool_trace)
+        }
+    }
 }
 
 /// 模型输出中的一个工具调用块。
@@ -408,6 +436,10 @@ impl Agent {
         working_history.push(Message::user(user.to_string()));
 
         let mut tool_invocations = 0usize;
+        // 本轮工具证据串的原始条目（每条形如 `bash(mkdir -p /tmp)✓`）。
+        // 只在 respond 收尾时拼成 [TOOL_TRACE] 进 AgentReply.tool_trace，
+        // **绝不进 final_text** —— 用户可见文本零变化是硬约束。
+        let mut trace_entries: Vec<String> = Vec::new();
         let mut final_text = String::new();
         // 循环检测：上一次的工具调用指纹 + 连续重复次数
         let mut last_fingerprint: Option<String> = None;
@@ -622,6 +654,17 @@ impl Agent {
                 self.audit_tool_call(&call, &result.content, result.is_error, was_interrupted, snapshot.as_ref())
                     .await;
 
+                // ── 工具证据串：与上面的审计同一时机记录，但只进对话历史 ──
+                //
+                // 放在 select 之后，才能同时覆盖「正常成功/失败」与「被 /stop
+                // 打断」三种结局，与审计表的口径保持一致。
+                trace_entries.push(trace_entry(
+                    &call.tool,
+                    &call.arguments,
+                    result.is_error,
+                    was_interrupted,
+                ));
+
                 // 「调用了什么工具」的简短通知（不含完整参数/结果）
                 let args_summary = summarize_args(&call.arguments);
                 round_tools.push(format_tool_notice(&call.tool, &args_summary, !result.is_error));
@@ -702,6 +745,8 @@ impl Agent {
             text: final_text,
             tool_invocations,
             prefix_sha256: self.prefix.sha256().to_string(),
+            // 纯函数组装：空轮次得空串，超 600 字符截断（不撑爆下一轮上下文）
+            tool_trace: assemble_tool_trace(&trace_entries),
         })
     }
 
@@ -1493,6 +1538,83 @@ pub fn escape_control_chars_in_strings(input: &str) -> String {
     out
 }
 
+// ════════════════════════════════════════════════════════════════════
+// [TOOL_TRACE] —— 每轮工具执行的一行式证据串（纯函数，便于单测）
+//
+// 为什么存在：2026-10 生产事故里，历史只存了最终文本，第二轮模型看不到
+// 上一轮跑过什么，面对自己「测试通过」的声称查无实据，按新提示词规则
+// 自我定罪「我编造了」并把活重干了一遍（假认错）。把工具证据留进历史，
+// 模型下一轮就能拿它核对声称——与审计表 op_audit（id62-66）的证据链同源，
+// 区别是这份只进内存历史，不入库、不发给用户。
+// ════════════════════════════════════════════════════════════════════
+
+/// `[TOOL_TRACE]` 总长上限（字符数）。超出即截断加 `…`，防止证据串
+/// 随轮次膨胀撑爆下一轮上下文。
+const TOOL_TRACE_MAX_CHARS: usize = 600;
+
+/// 证据串固定前缀（模型据此在历史里识别工具证据）。
+const TOOL_TRACE_PREFIX: &str = "[TOOL_TRACE] ";
+
+/// 一条证据的收尾标记：成功 `✓`、失败 `err`、被 /stop 打断 `stop`。
+fn trace_mark(is_error: bool, interrupted: bool) -> &'static str {
+    if interrupted {
+        "stop"
+    } else if is_error {
+        "err"
+    } else {
+        "\u{2713}"
+    }
+}
+
+/// 单条参数摘要：复用审计表的提取规则（`yq_core::ops::audit_target`）。
+///
+/// 该函数已实现：`bash` → command、`read`/`write`/`edit` → path、
+/// `delegate` → goal、其他 → 参数键名列表，且会清洗控制字符、限长。
+/// 复用它是为了让 `[TOOL_TRACE]` 与 `op_audit.target` 描述同一件事，
+/// 两处证据永不打架；唯一额外处理是 bash 命令压到 40 字符
+/// （证据串要进历史，命令原文太长会浪费上下文）。
+fn trace_arg_summary(tool: &str, args: &serde_json::Value) -> String {
+    let s = yq_core::ops::audit_target(tool, args);
+    if tool == "bash" {
+        truncate_chars(&s, 40)
+    } else {
+        s
+    }
+}
+
+/// 组装一条证据：`{tool}({参数摘要}){标记}`。
+fn trace_entry(
+    tool: &str,
+    args: &serde_json::Value,
+    is_error: bool,
+    interrupted: bool,
+) -> String {
+    format!(
+        "{}({}){}",
+        tool,
+        trace_arg_summary(tool, args),
+        trace_mark(is_error, interrupted)
+    )
+}
+
+/// 把本轮所有证据条目拼成 `[TOOL_TRACE] a(...); b(...)`。
+///
+/// 空轮次返回空串（调用方据此决定不追加任何东西）；
+/// 总长超过 [`TOOL_TRACE_MAX_CHARS`] 时截断并追加 `…`。
+fn assemble_tool_trace(entries: &[String]) -> String {
+    if entries.is_empty() {
+        return String::new();
+    }
+    let joined = entries.join("; ");
+    let mut s = format!("{}{}", TOOL_TRACE_PREFIX, joined);
+    if s.chars().count() > TOOL_TRACE_MAX_CHARS {
+        // 按字符截断（中文安全），宁可少留一段证据也不能撑爆上下文
+        let cut: String = s.chars().take(TOOL_TRACE_MAX_CHARS - 1).collect();
+        s = format!("{}\u{2026}", cut);
+    }
+    s
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1849,5 +1971,119 @@ mod tests {
             MAX_WORKING_HISTORY <= 60,
             "太大：80 轮迭代下封顶失去意义"
         );
+    }
+
+    // ── [TOOL_TRACE] 证据串 ──────────────────────────────────────
+
+    #[test]
+    fn trace_empty_round_yields_empty_string() {
+        // 没调用工具的轮次：必须是空串，历史里一个字都不加
+        assert_eq!(assemble_tool_trace(&[]), "");
+    }
+
+    #[test]
+    fn trace_joins_entries_with_separator_and_prefix() {
+        let entries = vec![
+            trace_entry("bash", &serde_json::json!({"command": "mkdir -p /tmp/probe2"}), false, false),
+            trace_entry("write", &serde_json::json!({"path": "/tmp/x.py"}), false, false),
+        ];
+        assert_eq!(
+            assemble_tool_trace(&entries),
+            "[TOOL_TRACE] bash(mkdir -p /tmp/probe2)\u{2713}; write(/tmp/x.py)\u{2713}"
+        );
+    }
+
+    #[test]
+    fn trace_is_capped_at_600_chars_with_ellipsis() {
+        // 拼一条明显超 600 字符的证据（每条约 150 字符 × 5 条 + 前缀 > 600）。
+        // 注意不能用超长 path 走 audit_target：它自身限长 512，两条加起来
+        // 可能压根到不了 600，测试会假绿/假红，这里直接造足量条目。
+        let entries: Vec<String> = (0..5)
+            .map(|i| format!("read(/tmp/file{}{})\u{2713}", i, "a".repeat(140)))
+            .collect();
+        let s = assemble_tool_trace(&entries);
+        assert!(
+            s.chars().count() <= TOOL_TRACE_MAX_CHARS,
+            "超长：{} 字符",
+            s.chars().count()
+        );
+        assert!(s.ends_with('\u{2026}'), "截断必须带省略号");
+        assert!(s.starts_with("[TOOL_TRACE] "));
+    }
+
+    #[test]
+    fn trace_marks_error_and_stop() {
+        // is_error → err；/stop 打断 → stop（打断优先于普通成败）
+        assert_eq!(trace_mark(false, false), "\u{2713}");
+        assert_eq!(trace_mark(true, false), "err");
+        assert_eq!(trace_mark(false, true), "stop");
+        assert_eq!(trace_mark(true, true), "stop");
+
+        let e = trace_entry("bash", &serde_json::json!({"command": "false"}), true, false);
+        assert_eq!(e, "bash(false)err");
+        let e = trace_entry("bash", &serde_json::json!({"command": "sleep 9"}), true, true);
+        assert_eq!(e, "bash(sleep 9)stop");
+    }
+
+    #[test]
+    fn trace_arg_summary_per_tool_branches() {
+        // bash → 命令，截 40 字符
+        let long_cmd = "x".repeat(60);
+        let s = trace_arg_summary("bash", &serde_json::json!({"command": long_cmd}));
+        assert!(s.chars().count() <= 41, "bash 摘要超 40: {}", s);
+
+        // read/write/edit → 路径
+        assert_eq!(
+            trace_arg_summary("read", &serde_json::json!({"path": "/etc/hosts"})),
+            "/etc/hosts"
+        );
+        assert_eq!(
+            trace_arg_summary("write", &serde_json::json!({"path": "/tmp/x.py", "content": "abc"})),
+            "/tmp/x.py"
+        );
+        assert_eq!(
+            trace_arg_summary("edit", &serde_json::json!({"path": "/tmp/y.toml"})),
+            "/tmp/y.toml"
+        );
+
+        // delegate → goal
+        assert_eq!(
+            trace_arg_summary("delegate", &serde_json::json!({"goal": "分析磁盘占用"})),
+            "分析磁盘占用"
+        );
+
+        // 其他工具 → 参数键名列表（不泄露正文）
+        let s = trace_arg_summary("memory", &serde_json::json!({"query": "秘密内容", "limit": 3}));
+        assert!(s.contains("query") && s.contains("limit"), "实际: {}", s);
+
+        // 缺参兜底 → 键名列表/无参数，绝不 panic
+        assert!(!trace_arg_summary("bash", &serde_json::json!({})).is_empty());
+        assert!(!trace_arg_summary("read", &serde_json::Value::Null).is_empty());
+    }
+
+    #[test]
+    fn reply_history_text_appends_trace_only_for_history() {
+        // 有 trace：正文 + 换行 + trace（只用于内存历史）
+        let r = AgentReply {
+            text: "测试通过".to_string(),
+            tool_invocations: 1,
+            prefix_sha256: "deadbeef".to_string(),
+            tool_trace: "[TOOL_TRACE] bash(cargo test)\u{2713}".to_string(),
+        };
+        assert_eq!(
+            r.history_text(),
+            "测试通过\n[TOOL_TRACE] bash(cargo test)\u{2713}"
+        );
+        // 用户可见文本一个字节都不变
+        assert_eq!(r.text, "测试通过");
+
+        // 无 trace：历史文本 == 正文
+        let r2 = AgentReply {
+            text: "你好".to_string(),
+            tool_invocations: 0,
+            prefix_sha256: "deadbeef".to_string(),
+            tool_trace: String::new(),
+        };
+        assert_eq!(r2.history_text(), "你好");
     }
 }

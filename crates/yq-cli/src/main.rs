@@ -662,8 +662,16 @@ async fn cmd_repl(session: Option<String>, debug_cache_prefix: bool) -> Result<(
         }
 
         // 5) 维护本地历史窗口
+        //
+        // 为什么助手消息要带 [TOOL_TRACE]（而第 4) 步入库仍只存 reply.text）：
+        // 只存最终文本时，第二轮模型看不到上一轮真实跑过什么工具，面对自己
+        // 第一轮「测试通过」的声称查无实据，会按执行纪律自我定罪「我编造了」
+        // 并把活重干一遍（2026-10 生产实测的假认错事故）。工具证据是防假报
+        // 闭环的最后一块拼图，与审计表 op_audit（id62-66）的证据链同源。
+        // 这份证据只进**内存历史**给模型看：sessions 表是用户可见的原始对话
+        // （上面第 4) 步 bind 的仍是 reply.text），不掺内部证据。
         history.push(Message::user(input));
-        history.push(Message::assistant(reply.text.clone()));
+        history.push(Message::assistant(reply.history_text()));
     }
 
     Ok(())
@@ -925,9 +933,15 @@ async fn cmd_serve(
         .await;
 
         // 9) 更新历史窗口
+        //
+        // 历史带 [TOOL_TRACE]：给第二轮模型留下「上一轮真跑过什么」的证据，
+        // 避免它对着自己的「测试通过」声称查无实据而假认错重干
+        // （2026-10 事故，证据链同审计表 op_audit id62-66）。
+        // 上面第 8) 步入库的 sessions 仍只存 reply.text —— 数据库归档是
+        // 用户可见的原始对话，不掺内部证据；发给 QQ 的 reply.text 同样不变。
         let entry = histories.entry(key.clone()).or_default();
         entry.push(Message::user(msg.text.clone()));
-        entry.push(Message::assistant(reply.text.clone()));
+        entry.push(Message::assistant(reply.history_text()));
         let window = AgentConfig::default().history_window;
         if entry.len() > window {
             let cut = entry.len() - window;
@@ -1528,11 +1542,16 @@ async fn handle_official_message(
     }
 
     // 更新历史窗口
+    //
+    // 历史带 [TOOL_TRACE]（工具执行证据）：只存 reply.text 时第二轮模型
+    // 看不到上一轮跑过什么，会对着自己的「测试通过」假定罪重干一遍
+    // （2026-10 事故；证据同审计表 op_audit id62-66）。
+    // 归档入库（上面 INSERT sessions）与发给用户的消息仍只用 reply.text。
     {
         let mut hist = histories.lock().await;
         let entry = hist.entry(key.clone()).or_default();
         entry.push(Message::user(text.clone()));
-        entry.push(Message::assistant(reply.text.clone()));
+        entry.push(Message::assistant(reply.history_text()));
         let window = AgentConfig::default().history_window;
         if entry.len() > window {
             let cut = entry.len() - window;

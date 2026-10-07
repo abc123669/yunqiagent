@@ -21,7 +21,7 @@
 | 五 | 可观测性 + 性能调优 | 🟡 可观测性已完成（内存监控 + 崩溃循环守卫），性能调优进行中 |
 | 追加 | **yq-qqofficial**（QQ 开放平台官方机器人接入） | ✅ |
 
-**当前状态：可运行、可上线。** 全 workspace 编译通过，**301 个测试全绿**，
+**当前状态：可运行、可上线。** 全 workspace 编译通过，**307 个测试全绿**，
 REPL 与工具调用已接真实模型端到端验证；官方 QQ 机器人链路已用真实腾讯 API 验证。
 
 ## 环境要求
@@ -99,8 +99,8 @@ yunqiagent config            # 查看生效配置（密钥遮蔽）
 
 ```bash
 yunqiagent --debug-cache-prefix repl
-# [cache-prefix] 固定区字节长度: 5020
-# [cache-prefix] SHA256=a5978581dc8af024b3a8e3d91b469c20b27d743f22c0460c7a5545ef8c24eaf6
+# [cache-prefix] 固定区字节长度: 5146
+# [cache-prefix] SHA256=161522eb90f6fe64f4b79c4bb9bf22c91fe2fba06c491f5534f4b1ef4b4c904d
 ```
 
 ## 部署（systemd）
