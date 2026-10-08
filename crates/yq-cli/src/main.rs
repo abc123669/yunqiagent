@@ -375,14 +375,71 @@ async fn cmd_mem(action: MemAction) -> Result<()> {
     Ok(())
 }
 
-/// `tui`：启动全屏 TUI。
+/// `tui`：启动全屏 TUI（接真实 LLM 流式）。
 async fn cmd_tui(debug_cache_prefix: bool) -> Result<()> {
+    // 固定区：与 repl / serve 共用同一构建函数，保证跨入口前缀字节一致
     let prefix = build_static_prefix();
     if debug_cache_prefix {
         print_cache_prefix(&prefix);
     }
-    let sha = prefix.sha256().to_string();
-    yq_tui::run_tui(sha).await
+
+    // LLM 配置：复用 `AppConfig::load()`（配置文件 → 环境变量回退），
+    // 不另写一份加载逻辑；启动即校验，密钥缺失时给出可操作报错。
+    let cfg = AppConfig::load();
+    cfg.validate()?;
+
+    let client = yq_llm::LlmClient::new(cfg.llm.clone())
+        .context("构造 LLM 客户端失败，请检查配置的 base_url / api_key / model")?;
+
+    // 记忆注入（动态区）：与 repl 同源，取预算内的条目拼成一段文本。
+    // 记忆属动态区，不进 messages[0]，不影响 KV-cache 前缀。
+    let memories = load_tui_memories().await;
+
+    let llm = yq_tui::TuiLlm {
+        client,
+        prefix,
+        memories,
+    };
+    yq_tui::run_tui(llm).await
+}
+
+/// 为 TUI 准备记忆注入块（动态区）。
+///
+/// 数据库不可用或检索失败时**降级为空注入**而不是让 TUI 起不来 ——
+/// 聊天界面没有记忆也能用，起不来则完全没用。
+async fn load_tui_memories() -> Vec<String> {
+    let pool = match pool().await {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::warn!("TUI 记忆检索跳过（数据库不可用）: {}", e);
+            return Vec::new();
+        }
+    };
+    let memories = Memories::new(pool);
+    match memories.list_all(agent_config_memory_limit()).await {
+        Ok(rows) => {
+            let items: Vec<(String, String)> = rows
+                .iter()
+                .map(|m| (m.kind.clone(), m.content.clone()))
+                .collect();
+            let (block, taken) = yq_core::tools::memory::build_memory_block(
+                &items,
+                yq_core::tools::memory::INJECTION_CHAR_BUDGET,
+            );
+            if taken < rows.len() {
+                tracing::debug!("TUI 记忆注入裁剪：{} 条中纳入 {} 条", rows.len(), taken);
+            }
+            if block.trim().is_empty() {
+                Vec::new()
+            } else {
+                vec![block]
+            }
+        }
+        Err(e) => {
+            tracing::warn!("TUI 记忆检索失败（已跳过注入）: {}", e);
+            Vec::new()
+        }
+    }
 }
 
 /// REPL 输入模式：终端交互（单行回车即发送）还是管道/重定向（段落累积）。

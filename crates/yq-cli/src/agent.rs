@@ -1472,17 +1472,130 @@ fn extract_attr(attrs: &str, key: &str) -> Option<String> {
 /// JSON 规范禁止字符串内出现裸控制字符，严格解析必然失败 —— 表现为
 /// **小文件能写、大文件（多行）全废**。
 ///
-/// 修复策略：先严格解析；失败则做一次「字符串内控制字符转义」再重试。
+/// 修复策略：先严格解析；失败则逐级放宽 ——
+///   1. 「字符串内控制字符转义」（裸换行 → `\n`）
+///   2. 「非法转义修复」（`\d` → `\\d`）
+///   3. 两者同时施加
 fn parse_tool_call_payload(payload: &str) -> Result<RawToolCall, String> {
     // 1) 先试严格解析（绝大多数情况走这条）
     if let Ok(call) = serde_json::from_str::<RawToolCall>(payload) {
         return Ok(call);
     }
 
-    // 2) 宽松解析：修掉字符串内的裸控制字符
-    let repaired = escape_control_chars_in_strings(payload);
-    serde_json::from_str::<RawToolCall>(&repaired)
-        .map_err(|e| format!("严格与宽松解析均失败: {}", e))
+    // 2) 修裸控制字符
+    let no_ctrl = escape_control_chars_in_strings(payload);
+    if let Ok(call) = serde_json::from_str::<RawToolCall>(&no_ctrl) {
+        return Ok(call);
+    }
+
+    // 3) 修非法转义（`\d` `\s` `\w` 这类在 JSON 里非法的反斜杠序列）
+    let no_bad_escape = escape_invalid_json_escapes(payload);
+    if let Ok(call) = serde_json::from_str::<RawToolCall>(&no_bad_escape) {
+        return Ok(call);
+    }
+
+    // 4) 两者一起修（写 Python 正则 + 多行的组合拳是最常见的大文件失败场景）
+    let both = escape_invalid_json_escapes(&no_ctrl);
+    serde_json::from_str::<RawToolCall>(&both).map_err(|e| format!("严格与逐级修复均失败: {}", e))
+}
+
+/// 修复 JSON 字符串内**非法的反斜杠转义**。
+///
+/// ## 为什么需要（2026-10-07 生产实测）
+///
+/// 模型写 Python 时会把正则原样塞进 `content`：
+///
+/// ```text
+/// <tool_call>{"tool":"write","arguments":{"content":"re = r\"\\d+\""}}</tool_call>
+/// ```
+///
+/// JSON 只认 `\" \\ \/ \b \f \n \r \t \uXXXX` 这几种转义。`\d` 不是合法转义，
+/// 严格解析报 `invalid escape`。于是**只要待写文件里含 Python 正则，
+/// 写入就必然失败** —— 而正则恰恰是日志解析类代码的常客。
+///
+/// 实测一次基准任务：模型连续 3 次尝试写 `reader.py` 全部因此失败，
+/// 触发「连续格式错误」熔断，整个任务原地停摆、一行代码没落地。
+/// 这个 bug 让 agent 在「写含正则的 Python」这一整类任务上不可用。
+///
+/// ## 修法
+///
+/// 逐字符扫描（跟踪是否在字符串内 + 是否处于转义态），遇到反斜杠时
+/// 向后看一个字符：
+///   · 合法转义（`" \\ / b f n r t u`）→ 原样保留
+///   · **非法转义**（如 `d` `s` `w` `.` `(` …）→ 把反斜杠**再转义一次**
+///     （`\d` → `\\d`），这样 JSON 解码后得到字面的 `\d`，
+///     正是模型想写进文件的内容。
+///
+/// 注意 `\u` 后面必须跟 4 位十六进制；若不足则同样按非法处理，
+/// 否则会修出一个仍然非法的 JSON。
+pub fn escape_invalid_json_escapes(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 32);
+    let mut in_string = false;
+    let mut chars = input.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if !in_string {
+            if ch == '"' {
+                in_string = true;
+            }
+            out.push(ch);
+            continue;
+        }
+
+        match ch {
+            '"' => {
+                in_string = false;
+                out.push(ch);
+            }
+            '\\' => {
+                match chars.peek().copied() {
+                    // 常见且意图明确的合法转义：原样保留
+                    // （`\n` 换行 / `\t` 制表 / `\"` 引号 / `\\` 反斜杠 / `\/` 斜杠）
+                    Some(n @ ('"' | '\\' | '/' | 'n' | 'r' | 't')) => {
+                        out.push('\\');
+                        out.push(n);
+                        chars.next();
+                    }
+                    // ⚠️ `\b` 与 `\f` 是**歧义**转义，本函数刻意把它们当字面量：
+                    //
+                    //   · JSON 语义：`\b`=退格(0x08)、`\f`=换页(0x0C)
+                    //   · Python 正则：`\b`=单词边界、`\f`=换页符
+                    //
+                    // 而本函数**只在严格解析已经失败后**才被调用 —— 说明模型
+                    // 本来就在乱写转义。在这种上下文里，源码里出现「退格字符」
+                    // 的概率远低于「正则单词边界」，故按字面量修复。
+                    //
+                    // 代价如实记录：若模型真的想写一个退格字符，会得到两个字符
+                    // `\b`。源码文件中真实退格字符几乎不存在，这个取舍可以接受。
+                    Some(n @ ('b' | 'f')) => {
+                        out.push_str("\\\\");
+                        out.push(n);
+                        chars.next();
+                    }
+                    // \uXXXX：必须凑够 4 位十六进制，否则按非法处理
+                    Some('u') => {
+                        let hex: String = chars.clone().skip(1).take(4).collect();
+                        if hex.len() == 4 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+                            out.push_str("\\u");
+                            chars.next();
+                            for _ in 0..4 {
+                                out.push(chars.next().unwrap_or('0'));
+                            }
+                        } else {
+                            out.push_str("\\\\");
+                        }
+                    }
+                    // 非法转义（\d \s \w …）：把反斜杠本身转义
+                    Some(_) => out.push_str("\\\\"),
+                    // 字符串末尾的孤立反斜杠：同样按字面处理
+                    None => out.push_str("\\\\"),
+                }
+            }
+            c => out.push(c),
+        }
+    }
+
+    out
 }
 
 /// 把 JSON 文本中**字符串内部**的裸控制字符转义。
@@ -1713,6 +1826,118 @@ mod tests {
         let dirty = "{\"c\":\"a\nb\rc\td\"}";
         let fixed = escape_control_chars_in_strings(dirty);
         assert_eq!(fixed, r#"{"c":"a\nb\rc\td"}"#);
+    }
+
+    // ── 非法 JSON 转义修复（2026-10-07 生产事故）──
+    //
+    // 模型写 Python 正则时输出 `\d`，在 JSON 里是非法转义，严格解析必然失败。
+    // 曾经的宽松解析只修裸控制字符，于是**含正则的文件一律写不进去**：
+    // 实测一次基准任务连续 3 次写 reader.py 失败 → 触发格式熔断 →
+    // 整个任务停摆、一行代码没落地。下面这些测试锁住修复。
+
+    #[test]
+    fn repairs_invalid_escape_from_python_regex() {
+        // 这是**真实失败样本**的缩微版：content 里有 r"\d+"
+        let payload =
+            r#"{"tool":"write","arguments":{"path":"/tmp/a.py","content":"re.compile(r\"\d+\")"}}"#;
+        let call = parse_tool_call_payload(payload).expect("含 \\d 的 payload 必须能被修复");
+        let content = call.arguments["content"].as_str().unwrap();
+        // 修复后应当得到字面的 \d（模型本意就是写这个进文件）
+        assert!(
+            content.contains(r"\d"),
+            "正则原文应被保留，实际: {content:?}"
+        );
+    }
+
+    #[test]
+    fn repairs_common_regex_escapes() {
+        // \s \w \. \( 都是 Python 正则里的常客，在 JSON 里全属**非法**转义，
+        // 严格解析必然失败，因此能走修复路径。
+        //
+        // 注意这里**刻意不含 `\b` 与 `\f`**：它们在 JSON 里是合法转义
+        // （退格 / 换页），严格解析会直接成功并产出控制字符，修复路径根本
+        // 不会被触发 —— 这类歧义无法在解析层裁决（见
+        // escape_invalid_json_escapes 的说明）。此处只锁住可判定的一类。
+        for (raw, want) in [
+            (r"\s+", r"\s+"),
+            (r"\w*", r"\w*"),
+            (r"\.txt", r"\.txt"),
+            (r"\(x\)", r"\(x\)"),
+            (r"\d{3}", r"\d{3}"),
+            (r"[a-z]+\Z", r"[a-z]+\Z"),
+        ] {
+            let payload =
+                format!(r#"{{"tool":"write","arguments":{{"content":"re = r\"{raw}\""}}}}"#);
+            let call = parse_tool_call_payload(&payload)
+                .unwrap_or_else(|e| panic!("{raw} 应可修复，实际失败: {e}"));
+            let content = call.arguments["content"].as_str().unwrap();
+            assert!(
+                content.contains(want),
+                "{raw} 应保留为 {want}，实际 {content:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn documents_ambiguous_backslash_b_limitation() {
+        // 诚实记录已知边界：`\b` 在 JSON 里合法（退格），Python 正则里却是
+        // 单词边界。严格解析会成功并产出控制字符，修复路径不触发 ——
+        // 模型若把 `r"\bword\b"` 原样塞进 JSON，得到的会是退格字符。
+        //
+        // 这条测试**固化现状**（而非假装已解决），以便将来若引入更强的
+        // 修复策略（如按 path 后缀判断是否 Python 源码）时有对照基准。
+        let payload = r#"{"tool":"write","arguments":{"content":"re = r\"\bword\b\""}}"#;
+        let call = parse_tool_call_payload(payload).expect("\\b 是合法 JSON 转义，应严格解析成功");
+        let content = call.arguments["content"].as_str().unwrap();
+        assert!(
+            content.contains('\u{8}'),
+            "当前行为：\\b 被解码为退格字符（已知局限），实际 {content:?}"
+        );
+    }
+
+    #[test]
+    fn keeps_legal_escapes_intact() {
+        // 合法转义不能被二次转义，否则文件内容会被写坏
+        let payload = r#"{"tool":"write","arguments":{"content":"a\nb\tc\"d\\e"}}"#;
+        let call = parse_tool_call_payload(payload).expect("合法转义应严格解析成功");
+        let content = call.arguments["content"].as_str().unwrap();
+        assert_eq!(content, "a\nb\tc\"d\\e");
+    }
+
+    #[test]
+    fn keeps_unicode_escape_intact() {
+        let payload = r#"{"tool":"write","arguments":{"content":"\u4f60\u597d"}}"#;
+        let call = parse_tool_call_payload(payload).expect("\\uXXXX 是合法转义");
+        assert_eq!(call.arguments["content"].as_str().unwrap(), "你好");
+    }
+
+    #[test]
+    fn handles_regex_plus_bare_newlines_together() {
+        // 最恶劣的组合：多行内容 + 正则。真实事故就是这个形态。
+        let payload =
+            "{\"tool\":\"write\",\"arguments\":{\"content\":\"line1\nre = r\\\"\\d+\\\"\nline3\"}}";
+        let call = parse_tool_call_payload(payload).expect("多行 + 正则必须能修复");
+        let content = call.arguments["content"].as_str().unwrap();
+        assert!(content.contains("line1\n"), "换行应保留: {content:?}");
+        assert!(content.contains(r"\d"), "正则应保留: {content:?}");
+        assert!(content.contains("line3"), "后续行应保留: {content:?}");
+    }
+
+    #[test]
+    fn escape_invalid_json_escapes_leaves_valid_json_alone() {
+        let clean = r#"{"a":"b\nc","d":"e\\f"}"#;
+        assert_eq!(escape_invalid_json_escapes(clean), clean);
+    }
+
+    #[test]
+    fn whole_protocol_parses_regex_write() {
+        // 端到端：从 <tool_call> 标签一路解析出来
+        let text = r#"<tool_call>{"tool":"write","arguments":{"path":"/tmp/r.py","content":"import re\npat = r\"\d{3}\""}}</tool_call>"#;
+        let calls = parse_tool_calls(text);
+        assert_eq!(calls.len(), 1, "含正则的写入必须能解析出来");
+        assert_eq!(calls[0].arguments["path"], "/tmp/r.py");
+        let content = calls[0].arguments["content"].as_str().unwrap();
+        assert!(content.contains(r"\d{3}"), "实际: {content:?}");
     }
 
     // ── DSML 兼容（2026-10-05：DeepSeek 系模型会混用原生格式）──
