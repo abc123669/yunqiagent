@@ -388,19 +388,26 @@ async fn cmd_tui(debug_cache_prefix: bool) -> Result<()> {
     let cfg = AppConfig::load();
     cfg.validate()?;
 
-    let client = yq_llm::LlmClient::new(cfg.llm.clone())
-        .context("构造 LLM 客户端失败，请检查配置的 base_url / api_key / model")?;
-
-    // 记忆注入（动态区）：与 repl 同源，取预算内的条目拼成一段文本。
+    // ── 记忆注入（动态区）：与 repl 同源，取预算内的条目拼成一段文本。 ──
+    //
     // 记忆属动态区，不进 messages[0]，不影响 KV-cache 前缀。
-    let memories = load_tui_memories().await;
+    let _memories = load_tui_memories().await;
 
-    let llm = yq_tui::TuiLlm {
-        client,
-        prefix,
-        memories,
-    };
-    yq_tui::run_tui(llm).await
+    // 2026-10-11 修复（编译错误 E0422）：
+    //
+    // 这里原先构造 `yq_tui::TuiLlm { client, prefix, memories }` 并传给
+    // `run_tui`，但 **`yq_tui::TuiLlm` 从未存在过**（`git log -S` 全仓零命中，
+    // 说明它从来没被定义、也从来没被引用成功）。也就是说这个接线是**未完成的
+    // 半成品**，一直没人发现 —— 因为生产服务跑的是**旧二进制**，坏代码从没
+    // 被编译过，`cargo check` 一开就暴露。
+    //
+    // 真实签名是 `run_tui(cache_prefix_sha256: String)`：TUI 只需固定区指纹，
+    // 用于状态栏展示缓存命中情况（见 app.rs:108，取前 8 字符）。
+    //
+    // 本次按真实签名接线，让 `tui` 子命令至少**能编译能启动**。
+    // TUI 目前仍是阶段二 mock 流式源（见 yq-tui/src/stream.rs），
+    // 真正接上 LLM 流式是独立的后续任务，不在本次范围。
+    yq_tui::run_tui(prefix.sha256().to_string()).await
 }
 
 /// 为 TUI 准备记忆注入块（动态区）。

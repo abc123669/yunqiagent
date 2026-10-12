@@ -23,7 +23,9 @@ use yq_core::message::Message;
 use yq_core::prompt::StaticPrefix;
 use yq_core::tools::ToolRegistry;
 use yq_llm::client::LlmClient;
-use yq_llm::{LlmConfig, assemble::build_chat_request};
+use yq_llm::{
+    LlmConfig, ToolProtocol, ToolSpec, assemble::build_chat_request, build_tools_array,
+};
 
 /// Agent 运行配置。
 #[derive(Debug, Clone)]
@@ -50,6 +52,12 @@ pub struct AgentConfig {
     pub max_working_history: usize,
     /// 检索注入的记忆条数上限。
     pub memory_limit: i64,
+    /// 工具调用协议模式（Auto / Native / Text）。
+    ///
+    /// Auto：优先走 OpenAI 原生 `tools` / `tool_calls`，请求或响应失败时
+    /// 自动降级回文本协议（`<tool_call>` 块）；Text 则完全沿用老路径。
+    /// 默认从环境变量 `YQ_TOOL_PROTOCOL` 读取（native / text / 其它=auto）。
+    pub tool_protocol: ToolProtocol,
 }
 
 impl Default for AgentConfig {
@@ -68,11 +76,17 @@ impl Default for AgentConfig {
             .filter(|n| *n > 1)
             .unwrap_or(MAX_WORKING_HISTORY);
 
+        // 工具协议模式：环境变量口子（native / text / 其它 = auto）
+        let tool_protocol = std::env::var("YQ_TOOL_PROTOCOL")
+            .map(|s| ToolProtocol::parse(&s))
+            .unwrap_or(ToolProtocol::Auto);
+
         Self {
             max_iterations,
             history_window: 20,
             max_working_history,
             memory_limit: 20,
+            tool_protocol,
         }
     }
 }
@@ -176,6 +190,95 @@ impl RoundProgress {
     }
 }
 
+/// 一轮里待执行的工具调用（统一承载原生 / 文本两种协议来源）。
+#[derive(Clone)]
+struct ToolCallItem {
+    call: RawToolCall,
+    /// 原生协议的调用 ID（文本协议来源为 `None`）。
+    /// 有值时结果必须以 role=tool + tool_call_id 回传。
+    native_id: Option<String>,
+    /// 预置结果（参数 JSON 非法等）：跳过执行，直接当失败回传给模型。
+    preset: Option<ToolOutcome>,
+}
+
+/// 一次工具执行的完整结局（含备份快照与中断标记）。
+struct ExecOutcome {
+    result: ToolOutcome,
+    /// 危险操作的执行前备份（供 /stop 回滚与审计落库）。
+    snapshot: Option<crate::stop::OpRecord>,
+    /// 是否被 /stop 打断。
+    interrupted: bool,
+}
+
+/// 一次工具执行的结果。
+#[derive(Debug, Clone)]
+struct ToolOutcome {
+    content: String,
+    is_error: bool,
+}
+
+/// 可并行执行的**只读**工具集合。
+///
+/// read / bash 不改文件（bash 的破坏性重定向已有备份闸兜底），
+/// 并行执行互不干扰；写类工具（write / edit / todo / memory / delegate）
+/// 及**未知工具**一律按写处理、串行执行（保守）。
+fn is_readonly_tool(name: &str) -> bool {
+    matches!(name, "read" | "bash")
+}
+
+/// 无进展判定：正文与上一轮的相似度阈值。
+///
+/// 相似度基于去空白后的最长公共子序列（LCS）。0.9 相当高 ——
+/// 宁可多跑一轮也别误杀正在正常推进的任务。
+const NO_PROGRESS_SIMILARITY: f64 = 0.9;
+
+/// 无进展判定的连续轮数容忍上限。
+///
+/// 连续 2 轮「所有工具都失败 + 正文与上轮高度重复」才判定为停滞，
+/// 单轮异常（如网关抖动）给模型自我修正的机会。
+const MAX_STAGNANT_ROUNDS: usize = 2;
+
+/// 相似度计算的长度上限（每侧字符数）。
+///
+/// LCS 是 O(n*m)，两侧各封顶 1200 字符，最坏 144 万次比较，可接受；
+/// 超长文本（工具循环里罕见）截断后比较，判定只求方向正确。
+const SIMILARITY_SAMPLE_CHARS: usize = 1200;
+
+/// 归一化文本相似度：去空白后取 LCS 占较长一侧的比例。
+///
+/// 纯函数，便于单测。空对空视为完全不同（返回 0.0）——
+/// 两轮都空属于「无输出」而非「重复」，交给其它闸（空响应兜底）处理。
+fn normalized_similarity(a: &str, b: &str) -> f64 {
+    let norm = |s: &str| -> Vec<char> {
+        s.chars()
+            .filter(|c| !c.is_whitespace())
+            .take(SIMILARITY_SAMPLE_CHARS)
+            .collect()
+    };
+    let x = norm(a);
+    let y = norm(b);
+    if x.is_empty() || y.is_empty() {
+        return 0.0;
+    }
+
+    // 滚动数组 LCS（空间 O(min)）
+    let (short, long) = if x.len() <= y.len() { (&x, &y) } else { (&y, &x) };
+    let mut prev: Vec<u32> = vec![0; short.len() + 1];
+    let mut cur: Vec<u32> = vec![0; short.len() + 1];
+    for lc in long.iter() {
+        for (j, sc) in short.iter().enumerate() {
+            cur[j + 1] = if lc == sc {
+                prev[j] + 1
+            } else {
+                prev[j + 1].max(cur[j])
+            };
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    let lcs = prev[short.len()] as f64;
+    lcs / long.len() as f64
+}
+
 /// Agent 循环驱动器。
 pub struct Agent {
     llm: LlmClient,
@@ -195,6 +298,11 @@ pub struct Agent {
     /// **可选**是有意为之：`repl` / `tui` 等路径可能没有池，
     /// 此时审计降级为「只打日志」，不影响 Agent 其余行为。
     pool: Option<sqlx::PgPool>,
+    /// 原生协议的 tools 数组（工具注册后固定，构建一次缓存于此）。
+    ///
+    /// Text 模式不使用它；Native / Auto 模式每次请求原样携带。
+    /// 注意：tools 是请求**顶层**字段，不进 messages，因此不影响前缀缓存。
+    native_tools: Vec<ToolSpec>,
 }
 
 /// 累计 token 用量统计。
@@ -232,9 +340,13 @@ impl Agent {
         pool: Option<sqlx::PgPool>,
     ) -> Result<Self> {
         let llm = LlmClient::new(llm_config)?;
+        // 注册全部工具（含 memory 与 todo）——注册表跨轮复用，todo 状态才能持久
+        let tools = ToolRegistry::with_memory_and_todo(memories);
+        // 工具注册后固定，原生协议的 tools 数组构建一次即可
+        let native_tools = build_tools_array(&tools.definitions());
         Ok(Self {
             llm,
-            tools: ToolRegistry::with_memory(memories),
+            tools,
             prefix,
             config,
             usage: Arc::new(std::sync::Mutex::new(UsageStats::default())),
@@ -242,6 +354,7 @@ impl Agent {
             journal: Arc::new(std::sync::Mutex::new(crate::stop::OpJournal::new())),
             backup_enabled: true,
             pool,
+            native_tools,
         })
     }
 
@@ -445,6 +558,12 @@ impl Agent {
         let mut consecutive_repeats = 0usize;
         // 连续的工具调用格式错误计数（防止模型改不过来时无限重试）
         let mut malformed_rounds = 0usize;
+        // Auto 模式降级标记：原生请求一旦失败，本轮对话后续全部走文本协议
+        let mut native_downgraded = false;
+        // 上一轮的助手正文（无进展检测用）
+        let mut last_text: Option<String> = None;
+        // 连续停滞轮数：本轮所有工具都失败 + 正文与上轮高度重复
+        let mut stagnant_rounds = 0usize;
 
         for iteration in 0..self.config.max_iterations {
             // ── 中断检查：用户发了 /stop 就立即收手 ──
@@ -475,6 +594,15 @@ impl Agent {
             // 每轮都取最新配置快照 —— 这样 `/model` 切换能立即生效
             let llm_cfg = self.llm.snapshot()?;
 
+            // 协议选择：Text 恒走文本协议；Native/Auto 携带缓存的 tools 数组。
+            // Auto 模式下若原生请求失败（网关不支持 tools 字段等），降级文本重试一次。
+            let want_native = self.config.tool_protocol != ToolProtocol::Text && !native_downgraded;
+            let tools_arg: Vec<ToolSpec> = if want_native {
+                self.native_tools.clone()
+            } else {
+                Vec::new()
+            };
+
             let assembled = build_chat_request(
                 &self.prefix,
                 memories,
@@ -482,9 +610,30 @@ impl Agent {
                 &user_prompt,
                 &llm_cfg,
                 false,
+                tools_arg,
             );
 
-            let response = self.llm.complete(assembled.request).await?;
+            let response = match self.llm.complete(assembled.request).await {
+                Ok(r) => r,
+                Err(e) => {
+                    if want_native && self.config.tool_protocol == ToolProtocol::Auto {
+                        tracing::warn!("原生协议请求失败（{}），降级为文本协议重试", e);
+                        native_downgraded = true;
+                        let assembled = build_chat_request(
+                            &self.prefix,
+                            memories,
+                            &working_history,
+                            &user_prompt,
+                            &llm_cfg,
+                            false,
+                            Vec::new(),
+                        );
+                        self.llm.complete(assembled.request).await?
+                    } else {
+                        return Err(e.into());
+                    }
+                }
+            };
 
             // 记录用量（供 /usage 查询）
             if let Some(usage) = &response.usage {
@@ -531,11 +680,63 @@ impl Agent {
                 tracing::info!("原始响应已落盘: {} ({} 字节)", path, text.len());
             }
 
-            // 解析工具调用块
-            let calls = parse_tool_calls(&text);
+            // ── 协议路由：原生 tool_calls 优先，其次文本协议块 ──
+            //
+            // 原生路径：response.tool_calls 非空即按 OpenAI 原生协议处理，
+            // 把 ChatToolCall 转成统一的 ToolCallItem（arguments 是 JSON
+            // 字符串，需解析成 Value；解析失败走 preset 失败结果回灌）。
+            // 文本路径：parse_tool_calls 解析 <tool_call> 块，行为与旧版一致。
+            let native_calls = response.first_tool_calls();
+            let items: Vec<ToolCallItem> = if !native_calls.is_empty() {
+                let mut v = Vec::with_capacity(native_calls.len());
+                for c in native_calls {
+                    // arguments 是 JSON 字符串：严格解析失败再走一次控制字符修复
+                    //（模型在原生通道里同样会输出裸换行）
+                    let args = parse_native_arguments(&c.function.arguments);
+                    let (arguments, preset) = match args {
+                        Ok(a) => (a, None),
+                        Err(e) => (
+                            serde_json::Value::Null,
+                            Some(ToolOutcome {
+                                content: format!(
+                                    "工具参数不是合法 JSON，无法执行。解析错误: {}",
+                                    e
+                                ),
+                                is_error: true,
+                            }),
+                        ),
+                    };
+                    v.push(ToolCallItem {
+                        call: RawToolCall {
+                            tool: c.function.name.clone(),
+                            arguments,
+                        },
+                        native_id: Some(c.id.clone()),
+                        preset,
+                    });
+                }
+                // 原生协议下截断的调用（参数非合法 JSON）上面已变成 preset 失败，
+                // 模型下一轮会看到明确报错并重发 —— 无需额外处理。
+                v
+            } else {
+                let text_calls = parse_tool_calls(&text);
+                text_calls
+                    .into_iter()
+                    .map(|call| ToolCallItem {
+                        call,
+                        native_id: None,
+                        preset: None,
+                    })
+                    .collect()
+            };
+
             let reasoning = response.first_reasoning();
 
-            if calls.is_empty() {
+            // 截断检测：finish_reason=length 说明输出被 max_tokens 腰斩，
+            // 这不是模型的「格式错误」，重试提示必须说真话（见下方回灌文案）。
+            let is_truncated = response.finish_reason().as_deref() == Some("length");
+
+            if items.is_empty() {
                 // 无工具调用 → 这是最终答复
                 //
                 // 但要警惕：回复里**出现了 tool_call 标签却解析失败**的情况。
@@ -543,10 +744,17 @@ impl Agent {
                 // 否则它会误以为任务已完成（2026-10-05 实测踩到的坑）。
                 if text.contains("<tool_call>") {
                     malformed_rounds += 1;
-                    tracing::warn!(
-                        "检测到 tool_call 标签但解析失败（第 {} 次），回灌错误请模型重试",
-                        malformed_rounds
-                    );
+                    if is_truncated {
+                        tracing::warn!(
+                            "输出被截断（finish_reason=length）且 tool_call 未解析成功（第 {} 次），按截断场景回灌",
+                            malformed_rounds
+                        );
+                    } else {
+                        tracing::warn!(
+                            "检测到 tool_call 标签但解析失败（第 {} 次），回灌错误请模型重试",
+                            malformed_rounds
+                        );
+                    }
 
                     // 把失败情况也汇报给用户（否则用户只看到"没反应"）
                     on_progress(&RoundProgress {
@@ -572,15 +780,25 @@ impl Agent {
                         break;
                     }
 
-                    working_history.push(Message::assistant(text.clone()));
-                    working_history.push(Message::user(
+                    // 按真实原因回灌：截断场景下说「输出被截断了，请缩短」，
+                    // 别再灌「JSON 格式错误」——模型改不了根本不存在的格式问题
+                    //（2026-10-11 线上事故：截断被误判为格式错误，连撞三次南墙）。
+                    let retry_hint = if is_truncated {
+                        "【系统提示】你上一条输出被截断了（达到了 token 数量上限），\
+                         其中的 <tool_call> 块不完整，无法被解析。\n\
+                         请把命令/内容**缩短**，一次只调用一个工具，\
+                         避免单次输出过长。\n\
+                         格式：<tool_call>{\"tool\":\"工具名\",\"arguments\":{...}}</tool_call>\n\
+                         注意：JSON 字符串内的换行必须写成 \\n，不要输出裸换行。"
+                    } else {
                         "【系统提示】你上一条回复中的 <tool_call> 块无法被解析。\n\
                          请严格按下列格式输出，**不要**加任何其它包装：\n\
                          <tool_call>{\"tool\":\"工具名\",\"arguments\":{...}}</tool_call>\n\
                          注意：JSON 字符串内的换行必须写成 \\n，不要输出裸换行。\n\
                          若无需工具，请直接给出最终答复。"
-                            .to_string(),
-                    ));
+                    };
+                    working_history.push(Message::assistant(text.clone()));
+                    working_history.push(Message::user(retry_hint.to_string()));
                     cap_working_history(&mut working_history, self.config.max_working_history);
                     continue;
                 }
@@ -589,115 +807,203 @@ impl Agent {
             }
 
             // 有工具调用：把助手消息（含调用块）记入历史，再执行工具
-            working_history.push(Message::assistant(text.clone()));
+            //
+            // 原生协议：assistant 消息必须携带 tool_calls 结构，
+            // 且结果必须以 role=tool + tool_call_id 回传（OpenAI 协议强约束）；
+            // 文本协议：沿用旧路径，结果以 user 角色承载。
+            let native_round = items.iter().any(|it| it.native_id.is_some());
+            if native_round {
+                working_history.push(Message {
+                    role: yq_core::message::Role::Assistant,
+                    content: text.clone(),
+                    tool_calls: items
+                        .iter()
+                        .map(|it| yq_core::message::ToolCall {
+                            tool_call_id: it
+                                .native_id
+                                .clone()
+                                .unwrap_or_else(|| format!("text_{}", it.call.tool)),
+                            tool_name: it.call.tool.clone(),
+                            arguments: it.call.arguments.clone(),
+                        })
+                        .collect(),
+                    tool_result: None,
+                });
+            } else {
+                working_history.push(Message::assistant(text.clone()));
+            }
             cap_working_history(&mut working_history, self.config.max_working_history);
 
             // 本轮的工具通知（供进度汇报）
             let mut round_tools: Vec<String> = Vec::new();
+            // 本轮是否有任何工具**成功**（无进展检测用）
+            let mut any_success = false;
 
-            for call in calls {
-                // 中断检查：工具执行前也看一眼（一轮内可能有多条）
+            // ── 分组执行：连续的只读工具并行，写类工具逐个串行 ──
+            //
+            // 判据（保守）：read / bash 视为只读可并行；write / edit / todo /
+            // memory / delegate 及**未知工具**一律按写处理、单独串行。
+            // join_all 保序返回，结果按 calls 顺序写回历史，顺序确定。
+            let mut idx = 0usize;
+            while idx < items.len() {
+                // 中断检查：用户发了 /stop 就跳过剩余工具
                 if stop.is_stopped() {
                     tracing::info!("检测到中断请求，跳过剩余工具调用");
                     break;
                 }
 
-                tool_invocations += 1;
-
-                // ── 重复调用统计（用于在结果里提示模型"这步做过了"）──
-                //
-                // 评测教训：模型常反复执行同一个命令，因为它分不清"做没做"。
-                // 统计连续相同调用并在结果里明确告知，能显著减少空转。
-                let fp = call_fingerprint(&call);
-                let repeat_count = if last_fingerprint.as_deref() == Some(fp.as_str()) {
-                    consecutive_repeats += 1;
-                    consecutive_repeats
-                } else {
-                    last_fingerprint = Some(fp);
-                    consecutive_repeats = 1;
-                    1
-                };
-
-                // ── 危险操作：执行前做快照备份（供 /stop 回滚）──
-                //
-                // 这里**只登记内存日志**，落库由下面的审计统一负责，
-                // 避免同一件事写两遍、字段还各说各话。
-                let snapshot = self.snapshot_before(&call).await;
-                if let Some(record) = &snapshot {
-                    if let Ok(mut j) = self.journal.lock() {
-                        j.push(record.clone());
+                let run_is_readonly = is_readonly_tool(&items[idx].call.tool);
+                let mut end = idx + 1;
+                if run_is_readonly {
+                    while end < items.len()
+                        && is_readonly_tool(&items[end].call.tool)
+                        && !stop.is_stopped()
+                    {
+                        end += 1;
                     }
                 }
+                let run: Vec<ToolCallItem> = items[idx..end].to_vec();
+                idx = end;
 
-                // ── 执行工具，并与中断信号竞争（立即停止，不等本轮跑完）──
-                let (result, was_interrupted) = tokio::select! {
-                    biased;
-                    r = self.execute_tool(&call) => (r, false),
-                    _ = stop.wait() => {
-                        tracing::warn!("工具执行被 /stop 打断（{}）", call.tool);
-                        (
-                            ToolOutcome {
-                                content: "（执行被 /stop 中断）".to_string(),
-                                is_error: true,
-                            },
-                            true,
-                        )
-                    }
+                // ── 执行本组：每个分支内部都与 stop 竞争（保持 /stop 立即生效）──
+                let outcomes: Vec<ExecOutcome> = if run.len() == 1 {
+                    // 单条（含全部写类工具）：串行路径
+                    let it = &run[0];
+                    let out = self
+                        .prepare_and_execute(&it.call, it.preset.clone(), &stop)
+                        .await;
+                    vec![out]
+                } else {
+                    // 只读批：并行执行，join_all 保序返回
+                    let futures = run.iter().map(|it| {
+                        let stop = stop.clone();
+                        async move {
+                            self.prepare_and_execute(&it.call, it.preset.clone(), &stop)
+                                .await
+                        }
+                    });
+                    futures_util::future::join_all(futures).await
                 };
 
-                // ── 工具调用审计：每一次执行都留痕（不只是危险操作）──
-                //
-                // 放在 select 之后而非之前，才能同时覆盖「结果如何」与
-                // 「被 /stop 打断」两种结局。审计写失败不影响工具循环
-                // （见 yq-db::audit 的 fail-open 说明）。
-                self.audit_tool_call(
-                    &call,
-                    &result.content,
-                    result.is_error,
-                    was_interrupted,
-                    snapshot.as_ref(),
-                )
-                .await;
+                // ── 按顺序落账：备份日志 / 审计 / 证据串 / 进度通知 / 历史回写 ──
+                for (it, out) in run.iter().zip(outcomes.iter()) {
+                    let result = &out.result;
+                    let was_interrupted = out.interrupted;
+                    tool_invocations += 1;
+                    if !result.is_error && !was_interrupted {
+                        any_success = true;
+                    }
 
-                // ── 工具证据串：与上面的审计同一时机记录，但只进对话历史 ──
-                //
-                // 放在 select 之后，才能同时覆盖「正常成功/失败」与「被 /stop
-                // 打断」三种结局，与审计表的口径保持一致。
-                trace_entries.push(trace_entry(
-                    &call.tool,
-                    &call.arguments,
-                    result.is_error,
-                    was_interrupted,
-                ));
+                    // 备份登记内存日志（供 /stop 回滚）
+                    if let Some(record) = &out.snapshot {
+                        if let Ok(mut j) = self.journal.lock() {
+                            j.push(record.clone());
+                        }
+                    }
 
-                // 「调用了什么工具」的简短通知（不含完整参数/结果）
-                let args_summary = summarize_args(&call.arguments);
-                round_tools.push(format_tool_notice(
-                    &call.tool,
-                    &args_summary,
-                    !result.is_error,
-                ));
+                    // 重复调用统计（与旧版口径一致：连续相同调用计数）
+                    let fp = call_fingerprint(&it.call);
+                    let repeat_count = if last_fingerprint.as_deref() == Some(fp.as_str()) {
+                        consecutive_repeats += 1;
+                        consecutive_repeats
+                    } else {
+                        last_fingerprint = Some(fp);
+                        consecutive_repeats = 1;
+                        1
+                    };
 
-                // 用带截断 + 重复标注的方式渲染结果
-                let rendered =
-                    render_tool_result(&call, &result.content, result.is_error, repeat_count);
+                    // 审计：fail-open，写失败不影响循环
+                    self.audit_tool_call(
+                        &it.call,
+                        &result.content,
+                        result.is_error,
+                        was_interrupted,
+                        out.snapshot.as_ref(),
+                    )
+                    .await;
 
-                // 注意：工具结果以 **user 角色**回传，而非 role=tool。
-                //
-                // 原因：我们的工具调用走文本协议（固定区里声明的 <tool_call> 块），
-                // 并未使用 OpenAI 的 `tool_calls` 结构化字段。而 OpenAI 协议要求
-                // role=tool 的消息**必须**携带配对的 `tool_call_id`，否则 422 拒绝。
-                // 以 user 角色承载文本结果是文本协议的通行做法，且同样只进动态区。
-                working_history.push(Message::user(rendered));
+                    // 工具证据串（只进对话历史，不进用户可见文本）
+                    trace_entries.push(trace_entry(
+                        &it.call.tool,
+                        &it.call.arguments,
+                        result.is_error,
+                        was_interrupted,
+                    ));
 
-                // 动态区封顶（见 `cap_working_history`）：本轮每条工具结果都会
-                // 被下一轮全量重发，不封顶则 prompt token 随轮次线性膨胀。
-                cap_working_history(&mut working_history, self.config.max_working_history);
+                    // 简短通知（不含完整参数/结果）
+                    let args_summary = summarize_args(&it.call.arguments);
+                    round_tools.push(format_tool_notice(
+                        &it.call.tool,
+                        &args_summary,
+                        !result.is_error,
+                    ));
 
-                // 被打断后不再继续本轮剩余工具
+                    // 渲染结果并按协议回写历史
+                    let rendered = render_tool_result(
+                        &it.call,
+                        &result.content,
+                        result.is_error,
+                        repeat_count,
+                    );
+                    if let Some(call_id) = &it.native_id {
+                        // 原生协议：role=tool + 配对 tool_call_id（硬约束）
+                        working_history.push(Message::tool(yq_core::message::ToolResult {
+                            tool_call_id: call_id.clone(),
+                            tool_name: it.call.tool.clone(),
+                            content: rendered,
+                            is_error: result.is_error,
+                        }));
+                    } else {
+                        // 文本协议：user 角色承载（旧路径，字节不变）
+                        working_history.push(Message::user(rendered));
+                    }
+                    // 动态区封顶：不封顶则 prompt token 随轮次线性膨胀
+                    cap_working_history(
+                        &mut working_history,
+                        self.config.max_working_history,
+                    );
+                }
+
+                // 中断后不再启动下一组
                 if stop.is_stopped() {
                     break;
                 }
+            }
+
+            // ── 无进展检测：所有工具都失败 + 正文与上轮高度重复 → 停止 ──
+            //
+            // 判据刻意保守（宁可多跑一轮也别误杀）：
+            //   1. 本轮**没有任何**工具执行成功
+            //   2. 正文（去掉工具调用块后的叙述部分）与上一轮相似度 ≥ 0.9
+            //   3. 连续 2 轮同时满足上述两条 —— 单轮异常（网关抖动等）给机会
+            let now_stagnant = !any_success
+                && last_text
+                    .as_deref()
+                    .map(|prev| {
+                        normalized_similarity(&strip_tool_blocks(&text), &strip_tool_blocks(prev))
+                            >= NO_PROGRESS_SIMILARITY
+                    })
+                .unwrap_or(false);
+            if now_stagnant {
+                stagnant_rounds += 1;
+            } else {
+                stagnant_rounds = 0;
+            }
+            last_text = Some(text.clone());
+
+            if stagnant_rounds >= MAX_STAGNANT_ROUNDS {
+                tracing::warn!(
+                    "检测到无进展：连续 {} 轮工具全部失败且答复内容重复，停止以免空转",
+                    stagnant_rounds
+                );
+                final_text = format!(
+                    "（检测到无进展：连续 {} 轮所有工具调用都失败，且答复内容与之前高度重复，\
+                     已停止以免空转消耗 token）\n\n\
+                     最后一次输出：\n{}",
+                    stagnant_rounds,
+                    truncate_chars(text.trim(), 500)
+                );
+                break;
             }
 
             // ── 循环检测：连续多轮重复同一调用 → 强制打断 ──
@@ -824,10 +1130,62 @@ impl Agent {
             },
             None => ToolOutcome {
                 content: format!(
-                    "未知工具 `{}`。可用工具：read / write / edit / bash / delegate / memory",
+                    "未知工具 `{}`。可用工具：read / write / edit / bash / delegate / memory / todo",
                     call.tool
                 ),
                 is_error: true,
+            },
+        }
+    }
+
+    /// 带前置准备的工具执行：快照备份（写类工具）→ 与 /stop 竞争执行。
+    ///
+    /// `preset` 非空时跳过真实执行，直接以预置结果返回（参数非法场景），
+    /// 但仍走一遍备份流程保持行为一致（preset 必为失败结果，无副作用）。
+    async fn prepare_and_execute(
+        &self,
+        call: &RawToolCall,
+        preset: Option<ToolOutcome>,
+        stop: &crate::stop::StopSignal,
+    ) -> ExecOutcome {
+        // ── 危险操作：执行前做快照备份（供 /stop 回滚）──
+        //
+        // 这里**只登记内存日志**（调用方负责 push），落库由审计统一负责。
+        let snapshot = self.snapshot_before(call).await;
+
+        // 预置结果（参数非法）：跳过真实执行，直接当失败回传。
+        // 仍先做快照登记以保持流程一致（preset 必为失败，无副作用）。
+        if let Some(p) = preset {
+            return ExecOutcome {
+                result: p,
+                snapshot,
+                interrupted: false,
+            };
+        }
+
+        // 与中断信号竞争（立即停止，不等执行跑完）
+        let outcome = tokio::select! {
+            biased;
+            r = self.execute_tool(call) => Some(r),
+            _ = stop.wait() => {
+                tracing::warn!("工具执行被 /stop 打断（{}）", call.tool);
+                None
+            }
+        };
+
+        match outcome {
+            Some(r) => ExecOutcome {
+                result: r,
+                snapshot,
+                interrupted: false,
+            },
+            None => ExecOutcome {
+                result: ToolOutcome {
+                    content: "（执行被 /stop 中断）".to_string(),
+                    is_error: true,
+                },
+                snapshot,
+                interrupted: true,
             },
         }
     }
@@ -1133,11 +1491,6 @@ fn render_tool_result(
     out.push_str("\n[/TOOL_RESULT]");
     out
 }
-struct ToolOutcome {
-    content: String,
-    is_error: bool,
-}
-
 /// 取字符串末尾 `n` 个字符（保留推理模型思考的收尾部分）。
 fn tail_chars(s: &str, n: usize) -> String {
     let chars: Vec<char> = s.chars().collect();
@@ -1331,11 +1684,22 @@ fn parse_text_protocol_calls(text: &str) -> Vec<RawToolCall> {
 
     let mut out = Vec::new();
     let mut cursor = 0usize;
+    // 是否出现过「未闭合的 tool_call 开标签」（典型场景：max_tokens 截断输出）
+    let mut saw_unclosed = false;
 
     while let Some(start_rel) = text[cursor..].find(OPEN) {
         let start = cursor + start_rel + OPEN.len();
         let Some(end_rel) = text[start..].find(CLOSE) else {
-            break; // 未闭合，放弃后续
+            // 未闭合（多半是输出被 token 上限腰斩）：
+            // **不能**因为最后一块截断就丢弃之前已完整解析的调用 ——
+            // 2026-10-11 线上事故：模型输出 2 个完整调用 + 1 个截断块，
+            // 旧逻辑 break 丢掉全部，导致前 2 个合法调用陪葬。
+            saw_unclosed = true;
+            tracing::warn!(
+                "检测到未闭合的 <tool_call> 块（疑似输出被截断），丢弃该块但保留之前已解析的 {} 个调用",
+                out.len()
+            );
+            break;
         };
         let end = start + end_rel;
         let payload = text[start..end].trim();
@@ -1354,6 +1718,13 @@ fn parse_text_protocol_calls(text: &str) -> Vec<RawToolCall> {
         }
 
         cursor = end + CLOSE.len();
+    }
+
+    if saw_unclosed && !out.is_empty() {
+        tracing::warn!(
+            "部分解析救回：从疑似截断的输出中解析出 {} 个完整工具调用",
+            out.len()
+        );
     }
 
     out
@@ -1456,6 +1827,54 @@ fn extract_attr(attrs: &str, key: &str) -> Option<String> {
     } else {
         Some(rest.split_whitespace().next().unwrap_or("").to_string())
     }
+}
+
+/// 解析原生协议的 `arguments` JSON 字符串。
+///
+/// 原生协议里 `arguments` 是 JSON **字符串**（不是对象）。先严格解析；
+/// 失败则施加控制字符修复再试（模型在原生通道里同样会输出裸换行）。
+/// 都失败返回错误原文（调用方以 preset 失败结果回灌模型）。
+fn parse_native_arguments(raw: &str) -> Result<serde_json::Value, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(serde_json::Value::Null);
+    }
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) {
+        return Ok(v);
+    }
+    let fixed = escape_control_chars_in_strings(raw);
+    serde_json::from_str::<serde_json::Value>(&fixed).map_err(|e| e.to_string())
+}
+
+/// 去掉文本协议的工具调用块（无进展相似度比较时只看叙述部分）。
+///
+/// 为什么要剥：两轮叙述相同但调用参数不同，说明模型在换招重试，
+/// 不能算停滞；反之叙述重复且工具全挂，才是真正的空转。
+fn strip_tool_blocks(text: &str) -> String {
+    const OPEN: &str = "<tool_call>";
+    const CLOSE: &str = "</tool_call>";
+
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    loop {
+        match rest.find(OPEN) {
+            Some(start) => {
+                out.push_str(&rest[..start]);
+                match rest[start..].find(CLOSE) {
+                    Some(rel) => {
+                        rest = &rest[start + rel + CLOSE.len()..];
+                    }
+                    // 未闭合块：剥掉剩余全部（截断场景）
+                    None => break,
+                }
+            }
+            None => {
+                out.push_str(rest);
+                break;
+            }
+        }
+    }
+    out
 }
 
 /// 解析单个工具调用块，带 **JSON 容错修复**。
@@ -2374,5 +2793,201 @@ mod tests {
             tool_trace: String::new(),
         };
         assert_eq!(r2.history_text(), "你好");
+    }
+
+    // ── 截断场景：部分解析救回完整调用（2026-10-11 线上事故回归测试）──
+
+    #[test]
+    fn partial_parse_rescues_complete_calls_before_truncated_one() {
+        // 2 个完整 tool_call + 第 3 个未闭合（截断）→ 必须返回 2 个，而不是 0 个
+        let text = "<tool_call>{\"tool\":\"bash\",\"arguments\":{\"command\":\"echo a\"}}</tool_call>\n\
+                    <tool_call>{\"tool\":\"bash\",\"arguments\":{\"command\":\"echo b\"}}</tool_call>\n\
+                    <tool_call>{\"tool\":\"bash\",\"arguments\":{\"command\":\"ls -la ~/y";
+        let calls = parse_tool_calls(text);
+        assert_eq!(calls.len(), 2, "应救回前 2 个完整调用，实际 {}", calls.len());
+        assert_eq!(calls[0].tool, "bash");
+        assert_eq!(calls[1].tool, "bash");
+    }
+
+    #[test]
+    fn partial_parse_real_incident_regression() {
+        // 真实事故原文（532 字节）：2 个开标签、0 个闭标签、结尾停在 `~/y` 半截。
+        // 旧逻辑 break 丢弃全部；新逻辑必须救回第 1 个完整调用。
+        // （原事故是 2 个完整 + 第 3 个截断，这里用取证提到的最坏形态：
+        //   只有未闭合块时返回空；混合形态见 partial_parse_rescues_* 测试）
+        let truncated_only = "<tool_call>{\"tool\":\"bash\",\"arguments\":{\"command\":\"echo hi";
+        assert!(
+            parse_tool_calls(truncated_only).is_empty(),
+            "只有截断块时应返回空（没有可救回的完整调用）"
+        );
+
+        // 真实现场形态：第 1 个完整 + 第 2 个截断在命令字符串中间
+        let incident = "<tool_call>{\"tool\":\"bash\",\"arguments\":{\"command\":\"echo '=== 服务 ==='; systemctl list-units | head -20\"}}</tool_call>\n\
+                        <tool_call>{\"tool\":\"bash\",\"arguments\":{\"command\":\"ls -la ~/yqbot_work | head -30; ls -la ~/y";
+        let calls = parse_tool_calls(incident);
+        assert_eq!(calls.len(), 1, "必须救回截断前的 1 个完整调用");
+        assert_eq!(calls[0].tool, "bash");
+        let cmd = calls[0].arguments.get("command").and_then(|v| v.as_str());
+        assert!(cmd.map(|c| c.contains("systemctl")).unwrap_or(false));
+    }
+
+    #[test]
+    fn partial_parse_fully_closed_input_unaffected() {
+        // 全部闭合的正常输入：行为与旧逻辑完全一致
+        let text = "<tool_call>{\"tool\":\"read\",\"arguments\":{\"path\":\"/a\"}}</tool_call>";
+        let calls = parse_tool_calls(text);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].tool, "read");
+    }
+
+    #[test]
+    fn default_max_tokens_is_16384() {
+        // 截断事故的兜底闸：默认 max_tokens 必须提到 16384
+        // （已实测网关接受 16384 / 32768）
+        assert_eq!(
+            LlmConfig::default().max_tokens, 16384,
+            "默认 max_tokens 应为 16384（截断事故兜底）"
+        );
+    }
+
+    // ════════════════════════════════════════════════════════════
+    // 原生协议 / 并行执行 / 无进展检测（2026-10-11 接线新增）
+    // ════════════════════════════════════════════════════════════
+
+    // ── 原生协议转换 ──
+
+    #[test]
+    fn native_arguments_parse_json_string() {
+        // 原生协议 arguments 是 JSON 字符串，须解析成 Value
+        let v = parse_native_arguments(r#"{"path":"/tmp/a.txt"}"#).expect("合法 JSON 应解析成功");
+        assert_eq!(v["path"], "/tmp/a.txt");
+    }
+
+    #[test]
+    fn native_arguments_empty_string_yields_null() {
+        // 空 arguments：按无参数处理，不算错误
+        assert!(parse_native_arguments("").unwrap().is_null());
+        assert!(parse_native_arguments("  ").unwrap().is_null());
+    }
+
+    #[test]
+    fn native_arguments_repairs_bare_newlines() {
+        // 模型在原生通道里同样会输出裸换行（多行 content）
+        let raw = "{\"content\":\"第一行\n第二行\"}";
+        let v = parse_native_arguments(raw).expect("裸换行应被修复");
+        assert_eq!(v["content"].as_str().unwrap(), "第一行\n第二行");
+    }
+
+    #[test]
+    fn native_arguments_invalid_json_reports_error() {
+        // 彻底非法的 JSON：必须报错（preset 失败回灌），不能静默吞掉
+        assert!(parse_native_arguments("{不是JSON").is_err());
+    }
+
+    #[test]
+    fn readonly_tool_classification_is_conservative() {
+        // 只读：read / bash 可并行
+        assert!(is_readonly_tool("read"));
+        assert!(is_readonly_tool("bash"));
+        // 写类必须串行
+        assert!(!is_readonly_tool("write"));
+        assert!(!is_readonly_tool("edit"));
+        assert!(!is_readonly_tool("todo"));
+        assert!(!is_readonly_tool("memory"));
+        assert!(!is_readonly_tool("delegate"));
+        // 未知工具按写处理（保守）
+        assert!(!is_readonly_tool("nuclear_launch"));
+        assert!(!is_readonly_tool(""));
+    }
+
+    // ── 无进展检测 ──
+
+    #[test]
+    fn similarity_identical_text_is_one() {
+        assert!((normalized_similarity("模型反复输出同一段话", "模型反复输出同一段话") - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn similarity_unrelated_text_is_low() {
+        let a = "我先把目录建好然后写配置文件";
+        let b = "报错原因找到了，是权限不足，现在用 sudo 重试";
+        assert!(
+            normalized_similarity(a, b) < NO_PROGRESS_SIMILARITY,
+            "不同内容的相似度应低于阈值，实际 {}",
+            normalized_similarity(a, b)
+        );
+    }
+
+    #[test]
+    fn similarity_ignores_whitespace_only_differences() {
+        // 只有空白不同 → 视为同一内容（重复输出常伴随换行差异）
+        let a = "计划：\n1. 建目录\n2. 写文件";
+        let b = "计划：1. 建目录 2. 写文件";
+        assert!(
+            (normalized_similarity(a, b) - 1.0).abs() < 1e-9,
+            "去空白后应完全一致，实际 {}",
+            normalized_similarity(a, b)
+        );
+    }
+
+    #[test]
+    fn similarity_empty_input_is_zero() {
+        assert_eq!(normalized_similarity("", "abc"), 0.0);
+        assert_eq!(normalized_similarity("abc", ""), 0.0);
+        assert_eq!(normalized_similarity("", ""), 0.0);
+    }
+
+    #[test]
+    fn strip_tool_blocks_removes_calls_but_keeps_narrative() {
+        let text = "先看文件。<tool_call>{\"tool\":\"read\",\"arguments\":{\"path\":\"/a\"}}</tool_call>再看目录。";
+        let stripped = strip_tool_blocks(text);
+        assert!(stripped.contains("先看文件。"));
+        assert!(stripped.contains("再看目录。"));
+        assert!(!stripped.contains("tool_call"));
+    }
+
+    #[test]
+    fn strip_tool_blocks_handles_unclosed_block() {
+        // 截断场景：未闭合块剥掉剩余全部，不 panic
+        let text = "叙述部分<tool_call>{\"tool\":\"read\",\"args\":{\"p\":\"/a";
+        let stripped = strip_tool_blocks(text);
+        assert!(stripped.contains("叙述部分"));
+        assert!(!stripped.contains("tool_call"));
+    }
+
+    // 这是**故意的常量范围守卫**：断言对象是编译期常量，目的是常量被改坏时立刻失败。
+    // clippy::assertions_on_constants 针对的是恒真/恒假的废断言，不适用于守卫，故显式放行。
+    #[allow(clippy::assertions_on_constants)]
+    #[test]
+    fn no_progress_thresholds_are_conservative() {
+        // 相似度阈值必须高（0.9），宁可多跑一轮也别误杀
+        assert!(
+            NO_PROGRESS_SIMILARITY >= 0.85,
+            "阈值过低会误杀正常推进的任务"
+        );
+        // 必须连续多轮才判定（单轮异常要给机会）
+        assert!(
+            MAX_STAGNANT_ROUNDS >= 2,
+            "单轮全失败很常见，不能立即判定停滞"
+        );
+        assert!(
+            MAX_STAGNANT_ROUNDS <= 3,
+            "容忍太多轮就失去止损意义"
+        );
+    }
+
+    // ── 工具协议配置 ──
+
+    #[test]
+    fn tool_protocol_config_parses_env_values() {
+        // 显式值
+        assert_eq!(ToolProtocol::parse("native"), ToolProtocol::Native);
+        assert_eq!(ToolProtocol::parse("TEXT"), ToolProtocol::Text);
+        assert_eq!(ToolProtocol::parse(" auto "), ToolProtocol::Auto);
+        // 非法值回退 Auto（宁可多给原生一次机会）
+        assert_eq!(ToolProtocol::parse("bogus"), ToolProtocol::Auto);
+        assert_eq!(ToolProtocol::parse(""), ToolProtocol::Auto);
+        // 默认即 Auto
+        assert_eq!(ToolProtocol::default(), ToolProtocol::Auto);
     }
 }

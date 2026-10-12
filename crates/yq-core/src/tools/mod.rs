@@ -13,6 +13,7 @@ pub mod delegate;
 pub mod edit;
 pub mod memory;
 pub mod read;
+pub mod todo;
 pub mod write;
 
 use async_trait::async_trait;
@@ -116,13 +117,31 @@ impl ToolRegistry {
         Self { tools }
     }
 
-    /// 注册全部工具（含 `memory`）—— **顺序写死，永不重排**。
+    /// 注册全部工具（含 `memory` 与 `todo`）—— **顺序写死，永不重排**。
     ///
-    /// `memory` 追加在**最后**：加它会使固定区前缀变化一次（缓存失效一次），
+    /// `memory` 追加在最后：加它会使固定区前缀变化一次（缓存失效一次），
     /// 但此后永久稳定；放在末尾可让前五个工具的定义字节**完全不变**。
     pub fn with_memory(memories: yq_memory::Memories) -> Self {
         let mut reg = Self::new_default();
         reg.tools.push(Box::new(memory::MemoryTool::new(memories)));
+        reg
+    }
+
+    /// 注册全部工具（含 `memory` 与 `todo`）—— **顺序写死，永不重排**。
+    ///
+    /// ## 顺序（写死）
+    ///
+    /// 索引 0..4 为五工具，索引 5 为 `memory`，索引 6 为 `todo` ——
+    /// 只在尾部追加，前六个工具的定义字节完全不变。
+    ///
+    /// ## 为什么 todo 必须单例
+    ///
+    /// 清单状态存在 `TodoTool` 实例内的 `Mutex` 里。`Agent` 持有唯一的
+    /// `ToolRegistry` 并在每一轮复用，因此状态跨轮持久 ——
+    /// **绝不能每轮重建注册表**，否则清单每轮被清空。
+    pub fn with_memory_and_todo(memories: yq_memory::Memories) -> Self {
+        let mut reg = Self::with_memory(memories);
+        reg.tools.push(Box::new(todo::TodoTool::new()));
         reg
     }
 
@@ -200,6 +219,17 @@ impl ToolRegistry {
         out.push('\n');
         out.push_str("input_schema=");
         out.push_str(memory::MEMORY_SCHEMA);
+        out.push('\n');
+
+        // 索引 6 = todo（与 with_memory_and_todo() 的追加顺序一致）
+        out.push_str("[tool 6] name=");
+        out.push_str("todo");
+        out.push('\n');
+        out.push_str("description=");
+        out.push_str("维护当前任务清单，让你在长任务里不丢目标、不重复规划。接到多步任务时先 write 一份完整计划；每完成一步就 update 对应条目为 done；开始某条前标 in_progress。清单每轮都会让你看到，随时用 read 回顾。");
+        out.push('\n');
+        out.push_str("input_schema=");
+        out.push_str(todo::TODO_SCHEMA);
         out.push('\n');
 
         out

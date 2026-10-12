@@ -4,13 +4,51 @@
 
 use serde::{Deserialize, Serialize};
 
+/// 反序列化 `content` 时容忍 `null`。
+///
+/// OpenAI 原生协议下，assistant 发起 tool_calls 时 `content` 常为 `null`
+/// （而非空字符串）。严格按 `String` 反序列化会直接失败，导致整个响应被丢弃。
+fn null_to_empty_string<'de, D>(d: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v: Option<String> = Option::deserialize(d)?;
+    Ok(v.unwrap_or_default())
+}
+
+/// OpenAI 原生协议中单个工具调用的函数载荷。
+///
+/// 注意：原生协议里 `arguments` 是 **JSON 字符串**（不是对象），
+/// 与文本协议里直接嵌 JSON 对象不同。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FunctionCallPayload {
+    /// 工具名（snake_case）
+    pub name: String,
+    /// 参数的 JSON 字符串，如 `"{\"path\":\"/tmp/x\"}"`
+    #[serde(default)]
+    pub arguments: String,
+}
+
+/// assistant 侧的原生工具调用（OpenAI `tool_calls` 数组成员）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatToolCall {
+    /// 调用唯一标识（role=tool 的结果消息用它配对）
+    pub id: String,
+    /// 固定为 `"function"`
+    #[serde(rename = "type", default)]
+    pub call_type: String,
+    /// 函数名 + 参数
+    #[serde(default)]
+    pub function: FunctionCallPayload,
+}
+
 /// 一条 chat 消息（OpenAI 格式）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatMessage {
     /// 角色：system / user / assistant / tool
     pub role: String,
     /// 文本内容
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_empty_string")]
     pub content: String,
     /// **思维链内容**（推理模型专用，如 LongCat-2.5-Preview / deepseek-reasoner）
     ///
@@ -18,6 +56,15 @@ pub struct ChatMessage {
     /// 只读性字段：我们不回传它，仅用于展示与诊断。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_content: Option<String>,
+    /// assistant 发起的**原生**工具调用数组（OpenAI 原生协议）。
+    ///
+    /// 仅在 `role == "assistant"` 且模型走了原生协议时非空；
+    /// 序列化时为空则整个字段省略，不影响其它消息的形态。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<ChatToolCall>,
+    /// `role == "tool"` 的结果消息携带的配对 ID。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
 }
 
 impl ChatMessage {
@@ -27,6 +74,8 @@ impl ChatMessage {
             role: "system".to_string(),
             content: content.into(),
             reasoning_content: None,
+            tool_calls: Vec::new(),
+            tool_call_id: None,
         }
     }
 
@@ -36,6 +85,8 @@ impl ChatMessage {
             role: "user".to_string(),
             content: content.into(),
             reasoning_content: None,
+            tool_calls: Vec::new(),
+            tool_call_id: None,
         }
     }
 
@@ -45,6 +96,61 @@ impl ChatMessage {
             role: "assistant".to_string(),
             content: content.into(),
             reasoning_content: None,
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        }
+    }
+
+    /// 构造带原生 tool_calls 的 assistant 消息（多轮对话回传模型自身调用时用）。
+    pub fn assistant_with_calls(
+        content: impl Into<String>,
+        tool_calls: Vec<ChatToolCall>,
+    ) -> Self {
+        Self {
+            role: "assistant".to_string(),
+            content: content.into(),
+            reasoning_content: None,
+            tool_calls,
+            tool_call_id: None,
+        }
+    }
+
+    /// 构造 `role=tool` 的结果消息（必须携带配对的 `tool_call_id`）。
+    pub fn tool_result(tool_call_id: impl Into<String>, content: impl Into<String>) -> Self {
+        Self {
+            role: "tool".to_string(),
+            content: content.into(),
+            reasoning_content: None,
+            tool_calls: Vec::new(),
+            tool_call_id: Some(tool_call_id.into()),
+        }
+    }
+}
+
+/// 工具协议模式。
+///
+/// - `Native`：走 OpenAI 原生 `tools` / `tool_calls` 字段
+/// - `Text`：走固定区文本协议（`<tool_call>{...}</tool_call>`，老路径）
+/// - `Auto`：优先原生，原生失败（网关报错 / 模型不支持）降级文本
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolProtocol {
+    /// 优先原生，失败降级文本（默认）
+    #[default]
+    Auto,
+    /// 强制原生
+    Native,
+    /// 强制文本协议
+    Text,
+}
+
+impl ToolProtocol {
+    /// 从环境变量 / 字符串解析（非法值回退 Auto）。
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "native" => Self::Native,
+            "text" => Self::Text,
+            _ => Self::Auto,
         }
     }
 }
@@ -70,6 +176,107 @@ pub struct ChatRequest {
     /// 流式时是否带 usage 统计
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stream_options: Option<StreamOptions>,
+    /// 原生协议的工具定义数组（**请求顶层字段**，不是 messages 成员）。
+    ///
+    /// ## KV-cache 关键
+    ///
+    /// `tools` 位于请求顶层，不在 messages 前缀内 ——
+    /// provider 的 prompt 缓存以 messages 最长公共前缀为单位，
+    /// `tools` 只要**自身字节级稳定**（固定顺序 + 字面量 schema），
+    /// 就不会引起 messages 前缀的任何漂移。
+    ///
+    /// 序列化时为空则整个字段省略，文本协议请求形态与旧版完全一致。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<ToolSpec>,
+    /// 工具选择策略（原生协议用，通常 `"auto"`）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_choice: Option<String>,
+}
+
+/// OpenAI 原生协议的单个工具定义（请求 `tools` 数组成员）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolSpec {
+    /// 固定为 `"function"`
+    #[serde(rename = "type")]
+    pub spec_type: String,
+    /// 函数定义
+    pub function: ToolFunctionSpec,
+}
+
+/// 函数级工具定义。
+///
+/// `parameters_json` 是 **原始 JSON 字符串**（直接取自
+/// `ToolDefinition.input_schema` 的编译期字面量），序列化时用
+/// `serde_json::value::RawValue` 原样嵌入 —— 全程不经过
+/// `serde_json::Value`，杜绝 Map 顺序漂移，保证字节级稳定。
+#[derive(Debug, Clone)]
+pub struct ToolFunctionSpec {
+    /// 工具名
+    pub name: String,
+    /// 工具描述
+    pub description: String,
+    /// JSON Schema 的原始字面量字符串
+    pub parameters_json: String,
+}
+
+impl ToolFunctionSpec {
+    /// 从 yq-core 的工具定义构造（零解析：schema 直接透传）。
+    pub fn from_definition(def: &yq_core::tools::ToolDefinition) -> Self {
+        Self {
+            name: def.name.to_string(),
+            description: def.description.to_string(),
+            parameters_json: def.input_schema.to_string(),
+        }
+    }
+}
+
+impl Serialize for ToolFunctionSpec {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut s = serializer.serialize_struct("ToolFunctionSpec", 3)?;
+        s.serialize_field("name", &self.name)?;
+        s.serialize_field("description", &self.description)?;
+        // 原样嵌入字面量 JSON —— 不解析、不重建，key 顺序与源码字面量完全一致。
+        // 构造时（from_definition）已校验过合法性，这里的 map_err 只是防御。
+        let raw = serde_json::value::RawValue::from_string(self.parameters_json.clone())
+            .map_err(serde::ser::Error::custom)?;
+        s.serialize_field("parameters", raw.as_ref())?;
+        s.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for ToolFunctionSpec {
+    /// 反序列化路径可以走 `serde_json::Value`（请求方向不涉字节稳定性，
+    /// 只有**序列化**才要求字面量直通；且本端几乎不反序列化 tools）。
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(serde::Deserialize)]
+        struct Shape {
+            name: String,
+            #[serde(default)]
+            description: String,
+            #[serde(default)]
+            parameters: serde_json::Value,
+        }
+        let s = Shape::deserialize(d)?;
+        Ok(Self {
+            name: s.name,
+            description: s.description,
+            parameters_json: serde_json::to_string(&s.parameters)
+                .map_err(serde::de::Error::custom)?,
+        })
+    }
+}
+
+/// 把工具定义列表渲染成原生协议的 `tools` 数组。
+///
+/// 顺序严格按传入顺序（与固定区渲染顺序一致），schema 走字面量直通。
+pub fn build_tools_array(defs: &[yq_core::tools::ToolDefinition]) -> Vec<ToolSpec> {
+    defs.iter()
+        .map(|d| ToolSpec {
+            spec_type: "function".to_string(),
+            function: ToolFunctionSpec::from_definition(d),
+        })
+        .collect()
 }
 
 /// 流式选项。
@@ -157,6 +364,35 @@ impl ChatResponse {
     /// 结束原因（`stop` / `length` / `tool_calls` 等）。
     pub fn finish_reason(&self) -> Option<String> {
         self.choices.first().and_then(|c| c.finish_reason.clone())
+    }
+
+    /// 取出第一个 choice 的**原生**工具调用数组（OpenAI 原生协议）。
+    ///
+    /// 模型未走原生协议（如只输出了文本协议标记）时返回空切片。
+    pub fn first_tool_calls(&self) -> &[ChatToolCall] {
+        self.choices
+            .first()
+            .and_then(|c| c.message.as_ref())
+            .map(|m| m.tool_calls.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// 截断检测：`finish_reason == "length"` 时是否有被截断的工具调用。
+    ///
+    /// 文本协议下截断的工具调用块只是解析失败（静默丢失）；
+    /// 原生协议下我们能**精确知道**哪些调用被截断 ——
+    /// 参数字符串不是合法 JSON，即可判定该调用需要模型重发。
+    pub fn truncated_tool_call_ids(&self) -> Vec<String> {
+        if self.finish_reason().as_deref() != Some("length") {
+            return Vec::new();
+        }
+        self.first_tool_calls()
+            .iter()
+            .filter(|c| {
+                serde_json::from_str::<serde_json::Value>(&c.function.arguments).is_err()
+            })
+            .map(|c| c.id.clone())
+            .collect()
     }
 }
 

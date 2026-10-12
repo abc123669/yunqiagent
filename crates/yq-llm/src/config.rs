@@ -5,7 +5,7 @@
 //!   · `YQ_LLM_API_KEY`   API 密钥
 //!   · `YQ_LLM_MODEL`     模型名，如 `deepseek-chat`
 //!   · `YQ_LLM_TEMPERATURE`（可选，默认 0.7）
-//!   · `YQ_LLM_MAX_TOKENS`（可选，默认 4096）
+//!   · `YQ_LLM_MAX_TOKENS`（可选，默认 16384）
 //!   · `YQ_LLM_TIMEOUT_SECS`（可选，默认 120）
 
 use std::time::Duration;
@@ -68,7 +68,11 @@ impl Default for LlmConfig {
             api_key: String::new(),
             model: "deepseek-chat".to_string(),
             temperature: 0.7,
-            max_tokens: 4096,
+            // **注意**：默认 16384 而不是更小的值 —— 2026-10-11 线上事故：
+            // 工具调用 JSON 输出到 8192 就被腰斩（finish_reason=length），
+            // 截断的 <tool_call> 块导致解析失败、连环重试。
+            // 已实测网关对 16384 / 32768 均返回 HTTP 200，取 16384 兜底。
+            max_tokens: 16384,
             timeout_secs: 120,
             fallback: Vec::new(),
         }

@@ -19,7 +19,7 @@ use yq_core::message::Message;
 use yq_core::prompt::StaticPrefix;
 
 use crate::config::LlmConfig;
-use crate::types::{ChatMessage, ChatRequest, StreamOptions};
+use crate::types::{ChatMessage, ChatRequest, StreamOptions, ToolSpec};
 
 /// 组装结果（含诊断信息）。
 #[derive(Debug, Clone)]
@@ -46,6 +46,7 @@ pub const MEMORY_BLOCK_HEADER: &str = "【相关记忆（自动注入，仅供�
 ///   · `user`     当前用户消息
 ///   · `config`   LLM 配置（模型 / 采样参数）
 ///   · `stream`   是否流式
+///   · `tools`    原生协议的工具定义（空 = 走文本协议，请求不含 `tools` 字段）
 pub fn build_chat_request(
     prefix: &StaticPrefix,
     memories: &[String],
@@ -53,6 +54,7 @@ pub fn build_chat_request(
     user: &str,
     config: &LlmConfig,
     stream: bool,
+    tools: Vec<ToolSpec>,
 ) -> AssembledRequest {
     let mut messages: Vec<ChatMessage> = Vec::with_capacity(2 + history.len());
 
@@ -73,11 +75,45 @@ pub fn build_chat_request(
 
     // ── 动态区：历史对话（顺序保持） ──
     for h in history {
-        messages.push(ChatMessage {
-            role: h.role.as_str().to_string(),
-            content: h.content.clone(),
-            reasoning_content: None,
-        });
+        // 原生协议：把 yq-core 消息里的工具调用 / 工具结果映射成 OpenAI 结构。
+        // 文本协议下这些字段为空，映射产物与旧版字节一致。
+        let msg = if h.role == yq_core::message::Role::Tool {
+            if let Some(res) = &h.tool_result {
+                ChatMessage::tool_result(res.tool_call_id.clone(), h.content.clone())
+            } else {
+                ChatMessage {
+                    role: h.role.as_str().to_string(),
+                    content: h.content.clone(),
+                    reasoning_content: None,
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
+                }
+            }
+        } else if !h.tool_calls.is_empty() {
+            let calls = h
+                .tool_calls
+                .iter()
+                .map(|tc| crate::types::ChatToolCall {
+                    id: tc.tool_call_id.clone(),
+                    call_type: "function".to_string(),
+                    function: crate::types::FunctionCallPayload {
+                        name: tc.tool_name.clone(),
+                        arguments: serde_json::to_string(&tc.arguments)
+                            .unwrap_or_else(|_| "{}".to_string()),
+                    },
+                })
+                .collect();
+            ChatMessage::assistant_with_calls(h.content.clone(), calls)
+        } else {
+            ChatMessage {
+                role: h.role.as_str().to_string(),
+                content: h.content.clone(),
+                reasoning_content: None,
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+            }
+        };
+        messages.push(msg);
     }
 
     // ── 动态区末位：当前用户消息 ──
@@ -91,6 +127,17 @@ pub fn build_chat_request(
     }
 
     let dynamic_messages = messages.len() - 1;
+    // 原生协议：tools 是请求**顶层**字段，不进 messages，
+    // 因此不参与前缀缓存计算；只要 tools 自身字节稳定即可。
+    //
+    // 注意：`tools` 在下面被 move 进请求体，所以 `tool_choice` 的判断
+    // 必须在 move 之前完成（否则 E0382：值已被移动）。
+    let tool_choice = if tools.is_empty() {
+        None
+    } else {
+        Some("auto".to_string())
+    };
+
     let request = ChatRequest {
         model: config.model.clone(),
         messages,
@@ -104,6 +151,8 @@ pub fn build_chat_request(
         } else {
             None
         },
+        tools,
+        tool_choice,
     };
 
     AssembledRequest {
@@ -153,7 +202,7 @@ mod tests {
                 .collect();
             let user = format!("第 {round} 轮提问 ts={}", round * 104729);
 
-            let assembled = build_chat_request(&prefix, &memories, &history, &user, &cfg, false);
+            let assembled = build_chat_request(&prefix, &memories, &history, &user, &cfg, false, Vec::new());
 
             // 首个消息必须是固定区
             assert_eq!(assembled.request.messages[0].role, "system");
@@ -182,11 +231,11 @@ mod tests {
 
         let mut persona_a = Persona::default();
         let prefix_a = StaticPrefix::build(SYSTEM_PROMPT, &tools, &persona_a, STATIC_RULES);
-        let req_a = build_chat_request(&prefix_a, &[], &[], "你好", &cfg, false);
+        let req_a = build_chat_request(&prefix_a, &[], &[], "你好", &cfg, false, Vec::new());
 
         persona_a.tone = "严肃克制".to_string();
         let prefix_b = StaticPrefix::build(SYSTEM_PROMPT, &tools, &persona_a, STATIC_RULES);
-        let req_b = build_chat_request(&prefix_b, &[], &[], "你好", &cfg, false);
+        let req_b = build_chat_request(&prefix_b, &[], &[], "你好", &cfg, false, Vec::new());
 
         assert_ne!(
             req_a.request.messages[0].content,
@@ -201,7 +250,7 @@ mod tests {
         let prefix = make_prefix();
         let cfg = make_config();
 
-        let a = build_chat_request(&prefix, &[], &[], "短", &cfg, false);
+        let a = build_chat_request(&prefix, &[], &[], "短", &cfg, false, Vec::new());
         let long_memories: Vec<String> = (0..50).map(|i| format!("记忆 {i}")).collect();
         let long_history: Vec<Message> = (0..30)
             .map(|i| Message::assistant(format!("回复 {i}")))
@@ -213,6 +262,7 @@ mod tests {
             "一条长得多的用户消息，含时间戳 2026-10-05T12:34:56",
             &cfg,
             false,
+            Vec::new(),
         );
 
         assert_eq!(a.prefix_sha256, b.prefix_sha256);
@@ -229,7 +279,7 @@ mod tests {
     fn empty_memories_insert_no_block() {
         let prefix = make_prefix();
         let cfg = make_config();
-        let assembled = build_chat_request(&prefix, &[], &[], "你好", &cfg, false);
+        let assembled = build_chat_request(&prefix, &[], &[], "你好", &cfg, false, Vec::new());
         assert_eq!(assembled.request.messages.len(), 2); // system + user
         assert_eq!(assembled.request.messages[1].role, "user");
     }

@@ -26,4 +26,7 @@ pub mod types;
 pub use assemble::{AssembledRequest, build_chat_request};
 pub use client::LlmClient;
 pub use config::LlmConfig;
-pub use types::{ChatMessage, ChatRequest, ChatResponse, StreamEvent, TokenChunk, Usage};
+pub use types::{
+    ChatMessage, ChatRequest, ChatResponse, ChatToolCall, FunctionCallPayload, ToolFunctionSpec,
+    ToolProtocol, ToolSpec, StreamEvent, TokenChunk, Usage, build_tools_array,
+};
