@@ -461,9 +461,31 @@ impl Agent {
         // 注册全部工具（含 memory / todo / distributed_task）。有数据库池时
         // distributed_task 直接接持久化 Master 队列，任务不会随当前聊天进程
         // 退出而丢失；无池测试路径保持诚实失败。
-        let master = pool
+        //
+        // 分布式 Master 的库可能不在这台机器上（典型拓扑：master 跑在别的节点、
+        // 它自己的 PG 只绑 127.0.0.1）。此时用 `YQ_DISTRIBUTED_DATABASE_URL`
+        // 单独指向一条隧道/远端库：只影响 distributed_task 的 MasterStore，
+        // 记忆/会话/审计/采集仍走本机 `pool`（不迁数据、不串库）。
+        let distributed_url = std::env::var("YQ_DISTRIBUTED_DATABASE_URL")
+            .ok()
+            .filter(|value| !value.trim().is_empty());
+        let distributed_pool = distributed_url.as_deref().and_then(|url| {
+            match sqlx::postgres::PgPoolOptions::new()
+                .max_connections(4)
+                .connect_lazy(url.trim())
+            {
+                Ok(pool) => Some(pool),
+                Err(error) => {
+                    tracing::warn!("分布式库连接串无效，distributed_task 回退本机库: {error}");
+                    None
+                }
+            }
+        });
+        let master = distributed_pool
             .as_ref()
+            .or(pool.as_ref())
             .map(|pool| yq_master::MasterStore::new(pool.clone()));
+
         let tools = ToolRegistry::with_memory_todo_and_master(memories, master, delegator);
         // 工具注册后固定，原生协议的 tools 数组构建一次即可
         let native_tools = build_tools_array(&tools.definitions());
