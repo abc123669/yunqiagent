@@ -719,8 +719,9 @@ impl MasterStore {
         worker_id: WorkerId,
     ) -> Result<Vec<SteerDispatch>, MasterError> {
         let rows=sqlx::query("UPDATE distributed_task_commands c SET status='dispatched',dispatched_at=COALESCE(dispatched_at,now()) \
-            FROM distributed_tasks t JOIN distributed_task_attempts a ON a.attempt_id=c.attempt_id AND a.task_id=t.task_id AND a.worker_id=c.worker_id \
-            WHERE c.worker_id=$1 AND c.status IN ('pending','dispatched') AND c.command_type='steer' \
+            FROM distributed_tasks t, distributed_task_attempts a \
+            WHERE a.attempt_id=c.attempt_id AND a.task_id=t.task_id AND a.worker_id=c.worker_id \
+              AND c.worker_id=$1 AND c.status IN ('pending','dispatched') AND c.command_type='steer' \
               AND t.task_id=c.task_id AND t.assigned_worker_id=c.worker_id AND t.lease_epoch=c.lease_epoch AND t.status='running' \
               AND a.attempt_number=t.attempt_count \
             RETURNING c.command_id,c.task_id,c.attempt_id,c.lease_epoch,c.payload")
@@ -1426,7 +1427,7 @@ impl MasterStore {
         }
         let mut tx = self.pool.begin().await?;
         let expires: Option<DateTime<Utc>> = sqlx::query_scalar(
-            "UPDATE distributed_tasks t SET lease_expires_at=now()+make_interval(secs => $5::int), updated_at=now() \
+            "UPDATE distributed_tasks t SET lease_expires_at=GREATEST(t.lease_expires_at, now()+make_interval(secs => $5::int)), updated_at=now() \
              FROM distributed_task_attempts a WHERE t.task_id=$1 AND t.assigned_worker_id=$2 AND t.lease_epoch=$3 \
                AND a.attempt_id=$4 AND a.task_id=t.task_id AND t.lease_expires_at > now() \
                AND t.status IN ('assigned','running','awaiting_approval','verifying','recovering') \
@@ -1724,7 +1725,15 @@ impl MasterStore {
             .fetch_one(&mut *tx)
             .await?;
             if !assigned {
-                return Err(MasterError::StaleLease);
+                // 任务已被 Master 回收/取消：事件已过期。仍按 seq 记录、
+                // 但不应用，且绝不因此撕裂整条 Worker 会话（否则重放风暴
+                // 会无限踢连接）。
+                tracing::warn!(
+                    "dropping stale-lease event task={} seq={} kind={:?}",
+                    event.task_id,
+                    event.worker_seq,
+                    event.kind
+                );
             }
             let data = json!({"protocol_version":event.protocol_version,"event_id":event.event_id,
                 "occurred_at":event.occurred_at,"kind":event.kind,"data":event.data});
@@ -1744,8 +1753,35 @@ impl MasterStore {
             .bind(data)
             .execute(&mut *tx)
             .await?;
-            if inserted.rows_affected() == 1 {
-                apply_worker_event(&mut tx, event, self.circuit_breaker).await?;
+            if inserted.rows_affected() == 1 && assigned {
+                // 用 SAVEPOINT 包裹单条事件的应用：apply 内部若触发 SQL 错误
+                // （如 provider health 的时间戳解析），只回滚这一条事件的应用，
+                // 绝不污染整个 ingest 事务（否则后续所有语句都会因
+                // "current transaction is aborted" 失败并撕裂会话）。
+                sqlx::query("SAVEPOINT ev_apply")
+                    .execute(&mut *tx)
+                    .await?;
+                match apply_worker_event(&mut tx, event, self.circuit_breaker).await {
+                    Ok(()) => {
+                        sqlx::query("RELEASE SAVEPOINT ev_apply")
+                            .execute(&mut *tx)
+                            .await?;
+                    }
+                    Err(error) => {
+                        sqlx::query("ROLLBACK TO SAVEPOINT ev_apply")
+                            .execute(&mut *tx)
+                            .await?;
+                        sqlx::query("RELEASE SAVEPOINT ev_apply")
+                            .execute(&mut *tx)
+                            .await?;
+                        tracing::warn!(
+                            "worker event {:?} for task {} could not be applied: {:?}",
+                            event.kind,
+                            event.task_id,
+                            error
+                        );
+                    }
+                }
             }
             highest_received = highest_received.max(event.worker_seq);
         }

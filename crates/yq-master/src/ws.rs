@@ -238,7 +238,10 @@ async fn handle_worker(stream: TcpStream, store: MasterStore) -> Result<(), Tran
                                         worker_id,
                                         &executor.executor_id,
                                         &workspaces,
-                                        Duration::from_secs(45),
+                                        // 初始租约必须覆盖「创建隔离 worktree + Agent 冷启动」，
+                                        // 否则 15s 一轮的 sweep_expired_leases 会在任务还在跑时
+                                        // 回收租约、把 lease_epoch 顶掉，导致后续事件全被判 stale。
+                                        Duration::from_secs(300),
                                     )
                                     .await?
                                 {
@@ -271,6 +274,50 @@ async fn handle_worker(stream: TcpStream, store: MasterStore) -> Result<(), Tran
                                 },
                             )
                             .await?;
+                            // 成功完成（exit 0）先落地为 verifying，好让下面的
+                            // pending_verifications 立即把 VerifyTask 下发下去。
+                            for event in &events {
+                                if event.kind
+                                    == yq_distributed::TaskEventKind::AgentProcessCompleted
+                                    && event
+                                        .data
+                                        .get("exit_code")
+                                        .and_then(serde_json::Value::as_i64)
+                                        .unwrap_or(1)
+                                        == 0
+                                {
+                                    if let Some(attempt_id) = event.attempt_id {
+                                        let snapshot: yq_distributed::TaskSnapshot =
+                                            serde_json::from_value(
+                                                event
+                                                    .data
+                                                    .get("snapshot")
+                                                    .cloned()
+                                                    .unwrap_or(serde_json::Value::Null),
+                                            )
+                                            .unwrap_or_default();
+                                        if let Err(error) = store
+                                            .record_agent_completion(
+                                                worker_id,
+                                                event.task_id,
+                                                attempt_id,
+                                                event.lease_epoch,
+                                                0,
+                                                &snapshot,
+                                            )
+                                            .await
+                                        {
+                                            tracing::warn!(
+                                                "record_agent_completion skipped for task {}: {}",
+                                                event.task_id,
+                                                safe_transport_error(&TransportError::Master(
+                                                    error
+                                                ))
+                                            );
+                                        }
+                                    }
+                                }
+                            }
                             for pending in store.pending_verifications(worker_id).await? {
                                 send(
                                     &mut socket,
@@ -299,9 +346,20 @@ async fn handle_worker(stream: TcpStream, store: MasterStore) -> Result<(), Tran
                                         .unwrap_or(1)
                                         != 0)
                                 {
-                                    let succeeded = store
+                                    let succeeded = match store
                                         .task_succeeded(worker_id, event.task_id, event.lease_epoch)
-                                        .await?;
+                                        .await
+                                    {
+                                        Ok(succeeded) => succeeded,
+                                        Err(error) => {
+                                            tracing::warn!(
+                                                "task_succeeded rejected for task {}: {}",
+                                                event.task_id,
+                                                safe_transport_error(&TransportError::Master(error))
+                                            );
+                                            continue;
+                                        }
+                                    };
                                     send(
                                         &mut socket,
                                         &MasterMessage::TaskFinalized {
@@ -319,9 +377,18 @@ async fn handle_worker(stream: TcpStream, store: MasterStore) -> Result<(), Tran
                             attempt_id,
                             lease_epoch,
                         } => {
-                            store
+                            // 租约可能已被 Master 回收（重连/心跳时序），
+                            // 这属于正常竞态，绝不能因此断开整条 Worker 会话。
+                            if let Err(error) = store
                                 .mark_started(worker_id, task_id, attempt_id, lease_epoch)
-                                .await?;
+                                .await
+                            {
+                                tracing::warn!(
+                                    "mark_started rejected for task {}: {}",
+                                    task_id,
+                                    safe_transport_error(&TransportError::Master(error))
+                                );
+                            }
                             // Accepting a task extends its lease so the
                             // initial Agent startup is not racing the TTL.
                             if let Err(error) = store
@@ -378,9 +445,16 @@ async fn handle_worker(stream: TcpStream, store: MasterStore) -> Result<(), Tran
                             code,
                             ..
                         } => {
-                            store
+                            if let Err(error) = store
                                 .fail_attempt(worker_id, task_id, attempt_id, lease_epoch, &code)
-                                .await?;
+                                .await
+                            {
+                                tracing::warn!(
+                                    "fail_attempt rejected for task {}: {}",
+                                    task_id,
+                                    safe_transport_error(&TransportError::Master(error))
+                                );
+                            }
                         }
                         WorkerMessage::TaskCompleted {
                             task_id,
@@ -389,7 +463,7 @@ async fn handle_worker(stream: TcpStream, store: MasterStore) -> Result<(), Tran
                             exit_code,
                             snapshot,
                         } => {
-                            store
+                            if let Err(error) = store
                                 .record_agent_completion(
                                     worker_id,
                                     task_id,
@@ -398,11 +472,30 @@ async fn handle_worker(stream: TcpStream, store: MasterStore) -> Result<(), Tran
                                     exit_code,
                                     &snapshot,
                                 )
-                                .await?;
+                                .await
+                            {
+                                tracing::warn!(
+                                    "record_agent_completion rejected for task {}: {}",
+                                    task_id,
+                                    safe_transport_error(&TransportError::Master(error))
+                                );
+                                continue;
+                            }
                             if exit_code == 0 {
-                                let spec = store
+                                let spec = match store
                                     .verification_spec(worker_id, task_id, lease_epoch)
-                                    .await?;
+                                    .await
+                                {
+                                    Ok(spec) => spec,
+                                    Err(error) => {
+                                        tracing::warn!(
+                                            "verification_spec rejected for task {}: {}",
+                                            task_id,
+                                            safe_transport_error(&TransportError::Master(error))
+                                        );
+                                        continue;
+                                    }
+                                };
                                 send(
                                     &mut socket,
                                     &MasterMessage::VerifyTask {
@@ -456,9 +549,16 @@ async fn handle_worker(stream: TcpStream, store: MasterStore) -> Result<(), Tran
                             attempt_id,
                             lease_epoch,
                         } => {
-                            store
+                            if let Err(error) = store
                                 .mark_cancelled(worker_id, task_id, attempt_id, lease_epoch)
-                                .await?;
+                                .await
+                            {
+                                tracing::warn!(
+                                    "mark_cancelled rejected for task {}: {}",
+                                    task_id,
+                                    safe_transport_error(&TransportError::Master(error))
+                                );
+                            }
                         }
                         WorkerMessage::Authenticate { .. } | WorkerMessage::Register(_) => {
                             return Err(TransportError::Protocol(
