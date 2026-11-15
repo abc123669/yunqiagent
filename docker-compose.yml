@@ -2,14 +2,20 @@
 #  yunqiagent 生产数据库 —— PostgreSQL 16 + pgvector
 #  目标环境：树莓派 4B / 4GB 内存（SPEC 第五节激进调优）
 #
-#  启动：  docker compose up -d
-#  停止：  docker compose down
+#  ⚠️ 本机 docker compose 插件缺失、docker-compose 二进制已损坏（segfault），
+#     实际用 docker run 起容器（见 skill: yunqiagent-ops）：
+#       sudo docker run -d --name yunqiagent-pg --restart unless-stopped \
+#         -e POSTGRES_USER=yunqi -e POSTGRES_PASSWORD=<pw> -e POSTGRES_DB=yunqiagent \
+#         -p 127.0.0.1:5432:5432 -v /mnt/kingston-data/yunqiagent-pg17data:/var/lib/postgresql/data \
+#         pgvector/pgvector:pg17 postgres -c shared_buffers=64MB -c work_mem=2MB ...
+#  ⚠️ PG16 镜像在本机（aarch64）会段错误：建 memories 分区表 / pg_dump 都会崩，
+#     2026-11-15 已升级到 PG17（旧 pgdata 保留为 pgdata.pg16-backup-20261115）。
 #  注意：  pgdata 建议放在系统盘（随机 IO 敏感），U 盘会拖慢检索
 # ═══════════════════════════════════════════════════════════════
 
 services:
   postgres:
-    image: pgvector/pgvector:pg16
+    image: pgvector/pgvector:pg17
     container_name: yunqiagent-pg
     restart: unless-stopped
     environment:
