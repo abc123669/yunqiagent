@@ -26,7 +26,7 @@ use zeroize::Zeroize;
 
 use crate::{
     config::WorkerConfig,
-    runner::{self, ActiveTask, TaskControl},
+    runner::{self, ActiveTask, RunnerSignal, TaskControl},
 };
 
 pub type SharedSpool = Arc<Mutex<yq_distributed::spool::EventSpool>>;
@@ -41,7 +41,7 @@ pub async fn run(config_path: PathBuf) -> Result<()> {
     )?));
     let credential = ZeroizeString::read(&config.credential_file)?;
     let registration = build_registration(&config).await?;
-    let (notify_tx, mut notify_rx) = mpsc::unbounded_channel::<()>();
+    let (notify_tx, mut notify_rx) = mpsc::unbounded_channel::<RunnerSignal>();
     let mut active: HashMap<TaskId, ActiveTask> = HashMap::new();
     let mut verifying: HashSet<(TaskId, AttemptId)> = HashSet::new();
     let mut retry = Duration::from_secs(1);
@@ -139,8 +139,8 @@ async fn connect_session(
     registration: &WorkerRegistration,
     credential: &ZeroizeString,
     spool: SharedSpool,
-    notify: mpsc::UnboundedSender<()>,
-    notify_rx: &mut mpsc::UnboundedReceiver<()>,
+    notify: mpsc::UnboundedSender<RunnerSignal>,
+    notify_rx: &mut mpsc::UnboundedReceiver<RunnerSignal>,
     active: &mut HashMap<TaskId, ActiveTask>,
     verifying: &mut HashSet<(TaskId, AttemptId)>,
 ) -> Result<()> {
@@ -209,8 +209,23 @@ async fn connect_session(
                 }
                 flush_outbox(&mut socket, &spool, &mut sent_through).await?;
             }
-            _ = notify_rx.recv() => {
-                flush_outbox(&mut socket, &spool, &mut sent_through).await?;
+            Some(signal) = notify_rx.recv() => {
+                match signal {
+                    RunnerSignal::Outbox => {
+                        flush_outbox(&mut socket, &spool, &mut sent_through).await?;
+                    }
+                    RunnerSignal::Completed { task_id, attempt_id, lease_epoch, exit_code, snapshot } => {
+                        // 先把已产生的事件冲出去，保证 master 侧事件流先于 completion 落地。
+                        flush_outbox(&mut socket, &spool, &mut sent_through).await?;
+                        socket.send(WsMessage::Text(serde_json::to_string(&WorkerMessage::TaskCompleted {
+                            task_id, attempt_id, lease_epoch, exit_code, snapshot,
+                        })?.into())).await?;
+                        // 立刻释放本机执行槽位：即便 master 判 stale 不 finalize，
+                        // 心跳也不会再把这个任务算进 active（max_parallel=1 时不至于卡死）。
+                        active.remove(&task_id);
+                        verifying.retain(|(id, _)| *id != task_id);
+                    }
+                }
             }
             frame = socket.next() => {
                 let Some(frame) = frame else { anyhow::bail!("Master closed the WebSocket"); };
@@ -302,7 +317,7 @@ async fn connect_session(
 
 async fn emit_verification_failure(
     spool: &SharedSpool,
-    notify: &mpsc::UnboundedSender<()>,
+    notify: &mpsc::UnboundedSender<RunnerSignal>,
     worker_id: Uuid,
     task_id: TaskId,
     attempt_id: AttemptId,
@@ -323,7 +338,7 @@ async fn emit_verification_failure(
         data: serde_json::json!({"result":{"present_files":[],"checks":[],"git_diff_check_passed":false,"completed_at":Utc::now()}}),
     };
     spool.lock().await.append(event)?;
-    let _ = notify.send(());
+    let _ = notify.send(RunnerSignal::Outbox);
     Ok(())
 }
 

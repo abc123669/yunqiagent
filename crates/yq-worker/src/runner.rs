@@ -49,13 +49,29 @@ pub enum TaskControl {
     Steer(String),
 }
 
+/// runner → runtime 的侧信道信号。
+///
+/// `Outbox` 只是「有新事件待 flush」；`Completed` 携带执行器的终态，
+/// runtime 收到后向 master 发 `WorkerMessage::TaskCompleted` 并释放执行槽位。
+#[derive(Debug, Clone)]
+pub enum RunnerSignal {
+    Outbox,
+    Completed {
+        task_id: yq_distributed::TaskId,
+        attempt_id: AttemptId,
+        lease_epoch: u64,
+        exit_code: i32,
+        snapshot: Box<TaskSnapshot>,
+    },
+}
+
 pub async fn start_task(
     task: LeasedTask,
     worker_id: WorkerId,
     executor: ExecutorInfo,
     config: WorkerConfig,
     spool: SharedSpool,
-    notify: mpsc::UnboundedSender<()>,
+    notify: mpsc::UnboundedSender<RunnerSignal>,
 ) -> ActiveTask {
     let (control, control_rx) = mpsc::unbounded_channel();
     let task_id = task.request.task_id;
@@ -149,7 +165,7 @@ pub async fn verify_task(
     worker_id: WorkerId,
     executor_id: String,
     spool: SharedSpool,
-    notify: mpsc::UnboundedSender<()>,
+    notify: mpsc::UnboundedSender<RunnerSignal>,
 ) -> Result<()> {
     let result = run_verification(&workdir, &spec, &policy).await?;
     let event = TaskEvent {
@@ -166,7 +182,7 @@ pub async fn verify_task(
         data: json!({"result": result}),
     };
     append_event(&spool, event).await?;
-    let _ = notify.send(());
+    let _ = notify.send(RunnerSignal::Outbox);
     Ok(())
 }
 
@@ -350,7 +366,7 @@ pub(super) async fn run_codex(
     executor: ExecutorInfo,
     config: WorkerConfig,
     spool: SharedSpool,
-    notify: mpsc::UnboundedSender<()>,
+    notify: mpsc::UnboundedSender<RunnerSignal>,
     mut control: mpsc::UnboundedReceiver<TaskControl>,
     workdir_tx: tokio::sync::oneshot::Sender<Option<PathBuf>>,
 ) -> Result<()> {
@@ -517,7 +533,7 @@ pub(super) async fn run_codex(
                     let Ok(value) = serde_json::from_str::<Value>(&line) else { protocol_error=true; continue; };
                     if let Some(event) = codex_event(&value, worker_id, task_id, attempt_id, epoch, &mut session_id, &mut final_text) {
                         append_event(&spool, event).await?;
-                        let _ = notify.send(());
+                        let _ = notify.send(RunnerSignal::Outbox);
                     }
                 }
                 Some(_) => {}
@@ -583,10 +599,17 @@ pub(super) async fn run_codex(
             attempt_id,
             epoch,
             TaskEventKind::AgentProcessCompleted,
-            json!({"exit_code":exit_code,"error_class":error_class,"summary":summary,"diagnostic":diagnostic,"snapshot":snapshot,
+            json!({"exit_code":exit_code,"error_class":error_class,"summary":summary,"diagnostic":diagnostic,"snapshot":snapshot.clone(),
                 "provider_id":snapshot.provider_id}),
         )
         .await?;
+        let _ = notify.send(RunnerSignal::Completed {
+            task_id,
+            attempt_id,
+            lease_epoch: epoch,
+            exit_code,
+            snapshot: Box::new(snapshot),
+        });
     }
     Ok(())
 }
@@ -597,7 +620,7 @@ pub(super) async fn run_hermes(
     executor: ExecutorInfo,
     config: WorkerConfig,
     spool: SharedSpool,
-    notify: mpsc::UnboundedSender<()>,
+    notify: mpsc::UnboundedSender<RunnerSignal>,
     mut control: mpsc::UnboundedReceiver<TaskControl>,
     workdir_tx: tokio::sync::oneshot::Sender<Option<PathBuf>>,
 ) -> Result<()> {
@@ -851,10 +874,17 @@ pub(super) async fn run_hermes(
             attempt_id,
             epoch,
             TaskEventKind::AgentProcessCompleted,
-            json!({"exit_code":exit_code,"error_class":error_class,"summary":summary,"diagnostic":diagnostic,"snapshot":snapshot,
+            json!({"exit_code":exit_code,"error_class":error_class,"summary":summary,"diagnostic":diagnostic,"snapshot":snapshot.clone(),
                 "provider_id":snapshot.provider_id}),
         )
         .await?;
+        let _ = notify.send(RunnerSignal::Completed {
+            task_id,
+            attempt_id,
+            lease_epoch: epoch,
+            exit_code,
+            snapshot: Box::new(snapshot),
+        });
     }
     Ok(())
 }
@@ -865,7 +895,7 @@ pub(super) async fn run_claude(
     executor: ExecutorInfo,
     config: WorkerConfig,
     spool: SharedSpool,
-    notify: mpsc::UnboundedSender<()>,
+    notify: mpsc::UnboundedSender<RunnerSignal>,
     mut control: mpsc::UnboundedReceiver<TaskControl>,
     workdir_tx: tokio::sync::oneshot::Sender<Option<PathBuf>>,
 ) -> Result<()> {
@@ -1154,10 +1184,17 @@ pub(super) async fn run_claude(
             attempt_id,
             epoch,
             TaskEventKind::AgentProcessCompleted,
-            json!({"exit_code":exit_code,"error_class":error_class,"summary":summary,"diagnostic":diagnostic,"snapshot":snapshot,
+            json!({"exit_code":exit_code,"error_class":error_class,"summary":summary,"diagnostic":diagnostic,"snapshot":snapshot.clone(),
                 "provider_id":snapshot.provider_id}),
         )
         .await?;
+        let _ = notify.send(RunnerSignal::Completed {
+            task_id,
+            attempt_id,
+            lease_epoch: epoch,
+            exit_code,
+            snapshot: Box::new(snapshot),
+        });
     }
     Ok(())
 }
@@ -1434,7 +1471,7 @@ fn event(
 
 pub async fn emit_error_event(
     spool: &SharedSpool,
-    notify: &mpsc::UnboundedSender<()>,
+    notify: &mpsc::UnboundedSender<RunnerSignal>,
     worker_id: WorkerId,
     task_id: Uuid,
     attempt_id: AttemptId,
@@ -1458,7 +1495,7 @@ pub async fn emit_error_event(
 
 pub async fn emit_executor_error_event(
     spool: &SharedSpool,
-    notify: &mpsc::UnboundedSender<()>,
+    notify: &mpsc::UnboundedSender<RunnerSignal>,
     worker_id: WorkerId,
     task_id: Uuid,
     executor_id: &str,
@@ -1483,7 +1520,7 @@ pub async fn emit_executor_error_event(
 
 async fn emit_simple_event(
     spool: &SharedSpool,
-    notify: &mpsc::UnboundedSender<()>,
+    notify: &mpsc::UnboundedSender<RunnerSignal>,
     worker_id: WorkerId,
     task_id: Uuid,
     executor: &str,
@@ -1497,7 +1534,7 @@ async fn emit_simple_event(
         event(worker_id, task_id, executor, attempt_id, epoch, kind, data),
     )
     .await?;
-    let _ = notify.send(());
+    let _ = notify.send(RunnerSignal::Outbox);
     Ok(())
 }
 
