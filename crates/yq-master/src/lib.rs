@@ -2212,7 +2212,9 @@ async fn record_provider_failure_tx(
     config: ProviderCircuitBreakerConfig,
 ) -> Result<ProviderHealth, MasterError> {
     let Some(mut health) = load_provider_health_tx(tx, provider_id).await? else {
-        return Err(MasterError::InvalidTask("provider_id was not found".into()));
+        // 非关键记账：provider 不存在时跳过，绝不阻断任务失败流程。
+        tracing::warn!("provider {} not found; skipping failure record", provider_id);
+        return Ok(ProviderHealth::default());
     };
     record_provider_failure(&mut health, class, config, Utc::now());
     save_provider_health_tx(tx, provider_id, &health).await?;
@@ -2224,7 +2226,10 @@ async fn record_provider_success_tx(
     provider_id: &str,
 ) -> Result<ProviderHealth, MasterError> {
     let Some(mut health) = load_provider_health_tx(tx, provider_id).await? else {
-        return Err(MasterError::InvalidTask("provider_id was not found".into()));
+        // 非关键的 provider 健康记账：provider 不存在（如 hermes 任务被
+        // 挂了幽灵 provider_id）时跳过，绝不阻断任务收尾。
+        tracing::warn!("provider {} not found; skipping success record", provider_id);
+        return Ok(ProviderHealth::default());
     };
     record_provider_success(&mut health, Utc::now());
     save_provider_health_tx(tx, provider_id, &health).await?;
@@ -2260,7 +2265,7 @@ async fn load_verified_provider(
     let health_predicate = if probe {
         "(p.health_state='healthy' OR (p.health_state='circuit_open' \
          AND p.health_data->>'open_until' IS NOT NULL \
-         AND p.health_data->>'open_until'::timestamptz <= now() \
+         AND (p.health_data->>'open_until')::timestamptz <= now() \
          AND p.health_data->>'half_open_probe_used' = 'true'))"
     } else {
         "p.health_state='healthy'"
@@ -2407,7 +2412,7 @@ async fn load_best_verified_provider(
         "SELECT p.provider_id FROM provider_registry p JOIN provider_executor_compatibility c ON c.provider_id=p.provider_id \
          WHERE {base_filter} AND p.health_state='circuit_open' \
            AND p.health_data->>'open_until' IS NOT NULL \
-           AND p.health_data->>'open_until'::timestamptz <= now() \
+           AND (p.health_data->>'open_until')::timestamptz <= now() \
            AND COALESCE(p.health_data->>'half_open_probe_used','false') = 'false' \
          ORDER BY p.priority DESC,p.provider_id"
     );
