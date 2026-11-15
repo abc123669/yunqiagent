@@ -26,6 +26,16 @@ pub struct WorkerConfig {
     /// A remote task selects only a logical name, never an executable path.
     #[serde(default)]
     pub verification: VerificationPolicy,
+    /// Claude Code permission mode used when spawning the claude-code executor.
+    /// `default` denies every Write/Edit tool call in headless mode, so tasks
+    /// report success while no artifact is produced. `acceptEdits` lets the
+    /// agent write inside its isolated worktree without granting shell access.
+    #[serde(default = "default_claude_permission_mode")]
+    pub claude_permission_mode: String,
+}
+
+fn default_claude_permission_mode() -> String {
+    "acceptEdits".to_string()
 }
 
 /// Worker-local verification allowlist. Cargo is opt-in; the secure default

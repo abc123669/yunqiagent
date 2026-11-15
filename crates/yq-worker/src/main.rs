@@ -161,6 +161,7 @@ async fn main() -> Result<()> {
                 workspaces,
                 secret_sources: Vec::new(),
                 verification: config::VerificationPolicy::default(),
+                claude_permission_mode: "acceptEdits".to_string(),
             };
             config::WorkerConfig::write_new(&config_path, &worker)?;
             println!("Worker config created: {}", config_path.display());

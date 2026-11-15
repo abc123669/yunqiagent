@@ -985,7 +985,7 @@ pub(super) async fn run_claude(
         .arg("--max-turns")
         .arg("80")
         .arg("--permission-mode")
-        .arg("default");
+        .arg(config.claude_permission_mode.as_str());
     if let Some(model) = task.request.preferred_model.as_deref().or_else(|| {
         task.provider
             .as_ref()
@@ -2223,6 +2223,7 @@ mod tests {
             }],
             secret_sources: Vec::new(),
             verification: crate::config::VerificationPolicy::default(),
+            claude_permission_mode: "acceptEdits".to_string(),
         };
         let task = LeasedTask {
             request: TaskRequest {
