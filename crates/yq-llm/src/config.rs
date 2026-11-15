@@ -7,12 +7,16 @@
 //!   · `YQ_LLM_TEMPERATURE`（可选，默认 0.7）
 //!   · `YQ_LLM_MAX_TOKENS`（可选，默认 16384）
 //!   · `YQ_LLM_TIMEOUT_SECS`（可选，默认 120）
+//!   · `YQ_LLM_PROVIDER`（可选，用于用量归属；测试别名 `YUNQI_TEST_PROVIDER`）
+//!   · `YQ_LLM_CA_BUNDLE`（可选，PEM CA bundle；测试别名 `YUNQI_TEST_CA_BUNDLE`）
 
-use std::time::Duration;
+use std::{path::PathBuf, time::Duration};
 
 use serde::{Deserialize, Serialize};
 
 use crate::client::LlmError;
+
+pub const MAX_FALLBACKS: usize = 4;
 
 /// 降级链中的一档。
 ///
@@ -44,6 +48,9 @@ impl FallbackEntry {
 /// LLM 配置。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LlmConfig {
+    /// Provider 标识（不是密钥）；用于用量记录、日志关联和路由审计。
+    #[serde(default)]
+    pub provider_id: Option<String>,
     /// 接口根地址（含 `/v1`）
     pub base_url: String,
     /// API 密钥
@@ -56,6 +63,9 @@ pub struct LlmConfig {
     pub max_tokens: u32,
     /// 请求超时（秒）
     pub timeout_secs: u64,
+    /// Optional PEM CA bundle added to (not substituted for) trusted roots.
+    #[serde(default)]
+    pub ca_bundle: Option<PathBuf>,
     /// **降级链**：主模型失败时按序尝试
     #[serde(default)]
     pub fallback: Vec<FallbackEntry>,
@@ -64,6 +74,7 @@ pub struct LlmConfig {
 impl Default for LlmConfig {
     fn default() -> Self {
         Self {
+            provider_id: None,
             base_url: "http://127.0.0.1:3000/v1".to_string(),
             api_key: String::new(),
             model: "deepseek-chat".to_string(),
@@ -74,6 +85,7 @@ impl Default for LlmConfig {
             // 已实测网关对 16384 / 32768 均返回 HTTP 200，取 16384 兜底。
             max_tokens: 16384,
             timeout_secs: 120,
+            ca_bundle: None,
             fallback: Vec::new(),
         }
     }
@@ -132,6 +144,13 @@ impl LlmConfig {
                 cfg.model = v.trim().to_string();
             }
         }
+        if let Ok(v) =
+            std::env::var("YQ_LLM_PROVIDER").or_else(|_| std::env::var("YUNQI_TEST_PROVIDER"))
+        {
+            if !v.trim().is_empty() {
+                cfg.provider_id = Some(v.trim().to_string());
+            }
+        }
         if let Ok(v) = std::env::var("YQ_LLM_TEMPERATURE") {
             if let Ok(f) = v.trim().parse::<f32>() {
                 cfg.temperature = f;
@@ -145,6 +164,13 @@ impl LlmConfig {
         if let Ok(v) = std::env::var("YQ_LLM_TIMEOUT_SECS") {
             if let Ok(n) = v.trim().parse::<u64>() {
                 cfg.timeout_secs = n;
+            }
+        }
+        if let Ok(v) =
+            std::env::var("YQ_LLM_CA_BUNDLE").or_else(|_| std::env::var("YUNQI_TEST_CA_BUNDLE"))
+        {
+            if !v.trim().is_empty() {
+                cfg.ca_bundle = Some(PathBuf::from(v.trim()));
             }
         }
 
@@ -175,6 +201,7 @@ impl LlmConfig {
         if self.base_url.trim().is_empty() {
             return Err(LlmError::Config("base_url 为空".to_string()));
         }
+        validate_endpoint(&self.base_url)?;
         if self.api_key.trim().is_empty() {
             return Err(LlmError::Config(
                 "api_key 为空，请设置 YQ_LLM_API_KEY".to_string(),
@@ -183,6 +210,84 @@ impl LlmConfig {
         if self.model.trim().is_empty() {
             return Err(LlmError::Config("model 为空".to_string()));
         }
+        if self.timeout_secs == 0 || self.timeout_secs > 3_600 {
+            return Err(LlmError::Config(
+                "timeout_secs 必须在 1 到 3600 秒之间".to_string(),
+            ));
+        }
+        if self.max_tokens == 0 || !self.temperature.is_finite() {
+            return Err(LlmError::Config(
+                "max_tokens 必须大于 0，temperature 必须是有限数值".to_string(),
+            ));
+        }
+        if let Some(path) = &self.ca_bundle {
+            if !path.is_absolute() {
+                return Err(LlmError::Config(
+                    "ca_bundle 必须是绝对路径，避免依赖进程工作目录".to_string(),
+                ));
+            }
+            let metadata = std::fs::symlink_metadata(path)
+                .map_err(|error| LlmError::Config(format!("ca_bundle 不可读取: {error}")))?;
+            if !metadata.file_type().is_file() || metadata.len() > 4 * 1024 * 1024 {
+                return Err(LlmError::Config(
+                    "ca_bundle 必须是 4 MiB 以内的普通文件".to_string(),
+                ));
+            }
+        }
+        if self.fallback.len() > MAX_FALLBACKS {
+            return Err(LlmError::Config(format!(
+                "fallback 链最多允许 {MAX_FALLBACKS} 个候选"
+            )));
+        }
+        for (index, candidate) in self.fallback.iter().enumerate() {
+            if candidate.model.trim().is_empty() {
+                return Err(LlmError::Config(format!(
+                    "fallback 第 {} 档 model 不能为空",
+                    index + 1
+                )));
+            }
+            if let Some(base_url) = candidate
+                .base_url
+                .as_deref()
+                .filter(|value| !value.trim().is_empty())
+            {
+                validate_endpoint(base_url)?;
+            }
+            let effective_url = candidate
+                .base_url
+                .as_deref()
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or(&self.base_url);
+            let effective_key = candidate
+                .api_key
+                .as_deref()
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or(&self.api_key);
+            let duplicates_main = candidate.model == self.model
+                && effective_url == self.base_url
+                && effective_key == self.api_key;
+            let duplicates_prior = self.fallback[..index].iter().any(|previous| {
+                let previous_url = previous
+                    .base_url
+                    .as_deref()
+                    .filter(|value| !value.trim().is_empty())
+                    .unwrap_or(&self.base_url);
+                let previous_key = previous
+                    .api_key
+                    .as_deref()
+                    .filter(|value| !value.trim().is_empty())
+                    .unwrap_or(&self.api_key);
+                previous.model == candidate.model
+                    && previous_url == effective_url
+                    && previous_key == effective_key
+            });
+            if duplicates_main || duplicates_prior {
+                return Err(LlmError::Config(format!(
+                    "fallback 第 {} 档重复了已配置的模型与 endpoint",
+                    index + 1
+                )));
+            }
+        }
         Ok(())
     }
 
@@ -190,5 +295,45 @@ impl LlmConfig {
     pub fn completions_endpoint(&self) -> String {
         let base = self.base_url.trim_end_matches('/');
         format!("{}/chat/completions", base)
+    }
+}
+
+fn validate_endpoint(value: &str) -> Result<(), LlmError> {
+    let parsed = reqwest::Url::parse(value.trim())
+        .map_err(|_| LlmError::Config("base_url 格式无效".into()))?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.host().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(LlmError::Config(
+            "base_url 必须是无凭据、无 query/fragment 的 HTTP(S) endpoint".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ca_bundle_must_be_an_absolute_small_file() {
+        let mut cfg = LlmConfig {
+            api_key: "test".into(),
+            ..LlmConfig::default()
+        };
+        cfg.ca_bundle = Some(PathBuf::from("relative-ca.pem"));
+        assert!(cfg.validate().is_err());
+
+        cfg.ca_bundle = Some(PathBuf::from("/definitely/missing/ca.pem"));
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn default_configuration_does_not_enable_a_custom_ca() {
+        assert!(LlmConfig::default().ca_bundle.is_none());
     }
 }

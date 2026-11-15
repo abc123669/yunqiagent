@@ -1,0 +1,27 @@
+[package]
+name        = "yq-usage"
+description = "Usage Center 数据层：用量流水、配额快照、价格表与 codex/claude 配额采集"
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+authors.workspace      = true
+
+[dependencies]
+chrono     = { workspace = true }
+serde      = { workspace = true }
+serde_json = { workspace = true }
+sqlx       = { workspace = true }
+thiserror  = { workspace = true }
+tokio      = { workspace = true }
+tracing    = { workspace = true }
+
+# path 依赖：复用 yq-db 的连接池与迁移纪律（不另造池参数）。
+yq-db = { path = "../yq-db" }
+
+[dev-dependencies]
+# 真库集成测试（tests/db_real.rs，#[ignore] + YQ_TEST_DATABASE_URL）
+sqlx    = { workspace = true }
+tokio   = { workspace = true }
+chrono  = { workspace = true }
+yq-db   = { workspace = true }

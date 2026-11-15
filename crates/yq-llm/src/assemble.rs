@@ -202,7 +202,8 @@ mod tests {
                 .collect();
             let user = format!("第 {round} 轮提问 ts={}", round * 104729);
 
-            let assembled = build_chat_request(&prefix, &memories, &history, &user, &cfg, false, Vec::new());
+            let assembled =
+                build_chat_request(&prefix, &memories, &history, &user, &cfg, false, Vec::new());
 
             // 首个消息必须是固定区
             assert_eq!(assembled.request.messages[0].role, "system");

@@ -1,0 +1,1859 @@
+//! 本机任务调度与进程监督。
+//!
+//! 架构不变量（任务书）：`spawn_task` **立即返回** —— 提交路径只有
+//! 一次 INSERT + 一个 `tokio::spawn`，零网络零等待。执行协程：
+//!   queued → running →（事件循环写 hub_task_events，seq 递增）→ 终态。
+//!
+//! 重启接管：Hub 重启后扫 `hub_executions` 中 state ∈ {starting, running}
+//! 的行，按 pid 存活核验（Unix kill(0) / Windows tasklist）；核验失败标
+//! 'orphaned'，**绝不自动重放**（对照审计毒丸教训 —— 已起副作用的任务
+//! 重放是灾难源）。
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use serde_json::{Value, json};
+use tokio::sync::Mutex;
+use uuid::Uuid;
+
+use yq_distributed::executor::{
+    AgentExecutor, ExecutionId, ExecutionRequest, ExecutionState, ExecutorEvent,
+};
+
+use crate::adapters::codex::CodexAdapter;
+use crate::adapters::dsh::DshHeadlessAdapter;
+use crate::adapters::opencode::OpenCodeAdapter;
+use crate::routing::{NoopClassifier, RouteClassifier, RoutePolicy};
+use crate::store::{
+    EventRow, ExecutionRow, HubStore, NewExecution, NewTask, PgStore, StoreError, SubmitResult,
+    TaskStatus,
+};
+
+/// `hub_executions.state` 的字面量集合（TEXT 列不加 CHECK，见 008 注释）。
+pub mod states {
+    pub const STARTING: &str = "starting";
+    pub const RUNNING: &str = "running";
+    pub const SUCCEEDED: &str = "succeeded";
+    pub const FAILED: &str = "failed";
+    pub const CANCELLED: &str = "cancelled";
+    pub const TIMEOUT: &str = "timeout";
+    pub const ORPHANED: &str = "orphaned";
+    pub const RECOVERED_UNKNOWN: &str = "recovered_unknown";
+    pub const SETTLED: &str = "settled";
+    pub const UNKNOWN: &str = "unknown";
+    /// 接管扫描的“未完成”状态集。
+    pub const UNFINISHED: &[&str] = &[STARTING, RUNNING];
+    /// 路由「近期活跃」统计的并发口径 = 未完成 + 已落终态但协程尚未收尾的
+    /// 最近窗口行。**诚实说明**：`hub_executions` 每任务一行、终态行不删除，
+    /// 把终态计入活跃会让执行器永久「并发已满」（分数永远失真）。故
+    /// [`crate::routing`] 的并发快照只取 `UNFINISHED`；终态行仅参与
+    /// 成功率统计（见 [`ROUTING_HISTORY_STATES`]）。
+    pub const ROUTING_ACTIVE: &[&str] = &[STARTING, RUNNING];
+    /// 成功率统计窗口取的终态集合。
+    pub const ROUTING_HISTORY_STATES: &[&str] = &[SUCCEEDED, FAILED];
+}
+
+/// 在 [`AgentExecutor`] 之上补一个 Hub 需要的可选项：子进程 pid 查询
+/// （重启接管核验用；HTTP 型 adapter 默认 None）。
+#[async_trait]
+pub trait HubExecutor: AgentExecutor {
+    async fn pid_of(&self, _execution_id: ExecutionId) -> Option<u32> {
+        None
+    }
+}
+
+/// 提交任务入参（manager 视角；映射到 ExecutionRequest + hub_tasks 行）。
+#[derive(Debug, Clone)]
+pub struct SubmitRequest {
+    pub goal: String,
+    pub workspace: String,
+    pub executor: String,
+    pub model: Option<String>,
+    pub timeout_seconds: Option<u64>,
+    pub idempotency_key: Option<String>,
+    pub source: String,
+}
+
+impl SubmitRequest {
+    /// 组装协议层请求（复用 yq-distributed 类型，不另造）。
+    pub fn to_execution_request(&self, task_id: Uuid) -> ExecutionRequest {
+        ExecutionRequest {
+            task: yq_distributed::TaskRequest {
+                task_id,
+                idempotency_key: self
+                    .idempotency_key
+                    .clone()
+                    .unwrap_or_else(|| format!("hub-{task_id}")),
+                goal: self.goal.clone(),
+                depends_on: Vec::new(),
+                dependency_context: Vec::new(),
+                workspace_id: Some(self.workspace.clone()),
+                workdir: self.workspace.clone(),
+                preferred_executor: Some(self.executor.clone()),
+                preferred_provider: None,
+                preferred_model: self.model.clone(),
+                timeout_seconds: self.timeout_seconds,
+                verification: None,
+                resume_snapshot: None,
+                created_at: chrono::Utc::now(),
+            },
+            attempt_id: Uuid::new_v4(),
+            provider_id: None,
+            model_id: self.model.clone(),
+            resume_session_id: None,
+            approval_policy: yq_distributed::executor::ApprovalPolicy::Native,
+            environment_profile: None,
+        }
+    }
+}
+
+/// 便捷构造（lead 接线 / 测试用）。
+pub fn submit_request(goal: &str, workspace: &str, executor: &str) -> SubmitRequest {
+    SubmitRequest {
+        goal: goal.to_string(),
+        workspace: workspace.to_string(),
+        executor: executor.to_string(),
+        model: None,
+        timeout_seconds: None,
+        idempotency_key: None,
+        source: "hub".into(),
+    }
+}
+
+/// 自动选择的 `SubmitRequest.executor` 取值（与 [`crate::routing::is_auto_selection`]
+/// 的 `auto` 关键字一致）。**注意**：`hub_tasks.executor` 列 NOT NULL，落库
+/// 时写入的是路由**选中**的执行器名；路由失败则写 [`NO_EXECUTOR_MARKER`]。
+pub const AUTO_EXECUTOR: &str = "auto";
+
+/// 路由失败任务行 `hub_tasks.executor` 的诚实占位值（空串 = 没有执行器被指派，
+/// 配合 status=failed + error 文案 + payload.routing.mode=no_executor 供 UI 区分
+/// 「路由失败」与「执行失败」；`hub_tasks` 无 reason/score 列，迁移不可改）。
+pub const NO_EXECUTOR_MARKER: &str = "";
+
+/// 路由决策（manager 视角：选中计划 or 无可用执行器）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RouteDecision {
+    Selected(crate::routing::RoutePlan),
+    Rejected(crate::routing::NoExecutorAvailable),
+}
+
+/// 重启接管结果。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TakeoverReport {
+    /// 进程仍存活、Hub 无法重新附着 → recovered_unknown（P2 才做真附着）
+    pub recovered_unknown: Vec<Uuid>,
+    /// 进程已死 / 无法核验 → orphaned
+    pub orphaned: Vec<Uuid>,
+    /// 任务已终态但 execution 行未清理 → 直接清账
+    pub settled: Vec<Uuid>,
+}
+
+/// pid 存活核验抽象（便于注入 mock 测试接管路径）。
+pub trait ProcessLiveness: Send + Sync {
+    fn alive(&self, pid: u32) -> bool;
+}
+
+/// 默认实现：Unix 用信号 0 探活；Windows 用 tasklist 精确过滤。
+pub struct SystemLiveness;
+
+impl ProcessLiveness for SystemLiveness {
+    fn alive(&self, pid: u32) -> bool {
+        #[cfg(unix)]
+        {
+            // kill(pid, 0)：不发送信号，仅校验存在性与权限。
+            // EPERM（存在但无权限）也算存活。
+            unsafe extern "C" {
+                fn kill(pid: i32, sig: i32) -> i32;
+            }
+            unsafe {
+                kill(pid as i32, 0) == 0
+                    || std::io::Error::last_os_error().raw_os_error() == Some(1)
+            }
+        }
+        #[cfg(windows)]
+        {
+            windows_task_alive(pid)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = pid;
+            false // 未知平台无法核验：诚实判死，接管路径会标 orphaned
+        }
+    }
+}
+
+#[cfg(windows)]
+fn windows_task_alive(pid: u32) -> bool {
+    // tasklist CSV 精确匹配 PID 字段；解析失败保守判 false
+    //（宁可标 orphaned，也绝不自动重放）。
+    let output = match std::process::Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .output()
+    {
+        Ok(output) if output.status.success() => output,
+        _ => return false,
+    };
+    let text = String::from_utf8_lossy(&output.stdout);
+    if text.contains("INFO:") {
+        // "INFO: No tasks are running which match the specified criteria."
+        return false;
+    }
+    text.lines()
+        .any(|line| line.contains(&format!("\"{pid}\"")))
+}
+
+/// 可测的接管判定（纯函数）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TakeoverDecision {
+    /// 任务行已终态：execution 直接清账。
+    Settled,
+    /// 进程存活：标 recovered_unknown，不动进程、绝不重放。
+    RecoveredUnknown,
+    /// pid 缺失或进程已死：标 orphaned。
+    Orphaned,
+}
+
+pub fn decide_takeover(
+    execution: &ExecutionRow,
+    task_status: TaskStatus,
+    liveness: &dyn ProcessLiveness,
+) -> TakeoverDecision {
+    if task_status.is_terminal() {
+        return TakeoverDecision::Settled;
+    }
+    match execution.pid {
+        Some(pid) if pid > 0 && liveness.alive(pid as u32) => TakeoverDecision::RecoveredUnknown,
+        _ => TakeoverDecision::Orphaned,
+    }
+}
+
+/// 活跃执行登记（cancel 路径按 task 找到 adapter+execution）。
+#[derive(Debug, Clone)]
+struct ActiveRun {
+    execution_id: ExecutionId,
+    executor: String,
+}
+
+pub struct Manager {
+    store: Arc<dyn HubStore>,
+    codex: Arc<dyn HubExecutor>,
+    opencode: Arc<dyn HubExecutor>,
+    dsh: Arc<dyn HubExecutor>,
+    liveness: Arc<dyn ProcessLiveness>,
+    active: Arc<Mutex<HashMap<Uuid, ActiveRun>>>,
+    /// P2 智能路由：分类器接口（第一期默认 NoopClassifier = 纯规则层；
+    /// 第二期 LLM 分类器经 [`Manager::with_classifier`] 插入，签名不变）。
+    classifier: Arc<dyn RouteClassifier>,
+    /// 路由策略（权重/并发上限/窗口；默认值保守，可注入调参）。
+    policy: RoutePolicy,
+}
+
+impl Manager {
+    pub fn new(store: Arc<dyn HubStore>) -> Self {
+        Self {
+            store,
+            codex: Arc::new(CodexAdapter::new()),
+            opencode: Arc::new(OpenCodeAdapter::new(None)),
+            dsh: Arc::new(DshHeadlessAdapter::new()),
+            liveness: Arc::new(SystemLiveness),
+            active: Arc::new(Mutex::new(HashMap::new())),
+            classifier: Arc::new(NoopClassifier),
+            policy: RoutePolicy::default(),
+        }
+    }
+
+    /// 注入 adapter（测试用 fake executor；lead 也可换实现）。
+    pub fn with_adapters(
+        store: Arc<dyn HubStore>,
+        codex: Arc<dyn HubExecutor>,
+        opencode: Arc<dyn HubExecutor>,
+    ) -> Self {
+        Self {
+            store,
+            codex,
+            opencode,
+            dsh: Arc::new(DshHeadlessAdapter::new()),
+            liveness: Arc::new(SystemLiveness),
+            active: Arc::new(Mutex::new(HashMap::new())),
+            classifier: Arc::new(NoopClassifier),
+            policy: RoutePolicy::default(),
+        }
+    }
+
+    pub fn with_dsh_adapter(mut self, dsh: Arc<dyn HubExecutor>) -> Self {
+        self.dsh = dsh;
+        self
+    }
+
+    pub fn with_liveness(mut self, liveness: Arc<dyn ProcessLiveness>) -> Self {
+        self.liveness = liveness;
+        self
+    }
+
+    /// 第二期 LLM 分类器插入点（不改 [`crate::routing::route`] 签名）。
+    pub fn with_classifier(mut self, classifier: Arc<dyn RouteClassifier>) -> Self {
+        self.classifier = classifier;
+        self
+    }
+
+    /// 注入路由策略（并发上限/权重/窗口调参）。
+    pub fn with_policy(mut self, policy: RoutePolicy) -> Self {
+        self.policy = policy;
+        self
+    }
+
+    pub fn store(&self) -> &Arc<dyn HubStore> {
+        &self.store
+    }
+
+    /// **提交即返回**：INSERT（含幂等回查）+ tokio::spawn 执行协程。
+    /// 单测断言该路径 <100ms（零网络零等待的架构不变量）。
+    ///
+    /// P2 路由接线：`request.executor` 为空串 / `auto`（见
+    /// [`crate::routing::is_auto_selection`]）时，**路由决策在执行协程内做**
+    /// （提交路径保持只有一次 INSERT + spawn，读库快照不占提交延迟）：
+    ///   1. [`decide_executor`] 读 `hub_executors` / `hub_executions`
+    ///      / `hub_tasks` 构造候选快照 → [`crate::routing::route`]；
+    ///   2. 选中 → `set_task_routing` 把选中的执行器回填 `hub_tasks.executor`
+    ///      列（列存在，直接填；`hub_tasks` 无 reason/score 列 → 完整决策
+    ///      JSON 同步合并进 `payload.routing`，并在 `hub_task_events` 追加
+    ///      一条 `routed` 事件供 UI 展示中文理由）；
+    ///   3. 无可用执行器 → 任务列回填 [`NO_EXECUTOR_MARKER`]、payload 记
+    ///      `no_executor`、落 `no_executor` 事件并直接 Failed 终态——
+    ///      **绝不静默排队**。
+    ///
+    /// 显式指定执行器时沿用直发路径（尊重用户；不经读库核验在线性）。
+    /// 但如果本机 Hub 没有该执行器的专用 adapter，则显式失败，禁止错跑另一种 agent。
+    pub async fn spawn_task(&self, request: SubmitRequest) -> Result<Uuid, StoreError> {
+        let task_id = Uuid::new_v4();
+        let payload = json!({
+            "timeout_seconds": request.timeout_seconds,
+            "model": request.model,
+        });
+        let auto_route = crate::routing::is_auto_selection(&request.executor);
+        let new_task = NewTask {
+            id: task_id,
+            goal: request.goal.clone(),
+            workspace: request.workspace.clone(),
+            executor: request.executor.clone(),
+            model: request.model.clone(),
+            source: if request.source.is_empty() {
+                "hub".into()
+            } else {
+                request.source.clone()
+            },
+            payload,
+            idempotency_key: request.idempotency_key.clone(),
+        };
+        let submission = self.store.insert_task(&new_task).await?;
+        let task_id = match submission {
+            SubmitResult::Created(id) => id,
+            // 幂等命中：既有任务不再执行，直接返回其 id。
+            SubmitResult::Existing(id) => return Ok(id),
+        };
+        let store = Arc::clone(&self.store);
+        let codex = Arc::clone(&self.codex);
+        let opencode = Arc::clone(&self.opencode);
+        let dsh = Arc::clone(&self.dsh);
+        let classifier = Arc::clone(&self.classifier);
+        let policy = self.policy.clone();
+        let active = Arc::clone(&self.active);
+        tokio::spawn(async move {
+            // 协程内完成（自动）路由 → 构造协议请求 → 选 adapter → 监督执行。
+            let mut request = request;
+            if auto_route {
+                let decision = decide_executor(
+                    store.as_ref(),
+                    classifier.as_ref(),
+                    &policy,
+                    &request.goal,
+                    &request.workspace,
+                )
+                .await;
+                match decision {
+                    Ok(RouteDecision::Selected(plan)) => {
+                        let selected = plan.selected.clone();
+                        let data = crate::routing::plan_to_json(&plan);
+                        if let Err(error) = store
+                            .set_task_routing(task_id, &selected, data.clone())
+                            .await
+                        {
+                            tracing::warn!(
+                                "hub task {task_id} 路由回填失败（继续按选中执行）: {error}"
+                            );
+                        }
+                        let seq = store.last_event_seq(task_id).await.unwrap_or(0) + 1;
+                        store.append_event(task_id, seq, "routed", data).await.ok();
+                        request.executor = selected;
+                    }
+                    Ok(RouteDecision::Rejected(rejection)) => {
+                        // 落任务事件 + 终态，绝不静默排队。
+                        let message = rejection.message();
+                        let data = crate::routing::no_executor_to_json(&rejection);
+                        let _ = store
+                            .set_task_routing(task_id, NO_EXECUTOR_MARKER, data.clone())
+                            .await;
+                        let seq = store.last_event_seq(task_id).await.unwrap_or(0) + 1;
+                        store
+                            .append_event(task_id, seq, "no_executor", data)
+                            .await
+                            .ok();
+                        let _ = store
+                            .set_task_status(task_id, TaskStatus::Failed, None, Some(message))
+                            .await;
+                        return;
+                    }
+                    Err(error) => {
+                        // 读库失败：不猜执行器，如实落败。
+                        let message = format!("路由决策失败（读 hub_* 表出错）: {error}");
+                        let seq = store.last_event_seq(task_id).await.unwrap_or(0) + 1;
+                        store
+                            .append_event(
+                                task_id,
+                                seq,
+                                "routing_error",
+                                json!({"error": message.clone()}),
+                            )
+                            .await
+                            .ok();
+                        let _ = store
+                            .set_task_status(task_id, TaskStatus::Failed, None, Some(message))
+                            .await;
+                        return;
+                    }
+                }
+            }
+            let execution_request = request.to_execution_request(task_id);
+            let executor = request.executor.clone();
+            let Some(adapter) = adapter_for(&codex, &opencode, &dsh, &executor) else {
+                // Explicitly naming an executor is not permission to run a
+                // different binary. Claude/Hermes are currently Worker-only
+                // in this crate; never silently fall through to Codex.
+                let message = format!(
+                    "本机 Hub 尚未提供 {executor} 专用适配器；可用执行器：codex-cli、opencode、deepseek-harness"
+                );
+                let seq = store.last_event_seq(task_id).await.unwrap_or(0) + 1;
+                store
+                    .append_event(
+                        task_id,
+                        seq,
+                        "start_failed",
+                        json!({"executor": executor, "error": message.clone()}),
+                    )
+                    .await
+                    .ok();
+                let _ = store
+                    .set_task_status(task_id, TaskStatus::Failed, None, Some(message))
+                    .await;
+                return;
+            };
+            if let Err(error) =
+                run_task(store, adapter, active, task_id, executor, execution_request).await
+            {
+                tracing::warn!("hub task {task_id} 监督协程异常: {error}");
+            }
+        });
+        Ok(task_id)
+    }
+
+    fn adapter_for(&self, executor: &str) -> Option<Arc<dyn HubExecutor>> {
+        adapter_for(&self.codex, &self.opencode, &self.dsh, executor)
+    }
+
+    /// 取消：登记位存在 → adapter.cancel；queued 未起直接落状态。
+    pub async fn cancel_task(&self, task_id: Uuid) -> Result<bool, StoreError> {
+        // 先读取而不删除登记。只有 adapter 明确确认取消成功时才移除；
+        // 这样“本地断流但远端仍运行”的适配器不会把任务伪装成 cancelled。
+        let active = self.active.lock().await.get(&task_id).cloned();
+        let Some(run) = active else {
+            // 不在本机执行协程中：queued 可直接取消；终态幂等 false。
+            let status = self.store.task_status(task_id).await?;
+            return match status {
+                Some(TaskStatus::Queued) => {
+                    self.store
+                        .set_task_status(
+                            task_id,
+                            TaskStatus::Cancelled,
+                            None,
+                            Some("cancelled before start".into()),
+                        )
+                        .await?;
+                    Ok(true)
+                }
+                _ => Ok(false),
+            };
+        };
+        let Some(adapter) = self.adapter_for(&run.executor) else {
+            tracing::warn!(
+                "cannot cancel task {task_id}: no adapter for executor {}",
+                run.executor
+            );
+            return Ok(false);
+        };
+        if let Err(error) = adapter.cancel(run.execution_id).await {
+            // 保持 Running/active，监督协程继续核对真实状态；明确写事件，
+            // 供 UI 与人工恢复区分“取消失败”与“已取消”。
+            tracing::warn!("adapter cancel {task_id} failed: {error}");
+            let seq = self.store.last_event_seq(task_id).await? + 1;
+            self.store
+                .append_event(
+                    task_id,
+                    seq,
+                    "cancel_failed",
+                    json!({"error": crate::adapters::sanitize_diagnostic(&error.to_string())}),
+                )
+                .await?;
+            return Ok(false);
+        }
+        self.active.lock().await.remove(&task_id);
+        // 执行协程看到终态后也会尝试落 cancelled；这里的抢先写入是良性的
+        // （非法转移会被 store 状态机拒绝）。
+        let _ = self
+            .store
+            .set_task_status(
+                task_id,
+                TaskStatus::Cancelled,
+                None,
+                Some("cancelled by hub client".into()),
+            )
+            .await;
+        Ok(true)
+    }
+
+    /// seq 游标读事件（hub_task_events 真相源）。
+    pub async fn collect_events(
+        &self,
+        task_id: Uuid,
+        after: i64,
+        limit: usize,
+    ) -> Result<Vec<EventRow>, StoreError> {
+        self.store.events_after(task_id, after, limit).await
+    }
+
+    /// 重启接管：扫未完成 execution，按 pid 核验三分类处理。
+    /// 在 serve 启动时调用一次。绝不重放（毒丸教训）。
+    pub async fn take_over_running(&self) -> Result<TakeoverReport, StoreError> {
+        let mut report = TakeoverReport::default();
+        let rows = self
+            .store
+            .list_executions_in_states(states::UNFINISHED)
+            .await?;
+        for execution in rows {
+            let status = self
+                .store
+                .task_status(execution.task_id)
+                .await?
+                .unwrap_or(TaskStatus::Failed);
+            let decision = decide_takeover(&execution, status, self.liveness.as_ref());
+            let (state, note) = match decision {
+                TakeoverDecision::Settled => (
+                    states::SETTLED,
+                    "task already terminal at takeover".to_string(),
+                ),
+                TakeoverDecision::RecoveredUnknown => (
+                    states::RECOVERED_UNKNOWN,
+                    format!(
+                        "child pid {:?} still alive; no re-attach path yet (P2)",
+                        execution.pid
+                    ),
+                ),
+                TakeoverDecision::Orphaned => (
+                    states::ORPHANED,
+                    "process liveness check failed at takeover; never auto-replayed".to_string(),
+                ),
+            };
+            self.store
+                .update_execution(execution.id, state, None, None, None, Some(note), false)
+                .await?;
+            if decision != TakeoverDecision::Settled {
+                // 任务落败（诚实：Hub 无法确认进程结果就绝不标 succeeded）。
+                let _ = self
+                    .store
+                    .set_task_status(
+                        execution.task_id,
+                        TaskStatus::Failed,
+                        None,
+                        Some(format!("hub restart takeover: {state}")),
+                    )
+                    .await;
+            }
+            let seq = self.store.last_event_seq(execution.task_id).await? + 1;
+            self.store
+                .append_event(
+                    execution.task_id,
+                    seq,
+                    state,
+                    json!({"pid": execution.pid, "executor": execution.executor}),
+                )
+                .await?;
+            match decision {
+                TakeoverDecision::Settled => report.settled.push(execution.task_id),
+                TakeoverDecision::RecoveredUnknown => {
+                    report.recovered_unknown.push(execution.task_id)
+                }
+                TakeoverDecision::Orphaned => report.orphaned.push(execution.task_id),
+            }
+        }
+        Ok(report)
+    }
+}
+
+/// PostgreSQL 便捷组装（lead 接线用；连接复用 yq-db::connect）。
+pub fn pg_manager(pool: sqlx::PgPool) -> Manager {
+    Manager::new(Arc::new(PgStore::new(pool)))
+}
+
+/// adapter 选择（自由函数版，供 spawn_task 协程内使用，避免捕获 &self）。
+///
+/// 语义与 `Manager::adapter_for` 一致；**路由层已保证自动路径只会派到
+/// `adapter_supported` 白名单内**（codex-cli / opencode / deepseek-harness）；显式指定了
+/// 尚未接入本机 Hub 的执行器时返回 `None`，绝不静默改跑 Codex。
+fn adapter_for(
+    codex: &Arc<dyn HubExecutor>,
+    opencode: &Arc<dyn HubExecutor>,
+    dsh: &Arc<dyn HubExecutor>,
+    executor: &str,
+) -> Option<Arc<dyn HubExecutor>> {
+    match executor {
+        "codex-cli" => Some(Arc::clone(codex)),
+        "opencode" => Some(Arc::clone(opencode)),
+        "deepseek-harness" => Some(Arc::clone(dsh)),
+        _ => None,
+    }
+}
+
+/// 路由决策的读库编排（**唯一带 IO 的部分**；评分/排序全在
+/// [`crate::routing::route`] 纯函数里，读库结果只做快照构造）。
+///
+/// 读取（全部走保守窗口，SELECT 纯列，arm 教训）：
+///   · `hub_executors` → enabled / kind / capabilities；
+///   · `hub_executions` state ∈ {starting, running} → 活跃并发数（终态行
+///     不计入，见 [`states::ROUTING_ACTIVE`] 注释的诚实说明）；
+///   · `hub_executions` 最近 [`RoutePolicy::history_window`] 条 ∈ {succeeded,
+///     failed} → 成功率样本；**查不到即 None，成功率不参与评分（绝不伪造）**；
+///   · `hub_tasks` 最近 [`RoutePolicy::sticky_window`] 条 succeeded → 同类粘性。
+///
+/// 库读失败 → Err（调用方落 routing_error 事件，不猜执行器）。
+pub async fn decide_executor(
+    store: &dyn HubStore,
+    classifier: &dyn crate::routing::RouteClassifier,
+    policy: &crate::routing::RoutePolicy,
+    goal: &str,
+    workspace: &str,
+) -> Result<RouteDecision, StoreError> {
+    use crate::routing;
+
+    let executors = store.list_executors().await?;
+    let active = store
+        .list_executions_in_states(states::ROUTING_ACTIVE)
+        .await?;
+    let history = store
+        .list_recent_executions_in_states(states::ROUTING_HISTORY_STATES, policy.history_window)
+        .await?;
+    let succeeded_tasks = store
+        .list_recent_tasks_in_status(TaskStatus::Succeeded, policy.sticky_window)
+        .await?;
+
+    // 活跃并发（只数白名单外的行也照实数，评分只用候选行）。
+    let mut active_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for execution in &active {
+        *active_counts.entry(execution.executor.clone()).or_default() += 1;
+    }
+    let outcome_map = routing::build_outcome_map(&history);
+
+    let candidates: Vec<routing::ExecutorSnapshot> = executors
+        .iter()
+        .map(|row| routing::ExecutorSnapshot {
+            name: row.name.clone(),
+            kind: row.kind.clone(),
+            enabled: row.enabled,
+            capabilities: row.capabilities.clone(),
+            active_runs: active_counts.get(&row.name).copied().unwrap_or(0),
+            // 查不到历史 = None → 成功率不参与评分（绝不伪造 0 样本比率）。
+            outcomes: outcome_map.get(&row.name).copied(),
+        })
+        .collect();
+
+    let sticky = routing::build_sticky_records(&succeeded_tasks, classifier);
+    let request = routing::RouteRequest::new(goal, workspace)
+        .workspace_status(routing::workspace_status(workspace))
+        .sticky(sticky);
+    let outcome = routing::route(&request, &candidates, classifier, policy);
+    Ok(match outcome {
+        routing::RouteOutcome::Selected(plan) => RouteDecision::Selected(plan),
+        routing::RouteOutcome::NoExecutorAvailable(rejection) => {
+            // 注册表为空时补一句「离线候选为何不在表里」的诚实说明。
+            let mut rejection = rejection;
+            if candidates.is_empty() {
+                rejection.notes.push(
+                    "离线执行器不会被登记（registry::scan_executors 探测不到即不写入 hub_executors）"
+                        .to_string(),
+                );
+            }
+            RouteDecision::Rejected(rejection)
+        }
+    })
+}
+
+/// 执行协程主体。写库错误只告警不 panic（本机库抖动不许拖垮子进程）。
+async fn run_task(
+    store: Arc<dyn HubStore>,
+    adapter: Arc<dyn HubExecutor>,
+    active: Arc<Mutex<HashMap<Uuid, ActiveRun>>>,
+    task_id: Uuid,
+    executor: String,
+    request: ExecutionRequest,
+) -> Result<(), StoreError> {
+    // 超时上限必须在 request 被 move 进 adapter 前取走。
+    let ceiling = Duration::from_secs(
+        request
+            .task
+            .timeout_seconds
+            .unwrap_or(3600)
+            .clamp(1, 24 * 3600)
+            + 60,
+    );
+    let handle = match adapter.start(request).await {
+        Ok(handle) => handle,
+        Err(error) => {
+            let message = crate::adapters::sanitize_diagnostic(&error.to_string());
+            let seq = store.last_event_seq(task_id).await? + 1;
+            store
+                .append_event(
+                    task_id,
+                    seq,
+                    "start_failed",
+                    json!({"executor": executor, "error": message}),
+                )
+                .await
+                .ok();
+            let _ = store
+                .set_task_status(task_id, TaskStatus::Failed, None, Some(message))
+                .await;
+            return Ok(());
+        }
+    };
+    let execution_id = handle.execution_id;
+    active.lock().await.insert(
+        task_id,
+        ActiveRun {
+            execution_id,
+            executor: executor.clone(),
+        },
+    );
+
+    // queued → running（被 cancel_task 抢先则优雅退出，不留幽灵监督）。
+    if let Err(error) = store
+        .set_task_status(task_id, TaskStatus::Running, None, None)
+        .await
+    {
+        tracing::debug!("hub task {task_id} 未进入 running（{error}）");
+        let _ = adapter.cancel(execution_id).await;
+        active.lock().await.remove(&task_id);
+        return Ok(());
+    }
+
+    // hub_executions 监督行（pid 尽力回填：CLI adapter 有；HTTP 无）。
+    let execution_row_id = Uuid::new_v4();
+    let pid = adapter.pid_of(execution_id).await.map(|pid| pid as i32);
+    store
+        .insert_execution(&NewExecution {
+            id: execution_row_id,
+            task_id,
+            executor: executor.clone(),
+            state: states::RUNNING.into(),
+        })
+        .await?;
+    store
+        .update_execution(
+            execution_row_id,
+            states::RUNNING,
+            pid,
+            handle.external_session_id.clone(),
+            None,
+            None,
+            true,
+        )
+        .await
+        .ok();
+    let seq = store.last_event_seq(task_id).await? + 1;
+    store
+        .append_event(
+            task_id,
+            seq,
+            "started",
+            json!({"execution_id": execution_id.to_string(),
+                   "external_session_id": handle.external_session_id,
+                   "pid": pid}),
+        )
+        .await?;
+
+    // 事件循环：drain adapter-local 缓冲 → hub_task_events（seq 单调递增）。
+    let mut cursor: u64 = 0;
+    let mut durable_seq = store.last_event_seq(task_id).await?;
+    let poll = Duration::from_millis(50);
+    let started = Instant::now();
+    // 看门狗上限：adapter 泵自带 deadline kill；这里多给 60s 宽限防泵丢失。
+    let mut exit_code: Option<i32> = None;
+    loop {
+        let drained = adapter
+            .collect_events(execution_id, cursor, 256)
+            .await
+            .unwrap_or_default();
+        let mut terminal_event_seen = false;
+        for (seq, event) in drained {
+            cursor = cursor.max(seq);
+            durable_seq += 1;
+            let (kind, data) = event_to_row(&event);
+            if let Err(error) = store.append_event(task_id, durable_seq, &kind, data).await {
+                tracing::warn!("hub event 写库失败（继续跑）: {error}");
+            }
+            if let ExecutorEvent::Completed {
+                exit_code: code, ..
+            } = &event
+            {
+                exit_code = Some(*code);
+            }
+            if matches!(
+                event,
+                ExecutorEvent::Completed { .. } | ExecutorEvent::Failed { .. }
+            ) {
+                terminal_event_seen = true;
+                break;
+            }
+        }
+        if terminal_event_seen {
+            break;
+        }
+        // 快速感知启动即败/终态但无事件（fake adapter 或 HTTP 静默）。
+        if let Ok(status) = adapter.get_status(execution_id).await {
+            if matches!(
+                status.state,
+                ExecutionState::Completed | ExecutionState::Failed | ExecutionState::Cancelled
+            ) {
+                exit_code = status.exit_code;
+                break;
+            }
+        }
+        if started.elapsed() > ceiling {
+            // The watchdog owns the timeout boundary.  Ask the adapter to
+            // stop the underlying work before publishing the failure; this
+            // kills local children and lets adapters with only local cancel
+            // semantics make that limitation explicit.
+            if let Err(error) = adapter.cancel(execution_id).await {
+                tracing::warn!("hub watchdog cancel {task_id}: {error}");
+            }
+            durable_seq += 1;
+            store
+                .append_event(
+                    task_id,
+                    durable_seq,
+                    "watchdog_timeout",
+                    json!({"ceiling_seconds": ceiling.as_secs()}),
+                )
+                .await
+                .ok();
+            break;
+        }
+        tokio::time::sleep(poll).await;
+    }
+
+    // 终态判定：以 adapter 状态为准，绝不臆测成功。
+    let status = adapter.get_status(execution_id).await.ok();
+    let final_state = status
+        .as_ref()
+        .map(|status| status.state)
+        .unwrap_or(ExecutionState::Unknown);
+    let exit_code = exit_code.or(status.as_ref().and_then(|status| status.exit_code));
+    active.lock().await.remove(&task_id);
+
+    let (state_name, task_status) = match final_state {
+        ExecutionState::Completed => (states::SUCCEEDED, TaskStatus::Succeeded),
+        ExecutionState::Cancelled => (states::CANCELLED, TaskStatus::Cancelled),
+        ExecutionState::Failed => (states::FAILED, TaskStatus::Failed),
+        // 泵丢失/看门狗到点且 adapter 无终态：诚实判失败。
+        _ => (states::UNKNOWN, TaskStatus::Failed),
+    };
+    store
+        .update_execution(
+            execution_row_id,
+            state_name,
+            None,
+            status
+                .as_ref()
+                .and_then(|status| status.external_session_id.clone()),
+            exit_code,
+            None,
+            false,
+        )
+        .await
+        .ok();
+    let result = json!({
+        "exit_code": exit_code,
+        "execution_id": execution_id.to_string(),
+        "state": state_name,
+    });
+    let error_text = matches!(task_status, TaskStatus::Failed | TaskStatus::Cancelled)
+        .then(|| format!("executor {executor} ended in state {state_name} (exit {exit_code:?})"));
+    if store
+        .set_task_status(task_id, task_status, Some(result), error_text)
+        .await
+        .is_err()
+    {
+        // cancel_task 抢先落终态是合法竞争；其它非法转移记日志即可。
+        tracing::debug!("hub task {task_id} 终态竞争（可能已 cancel）: {task_status:?}");
+    }
+    durable_seq += 1;
+    store
+        .append_event(
+            task_id,
+            durable_seq,
+            "final",
+            json!({"state": state_name, "exit_code": exit_code}),
+        )
+        .await
+        .ok();
+    Ok(())
+}
+
+/// ExecutorEvent → (kind, data)：kind snake_case；data 用枚举 serde 形态。
+pub fn event_to_row(event: &ExecutorEvent) -> (String, Value) {
+    let data = serde_json::to_value(event).unwrap_or(Value::Null);
+    let kind = match event {
+        ExecutorEvent::TextDelta { .. } => "text_delta",
+        ExecutorEvent::Progress { .. } => "progress",
+        ExecutorEvent::ToolStarted { .. } => "tool_started",
+        ExecutorEvent::ToolCompleted { .. } => "tool_completed",
+        ExecutorEvent::ApprovalRequired { .. } => "approval_required",
+        ExecutorEvent::SessionIdentified { .. } => "session_identified",
+        ExecutorEvent::Failed { .. } => "failed",
+        ExecutorEvent::Completed { .. } => "completed",
+    };
+    (kind.to_string(), data)
+}
+
+/// 测试支撑（adapter 测试构造协议请求共用）。
+#[doc(hidden)]
+pub mod tests_support {
+    use super::*;
+
+    pub fn sample_request(tag: &str) -> ExecutionRequest {
+        let submit = SubmitRequest {
+            goal: format!("hub test {tag}"),
+            workspace: std::env::temp_dir().to_string_lossy().into_owned(),
+            executor: "codex-cli".into(),
+            model: None,
+            timeout_seconds: Some(5),
+            idempotency_key: Some(tag.into()),
+            source: "hub".into(),
+        };
+        submit.to_execution_request(Uuid::new_v4())
+    }
+
+    /// 假存活核验：给定存活 pid 集合。
+    pub struct FakeLiveness(pub Vec<u32>);
+    impl ProcessLiveness for FakeLiveness {
+        fn alive(&self, pid: u32) -> bool {
+            self.0.contains(&pid)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::InMemoryStore;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use yq_distributed::TaskSnapshot;
+    use yq_distributed::executor::{ExecutionHandle, ExecutionStatus, ExecutorError};
+
+    // ── fake adapter：in-memory 语义，无任何网络/进程 ──
+
+    #[derive(Debug)]
+    struct FakeInner {
+        events: Vec<(u64, ExecutorEvent)>,
+        state: ExecutionState,
+        exit_code: Option<i32>,
+    }
+
+    impl Default for FakeInner {
+        fn default() -> Self {
+            Self {
+                events: Vec::new(),
+                state: ExecutionState::Starting,
+                exit_code: None,
+            }
+        }
+    }
+
+    struct FakeExecutor {
+        inner: Mutex<FakeInner>,
+        scripted: Vec<ExecutorEvent>,
+        pid: u32,
+        start_counter: AtomicU32,
+    }
+
+    impl FakeExecutor {
+        fn new(events: Vec<ExecutorEvent>) -> Self {
+            Self {
+                inner: Mutex::new(FakeInner::default()),
+                scripted: events,
+                pid: 4242,
+                start_counter: AtomicU32::new(0),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl AgentExecutor for FakeExecutor {
+        async fn detect(&self) -> Result<Option<yq_distributed::ExecutorInfo>, ExecutorError> {
+            Ok(None)
+        }
+        async fn start(
+            &self,
+            _request: ExecutionRequest,
+        ) -> Result<ExecutionHandle, ExecutorError> {
+            self.start_counter.fetch_add(1, Ordering::SeqCst);
+            let mut inner = self.inner.lock().await;
+            inner.state = ExecutionState::Running;
+            for (index, event) in self.scripted.iter().enumerate() {
+                inner.events.push((index as u64 + 1, event.clone()));
+            }
+            // 事件脚本跑完即终（fake 语义：一次性给完）。
+            match self.scripted.last() {
+                Some(ExecutorEvent::Completed { exit_code, .. }) => {
+                    inner.exit_code = Some(*exit_code);
+                    inner.state = if *exit_code == 0 {
+                        ExecutionState::Completed
+                    } else {
+                        ExecutionState::Failed
+                    };
+                }
+                Some(ExecutorEvent::Failed { .. }) => inner.state = ExecutionState::Failed,
+                _ => {}
+            }
+            Ok(ExecutionHandle {
+                execution_id: Uuid::new_v4(),
+                executor_id: "fake".into(),
+                external_session_id: Some("fake-session".into()),
+                started_at: chrono::Utc::now(),
+            })
+        }
+        async fn get_status(
+            &self,
+            _execution_id: ExecutionId,
+        ) -> Result<ExecutionStatus, ExecutorError> {
+            let inner = self.inner.lock().await;
+            Ok(ExecutionStatus {
+                execution_id: Uuid::nil(),
+                state: inner.state,
+                external_session_id: Some("fake-session".into()),
+                exit_code: inner.exit_code,
+                last_output_at: Some(chrono::Utc::now()),
+            })
+        }
+        async fn cancel(&self, _execution_id: ExecutionId) -> Result<(), ExecutorError> {
+            self.inner.lock().await.state = ExecutionState::Cancelled;
+            Ok(())
+        }
+        async fn collect_events(
+            &self,
+            _execution_id: ExecutionId,
+            after: u64,
+            limit: usize,
+        ) -> Result<Vec<(u64, ExecutorEvent)>, ExecutorError> {
+            let inner = self.inner.lock().await;
+            Ok(inner
+                .events
+                .iter()
+                .filter(|(seq, _)| *seq > after)
+                .take(limit)
+                .cloned()
+                .collect())
+        }
+        async fn recover(
+            &self,
+            _request: ExecutionRequest,
+            _snapshot: TaskSnapshot,
+        ) -> Result<ExecutionHandle, ExecutorError> {
+            Err(ExecutorError::RecoveryUnsupported {
+                message: "fake".into(),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl HubExecutor for FakeExecutor {
+        async fn pid_of(&self, _execution_id: ExecutionId) -> Option<u32> {
+            Some(self.pid)
+        }
+    }
+
+    fn fake_manager(store: Arc<InMemoryStore>, events: Vec<ExecutorEvent>) -> Manager {
+        let fake = Arc::new(FakeExecutor::new(events));
+        Manager::with_adapters(store, fake.clone(), fake)
+            .with_liveness(Arc::new(tests_support::FakeLiveness(vec![4242])))
+    }
+
+    async fn wait_terminal(store: &Arc<InMemoryStore>, task_id: Uuid) -> TaskStatus {
+        for _ in 0..400 {
+            if let Some(status) = store.task_status(task_id).await.unwrap() {
+                if status.is_terminal() {
+                    return status;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("执行协程未收敛到终态");
+    }
+
+    // ── 提交即返回 + 状态流转（fake adapter，无网络无进程） ──
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn submit_returns_under_100ms_and_flows_to_succeeded() {
+        let store = Arc::new(InMemoryStore::new());
+        let manager = fake_manager(
+            store.clone(),
+            vec![
+                ExecutorEvent::SessionIdentified {
+                    session_id: "th_1".into(),
+                },
+                ExecutorEvent::ToolStarted {
+                    tool: "command_execution".into(),
+                    summary: String::new(),
+                },
+                ExecutorEvent::ToolCompleted {
+                    tool: "command_execution".into(),
+                    exit_code: Some(0),
+                    summary: "ok".into(),
+                },
+                ExecutorEvent::Completed {
+                    exit_code: 0,
+                    summary: "done".into(),
+                },
+            ],
+        );
+        let start = Instant::now();
+        let task_id = manager
+            .spawn_task(submit_request("add unit tests", "/tmp/ws", "codex-cli"))
+            .await
+            .unwrap();
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(100),
+            "提交路径必须 <100ms，实测 {elapsed:?}"
+        );
+        let status = wait_terminal(&store, task_id).await;
+        assert_eq!(status, TaskStatus::Succeeded);
+        // 事件 seq 连续且映射 snake_case kind
+        let events = store.events_after(task_id, 0, 100).await.unwrap();
+        let kinds: Vec<&str> = events.iter().map(|event| event.kind.as_str()).collect();
+        assert_eq!(kinds[0], "started");
+        assert!(kinds.contains(&"session_identified"));
+        assert!(kinds.contains(&"tool_started"));
+        assert!(kinds.contains(&"tool_completed"));
+        assert!(kinds.contains(&"completed"));
+        assert_eq!(kinds.last().copied(), Some("final"));
+        for window in events.windows(2) {
+            assert_eq!(window[1].seq, window[0].seq + 1, "seq 必须连续递增");
+        }
+        // hub_executions 监督行终态 + pid 回填
+        let executions = store
+            .list_executions_in_states(&[states::SUCCEEDED])
+            .await
+            .unwrap();
+        assert_eq!(executions.len(), 1);
+        assert_eq!(executions[0].pid, Some(4242));
+        assert_eq!(
+            executions[0].external_session_id.as_deref(),
+            Some("fake-session")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn failed_event_script_flows_to_failed() {
+        let store = Arc::new(InMemoryStore::new());
+        let manager = fake_manager(
+            store.clone(),
+            vec![ExecutorEvent::Failed {
+                class: "model_or_tool_error".into(),
+                message: "boom".into(),
+            }],
+        );
+        let task_id = manager
+            .spawn_task(submit_request("g", "/tmp", "codex-cli"))
+            .await
+            .unwrap();
+        assert_eq!(wait_terminal(&store, task_id).await, TaskStatus::Failed);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn explicit_worker_only_executor_is_rejected_without_codex_fallback() {
+        let store = Arc::new(InMemoryStore::new());
+        let fake = Arc::new(FakeExecutor::new(vec![ExecutorEvent::Completed {
+            exit_code: 0,
+            summary: "must not run".into(),
+        }]));
+        let manager = Manager::with_adapters(
+            store.clone() as Arc<dyn HubStore>,
+            fake.clone() as Arc<dyn HubExecutor>,
+            Arc::clone(&fake) as Arc<dyn HubExecutor>,
+        );
+        let task_id = manager
+            .spawn_task(SubmitRequest {
+                goal: "run with Claude locally".into(),
+                workspace: "/tmp".into(),
+                executor: "claude-code".into(),
+                model: None,
+                timeout_seconds: Some(5),
+                idempotency_key: None,
+                source: "test".into(),
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(wait_terminal(&store, task_id).await, TaskStatus::Failed);
+        assert_eq!(fake.start_counter.load(Ordering::SeqCst), 0);
+        let task = store.get_task(task_id).await.unwrap().unwrap();
+        assert!(task.error.unwrap_or_default().contains("尚未提供"));
+        let events = store.events_after(task_id, 0, 20).await.unwrap();
+        assert!(events.iter().any(|event| event.kind == "start_failed"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancel_running_task_kills_adapter() {
+        let store = Arc::new(InMemoryStore::new());
+        // 脚本只有 running 事件，永不自终 —— 只能靠 cancel。
+        let fake = Arc::new(FakeExecutor::new(vec![ExecutorEvent::Progress {
+            summary: "working".into(),
+        }]));
+        let manager = Manager::with_adapters(store.clone(), fake.clone(), fake.clone());
+        let task_id = manager
+            .spawn_task(submit_request("long job", "/tmp", "codex-cli"))
+            .await
+            .unwrap();
+        // 等进入 running（active 登记完成）
+        for _ in 0..400 {
+            if fake.start_counter.load(Ordering::SeqCst) > 0
+                && store.task_status(task_id).await.unwrap() == Some(TaskStatus::Running)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(manager.cancel_task(task_id).await.unwrap());
+        assert_eq!(
+            store.task_status(task_id).await.unwrap(),
+            Some(TaskStatus::Cancelled)
+        );
+        assert_eq!(
+            fake.inner.lock().await.state,
+            ExecutionState::Cancelled,
+            "adapter 必须收到 kill"
+        );
+    }
+
+    #[tokio::test]
+    async fn idempotent_submit_returns_existing_id_without_rerun() {
+        let store = Arc::new(InMemoryStore::new());
+        // 无库/无 fake：fake adapter 用空脚本（永不自终），只验提交侧去重。
+        let fake = Arc::new(FakeExecutor::new(vec![]));
+        let manager = Manager::with_adapters(store.clone(), fake.clone(), fake.clone());
+        let mut a = submit_request("goal", "/tmp", "codex-cli");
+        a.idempotency_key = Some("dup-key".into());
+        let first = manager.spawn_task(a.clone()).await.unwrap();
+        let second = manager.spawn_task(a).await.unwrap();
+        assert_eq!(first, second, "同 key 必须返回既有 task_id");
+        let rows = store
+            .list_tasks_in_status(TaskStatus::Queued)
+            .await
+            .unwrap()
+            .len()
+            + store
+                .list_tasks_in_status(TaskStatus::Running)
+                .await
+                .unwrap()
+                .len()
+            + store
+                .list_tasks_in_status(TaskStatus::Succeeded)
+                .await
+                .unwrap()
+                .len()
+            + store
+                .list_tasks_in_status(TaskStatus::Failed)
+                .await
+                .unwrap()
+                .len()
+            + store
+                .list_tasks_in_status(TaskStatus::Cancelled)
+                .await
+                .unwrap()
+                .len();
+        assert_eq!(rows, 1, "重复提交不得产生第二行");
+        // 等首次 start 落定后，再断言没有第二次 start（提交侧去重生效）。
+        for _ in 0..200 {
+            if fake.start_counter.load(Ordering::SeqCst) >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(
+            fake.start_counter.load(Ordering::SeqCst),
+            1,
+            "重复提交不得二次起执行"
+        );
+    }
+
+    // ── 重启接管判定 ──
+
+    fn execution(pid: Option<i32>) -> ExecutionRow {
+        ExecutionRow {
+            id: Uuid::new_v4(),
+            task_id: Uuid::new_v4(),
+            executor: "codex-cli".into(),
+            pid,
+            state: states::RUNNING.into(),
+            external_session_id: None,
+            started_at: chrono::Utc::now(),
+            last_output_at: None,
+            exit_code: None,
+            note: None,
+        }
+    }
+
+    #[test]
+    fn takeover_decisions_are_conservative() {
+        let alive = tests_support::FakeLiveness(vec![4242]);
+        assert_eq!(
+            decide_takeover(&execution(Some(4242)), TaskStatus::Running, &alive),
+            TakeoverDecision::RecoveredUnknown
+        );
+        assert_eq!(
+            decide_takeover(&execution(Some(9999)), TaskStatus::Running, &alive),
+            TakeoverDecision::Orphaned
+        );
+        assert_eq!(
+            decide_takeover(&execution(None), TaskStatus::Running, &alive),
+            TakeoverDecision::Orphaned
+        );
+        assert_eq!(
+            decide_takeover(&execution(Some(4242)), TaskStatus::Succeeded, &alive),
+            TakeoverDecision::Settled
+        );
+    }
+
+    #[tokio::test]
+    async fn take_over_running_marks_rows_without_replay() {
+        let store = Arc::new(InMemoryStore::new());
+        let manager = Manager::new(store.clone())
+            .with_liveness(Arc::new(tests_support::FakeLiveness(vec![7001])));
+        let mut task_ids = Vec::new();
+        for pid in [Some(7001_i32), Some(7002), None] {
+            let task = NewTask {
+                id: Uuid::new_v4(),
+                goal: "g".into(),
+                workspace: "/tmp".into(),
+                executor: "codex-cli".into(),
+                model: None,
+                source: "hub".into(),
+                payload: json!({}),
+                idempotency_key: None,
+            };
+            store.insert_task(&task).await.unwrap();
+            store
+                .set_task_status(task.id, TaskStatus::Running, None, None)
+                .await
+                .unwrap();
+            store
+                .insert_execution(&NewExecution {
+                    id: Uuid::new_v4(),
+                    task_id: task.id,
+                    executor: "codex-cli".into(),
+                    state: states::RUNNING.into(),
+                })
+                .await
+                .unwrap();
+            let rows = store
+                .list_executions_in_states(states::UNFINISHED)
+                .await
+                .unwrap();
+            let row = rows.iter().find(|row| row.task_id == task.id).unwrap();
+            store
+                .update_execution(row.id, states::RUNNING, pid, None, None, None, true)
+                .await
+                .unwrap();
+            task_ids.push(task.id);
+        }
+        let report = manager.take_over_running().await.unwrap();
+        assert_eq!(report.recovered_unknown, vec![task_ids[0]]);
+        // orphaned 顺序 = store 扫描顺序（InMemory 按 execution id 排序，
+        // 与任务顺序无关）→ 做集合断言，避免随机 UUID 排序引入的抖动。
+        let mut orphaned = report.orphaned.clone();
+        orphaned.sort();
+        let mut expected = vec![task_ids[1], task_ids[2]];
+        expected.sort();
+        assert_eq!(orphaned, expected);
+        assert_eq!(report.orphaned.len(), 2);
+        assert!(report.settled.is_empty());
+        // 接管后不得留 running 执行行
+        assert!(
+            store
+                .list_executions_in_states(states::UNFINISHED)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        // 活 pid 任务被诚实标 failed + recovered_unknown 事件（禁自动重放）。
+        let events = store.events_after(task_ids[0], 0, 50).await.unwrap();
+        assert!(events.iter().any(|event| event.kind == "recovered_unknown"));
+        assert_eq!(
+            store.task_status(task_ids[0]).await.unwrap(),
+            Some(TaskStatus::Failed)
+        );
+    }
+
+    // ── 事件行映射 / 参数纪律 ──
+
+    #[test]
+    fn event_to_row_uses_snake_kind() {
+        let (kind, data) = event_to_row(&ExecutorEvent::ToolStarted {
+            tool: "command_execution".into(),
+            summary: String::new(),
+        });
+        assert_eq!(kind, "tool_started");
+        assert_eq!(data["kind"], "tool_started");
+        assert_eq!(data["data"]["tool"], "command_execution");
+    }
+
+    #[test]
+    fn ceiling_clamps_like_runner() {
+        assert_eq!(0u64.clamp(1, 24 * 3600), 1);
+        assert_eq!(100_000u64.clamp(1, 24 * 3600), 86400);
+    }
+
+    #[tokio::test]
+    async fn cancel_queued_task_without_adapter_run() {
+        let store = Arc::new(InMemoryStore::new());
+        let manager = Manager::new(store.clone());
+        let task = NewTask {
+            id: Uuid::new_v4(),
+            goal: "never dispatched".into(),
+            workspace: "/tmp".into(),
+            executor: "codex-cli".into(),
+            model: None,
+            source: "hub".into(),
+            payload: json!({}),
+            idempotency_key: None,
+        };
+        store.insert_task(&task).await.unwrap();
+        assert!(manager.cancel_task(task.id).await.unwrap());
+        assert_eq!(
+            store.task_status(task.id).await.unwrap(),
+            Some(TaskStatus::Cancelled)
+        );
+        // 二次 cancel 幂等 false
+        assert!(!manager.cancel_task(task.id).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn unknown_task_cancel_is_false() {
+        let store = Arc::new(InMemoryStore::new());
+        let manager = Manager::new(store);
+        assert!(!manager.cancel_task(Uuid::new_v4()).await.unwrap());
+    }
+
+    #[test]
+    fn liveness_is_object_safe() {
+        struct ConstLiveness;
+        impl ProcessLiveness for ConstLiveness {
+            fn alive(&self, _pid: u32) -> bool {
+                false
+            }
+        }
+        let liveness: Arc<dyn ProcessLiveness> = Arc::new(ConstLiveness);
+        assert_eq!(
+            decide_takeover(&execution(Some(1)), TaskStatus::Running, liveness.as_ref()),
+            TakeoverDecision::Orphaned
+        );
+    }
+
+    // ── P2 路由接线（auto 选择 / 无可用执行器落事件而非静默排队） ──
+
+    /// 临时可存在的工作目录（workspace 硬过滤走真实 fs 语义）。
+    fn temp_workspace() -> String {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("yq-hub-route-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&path).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    async fn register_async(store: &Arc<InMemoryStore>, name: &str, kind: &str) {
+        store
+            .upsert_executor(&crate::store::ExecutorRow {
+                name: name.into(),
+                kind: kind.into(),
+                path: format!("/usr/bin/{name}"),
+                version: "test".into(),
+                enabled: true,
+                capabilities: crate::registry::capabilities_json(name),
+                updated_at: chrono::Utc::now(),
+            })
+            .await
+            .unwrap();
+    }
+
+    async fn wait_events(store: &Arc<InMemoryStore>, task_id: Uuid, kinds: &[&str]) {
+        for _ in 0..400 {
+            let events = store.events_after(task_id, 0, 100).await.unwrap();
+            if kinds
+                .iter()
+                .all(|kind| events.iter().any(|event| event.kind == *kind))
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("未在期限内等到事件 {kinds:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn auto_route_picks_registered_executor_and_records_reasons() {
+        let store = Arc::new(InMemoryStore::new());
+        // 只登记 codex-cli：auto 必须落在它身上（opencode 离线 = 不在表里）。
+        register_async(&store, "codex-cli", "cli").await;
+        let fake = Arc::new(FakeExecutor::new(vec![ExecutorEvent::Completed {
+            exit_code: 0,
+            summary: "done".into(),
+        }]));
+        let manager =
+            Manager::with_adapters(store.clone() as Arc<dyn HubStore>, fake.clone(), fake);
+        let workspace = temp_workspace();
+        let task_id = manager
+            .spawn_task(SubmitRequest {
+                goal: "实现登录接口的重试逻辑".into(),
+                workspace: workspace.clone(),
+                executor: AUTO_EXECUTOR.into(),
+                model: None,
+                timeout_seconds: Some(30),
+                idempotency_key: None,
+                source: "hub".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(wait_terminal(&store, task_id).await, TaskStatus::Succeeded);
+        // 列回填：hub_tasks.executor = 选中执行器（不是字面量 auto）。
+        let task = store.get_task(task_id).await.unwrap().unwrap();
+        assert_eq!(task.executor, "codex-cli", "路由结果必须写进 executor 列");
+        // payload.routing：中文理由 + 类别标签（UI 直接读）。
+        let routing = &task.payload["routing"];
+        assert_eq!(routing["mode"], "scored");
+        assert_eq!(routing["selected"], "codex-cli");
+        assert_eq!(routing["category"], "code");
+        let reasons = routing["ranked"][0]["reasons"].as_array().unwrap().clone();
+        let joined = reasons
+            .iter()
+            .map(|value| value.as_str().unwrap_or_default().to_string())
+            .collect::<Vec<_>>()
+            .join(" / ");
+        assert!(joined.contains("能力匹配"), "{joined}");
+        assert!(joined.contains("空闲"), "{joined}");
+        assert!(joined.contains("不参与评分"), "{joined}");
+        assert!(
+            routing["summary"]
+                .as_str()
+                .unwrap()
+                .contains("规则路由选中")
+        );
+        // routed 事件（进事件流）。
+        let events = store.events_after(task_id, 0, 100).await.unwrap();
+        let routed = events
+            .iter()
+            .find(|event| event.kind == "routed")
+            .expect("必须有 routed 事件");
+        assert_eq!(routed.seq, 1, "routed 必须是最早一条事件（先于 started）");
+        assert_eq!(routed.data["selected"], "codex-cli");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn auto_route_without_any_available_executor_fails_visibly() {
+        let store = Arc::new(InMemoryStore::new());
+        // 登记表里只有被禁用的 + 无 adapter 的：没有任何可用执行器。
+        store
+            .upsert_executor(&crate::store::ExecutorRow {
+                name: "codex-cli".into(),
+                kind: "cli".into(),
+                path: "/usr/bin/codex".into(),
+                version: "test".into(),
+                enabled: false,
+                capabilities: crate::registry::capabilities_json("codex-cli"),
+                updated_at: chrono::Utc::now(),
+            })
+            .await
+            .unwrap();
+        register_async(&store, "hermes", "cli").await;
+        let fake = Arc::new(FakeExecutor::new(vec![ExecutorEvent::Completed {
+            exit_code: 0,
+            summary: "should never run".into(),
+        }]));
+        let manager = Manager::with_adapters(
+            store.clone() as Arc<dyn HubStore>,
+            fake.clone() as Arc<dyn HubExecutor>,
+            Arc::clone(&fake) as Arc<dyn HubExecutor>,
+        );
+        let task_id = manager
+            .spawn_task(SubmitRequest {
+                goal: "实现功能".into(),
+                workspace: temp_workspace(),
+                executor: AUTO_EXECUTOR.into(),
+                model: None,
+                timeout_seconds: None,
+                idempotency_key: None,
+                source: "hub".into(),
+            })
+            .await
+            .unwrap();
+        // 绝不静默排队：直接 Failed + no_executor 事件 + 中文原因。
+        assert_eq!(wait_terminal(&store, task_id).await, TaskStatus::Failed);
+        assert_eq!(
+            fake.start_counter.load(Ordering::SeqCst),
+            0,
+            "无可用执行器时不得派任何进程"
+        );
+        wait_events(&store, task_id, &["no_executor"]).await;
+        let task = store.get_task(task_id).await.unwrap().unwrap();
+        assert_eq!(
+            task.executor, NO_EXECUTOR_MARKER,
+            "路由失败 executor 列留空占位"
+        );
+        let error = task.error.clone().unwrap_or_default();
+        assert!(error.contains("无可用执行器"), "{error}");
+        assert!(error.contains("已禁用"), "{error}");
+        assert!(error.contains("专用适配器"), "{error}");
+        assert_eq!(task.payload["routing"]["mode"], "no_executor");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn auto_route_with_empty_registry_reports_scan_hint() {
+        let store = Arc::new(InMemoryStore::new());
+        let fake = Arc::new(FakeExecutor::new(vec![]));
+        let manager =
+            Manager::with_adapters(store.clone() as Arc<dyn HubStore>, fake.clone(), fake);
+        let task_id = manager
+            .spawn_task(SubmitRequest {
+                goal: "随便做点什么".into(),
+                workspace: temp_workspace(),
+                executor: String::new(), // 空串同样视为自动选择
+                model: None,
+                timeout_seconds: None,
+                idempotency_key: None,
+                source: "hub".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(wait_terminal(&store, task_id).await, TaskStatus::Failed);
+        wait_events(&store, task_id, &["no_executor"]).await;
+        let task = store.get_task(task_id).await.unwrap().unwrap();
+        let error = task.error.clone().unwrap_or_default();
+        assert!(error.contains("hub scan"), "{error}");
+        assert!(error.contains("离线执行器不会被登记"), "{error}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn auto_route_missing_workspace_blocks_before_dispatch() {
+        let store = Arc::new(InMemoryStore::new());
+        register_async(&store, "codex-cli", "cli").await;
+        let fake = Arc::new(FakeExecutor::new(vec![ExecutorEvent::Completed {
+            exit_code: 0,
+            summary: "x".into(),
+        }]));
+        let manager = Manager::with_adapters(
+            store.clone() as Arc<dyn HubStore>,
+            fake.clone() as Arc<dyn HubExecutor>,
+            Arc::clone(&fake) as Arc<dyn HubExecutor>,
+        );
+        let task_id = manager
+            .spawn_task(SubmitRequest {
+                goal: "实现功能".into(),
+                workspace: "/definitely/not/exist/yq-hub-route".into(),
+                executor: AUTO_EXECUTOR.into(),
+                model: None,
+                timeout_seconds: None,
+                idempotency_key: None,
+                source: "hub".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(wait_terminal(&store, task_id).await, TaskStatus::Failed);
+        assert_eq!(
+            fake.start_counter.load(Ordering::SeqCst),
+            0,
+            "目录非法不得起进程"
+        );
+        wait_events(&store, task_id, &["no_executor"]).await;
+        let task = store.get_task(task_id).await.unwrap().unwrap();
+        assert!(
+            task.error
+                .clone()
+                .unwrap_or_default()
+                .contains("工作目录不受信或不存在"),
+            "{}",
+            task.error.unwrap_or_default()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn auto_route_respects_concurrency_limit() {
+        let store = Arc::new(InMemoryStore::new());
+        register_async(&store, "codex-cli", "cli").await;
+        register_async(&store, "opencode", "http").await;
+        // codex-cli 已有 1 条活跃 execution（默认 cli 上限 1）→ 应派 opencode。
+        let running = NewTask {
+            id: Uuid::new_v4(),
+            goal: "occupant".into(),
+            workspace: "/tmp".into(),
+            executor: "codex-cli".into(),
+            model: None,
+            source: "hub".into(),
+            payload: json!({}),
+            idempotency_key: Some("occupant".into()),
+        };
+        store.insert_task(&running).await.unwrap();
+        store
+            .insert_execution(&NewExecution {
+                id: Uuid::new_v4(),
+                task_id: running.id,
+                executor: "codex-cli".into(),
+                state: states::RUNNING.into(),
+            })
+            .await
+            .unwrap();
+        let fake = Arc::new(FakeExecutor::new(vec![ExecutorEvent::Completed {
+            exit_code: 0,
+            summary: "done".into(),
+        }]));
+        let manager =
+            Manager::with_adapters(store.clone() as Arc<dyn HubStore>, fake.clone(), fake);
+        let task_id = manager
+            .spawn_task(SubmitRequest {
+                goal: "实现功能".into(),
+                workspace: temp_workspace(),
+                executor: AUTO_EXECUTOR.into(),
+                model: None,
+                timeout_seconds: None,
+                idempotency_key: None,
+                source: "hub".into(),
+            })
+            .await
+            .unwrap();
+        wait_events(&store, task_id, &["routed"]).await;
+        let task = store.get_task(task_id).await.unwrap().unwrap();
+        assert_eq!(task.executor, "opencode", "并发满的 codex 应被排除");
+        let excluded = task.payload["routing"]["excluded"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert!(
+            excluded.iter().any(|item| {
+                item["executor"] == "codex-cli"
+                    && item["reason"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .contains("并发已满")
+            }),
+            "{excluded:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn decide_executor_is_pure_orchestration_over_store_snapshots() {
+        let store = Arc::new(InMemoryStore::new());
+        register_async(&store, "codex-cli", "cli").await;
+        register_async(&store, "opencode", "http").await;
+        // 成功率来源：hub_executions 终态行（有历史才参与评分，绝不伪造）。
+        for index in 0..3 {
+            let task = NewTask {
+                id: Uuid::new_v4(),
+                goal: "docs task".into(),
+                workspace: "/tmp".into(),
+                executor: "opencode".into(),
+                model: None,
+                source: "hub".into(),
+                payload: json!({}),
+                idempotency_key: Some(format!("hist-{index}")),
+            };
+            store.insert_task(&task).await.unwrap();
+            store
+                .set_task_status(task.id, TaskStatus::Running, None, None)
+                .await
+                .unwrap();
+            let execution = NewExecution {
+                id: Uuid::new_v4(),
+                task_id: task.id,
+                executor: "opencode".into(),
+                state: states::RUNNING.into(),
+            };
+            store.insert_execution(&execution).await.unwrap();
+            store
+                .update_execution(
+                    execution.id,
+                    states::SUCCEEDED,
+                    None,
+                    None,
+                    Some(0),
+                    None,
+                    false,
+                )
+                .await
+                .unwrap();
+            store
+                .set_task_status(task.id, TaskStatus::Succeeded, None, None)
+                .await
+                .unwrap();
+        }
+        let policy = RoutePolicy::default();
+        let decision = decide_executor(
+            store.as_ref(),
+            &crate::routing::NoopClassifier,
+            &policy,
+            "写一份说明文档",
+            &temp_workspace(),
+        )
+        .await
+        .unwrap();
+        let RouteDecision::Selected(plan) = decision else {
+            panic!("两个候选都可用时应选中");
+        };
+        // docs 类只需 non_interactive：两者都命中 → 打平后由成功率（3/3 成功）
+        // 把 opencode 抬到第一，且理由里写明成功率来源。
+        assert_eq!(plan.selected, "opencode");
+        let reasons = &plan.ranked[0].reasons;
+        assert!(
+            reasons
+                .iter()
+                .any(|reason| reason.contains("近期成功率 100%")),
+            "{reasons:?}"
+        );
+        // 粘性：近期同类（docs）成功跑过 opencode → 也应加分。
+        assert!(
+            reasons.iter().any(|reason| reason.contains("近期同类任务")),
+            "{reasons:?}"
+        );
+    }
+
+    #[test]
+    fn auto_executor_keyword_is_the_single_source_of_truth() {
+        assert!(crate::routing::is_auto_selection(AUTO_EXECUTOR));
+        assert!(!crate::routing::is_auto_selection("codex-cli"));
+        assert!(NO_EXECUTOR_MARKER.is_empty());
+        // cli 并发口径只数未完成态（终态行不得让分数永久失真）。
+        assert_eq!(states::ROUTING_ACTIVE, states::UNFINISHED);
+        assert!(!states::ROUTING_HISTORY_STATES.contains(&"orphaned"));
+        assert!(!states::ROUTING_HISTORY_STATES.contains(&"cancelled"));
+    }
+}

@@ -35,3 +35,9 @@ yq-onebot          = { workspace = true }
 yq-qq              = { workspace = true }
 yq-qqofficial      = { workspace = true }
 yq-heartbeat       = { workspace = true }
+yq-master          = { workspace = true }
+yq-distributed     = { workspace = true }
+yq-hub             = { workspace = true }
+yq-life            = { path = "../yq-life" }
+yq-usage           = { path = "../yq-usage" }
+zeroize            = "1"

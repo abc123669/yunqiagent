@@ -102,10 +102,7 @@ impl ChatMessage {
     }
 
     /// 构造带原生 tool_calls 的 assistant 消息（多轮对话回传模型自身调用时用）。
-    pub fn assistant_with_calls(
-        content: impl Into<String>,
-        tool_calls: Vec<ChatToolCall>,
-    ) -> Self {
+    pub fn assistant_with_calls(content: impl Into<String>, tool_calls: Vec<ChatToolCall>) -> Self {
         Self {
             role: "assistant".to_string(),
             content: content.into(),
@@ -388,9 +385,7 @@ impl ChatResponse {
         }
         self.first_tool_calls()
             .iter()
-            .filter(|c| {
-                serde_json::from_str::<serde_json::Value>(&c.function.arguments).is_err()
-            })
+            .filter(|c| serde_json::from_str::<serde_json::Value>(&c.function.arguments).is_err())
             .map(|c| c.id.clone())
             .collect()
     }
@@ -402,6 +397,8 @@ pub struct StreamEvent {
     /// 响应 ID
     #[serde(default)]
     pub id: String,
+    #[serde(default)]
+    pub model: String,
     /// 增量结果
     #[serde(default)]
     pub choices: Vec<StreamChoice>,
@@ -436,6 +433,29 @@ pub struct Delta {
     /// 增量思维链（推理模型）
     #[serde(default)]
     pub reasoning_content: Option<String>,
+    /// Native tool arguments arrive incrementally, keyed by the call index.
+    #[serde(default)]
+    pub tool_calls: Vec<StreamToolCall>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StreamToolCall {
+    #[serde(default)]
+    pub index: u32,
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(rename = "type", default)]
+    pub call_type: Option<String>,
+    #[serde(default)]
+    pub function: Option<StreamFunctionCall>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StreamFunctionCall {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub arguments: Option<String>,
 }
 
 impl StreamEvent {
@@ -455,6 +475,15 @@ impl StreamEvent {
             .and_then(|d| d.reasoning_content.as_deref())
     }
 
+    /// 提取增量原生工具调用片段（按 `index` 分组，`arguments` 为增量片段）。
+    pub fn delta_tool_calls(&self) -> &[StreamToolCall] {
+        self.choices
+            .first()
+            .and_then(|c| c.delta.as_ref())
+            .map(|d| d.tool_calls.as_slice())
+            .unwrap_or(&[])
+    }
+
     /// 是否是最后一个有效 chunk（finish_reason 出现）。
     pub fn is_final(&self) -> bool {
         self.choices
@@ -471,4 +500,496 @@ pub struct TokenChunk {
     pub text: String,
     /// 是否最后一片
     pub is_final: bool,
+    /// Terminal error diagnostic. Failed streams must not resemble successful
+    /// empty completions to consumers.
+    pub error: Option<String>,
+    /// Semantic class for a terminal provider error; used to decide whether a
+    /// fallback is still safe before any text has been exposed.
+    pub error_class: Option<ProviderFailureClass>,
+    /// Provider-reported stream usage, normally present on the terminal event.
+    pub usage: Option<Usage>,
+    /// 原生流式工具调用。只在终止片上非空：provider 通过 `delta.tool_calls`
+    /// 增量下发的参数在此按 `index` 聚合完毕。空数组表示本轮没有工具调用。
+    pub tool_calls: Vec<ChatToolCall>,
+    /// **provider 报告的结束原因**（`stop` / `length` / `tool_calls` / `content_filter`…）。
+    ///
+    /// 2026-11-09 修正：此前流式路径把 `finish_reason` 整个丢掉了 ——
+    /// 终止片不带该信息，调用方只能按「有没有工具调用」硬编码 `stop`/`tool_calls`，
+    /// 于是 `finish_reason == "length"` 的截断在流式下**恒不可见**。
+    /// 2026-10-11 线上事故的流式复活版：被 max_tokens 腰斩的半截工具调用
+    /// 被误判成「格式错误」回灌重试提示，连撞 MAX_MALFORMED_ROUNDS。
+    ///
+    /// 只有终止片（`is_final == true`）可能非 `None`；provider 用 `[DONE]`
+    /// 收尾或未下发 finish 片段时保持 `None`（表示「不知道」，而非「没截断」）。
+    pub finish_reason: Option<String>,
+}
+
+/// 把流式 `delta.tool_calls` 增量聚合为完整调用。
+///
+/// OpenAI Chat Completions 的流式工具调用把一次调用拆成多个分片：
+/// 首个分片带 `id` / `function.name`，后续分片只补 `function.arguments` 的
+/// 片段。因此必须按 `index` 合并、拼接 `arguments`，否则工具调用会被静默丢弃。
+///
+/// 2026-11-09 修正：此前 `spawn_stream_reader` 完全不消费 `delta.tool_calls`，
+/// TUI（`streaming:true` + `Auto`）路径下原生工具调用被丢弃，Agent 空转。
+#[derive(Debug, Default, Clone)]
+pub struct ToolCallAccumulator {
+    order: Vec<u32>,
+    calls: std::collections::BTreeMap<u32, ChatToolCall>,
+}
+
+impl ToolCallAccumulator {
+    /// 合并一批增量片段。
+    pub fn push_delta(&mut self, deltas: &[StreamToolCall]) {
+        for delta in deltas {
+            let entry = self
+                .calls
+                .entry(delta.index)
+                .or_insert_with(|| ChatToolCall {
+                    id: String::new(),
+                    call_type: "function".to_string(),
+                    function: FunctionCallPayload {
+                        name: String::new(),
+                        arguments: String::new(),
+                    },
+                });
+            if entry.id.is_empty() {
+                if let Some(id) = &delta.id {
+                    if !id.is_empty() {
+                        entry.id = id.clone();
+                    }
+                }
+            }
+            if let Some(name) = delta
+                .function
+                .as_ref()
+                .and_then(|f| f.name.as_deref())
+                .filter(|name| !name.is_empty())
+            {
+                if entry.function.name.is_empty() {
+                    entry.function.name = name.to_string();
+                }
+            }
+            if let Some(args) = delta.function.as_ref().and_then(|f| f.arguments.as_deref()) {
+                if !args.is_empty() {
+                    entry.function.arguments.push_str(args);
+                }
+            }
+            if !self.order.contains(&delta.index) {
+                self.order.push(delta.index);
+            }
+        }
+    }
+
+    /// 是否已经累积到任何工具调用。
+    pub fn is_empty(&self) -> bool {
+        self.calls.is_empty()
+    }
+
+    /// 输出按 `index` 首次出现顺序排列的完整调用。
+    ///
+    /// ## 两项 2026-11-09 修正
+    ///
+    /// 1. **缺失 id 的兜底**。部分网关（尤其把文本协议包装成原生协议的中转站）
+    ///    全程不下发 `tool_calls[].id`。此前会静默产出 `id: ""`，
+    ///    下游 `role=tool` 结果消息按空 ID 配对 → 模型收到一堆配不上号的调用结果，
+    ///    整轮工具循环空转。这里补 `call_{index}` 占位并 `warn`，
+    ///    保证配对关系至少是**自洽**的（同 index 的请求与响应 ID 相同）。
+    /// 2. **同 index 被复用成多个调用时的拆分**。规范要求「新调用必带新 index」，
+    ///    但有的中转站在同一个 index 上连发两个完整对象，拼出来就是
+    ///    `{"a":1}{"b":2}` —— 非法 JSON，工具参数整个废掉。
+    ///    这类流**可以可靠识别**：整串不是合法 JSON，但按顶层花括号平衡扫描
+    ///    能切成 ≥2 个各自合法的 `{...}` 对象、且除空白外没有残余。
+    ///    命中即拆分（拆分出的后续调用同样补占位 ID，原 ID 留给第一段）。
+    ///    不命中（典型：`finish_reason=length` 的真截断半截 JSON）保持现状不拆，
+    ///    只 `warn` —— 截断该由上层按 `finish_reason == "length"` 处理，不是这里。
+    pub fn finish(self) -> Vec<ChatToolCall> {
+        let mut out = Vec::new();
+        for index in self.order {
+            let Some(mut call) = self.calls.get(&index).cloned() else {
+                continue;
+            };
+            if call.id.is_empty() {
+                let placeholder = placeholder_call_id(index);
+                tracing::warn!(
+                    "流式工具调用未携带 id（index={index}，函数 {}）；已补占位 id {placeholder}，\
+                     否则下游 role=tool 结果无法与该调用配对",
+                    call.function.name
+                );
+                call.id = placeholder;
+            }
+            let id = call.id.clone();
+            match split_merged_tool_arguments(&call.function.arguments) {
+                Split::Clean => out.push(call),
+                Split::Suspicious => {
+                    tracing::warn!(
+                        "流式工具调用 index={id}（函数 {}）的 arguments 不是合法 JSON；\
+                         若本轮 finish_reason=length，应按截断处理而非格式错误",
+                        call.function.name
+                    );
+                    out.push(call);
+                }
+                Split::Objects(parts) => {
+                    tracing::warn!(
+                        "流式工具调用 index={index}（函数 {}）在同一 index 上出现 {} 个顶层参数对象，\
+                         已按对象拆分为独立调用（该网关复用了 index，新调用未下发新 index）",
+                        call.function.name,
+                        parts.len()
+                    );
+                    for (offset, arguments) in parts.into_iter().enumerate() {
+                        out.push(ChatToolCall {
+                            id: if offset == 0 {
+                                id.clone()
+                            } else {
+                                format!("call_{index}_{offset}")
+                            },
+                            call_type: call.call_type.clone(),
+                            function: FunctionCallPayload {
+                                name: call.function.name.clone(),
+                                arguments,
+                            },
+                        });
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+/// 缺失 id 时的占位 ID：自洽、可预测、不会和 provider 真发的 id 撞车。
+fn placeholder_call_id(index: u32) -> String {
+    format!("call_{index}")
+}
+
+/// [`split_merged_tool_arguments`] 的判定结果。
+enum Split {
+    /// 合法 JSON（或空串），原样保留。
+    Clean,
+    /// 非法且切不出多个完整对象：多半是截断，只告警。
+    Suspicious,
+    /// 非法但可切成 ≥2 个各自合法的顶层 `{...}` 对象。
+    Objects(Vec<String>),
+}
+
+/// 判断 `arguments` 是否为「多个顶层对象被拼在一起」。
+///
+/// 只认 `{...}` 顶层对象（OpenAI 工具参数一律是对象）：按花括号深度扫描，
+/// 正确跳过字符串字面量与反斜杠转义，得到一串平衡的对象片段。
+/// 满足「片段数 ≥2」且「除空白外没有残余」才判定为可拆分 —— 残余存在
+/// 意味着更可能是截断或别的坏形态，宁可不动。
+fn split_merged_tool_arguments(arguments: &str) -> Split {
+    let trimmed = arguments.trim();
+    if trimmed.is_empty() || serde_json::from_str::<serde_json::Value>(trimmed).is_ok() {
+        return Split::Clean;
+    }
+    let bytes = trimmed.as_bytes();
+    // (起始, 结束(不含), 片段文本)
+    let mut parts: Vec<(usize, usize, String)> = Vec::new();
+    let mut start: Option<usize> = None;
+    let mut depth: i32 = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (position, byte) in bytes.iter().enumerate() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if *byte == b'\\' {
+                escaped = true;
+            } else if *byte == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'{' => {
+                if depth == 0 {
+                    start = Some(position);
+                }
+                depth += 1;
+            }
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    if let Some(begin) = start.take() {
+                        let candidate = &trimmed[begin..=position];
+                        if serde_json::from_str::<serde_json::Value>(candidate).is_err() {
+                            // 片段自身都不合法，谈不上拆分。
+                            return Split::Suspicious;
+                        }
+                        parts.push((begin, position + 1, candidate.to_string()));
+                    }
+                } else if depth < 0 {
+                    return Split::Suspicious;
+                }
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 || start.is_some() {
+        // 括号没闭合：截断，交给上层按 finish_reason=length 处理。
+        return Split::Suspicious;
+    }
+    if parts.len() < 2 {
+        return Split::Suspicious;
+    }
+    // 残余检查：片段之间与两端只能是空白，否则形态不可信（不拆）。
+    let mut cursor = 0usize;
+    for (begin, end, _) in &parts {
+        if !trimmed[cursor..*begin].chars().all(char::is_whitespace) {
+            return Split::Suspicious;
+        }
+        cursor = *end;
+    }
+    if !trimmed[cursor..].chars().all(char::is_whitespace) {
+        return Split::Suspicious;
+    }
+    Split::Objects(parts.into_iter().map(|(_, _, text)| text).collect())
+}
+
+#[cfg(test)]
+mod tool_call_accumulator_tests {
+    use super::*;
+
+    fn delta(
+        index: u32,
+        id: Option<&str>,
+        name: Option<&str>,
+        args: Option<&str>,
+    ) -> StreamToolCall {
+        StreamToolCall {
+            index,
+            id: id.map(str::to_string),
+            call_type: Some("function".to_string()),
+            function: Some(StreamFunctionCall {
+                name: name.map(str::to_string),
+                arguments: args.map(str::to_string),
+            }),
+        }
+    }
+
+    #[test]
+    fn aggregates_incremental_arguments_by_index() {
+        let mut acc = ToolCallAccumulator::default();
+        acc.push_delta(&[delta(0, Some("call_1"), Some("read"), Some(""))]);
+        acc.push_delta(&[delta(0, None, None, Some("{\"path\":"))]);
+        acc.push_delta(&[delta(0, None, None, Some("\"/tmp/x\"}"))]);
+        acc.push_delta(&[delta(
+            1,
+            Some("call_2"),
+            Some("bash"),
+            Some("{\"cmd\":\"ls\"}"),
+        )]);
+
+        let calls = acc.finish();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].id, "call_1");
+        assert_eq!(calls[0].function.name, "read");
+        assert_eq!(calls[0].function.arguments, "{\"path\":\"/tmp/x\"}");
+        assert_eq!(calls[1].id, "call_2");
+        assert_eq!(calls[1].function.arguments, "{\"cmd\":\"ls\"}");
+    }
+
+    #[test]
+    fn preserves_first_appearance_order_across_interleaved_indexes() {
+        let mut acc = ToolCallAccumulator::default();
+        acc.push_delta(&[delta(1, Some("b"), Some("bash"), Some("{}"))]);
+        acc.push_delta(&[delta(0, Some("a"), Some("read"), Some("{}"))]);
+        let calls = acc.finish();
+        assert_eq!(calls[0].id, "b");
+        assert_eq!(calls[1].id, "a");
+    }
+
+    #[test]
+    fn empty_accumulator_finishes_empty() {
+        let acc = ToolCallAccumulator::default();
+        assert!(acc.is_empty());
+        assert!(acc.finish().is_empty());
+    }
+
+    // ── 缺陷 5：缺失 id 的占位兜底 ─────────────────────────────
+
+    #[test]
+    fn missing_ids_get_non_empty_placeholders() {
+        // 有的网关全程不下发 tool_calls[].id → 此前静默产出 id:""，
+        // 下游 role=tool 结果消息无法配对，整轮工具循环空转。
+        let mut acc = ToolCallAccumulator::default();
+        acc.push_delta(&[delta(0, None, Some("read"), Some("{\"path\":\"/a\"}"))]);
+        acc.push_delta(&[delta(1, None, Some("bash"), Some("{\"cmd\":\"ls\"}"))]);
+
+        let calls = acc.finish();
+        assert_eq!(calls.len(), 2);
+        assert!(!calls[0].id.is_empty(), "占位 id 不能为空");
+        assert!(!calls[1].id.is_empty(), "占位 id 不能为空");
+        assert_eq!(calls[0].id, "call_0");
+        assert_eq!(calls[1].id, "call_1");
+        // 参数原样保留
+        assert_eq!(calls[0].function.arguments, "{\"path\":\"/a\"}");
+    }
+
+    #[test]
+    fn empty_string_id_also_gets_placeholder() {
+        // provider 下发 `"id":""` 与没下发等价。
+        let mut acc = ToolCallAccumulator::default();
+        acc.push_delta(&[delta(3, Some(""), Some("read"), Some("{}"))]);
+        let calls = acc.finish();
+        assert_eq!(calls[0].id, "call_3");
+    }
+
+    #[test]
+    fn provided_ids_are_never_replaced() {
+        let mut acc = ToolCallAccumulator::default();
+        acc.push_delta(&[delta(0, Some("call_real_9"), Some("read"), Some("{}"))]);
+        let calls = acc.finish();
+        assert_eq!(calls[0].id, "call_real_9");
+    }
+
+    // ── 缺陷 5：同 index 复用（多顶层对象拼接）的拆分 ──────────
+
+    #[test]
+    fn splits_two_objects_merged_under_one_index() {
+        let mut acc = ToolCallAccumulator::default();
+        acc.push_delta(&[delta(
+            0,
+            Some("call_x"),
+            Some("read"),
+            Some("{\"path\":\"/a\"}"),
+        )]);
+        // 同一 index 上第二个完整调用（网关没换新 index）
+        acc.push_delta(&[delta(0, None, None, Some("{\"path\":\"/b\"}"))]);
+
+        let calls = acc.finish();
+        assert_eq!(calls.len(), 2, "应拆成两个独立调用");
+        assert_eq!(calls[0].id, "call_x");
+        assert_eq!(calls[0].function.arguments, "{\"path\":\"/a\"}");
+        assert!(!calls[1].id.is_empty());
+        assert_eq!(calls[1].function.arguments, "{\"path\":\"/b\"}");
+        assert_eq!(calls[1].function.name, "read", "拆分保留函数名");
+        // 两段参数各自必须是合法 JSON
+        for call in &calls {
+            assert!(serde_json::from_str::<serde_json::Value>(&call.function.arguments).is_ok());
+        }
+    }
+
+    #[test]
+    fn does_not_split_truncated_arguments() {
+        // finish_reason=length 的真截断（括号没闭合）绝不能被拆成两个坏调用。
+        let mut acc = ToolCallAccumulator::default();
+        acc.push_delta(&[delta(0, Some("c"), Some("read"), Some("{\"path\":\"/a"))]);
+        let calls = acc.finish();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].function.arguments, "{\"path\":\"/a");
+    }
+
+    #[test]
+    fn does_not_split_object_with_braces_inside_strings() {
+        // 字符串里带 { } 的合法参数不得被误拆。
+        let mut acc = ToolCallAccumulator::default();
+        acc.push_delta(&[delta(
+            0,
+            Some("c"),
+            Some("write"),
+            Some("{\"content\":\"a{b}c{d}\",\"path\":\"/x\"}"),
+        )]);
+        let calls = acc.finish();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0].function.arguments,
+            "{\"content\":\"a{b}c{d}\",\"path\":\"/x\"}"
+        );
+    }
+
+    #[test]
+    fn does_not_split_nested_single_object() {
+        // 合法 JSON 一律 Clean（哪怕内部有很多对象）。
+        let json = "{\"a\":{\"b\":{\"c\":1}},\"d\":[{\"e\":2},{\"f\":3}]}";
+        let mut acc = ToolCallAccumulator::default();
+        acc.push_delta(&[delta(0, Some("c"), Some("x"), Some(json))]);
+        let calls = acc.finish();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].function.arguments, json);
+    }
+
+    #[test]
+    fn split_respects_escaped_quotes_inside_strings() {
+        // 第一个对象的字符串值里带转义引号 + 花括号：`{"p":"{\"}"}`。
+        // 扫描器若在字符串里认 `}` 或把转义引号当结束符，切出来的片段就不是合法 JSON。
+        let mut acc = ToolCallAccumulator::default();
+        acc.push_delta(&[delta(0, Some("c"), Some("read"), Some("{\"p\":\"\\\"}\"}"))]);
+        acc.push_delta(&[delta(0, None, None, Some("{\"q\":1}"))]);
+
+        let calls = acc.finish();
+        assert_eq!(calls.len(), 2, "两个完整对象应各成一调用");
+        assert_eq!(calls[0].function.arguments, "{\"p\":\"\\\"}\"}");
+        assert_eq!(calls[1].function.arguments, "{\"q\":1}");
+        for call in &calls {
+            assert!(serde_json::from_str::<serde_json::Value>(&call.function.arguments).is_ok());
+        }
+    }
+
+    #[test]
+    fn split_ids_are_unique() {
+        let mut acc = ToolCallAccumulator::default();
+        acc.push_delta(&[delta(0, None, Some("read"), Some("{\"a\":1}"))]);
+        acc.push_delta(&[delta(0, None, None, Some("{\"b\":2}"))]);
+        acc.push_delta(&[delta(0, None, None, Some("{\"c\":3}"))]);
+        let calls = acc.finish();
+        assert_eq!(calls.len(), 3);
+        let ids: std::collections::HashSet<&str> = calls.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids.len(), 3, "拆分出的 id 必须互不相同，否则配对会串号");
+        for call in &calls {
+            assert!(
+                serde_json::from_str::<serde_json::Value>(&call.function.arguments).is_ok(),
+                "{}",
+                call.function.arguments
+            );
+        }
+    }
+
+    #[test]
+    fn non_object_residue_is_left_alone() {
+        // 片段之间夹了非空白文本 → 形态不可信，宁可不拆。
+        assert!(matches!(
+            split_merged_tool_arguments("{\"a\":1}garbage{\"b\":2}"),
+            Split::Suspicious
+        ));
+        // 单个完整对象 + 尾巴垃圾（截断态）→ 不拆
+        assert!(matches!(
+            split_merged_tool_arguments("{\"a\":1}{\"b\":2"),
+            Split::Suspicious
+        ));
+        // 合法 JSON → Clean
+        assert!(matches!(
+            split_merged_tool_arguments("{\"a\":1}"),
+            Split::Clean
+        ));
+        // 空串 → Clean（provider 可能只发了名字没发参数）
+        assert!(matches!(split_merged_tool_arguments(""), Split::Clean));
+        // 空白分隔的两个对象 → 可拆
+        assert!(matches!(
+            split_merged_tool_arguments("{\"a\":1}  {\"b\":2}"),
+            Split::Objects(_)
+        ));
+    }
+}
+
+/// Normalized upstream failure classes shared by HTTP and SSE response paths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderFailureClass {
+    Authentication,
+    Permission,
+    Billing,
+    QuotaExhausted,
+    RateLimited,
+    Overloaded,
+    ServerFault,
+    NonTransientServerFault,
+    NetworkFailure,
+    ModelUnavailable,
+    ContextLength,
+    InvalidRequest,
+    SafetyRefusal,
+    MalformedResponse,
+    Unknown,
 }

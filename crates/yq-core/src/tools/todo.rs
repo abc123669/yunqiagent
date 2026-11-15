@@ -100,7 +100,9 @@ impl TodoTool {
         let raw_items = args
             .get("items")
             .and_then(|v| v.as_array())
-            .ok_or_else(|| ToolError::InvalidArguments("action=write 需要提供 items 数组".into()))?;
+            .ok_or_else(|| {
+                ToolError::InvalidArguments("action=write 需要提供 items 数组".into())
+            })?;
 
         if raw_items.is_empty() {
             return Err(ToolError::InvalidArguments(
@@ -147,7 +149,10 @@ impl TodoTool {
             items.push(TodoItem { text, status });
         }
 
-        let done = items.iter().filter(|t| t.status == TodoStatus::Done).count();
+        let done = items
+            .iter()
+            .filter(|t| t.status == TodoStatus::Done)
+            .count();
         *self.items.lock().expect("todo 清单锁不应中毒") = items;
         Ok(self.render(Some(format!(
             "已写入 {} 条任务（其中 {} 条已完成）。开始执行后记得用 action=update 同步进度。",
@@ -158,11 +163,9 @@ impl TodoTool {
 
     /// 更新某条任务的状态。
     fn update(&self, args: &Value) -> Result<String, ToolError> {
-        let index = args
-            .get("index")
-            .and_then(|v| v.as_u64())
-            .ok_or_else(|| ToolError::InvalidArguments("action=update 需要提供 index（从 1 起）".into()))?
-            as usize;
+        let index = args.get("index").and_then(|v| v.as_u64()).ok_or_else(|| {
+            ToolError::InvalidArguments("action=update 需要提供 index（从 1 起）".into())
+        })? as usize;
         let status_str = args
             .get("status")
             .and_then(|v| v.as_str())
@@ -185,7 +188,11 @@ impl TodoTool {
         guard[index - 1].status = status;
         drop(guard);
 
-        Ok(self.render(Some(format!("第 {} 条已标记为[{}]。", index, status.label()))))
+        Ok(self.render(Some(format!(
+            "第 {} 条已标记为[{}]。",
+            index,
+            status.label()
+        ))))
     }
 
     /// 渲染当前清单为人类可读的中文文本（直接进模型上下文）。
@@ -196,14 +203,18 @@ impl TodoTool {
         }
         let mut out = String::from("当前任务清单：\n");
         for (i, item) in guard.iter().enumerate() {
-            out.push_str(&format!("{}. [{}] {}\n", i + 1, item.status.label(), item.text));
+            out.push_str(&format!(
+                "{}. [{}] {}\n",
+                i + 1,
+                item.status.label(),
+                item.text
+            ));
         }
-        let done = guard.iter().filter(|t| t.status == TodoStatus::Done).count();
-        out.push_str(&format!(
-            "进度：{}/{} 已完成。",
-            done,
-            guard.len()
-        ));
+        let done = guard
+            .iter()
+            .filter(|t| t.status == TodoStatus::Done)
+            .count();
+        out.push_str(&format!("进度：{}/{} 已完成。", done, guard.len()));
         if let Some(note) = note {
             out.push(' ');
             out.push_str(&note);
@@ -296,8 +307,12 @@ mod tests {
     async fn status_crosses_rounds_on_same_instance() {
         // 模拟 agent 循环：同一个实例，多轮调用之间状态必须持久
         let tool = TodoTool::new();
-        tool.execute(write_args(json!([{"text": "第一步"}]))).await.unwrap();
-        tool.execute(json!({"action": "update", "index": 1, "status": "in_progress"})).await.unwrap();
+        tool.execute(write_args(json!([{"text": "第一步"}])))
+            .await
+            .unwrap();
+        tool.execute(json!({"action": "update", "index": 1, "status": "in_progress"}))
+            .await
+            .unwrap();
         let out = tool.execute(json!({"action": "read"})).await.unwrap();
         assert!(out.contains("1. [进行中] 第一步"));
     }
@@ -305,7 +320,9 @@ mod tests {
     #[tokio::test]
     async fn update_out_of_range_is_friendly_error() {
         let tool = TodoTool::new();
-        tool.execute(write_args(json!([{"text": "唯一任务"}]))).await.unwrap();
+        tool.execute(write_args(json!([{"text": "唯一任务"}])))
+            .await
+            .unwrap();
         let err = tool
             .execute(json!({"action": "update", "index": 5, "status": "done"}))
             .await

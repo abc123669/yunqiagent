@@ -1,110 +1,92 @@
-//! TUI 应用状态
+use crate::TuiEvent;
 
-use yq_core::message::Message;
-
-/// 计划看板中的一个条目状态。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PlanStatus {
-    /// 待办
-    Todo,
-    /// 进行中
-    Doing,
-    /// 已完成
-    Done,
-}
-
-impl PlanStatus {
-    /// 对应的状态图标。
-    pub fn icon(self) -> &'static str {
-        match self {
-            PlanStatus::Todo => "⬜",
-            PlanStatus::Doing => "⏳",
-            PlanStatus::Done => "✅",
-        }
-    }
-}
-
-/// 计划看板条目。
-#[derive(Debug, Clone)]
-pub struct PlanItem {
-    /// 内容
-    pub title: String,
-    /// 状态
-    pub status: PlanStatus,
-}
-
-/// TUI 应用状态。
 pub struct AppState {
-    /// 主对话区消息
-    pub messages: Vec<Message>,
-    /// 当前输入缓冲
+    pub messages: Vec<(String, String)>,
     pub input: String,
-    /// 是否正在流式输出
+    pub cursor: usize,
     pub streaming: bool,
-    /// 正在接收的流式文本（未提交到 messages）
     pub stream_buffer: String,
-
-    /// 工具状态区内容
     pub tool_status: Vec<String>,
-    /// 计划看板
-    pub plan: Vec<PlanItem>,
-
-    /// 缓存前缀 SHA256（状态栏展示前 8 位）
     pub cache_prefix_sha256: String,
-    /// 记忆用量（条数）
-    pub memory_usage: usize,
-    /// 心跳倒计时（秒；None 表示未启用）
-    pub heartbeat_countdown: Option<u64>,
-
-    /// 是否请求退出
+    pub scroll: u16,
+    pub notice: Option<String>,
     pub should_quit: bool,
 }
 
 impl AppState {
-    /// 新建应用状态。
     pub fn new(cache_prefix_sha256: String) -> Self {
         Self {
             messages: Vec::new(),
             input: String::new(),
+            cursor: 0,
             streaming: false,
             stream_buffer: String::new(),
-            tool_status: vec!["（暂无工具活动）".to_string()],
-            plan: Vec::new(),
+            tool_status: vec!["就绪".into()],
             cache_prefix_sha256,
-            memory_usage: 0,
-            heartbeat_countdown: None,
+            scroll: 0,
+            notice: None,
             should_quit: false,
         }
     }
-
-    /// 追加一个流式 token。
-    pub fn push_stream_token(&mut self, text: &str) {
-        self.stream_buffer.push_str(text);
+    pub fn begin_response(&mut self) {
+        self.streaming = true;
+        self.stream_buffer.clear();
+        self.tool_status.clear();
+        self.notice = None;
     }
-
-    /// 提交当前流式内容为一条助手消息。
-    pub fn commit_stream(&mut self) {
-        if !self.stream_buffer.is_empty() {
-            self.messages
-                .push(Message::assistant(self.stream_buffer.clone()));
-            self.stream_buffer.clear();
+    pub fn handle_event(&mut self, event: TuiEvent) {
+        match event {
+            TuiEvent::Delta(text) => self.stream_buffer.push_str(&text),
+            TuiEvent::Progress(text) => self.tool_status.push(text),
+            TuiEvent::Done { text, tools } => {
+                if !text.is_empty() {
+                    self.messages.push(("云栖".into(), text));
+                }
+                self.streaming = false;
+                self.stream_buffer.clear();
+                self.tool_status.push(format!("完成 · {tools} 次工具调用"));
+            }
+            TuiEvent::Error(error) => {
+                self.streaming = false;
+                self.stream_buffer.clear();
+                self.notice = Some(error);
+            }
         }
-        self.streaming = false;
     }
-
-    /// 提交用户输入。
-    pub fn submit_input(&mut self) -> Option<String> {
-        let text = self.input.trim().to_string();
-        if text.is_empty() {
-            return None;
-        }
-        self.input.clear();
-        self.messages.push(Message::user(text.clone()));
-        Some(text)
-    }
-
-    /// 缓存前缀 SHA256 前 8 位（状态栏用）。
     pub fn short_prefix_hash(&self) -> String {
         self.cache_prefix_sha256.chars().take(8).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn streamed_answer_is_committed_once_and_tool_count_is_shown() {
+        let mut app = AppState::new("1234567890".into());
+        app.begin_response();
+        app.handle_event(TuiEvent::Delta("hello ".into()));
+        app.handle_event(TuiEvent::Delta("world".into()));
+        app.handle_event(TuiEvent::Progress("read src/main.rs".into()));
+        app.handle_event(TuiEvent::Done {
+            text: "hello world".into(),
+            tools: 1,
+        });
+        assert!(!app.streaming);
+        assert_eq!(app.messages, vec![("云栖".into(), "hello world".into())]);
+        assert_eq!(app.tool_status.last().unwrap(), "完成 · 1 次工具调用");
+        assert!(app.stream_buffer.is_empty());
+    }
+
+    #[test]
+    fn errors_clear_streaming_state_without_committing_partial_output() {
+        let mut app = AppState::new(String::new());
+        app.begin_response();
+        app.handle_event(TuiEvent::Delta("partial".into()));
+        app.handle_event(TuiEvent::Error("network down".into()));
+        assert!(!app.streaming);
+        assert!(app.messages.is_empty());
+        assert_eq!(app.notice.as_deref(), Some("network down"));
     }
 }

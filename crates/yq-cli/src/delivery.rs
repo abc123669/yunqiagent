@@ -31,6 +31,10 @@
 //! 投递次数超过上限 → 转 `abandoned`（保留片刻供排查，之后清理）。
 //! 台账本身**尽力而为**：任何台账故障都不得阻塞或延迟真正的发送。
 
+#![allow(clippy::unnecessary_cast)]
+
+use std::sync::OnceLock;
+
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 
@@ -102,7 +106,7 @@ pub struct DeliveryRecord {
     pub state: DeliveryState,
     /// 已尝试次数
     pub attempts: i32,
-    /// 归属进程的启动时间戳
+    /// 归属进程标识（R22b：秒级时间戳 << 24 | 进程熵；旧行为裸秒值）
     pub owner_boot: i64,
 }
 
@@ -121,16 +125,62 @@ pub enum LedgerError {
 #[derive(Clone)]
 pub struct DeliveryLedger {
     pool: PgPool,
-    /// 本进程的启动时间戳（判孤儿的依据）
+    /// 本进程的启动标识（判孤儿的依据，见 [`compute_owner_boot`]）
     owner_boot: i64,
 }
 
+// ── R22b：owner_boot 秒级碰撞修复 ──
+//
+// 原实现 `owner_boot = Utc::now().timestamp()`，同一秒内重启两次
+// （崩溃循环 / systemd Restart=always 的典型场景）会得到**相同**的 boot id，
+// 新进程把自己的记录误判为「不是自己的孤儿」，或把上一个死进程的孤儿
+// 当成自己的而永不补发。
+//
+// 修复：boot id = `秒 << 24 | 24bit 进程熵`。
+//   · 数据库列 `owner_boot` 是 `BIGINT NOT NULL`（yq-db/migrations/002），
+//     列与类型均不变，无需迁移。旧行存的是裸秒值（≈1.7e9 < 2^31），
+//     新格式值 ≥ 2^55，**数值域天然不相交**，sweep 的等值比较
+//     （`owner_boot <> $1`）对旧行照常成立，无需任何数据迁移。
+//   · 熵不加新依赖：`RandomState` 的种子来自操作系统随机源，
+//     混入纳秒时间戳与本函数调用计数，同秒启动的两个进程相撞概率 ≈ 2⁻²⁴。
+//   · 秒左移 24 位（而非 32）：i64 下可安全表示到公元数万亿年，
+//     不会重演 2038 类溢出。
+
+/// 进程级唯一 boot id：首次计算后缓存（同一进程内所有台账共享）。
+pub fn process_owner_boot() -> i64 {
+    static BOOT: OnceLock<i64> = OnceLock::new();
+    *BOOT.get_or_init(compute_owner_boot)
+}
+
+/// 计算一个 boot id（不含进程级缓存；导出给测试验证跨调用差异性）。
+fn compute_owner_boot() -> i64 {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::AtomicU64;
+
+    // 每次调用新建 RandomState：其种子独立取自 OS 随机源 / 线程种子递增，
+    // 再混入纳秒与调用计数，保证同进程内连续计算也几乎不可能相等。
+    static CALL_COUNT: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0);
+    let seq = CALL_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write_u64(nanos.rotate_left(17) ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    hasher.write_u32(std::process::id());
+    let entropy = hasher.finish() & 0x00FF_FFFF; // 取 24 bit
+
+    let secs = chrono::Utc::now().timestamp() as u64;
+    ((secs << 24) | entropy) as i64
+}
+
 impl DeliveryLedger {
-    /// 创建台账（`owner_boot` 用当前时间戳）。
+    /// 创建台账（`owner_boot` 用进程级启动标识，见 [`process_owner_boot`]）。
     pub fn new(pool: PgPool) -> Self {
         Self {
             pool,
-            owner_boot: chrono::Utc::now().timestamp(),
+            owner_boot: process_owner_boot(),
         }
     }
 
@@ -356,5 +406,42 @@ mod tests {
     #[test]
     fn max_attempts_is_positive() {
         assert!(MAX_DELIVERY_ATTEMPTS > 0);
+    }
+
+    // ---------- R22b：owner_boot 秒级碰撞回归 ----------
+
+    /// 同一秒内两次“进程启动”必须产生不同的 boot id。
+    ///
+    /// 这是 R22b 的核心回归：原实现 `Utc::now().timestamp()` 在同秒重启
+    /// （崩溃循环场景）时新旧进程 boot id 相同，孤儿判定失效。
+    /// 新实现混入 24bit 进程熵，连续两次计算即模拟同秒两次启动。
+    #[test]
+    fn boot_ids_differ_within_the_same_second() {
+        let a = compute_owner_boot();
+        let b = compute_owner_boot();
+        assert_ne!(a, b, "同秒两次计算的 boot id 必须不同（R22b）");
+        // 进程级缓存必须稳定（同一进程内一致，跨 task 共享同一 id）
+        assert_eq!(process_owner_boot(), process_owner_boot());
+    }
+
+    /// boot id 高位仍是秒级时间戳：等值比较之外，人工排查还能读出启动时刻；
+    /// 且新格式与旧格式（裸秒值）数值域不相交，旧行不会被误判成自己的。
+    #[test]
+    fn boot_id_keeps_readable_seconds_and_outranks_legacy_rows() {
+        let boot = compute_owner_boot();
+        assert!(boot > 0, "boot id 必须为正（BIGINT 列）");
+        let secs = (boot >> 24) as i64;
+        let now = chrono::Utc::now().timestamp();
+        assert!(
+            (secs - now).abs() <= 2,
+            "高位应还原出当前秒级时间戳：{secs} vs {now}"
+        );
+        // 旧格式记录 = 裸秒（2020-2038 年约 1.6e9..2.1e9），
+        // 新格式最小值 = 秒 << 24 ≈ 2.9e16，两者不可能等值 →
+        // sweep 的 `owner_boot <> $1` 对旧行天然成立，无需迁移。
+        assert!(
+            boot > 4_000_000_000,
+            "新格式 boot id 必须严格大于任何旧格式裸秒值，实得 {boot}"
+        );
     }
 }

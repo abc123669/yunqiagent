@@ -1,6 +1,7 @@
 //! bash 工具 —— 执行 shell 命令
 
 use std::time::Duration;
+use std::{io, process::Stdio};
 
 use async_trait::async_trait;
 use serde_json::Value;
@@ -25,6 +26,26 @@ const DEFAULT_TIMEOUT_SECS: u64 = 120;
 /// 一条挂死的命令会在 `tokio::time::timeout` 里长期霸占 bash 子进程；
 /// 本机内存只有 4GB，挂死命令堆积足以把系统拖垮，所以钳到 600 秒。
 const MAX_TIMEOUT_SECS: u64 = 600;
+const MAX_CAPTURE_BYTES: usize = 128 * 1024;
+
+async fn drain_capped<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: R,
+) -> io::Result<(Vec<u8>, bool)> {
+    use tokio::io::AsyncReadExt;
+    let mut captured = Vec::with_capacity(MAX_CAPTURE_BYTES.min(8192));
+    let mut buffer = [0u8; 8192];
+    let mut truncated = false;
+    loop {
+        let n = reader.read(&mut buffer).await?;
+        if n == 0 {
+            break;
+        }
+        let keep = (MAX_CAPTURE_BYTES - captured.len()).min(n);
+        captured.extend_from_slice(&buffer[..keep]);
+        truncated |= keep < n;
+    }
+    Ok((captured, truncated))
+}
 
 /// 参数 JSON Schema —— 编译期字面量，直接进固定区。
 const BASH_INPUT_SCHEMA: &str = r#"{"type":"object","properties":{"command":{"type":"string","description":"要执行的 shell 命令"},"timeout_secs":{"type":"integer","description":"超时秒数（默认 120，上限 600）"}},"required":["command"]}"#;
@@ -58,31 +79,58 @@ impl Tool for BashTool {
 
         let timeout_secs = resolve_timeout_secs(&args);
 
-        let fut = Command::new("bash").arg("-c").arg(command).output();
-
-        let output = tokio::time::timeout(Duration::from_secs(timeout_secs), fut)
-            .await
-            .map_err(|_| ToolError::Other(format!("命令执行超时（{} 秒）", timeout_secs)))?
+        let mut child = Command::new("bash")
+            .arg("-c")
+            .arg(command)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
             .map_err(ToolError::Io)?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| ToolError::Other("stdout pipe unavailable".into()))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| ToolError::Other("stderr pipe unavailable".into()))?;
+        let fut = async { tokio::join!(child.wait(), drain_capped(stdout), drain_capped(stderr)) };
+        let (status, stdout, stderr) = tokio::time::timeout(Duration::from_secs(timeout_secs), fut)
+            .await
+            .map_err(|_| ToolError::Other(format!("命令执行超时（{} 秒）", timeout_secs)))?;
+        let status = status.map_err(ToolError::Io)?;
+        let (stdout, stdout_cut) = stdout.map_err(ToolError::Io)?;
+        let (stderr, stderr_cut) = stderr.map_err(ToolError::Io)?;
 
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let exit_code = output.status.code().unwrap_or(-1);
+        let stdout = String::from_utf8_lossy(&stdout);
+        let stderr = String::from_utf8_lossy(&stderr);
+        let exit_code = status.code().unwrap_or(-1);
 
         let mut out = String::new();
         out.push_str(&format!("exit_code={}\n", exit_code));
         out.push_str("stdout:\n");
         out.push_str(&stdout);
+        if stdout_cut {
+            out.push_str("\n[stdout truncated at 128 KiB]\n");
+        }
         if !stdout.ends_with('\n') {
             out.push('\n');
         }
         out.push_str("stderr:\n");
         out.push_str(&stderr);
+        if stderr_cut {
+            out.push_str("\n[stderr truncated at 128 KiB]\n");
+        }
         if !stderr.ends_with('\n') {
             out.push('\n');
         }
 
-        Ok(out)
+        if status.success() {
+            Ok(out)
+        } else {
+            Err(ToolError::Other(out))
+        }
     }
 }
 
@@ -90,6 +138,17 @@ impl Tool for BashTool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn unsuccessful_command_is_an_error_with_diagnostics() {
+        let result = BashTool
+            .execute(json!({"command":"printf failure >&2; exit 7"}))
+            .await;
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("exit_code=7"));
+        assert!(err.contains("failure"));
+    }
 
     /// 缺省（模型没传 timeout_secs）用默认值 120。
     #[test]
@@ -156,5 +215,13 @@ mod tests {
         assert!(BASH_INPUT_SCHEMA.contains("超时秒数（默认 120，上限 600）"));
         assert_eq!(DEFAULT_TIMEOUT_SECS, 120);
         assert_eq!(MAX_TIMEOUT_SECS, 600);
+    }
+
+    #[tokio::test]
+    async fn captured_output_is_bounded_and_excess_bytes_are_drained() {
+        let input = vec![b'x'; MAX_CAPTURE_BYTES + 97];
+        let (captured, truncated) = drain_capped(std::io::Cursor::new(input)).await.unwrap();
+        assert_eq!(captured.len(), MAX_CAPTURE_BYTES);
+        assert!(truncated);
     }
 }

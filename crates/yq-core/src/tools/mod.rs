@@ -10,6 +10,7 @@
 
 pub mod bash;
 pub mod delegate;
+pub mod distributed_task;
 pub mod edit;
 pub mod memory;
 pub mod read;
@@ -107,12 +108,21 @@ impl ToolRegistry {
     ///
     /// 顺序写死在函数体内，不接受任何参数调整。
     pub fn new_default() -> Self {
+        Self::new_default_with_delegator(None)
+    }
+
+    /// `new_default` 的实现体：五工具顺序写死，仅第 5 位 delegate 接受
+    /// 可选委派器（None = 诚实占位态；Some = Unified Agent Hub 真提交态）。
+    fn new_default_with_delegator(delegator: Option<delegate::DelegateFn>) -> Self {
         let tools: Vec<Box<dyn Tool>> = vec![
             Box::new(read::ReadTool),
             Box::new(write::WriteTool),
             Box::new(edit::EditTool),
             Box::new(bash::BashTool),
-            Box::new(delegate::DelegateTool),
+            match delegator {
+                Some(f) => Box::new(delegate::DelegateTool::with_delegator(f)),
+                None => Box::new(delegate::DelegateTool::new()),
+            },
         ];
         Self { tools }
     }
@@ -121,6 +131,9 @@ impl ToolRegistry {
     ///
     /// `memory` 追加在最后：加它会使固定区前缀变化一次（缓存失效一次），
     /// 但此后永久稳定；放在末尾可让前五个工具的定义字节**完全不变**。
+    ///
+    /// 五工具中的 `delegate` 在此路径为**未接线态**（None 委派器 → 诚实
+    /// 占位失败）；需要真委派走 `with_memory_and_todo_and_delegator`。
     pub fn with_memory(memories: yq_memory::Memories) -> Self {
         let mut reg = Self::new_default();
         reg.tools.push(Box::new(memory::MemoryTool::new(memories)));
@@ -140,8 +153,36 @@ impl ToolRegistry {
     /// `ToolRegistry` 并在每一轮复用，因此状态跨轮持久 ——
     /// **绝不能每轮重建注册表**，否则清单每轮被清空。
     pub fn with_memory_and_todo(memories: yq_memory::Memories) -> Self {
-        let mut reg = Self::with_memory(memories);
+        Self::with_memory_todo_and_master(memories, None, None)
+    }
+
+    /// `delegate` 接真实委派（Unified Agent Hub）的便捷构造。
+    ///
+    /// 与 `with_memory_and_todo` 完全同序，仅第 5 位 delegate 换为注入态；
+    /// 注册顺序仍写死，前四个工具与追加工具的字节不受影响。
+    pub fn with_memory_and_todo_and_delegator(
+        memories: yq_memory::Memories,
+        delegator: delegate::DelegateFn,
+    ) -> Self {
+        Self::with_memory_todo_and_master(memories, None, Some(delegator))
+    }
+
+    /// `delegator: Option<delegate::DelegateFn>` —— `Some` 时 `delegate`
+    /// 真提交到 Unified Agent Hub（回调注入，yq-core 不依赖 yq-hub）；
+    /// `None` 时保持诚实占位失败。两态只改 delegate 自己的 description
+    /// （运行时值，schema 常量不变），**工具顺序与其余工具定义字节完全不变**。
+    pub fn with_memory_todo_and_master(
+        memories: yq_memory::Memories,
+        master: Option<yq_master::MasterStore>,
+        delegator: Option<delegate::DelegateFn>,
+    ) -> Self {
+        let mut reg = Self {
+            tools: Self::new_default_with_delegator(delegator).tools,
+        };
+        reg.tools.push(Box::new(memory::MemoryTool::new(memories)));
         reg.tools.push(Box::new(todo::TodoTool::new()));
+        reg.tools
+            .push(Box::new(distributed_task::DistributedTaskTool::new(master)));
         reg
     }
 
@@ -206,8 +247,29 @@ impl ToolRegistry {
     ///
     /// 前五个工具保持原索引 0..4，`memory` 固定为索引 5 ——
     /// 这样加它只让前缀**变长一次**，前五个工具的字节完全不变。
+    ///
+    /// ## delegate 的两态描述
+    ///
+    /// `delegate_active=true` 时第 5 位工具用**真委派文案**渲染 ——
+    /// serve 启停 hub 会让本固定区变一次字节（重启边界，会话内稳定；
+    /// 与任务书约定一致）。缺省的零参版本恒为占位态，字节恒定。
     pub fn render_for_prefix_with_memory() -> String {
-        let base = Self::new_default();
+        Self::render_for_prefix_with_memory_state(false)
+    }
+
+    /// 两态版本：`delegate_active` 决定固定区里 delegate 的 description。
+    pub fn render_for_prefix_with_memory_state(delegate_active: bool) -> String {
+        // 只为取 definition()：回调本身在渲染路径绝不执行，桩实现安全。
+        let stub: delegate::DelegateFn =
+            std::sync::Arc::new(|_req| Box::pin(async { Ok(String::new()) }));
+        let base = Self {
+            tools: Self::new_default_with_delegator(if delegate_active {
+                Some(stub)
+            } else {
+                None
+            })
+            .tools,
+        };
         let mut out = base.render_for_prefix();
 
         // 索引 5 = memory（与 with_memory() 的追加顺序一致）
@@ -232,9 +294,49 @@ impl ToolRegistry {
         out.push_str(todo::TODO_SCHEMA);
         out.push('\n');
 
+        // Index 7 is the Master-backed distributed task tool.
+        out.push_str("[tool 7] name=distributed_task\n");
+        out.push_str("description=");
+        out.push_str(distributed_task::DISTRIBUTED_TASK_DESCRIPTION);
+        out.push('\n');
+        out.push_str("input_schema=");
+        out.push_str(distributed_task::DISTRIBUTED_TASK_SCHEMA);
+        out.push('\n');
+
         out
     }
 }
+#[cfg(test)]
+mod registry_tests {
+    use super::*;
+
+    #[test]
+    fn prefix_renders_both_delegate_states_deterministically() {
+        // 占位态：与历史字节完全一致（老测试零回归的前提）。
+        let placeholder = ToolRegistry::render_for_prefix_with_memory_state(false);
+        assert_eq!(
+            placeholder,
+            ToolRegistry::render_for_prefix_with_memory(),
+            "零参版本必须等价于占位态"
+        );
+        assert!(placeholder.contains("占位实现"));
+        // 真委派态：delegate 描述换成异步提交文案，其余工具字节不变。
+        let active = ToolRegistry::render_for_prefix_with_memory_state(true);
+        assert!(active.contains("立即返回任务号"));
+        assert!(!active.contains("占位实现"));
+        // 差异只允许出现在 delegate description 一行：
+        // 除该行为前，两渲染必须逐字节同prefix。
+        let ph_lines: Vec<&str> = placeholder.lines().collect();
+        let ac_lines: Vec<&str> = active.lines().collect();
+        assert_eq!(ph_lines.len(), ac_lines.len());
+        let diffs: Vec<usize> = (0..ph_lines.len())
+            .filter(|i| ph_lines[*i] != ac_lines[*i])
+            .collect();
+        assert_eq!(diffs.len(), 1, "只允许 delegate 描述一行不同: {diffs:?}");
+        assert!(ph_lines[diffs[0]].starts_with("description="));
+    }
+}
+
 #[cfg(test)]
 mod tilde_tests {
     use super::*;

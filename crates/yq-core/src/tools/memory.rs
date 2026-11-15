@@ -365,7 +365,9 @@ pub fn build_memory_block(items: &[(String, String)], budget: usize) -> (String,
         let line = format!("[{}] {}\n", kind, content);
         let cost = line.chars().count();
         if used + cost > budget {
-            break;
+            // One oversized high-rank item must not hide later compact, useful
+            // facts from the same retrieval result.
+            continue;
         }
         out.push_str(&line);
         used += cost;
@@ -422,6 +424,17 @@ mod tests {
         assert!(taken < 3, "预算不足时不应全纳入");
         assert!(block.chars().count() <= 250, "不得超预算");
         assert!(block.starts_with("【相关记忆】"));
+    }
+
+    #[test]
+    fn memory_block_skips_oversized_item_and_keeps_later_hits() {
+        let items = vec![
+            ("env".into(), "x".repeat(500)),
+            ("user".into(), "简短偏好".into()),
+        ];
+        let (block, taken) = build_memory_block(&items, 100);
+        assert_eq!(taken, 1);
+        assert!(block.contains("简短偏好"));
     }
 
     #[test]

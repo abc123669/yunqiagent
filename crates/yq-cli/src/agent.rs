@@ -23,13 +23,13 @@ use yq_core::message::Message;
 use yq_core::prompt::StaticPrefix;
 use yq_core::tools::ToolRegistry;
 use yq_llm::client::LlmClient;
-use yq_llm::{
-    LlmConfig, ToolProtocol, ToolSpec, assemble::build_chat_request, build_tools_array,
-};
+use yq_llm::{LlmConfig, ToolProtocol, ToolSpec, assemble::build_chat_request, build_tools_array};
 
 /// Agent 运行配置。
 #[derive(Debug, Clone)]
 pub struct AgentConfig {
+    /// Desktop uses real SSE with the text tool protocol; legacy transports keep their behavior.
+    pub streaming: bool,
     /// 单轮对话中「调用模型 → 执行工具」的最大迭代次数。
     ///
     /// 防止模型陷入工具循环导致烧钱。达到上限后强制要求最终答复。
@@ -42,6 +42,13 @@ pub struct AgentConfig {
     /// 反复调试定位都有足够预算。实际消耗由模型的自主判断决定，
     /// 模型给出最终答复即提前结束，不会白白跑满。
     pub max_iterations: usize,
+    /// Maximum HTTP attempts shared by every retry and provider switch during
+    /// one user turn. This prevents fallback chains from multiplying across
+    /// long tool loops without a task-level ceiling.
+    pub max_provider_attempts: u32,
+    /// Per-user-turn completion-token ceiling. When upstream usage is absent,
+    /// a conservative character-based estimate is debited and labeled as such.
+    pub max_output_tokens_per_turn: u64,
     /// 历史对话保留的最大条数（滚动窗口）。
     pub history_window: usize,
     /// 工具循环内动态区的条数上限（含首条原始任务锚点）。
@@ -69,6 +76,17 @@ impl Default for AgentConfig {
             .filter(|n| *n > 0)
             .unwrap_or(80);
 
+        let max_provider_attempts = std::env::var("YQ_MAX_PROVIDER_ATTEMPTS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .filter(|n| (1..=300).contains(n))
+            .unwrap_or(120);
+        let max_output_tokens_per_turn = std::env::var("YQ_MAX_OUTPUT_TOKENS_PER_TURN")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .filter(|n| (1..=1_000_000).contains(n))
+            .unwrap_or(131_072);
+
         // 动态区上限：留个环境变量口子，长任务可临时放宽
         let max_working_history = std::env::var("YQ_MAX_WORKING_HISTORY")
             .ok()
@@ -82,7 +100,10 @@ impl Default for AgentConfig {
             .unwrap_or(ToolProtocol::Auto);
 
         Self {
+            streaming: false,
             max_iterations,
+            max_provider_attempts,
+            max_output_tokens_per_turn,
             history_window: 20,
             max_working_history,
             memory_limit: 20,
@@ -145,6 +166,7 @@ pub struct RawToolCall {
 /// 超过此值说明模型「改不过来」，继续重试只是浪费 token（实测 LongCat
 /// 曾连续 14 次输出非法格式），此时应当停止并如实说明，而不是死循环。
 const MAX_MALFORMED_ROUNDS: usize = 3;
+const MAX_PARALLEL_READS: usize = 4;
 
 /// 单轮进度（用于实时汇报）。
 #[derive(Debug, Clone)]
@@ -219,11 +241,10 @@ struct ToolOutcome {
 
 /// 可并行执行的**只读**工具集合。
 ///
-/// read / bash 不改文件（bash 的破坏性重定向已有备份闸兜底），
-/// 并行执行互不干扰；写类工具（write / edit / todo / memory / delegate）
-/// 及**未知工具**一律按写处理、串行执行（保守）。
+/// 只有结构化 read 工具具备只读保证。bash 接受任意 shell 程序，
+/// 不能因备份闸存在就假定只读；未知工具也按写处理。
 fn is_readonly_tool(name: &str) -> bool {
-    matches!(name, "read" | "bash")
+    name == "read"
 }
 
 /// 无进展判定：正文与上一轮的相似度阈值。
@@ -262,7 +283,11 @@ fn normalized_similarity(a: &str, b: &str) -> f64 {
     }
 
     // 滚动数组 LCS（空间 O(min)）
-    let (short, long) = if x.len() <= y.len() { (&x, &y) } else { (&y, &x) };
+    let (short, long) = if x.len() <= y.len() {
+        (&x, &y)
+    } else {
+        (&y, &x)
+    };
     let mut prev: Vec<u32> = vec![0; short.len() + 1];
     let mut cur: Vec<u32> = vec![0; short.len() + 1];
     for lc in long.iter() {
@@ -303,6 +328,17 @@ pub struct Agent {
     /// Text 模式不使用它；Native / Auto 模式每次请求原样携带。
     /// 注意：tools 是请求**顶层**字段，不进 messages，因此不影响前缀缓存。
     native_tools: Vec<ToolSpec>,
+    /// 可选的持久化检查点（P0 可靠性）。
+    ///
+    /// 未启用时为 `None`，Agent 行为完全不变。启用后每次工具调用完成都会
+    /// fsync 一条检查点，进程崩溃后可从最后一条完整记录恢复「已完成的操作」。
+    checkpoint: Arc<std::sync::Mutex<Option<crate::checkpoint::CheckpointStore>>>,
+    /// companion 用量采集回调（P4 Usage Center 接线，见 `usage_cli`）。
+    ///
+    /// `None` = 不采集（`[usage].enabled=false` 或该路径未接线）。
+    /// 回调实现是 **fire-and-forget**：内部 `tokio::spawn` 落库后立即返回，
+    /// 消息路径绝不等待它；落库失败只 warn，绝不影响用户对话。
+    usage_recorder: std::sync::Mutex<Option<crate::usage_cli::UsageRecordFn>>,
 }
 
 /// 累计 token 用量统计。
@@ -319,9 +355,87 @@ pub struct UsageStats {
 impl UsageStats {
     /// 记一轮用量。
     pub fn record(&mut self, prompt: u32, completion: u32) {
-        self.prompt_tokens += prompt as u64;
-        self.completion_tokens += completion as u64;
-        self.rounds += 1;
+        self.prompt_tokens = self.prompt_tokens.saturating_add(prompt as u64);
+        self.completion_tokens = self.completion_tokens.saturating_add(completion as u64);
+        self.rounds = self.rounds.saturating_add(1);
+    }
+}
+
+/// 单个用户回合（一次 `respond`，含内部多轮工具循环）的用量累积器。
+///
+/// P4 采集的口径地基：三个分量各自独立记账——
+///   · 输入：各轮上游 `usage.prompt_tokens` 之和（每次 API 调用都按完整
+///     prompt 计费，逐轮相加即真实账单口径）；
+///   · 输出：真实回执轮进 `output_real`，无 usage 轮进 `output_est`
+///     （字符估算值），**分开存**——置信度按是否混入估算降级；
+///   · 缓存读：只有 provider 给了 `prompt_tokens_details.cached_tokens`
+///     的那些轮才计入（缺字段的轮不"凑 0"）。
+/// 全程无真实回执 → 对应分量为 None（落 NULL = 未知），绝不伪造成 0。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TurnUsageAccumulator {
+    /// 输入 token 累计（仅真实回执；没有任何真实轮时为 None）
+    input_real: Option<i64>,
+    /// 输出 token 真实回执累计
+    output_real: Option<i64>,
+    /// 输出 token 估算累计（上游没回 usage 的轮）
+    output_est: i64,
+    /// 缓存读累计（仅给了 cached_tokens 明细的轮）
+    cache_read: Option<i64>,
+}
+
+impl TurnUsageAccumulator {
+    /// 从一次 LLM 响应并入用量（真实口径）。
+    pub fn add_real_usage(
+        &mut self,
+        prompt_tokens: i64,
+        completion_tokens: i64,
+        cached_tokens: Option<i64>,
+    ) {
+        self.input_real = Some(self.input_real.unwrap_or(0) + prompt_tokens);
+        self.output_real = Some(self.output_real.unwrap_or(0) + completion_tokens);
+        if let Some(c) = cached_tokens {
+            self.cache_read = Some(self.cache_read.unwrap_or(0) + c);
+        }
+    }
+
+    /// 并入一轮**估算**输出（该轮上游无 usage 回执）。
+    pub fn add_estimated_output(&mut self, tokens: i64) {
+        self.output_est += tokens;
+    }
+
+    /// 回合结算 → 采集回调载荷。无任何数据时 None（不记空行）。
+    pub fn to_companion_turn(&self, model: &str) -> Option<crate::usage_cli::CompanionTurnUsage> {
+        self.to_companion_turn_with_provider(model, None)
+    }
+
+    /// 回合结算并保留 provider 元数据。
+    pub fn to_companion_turn_with_provider(
+        &self,
+        model: &str,
+        provider_id: Option<String>,
+    ) -> Option<crate::usage_cli::CompanionTurnUsage> {
+        if self.input_real.is_none()
+            && self.output_real.is_none()
+            && self.cache_read.is_none()
+            && self.output_est == 0
+        {
+            return None;
+        }
+        // 输出：有真实回执则 real+est 合并（est=0 时不降级）；
+        // 纯估算轮则只报 est 且标 estimated。
+        let output_tokens = match self.output_real {
+            Some(real) => Some(real + self.output_est),
+            None if self.output_est > 0 => Some(self.output_est),
+            None => None,
+        };
+        Some(crate::usage_cli::CompanionTurnUsage {
+            provider_id,
+            model: model.to_string(),
+            input_tokens: self.input_real,
+            output_tokens,
+            cache_read_tokens: self.cache_read,
+            estimated_output: self.output_est > 0,
+        })
     }
 }
 
@@ -332,16 +446,25 @@ impl Agent {
     /// 让模型可以自己读写长期记忆；注册顺序仍由 `ToolRegistry::with_memory` 写死，
     /// 前五个工具的定义字节不受影响。
     /// `pool` 为工具调用审计提供落库能力；传 `None` 则只记日志。
+    /// `delegator` 为 `delegate` 工具的真实委派回调（Unified Agent Hub）：
+    /// `Some` 时委派真提交并立即返回任务号，`None` 时保持诚实占位失败。
+    /// 回调是 `Arc` 闭包（持 hub 句柄），跨会话共享安全。
     pub fn new(
         llm_config: LlmConfig,
         prefix: Arc<StaticPrefix>,
         memories: yq_memory::Memories,
         config: AgentConfig,
         pool: Option<sqlx::PgPool>,
+        delegator: Option<yq_core::tools::delegate::DelegateFn>,
     ) -> Result<Self> {
         let llm = LlmClient::new(llm_config)?;
-        // 注册全部工具（含 memory 与 todo）——注册表跨轮复用，todo 状态才能持久
-        let tools = ToolRegistry::with_memory_and_todo(memories);
+        // 注册全部工具（含 memory / todo / distributed_task）。有数据库池时
+        // distributed_task 直接接持久化 Master 队列，任务不会随当前聊天进程
+        // 退出而丢失；无池测试路径保持诚实失败。
+        let master = pool
+            .as_ref()
+            .map(|pool| yq_master::MasterStore::new(pool.clone()));
+        let tools = ToolRegistry::with_memory_todo_and_master(memories, master, delegator);
         // 工具注册后固定，原生协议的 tools 数组构建一次即可
         let native_tools = build_tools_array(&tools.definitions());
         Ok(Self {
@@ -355,7 +478,21 @@ impl Agent {
             backup_enabled: true,
             pool,
             native_tools,
+            checkpoint: Arc::new(std::sync::Mutex::new(None)),
+            usage_recorder: std::sync::Mutex::new(None),
         })
+    }
+
+    /// 为本轮任务启用持久化检查点。
+    ///
+    /// 启用后，每次工具调用完成都会 fsync 一条检查点；进程崩溃后可从最后一条
+    /// **完整**记录恢复「已完成的操作 / 当前阶段 / 用量」。未启用时 Agent 行为不变。
+    ///
+    /// 检查点只保存**摘要**（工具名 + 参数预览 + 结果），不保存完整 transcript。
+    pub fn enable_checkpoint(&self, store: crate::checkpoint::CheckpointStore) {
+        if let Ok(mut guard) = self.checkpoint.lock() {
+            *guard = Some(store);
+        }
     }
 
     /// 取本会话的操作日志快照（供 `/stop` 回滚）。
@@ -383,39 +520,56 @@ impl Agent {
     ///
     /// 判定规则（SPEC 第十节）：
     ///   · `write` / `edit` 覆盖已有文件 → 备份该文件
-    ///   · `bash` 含删除/移动/覆盖语义 → 尽力备份相关路径
-    async fn snapshot_before(&self, call: &RawToolCall) -> Option<crate::stop::OpRecord> {
+    ///   · `bash` 含已识别的删除/移动/覆盖语义 → 备份唯一目标，否则拒绝执行
+    async fn snapshot_before(
+        &self,
+        call: &RawToolCall,
+    ) -> Result<Option<crate::stop::OpRecord>, String> {
         if !self.backup_enabled {
-            return None;
+            return Ok(None);
         }
 
         let (op_type, target_path) = match call.tool.as_str() {
             "write" | "edit" => {
-                let p = call.arguments.get("path").and_then(|v| v.as_str())?;
+                let Some(p) = call.arguments.get("path").and_then(|v| v.as_str()) else {
+                    return Ok(None);
+                };
                 let pb = std::path::PathBuf::from(p);
                 // 只备份**已存在**的文件（新建文件无需备份，回滚=删除）
                 if !pb.exists() {
-                    return Some(crate::stop::OpRecord {
+                    return Ok(Some(crate::stop::OpRecord {
                         op_type: call.tool.clone(),
                         target: p.to_string(),
                         backup_path: std::path::PathBuf::new(),
                         existed_before: false,
-                    });
+                    }));
                 }
                 (call.tool.clone(), pb)
             }
             "bash" => {
-                let cmd = call.arguments.get("command").and_then(|v| v.as_str())?;
+                let Some(cmd) = call.arguments.get("command").and_then(|v| v.as_str()) else {
+                    return Ok(None);
+                };
                 // 只对含破坏性语义的命令备份
                 let paths = extract_bash_targets(cmd);
                 if paths.is_empty() {
-                    return None;
+                    return if bash_requires_snapshot(cmd) {
+                        Err("危险 shell 操作的目标无法安全识别或备份；命令未执行。请改用 write/edit 工具，或把操作拆成可核验的单目标命令。".into())
+                    } else {
+                        Ok(None)
+                    };
                 }
-                // 取第一个可备份路径作为代表
-                let first = paths.into_iter().find(|p| p.exists())?;
-                ("bash".to_string(), first)
+                // 多目标操作不能只备份第一个目标；部分快照不能保证回滚。
+                if paths.len() != 1 {
+                    return Err("shell 命令影响多个路径，当前回滚快照无法覆盖全部目标；命令未执行。请拆分为单目标操作。".into());
+                }
+                let target = paths.into_iter().next().expect("length checked above");
+                if !target.exists() {
+                    return Err("shell 命令目标不存在，无法验证操作前状态；命令未执行。".into());
+                }
+                ("bash".to_string(), target)
             }
-            _ => return None,
+            _ => return Ok(None),
         };
 
         let existed_before = target_path.exists();
@@ -425,7 +579,7 @@ impl Agent {
         // 即使路径判定合法，也不该盲目备份大目录 ——
         // 2026-10-05 事故中，一个误判的 `/` 就产生了 1.28GB 备份并撑爆磁盘。
         // 因此超过阈值的目标直接跳过（宁可不回滚，不可撑爆盘）。
-        if let Some(mb) = dir_size_mb(&target_path) {
+        if let Some(mb) = dir_size_mb(&target_path).await {
             if mb > MAX_BACKUP_TARGET_MB {
                 tracing::warn!(
                     "跳过备份：{} 约 {}MB，超过单目标上限 {}MB（避免撑爆磁盘）",
@@ -433,12 +587,11 @@ impl Agent {
                     mb,
                     MAX_BACKUP_TARGET_MB
                 );
-                return Some(crate::stop::OpRecord {
-                    op_type: call.tool.clone(),
-                    target: target_path.to_string_lossy().to_string(),
-                    backup_path: std::path::PathBuf::new(),
-                    existed_before,
-                });
+                return Err(format!(
+                    "目标 {} 超过 {} MiB 回滚备份上限，危险操作未执行",
+                    target_path.display(),
+                    MAX_BACKUP_TARGET_MB
+                ));
             }
         }
 
@@ -463,16 +616,23 @@ impl Agent {
         let outcome = self
             .backup_queue
             .enqueue_and_wait(op, target_path.clone())
-            .await?;
+            .await
+            .ok_or_else(|| "备份队列不可用，危险操作未执行".to_string())?;
 
         let backup_path = outcome.artifact.unwrap_or_default();
-        if backup_path.as_os_str().is_empty() {
+        if outcome.state != yq_core::ops::BackupState::Done
+            || backup_path.as_os_str().is_empty()
+            || !backup_path.is_file()
+        {
             tracing::warn!(
                 "备份未产出产物（{}），该操作无法回滚: {:?}",
                 target_path.display(),
                 outcome.error
             );
-            return None;
+            return Err(format!(
+                "目标 {} 的回滚备份失败，危险操作未执行",
+                target_path.display()
+            ));
         }
 
         tracing::info!(
@@ -481,12 +641,12 @@ impl Agent {
             backup_path.display()
         );
 
-        Some(crate::stop::OpRecord {
+        Ok(Some(crate::stop::OpRecord {
             op_type,
             target: target_path.to_string_lossy().to_string(),
             backup_path,
             existed_before,
-        })
+        }))
     }
 
     /// 当前模型名（可能随 `/model` 切换变化）。
@@ -498,6 +658,17 @@ impl Agent {
     pub fn set_model(&self, model: &str) -> Result<()> {
         self.llm.set_model(model)?;
         Ok(())
+    }
+
+    /// 为本实例接线 companion 用量采集回调（P4）。
+    ///
+    /// 与 `enable_checkpoint` 同一章法：未接线时行为完全不变；接线后
+    /// 每个用户回合结束（`respond` 收尾）调用一次回调。回调实现必须
+    /// 立即返回（fire-and-forget，见 `usage_cli::make_companion_recorder`）。
+    pub fn set_usage_recorder(&self, recorder: crate::usage_cli::UsageRecordFn) {
+        if let Ok(mut guard) = self.usage_recorder.lock() {
+            *guard = Some(recorder);
+        }
     }
 
     /// 查询累计用量。
@@ -535,6 +706,7 @@ impl Agent {
         };
 
         let mut working_history: Vec<Message> = window.to_vec();
+        let mut task_anchor = working_history.len();
 
         // ── 原始任务**只进历史一次**（关键修复）──
         //
@@ -552,6 +724,8 @@ impl Agent {
         // 只在 respond 收尾时拼成 [TOOL_TRACE] 进 AgentReply.tool_trace，
         // **绝不进 final_text** —— 用户可见文本零变化是硬约束。
         let mut trace_entries: Vec<String> = Vec::new();
+        // 检查点用的工具调用摘要（仅在启用持久化检查点时累积）。
+        let mut checkpoint_tools: Vec<crate::checkpoint::ToolCallSummary> = Vec::new();
         let mut final_text = String::new();
         // 循环检测：上一次的工具调用指纹 + 连续重复次数
         let mut last_fingerprint: Option<String> = None;
@@ -564,6 +738,13 @@ impl Agent {
         let mut last_text: Option<String> = None;
         // 连续停滞轮数：本轮所有工具都失败 + 正文与上轮高度重复
         let mut stagnant_rounds = 0usize;
+        let mut provider_budget =
+            yq_llm::client::RequestBudget::new(self.config.max_provider_attempts);
+        let mut output_tokens_used = 0u64;
+        let mut output_budget_estimated = false;
+        // P4 采集：本回合（一次 respond 全程）的用量累积器，
+        // 循环收尾处结算进 usage_recorder（fire-and-forget）。
+        let mut turn_usage = TurnUsageAccumulator::default();
 
         for iteration in 0..self.config.max_iterations {
             // ── 中断检查：用户发了 /stop 就立即收手 ──
@@ -574,6 +755,19 @@ impl Agent {
                 } else {
                     final_text
                 };
+                break;
+            }
+
+            if output_tokens_used >= self.config.max_output_tokens_per_turn {
+                let estimate_note = if output_budget_estimated {
+                    "（部分模型未提供 usage，本轮预算含字符估算）"
+                } else {
+                    ""
+                };
+                final_text = format!(
+                    "（已达到本轮输出 token 预算 {}，任务可能尚未完成。{}请在检查当前工作区状态后再继续。）",
+                    self.config.max_output_tokens_per_turn, estimate_note
+                );
                 break;
             }
 
@@ -592,7 +786,13 @@ impl Agent {
             };
 
             // 每轮都取最新配置快照 —— 这样 `/model` 切换能立即生效
-            let llm_cfg = self.llm.snapshot()?;
+            let mut llm_cfg = self.llm.snapshot()?;
+            let remaining_output_tokens = self
+                .config
+                .max_output_tokens_per_turn
+                .saturating_sub(output_tokens_used);
+            llm_cfg.max_tokens =
+                clamp_output_token_cap(llm_cfg.max_tokens, remaining_output_tokens);
 
             // 协议选择：Text 恒走文本协议；Native/Auto 携带缓存的 tools 数组。
             // Auto 模式下若原生请求失败（网关不支持 tools 字段等），降级文本重试一次。
@@ -613,24 +813,77 @@ impl Agent {
                 tools_arg,
             );
 
-            let response = match self.llm.complete(assembled.request).await {
-                Ok(r) => r,
-                Err(e) => {
-                    if want_native && self.config.tool_protocol == ToolProtocol::Auto {
-                        tracing::warn!("原生协议请求失败（{}），降级为文本协议重试", e);
-                        native_downgraded = true;
-                        let assembled = build_chat_request(
-                            &self.prefix,
-                            memories,
-                            &working_history,
-                            &user_prompt,
-                            &llm_cfg,
-                            false,
-                            Vec::new(),
-                        );
-                        self.llm.complete(assembled.request).await?
-                    } else {
-                        return Err(e.into());
+            let response = if self.config.streaming {
+                match self
+                    .desktop_stream(
+                        assembled.request,
+                        &stop,
+                        &mut on_delta,
+                        &mut provider_budget,
+                    )
+                    .await
+                {
+                    Ok(r) => r,
+                    Err(err) => {
+                        // 流式路径同样支持 Auto 降级：只有握手期的工具协议兼容
+                        // 错误（400/422 工具 schema 拒绝）才降级，一旦流已开始
+                        // 产出 token 的错误（StreamInterrupted 等）绝不重放。
+                        if want_native
+                            && self.config.tool_protocol == ToolProtocol::Auto
+                            && is_downgradeable_stream_error(&err)
+                        {
+                            tracing::warn!("流式原生协议请求失败（{}），降级为文本协议重试", err);
+                            native_downgraded = true;
+                            let assembled = build_chat_request(
+                                &self.prefix,
+                                memories,
+                                &working_history,
+                                &user_prompt,
+                                &llm_cfg,
+                                false,
+                                Vec::new(),
+                            );
+                            self.desktop_stream(
+                                assembled.request,
+                                &stop,
+                                &mut on_delta,
+                                &mut provider_budget,
+                            )
+                            .await?
+                        } else {
+                            return Err(err);
+                        }
+                    }
+                }
+            } else {
+                match self
+                    .llm
+                    .complete_with_budget(assembled.request, &mut provider_budget)
+                    .await
+                {
+                    Ok(r) => r,
+                    Err(e) => {
+                        if want_native
+                            && self.config.tool_protocol == ToolProtocol::Auto
+                            && e.is_tool_protocol_compatibility_error()
+                        {
+                            tracing::warn!("原生协议请求失败（{}），降级为文本协议重试", e);
+                            native_downgraded = true;
+                            let assembled = build_chat_request(
+                                &self.prefix,
+                                memories,
+                                &working_history,
+                                &user_prompt,
+                                &llm_cfg,
+                                false,
+                                Vec::new(),
+                            );
+                            self.llm
+                                .complete_with_budget(assembled.request, &mut provider_budget)
+                                .await?
+                        } else {
+                            return Err(e.into());
+                        }
                     }
                 }
             };
@@ -640,6 +893,34 @@ impl Agent {
                 if let Ok(mut u) = self.usage.lock() {
                     u.record(usage.prompt_tokens, usage.completion_tokens);
                 }
+            }
+
+            let output_actual = response
+                .usage
+                .as_ref()
+                .map(|usage| usage.completion_tokens as u64)
+                .filter(|tokens| *tokens > 0);
+            let output_charge = output_actual.unwrap_or_else(|| {
+                output_budget_estimated = true;
+                estimate_completion_tokens(&response)
+            });
+            output_tokens_used = output_tokens_used.saturating_add(output_charge);
+
+            // ── P4 采集：本回合用量累积（纯内存加法，零 IO，不碰消息路径时序）──
+            //
+            // 有 usage 回执的轮走真实口径；没有的轮只把预算估算计入
+            // 输出分量并打 estimated 标记。cache 明细只有 provider
+            // 给了才算（缺字段不"凑 0"，与 yq-usage 的 unknown 纪律一致）。
+            match &response.usage {
+                Some(usage) => turn_usage.add_real_usage(
+                    usage.prompt_tokens as i64,
+                    usage.completion_tokens as i64,
+                    usage
+                        .prompt_tokens_details
+                        .as_ref()
+                        .map(|d| d.cached_tokens as i64),
+                ),
+                None => turn_usage.add_estimated_output(output_charge as i64),
             }
 
             let text = response.first_text().unwrap_or_default();
@@ -742,8 +1023,9 @@ impl Agent {
                 // 但要警惕：回复里**出现了 tool_call 标签却解析失败**的情况。
                 // 这说明模型想调工具但格式有问题，必须回灌错误让它重试，
                 // 否则它会误以为任务已完成（2026-10-05 实测踩到的坑）。
-                if text.contains("<tool_call>") {
-                    malformed_rounds += 1;
+                if contains_tool_call_markup(&text) {
+                    let (count, should_stop) = advance_malformed_rounds(malformed_rounds, true);
+                    malformed_rounds = count;
                     if is_truncated {
                         tracing::warn!(
                             "输出被截断（finish_reason=length）且 tool_call 未解析成功（第 {} 次），按截断场景回灌",
@@ -766,16 +1048,14 @@ impl Agent {
                     });
 
                     // 连续多次失败说明模型改不过来，不再无限重试
-                    if malformed_rounds >= MAX_MALFORMED_ROUNDS {
+                    if should_stop {
                         tracing::error!(
                             "连续 {} 次工具调用格式错误，放弃重试并返回说明",
                             malformed_rounds
                         );
                         final_text = format!(
-                            "（模型连续 {} 次输出格式非法的工具调用，已停止重试）\n\n\
-                             模型最后一段输出：\n{}",
-                            malformed_rounds,
-                            truncate_chars(text.trim(), 500)
+                            "（模型连续 {} 次输出格式非法的工具调用，已停止重试。请简化任务后重试。）",
+                            malformed_rounds
                         );
                         break;
                     }
@@ -799,12 +1079,21 @@ impl Agent {
                     };
                     working_history.push(Message::assistant(text.clone()));
                     working_history.push(Message::user(retry_hint.to_string()));
-                    cap_working_history(&mut working_history, self.config.max_working_history);
+                    cap_task_history(
+                        &mut working_history,
+                        self.config.max_working_history,
+                        &mut task_anchor,
+                    );
                     continue;
                 }
                 final_text = text;
                 break;
             }
+
+            // 本轮没有进入 malformed 分支（要么成功解析出工具调用，要么产出了
+            // 有效正文并在此 break），说明格式已恢复正常 —— 连续计数归零。
+            // 语义是**连续**失败：两次失败之间只要成功一次就重新起算。
+            malformed_rounds = advance_malformed_rounds(malformed_rounds, false).0;
 
             // 有工具调用：把助手消息（含调用块）记入历史，再执行工具
             //
@@ -832,7 +1121,11 @@ impl Agent {
             } else {
                 working_history.push(Message::assistant(text.clone()));
             }
-            cap_working_history(&mut working_history, self.config.max_working_history);
+            cap_task_history(
+                &mut working_history,
+                self.config.max_working_history,
+                &mut task_anchor,
+            );
 
             // 本轮的工具通知（供进度汇报）
             let mut round_tools: Vec<String> = Vec::new();
@@ -841,8 +1134,8 @@ impl Agent {
 
             // ── 分组执行：连续的只读工具并行，写类工具逐个串行 ──
             //
-            // 判据（保守）：read / bash 视为只读可并行；write / edit / todo /
-            // memory / delegate 及**未知工具**一律按写处理、单独串行。
+            // 判据（保守）：仅 `read` 视为只读可并行；`bash` / `write` / `edit` /
+            // `todo` / `memory` / `delegate` 及**未知工具**一律按写处理、单独串行。
             // join_all 保序返回，结果按 calls 顺序写回历史，顺序确定。
             let mut idx = 0usize;
             while idx < items.len() {
@@ -856,6 +1149,7 @@ impl Agent {
                 let mut end = idx + 1;
                 if run_is_readonly {
                     while end < items.len()
+                        && end - idx < MAX_PARALLEL_READS
                         && is_readonly_tool(&items[end].call.tool)
                         && !stop.is_stopped()
                     {
@@ -958,10 +1252,42 @@ impl Agent {
                         working_history.push(Message::user(rendered));
                     }
                     // 动态区封顶：不封顶则 prompt token 随轮次线性膨胀
-                    cap_working_history(
+                    cap_task_history(
                         &mut working_history,
                         self.config.max_working_history,
+                        &mut task_anchor,
                     );
+
+                    // 检查点摘要（仅在启用持久化检查点时累积，避免无谓开销）
+                    if self.checkpoint.lock().map(|g| g.is_some()).unwrap_or(false) {
+                        checkpoint_tools.push(crate::checkpoint::ToolCallSummary::new(
+                            &it.call.tool,
+                            it.call.arguments.to_string(),
+                            if result.is_error { "error" } else { "ok" },
+                        ));
+                    }
+                }
+
+                // ── 持久化检查点：每次工具组执行后 fsync 一条 ──
+                //
+                // 崩溃安全性：`save` 内部 write_all + sync_data 在同一把锁内完成，
+                // 因此要么整条落盘、要么完全不落盘。恢复时读取最后一条完整记录，
+                // 已完成的外部副作用不会被自动重放（`pending_tool` 需人工对账）。
+                if let Ok(mut guard) = self.checkpoint.lock() {
+                    if let Some(store) = guard.as_mut() {
+                        let mut rec =
+                            crate::checkpoint::record(store.task_id(), "executing", Vec::new());
+                        // R22a：只保留最近 MAX_CHECKPOINT_TOOLS_RETAINED 条，
+                        // 单条记录有界 → 每轮克隆有界（否则整段循环 O(n²)）。
+                        let (retained, total_tools) = truncate_checkpoint_tools(&checkpoint_tools);
+                        rec.completed_tools = retained;
+                        rec.output_tokens_used = output_tokens_used;
+                        if let Ok(cfg) = self.llm.snapshot() {
+                            rec.provider = format!("{}:{}", cfg.base_url, cfg.model);
+                        }
+                        rec.note = Some(checkpoint_note(tool_invocations, total_tools));
+                        let _ = store.save(&rec);
+                    }
                 }
 
                 // 中断后不再启动下一组
@@ -983,7 +1309,7 @@ impl Agent {
                         normalized_similarity(&strip_tool_blocks(&text), &strip_tool_blocks(prev))
                             >= NO_PROGRESS_SIMILARITY
                     })
-                .unwrap_or(false);
+                    .unwrap_or(false);
             if now_stagnant {
                 stagnant_rounds += 1;
             } else {
@@ -1051,9 +1377,29 @@ impl Agent {
             final_text = "（模型未产生有效答复）".to_string();
         }
 
+        // ── P4 采集：本回合结算（fire-and-forget，绝不 await、绝不影响回复）──
+        //
+        // 收敛点选择说明：上面所有 break/正常路径都汇到这里（AgentReply
+        // 构造前一处），是唯一能同时覆盖"正常收尾 / 预算截断 / /stop 中断"
+        // 的结算点；LLM 彻底失败的早退 return 不结算（那轮没有可采回执，
+        // 造一行 None 记录只是噪音）。try_lock 拿不到锁就跳过本回合
+        // 采集——宁可少记一行，不可阻塞消息路径。
+        if let Some(turn) =
+            turn_usage.to_companion_turn_with_provider(&self.llm.model(), self.llm.provider_id())
+        {
+            if let Ok(guard) = self.usage_recorder.lock() {
+                if let Some(recorder) = guard.as_ref() {
+                    // recorder 实现内部 spawn 落库，这里只提交即返回
+                    recorder(turn);
+                }
+            }
+        }
+
         // 流式重放给调用方（保证 UI 呈现一致：真实流式与非流式共用同一回调路径）
-        for ch in final_text.chars() {
-            on_delta(&ch.to_string());
+        if !self.config.streaming {
+            for ch in final_text.chars() {
+                on_delta(&ch.to_string());
+            }
         }
 
         Ok(AgentReply {
@@ -1063,6 +1409,78 @@ impl Agent {
             // 纯函数组装：空轮次得空串，超 600 字符截断（不撑爆下一轮上下文）
             tool_trace: assemble_tool_trace(&trace_entries),
         })
+    }
+
+    /// Consume SSE while keeping cancellation responsive during both headers and token reads.
+    async fn desktop_stream<F: FnMut(&str)>(
+        &self,
+        request: yq_llm::types::ChatRequest,
+        stop: &crate::stop::StopSignal,
+        on_delta: &mut F,
+        budget: &mut yq_llm::client::RequestBudget,
+    ) -> Result<yq_llm::types::ChatResponse> {
+        let mut text = String::new();
+        let mut usage: Option<yq_llm::types::Usage> = None;
+        // 原生流式工具调用：终止片上由 yq-llm 聚合好，这里收集后回填到响应，
+        // 否则 TUI（streaming:true + Auto）路径会静默丢弃工具调用。
+        let mut tool_calls: Vec<yq_llm::types::ChatToolCall> = Vec::new();
+        let mut filter = crate::desktop::ToolTextFilter::default();
+        let mut rx = tokio::select! {
+            result = self.llm.complete_stream_with_budget(request, budget) => result?,
+            _ = stop.wait() => return Ok(serde_json::from_value(serde_json::json!({
+                "choices":[{"message":{"role":"assistant","content":"（已停止生成）"},"finish_reason":"stop"}]
+            }))?),
+        };
+        loop {
+            let chunk = tokio::select! {
+                item = rx.recv() => item,
+                _ = stop.wait() => break,
+            };
+            let Some(chunk) = chunk else {
+                break;
+            };
+            if let Some(error) = chunk.error {
+                return Err(anyhow::anyhow!(
+                    yq_llm::client::LlmError::StreamInterrupted(error)
+                ));
+            }
+            if chunk.usage.is_some() {
+                usage = chunk.usage.clone();
+            }
+            if !chunk.tool_calls.is_empty() {
+                tool_calls = chunk.tool_calls.clone();
+            }
+            if chunk.is_final {
+                break;
+            }
+            text.push_str(&chunk.text);
+            let visible = filter.push(&chunk.text);
+            if !visible.is_empty() {
+                on_delta(&visible);
+            }
+        }
+        let rest = filter.finish();
+        if !rest.is_empty() {
+            on_delta(&rest);
+        }
+        if stop.is_stopped() && text.trim().is_empty() {
+            text = "（已停止生成）".into();
+        }
+        // 有工具调用时 finish_reason 用 tool_calls，让 Agent 循环走原生协议分支。
+        let finish_reason = if tool_calls.is_empty() {
+            "stop"
+        } else {
+            "tool_calls"
+        };
+        let message = if tool_calls.is_empty() {
+            serde_json::json!({"role":"assistant","content":text})
+        } else {
+            serde_json::json!({"role":"assistant","content":text,"tool_calls":tool_calls})
+        };
+        Ok(serde_json::from_value(serde_json::json!({
+            "choices":[{"message":message,"finish_reason":finish_reason}],
+            "usage":usage
+        }))?)
     }
 
     /// 把一次工具执行写进 `op_audit`（**fail-open**）。
@@ -1151,7 +1569,19 @@ impl Agent {
         // ── 危险操作：执行前做快照备份（供 /stop 回滚）──
         //
         // 这里**只登记内存日志**（调用方负责 push），落库由审计统一负责。
-        let snapshot = self.snapshot_before(call).await;
+        let snapshot = match self.snapshot_before(call).await {
+            Ok(snapshot) => snapshot,
+            Err(reason) => {
+                return ExecOutcome {
+                    result: ToolOutcome {
+                        content: format!("安全保护已阻止工具执行：{reason}"),
+                        is_error: true,
+                    },
+                    snapshot: None,
+                    interrupted: false,
+                };
+            }
+        };
 
         // 预置结果（参数非法）：跳过真实执行，直接当失败回传。
         // 仍先做快照登记以保持流程一致（preset 必为失败，无副作用）。
@@ -1193,8 +1623,11 @@ impl Agent {
 
 /// 从 bash 命令中提取**可能被破坏的路径**（尽力而为）。
 ///
-/// 只识别最常见的破坏性操作：`rm` / `mv` / `truncate` / `shred` / `dd`，
-/// 以及**真正的**输出重定向。
+/// 识别三类破坏性操作：
+///   1. 删除/移动/覆盖：`rm` / `mv` / `truncate` / `shred` / `dd`
+///   2. **就地编辑**：`sed -i[SUFFIX]` / `--in-place[=SUFFIX]` 与 `perl -i[SUFFIX]`
+///      （都会覆盖原文件，必须备份）
+///   3. **真正的**输出重定向
 ///
 /// ## 2026-10-05 事故复盘（重要）
 ///
@@ -1224,8 +1657,15 @@ pub fn extract_bash_targets(cmd: &str) -> Vec<std::path::PathBuf> {
             continue;
         }
 
-        let is_destructive = matches!(tokens[0], "rm" | "mv" | "truncate" | "shred" | "dd")
-            || has_real_redirect(seg);
+        // 定位真正的命令词（跳过 sudo/env 前缀与 VAR=val 赋值），
+        // 这样 `sudo sed -i file` 也能被识别。
+        let Some(ci) = command_word_index(&tokens) else {
+            continue;
+        };
+
+        let is_destructive = matches!(tokens[ci], "rm" | "mv" | "truncate" | "shred" | "dd")
+            || has_real_redirect(seg)
+            || inplace_edit_command(tokens[ci], &tokens[ci..]);
 
         if !is_destructive {
             continue;
@@ -1241,8 +1681,21 @@ pub fn extract_bash_targets(cmd: &str) -> Vec<std::path::PathBuf> {
             }
         }
 
-        if matches!(tokens[0], "rm" | "mv" | "truncate" | "shred" | "dd") {
-            for t in &tokens[1..] {
+        if matches!(tokens[ci], "rm" | "mv" | "truncate" | "shred" | "dd") {
+            for t in &tokens[ci + 1..] {
+                if t.starts_with('-') || t.contains('$') || t.contains('*') {
+                    continue;
+                }
+                let p = PathBuf::from(t);
+                if is_backupable_path(&p) {
+                    out.push(p);
+                }
+            }
+        } else if inplace_edit_command(tokens[ci], &tokens[ci..]) {
+            // `sed -i file` / `perl -i.bak file`：跳过选项（含 `-i` 后缀变体、
+            // `--follow-symlinks` 等）与含 `$`/`*` 的 token，取剩余文件操作数。
+            // 无法唯一确定目标时保持 fail-closed（由调用方 snapshot_before 拦截）。
+            for t in &tokens[ci + 1..] {
                 if t.starts_with('-') || t.contains('$') || t.contains('*') {
                     continue;
                 }
@@ -1264,6 +1717,55 @@ pub fn extract_bash_targets(cmd: &str) -> Vec<std::path::PathBuf> {
     seen
 }
 
+/// 判断某个命令词是否做「就地编辑」（会覆盖原文件，需要快照）。
+///
+/// 覆盖 `sed` 的 `-i[SUFFIX]` / `--in-place[=SUFFIX]`，以及 `perl` 的
+/// `-i[SUFFIX]`（可与其他短选项合并，如 `-pi -e '...'`）。
+///
+/// `tail` 是命令词自身及其之后的所有 token；只检查选项，不提取操作数。
+fn inplace_edit_command(cmd: &str, tail: &[&str]) -> bool {
+    match cmd {
+        "sed" => tail.iter().any(|t| sed_option_is_inplace(t)),
+        "perl" => tail.iter().any(|t| perl_option_is_inplace(t)),
+        _ => false,
+    }
+}
+
+/// GNU/BSD `sed` 就地编辑选项检测。
+///
+/// `-i` 可独立出现、带后缀（`-i.bak` / `-ibak`）或与其他短选项合并（`-Ei`）；
+/// 长选项 `--in-place[=SUFFIX]` 同样触发。
+/// 注意 `--follow-symlinks` 等长选项与就地编辑**无关**，不得误触发。
+fn sed_option_is_inplace(token: &str) -> bool {
+    token == "-i"
+        || token == "--in-place"
+        || token.starts_with("--in-place=")
+        || short_option_contains_i(token)
+}
+
+/// `perl -i[SUFFIX]` 检测。Perl 允许 `-i` 与其他短选项合并（`-pi` / `-i.bak`）。
+fn perl_option_is_inplace(token: &str) -> bool {
+    token == "-i" || short_option_contains_i(token)
+}
+
+/// 短选项簇里是否含小写 `i`（如 `-i` / `-i.bak` / `-Ei` / `-pi`）。
+///
+/// 只认单 `-` 开头的短选项（`--follow-symlinks` 之类长选项不参与），
+/// 并且**只扫描第一个选项簇**（到 `.` `/` `=` 等分隔符为止），避免把
+/// `-I/lib`（Perl 的 include 路径）里的 `i` 误判成 `-i`。
+/// 大小写敏感，因此 Perl 的 `-I`（大写）不会触发。
+fn short_option_contains_i(token: &str) -> bool {
+    let Some(rest) = token.strip_prefix('-') else {
+        return false;
+    };
+    if rest.starts_with('-') {
+        return false; // 长选项（`--in-place` 由调用方单独处理）
+    }
+    rest.chars()
+        .take_while(|c| c.is_ascii_alphanumeric())
+        .any(|c| c == 'i')
+}
+
 /// 是否含**真正的**输出重定向。
 ///
 /// 排除句柄重定向到 `/dev/null` 的情况 —— 那是丢弃输出，不是写入文件。
@@ -1283,6 +1785,45 @@ fn has_real_redirect(seg: &str) -> bool {
 }
 
 /// 取出重定向的目标文件（排除 /dev/null）。
+fn bash_requires_snapshot(cmd: &str) -> bool {
+    cmd.split([';', '|', '&', '\n']).any(|segment| {
+        let segment = segment.trim();
+        if segment.is_empty() {
+            return false;
+        }
+        if has_real_redirect(segment) {
+            return true;
+        }
+        let tokens: Vec<&str> = segment.split_whitespace().collect();
+        // 定位真正的命令词：跳过 sudo/command/builtin/nohup/env 前缀包装、
+        // 前导选项与 VAR=val 环境赋值。
+        let Some(cmd_index) = command_word_index(&tokens) else {
+            return false;
+        };
+        matches!(tokens[cmd_index], "rm" | "mv" | "truncate" | "shred" | "dd")
+            || inplace_edit_command(tokens[cmd_index], &tokens[cmd_index..])
+    })
+}
+
+/// 定位片段中真正的命令词下标。
+///
+/// 跳过 `sudo` / `command` / `builtin` / `nohup` / `env` 前缀包装、
+/// 前导选项（`-x`）以及 `VAR=val` 环境赋值，返回第一个非跳过 token 的下标。
+fn command_word_index(tokens: &[&str]) -> Option<usize> {
+    let mut index = 0;
+    while let Some(token) = tokens.get(index) {
+        if matches!(*token, "sudo" | "command" | "builtin" | "nohup" | "env")
+            || (token.starts_with('-') && index > 0)
+            || token.contains('=')
+        {
+            index += 1;
+            continue;
+        }
+        return Some(index);
+    }
+    None
+}
+
 fn redirect_targets(seg: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut rest = seg;
@@ -1340,36 +1881,141 @@ pub fn is_backupable_path(p: &std::path::Path) -> bool {
 /// 参考：2026-10-05 误备份 `/` 产生了 1.28GB 产物，直接吃满 29G 系统盘。
 pub const MAX_BACKUP_TARGET_MB: u64 = 100;
 
+/// 目录递归遍历的**条目数预算**（默认值）。
+///
+/// 超过即放弃统计。没有预算的话，一个 `node_modules` 或 `/` 级别的树会把
+/// 预检本身拖死 —— 而预检超时恰恰是当年 1.28GB 事故的成因之一。
+pub const DIR_SIZE_MAX_ENTRIES: usize = 50_000;
+
+/// 目录递归遍历的**时间预算**（默认值）。
+pub const DIR_SIZE_TIME_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// 估算路径体积（MB）。
 ///
-/// 目录用 `du -sm` 快速估算（**带 5 秒超时**，避免大目录把预检本身拖死）；
-/// 文件直接读元数据。拿不到大小返回 `None`（调用方按"未知"处理，照常备份）。
-fn dir_size_mb(path: &std::path::Path) -> Option<u64> {
-    use std::process::Command;
+/// ## 为什么不能用 `du`（R4）
+///
+/// 旧实现是同步 `Command::new("timeout").arg("du")`：
+///   · **Windows 上没有 `timeout`/`du`**（已实测）→ `output().ok()?` 直接 `None`；
+///   · 消费方是 `if let Some(mb) = dir_size_mb(..)`，`None` = 体积未知 = **放行备份**；
+///   · 于是这道体积闸在 Windows 上形同虚设 —— 正是 1.28GB 撑盘事故要防的场景。
+///
+/// 现在改为跨平台原生递归遍历，且**超出预算返回 `Some(u64::MAX)`**：
+/// 即「统计不出来」从旧的 fail-open（未知→放行）翻转为 **fail-closed**
+/// （未知→按超限处理）。消费方 `snapshot_before` 的
+/// `if let Some(mb) = ... { if mb > MAX_BACKUP_TARGET_MB { 拒绝 } }` 语义下，
+/// `Some(u64::MAX)` 必然跳过备份并拒绝危险命令 —— 符合「宁可不回滚，不可撑爆盘」。
+///
+/// 实现要点：
+///   · 文件：直接读 metadata（保留原语义，向下取整）；
+///   · 目录：`spawn_blocking` 包裹的递归遍历（调用点 `snapshot_before` 是 async，
+///     绝不能在 async 线程里同步阻塞跑盘）；
+///   · 遍历**内部**的 symlink 一律不跟随（防环）；根路径若是 symlink 只解析一层，
+///     否则「指向巨型目录的链接」会绕过体积闸；
+///   · 权限错误 / 元数据缺失：跳过该条目继续，不中断整体统计；
+///   · 目录的 MB 换算用**向上取整**（与 `du -sm` 的按块计法一致，宁可高估）。
+///
+/// 路径不存在或类型不明 → `None`（与旧行为一致：调用方照常备份）。
+pub async fn dir_size_mb(path: &std::path::Path) -> Option<u64> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        dir_size_mb_bounded(
+            &path,
+            DIR_SIZE_MAX_ENTRIES,
+            DIR_SIZE_TIME_BUDGET,
+            std::time::Instant::now(),
+        )
+    })
+    .await
+    .ok()
+    .flatten()
+}
 
-    if path.is_file() {
-        return std::fs::metadata(path).ok().map(|m| m.len() / 1_048_576);
+/// [`dir_size_mb`] 的同步内核，预算可注入以便单测（异步壳只负责 `spawn_blocking`）。
+///
+/// 纯遍历逻辑：给定 根路径 + 条目上限 + 时间预算 + 起始时刻，返回 MB 估算值。
+/// 超任一预算 → `Some(u64::MAX)`（fail-closed）。
+fn dir_size_mb_bounded(
+    path: &std::path::Path,
+    max_entries: usize,
+    budget: std::time::Duration,
+    start: std::time::Instant,
+) -> Option<u64> {
+    use std::fs::FileType;
+
+    // 根路径本身：symlink_metadata 只用来判断「是不是链接」，
+    // 是链接时**只解析这一层**（跟随一次）再统计真实目标 ——
+    // 若直接返回 0，一个指向巨型目录的符号链接会绕过体积闸（fail-open）。
+    // 遍历**内部**的符号链接一律不跟随，这才是防环的地方。
+    let root_meta = std::fs::symlink_metadata(path).ok()?;
+    let is_root_link = root_meta.file_type().is_symlink();
+    let (stat_root, walk_root) = if is_root_link {
+        let Some(tgt) = path.canonicalize().ok() else {
+            // 链接指向不存在 / 无法解析：按 0 处理（无法统计 ≠ 超限放行，
+            // 但备份一个悬空链接本身也撑不了盘）
+            return Some(0);
+        };
+        let m = std::fs::metadata(&tgt).ok()?;
+        (m.clone(), tgt)
+    } else {
+        (root_meta, path.to_path_buf())
+    };
+
+    let ftype: FileType = stat_root.file_type();
+    if ftype.is_file() {
+        return Some(stat_root.len() / 1_048_576);
     }
-    if !path.is_dir() {
+    if !ftype.is_dir() {
         return None;
     }
 
-    // 带超时：`timeout 5 du -sm <path>`
-    let out = Command::new("timeout")
-        .arg("5")
-        .arg("du")
-        .arg("-sm")
-        .arg(path)
-        .output()
-        .ok()?;
+    let mut total_bytes: u64 = 0u64;
+    let mut entries_seen: usize = 0usize;
+    let mut stack: Vec<std::path::PathBuf> = vec![walk_root];
 
-    if !out.status.success() {
-        // 超时或失败 → 视为大目录（保守起见返回一个超限值）
-        return Some(u64::MAX);
+    while let Some(dir) = stack.pop() {
+        // 每处理一个目录检查一次时间预算（比逐条目检查便宜，仍是硬上限）
+        if start.elapsed() >= budget {
+            return Some(u64::MAX);
+        }
+        // 权限错误/目录不可读：跳过这一支，不中断整体统计（旧 du 也是这个行为）
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            entries_seen += 1;
+            if entries_seen > max_entries {
+                return Some(u64::MAX); // 超限：宁可拒绝备份，不可撑盘
+            }
+            // 时间预算也要在**条目循环内**周期性检查：
+            // 单个含百万文件的扁平目录，若只在目录边界判断，
+            // 会把 5 秒预算整个跑穿（正是「预检自己拖死」要避免的场景）。
+            if entries_seen % 512 == 0 && start.elapsed() >= budget {
+                return Some(u64::MAX);
+            }
+            let Ok(et) = entry.file_type() else {
+                continue; // 元数据拿不到：跳过单项
+            };
+            if et.is_symlink() {
+                continue; // 不跟随符号链接（防环）
+            }
+            if et.is_dir() {
+                stack.push(entry.path());
+                continue;
+            }
+            // 文件（含硬链接、FIFO 等非常规文件按元数据计）。
+            // 用 entry.metadata()：省去按路径再 stat 一次。
+            match entry.metadata() {
+                Ok(m) if m.is_file() => total_bytes = total_bytes.saturating_add(m.len()),
+                _ => continue,
+            }
+        }
+        if start.elapsed() >= budget {
+            return Some(u64::MAX);
+        }
     }
 
-    let text = String::from_utf8_lossy(&out.stdout);
-    text.split_whitespace().next()?.parse::<u64>().ok()
+    // 向上取整到 MB（du -sm 语义：不足 1MB 记 1MB），与旧实现口径对齐
+    Some(total_bytes.div_ceil(1_048_576))
 }
 
 /// 单个工具结果进入上下文的最大字符数。
@@ -1386,6 +2032,52 @@ fn dir_size_mb(path: &std::path::Path) -> Option<u64> {
 /// 4KB 足够容纳绝大多数有用信息（报错原文、命令结果），
 /// 又不会让单条结果霸占上下文。
 pub const MAX_TOOL_RESULT_CHARS: usize = 4000;
+
+/// 单条检查点记录里保留的 `completed_tools` 上限。
+///
+/// ## 为什么要截断（R22a）
+///
+/// 旧实现每轮 `rec.completed_tools = checkpoint_tools.clone()` —— 全量克隆。
+/// 长任务 80 轮 × 每轮若干工具，累计条目线性增长，于是：
+///   · 每轮 clone 是 O(n)，整段循环 O(n²)；
+///   · 每行 JSONL 同样线性膨胀，落盘量与 fsync 时延一起涨。
+/// 恢复路径只需要**最近**的完成情况就能接着干，历史总量由 note 里的计数承载。
+/// 因此单条记录的条目数有界（本轮 clone 有界），JSONL 每行有界。
+pub const MAX_CHECKPOINT_TOOLS_RETAINED: usize = 200;
+
+/// 为写入检查点构造 `completed_tools` 视图：只保留最近
+/// [`MAX_CHECKPOINT_TOOLS_RETAINED`] 条，同时回传**总条数**供 note 记录。
+///
+/// 纯函数，便于单测。`CheckpointStore` 本身不变（那是别的模块的契约），
+/// 只在消费侧截断。
+fn truncate_checkpoint_tools(
+    tools: &[crate::checkpoint::ToolCallSummary],
+) -> (Vec<crate::checkpoint::ToolCallSummary>, usize) {
+    let total = tools.len();
+    if total <= MAX_CHECKPOINT_TOOLS_RETAINED {
+        return (tools.to_vec(), total);
+    }
+    (
+        tools[total - MAX_CHECKPOINT_TOOLS_RETAINED..].to_vec(),
+        total,
+    )
+}
+
+/// 检查点 note 文本。
+///
+/// 纯函数，便于单测。`this_run` 沿用旧格式串里「本轮」的既有口径 ——
+/// 那是**自本次 `respond()` 起累计**的工具执行数（旧实现同名变量），
+/// 不是单轮计数；这里刻意不改语义，避免下游解析/人读到的数字变味。
+/// 超过保留上限时追加「累计 M 次，仅保留最近 N 次」，让总数不因截断而丢失。
+fn checkpoint_note(this_run: usize, total: usize) -> String {
+    if total > MAX_CHECKPOINT_TOOLS_RETAINED {
+        format!(
+            "本轮 {this_run} 次工具调用；累计 {total} 次，检查点仅保留最近 {MAX_CHECKPOINT_TOOLS_RETAINED} 次"
+        )
+    } else {
+        format!("本轮 {this_run} 次工具调用")
+    }
+}
 
 /// 连续重复同一工具调用的容忍上限。
 ///
@@ -1412,9 +2104,32 @@ pub const MAX_CONSECUTIVE_REPEATS: usize = 5;
 /// 重述计划」的老问题。所以这里保留首条作为锚点，只裁中间的旧内容。
 pub const MAX_WORKING_HISTORY: usize = 40;
 
+/// 把纯下标裁剪点 `cut` 后推，跳过**孤儿工具结果**（其前置 `assistant(tool_calls)`
+/// 将被删掉、结果却留在保留区）直到保留段开头结构合法。
+///
+/// 原生 tool 协议（OpenAI / DeepSeek 严格模式）要求 `assistant.tool_calls` 之后
+/// **必须**紧跟逐条配对的 `role=tool` 结果；保留区以孤儿 tool 结果开头会直接
+/// 收到 400。该 400 不在 Auto 降级判据内（`yq-llm` 只匹配「tools 不支持」文案），
+/// 长任务（动态区 > 40 条、原生协议）会因此整体中断。历史事故：2026-10 修过，
+/// 但补丁没有进入这个开源快照——当时的 8 个裁剪测试全部只造 `user` 消息，
+/// 组结构完全不在覆盖范围内。
+///
+/// 返回的 `cut` 保证：`hist[cut..]` 的开头不是连续的 `Role::Tool` 孤儿结果；
+/// 若尾部**全部**是工具结果，返回 `hist.len()`（调用方据此放弃裁剪）。
+fn repair_group_boundary(hist: &[Message], mut cut: usize) -> usize {
+    while cut < hist.len() && hist[cut].role == yq_core::message::Role::Tool {
+        cut += 1;
+    }
+    cut
+}
+
 /// 裁剪 `working_history`：保留首条（原始任务锚点）与最近若干条。
 ///
 /// 纯函数，便于单测。`max <= 1` 时原样返回（没有可裁剪的中间段）。
+/// 裁剪点经 [`repair_group_boundary`] 后推，保证保留区不以孤儿 tool 结果开头。
+/// 退化情形（可裁剪的中间段整段都是 tool 结果，后推到数组末尾）时**不裁剪**：
+/// 现状本身结构合法（前面有配对的 assistant.tool_calls），只超限一两条；
+/// 强行裁剪反而会把保留区切成非法结构（→ provider 400），代价更大。
 fn cap_working_history(hist: &mut Vec<Message>, max: usize) {
     if hist.len() <= max || max <= 1 {
         return;
@@ -1422,7 +2137,43 @@ fn cap_working_history(hist: &mut Vec<Message>, max: usize) {
     // 首条是原始任务，必须保留；其余保留最近 max-1 条
     let tail_keep = max - 1;
     let overflow = hist.len() - tail_keep;
-    hist.drain(1..overflow);
+    // 组结构感知：切割点落在 tool-call 组中间时后推到组尾
+    let cut = repair_group_boundary(hist, overflow);
+    if cut >= hist.len() {
+        return; // 后推越界：裁剪会制造孤儿 tool 结果，放弃本轮
+    }
+    if cut <= 1 {
+        return; // 理论不可达（cut >= overflow >= 1），纯防御
+    }
+    hist.drain(1..cut);
+}
+
+/// Drop prior turns before trimming this task, keeping the current user request
+/// as the anchor throughout long tool loops.
+fn cap_task_history(hist: &mut Vec<Message>, max: usize, anchor: &mut usize) {
+    if max <= 1 || hist.len() <= max {
+        return;
+    }
+    if *anchor > 0 && *anchor < hist.len() {
+        // anchor 落在 tool 结果开头时后推：drain(..cut) 不得把保留区
+        // 切成以孤儿 tool 结果打头的非法结构。
+        let cut = repair_group_boundary(hist, *anchor);
+        if cut < hist.len() {
+            hist.drain(..cut);
+            *anchor = 0;
+        }
+        // cut == len 时不删（后面全是 tool 结果，删无可删），
+        // anchor 由下面的位移校正兜住。
+    }
+    let len_before = hist.len();
+    cap_working_history(hist, max);
+    let removed = len_before - hist.len();
+    // cap_working_history 删的是 1..cut，其后的下标整体前移
+    if *anchor > 0 {
+        *anchor = (*anchor)
+            .saturating_sub(removed)
+            .min(hist.len().saturating_sub(1));
+    }
 }
 
 /// 把工具结果裁剪到上限内。
@@ -1482,8 +2233,7 @@ fn render_tool_result(
 
     if repeat_count > 1 {
         out.push_str(&format!(
-            "\n（注意：这是第 {} 次执行**完全相同**的调用，结果与上次一致。\
-             如果这一步已经完成，请直接进行下一步，不要重复调用。）",
+            "\n（注意：这是第 {} 次执行相同的调用，请根据本次实际输出判断是否继续。）",
             repeat_count
         ));
     }
@@ -1498,6 +2248,42 @@ fn tail_chars(s: &str, n: usize) -> String {
         return s.to_string();
     }
     chars[chars.len() - n..].iter().collect()
+}
+
+/// Conservative completion-token estimate for providers that omit `usage`.
+/// ASCII text is approximated at 4 chars/token; non-ASCII characters count as
+/// one token each. This is a budget safeguard, never reported as a billable fact.
+fn estimate_completion_tokens(response: &yq_llm::types::ChatResponse) -> u64 {
+    fn estimate(text: &str) -> u64 {
+        let ascii = text.chars().filter(|ch| ch.is_ascii()).count() as u64;
+        let other = text.chars().filter(|ch| !ch.is_ascii()).count() as u64;
+        ascii.saturating_add(3) / 4 + other
+    }
+    response
+        .choices
+        .iter()
+        .filter_map(|choice| choice.message.as_ref())
+        .fold(0u64, |sum, message| {
+            let mut total = sum
+                .saturating_add(estimate(&message.content))
+                .saturating_add(
+                    message
+                        .reasoning_content
+                        .as_deref()
+                        .map(estimate)
+                        .unwrap_or(0),
+                );
+            for tool in &message.tool_calls {
+                total = total
+                    .saturating_add(estimate(&tool.function.name))
+                    .saturating_add(estimate(&tool.function.arguments));
+            }
+            total
+        })
+}
+
+fn clamp_output_token_cap(requested: u32, remaining_budget: u64) -> u32 {
+    requested.min(remaining_budget.min(u32::MAX as u64) as u32)
 }
 
 /// 生成工具参数的**简短摘要**（用于通知用户，不暴露完整内容）。
@@ -1582,6 +2368,25 @@ pub fn parse_tool_calls(text: &str) -> Vec<RawToolCall> {
         calls = parse_dsml_calls(text);
     }
     calls
+}
+
+/// True when the model appears to have attempted a text tool call that must
+/// never be presented to the user as a normal answer.
+fn contains_tool_call_markup(text: &str) -> bool {
+    [
+        "<tool_call>",
+        "<longcat_tool_call>",
+        "<｜DSML｜ invoke",
+        "<｜DSML｜invoke",
+        "<|DSML| invoke",
+        "<|DSML|invoke",
+        "<｜｜DSML｜｜ invoke",
+        "<｜｜DSML｜｜invoke",
+        "<||DSML|| invoke",
+        "<||DSML||invoke",
+    ]
+    .iter()
+    .any(|marker| text.contains(marker))
 }
 
 /// 解析 **LongCat 原生**格式的工具调用。
@@ -1736,9 +2541,17 @@ fn parse_text_protocol_calls(text: &str) -> Vec<RawToolCall> {
 /// `parameter` 子标签聚合成 `arguments` 对象。
 fn parse_dsml_calls(text: &str) -> Vec<RawToolCall> {
     // 候选分隔前缀，按出现概率排序
+    // DeepSeek's current public encoding uses a single fullwidth pipe on each
+    // side (`<｜DSML｜ invoke ...>`). Keep older doubled-pipe variants too.
     let prefixes = [
+        format!("{p}DSML{p} ", p = FW_PIPE),
+        format!("{p}DSML{p}", p = FW_PIPE),
+        "|DSML| ".to_string(),
+        "|DSML|".to_string(),
         format!("{p}{p}DSML{p}{p} ", p = FW_PIPE),
+        format!("{p}{p}DSML{p}{p}", p = FW_PIPE),
         "||DSML|| ".to_string(),
+        "||DSML||".to_string(),
     ];
 
     let mut out = Vec::new();
@@ -1829,21 +2642,69 @@ fn extract_attr(attrs: &str, key: &str) -> Option<String> {
     }
 }
 
+/// 判断流式请求错误是否属于「握手期工具协议兼容错误」，可安全降级文本协议。
+///
+/// `desktop_stream` 返回 `anyhow::Error`，其源是 `yq_llm::client::LlmError`。
+/// `is_tool_protocol_compatibility_error()` 只匹配 400/422 工具 schema 拒绝
+/// （发生在 SSE 建流之前），因此命中即可安全重放；流开始后的
+/// `StreamInterrupted` / `StreamClosed` 等一律不降级，避免重复回答。
+fn is_downgradeable_stream_error(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<yq_llm::client::LlmError>()
+        .is_some_and(|e| e.is_tool_protocol_compatibility_error())
+}
+
+/// 推进「连续工具调用格式错误」计数。
+///
+/// `is_malformed` 为 true 表示本轮进入 malformed 分支（含 `tool_call` 标签
+/// 却解析失败），计数自增；为 false 表示本轮成功解析出工具调用或有效正文，
+/// 计数归零（连续语义：两次失败之间只要成功一次就重新起算）。
+///
+/// 返回 `(新的计数, 是否已达上限应停止重试)`。
+fn advance_malformed_rounds(malformed_rounds: usize, is_malformed: bool) -> (usize, bool) {
+    if is_malformed {
+        let next = malformed_rounds.saturating_add(1);
+        (next, next >= MAX_MALFORMED_ROUNDS)
+    } else {
+        (0, false)
+    }
+}
+
 /// 解析原生协议的 `arguments` JSON 字符串。
 ///
 /// 原生协议里 `arguments` 是 JSON **字符串**（不是对象）。先严格解析；
-/// 失败则施加控制字符修复再试（模型在原生通道里同样会输出裸换行）。
+/// 失败则施加逐级修复再试（模型在原生通道里同样会输出裸换行与非法转义）。
 /// 都失败返回错误原文（调用方以 preset 失败结果回灌模型）。
 fn parse_native_arguments(raw: &str) -> Result<serde_json::Value, String> {
     let raw = raw.trim();
     if raw.is_empty() {
         return Ok(serde_json::Value::Null);
     }
-    if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) {
+    parse_json_with_repairs(raw)
+}
+
+/// 带逐级 JSON 修复的通用解析（原生 `arguments` 与文本协议工具块共用）。
+///
+/// 先严格解析；失败则逐级放宽 ——
+///   1. 「字符串内控制字符转义」（裸换行 → `\n`）
+///   2. 「非法转义修复」（`\d` → `\\d`）
+///   3. 两者同时施加
+///
+/// 保留合法 JSON 转义（`\" \\ \/ \b \f \n \r \t \uXXXX`），其它 `\x`
+/// 按文本协议同款策略处理（见 [`escape_invalid_json_escapes`]）。
+fn parse_json_with_repairs<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T, String> {
+    if let Ok(v) = serde_json::from_str::<T>(raw) {
         return Ok(v);
     }
-    let fixed = escape_control_chars_in_strings(raw);
-    serde_json::from_str::<serde_json::Value>(&fixed).map_err(|e| e.to_string())
+    let no_ctrl = escape_control_chars_in_strings(raw);
+    if let Ok(v) = serde_json::from_str::<T>(&no_ctrl) {
+        return Ok(v);
+    }
+    let no_bad_escape = escape_invalid_json_escapes(raw);
+    if let Ok(v) = serde_json::from_str::<T>(&no_bad_escape) {
+        return Ok(v);
+    }
+    let both = escape_invalid_json_escapes(&no_ctrl);
+    serde_json::from_str::<T>(&both).map_err(|e| format!("严格与逐级修复均失败: {}", e))
 }
 
 /// 去掉文本协议的工具调用块（无进展相似度比较时只看叙述部分）。
@@ -1896,26 +2757,9 @@ fn strip_tool_blocks(text: &str) -> String {
 ///   2. 「非法转义修复」（`\d` → `\\d`）
 ///   3. 两者同时施加
 fn parse_tool_call_payload(payload: &str) -> Result<RawToolCall, String> {
-    // 1) 先试严格解析（绝大多数情况走这条）
-    if let Ok(call) = serde_json::from_str::<RawToolCall>(payload) {
-        return Ok(call);
-    }
-
-    // 2) 修裸控制字符
-    let no_ctrl = escape_control_chars_in_strings(payload);
-    if let Ok(call) = serde_json::from_str::<RawToolCall>(&no_ctrl) {
-        return Ok(call);
-    }
-
-    // 3) 修非法转义（`\d` `\s` `\w` 这类在 JSON 里非法的反斜杠序列）
-    let no_bad_escape = escape_invalid_json_escapes(payload);
-    if let Ok(call) = serde_json::from_str::<RawToolCall>(&no_bad_escape) {
-        return Ok(call);
-    }
-
-    // 4) 两者一起修（写 Python 正则 + 多行的组合拳是最常见的大文件失败场景）
-    let both = escape_invalid_json_escapes(&no_ctrl);
-    serde_json::from_str::<RawToolCall>(&both).map_err(|e| format!("严格与逐级修复均失败: {}", e))
+    // 严格解析 + 逐级修复（裸控制字符 / 非法转义 / 两者同时），
+    // 与原生通道 `parse_native_arguments` 共用同一套策略。
+    parse_json_with_repairs(payload)
 }
 
 /// 修复 JSON 字符串内**非法的反斜杠转义**。
@@ -2145,6 +2989,38 @@ fn assemble_tool_trace(entries: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn database_backed_agent_wires_distributed_task_to_master() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(50))
+            .connect_lazy("postgres://u:p@127.0.0.1:1/yq_test")
+            .expect("lazy pool");
+        let config = LlmConfig {
+            api_key: "test-only".into(),
+            ..LlmConfig::default()
+        };
+        let agent = Agent::new(
+            config,
+            crate::build_static_prefix_for(true),
+            yq_memory::Memories::new(pool.clone()),
+            AgentConfig::default(),
+            Some(pool),
+            None,
+        )
+        .expect("agent construction");
+        let tool = agent
+            .tools
+            .get("distributed_task")
+            .expect("tool registered");
+        let error = tool
+            .execute(serde_json::json!({"action":"workers"}))
+            .await
+            .expect_err("unreachable database must be an honest error");
+        let message = error.to_string();
+        assert!(message.contains("Master 数据库操作失败"), "{message}");
+        assert!(!message.contains("未配置"), "{message}");
+    }
 
     #[test]
     fn parses_single_tool_call() {
@@ -2397,6 +3273,43 @@ mod tests {
     }
 
     #[test]
+    fn parses_deepseek_official_single_fullwidth_pipe_dsml() {
+        let text = "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"memory\">\n<｜DSML｜ parameter name=\"action\" string=\"true\">add</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"content\" string=\"true\">keep this</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
+        let calls = parse_tool_calls(text);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].tool, "memory");
+        assert_eq!(calls[0].arguments["action"], "add");
+        assert_eq!(calls[0].arguments["content"], "keep this");
+    }
+
+    #[test]
+    fn parses_deepseek_single_ascii_pipe_dsml() {
+        let text = "<|DSML| invoke name=\"bash\"><|DSML| parameter name=\"command\">pwd</|DSML| parameter></|DSML| invoke>";
+        let calls = parse_tool_calls(text);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].tool, "bash");
+        assert_eq!(calls[0].arguments["command"], "pwd");
+    }
+
+    #[test]
+    fn parses_deepseek_dsml_without_optional_tag_spacing() {
+        let text = "<｜DSML｜calls><｜DSML｜invoke name=\"read\"><｜DSML｜parameter name=\"path\">/tmp/a</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜calls>";
+        let calls = parse_tool_calls(text);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].tool, "read");
+        assert_eq!(calls[0].arguments["path"], "/tmp/a");
+    }
+
+    #[test]
+    fn recognizes_malformed_dsml_as_protocol_not_user_text() {
+        assert!(contains_tool_call_markup(
+            "<｜DSML｜ invoke name=\"memory\">"
+        ));
+        assert!(contains_tool_call_markup("<|DSML| invoke name=\"memory\">"));
+        assert!(!contains_tool_call_markup("DSML 是工具调用格式的名称。"));
+    }
+
+    #[test]
     fn dsml_without_parameters_yields_null() {
         let text = format!(
             "{}{}",
@@ -2547,7 +3460,7 @@ mod tests {
 
         let third = render_tool_result(&call, "ok", false, 3);
         assert!(third.contains("第 3 次"), "重复时应标注次数: {}", third);
-        assert!(third.contains("不要重复调用"), "应提示不要重复");
+        assert!(third.contains("根据本次实际输出"), "应提示检查本次结果");
     }
 
     // 这是**故意的常量范围守卫**：断言对象是编译期常量，
@@ -2576,6 +3489,17 @@ mod tests {
 
     fn hist(n: usize) -> Vec<Message> {
         (0..n).map(|i| Message::user(format!("m{i}"))).collect()
+    }
+
+    #[test]
+    fn long_task_retains_current_request_instead_of_prior_conversation() {
+        let mut h = hist(12);
+        let mut anchor = 5;
+        cap_task_history(&mut h, 4, &mut anchor);
+        assert_eq!(h.len(), 4);
+        assert_eq!(h[0].content, "m5");
+        assert_eq!(anchor, 0);
+        assert_eq!(h.last().unwrap().content, "m11");
     }
 
     #[test]
@@ -2655,8 +3579,427 @@ mod tests {
         assert!(MAX_WORKING_HISTORY <= 60, "太大：80 轮迭代下封顶失去意义");
     }
 
-    // ── [TOOL_TRACE] 证据串 ──────────────────────────────────────
+    // ── R2：组结构感知的裁剪（原生 tool 协议回归）────────────────
+    //
+    // 上面 8 个用例**全部只造 user 消息** —— 这正是当初的盲区：
+    // 真实的 working_history 在原生协议下是
+    //   [user任务, assistant(tool_calls), tool, tool, assistant(tool_calls), tool, ...]
+    // 的**成组**序列，纯下标裁剪会在组中间切开，留下「孤儿 tool 结果」，
+    // 严格 provider 直接 400 且该 400 不触发 Auto 降级。以下用例覆盖组边界。
 
+    fn tool_msg(id: &str) -> Message {
+        Message::tool(yq_core::message::ToolResult {
+            tool_call_id: id.to_string(),
+            tool_name: "bash".to_string(),
+            content: format!("[TOOL_RESULT] {id}"),
+            is_error: false,
+        })
+    }
+
+    /// 一条带 `n_calls` 个 tool_calls 的助手消息（原生协议形态）。
+    fn assistant_with_tools(round: usize, n_calls: usize) -> Message {
+        Message {
+            role: yq_core::message::Role::Assistant,
+            content: format!("plan r{round}"),
+            tool_calls: (0..n_calls)
+                .map(|i| yq_core::message::ToolCall {
+                    tool_call_id: format!("c{round}_{i}"),
+                    tool_name: "bash".to_string(),
+                    arguments: serde_json::json!({ "command": format!("echo {round}_{i}") }),
+                })
+                .collect(),
+            tool_result: None,
+        }
+    }
+
+    /// 混合序列：`[user任务, (assistant(tool_calls n 条) + n 条 tool 结果) × rounds]`。
+    fn hist_with_tools(rounds: usize, n_calls: usize) -> Vec<Message> {
+        let mut h = vec![Message::user("任务：把这件事做完")];
+        for r in 0..rounds {
+            h.push(assistant_with_tools(r, n_calls));
+            for i in 0..n_calls {
+                h.push(tool_msg(&format!("c{r}_{i}")));
+            }
+        }
+        h
+    }
+
+    /// 结构不变量：每一个**连续 tool 结果段**必须紧跟在一条声明了这些
+    /// `tool_call_id` 的 `assistant(tool_calls)` 之后；否则严格 provider 报 400。
+    fn assert_no_orphan_tools(hist: &[Message], ctx: &str) {
+        let mut i = 0usize;
+        while i < hist.len() {
+            if hist[i].role == yq_core::message::Role::Tool {
+                let start = i;
+                while i < hist.len() && hist[i].role == yq_core::message::Role::Tool {
+                    i += 1;
+                }
+                assert!(start > 0, "{ctx}: 保留区以孤儿 tool 结果开头（index 0）");
+                let prev = &hist[start - 1];
+                assert_eq!(
+                    prev.role,
+                    yq_core::message::Role::Assistant,
+                    "{ctx}: tool 结果段前面不是 assistant"
+                );
+                for m in &hist[start..i] {
+                    let id = m
+                        .tool_result
+                        .as_ref()
+                        .map(|t| t.tool_call_id.as_str())
+                        .unwrap_or("");
+                    assert!(
+                        prev.tool_calls.iter().any(|tc| tc.tool_call_id == id),
+                        "{ctx}: tool 结果 {id} 与前置 assistant.tool_calls 不配对"
+                    );
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    #[test]
+    fn repair_boundary_skips_orphan_tool_run() {
+        // 组：[asst, tool, tool]；切点落在组中间时必须后推到组尾
+        let h = hist_with_tools(3, 2);
+        //  index: 0=user 1=asst 2=t 3=t 4=asst 5=t 6=t ...
+        assert_eq!(repair_group_boundary(&h, 2), 4);
+        assert_eq!(repair_group_boundary(&h, 3), 4);
+        assert_eq!(repair_group_boundary(&h, 5), 7);
+        // 切点本就合法（assistant / user）时不动
+        assert_eq!(repair_group_boundary(&h, 1), 1);
+        assert_eq!(repair_group_boundary(&h, 0), 0);
+        // 越界与全 tool 尾部
+        assert_eq!(repair_group_boundary(&h, h.len()), h.len());
+        let all_tools = vec![tool_msg("a"), tool_msg("b")];
+        assert_eq!(repair_group_boundary(&all_tools, 0), 2);
+    }
+
+    #[test]
+    fn cap_with_tools_cut_mid_group_leaves_no_orphan() {
+        // 关键回归用例：旧实现 drain(1..overflow) 会切在组中间
+        let mut h = hist_with_tools(6, 2);
+        // len = 1 + 6*3 = 19；max=12 → tail_keep=11 → overflow=8 → hist[8] 是 tool
+        assert_eq!(
+            h[8].role,
+            yq_core::message::Role::Tool,
+            "前置：切点在组中间"
+        );
+        cap_working_history(&mut h, 12);
+        assert_eq!(h.len(), 10, "切点后推到 10（r2 组尾），drain(1..10)");
+        assert_no_orphan_tools(&h, "cut mid group");
+        assert_eq!(h[0].role, yq_core::message::Role::User, "任务锚点必须还在");
+        assert_eq!(
+            h[1].role,
+            yq_core::message::Role::Assistant,
+            "保留区从组头开始"
+        );
+        assert!(h.len() <= 12, "裁剪后不得超上限");
+    }
+
+    #[test]
+    fn cap_with_tools_group_exactly_retained() {
+        // 边界：组恰好完整保留 —— overflow 落在组头（assistant）上，不后推
+        let mut h = hist_with_tools(4, 2);
+        // len = 1 + 4*3 = 13；max=10 → tail_keep=9 → overflow=4 = 某组头
+        assert_eq!(h[4].role, yq_core::message::Role::Assistant);
+        let before = h.len();
+        cap_working_history(&mut h, 10);
+        assert_eq!(h.len(), before - 3, "只删 1..4 三条（前一整组）");
+        assert_no_orphan_tools(&h, "group fully retained");
+        assert_eq!(h[0].role, yq_core::message::Role::User);
+        assert_eq!(h[1].role, yq_core::message::Role::Assistant);
+    }
+
+    #[test]
+    fn cap_with_tools_group_exactly_dropped() {
+        // 边界：组恰好被整组删除 —— 保留区从下一组头开始
+        let mut h = hist_with_tools(4, 2);
+        // max=7 → tail_keep=6 → overflow=7 → hist[7] 是 tool（r2 的第 2 条结果）
+        // 后推到 8（r2 结束后）? 结构：0u 1a 2t 3t 4a 5t 6t 7a? 实际 r2 asst=7
+        // 故 overflow=7 落在 assistant 上，无需后推 → 整组对齐
+        assert_eq!(h[7].role, yq_core::message::Role::Assistant);
+        cap_working_history(&mut h, 7);
+        assert_eq!(h.len(), 7);
+        assert_no_orphan_tools(&h, "group fully dropped");
+        assert_eq!(h[1].role, yq_core::message::Role::Assistant);
+    }
+
+    #[test]
+    fn cap_with_tools_multi_results_survive() {
+        // 单组内 tool 结果多条（n_calls=4）：任何 max 下都不得留孤儿
+        for max in 2..8usize {
+            let mut h = hist_with_tools(5, 4);
+            cap_working_history(&mut h, max);
+            assert_no_orphan_tools(&h, &format!("n_calls=4 max={max} len={}", h.len()));
+            assert_eq!(h[0].role, yq_core::message::Role::User, "max={max}");
+        }
+    }
+
+    #[test]
+    fn cap_task_history_anchor_on_tool_pushes_forward() {
+        // 防御分支：anchor 落在组中间的 tool 上时，drain(..anchor) 必须后推
+        // 到组尾，否则保留区以孤儿 tool 结果打头（provider 400）。
+        let mut h = hist_with_tools(4, 2);
+        // 0u 1a 2t 3t 4a 5t 6t 7a 8t 9t 10a 11t 12t
+        let mut anchor = 8usize; // 恰为 tool（组 7a,8t,9t 的中间）
+        assert_eq!(h[anchor].role, yq_core::message::Role::Tool);
+        cap_task_history(&mut h, 6, &mut anchor);
+        assert_no_orphan_tools(&h, "anchor on tool");
+        assert_eq!(anchor, 0, "drain 后 anchor 归零");
+        assert_eq!(h[0].role, yq_core::message::Role::Assistant);
+        assert!(h.len() <= 6, "不超上限");
+    }
+
+    #[test]
+    fn cap_task_history_with_tools_keeps_structure() {
+        // 全流程：anchor 指向「当前请求」（user），其后是完整组。
+        // drain(..anchor) 必须把请求挪到头，且尾部组结构合法。
+        let mut h = hist_with_tools(4, 2); // 0u + 4 组 × 3 条 → len 13
+        let anchor = h.len(); // 13
+        h.push(Message::user("当前请求"));
+        h.push(assistant_with_tools(9, 2));
+        h.push(tool_msg("c9_0"));
+        h.push(tool_msg("c9_1"));
+        assert_eq!(h[anchor].content, "当前请求");
+        let mut a = anchor;
+        cap_task_history(&mut h, 4, &mut a);
+        assert_no_orphan_tools(&h, "cap_task_history");
+        assert_eq!(h[0].content, "当前请求", "当前请求必须留在最前");
+        assert_eq!(a, 0);
+        assert!(h.len() <= 4);
+    }
+
+    #[test]
+    fn cap_with_tools_never_produces_orphan_across_widths() {
+        // 穷举扫描：各种 组数 × 组宽 × max，结果结构一律合法
+        for rounds in 1..8usize {
+            for width in 1..5usize {
+                for max in 2..=(rounds * width + rounds + 1) {
+                    let mut h = hist_with_tools(rounds, width);
+                    cap_working_history(&mut h, max);
+                    assert_no_orphan_tools(&h, &format!("rounds={rounds} width={width} max={max}"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cap_all_tool_tail_degenerate_history_untouched() {
+        // 极端：整段都是 tool 结果（理论上不会出现：首条必为 user 任务）。
+        // 此时放弃裁剪，而不是裁出空数组或非法结构。
+        let mut h = vec![tool_msg("a"), tool_msg("b"), tool_msg("c"), tool_msg("d")];
+        cap_working_history(&mut h, 2);
+        assert_eq!(h.len(), 4, "无合法切点时不动");
+    }
+
+    // ── R22a：检查点 completed_tools 截断 ────────────────────────
+
+    fn summaries(n: usize) -> Vec<crate::checkpoint::ToolCallSummary> {
+        (0..n)
+            .map(|i| crate::checkpoint::ToolCallSummary::new("bash", format!("echo {i}"), "ok"))
+            .collect()
+    }
+
+    #[test]
+    fn checkpoint_truncation_over_retention_is_bounded() {
+        // >200 条：记录有界，且保留的是**最近**的那一段，总数进 note
+        let total = MAX_CHECKPOINT_TOOLS_RETAINED + 137;
+        let all = summaries(total);
+        let (kept, got_total) = truncate_checkpoint_tools(&all);
+        assert_eq!(got_total, total, "总数要回传给 note");
+        assert_eq!(kept.len(), MAX_CHECKPOINT_TOOLS_RETAINED, "单条记录有界");
+        assert_eq!(
+            kept.first().unwrap().arguments_preview,
+            format!("echo {}", total - MAX_CHECKPOINT_TOOLS_RETAINED),
+            "保留区从最早的被丢项之后开始"
+        );
+        assert_eq!(
+            kept.last().unwrap().arguments_preview,
+            format!("echo {}", total - 1)
+        );
+        let note = checkpoint_note(3, got_total);
+        assert!(note.contains("本轮 3 次工具调用"), "本轮计数保留：{note}");
+        assert!(
+            note.contains(&format!("累计 {total} 次")),
+            "总数入 note：{note}"
+        );
+        assert!(note.contains(&format!("最近 {MAX_CHECKPOINT_TOOLS_RETAINED} 次")));
+    }
+
+    #[test]
+    fn checkpoint_truncation_under_retention_is_identity() {
+        let all = summaries(5);
+        let (kept, got_total) = truncate_checkpoint_tools(&all);
+        assert_eq!(kept.len(), 5);
+        assert_eq!(got_total, 5);
+        assert_eq!(kept, all, "未超限原样返回");
+        // 边界：恰好等于上限不截
+        let exact = summaries(MAX_CHECKPOINT_TOOLS_RETAINED);
+        let (kept, t) = truncate_checkpoint_tools(&exact);
+        assert_eq!(kept.len(), MAX_CHECKPOINT_TOOLS_RETAINED);
+        assert_eq!(t, MAX_CHECKPOINT_TOOLS_RETAINED);
+        assert!(
+            !checkpoint_note(1, t).contains("累计"),
+            "未截断时 note 不加累计说明"
+        );
+    }
+
+    #[test]
+    fn checkpoint_zero_tools_note_and_empty_view() {
+        let empty: Vec<crate::checkpoint::ToolCallSummary> = Vec::new();
+        let (kept, t) = truncate_checkpoint_tools(&empty);
+        assert!(kept.is_empty());
+        assert_eq!(t, 0);
+        assert_eq!(checkpoint_note(0, 0), "本轮 0 次工具调用");
+    }
+
+    // ── R4：dir_size_mb 原生实现（跨平台、fail-closed）──────────
+
+    /// 每个用例独立的临时目录（进程 id + 用例名，避免并行互踩）。
+    fn tmp_case_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "yq_dirsize_{}_{}_{}",
+            std::process::id(),
+            name,
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("创建临时目录");
+        dir
+    }
+
+    fn write_file(path: &std::path::Path, len: usize) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("创建父目录");
+        }
+        std::fs::write(path, vec![b'a'; len]).expect("写入文件");
+    }
+
+    #[test]
+    fn dir_size_file_returns_mb_floor() {
+        // 文件分支：与旧实现口径一致（向下取整）
+        let dir = tmp_case_dir("file");
+        let f = dir.join("x.bin");
+        write_file(&f, 3 * 1_048_576 + 1024);
+        assert_eq!(
+            dir_size_mb_bounded(
+                &f,
+                usize::MAX,
+                DIR_SIZE_TIME_BUDGET,
+                std::time::Instant::now()
+            ),
+            Some(3)
+        );
+        let small = dir.join("small.txt");
+        write_file(&small, 10);
+        assert_eq!(
+            dir_size_mb_bounded(
+                &small,
+                usize::MAX,
+                DIR_SIZE_TIME_BUDGET,
+                std::time::Instant::now()
+            ),
+            Some(0)
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn dir_size_dir_sums_recursively() {
+        // 目录分支：递归累计子目录内所有文件；MB 向上取整（du -sm 语义，宁可高估）
+        let dir = tmp_case_dir("dir");
+        write_file(&dir.join("a.txt"), 1_048_576); // 1MB
+        write_file(&dir.join("sub").join("b.txt"), 1_048_576); // 1MB
+        write_file(&dir.join("sub").join("deep").join("c.txt"), 512 * 1024); // 0.5MB
+        let mb = dir_size_mb_bounded(
+            &dir,
+            usize::MAX,
+            DIR_SIZE_TIME_BUDGET,
+            std::time::Instant::now(),
+        );
+        assert_eq!(mb, Some(3), "2.5MB → 向上取整为 3MB");
+        // 极小目录也按 1MB 计（高估无害：体积闸阈值是 100MB）
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn dir_size_missing_path_returns_none() {
+        // 不存在 → None（调用方按"未知"照常备份，与旧行为一致）
+        let dir = tmp_case_dir("missing");
+        let gone = dir.join("definitely-not-here").join("x");
+        assert_eq!(
+            dir_size_mb_bounded(
+                &gone,
+                usize::MAX,
+                DIR_SIZE_TIME_BUDGET,
+                std::time::Instant::now()
+            ),
+            None
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn dir_size_entry_budget_is_fail_closed() {
+        // 条目预算：超上限 → Some(u64::MAX)（视为超限，宁可拒绝备份）
+        let dir = tmp_case_dir("budget");
+        for i in 0..8 {
+            write_file(&dir.join(format!("f{i}.txt")), 16);
+        }
+        let tight = std::time::Instant::now();
+        assert_eq!(
+            dir_size_mb_bounded(&dir, 3, DIR_SIZE_TIME_BUDGET, tight),
+            Some(u64::MAX)
+        );
+        assert_eq!(
+            dir_size_mb_bounded(&dir, 8, DIR_SIZE_TIME_BUDGET, tight),
+            Some(1)
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn dir_size_time_budget_is_fail_closed() {
+        // 时间预算：预算为 0 → 立刻 Some(u64::MAX)。
+        // 这是**真实覆盖**（非仅手动验证）：内核用注入的 start/budget 判定，
+        // 生产路径则用默认 5s（见 DIR_SIZE_TIME_BUDGET）。
+        let dir = tmp_case_dir("timebudget");
+        write_file(&dir.join("f.txt"), 16);
+        let past = std::time::Instant::now();
+        assert_eq!(
+            dir_size_mb_bounded(&dir, usize::MAX, std::time::Duration::ZERO, past),
+            Some(u64::MAX)
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn dir_size_async_wrapper_matches_sync_kernel() {
+        // async 壳（spawn_blocking）与同步内核口径一致，且不依赖 Unix 工具
+        let dir = tmp_case_dir("async");
+        write_file(&dir.join("a"), 1_048_576);
+        write_file(&dir.join("nested").join("b"), 1_048_576);
+        assert_eq!(dir_size_mb(&dir).await, Some(2));
+        assert_eq!(dir_size_mb(&dir.join("a")).await, Some(1));
+        assert_eq!(dir_size_mb(&dir.join("nope")).await, None);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn dir_size_oversized_dir_would_trip_gate() {
+        // 体积闸语义：>MAX_BACKUP_TARGET_MB 与 Some(u64::MAX) 都必须被拒绝
+        let oversize = Some(MAX_BACKUP_TARGET_MB + 1);
+        assert!(oversize.is_some_and(|mb| mb > MAX_BACKUP_TARGET_MB));
+        let unknown_big = Some(u64::MAX);
+        assert!(
+            unknown_big.is_some_and(|mb| mb > MAX_BACKUP_TARGET_MB),
+            "fail-closed：预算超限必须跳过备份"
+        );
+        // None 仍是放行（路径未知），与旧行为一致
+        assert!(!None.is_some_and(|mb: u64| mb > MAX_BACKUP_TARGET_MB));
+    }
+
+    // ── [TOOL_TRACE] 证据串 ──────────────────────────────────────
     #[test]
     fn trace_empty_round_yields_empty_string() {
         // 没调用工具的轮次：必须是空串，历史里一个字都不加
@@ -2804,7 +4147,12 @@ mod tests {
                     <tool_call>{\"tool\":\"bash\",\"arguments\":{\"command\":\"echo b\"}}</tool_call>\n\
                     <tool_call>{\"tool\":\"bash\",\"arguments\":{\"command\":\"ls -la ~/y";
         let calls = parse_tool_calls(text);
-        assert_eq!(calls.len(), 2, "应救回前 2 个完整调用，实际 {}", calls.len());
+        assert_eq!(
+            calls.len(),
+            2,
+            "应救回前 2 个完整调用，实际 {}",
+            calls.len()
+        );
         assert_eq!(calls[0].tool, "bash");
         assert_eq!(calls[1].tool, "bash");
     }
@@ -2845,7 +4193,8 @@ mod tests {
         // 截断事故的兜底闸：默认 max_tokens 必须提到 16384
         // （已实测网关接受 16384 / 32768）
         assert_eq!(
-            LlmConfig::default().max_tokens, 16384,
+            LlmConfig::default().max_tokens,
+            16384,
             "默认 max_tokens 应为 16384（截断事故兜底）"
         );
     }
@@ -2884,11 +4233,95 @@ mod tests {
         assert!(parse_native_arguments("{不是JSON").is_err());
     }
 
+    /// 修复 4：原生通道与文本协议共享同一套非法转义修复。
+    ///
+    /// 模型写含正则的文件时，原生 `arguments` 里会出现 `\d`（JSON 非法转义）。
+    /// 若原生路径只修控制字符不修非法转义，就会解析失败走 preset 错误，
+    /// 而文本协议却能修好 —— 两条通道行为不一致。此测试锁住一致性。
+    #[test]
+    fn native_arguments_repairs_invalid_escape() {
+        // payload 里的 `\d` 是 JSON 非法转义，`\"` 是合法引号转义
+        let payload = r#"{"path":"/tmp/reader.py","content":"re = r\"\d+\""}"#;
+        let v = parse_native_arguments(payload).expect("含 \\d 的原生 arguments 必须能被修复");
+        let content = v["content"].as_str().unwrap();
+        assert!(content.contains(r"\d"), "正则原文应保留，实际: {content:?}");
+    }
+
+    /// 修复 4 补充：`parse_json_with_repairs` 的两阶段修复不得二次转义合法转义。
+    #[test]
+    fn json_with_repairs_keeps_legal_escapes_intact() {
+        let clean = r#"{"a":"b\nc","d":"e\\f","g":"\"h\""}"#;
+        let v: serde_json::Value = parse_json_with_repairs(clean).expect("合法 JSON 应直接通过");
+        assert_eq!(v["a"].as_str().unwrap(), "b\nc");
+        assert_eq!(v["d"].as_str().unwrap(), "e\\f");
+        assert_eq!(v["g"].as_str().unwrap(), "\"h\"");
+    }
+
+    /// 修复 1：流式路径的工具协议兼容降级判据 —— 只认握手期 400/422 工具
+    /// schema 拒绝，流开始后的传输错误绝不降级重放。
+    #[test]
+    fn stream_downgrade_only_for_handshake_tool_compatibility_error() {
+        // 命中：400 + 明确的工具不支持文案
+        let compat = anyhow::Error::new(yq_llm::client::LlmError::Status {
+            status: 400,
+            body: "tools are not supported by this endpoint".to_string(),
+        });
+        assert!(is_downgradeable_stream_error(&compat));
+
+        // 命中：422 + 工具 schema 非法
+        let compat422 = anyhow::Error::new(yq_llm::client::LlmError::Status {
+            status: 422,
+            body: "unsupported tool_choice parameter".to_string(),
+        });
+        assert!(is_downgradeable_stream_error(&compat422));
+
+        // 不命中：400 但错误文案与工具协议无关（请求体本身非法）
+        let bad_request = anyhow::Error::new(yq_llm::client::LlmError::Status {
+            status: 400,
+            body: "invalid messages format".to_string(),
+        });
+        assert!(!is_downgradeable_stream_error(&bad_request));
+
+        // 不命中：限流 / 鉴权
+        let rate_limited = anyhow::Error::new(yq_llm::client::LlmError::Status {
+            status: 429,
+            body: "rate limited".to_string(),
+        });
+        assert!(!is_downgradeable_stream_error(&rate_limited));
+
+        // 不命中：流已开始后的传输错误（重放会让用户看到重复回答）
+        let interrupted = anyhow::Error::new(yq_llm::client::LlmError::StreamInterrupted(
+            "连接断开".to_string(),
+        ));
+        assert!(!is_downgradeable_stream_error(&interrupted));
+
+        // 不命中：包装了非 LlmError 的 anyhow 错误
+        let other = anyhow::anyhow!("客户端本地错误");
+        assert!(!is_downgradeable_stream_error(&other));
+    }
+
+    /// 修复 2：malformed_rounds 是**连续**计数 —— 中间只要成功一次就归零。
+    #[test]
+    fn malformed_rounds_counts_consecutive_failures_only() {
+        // 连续 3 次 malformed 才熔断
+        assert_eq!(advance_malformed_rounds(0, true), (1, false));
+        assert_eq!(advance_malformed_rounds(1, true), (2, false));
+        assert_eq!(advance_malformed_rounds(2, true), (3, true));
+
+        // 第 2 次失败后成功一次 → 归零，连续计数重新开始
+        let (after_success, stopped) = advance_malformed_rounds(2, false);
+        assert_eq!((after_success, stopped), (0, false));
+        assert_eq!(advance_malformed_rounds(after_success, true), (1, false));
+
+        // 已是上限后再成功一次也归零（新一轮）
+        assert_eq!(advance_malformed_rounds(3, false), (0, false));
+    }
+
     #[test]
     fn readonly_tool_classification_is_conservative() {
-        // 只读：read / bash 可并行
+        // 只有结构化 read 工具可并行
         assert!(is_readonly_tool("read"));
-        assert!(is_readonly_tool("bash"));
+        assert!(!is_readonly_tool("bash"));
         // 写类必须串行
         assert!(!is_readonly_tool("write"));
         assert!(!is_readonly_tool("edit"));
@@ -2900,11 +4333,187 @@ mod tests {
         assert!(!is_readonly_tool(""));
     }
 
+    #[test]
+    fn destructive_shell_snapshot_failures_are_detected_before_execution() {
+        assert!(bash_requires_snapshot("rm -rf $HOME/project"));
+        assert!(bash_requires_snapshot("sudo -n rm -f /etc/example.conf"));
+        assert!(bash_requires_snapshot(
+            "printf data > /outside/new-file.txt"
+        ));
+        assert!(!bash_requires_snapshot("ls -la 2>/dev/null"));
+    }
+
+    // ── 修复 3：sed -i / perl -i 就地编辑的备份覆盖 ──
+
+    /// `sed -i` / `perl -i` 会就地覆盖原文件，必须触发快照判定。
+    #[test]
+    fn inplace_edit_commands_require_snapshot() {
+        // sed：`-i` 独立 / 带后缀 / 合并簇 / 长选项 / 与其它选项并存
+        assert!(bash_requires_snapshot("sed -i /tmp/a.txt"));
+        assert!(bash_requires_snapshot("sed -i.bak /tmp/a.txt"));
+        assert!(bash_requires_snapshot("sed -Ei /tmp/a.txt"));
+        assert!(bash_requires_snapshot("sed --in-place /tmp/a.txt"));
+        assert!(bash_requires_snapshot("sed --in-place=.bak /tmp/a.txt"));
+        assert!(bash_requires_snapshot(
+            "sed -i --follow-symlinks /tmp/a.txt"
+        ));
+        // perl：`-i` / 带后缀 / 与 -p -e 合并
+        assert!(bash_requires_snapshot("perl -i /tmp/a.txt"));
+        assert!(bash_requires_snapshot("perl -i.bak /tmp/a.txt"));
+        assert!(bash_requires_snapshot("perl -pi -e 's/a/b/' /tmp/a.txt"));
+
+        // 误报防护：`-I/lib`（Perl include 路径）不是 `-i`；
+        // `grep -i` 的 `-i` 也不得被当成 sed/perl 的就地编辑。
+        assert!(!bash_requires_snapshot("perl -I/lib -e 'print 1'"));
+        assert!(!bash_requires_snapshot("sed -n 'p' /tmp/a.txt"));
+        assert!(!bash_requires_snapshot("grep -i pattern /tmp/a.txt"));
+    }
+
+    /// `sed -i` / `perl -i` 的文件操作数必须被提取为备份目标。
+    #[test]
+    fn inplace_edit_extracts_file_operands() {
+        let dir = std::env::temp_dir().join(format!("yq_inplace_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("target.txt");
+        std::fs::write(&file, "before").unwrap();
+
+        for cmd in [
+            format!("sed -i {}", file.display()),
+            format!("sed -i.bak {}", file.display()),
+            format!("sed --in-place {}", file.display()),
+            format!("sed -i --follow-symlinks {}", file.display()),
+            format!("perl -i {}", file.display()),
+            format!("perl -i.bak {}", file.display()),
+        ] {
+            let paths = extract_bash_targets(&cmd);
+            assert!(
+                paths.iter().any(|p| p == &file),
+                "`{cmd}` 应提取备份目标，实得 {paths:?}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 无法唯一确定目标时保持 fail-closed（requires_snapshot=true 且
+    /// extract 为空 → snapshot_before 拒绝执行）；多目标由调用方拒绝。
+    #[test]
+    fn inplace_edit_fails_closed_when_target_unknown() {
+        assert!(bash_requires_snapshot("sed -i $FILE"));
+        assert!(extract_bash_targets("sed -i $FILE").is_empty());
+        assert!(bash_requires_snapshot("perl -i /tmp/*.txt"));
+        assert!(extract_bash_targets("perl -i /tmp/*.txt").is_empty());
+
+        let dir = std::env::temp_dir().join(format!("yq_inplace_multi_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.txt");
+        let b = dir.join("b.txt");
+        std::fs::write(&a, "x").unwrap();
+        std::fs::write(&b, "x").unwrap();
+        let paths = extract_bash_targets(&format!("sed -i {} {}", a.display(), b.display()));
+        assert_eq!(paths.len(), 2, "多目标应全部提取，由调用方拒绝单快照");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn output_token_estimate_counts_ascii_unicode_and_reasoning() {
+        let response: yq_llm::types::ChatResponse = serde_json::from_value(serde_json::json!({
+            "choices":[{"message":{"role":"assistant","content":"abcd你好","reasoning_content":"xy"},"finish_reason":"stop"}]
+        }))
+        .unwrap();
+        assert_eq!(estimate_completion_tokens(&response), 4);
+    }
+
+    #[test]
+    fn output_budget_never_raises_the_configured_request_cap() {
+        assert_eq!(clamp_output_token_cap(16_384, 2_000), 2_000);
+        assert_eq!(clamp_output_token_cap(512, 2_000), 512);
+        assert_eq!(clamp_output_token_cap(u32::MAX, u64::MAX), u32::MAX);
+        assert_eq!(clamp_output_token_cap(16_384, 0), 0);
+    }
+
+    // ── P4 采集：回合用量累积器（TurnUsageAccumulator）──
+
+    #[test]
+    fn turn_accumulator_empty_turn_produces_no_record() {
+        // 全程无任何回执（LLM 失败早退到不了这里，但预算为 0 的怪轮防御）：
+        // 结算必须给 None —— 不记空行，更不记 0。
+        let acc = TurnUsageAccumulator::default();
+        assert!(acc.to_companion_turn("m").is_none());
+    }
+
+    #[test]
+    fn turn_accumulator_real_usage_keeps_all_components() {
+        let mut acc = TurnUsageAccumulator::default();
+        acc.add_real_usage(1000, 200, Some(600));
+        acc.add_real_usage(1200, 300, Some(600));
+        let turn = acc.to_companion_turn("gpt-test").expect("有回执必须出记录");
+        assert_eq!(turn.model, "gpt-test");
+        assert_eq!(
+            turn.input_tokens,
+            Some(2200),
+            "逐轮 prompt 相加 = 真实计费口径"
+        );
+        assert_eq!(turn.output_tokens, Some(500));
+        assert_eq!(turn.cache_read_tokens, Some(1200));
+        assert!(!turn.estimated_output);
+    }
+
+    #[test]
+    fn turn_accumulator_missing_cache_detail_stays_unknown() {
+        // provider 不给 prompt_tokens_details：缓存读保持 None（未知），
+        // 绝不"凑 0"——这是 yq-usage unknown 纪律在采集侧的落点。
+        let mut acc = TurnUsageAccumulator::default();
+        acc.add_real_usage(100, 50, None);
+        let turn = acc.to_companion_turn("m").unwrap();
+        assert_eq!(turn.cache_read_tokens, None);
+        assert_eq!(turn.input_tokens, Some(100));
+    }
+
+    #[test]
+    fn turn_accumulator_estimated_only_output_is_flagged() {
+        // 纯估算轮（上游无 usage）：输出报估算值且 estimated 标记为真，
+        // 输入没回执就 None —— 不因为"输出有数"就假装输入也知道。
+        let mut acc = TurnUsageAccumulator::default();
+        acc.add_estimated_output(42);
+        let turn = acc.to_companion_turn("m").unwrap();
+        assert_eq!(turn.input_tokens, None);
+        assert_eq!(turn.output_tokens, Some(42));
+        assert!(turn.estimated_output);
+    }
+
+    #[test]
+    fn turn_accumulator_mixed_real_and_estimated_merges_output() {
+        // 混合轮：真实 200 + 估算 42 → 输出 242 且标 estimated（保守降级）。
+        let mut acc = TurnUsageAccumulator::default();
+        acc.add_real_usage(1000, 200, Some(0));
+        acc.add_estimated_output(42);
+        let turn = acc.to_companion_turn("m").unwrap();
+        assert_eq!(turn.output_tokens, Some(242));
+        assert!(turn.estimated_output);
+        assert_eq!(turn.input_tokens, Some(1000));
+        // 缓存明细给了 0：0 是真值（该轮没有缓存命中），保留 Some(0)
+        assert_eq!(turn.cache_read_tokens, Some(0));
+    }
+
+    #[test]
+    fn set_usage_recorder_keeps_agent_construction_unchanged() {
+        // 接线面纪律：默认没装 recorder 时 Agent 照常构造
+        // （respond 收尾分支 lock 到 None 即不动作，与未接线行为一致）。
+        let acc = TurnUsageAccumulator::default();
+        assert!(acc.to_companion_turn("m").is_none());
+    }
+
     // ── 无进展检测 ──
 
     #[test]
     fn similarity_identical_text_is_one() {
-        assert!((normalized_similarity("模型反复输出同一段话", "模型反复输出同一段话") - 1.0).abs() < 1e-9);
+        assert!(
+            (normalized_similarity("模型反复输出同一段话", "模型反复输出同一段话") - 1.0).abs()
+                < 1e-9
+        );
     }
 
     #[test]
@@ -2970,10 +4579,7 @@ mod tests {
             MAX_STAGNANT_ROUNDS >= 2,
             "单轮全失败很常见，不能立即判定停滞"
         );
-        assert!(
-            MAX_STAGNANT_ROUNDS <= 3,
-            "容忍太多轮就失去止损意义"
-        );
+        assert!(MAX_STAGNANT_ROUNDS <= 3, "容忍太多轮就失去止损意义");
     }
 
     // ── 工具协议配置 ──

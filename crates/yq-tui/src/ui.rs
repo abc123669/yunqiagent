@@ -1,167 +1,155 @@
-//! TUI 渲染 —— 四区布局
-//!
-//! 布局：
-//!   ┌──────────────────────────┬───────────────┐
-//!   │  主对话区                 │  工具状态区    │
-//!   │                          ├───────────────┤
-//!   │                          │  计划看板      │
-//!   ├──────────────────────────┴───────────────┤
-//!   │  输入框                                   │
-//!   ├───────────────────────────────────────────┤
-//!   │  状态栏：心跳 / 记忆 / 前缀 SHA256 前 8 位 │
-//!   └───────────────────────────────────────────┘
-
-use ratatui::Frame;
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
-
 use crate::app::AppState;
+use ratatui::{
+    Frame,
+    layout::{Constraint, Direction, Layout},
+    style::{Color, Modifier, Style},
+    text::{Line, Span, Text},
+    widgets::{Block, Borders, Paragraph, Wrap},
+};
+use unicode_width::UnicodeWidthStr;
 
-/// 渲染整屏。
 pub fn render(frame: &mut Frame, app: &AppState) {
-    let area = frame.area();
-
-    // 竖向：主体 / 输入 / 状态栏
-    let vertical = Layout::default()
+    let areas = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Min(5),
-            Constraint::Length(3),
+            Constraint::Min(4),
+            Constraint::Length(5),
             Constraint::Length(1),
         ])
-        .split(area);
-
-    let body_area = vertical[0];
-    let input_area = vertical[1];
-    let status_area = vertical[2];
-
-    // 主体横向：主对话区 / 右侧（工具状态 + 计划看板）
-    let horizontal = Layout::default()
+        .split(frame.area());
+    let main = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(68), Constraint::Percentage(32)])
-        .split(body_area);
+        .constraints([Constraint::Percentage(72), Constraint::Percentage(28)])
+        .split(areas[0]);
 
-    let chat_area = horizontal[0];
-    let right_area = horizontal[1];
-
-    // 右侧竖向：工具状态 / 计划看板
-    let right = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-        .split(right_area);
-
-    render_chat(frame, chat_area, app);
-    render_tool_status(frame, right[0], app);
-    render_plan(frame, right[1], app);
-    render_input(frame, input_area, app);
-    render_status(frame, status_area, app);
-}
-
-/// 主对话区。
-fn render_chat(frame: &mut Frame, area: Rect, app: &AppState) {
-    let mut lines: Vec<Line> = Vec::new();
-    for msg in &app.messages {
-        let prefix = match msg.role {
-            yq_core::message::Role::User => "你",
-            yq_core::message::Role::Assistant => "AI",
-            yq_core::message::Role::Tool => "工具",
-            yq_core::message::Role::System => "系统",
-        };
-        let style = match msg.role {
-            yq_core::message::Role::User => Style::default().fg(Color::Cyan),
-            yq_core::message::Role::Assistant => Style::default().fg(Color::Green),
-            _ => Style::default().fg(Color::DarkGray),
-        };
-        lines.push(Line::from(vec![
-            Span::styled(format!("{}│ ", prefix), style.add_modifier(Modifier::BOLD)),
-            Span::raw(msg.content.clone()),
-        ]));
+    let mut lines = Vec::new();
+    for (role, content) in &app.messages {
+        lines.push(Line::from(Span::styled(
+            format!("{role}  "),
+            Style::default()
+                .fg(if role == "你" {
+                    Color::Cyan
+                } else {
+                    Color::Green
+                })
+                .add_modifier(Modifier::BOLD),
+        )));
+        lines.extend(content.lines().map(Line::from));
+        lines.push(Line::raw(""));
     }
-
-    // 流式缓冲区
-    if app.streaming || !app.stream_buffer.is_empty() {
-        lines.push(Line::from(vec![
-            Span::styled(
-                "AI│ ",
-                Style::default()
-                    .fg(Color::Green)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                app.stream_buffer.clone(),
-                Style::default().fg(Color::Yellow),
-            ),
-            Span::styled("▌", Style::default().fg(Color::Green)),
-        ]));
+    if app.streaming {
+        lines.push(Line::from(Span::styled(
+            "云栖  ",
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD),
+        )));
+        lines.extend(app.stream_buffer.lines().map(Line::from));
+        lines.push(Line::from(Span::styled(
+            "▌",
+            Style::default().fg(Color::Green),
+        )));
     }
-
-    let para = Paragraph::new(lines)
-        .block(Block::default().borders(Borders::ALL).title(" 对话 "))
+    if lines.is_empty() {
+        lines = vec![Line::from(Span::styled(
+            "描述你要完成的任务。云栖可以读取、编辑文件并运行命令。",
+            Style::default().fg(Color::DarkGray),
+        ))];
+    }
+    let visible_height = main[0].height.saturating_sub(2) as usize;
+    let max_scroll = lines.len().saturating_sub(visible_height);
+    let scroll = (app.scroll as usize).min(max_scroll);
+    let end = lines.len().saturating_sub(scroll);
+    let start = end.saturating_sub(visible_height);
+    let visible_lines = lines
+        .into_iter()
+        .skip(start)
+        .take(end.saturating_sub(start));
+    let chat = Paragraph::new(Text::from_iter(visible_lines))
+        .block(Block::default().borders(Borders::ALL).title(" YunqiAgent "))
         .wrap(Wrap { trim: false });
-    frame.render_widget(para, area);
-}
+    frame.render_widget(chat, main[0]);
 
-/// 工具状态区。
-fn render_tool_status(frame: &mut Frame, area: Rect, app: &AppState) {
-    let lines: Vec<Line> = app
+    let status: Vec<Line> = app
         .tool_status
         .iter()
-        .map(|s| Line::from(Span::raw(s.clone())))
+        .rev()
+        .take(main[1].height.saturating_sub(2) as usize)
+        .rev()
+        .map(|s| Line::raw(s.as_str()))
         .collect();
-    let para = Paragraph::new(lines)
-        .block(Block::default().borders(Borders::ALL).title(" 工具状态 "))
-        .wrap(Wrap { trim: true });
-    frame.render_widget(para, area);
-}
+    frame.render_widget(
+        Paragraph::new(status)
+            .block(Block::default().borders(Borders::ALL).title(" 活动 "))
+            .wrap(Wrap { trim: true }),
+        main[1],
+    );
 
-/// 计划看板。
-fn render_plan(frame: &mut Frame, area: Rect, app: &AppState) {
-    let lines: Vec<Line> = if app.plan.is_empty() {
-        vec![Line::from(Span::styled(
-            "（暂无计划）",
-            Style::default().fg(Color::DarkGray),
-        ))]
+    let placeholder = if app.input.is_empty() {
+        "输入任务…（Alt+Enter 换行，Enter 发送）"
     } else {
-        app.plan
-            .iter()
-            .map(|item| Line::from(format!("{} {}", item.status.icon(), item.title)))
-            .collect()
+        ""
     };
-    let para = Paragraph::new(lines)
-        .block(Block::default().borders(Borders::ALL).title(" 计划 "))
-        .wrap(Wrap { trim: true });
-    frame.render_widget(para, area);
+    let mut input = app.input.clone();
+    if app.streaming {
+        input = "Agent 正在工作…  Esc / Ctrl+C 中断".into();
+    } else if !placeholder.is_empty() {
+        input = placeholder.into();
+    }
+    frame.render_widget(
+        Paragraph::new(input)
+            .block(Block::default().borders(Borders::ALL).title(" 输入 "))
+            .wrap(Wrap { trim: false }),
+        areas[1],
+    );
+
+    let footer = if let Some(note) = &app.notice {
+        format!(" {note} · /help 查看快捷键")
+    } else {
+        format!(
+            " {}  ·  /help 快捷键  ·  {}",
+            if app.streaming { "运行中" } else { "就绪" },
+            app.short_prefix_hash()
+        )
+    };
+    frame.render_widget(
+        Paragraph::new(footer).style(Style::default().fg(Color::DarkGray)),
+        areas[2],
+    );
+    if !app.streaming && areas[1].width > 3 {
+        let cursor_slice = &app.input[..app.cursor.min(app.input.len())];
+        let column = cursor_slice.rsplit('\n').next().unwrap_or("").width() as u16;
+        let row = cursor_slice.matches('\n').count() as u16;
+        let x = areas[1].x + 1 + column.min(areas[1].width.saturating_sub(3));
+        frame.set_cursor_position((
+            x,
+            areas[1].y + 1 + row.min(areas[1].height.saturating_sub(2)),
+        ));
+    }
 }
 
-/// 输入框。
-fn render_input(frame: &mut Frame, area: Rect, app: &AppState) {
-    let para = Paragraph::new(Line::from(vec![
-        Span::styled("› ", Style::default().fg(Color::Cyan)),
-        Span::raw(app.input.clone()),
-        Span::styled("▏", Style::default().fg(Color::Cyan)),
-    ]))
-    .block(Block::default().borders(Borders::ALL).title(" 输入 "));
-    frame.render_widget(para, area);
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::{Terminal, backend::TestBackend};
 
-/// 状态栏：心跳倒计时 / 记忆用量 / 前缀 SHA256 前 8 位。
-fn render_status(frame: &mut Frame, area: Rect, app: &AppState) {
-    let heartbeat = match app.heartbeat_countdown {
-        Some(secs) => format!("心跳 {}s", secs),
-        None => "心跳 --".to_string(),
-    };
-    let line = Line::from(vec![
-        Span::styled(" KV ", Style::default().fg(Color::DarkGray)),
-        Span::styled(
-            format!("前缀 {} ", app.short_prefix_hash()),
-            Style::default().fg(Color::Magenta),
-        ),
-        Span::styled("│ ", Style::default().fg(Color::DarkGray)),
-        Span::styled(format!("记忆 {} ", app.memory_usage), Style::default()),
-        Span::styled("│ ", Style::default().fg(Color::DarkGray)),
-        Span::styled(heartbeat, Style::default().fg(Color::Blue)),
-    ]);
-    frame.render_widget(Paragraph::new(line), area);
+    #[test]
+    fn renders_empty_and_busy_states_on_small_terminal() {
+        let backend = TestBackend::new(60, 16);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut app = AppState::new("deadbeef".into());
+        terminal.draw(|frame| render(frame, &app)).unwrap();
+        app.begin_response();
+        app.stream_buffer = "正在执行任务".into();
+        app.tool_status.push("read src/main.rs".into());
+        terminal.draw(|frame| render(frame, &app)).unwrap();
+        assert!(
+            terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .any(|cell| cell.symbol() == "正")
+        );
+    }
 }

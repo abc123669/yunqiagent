@@ -27,6 +27,7 @@ pub use assemble::{AssembledRequest, build_chat_request};
 pub use client::LlmClient;
 pub use config::LlmConfig;
 pub use types::{
-    ChatMessage, ChatRequest, ChatResponse, ChatToolCall, FunctionCallPayload, ToolFunctionSpec,
-    ToolProtocol, ToolSpec, StreamEvent, TokenChunk, Usage, build_tools_array,
+    ChatMessage, ChatRequest, ChatResponse, ChatToolCall, FunctionCallPayload, StreamEvent,
+    StreamFunctionCall, StreamToolCall, TokenChunk, ToolCallAccumulator, ToolFunctionSpec,
+    ToolProtocol, ToolSpec, Usage, build_tools_array,
 };

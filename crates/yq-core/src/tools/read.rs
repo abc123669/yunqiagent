@@ -9,6 +9,9 @@ use crate::error::ToolError;
 /// read 工具。
 pub struct ReadTool;
 
+const MAX_READ_FILE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_READ_OUTPUT_BYTES: usize = 128 * 1024;
+
 /// 参数 JSON Schema —— 编译期字面量，直接进固定区。
 const READ_INPUT_SCHEMA: &str = r#"{"type":"object","properties":{"path":{"type":"string","description":"要读取的文件路径"},"offset":{"type":"integer","description":"起始行号（1-indexed），可选"},"limit":{"type":"integer","description":"最多读取的行数，可选"}},"required":["path"]}"#;
 
@@ -45,6 +48,13 @@ impl Tool for ReadTool {
             .unwrap_or(2000)
             .max(1) as usize;
 
+        let metadata = tokio::fs::metadata(path).await.map_err(ToolError::Io)?;
+        if metadata.len() > MAX_READ_FILE_BYTES {
+            return Err(ToolError::Other(format!(
+                "文件大于 {} MiB；请用 offset/limit 或 bash 分段读取",
+                MAX_READ_FILE_BYTES / (1024 * 1024)
+            )));
+        }
         let content = tokio::fs::read_to_string(path)
             .await
             .map_err(ToolError::Io)?;
@@ -59,10 +69,20 @@ impl Tool for ReadTool {
             if emitted >= limit {
                 break;
             }
-            out.push_str(&line_no.to_string());
-            out.push('|');
-            out.push_str(line);
-            out.push('\n');
+            let formatted = format!("{}|{}\n", line_no, line);
+            if out.len() + formatted.len() > MAX_READ_OUTPUT_BYTES {
+                let remaining = MAX_READ_OUTPUT_BYTES.saturating_sub(out.len());
+                let marker = "\n[read output truncated; narrow offset/limit]\n";
+                let text_budget = remaining.saturating_sub(marker.len());
+                let mut end = text_budget.min(formatted.len());
+                while !formatted.is_char_boundary(end) {
+                    end -= 1;
+                }
+                out.push_str(&formatted[..end]);
+                out.push_str(marker);
+                break;
+            }
+            out.push_str(&formatted);
             emitted += 1;
         }
 

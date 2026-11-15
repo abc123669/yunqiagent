@@ -101,6 +101,21 @@ impl Memories {
         &self.pool
     }
 
+    /// Retrieve memories relevant to the current task rather than injecting
+    /// the newest records indiscriminately.
+    pub async fn retrieve(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<search::SearchHit>, MemoryError> {
+        if query.trim().is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        search::Searcher::new(self.pool.clone())
+            .search(query, None, limit)
+            .await
+    }
+
     /// 写入一条记忆。
     ///
     /// `scope` 为 `None` 表示全局。`embedding` 阶段一留空。
