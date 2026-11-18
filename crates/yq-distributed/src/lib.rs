@@ -145,11 +145,19 @@ pub enum TaskStatus {
     Succeeded,
     Failed,
     Cancelled,
+    /// The execution finished and produced work, but no independent acceptance
+    /// criteria were supplied, so the outcome cannot be judged automatically.
+    /// Deliberately terminal: a task without verification must not silently
+    /// unblock its dependents as if it had passed.
+    NeedsReview,
 }
 
 impl TaskStatus {
     pub fn is_terminal(&self) -> bool {
-        matches!(self, Self::Succeeded | Self::Failed | Self::Cancelled)
+        matches!(
+            self,
+            Self::Succeeded | Self::Failed | Self::Cancelled | Self::NeedsReview
+        )
     }
 
     pub fn can_transition_to(&self, next: &Self) -> bool {
@@ -163,7 +171,7 @@ impl TaskStatus {
                     AwaitingApproval | Verifying | Succeeded | Failed | Cancelled | Recovering
                 )
                 | (AwaitingApproval, Running | Failed | Cancelled | Recovering)
-                | (Verifying, Succeeded | Failed | Cancelled | Recovering)
+                | (Verifying, Succeeded | Failed | Cancelled | Recovering | NeedsReview)
                 | (Recovering, Queued | Assigned | Running | Failed | Cancelled)
         )
     }
@@ -480,8 +488,29 @@ pub enum MasterMessage {
 pub struct VerificationResult {
     pub present_files: Vec<String>,
     pub checks: Vec<VerificationCheckResult>,
+    /// Whitespace errors reported by `git diff --check`.
     pub git_diff_check_passed: Option<bool>,
+    /// The unabridged output of the two `git diff --check` invocations. These
+    /// are diagnostic evidence only: they carry no credential, and they are
+    /// truncated before serialization so a huge working tree cannot bloat the
+    /// event ledger.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_diff_output: Option<GitDiffCheckOutput>,
     pub completed_at: DateTime<Utc>,
+}
+
+/// Raw stdout/stderr of both `git diff --check` runs, each capped in bytes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GitDiffCheckOutput {
+    pub unstaged: GitDiffCheckRun,
+    pub staged: GitDiffCheckRun,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GitDiffCheckRun {
+    pub exit_code: i32,
+    pub stdout_excerpt: String,
+    pub stderr_excerpt: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

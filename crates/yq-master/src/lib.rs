@@ -1840,16 +1840,20 @@ async fn fail_dependent_tasks(
     while !failed.is_empty() {
         let rows = sqlx::query(
             "WITH blocked AS ( \
-                 SELECT DISTINCT ON (d.task_id) d.task_id AS child_id,d.depends_on AS failed_dependency \
+                 SELECT DISTINCT ON (d.task_id) d.task_id AS child_id,d.depends_on AS failed_dependency, \
+                        (parent.status='needs_review') AS failed_dependency_needs_review \
                  FROM distributed_task_dependencies d \
                  JOIN distributed_tasks parent ON parent.task_id=d.depends_on \
                  JOIN distributed_tasks child ON child.task_id=d.task_id \
-                 WHERE d.depends_on=ANY($1) AND parent.status IN ('failed','cancelled') AND child.status='queued' \
+                 WHERE d.depends_on=ANY($1) AND parent.status IN ('failed','cancelled','needs_review') AND child.status='queued' \
                  ORDER BY d.task_id,d.depends_on \
              ) \
-             UPDATE distributed_tasks child SET status='failed',result_summary='dependency failed: '||blocked.failed_dependency::text,updated_at=now(),completed_at=now() \
+             UPDATE distributed_tasks child SET status=CASE WHEN blocked.failed_dependency_needs_review THEN 'needs_review' ELSE 'failed' END, \
+                  result_summary=CASE WHEN blocked.failed_dependency_needs_review THEN 'dependency needs review: '||blocked.failed_dependency::text \
+                                       ELSE 'dependency failed: '||blocked.failed_dependency::text END, \
+                  updated_at=now(),completed_at=now() \
              FROM blocked WHERE child.task_id=blocked.child_id AND child.status='queued' \
-             RETURNING child.task_id,blocked.failed_dependency",
+             RETURNING child.task_id,blocked.failed_dependency,blocked.failed_dependency_needs_review",
         )
         .bind(&failed)
         .fetch_all(&mut **tx)
@@ -1861,8 +1865,10 @@ async fn fail_dependent_tasks(
         for row in rows {
             let child: TaskId = row.try_get("task_id")?;
             let dependency: TaskId = row.try_get("failed_dependency")?;
-            sqlx::query("INSERT INTO distributed_task_events (event_id,task_id,occurred_at,event_type,data) VALUES ($1,$2,now(),'TaskFailed',$3)")
-                .bind(Uuid::new_v4()).bind(child).bind(json!({"reason":"dependency_failed","dependency_task_id":dependency})).execute(&mut **tx).await?;
+            sqlx::query("INSERT INTO distributed_task_events (event_id,task_id,occurred_at,event_type,data) VALUES ($1,$2,now(),$4,$3)")
+                .bind(Uuid::new_v4()).bind(child).bind(json!({"reason":"dependency_not_succeeded","dependency_task_id":dependency,"dependency_status":"failed"}))
+                .bind(if dependency_needs_review { "NeedsReview" } else { "TaskFailed" })
+                .execute(&mut **tx).await?;
             failed.push(child);
         }
     }
@@ -2090,6 +2096,49 @@ async fn queue_safe_provider_fallback(
     Ok(true)
 }
 
+/// Builds the one-line `result_summary` for a verification outcome.
+///
+/// A whitespace error is the most common `git diff --check` failure and the
+/// least self-explanatory, so its verbatim output leads the summary instead of
+/// being buried in the JSON snapshot.
+fn verification_failure_summary(
+    result: &yq_distributed::VerificationResult,
+    checks_pass: bool,
+    files_pass: bool,
+) -> String {
+    if checks_pass && files_pass && result.git_diff_check_passed == Some(true) {
+        return "Independent verification passed".to_string();
+    }
+    let mut reasons = Vec::new();
+    if !files_pass {
+        let missing = result.present_files.len();
+        reasons.push(format!("required file(s) missing (present: {missing})"));
+    }
+    if !checks_pass {
+        let failed = result.checks.iter().filter(|check| check.exit_code != 0).count();
+        reasons.push(format!("{failed} acceptance command(s) exited non-zero"));
+    }
+    if result.git_diff_check_passed != Some(true) {
+        if let Some(output) = result.git_diff_output.as_ref() {
+            let detail = [output.unstaged.stdout_excerpt.trim(), output.staged.stdout_excerpt.trim()]
+                .into_iter()
+                .chain([output.unstaged.stderr_excerpt.trim(), output.staged.stderr_excerpt.trim()])
+                .filter(|line| !line.is_empty())
+                .collect::<Vec<_>>()
+                .join(" | ");
+            if detail.is_empty() {
+                reasons.push("git diff --check failed with no captured output".to_string());
+            } else {
+                reasons.push(format!("git diff --check: {detail}"));
+            }
+        } else {
+            reasons.push("git diff --check failed (no output captured)".to_string());
+        }
+    }
+    let joined = reasons.join("; ");
+    joined.chars().take(1500).collect()
+}
+
 async fn verify_task_in_transaction(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     worker_id: WorkerId,
@@ -2108,6 +2157,26 @@ async fn verify_task_in_transaction(
     let spec: yq_distributed::VerificationSpec =
         serde_json::from_value(row.try_get("verification")?)
             .map_err(|e| MasterError::InvalidTask(e.to_string()))?;
+    let spec_has_criteria = !spec.required_files.is_empty() || !spec.commands.is_empty();
+    // With no criteria at all the executor's own exit code is the only signal,
+    // which is exactly what this verification step exists to be independent of.
+    // Mark the work as needing a human instead of rubber-stamping it.
+    if !spec_has_criteria {
+        let summary = "No acceptance criteria supplied; work left for manual review";
+        let evidence =
+            serde_json::to_value(result).map_err(|e| MasterError::InvalidEvent(e.to_string()))?;
+        validate_safe_value(&evidence).map_err(|e| MasterError::InvalidEvent(e.to_string()))?;
+        sqlx::query("UPDATE distributed_tasks SET status='needs_review', snapshot=jsonb_set(snapshot,'{verification}',$5,true), result_summary=$6, updated_at=now(), completed_at=now() WHERE task_id=$1 AND assigned_worker_id=$2 AND lease_epoch=$3")
+            .bind(task_id).bind(worker_id).bind(lease_epoch as i64).bind("needs_review").bind(evidence.clone()).bind(summary)
+            .execute(&mut **tx).await?;
+        sqlx::query("UPDATE distributed_task_attempts SET state='succeeded', finish_snapshot=$4, finished_at=now() WHERE attempt_id=$1 AND task_id=$2 AND worker_id=$3")
+            .bind(attempt_id).bind(task_id).bind(worker_id).bind(json!({"terminal":true})).execute(&mut **tx).await?;
+        let event_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO distributed_task_events (event_id,task_id,attempt_id,lease_epoch,occurred_at,event_type,data) VALUES ($1,$2,$3,$4,now(),'NeedsReview',$5)")
+            .bind(event_id).bind(task_id).bind(attempt_id).bind(lease_epoch as i64)
+            .bind(json!({"summary":summary,"verification":evidence})).execute(&mut **tx).await?;
+        return Ok(false);
+    }
     let present: std::collections::HashSet<&str> =
         result.present_files.iter().map(String::as_str).collect();
     let checks_pass = spec.commands.iter().all(|required| {
@@ -2123,11 +2192,7 @@ async fn verify_task_in_transaction(
         .all(|path| present.contains(path.as_str()));
     let succeeded = checks_pass && files_pass && result.git_diff_check_passed == Some(true);
     let status = if succeeded { "succeeded" } else { "failed" };
-    let summary = if succeeded {
-        "Independent verification passed"
-    } else {
-        "Independent verification failed"
-    };
+    let summary = verification_failure_summary(result, checks_pass, files_pass);
     let evidence =
         serde_json::to_value(result).map_err(|e| MasterError::InvalidEvent(e.to_string()))?;
     validate_safe_value(&evidence).map_err(|e| MasterError::InvalidEvent(e.to_string()))?;

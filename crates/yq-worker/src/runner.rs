@@ -22,9 +22,9 @@ use tokio::{
 };
 use uuid::Uuid;
 use yq_distributed::{
-    ApiProtocol, AttemptId, AuthenticationKind, EventId, ExecutorInfo, LeasedTask, ProviderProfile,
-    RecordedOperation, TaskEvent, TaskEventKind, TaskRequest, TaskSnapshot,
-    VerificationCheckResult, VerificationResult, WorkerId,
+    ApiProtocol, AttemptId, AuthenticationKind, EventId, ExecutorInfo, GitDiffCheckOutput,
+    GitDiffCheckRun, LeasedTask, ProviderProfile, RecordedOperation, TaskEvent, TaskEventKind,
+    TaskRequest, TaskSnapshot, VerificationCheckResult, VerificationResult, WorkerId,
 };
 use zeroize::Zeroizing;
 
@@ -218,6 +218,7 @@ async fn run_verification(
     let diff = run_check(&git, "git", &["diff", "--check"], &root).await?;
     let cached = run_check(&git, "git", &["diff", "--cached", "--check"], &root).await?;
     let git_diff_check_passed = Some(diff.0 == 0 && cached.0 == 0);
+    let git_diff_output = Some(git_diff_check_output(&diff, &cached));
     let mut checks = Vec::new();
     for check in &spec.commands {
         let path = policy.path_for(&check.program)?;
@@ -241,11 +242,46 @@ async fn run_verification(
         present_files,
         checks,
         git_diff_check_passed,
+        git_diff_output,
         completed_at: Utc::now(),
     })
 }
 
-async fn run_check(
+/// Longest verbatim slice of a `git diff --check` stream that is stored in the
+/// verification result. Enough to show every offending hunk on real jobs while
+/// bounding how much a pathological working tree can put into the event ledger.
+const GIT_DIFF_EXCERPT_LIMIT: usize = 16 * 1024;
+
+/// Decodes a captured command stream, dropping an incomplete UTF-8 tail so raw
+/// bytes never make serialization fail.
+fn lossy_excerpt(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let mut end = text.len().min(GIT_DIFF_EXCERPT_LIMIT);
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_string()
+}
+
+fn git_diff_check_output(
+    unstaged: &(i32, Vec<u8>, Vec<u8>),
+    staged: &(i32, Vec<u8>, Vec<u8>),
+) -> GitDiffCheckOutput {
+    GitDiffCheckOutput {
+        unstaged: GitDiffCheckRun {
+            exit_code: unstaged.0,
+            stdout_excerpt: lossy_excerpt(&unstaged.1),
+            stderr_excerpt: lossy_excerpt(&unstaged.2),
+        },
+        staged: GitDiffCheckRun {
+            exit_code: staged.0,
+            stdout_excerpt: lossy_excerpt(&staged.1),
+            stderr_excerpt: lossy_excerpt(&staged.2),
+        },
+    }
+}
+
+
     executable: &Path,
     logical_name: &str,
     args: &[&str],
