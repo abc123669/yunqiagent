@@ -282,6 +282,7 @@ fn git_diff_check_output(
 }
 
 
+async fn run_check(
     executable: &Path,
     logical_name: &str,
     args: &[&str],

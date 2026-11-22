@@ -1865,8 +1865,9 @@ async fn fail_dependent_tasks(
         for row in rows {
             let child: TaskId = row.try_get("task_id")?;
             let dependency: TaskId = row.try_get("failed_dependency")?;
+            let dependency_needs_review: bool = row.try_get("failed_dependency_needs_review")?;
             sqlx::query("INSERT INTO distributed_task_events (event_id,task_id,occurred_at,event_type,data) VALUES ($1,$2,now(),$4,$3)")
-                .bind(Uuid::new_v4()).bind(child).bind(json!({"reason":"dependency_not_succeeded","dependency_task_id":dependency,"dependency_status":"failed"}))
+                .bind(Uuid::new_v4()).bind(child).bind(json!({"reason":"dependency_not_succeeded","dependency_task_id":dependency,"dependency_status":if dependency_needs_review {"needs_review"} else {"failed"}}))
                 .bind(if dependency_needs_review { "NeedsReview" } else { "TaskFailed" })
                 .execute(&mut **tx).await?;
             failed.push(child);
@@ -2197,7 +2198,7 @@ async fn verify_task_in_transaction(
         serde_json::to_value(result).map_err(|e| MasterError::InvalidEvent(e.to_string()))?;
     validate_safe_value(&evidence).map_err(|e| MasterError::InvalidEvent(e.to_string()))?;
     sqlx::query("UPDATE distributed_tasks SET status=$4, snapshot=jsonb_set(snapshot,'{verification}',$5,true), result_summary=$6, updated_at=now(), completed_at=now() WHERE task_id=$1 AND assigned_worker_id=$2 AND lease_epoch=$3")
-        .bind(task_id).bind(worker_id).bind(lease_epoch as i64).bind(status).bind(evidence.clone()).bind(summary).execute(&mut **tx).await?;
+        .bind(task_id).bind(worker_id).bind(lease_epoch as i64).bind(status).bind(evidence.clone()).bind(summary.clone()).execute(&mut **tx).await?;
     sqlx::query("UPDATE distributed_task_attempts SET state=$2, finish_snapshot=jsonb_set(COALESCE(finish_snapshot,'{}'::jsonb),'{verification}',$3,true), finished_at=now() WHERE attempt_id=$1")
         .bind(attempt_id).bind(if succeeded { "succeeded" } else { "failed" }).bind(evidence.clone()).execute(&mut **tx).await?;
     sqlx::query("INSERT INTO distributed_task_events (event_id,task_id,worker_id,attempt_id,lease_epoch,occurred_at,event_type,data) VALUES ($1,$2,NULL,$3,$4,$5,$6,$7)")
