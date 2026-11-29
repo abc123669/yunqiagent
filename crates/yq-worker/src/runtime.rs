@@ -781,15 +781,7 @@ fn enforce_run_budget(
 ) {
     let due: Vec<LeaseIdentity> = active
         .values()
-        .filter(|task| {
-            lease_must_fence(
-                task.lease_expires_at,
-                task.contact_lost_at,
-                task.renewal_sent_at,
-                now,
-                budget,
-            )
-        })
+        .filter(|task| lease_must_fence(task.lease_expires_at, now, budget))
         .map(|task| LeaseIdentity {
             task_id: task.task_id,
             attempt_id: task.attempt_id,
@@ -801,16 +793,7 @@ fn enforce_run_budget(
     }
     let verify_due: Vec<LeaseIdentity> = verifying
         .iter()
-        .filter(|(_, watch)| {
-            !watch.fenced
-                && lease_must_fence(
-                    watch.lease_expires_at,
-                    watch.contact_lost_at,
-                    watch.renewal_sent_at,
-                    now,
-                    budget,
-                )
-        })
+        .filter(|(_, watch)| !watch.fenced && lease_must_fence(watch.lease_expires_at, now, budget))
         .map(|((task_id, attempt_id, lease_epoch), _)| LeaseIdentity {
             task_id: *task_id,
             attempt_id: *attempt_id,
@@ -839,8 +822,6 @@ fn next_budget_wait(
     for task in active.values() {
         consider(yq_distributed::fence_deadline(
             task.lease_expires_at,
-            task.contact_lost_at,
-            task.renewal_sent_at,
             budget,
         ));
     }
@@ -848,8 +829,6 @@ fn next_budget_wait(
         if !watch.fenced {
             consider(yq_distributed::fence_deadline(
                 watch.lease_expires_at,
-                watch.contact_lost_at,
-                watch.renewal_sent_at,
                 budget,
             ));
         }
@@ -1045,13 +1024,14 @@ mod tests {
     }
 
     #[test]
-    fn offline_budget_fences_after_contact_loss_and_at_lease_expiry() {
+    fn disconnected_worker_runs_until_the_granted_lease_plus_grace() {
         let task_id = Uuid::new_v4();
         let attempt_id = Uuid::new_v4();
         let (control, mut control_rx) = mpsc::unbounded_channel();
         let mut running = active_task(task_id, attempt_id, 1);
         running.control = control;
-        running.lease_expires_at = Utc::now() + chrono::Duration::seconds(300);
+        let lease_expires_at = Utc::now() + chrono::Duration::seconds(300);
+        running.lease_expires_at = lease_expires_at;
         let mut active = HashMap::new();
         active.insert(task_id, running);
         let mut verifying = PendingVerifications::new();
@@ -1060,26 +1040,27 @@ mod tests {
         enforce_run_budget(
             &mut active,
             &mut verifying,
-            lost + chrono::Duration::seconds(14),
+            lost + chrono::Duration::seconds(15),
             OFFLINE_RUN_BUDGET,
         );
-        assert!(active.contains_key(&task_id));
+        assert!(
+            active.contains_key(&task_id),
+            "losing Master contact does not replace the granted lease"
+        );
         assert!(control_rx.try_recv().is_err());
         enforce_run_budget(
             &mut active,
             &mut verifying,
-            lost + chrono::Duration::seconds(15),
+            lease_expires_at + chrono::Duration::seconds(14),
             OFFLINE_RUN_BUDGET,
         );
-        assert!(active.is_empty());
-        assert!(matches!(control_rx.try_recv(), Ok(TaskControl::Fence)));
-
-        let (control, mut control_rx) = mpsc::unbounded_channel();
-        let mut running = active_task(task_id, attempt_id, 2);
-        running.control = control;
-        running.lease_expires_at = Utc::now() - chrono::Duration::seconds(1);
-        active.insert(task_id, running);
-        enforce_run_budget(&mut active, &mut verifying, Utc::now(), OFFLINE_RUN_BUDGET);
+        assert!(active.contains_key(&task_id));
+        enforce_run_budget(
+            &mut active,
+            &mut verifying,
+            lease_expires_at + chrono::Duration::from_std(OFFLINE_RUN_BUDGET).unwrap(),
+            OFFLINE_RUN_BUDGET,
+        );
         assert!(active.is_empty());
         assert!(matches!(control_rx.try_recv(), Ok(TaskControl::Fence)));
     }
@@ -1151,6 +1132,18 @@ mod tests {
             sent + chrono::Duration::seconds(15),
             OFFLINE_RUN_BUDGET,
         );
+        assert!(
+            active.contains_key(&task_id),
+            "an unanswered renewal does not replace the granted lease"
+        );
+        assert!(control_rx.try_recv().is_err());
+        let expired = active[&task_id].lease_expires_at;
+        enforce_run_budget(
+            &mut active,
+            &mut verifying,
+            expired + chrono::Duration::from_std(OFFLINE_RUN_BUDGET).unwrap(),
+            OFFLINE_RUN_BUDGET,
+        );
         assert!(active.is_empty());
         assert!(matches!(control_rx.try_recv(), Ok(TaskControl::Fence)));
     }
@@ -1207,14 +1200,17 @@ mod tests {
         enforce_run_budget(
             &mut active,
             &mut verifying,
-            sent + chrono::Duration::seconds(14),
+            sent + chrono::Duration::seconds(15),
             OFFLINE_RUN_BUDGET,
         );
-        assert!(!verifying[&(task_id, attempt_id, 2)].fenced);
+        assert!(
+            !verifying[&(task_id, attempt_id, 2)].fenced,
+            "a healthy renewable lease is not cut off by the offline grace"
+        );
         enforce_run_budget(
             &mut active,
             &mut verifying,
-            sent + chrono::Duration::seconds(15),
+            extended + chrono::Duration::from_std(OFFLINE_RUN_BUDGET).unwrap(),
             OFFLINE_RUN_BUDGET,
         );
         assert!(verifying[&(task_id, attempt_id, 2)].fenced);

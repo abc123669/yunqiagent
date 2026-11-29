@@ -37,7 +37,7 @@
 | DIST-03 | P1 | 部分修复 | Worker 执行错误有时占住并行槽，验证 timeout 只包等待进程且可能卡在输出管道。增加退出通知并限制整个验证调用。跨平台杀进程树、续租确认、验证取消仍未验收 |
 | SEC-05 | P1 | 待办 | 本机或授权私聊的执行能力与 OS 帐号权限相关，备份并非沙箱。需要受限执行身份、子进程树隔离、统一结构授权和明确的危险操作审批 |
 | LIFE-01 | P1 | 待办 | 候选分享的数据库 claim 与对外确认存在不确定窗口。多实例并发 claim、一条消息的分片失败、日志渠道与真实送达状态需单独治理 |
-| DIST-04 | P1 | 部分修复 | 软件控制已接入，真实断电浸泡未做，不能记为验收通过。Master 拒绝续租时发 RevokeLease；Worker 在租约到期、联系丢失后的 15 秒预算，或续租发出后 15 秒仍无应答时停止执行器，回执是 LeaseFenced。迁移 022 的 replay_capable 默认 false，只有显式 proven 才允许确认后重放；当前 Codex、Claude Code、Hermes 都标 unproven。没有执行证据的 v2 未授权预约仍可自动重领 |
+| DIST-04 | P1 | 部分修复 | 软件控制已接入，真实断电浸泡未做，不能记为验收通过。Master 拒绝续租时发 RevokeLease；Worker 在最后授予的 `lease_expires_at` 再加 15 秒宽限后本地停止执行器，断线或未收到 RevokeLease 也不会把这改成更早的 15 秒计时。回执是 LeaseFenced。迁移 022 的 replay_capable 默认 false，只有显式 proven 才允许确认后重放；当前 Codex、Claude Code、Hermes 都标 unproven。没有执行证据的 v2 未授权预约仍可自动重领 |
 | HUB-01 | P2 | 待办 | 一次性 Hub CLI 提交会随进程退出终止执行协程。需持久化消费者、可恢复任务工作台和动态能力发现 |
 | CTX-01 | P2 | 待办 | 已有静态前缀、预算、部分 Provider 备用链。按任务动态工具、缓存命中可观测、成本模型路由和上下文溢出主动压缩尚未统一 |
 | CKP-01 | P2 | 待办 | 本地 JSONL 检查点适用于审计和人工恢复。缺少安全自动重放和完整变更对账。/stop 回滚与工具退出窗口仍需压力测试 |
@@ -195,9 +195,9 @@ yunqiagent mem resolve-proposal <PROPOSAL_ID> reject --session <SESSION_KEY>
 
 基线是 `9e600af77e9f316674c4871907585626b6e44e40`。本轮只做能在工作区证明的三项控制，DIST-04 仍是部分修复。
 
-- **租约撤销通知。** 续租成功回 `LeaseRenewed`，`StaleLease` 回 `RevokeLease`。数据库错误不当作租约丢失，也不拆掉 Worker 会话。Worker 对匹配的 attempt 杀掉已启动执行器，并写 `LeaseFenced`。这不是操作员取消，不会走 `ExecutionCancelled`。Master 收到围栏回执后，若尝试仍处于已分配、运行、等待审批或验收中，按租约丢失进入 `recovering`；已经是 `recovering` 则只保留回执。
+- **租约撤销通知。** 续租成功回 `LeaseRenewed`，`StaleLease` 回 `RevokeLease`。数据库错误不当作租约丢失，也不拆掉 Worker 会话。Worker 对匹配的 attempt 杀掉已启动执行器，并写 `LeaseFenced`。这不是操作员取消，不会走 `ExecutionCancelled`。没有取消请求时，Master 把仍在执行的尝试收成 `recovering`。已经请求取消时，同一条围栏回执把任务标成 `cancelled`。旧 Worker 不能解析 `RevokeLease`，不能假定它会停掉执行器。
 - **可重放标记。** `ExecutorCapabilities.replay_capability` 缺省和未知都是 `unproven`。只有 JSON 字符串 `proven` 算可重放。领取尝试时把该标记写入 `distributed_task_attempts.replay_capable`（迁移 022，旧行默认 false）。`start_fenced` 只表示 v2 需要启动授权。一旦有 `AgentStarted`、`ToolCallStarted`、`ToolCallCompleted`、`AgentProcessCompleted`、`LeaseFenced` 或 `ExecutionCancelled`，即使状态仍是 `assigned` 也不自动重领。`--confirmed-safe-to-replay` 不能重放未标记的适配器；尝试次数用尽时仍标记失败，那不是重放。当前 Codex、Claude Code、Hermes、OpenCode 和 DeepSeek Harness 都显式标为 `unproven`。
-- **离线运行预算。** `OFFLINE_RUN_BUDGET` 为 15 秒，并且不超过最后一次授予的 `lease_expires_at`。会话断开，或续租发出后一直没有 `LeaseRenewed`，都会提前围栏。重新授权只来自匹配 attempt 的 `LeaseRenewed`。
+- **离线宽限。** `OFFLINE_RUN_BUDGET` 是 15 秒，加在最后一次授予的 `lease_expires_at` 之后，不是从断线时刻另起的更短截止。连接和发送如果超过这个绝对时间，会先停掉执行器再放弃这次会话。验收在执行器槽释放后仍续自己的租约；联系正常且租约能续上时，不会用 15 秒砍掉长达 600 秒的检查。重新授权只来自匹配 attempt 的 `LeaseRenewed`。已请求取消的尝试收到 `LeaseFenced` 后按取消结算，没有取消请求的仍进入 recovering。
 
 未授权且没有执行证据的 v2 预约仍会自动重领，DIST-01 的这条规则保留。事件仍按连续序号应用，本轮没有改 ACK 规则。
 
@@ -205,7 +205,5 @@ yunqiagent mem resolve-proposal <PROPOSAL_ID> reject --session <SESSION_KEY>
 
 升级要配对更换 Master 与 Worker。旧 Worker 读到 `RevokeLease` 会因无法解析帧而断开，不能依赖它自己停掉执行器。应用迁移 022 前先备份。已有 recovering 任务不会因为这次升级变成可重放。`--confirmed-safe-to-replay` 对当前适配器会返回未证明，任务保持 recovering。
 
-真实多机断电、半开 TCP 在 15 秒窗口内的物理行为、进程树在跨机器掉电后的状态，都还没有验收。DIST-03 里 Unix 跨机器、混合 Worker 和物理断开仍未验收。下一次进入 DIST-04 应从断电浸泡和上述被忽略的数据库用例开始，而不是把本轮记成关闭。
-
-代码评审随后补了三处行为。连接和套接字发送如果超过最早的围栏时间，会先停止执行器再放弃这次会话，避免卡在无超时的握手里。验收任务在执行器槽释放后仍按自己的租约续期，`LeaseRenewed` 会改写验收截止时间，不再用一个不可续的 30 秒快照杀掉长达 600 秒的检查。`LeaseFenced` 若发现已经请求取消，按取消回执结算，不再把任务留在待取消的 recovering。
+真实多机断电、半开连接在租约宽限内的物理行为、进程树在跨机器掉电后的状态，都还没有验收。DIST-03 里 Unix 跨机器、混合 Worker 和物理断开仍未验收。下一次进入 DIST-04 应从断电浸泡和上述被忽略的数据库用例开始，而不是把本轮记成关闭。
 

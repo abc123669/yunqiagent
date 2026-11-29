@@ -26,7 +26,7 @@
 
 1. `LeaseRenewed` / `RevokeLease`。匹配的执行器收到撤销后进入 `TaskControl::Fence`，事件种类是 `LeaseFenced`。操作员取消仍是 `ExecutionCancelled`。
 2. `replay_capability`。缺省为 `unproven`。只有字符串 `proven` 写入尝试的 `replay_capable`。确认重放对未证明的尝试返回 `ReplayNotProven`。有执行证据时，`start_fenced` 也不再自动重领。
-3. `OFFLINE_RUN_BUDGET` = 15 秒。截止时间是授予租约、联系丢失后的预算，以及未应答续租三者中最早的一个。
+3. `OFFLINE_RUN_BUDGET` = 15 秒，加在最后授予的 `lease_expires_at` 之后。断线和未应答续租不会把这个绝对截止提前。联系正常时续租会把截止往后推，因此长验收不会被 15 秒砍掉。
 
 当前没有任何适配器标成 `proven`。
 
@@ -60,10 +60,10 @@ cargo clippy --locked -p yq-distributed -p yq-master -p yq-worker -p yq-hub -p y
 
 ## 已知风险
 
-- 预算从会话结束、未应答续租，或连接与发送超过最早围栏时间起算。它仍然不是物理断开的同一瞬间。
-- 执行器被本地围栏后，Master 要等到 `LeaseFenced` 入库或租约清扫，才会把仍在运行的尝试改成 recovering。断电若发生在回执写出之前，Master 只能靠原有租约过期。
+- 本地停止点是授予租约加 15 秒宽限。断线本身不另起更短的 15 秒截止。连接或发送若超过这个时间会被打断并围栏。它仍然不是物理断开的同一瞬间。
+- 执行器被本地围栏后，Master 要等到 `LeaseFenced` 入库或租约清扫，才会把仍在运行且未请求取消的尝试改成 recovering。已请求取消的围栏回执会把任务标成 cancelled。断电若发生在回执写出之前，Master 只能靠原有租约过期。
 - 旧 Worker 不能解析 `RevokeLease`，会因帧无效断开，不能假定它会停掉执行器。需要配对升级。
-- 15 秒预算短于 30 秒续租请求，也短于首次领取使用的租约。这是故意的：掉线后不允许把整段服务端租约都用来继续产生副作用。
+- 15 秒是租约过期后的宽限，不是掉线后的替代截止。掉线期间执行器可以继续到 `lease_expires_at` 加宽限，即使没有收到 `RevokeLease`。旧 Worker 解析不了 `RevokeLease`，不能假定它会停。
 - 进程树在 Windows Job 与 Unix 进程组上的原有终止路径被围栏复用。跨机器和真实断电仍未证明子进程一定退出。
 
 ## 下一入口

@@ -47,7 +47,7 @@ pub struct ActiveTask {
     /// Set when the Master session drops. Cleared only by `LeaseRenewed`.
     pub contact_lost_at: Option<DateTime<Utc>>,
     /// Set when a renewal is sent and cleared when the Master answers it.
-    /// An unanswered renewal is treated as lost contact.
+    /// An unanswered renewal does not shorten `lease_expires_at`.
     pub renewal_sent_at: Option<DateTime<Utc>>,
 }
 

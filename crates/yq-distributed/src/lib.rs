@@ -131,40 +131,29 @@ pub fn capabilities_allow_replay(capabilities: &Value) -> bool {
     )
 }
 
-/// Maximum time a Worker may keep an executor running after it loses proof
-/// of Master contact. Also capped by the last granted `lease_expires_at`.
+/// Grace after the last granted `lease_expires_at` before the Worker fences
+/// locally. Disconnect and an unanswered renewal do not move this earlier.
+/// A healthy session renews the grant instead of treating this as a 15-second
+/// cap on a still-valid lease.
 pub const OFFLINE_RUN_BUDGET: std::time::Duration = std::time::Duration::from_secs(15);
 
-/// Deadline for a local executor fence.
+/// Local stop time: the granted lease plus [`OFFLINE_RUN_BUDGET`] as grace.
 ///
-/// A live session is bounded by the granted lease. After the session drops,
-/// or after a renewal is sent and not answered, the deadline moves earlier by
-/// [`OFFLINE_RUN_BUDGET`]. Re-authorization is a later `LeaseRenewed`.
+/// This is absolute. It applies while disconnected and when no `RevokeLease`
+/// arrives. It is not replaced by a timer that starts at disconnect.
 pub fn fence_deadline(
     lease_expires_at: DateTime<Utc>,
-    contact_lost_at: Option<DateTime<Utc>>,
-    renewal_sent_at: Option<DateTime<Utc>>,
-    budget: std::time::Duration,
+    grace: std::time::Duration,
 ) -> DateTime<Utc> {
-    let extension = chrono::Duration::from_std(budget).unwrap_or_default();
-    let mut deadline = lease_expires_at;
-    if let Some(lost) = contact_lost_at {
-        deadline = deadline.min(lost + extension);
-    }
-    if let Some(sent) = renewal_sent_at {
-        deadline = deadline.min(sent + extension);
-    }
-    deadline
+    lease_expires_at + chrono::Duration::from_std(grace).unwrap_or_default()
 }
 
 pub fn lease_must_fence(
     lease_expires_at: DateTime<Utc>,
-    contact_lost_at: Option<DateTime<Utc>>,
-    renewal_sent_at: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
-    budget: std::time::Duration,
+    grace: std::time::Duration,
 ) -> bool {
-    now >= fence_deadline(lease_expires_at, contact_lost_at, renewal_sent_at, budget)
+    now >= fence_deadline(lease_expires_at, grace)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1715,54 +1704,33 @@ mod tests {
     }
 
     #[test]
-    fn offline_budget_and_unanswered_renewal_fence_before_the_granted_lease() {
+    fn grace_after_the_granted_lease_is_the_only_local_fence() {
         let granted = Utc::now();
         let lease_expires_at = granted + chrono::Duration::seconds(300);
-        let budget = OFFLINE_RUN_BUDGET;
-        assert!(!lease_must_fence(
-            lease_expires_at,
-            None,
-            None,
-            granted + chrono::Duration::seconds(30),
-            budget,
-        ));
-        let lost = granted + chrono::Duration::seconds(40);
-        assert!(!lease_must_fence(
-            lease_expires_at,
-            Some(lost),
-            None,
-            lost + chrono::Duration::seconds(14),
-            budget,
-        ));
+        let grace = OFFLINE_RUN_BUDGET;
+        assert!(
+            !lease_must_fence(
+                lease_expires_at,
+                granted + chrono::Duration::seconds(15),
+                grace
+            ),
+            "disconnect or a 15s budget must not replace a still-valid lease"
+        );
+        assert!(!lease_must_fence(lease_expires_at, lease_expires_at, grace));
         assert!(lease_must_fence(
             lease_expires_at,
-            Some(lost),
-            None,
-            lost + chrono::Duration::seconds(15),
-            budget,
-        ));
-        let sent = granted;
-        assert!(!lease_must_fence(
-            lease_expires_at,
-            None,
-            Some(sent),
-            sent + chrono::Duration::seconds(14),
-            budget,
-        ));
-        assert!(lease_must_fence(
-            lease_expires_at,
-            None,
-            Some(sent),
-            sent + chrono::Duration::seconds(15),
-            budget,
+            lease_expires_at + chrono::Duration::from_std(grace).unwrap(),
+            grace,
         ));
         let short_lease = granted + chrono::Duration::seconds(5);
+        assert!(
+            !lease_must_fence(short_lease, short_lease, grace),
+            "the grant itself is not yet the fence; grace still applies"
+        );
         assert!(lease_must_fence(
             short_lease,
-            Some(granted),
-            None,
-            short_lease,
-            budget,
+            short_lease + chrono::Duration::seconds(15),
+            grace,
         ));
     }
 
