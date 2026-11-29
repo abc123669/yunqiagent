@@ -8,7 +8,7 @@ use std::{
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use tokio::{process::Command, time::timeout};
-use yq_distributed::{ExecutorCapabilities, ExecutorInfo};
+use yq_distributed::{ExecutorCapabilities, ExecutorInfo, ReplayCapability};
 
 mod config;
 mod process_tree;
@@ -536,6 +536,9 @@ fn capabilities(executor_id: &str, help: &str) -> ExecutorCapabilities {
         // the Master approval inbox, so don't advertise an event path we do not
         // implement even if the installed CLI exposes the flag.
         approval_events: false,
+        // Tool-start events are not idempotent completion receipts. Do not
+        // claim replay until an adapter can prove every side effect.
+        replay_capability: ReplayCapability::Unproven,
     }
 }
 
@@ -553,6 +556,15 @@ mod tests {
         assert!(codex.session_resume);
         assert!(codex.worktree_isolation);
         assert!(!codex.approval_events);
+        assert_eq!(codex.replay_capability, ReplayCapability::Unproven);
+        assert_eq!(
+            capabilities("claude-code", "stream-json").replay_capability,
+            ReplayCapability::Unproven
+        );
+        assert_eq!(
+            capabilities("hermes", "stream-json").replay_capability,
+            ReplayCapability::Unproven
+        );
         let old_claude = capabilities("claude-code", "Usage: claude -p <prompt>");
         assert!(!old_claude.structured_output);
         assert!(!old_claude.session_resume);

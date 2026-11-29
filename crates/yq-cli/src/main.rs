@@ -146,7 +146,8 @@ enum Command {
         task_id: String,
     },
 
-    /// Retry a recovering task after the operator reconciles its prior execution.
+    /// Requeue a recovering task only when that attempt is explicitly replay-capable.
+    /// Confirmation is required and does not by itself make an unproven adapter safe to replay.
     ReconcileTask {
         task_id: uuid::Uuid,
         #[arg(long, required = true)]

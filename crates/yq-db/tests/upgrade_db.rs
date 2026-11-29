@@ -71,4 +71,13 @@ async fn version_011_upgrades_and_keeps_legacy_reservations_unfenced() {
     assert!(!sqlx::query_scalar::<_, bool>(
         "SELECT start_fenced FROM distributed_task_attempts WHERE attempt_id='00000000-0000-4000-8000-000000000003'",
     ).fetch_one(&pool).await.unwrap());
+    assert!(
+        !sqlx::query_scalar::<_, bool>(
+            "SELECT replay_capable FROM distributed_task_attempts WHERE attempt_id='00000000-0000-4000-8000-000000000003'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap(),
+        "legacy attempts must not become replayable when the column is added"
+    );
 }

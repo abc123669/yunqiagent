@@ -12,7 +12,7 @@ use std::time::Duration;
 use serde_json::Value;
 use tokio::process::Command;
 
-use yq_distributed::ExecutorCapabilities;
+use yq_distributed::{ExecutorCapabilities, ReplayCapability};
 
 use crate::store::{ExecutorRow, HubStore, StoreError};
 
@@ -92,6 +92,7 @@ pub fn static_capabilities(executor_id: &str) -> ExecutorCapabilities {
             non_interactive: true,       // exec -（stdin prompt）
             worktree_isolation: true,    // exec --worktree / -w
             approval_events: false,      // 审批回传通道 P2 才接
+            replay_capability: ReplayCapability::Unproven,
         },
         "claude-code" => ExecutorCapabilities {
             structured_output: true, // --output-format stream-json
@@ -104,6 +105,7 @@ pub fn static_capabilities(executor_id: &str) -> ExecutorCapabilities {
             non_interactive: true,     // -p
             worktree_isolation: false,
             approval_events: false,
+            replay_capability: ReplayCapability::Unproven,
         },
         "opencode" => ExecutorCapabilities {
             structured_output: true,     // SSE 事件（字段 schema 未逐条承诺）
@@ -116,6 +118,7 @@ pub fn static_capabilities(executor_id: &str) -> ExecutorCapabilities {
             non_interactive: true, // headless serve
             worktree_isolation: false,
             approval_events: false,
+            replay_capability: ReplayCapability::Unproven,
         },
         "hermes" => ExecutorCapabilities {
             structured_output: true, // --format stream-json（worker 既有探测）
@@ -128,6 +131,7 @@ pub fn static_capabilities(executor_id: &str) -> ExecutorCapabilities {
             non_interactive: true, // -q
             worktree_isolation: false,
             approval_events: false,
+            replay_capability: ReplayCapability::Unproven,
         },
         "deepseek-harness" => ExecutorCapabilities {
             structured_output: false, // headless 当前输出为文本，不承诺结构化协议
@@ -140,6 +144,7 @@ pub fn static_capabilities(executor_id: &str) -> ExecutorCapabilities {
             non_interactive: true, // 官方 CLI headless 单次任务
             worktree_isolation: false,
             approval_events: false,
+            replay_capability: ReplayCapability::Unproven,
         },
         _ => ExecutorCapabilities {
             structured_output: false,
@@ -152,6 +157,7 @@ pub fn static_capabilities(executor_id: &str) -> ExecutorCapabilities {
             non_interactive: false,
             worktree_isolation: false,
             approval_events: false,
+            replay_capability: ReplayCapability::Unproven,
         },
     }
 }
@@ -334,6 +340,10 @@ mod tests {
         assert!(codex.structured_output);
         assert!(codex.session_resume, "调研已确认 exec resume 官方存在");
         assert!(!codex.approval_events, "审批通道未接线前禁声明");
+        assert_eq!(codex.replay_capability, ReplayCapability::Unproven);
+        assert!(!yq_distributed::capabilities_allow_replay(
+            &capabilities_json("codex-cli")
+        ));
         let opencode = static_capabilities("opencode");
         assert!(
             !opencode.cancel,
@@ -345,11 +355,17 @@ mod tests {
             static_capabilities(""),
         ] {
             let json = serde_json::to_value(flag).unwrap();
+            let object = json.as_object().unwrap();
+            assert_eq!(
+                object.get("replay_capability").and_then(Value::as_str),
+                Some("unproven"),
+                "未知 executor 不得声明可重放"
+            );
             assert!(
-                json.as_object()
-                    .unwrap()
-                    .values()
-                    .all(|v| v == &Value::Bool(false)),
+                object
+                    .iter()
+                    .filter(|(key, _)| *key != "replay_capability")
+                    .all(|(_, value)| value == &Value::Bool(false)),
                 "未知 executor 能力必须全 false"
             );
         }

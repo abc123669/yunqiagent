@@ -380,18 +380,25 @@ async fn handle_worker(stream: TcpStream, store: MasterStore) -> Result<(), Tran
                             lease_seconds,
                         } => {
                             let duration = Duration::from_secs(lease_seconds.max(5) as u64);
-                            if let Err(error) = store
+                            let result = store
                                 .renew_lease(worker_id, task_id, attempt_id, lease_epoch, duration)
-                                .await
-                            {
-                                // A rejected renewal is expected when the task
-                                // was already reclaimed; it must not tear down
-                                // the Worker session.
+                                .await;
+                            // StaleLease notifies the Worker to fence its
+                            // executor. A database error is not proof the
+                            // lease was lost, so the session stays up and no
+                            // revocation is sent.
+                            if let Err(error) = result.as_ref() {
                                 tracing::debug!(
-                                    "lease renewal rejected for task {}: {}",
-                                    task_id,
-                                    safe_transport_error(&TransportError::Master(error))
+                                    "lease renewal rejected for task {task_id}: {error}"
                                 );
+                            }
+                            if let Some(notice) = crate::renewal_control(
+                                task_id,
+                                attempt_id,
+                                lease_epoch,
+                                result.as_ref().copied(),
+                            ) {
+                                send(&mut socket, &notice).await?;
                             }
                         }
                         WorkerMessage::TaskCommandResult {
@@ -607,6 +614,7 @@ mod tests {
                         non_interactive: true,
                         worktree_isolation: false,
                         approval_events: false,
+                        replay_capability: yq_distributed::ReplayCapability::Unproven,
                     },
                     supported_protocols: Vec::new(),
                     available: true,

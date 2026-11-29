@@ -10,7 +10,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -41,12 +41,44 @@ pub struct ActiveTask {
     pub executor_id: String,
     pub control: mpsc::UnboundedSender<TaskControl>,
     pub workdir: Option<PathBuf>,
+    /// Last expiry the Master granted. The Worker fences at this instant even
+    /// while the socket is still open.
+    pub lease_expires_at: DateTime<Utc>,
+    /// Set when the Master session drops. Cleared only by `LeaseRenewed`.
+    pub contact_lost_at: Option<DateTime<Utc>>,
+    /// Set when a renewal is sent and cleared when the Master answers it.
+    /// An unanswered renewal is treated as lost contact.
+    pub renewal_sent_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone)]
 pub enum TaskControl {
     Cancel,
+    /// Stop the child because the lease was revoked or the offline budget
+    /// ended. The receipt must not be an operator cancellation.
+    Fence,
     Steer(String),
+}
+
+/// Why a running executor is being stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StopKind {
+    Cancel,
+    Fence,
+}
+
+pub(crate) fn stop_receipt(kind: StopKind) -> TaskEventKind {
+    match kind {
+        StopKind::Cancel => TaskEventKind::ExecutionCancelled,
+        StopKind::Fence => TaskEventKind::LeaseFenced,
+    }
+}
+
+pub(crate) fn stop_reason(kind: StopKind) -> &'static str {
+    match kind {
+        StopKind::Cancel => "cancelled by Master",
+        StopKind::Fence => "lease revoked or offline run budget exhausted",
+    }
 }
 
 /// The outbox carries durable execution results. This internal signal also
@@ -73,6 +105,7 @@ pub async fn start_task(
     let task_id = task.request.task_id;
     let attempt_id = task.attempt_id;
     let epoch = task.lease_epoch;
+    let lease_expires_at = task.lease_expires_at;
     let executor_id = executor.executor_id.clone();
     let active_executor_id = executor_id.clone();
     let (workdir_tx, workdir_rx) = tokio::sync::oneshot::channel();
@@ -153,6 +186,9 @@ pub async fn start_task(
         executor_id: active_executor_id,
         control,
         workdir,
+        lease_expires_at,
+        contact_lost_at: None,
+        renewal_sent_at: None,
     }
 }
 
@@ -196,11 +232,63 @@ pub async fn emit_verification_cancel(
     attempt_id: AttemptId,
     lease_epoch: u64,
 ) -> Result<()> {
+    emit_verification_stop(
+        spool,
+        notify,
+        worker_id,
+        task_id,
+        executor_id,
+        attempt_id,
+        lease_epoch,
+        StopKind::Cancel,
+    )
+    .await
+}
+
+pub async fn emit_verification_fence(
+    spool: &SharedSpool,
+    notify: &mpsc::UnboundedSender<RunnerSignal>,
+    worker_id: WorkerId,
+    task_id: Uuid,
+    executor_id: &str,
+    attempt_id: AttemptId,
+    lease_epoch: u64,
+) -> Result<()> {
+    emit_verification_stop(
+        spool,
+        notify,
+        worker_id,
+        task_id,
+        executor_id,
+        attempt_id,
+        lease_epoch,
+        StopKind::Fence,
+    )
+    .await
+}
+
+async fn emit_verification_stop(
+    spool: &SharedSpool,
+    notify: &mpsc::UnboundedSender<RunnerSignal>,
+    worker_id: WorkerId,
+    task_id: Uuid,
+    executor_id: &str,
+    attempt_id: AttemptId,
+    lease_epoch: u64,
+    kind: StopKind,
+) -> Result<()> {
     emit_simple_event(
-        spool, notify, worker_id, task_id, executor_id, attempt_id, lease_epoch,
-        TaskEventKind::ExecutionCancelled,
-        json!({"reason":"verification cancelled by Master","correlation_id":task_id,"trace_id":attempt_id}),
-    ).await
+        spool,
+        notify,
+        worker_id,
+        task_id,
+        executor_id,
+        attempt_id,
+        lease_epoch,
+        stop_receipt(kind),
+        json!({"reason":stop_reason(kind),"correlation_id":task_id,"trace_id":attempt_id}),
+    )
+    .await
 }
 
 async fn run_verification(
@@ -568,7 +656,7 @@ pub(super) async fn run_codex(
     let until = tokio::time::Instant::now() + Duration::from_secs(deadline);
     let wait = tokio::time::sleep_until(until);
     tokio::pin!(wait);
-    let mut cancelled = false;
+    let mut stop: Option<StopKind> = None;
     let mut protocol_error = false;
     let mut child_status = None;
 
@@ -580,7 +668,12 @@ pub(super) async fn run_codex(
             }
             control_event = control.recv() => match control_event {
                 Some(TaskControl::Cancel) | None => {
-                    cancelled = true;
+                    stop = Some(StopKind::Cancel);
+                    let _ = child.kill().await;
+                    break;
+                }
+                Some(TaskControl::Fence) => {
+                    stop = Some(StopKind::Fence);
                     let _ = child.kill().await;
                     break;
                 }
@@ -610,11 +703,11 @@ pub(super) async fn run_codex(
             .and_then(Result::ok);
     }
     drop(tree);
-    if !cancelled && session_id.is_none() && final_text.trim().is_empty() {
+    if stop.is_none() && session_id.is_none() && final_text.trim().is_empty() {
         protocol_error = true;
     }
     let stderr = stderr_task.await.unwrap_or_default();
-    let exit_code = if cancelled {
+    let exit_code = if stop.is_some() {
         130
     } else {
         child_status.and_then(|s| s.code()).unwrap_or(1)
@@ -629,7 +722,7 @@ pub(super) async fn run_codex(
         protocol_error,
     )
     .await;
-    if cancelled {
+    if let Some(kind) = stop {
         emit_simple_event(
             &spool,
             &notify,
@@ -638,8 +731,8 @@ pub(super) async fn run_codex(
             &executor.executor_id,
             attempt_id,
             epoch,
-            TaskEventKind::ExecutionCancelled,
-            json!({"reason":"cancelled by Master"}),
+            stop_receipt(kind),
+            json!({"reason": stop_reason(kind)}),
         )
         .await?;
     } else {
@@ -850,7 +943,7 @@ pub(super) async fn run_hermes(
     let mut final_text = String::new();
     let mut structured_exit = None;
     let mut protocol_error = false;
-    let mut cancelled = false;
+    let mut stop: Option<StopKind> = None;
     let until = tokio::time::Instant::now() + Duration::from_secs(timeout_seconds);
     let wait = tokio::time::sleep_until(until);
     tokio::pin!(wait);
@@ -858,7 +951,8 @@ pub(super) async fn run_hermes(
         tokio::select! {
             _=&mut wait=>{let _=child.kill().await;break;}
             control_event=control.recv()=>match control_event{
-                Some(TaskControl::Cancel)|None=>{cancelled=true;let _=child.kill().await;break;}
+                Some(TaskControl::Cancel)|None=>{stop=Some(StopKind::Cancel);let _=child.kill().await;break;}
+                Some(TaskControl::Fence)=>{stop=Some(StopKind::Fence);let _=child.kill().await;break;}
                 Some(TaskControl::Steer(_))=>{emit_simple_event(&spool,&notify,worker_id,task_id,"hermes",attempt_id,epoch,TaskEventKind::AgentError,json!({"class":"steer_unsupported"})).await?;}
             },
             line=lines.next_line()=>match line?{
@@ -884,11 +978,11 @@ pub(super) async fn run_hermes(
         .ok()
         .and_then(Result::ok);
     drop(tree);
-    if !cancelled && session_id.is_none() && final_text.trim().is_empty() {
+    if stop.is_none() && session_id.is_none() && final_text.trim().is_empty() {
         protocol_error = true;
     }
     let stderr = stderr_task.await.unwrap_or_default();
-    let exit_code = if cancelled {
+    let exit_code = if stop.is_some() {
         130
     } else {
         structured_exit
@@ -905,7 +999,7 @@ pub(super) async fn run_hermes(
         protocol_error,
     )
     .await;
-    if cancelled {
+    if let Some(kind) = stop {
         emit_simple_event(
             &spool,
             &notify,
@@ -914,8 +1008,8 @@ pub(super) async fn run_hermes(
             "hermes",
             attempt_id,
             epoch,
-            TaskEventKind::ExecutionCancelled,
-            json!({"reason":"cancelled by Master"}),
+            stop_receipt(kind),
+            json!({"reason": stop_reason(kind)}),
         )
         .await?;
     } else {
@@ -1132,14 +1226,15 @@ pub(super) async fn run_claude(
     let until = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
     let wait = tokio::time::sleep_until(until);
     tokio::pin!(wait);
-    let mut cancelled = false;
+    let mut stop: Option<StopKind> = None;
     let mut protocol_error = false;
     let mut result_event_seen = false;
     loop {
         tokio::select! {
             _=&mut wait=>{let _=child.kill().await;break;}
             control_event=control.recv()=>match control_event{
-                Some(TaskControl::Cancel)|None=>{cancelled=true;let _=child.kill().await;break;}
+                Some(TaskControl::Cancel)|None=>{stop=Some(StopKind::Cancel);let _=child.kill().await;break;}
+                Some(TaskControl::Fence)=>{stop=Some(StopKind::Fence);let _=child.kill().await;break;}
                 Some(TaskControl::Steer(instruction))=>{if let Some(stdin)=stdin.as_mut(){write_claude_user_message(stdin,&instruction).await?;}
                     emit_simple_event(&spool,&notify,worker_id,task_id,"claude-code",attempt_id,epoch,TaskEventKind::AgentProgress,json!({"phase":"steer_delivered"})).await?;}
             },
@@ -1194,12 +1289,12 @@ pub(super) async fn run_claude(
         .ok()
         .and_then(Result::ok);
     drop(tree);
-    if !cancelled && session_id.is_none() && final_text.trim().is_empty() {
+    if stop.is_none() && session_id.is_none() && final_text.trim().is_empty() {
         protocol_error = true;
     }
     let stderr = stderr_task.await.unwrap_or_default();
     let process_exit = status.and_then(|s| s.code()).unwrap_or(1);
-    let exit_code = if cancelled {
+    let exit_code = if stop.is_some() {
         130
     } else if reported_error || protocol_error || !result_event_seen {
         if process_exit == 0 { 1 } else { process_exit }
@@ -1216,7 +1311,7 @@ pub(super) async fn run_claude(
         protocol_error || (!result_event_seen && exit_code != 0),
     )
     .await;
-    if cancelled {
+    if let Some(kind) = stop {
         emit_simple_event(
             &spool,
             &notify,
@@ -1225,8 +1320,8 @@ pub(super) async fn run_claude(
             "claude-code",
             attempt_id,
             epoch,
-            TaskEventKind::ExecutionCancelled,
-            json!({"reason":"cancelled by Master"}),
+            stop_receipt(kind),
+            json!({"reason": stop_reason(kind)}),
         )
         .await?;
     } else {
@@ -2076,6 +2171,24 @@ async fn command_text(program: &str, args: &[&str]) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use super::StopKind;
+
+    #[test]
+    fn fence_receipt_is_not_an_operator_cancellation() {
+        assert_eq!(
+            super::stop_receipt(StopKind::Cancel),
+            yq_distributed::TaskEventKind::ExecutionCancelled
+        );
+        assert_eq!(
+            super::stop_receipt(StopKind::Fence),
+            yq_distributed::TaskEventKind::LeaseFenced
+        );
+        assert_ne!(
+            super::stop_reason(StopKind::Fence),
+            super::stop_reason(StopKind::Cancel)
+        );
+    }
+
     use super::*;
     use chrono::Utc;
     #[cfg(unix)]
@@ -2330,6 +2443,7 @@ mod tests {
                 non_interactive: true,
                 worktree_isolation: true,
                 approval_events: false,
+                replay_capability: yq_distributed::ReplayCapability::Unproven,
             },
             supported_protocols: vec![ApiProtocol::OpenAiResponses],
             available: true,
