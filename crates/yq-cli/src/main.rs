@@ -27,8 +27,10 @@ mod checkpoint;
 mod config;
 mod delivery;
 mod desktop;
+mod gate;
 mod life_cli;
 mod notify;
+mod shared;
 mod stop;
 mod sysmon;
 mod usage_cli;
@@ -1369,7 +1371,7 @@ fn build_agent(
     let cfg = AppConfig::load();
     // 启动即校验：密钥缺失/为空时给出可操作的报错，而不是等到第一次对话才失败
     cfg.validate()?;
-    let agent = build_agent_from(cfg.llm, prefix, memories, pool, None)?;
+    let agent = build_agent_from(cfg.llm, prefix, memories, pool, None, None)?;
 
     // P0 持久化检查点：设置 `YQ_CHECKPOINT_DIR` 即启用。
     // 每次工具调用完成后 fsync 一条记录，进程崩溃后可恢复「已完成的操作 / 阶段 / 用量」。
@@ -1402,12 +1404,16 @@ fn build_agent(
 ///
 /// `delegator` 透传给 `Agent::new`（`Some` 时 delegate 真提交 Hub；
 /// 闭包持 Arc，每会话共享同一个回调即可）。
+///
+/// `shared` 是进程级共享资源（LLM 连接池 + 备份队列）；serve 路径传
+/// `Some`，单会话路径传 `None`。
 fn build_agent_from(
     llm_config: yq_llm::LlmConfig,
     prefix: Arc<StaticPrefix>,
     memories: Memories,
     pool: Option<sqlx::PgPool>,
     delegator: Option<yq_core::tools::delegate::DelegateFn>,
+    shared: Option<crate::shared::SharedResources>,
 ) -> Result<Agent> {
     Ok(Agent::new(
         llm_config,
@@ -1416,6 +1422,7 @@ fn build_agent_from(
         AgentConfig::default(),
         pool,
         delegator,
+        shared,
     )?)
 }
 
@@ -1441,6 +1448,12 @@ fn build_agent_from(
 /// 超限后按「最近使用时间」逐出最旧且无运行中任务的会话；
 /// 全部活跃时允许临时超限（逐出器下轮再试），绝不断掉正在跑的任务。
 const MAX_TRACKED_SESSIONS: usize = 200;
+
+/// 全局并发闸门满时的用户可见提示（P0）。
+///
+/// 走**现有回复通道**（官方路径的被动回复 / OneBot 路径的 send_msg），
+/// 不引入新的用户可见文案风格。
+const OVERLOAD_TEXT: &str = "当前任务过多，请稍后再试";
 
 /// 每会话「运行中任务」计数（逐出保护，R20）。
 #[derive(Default)]
@@ -1577,6 +1590,9 @@ impl<V> SessionTable<V> {
 ///   · `agents`     每会话独立 Agent → OpJournal 与 todo 天然隔离（R18）
 ///   · `histories`  每会话对话窗口
 ///   · `stop_flags` 每会话停止信号（/stop 与消息处理共享同一克隆）
+///
+/// **进程级共享资源**（`shared`）：LLM 连接池 + 备份队列 + 分布式库池
+/// 全进程一份，不再每会话各建（见 [`crate::shared`]）。
 struct SessionStore {
     agents: SessionTable<Arc<Agent>>,
     histories: SessionTable<Vec<Message>>,
@@ -1586,6 +1602,11 @@ struct SessionStore {
     prefix: Arc<StaticPrefix>,
     memories: Memories,
     pool: sqlx::PgPool,
+    /// 进程级共享资源（LLM 连接池 / 备份队列 / 分布式库池）。
+    ///
+    /// 每会话 Agent 都拿它构造 —— 重资源只存在一份，
+    /// 但 `OpJournal` / todo / usage 仍按会话独立（R18 语义不变）。
+    shared: Arc<crate::shared::SharedResources>,
     /// delegate 真委派回调（`[hub] enabled=true` 时接线）。
     /// 闭包持 Arc，所有会话共享同一个回调，agent_for 里逐会话透传。
     delegator: Option<yq_core::tools::delegate::DelegateFn>,
@@ -1606,6 +1627,9 @@ impl SessionStore {
         delegator: Option<yq_core::tools::delegate::DelegateFn>,
     ) -> Self {
         let active = Arc::new(std::sync::Mutex::new(ActiveCounts::default()));
+        // 进程级共享资源：LLM 连接池 + 备份队列 + 分布式库池全进程一份。
+        // 构造失败不致命（内部已 warn），退回每会话自建，语义与从前一致。
+        let shared = Arc::new(crate::shared::SharedResources::new(llm_config.clone()));
         Self {
             agents: SessionTable::new(max, active.clone()),
             histories: SessionTable::new(max, active.clone()),
@@ -1615,6 +1639,7 @@ impl SessionStore {
             prefix,
             memories,
             pool,
+            shared,
             delegator,
             usage_wire: None,
         }
@@ -1645,6 +1670,9 @@ impl SessionStore {
             Some(self.pool.clone()),
             // 每会话共享同一个委派回调（Arc 闭包持 hub 句柄，安全）
             self.delegator.clone(),
+            // 进程级共享资源（LLM 连接池 + 备份队列）——
+            // 重资源全进程一份，但 Agent 的 journal/todo/usage 仍按会话独立。
+            Some((*self.shared).clone()),
         )?);
         // P4 采集：接线开启时为该会话装独立 recorder
         // （scope = 前缀+会话键，会话键天然唯一；回合号 per-Agent 实例递增，
@@ -1946,6 +1974,8 @@ async fn cmd_tui(debug_cache_prefix: bool) -> Result<()> {
         },
         Some(pool.clone()),
         // tui 路径不接 hub 委派：delegate 保持诚实占位失败（与 repl 一致）
+        None,
+        // TUI 是单会话路径：不共享，自建（与从前完全一致）。
         None,
     )?;
     let memories_repo = memories.clone();
@@ -2669,7 +2699,29 @@ async fn cmd_serve(
         //   · R21：复位该会话停止标志、只清该会话的操作日志，
         //     并把该会话的 signal 传进 respond —— /stop 能真正打断它
         //   · R20：begin_active 挂起逐出保护，处理结束（含 panic）自动解除
+        //   · P0：全局并发闸门（try_acquire 快速拒绝，**不排队**）
         {
+            // ── P0 全局并发闸门 ──
+            //
+            // 进程级共享信号量：拿不到许可就**立刻**拒绝，任务根本不 spawn。
+            // 排队会把洪峰变成内存积压（每个排队任务都占着 Agent 实例、
+            // 历史快照与逐出守卫），且 /stop 语义会错乱。
+            //
+            // 闸门在**取 Agent 之前**取：闸门满时连 Agent 都不必构造。
+            let Some(message_permit) = crate::gate::try_acquire_message_permit() else {
+                tracing::warn!("全局并发闸门已满，快速拒绝消息（会话 {key}）");
+                let action = match msg.kind {
+                    yq_qq::MessageKind::Group => {
+                        yq_onebot::Action::send_group_msg(msg.group_id.unwrap_or(0), OVERLOAD_TEXT)
+                    }
+                    yq_qq::MessageKind::Private => {
+                        yq_onebot::Action::send_private_msg(msg.user_id, OVERLOAD_TEXT)
+                    }
+                };
+                let _ = actions.send(action).await;
+                continue;
+            };
+
             let (agent, signal, active_guard) = {
                 let mut s = store.lock().await;
                 let agent = match s.agent_for(&key) {
@@ -2701,6 +2753,9 @@ async fn cmd_serve(
             let life_for_msg = life_loop.clone();
 
             tokio::spawn(async move {
+                // 许可随整个任务存活：任务结束（含 panic）时自动释放。
+                // 绝不能提前 drop —— 否则闸门形同虚设。
+                let _message_permit = message_permit;
                 let _ = &active_guard; // 守卫随任务存活，Drop 时解除逐出保护
 
                 // 5a) 检索记忆注入（按字符预算裁剪，避免长会话吃爆 context）
@@ -3134,23 +3189,16 @@ async fn cmd_serve_official(probe: bool) -> Result<()> {
 
         // ── 其他斜杠命令：同步处理 ──
         if yq_qq::looks_like_command(&text) {
-            let response = {
-                let mut sess = sessions.lock().await;
-                let mut s = store.lock().await;
-                // /model /usage /compress 需要该会话 Agent 的实时状态（R18：
-                // 每个会话的模型切换与用量互不串扰）
-                match s.agent_for(&key) {
-                    Ok(agent) => handle_official_command(
-                        &text,
-                        &agent,
-                        &mut sess,
-                        &mut s.histories,
-                        &key,
-                        &official_verbose,
-                    ),
-                    Err(e) => format!("（内部错误：{e}）"),
-                }
-            };
+            // P0：`/compress` 在锁外跑 LLM（见 handle_official_command）。
+            // 其余命令在两把锁内一次性完成。
+            let response = handle_official_command(
+                &text,
+                &key,
+                &store,
+                &sessions,
+                &official_verbose,
+            )
+            .await;
 
             let plain = yq_qq::markdown_to_plain(&response);
             let parts = yq_qq::format_reply_with_limit(&plain, yq_qq::QQ_OFFICIAL_MAX_CHARS);
@@ -3186,6 +3234,31 @@ async fn cmd_serve_official(probe: bool) -> Result<()> {
         // 必须并发处理，否则 agent 跑长任务时主循环被占住，
         // /stop 与 /new 这类命令无法及时生效。
         {
+            // ── P0 全局并发闸门 ──
+            //
+            // 进程级共享信号量：拿不到许可就**立刻**拒绝，任务根本不 spawn。
+            // 排队会把洪峰变成内存积压（每个排队任务都占着 Agent 实例、
+            // 历史快照与逐出守卫），且 /stop 语义会错乱。
+            //
+            // 闸门在**取 Agent 之前**取：闸门满时连 Agent 都不必构造。
+            let Some(message_permit) = crate::gate::try_acquire_message_permit() else {
+                tracing::warn!("全局并发闸门已满，快速拒绝消息（会话 {key}）");
+                let plain = yq_qq::markdown_to_plain(OVERLOAD_TEXT);
+                let body = yq_qqofficial::api::SendMessageBody::reply(
+                    &plain,
+                    &msg.message_id,
+                    next_seq(&msg_seq_counter),
+                );
+                let _ = match msg.scene {
+                    yq_qqofficial::adapter::Scene::Group => {
+                        api.send_group_message(msg.group_openid.as_deref().unwrap_or(""), &body)
+                            .await
+                    }
+                    _ => api.send_c2c_message(&msg.user_openid, &body).await,
+                };
+                continue;
+            };
+
             // R18：取**该会话的** Agent 实例；R21：新消息进来时复位该会话
             // 的停止标志（上一轮的 stop 不该影响本轮），并只清该会话的
             // 操作日志（journal 随实例隔离，不再波及别的会话）。
@@ -3234,6 +3307,10 @@ async fn cmd_serve_official(probe: bool) -> Result<()> {
             let life_for_msg = life_loop.clone();
 
             tokio::spawn(async move {
+                // 许可随整个任务存活：任务结束（含 panic）时自动释放。
+                // 绝不能提前 drop —— 否则闸门形同虚设。
+                let _message_permit = message_permit;
+
                 // ── panic 保护 ──
                 //
                 // 处理逻辑万一 panic（unwrap 失败、索引越界等），
@@ -3783,7 +3860,8 @@ async fn repl_compress(agent: &Agent, history: &mut Vec<Message>) -> String {
     }
     let prompt = yq_qq::compress_prompt(&transcript);
 
-    // REPL 已在 async 上下文，直接 await（serve 那边在同步上下文里才需要 block_in_place）
+    // REPL 已在 async 上下文，直接 await（serve 路径的 /compress 现在也在
+    // 锁外直接 await，见 compress_history）
     match agent
         .respond(
             &[],
@@ -3811,14 +3889,25 @@ async fn repl_compress(agent: &Agent, history: &mut Vec<Message>) -> String {
 ///
 /// 返回面向用户的文本（由调用方转纯文本后发送）。
 ///
-/// `histories` 是 [`SessionTable`]（R20：LRU 上限内管理，`/new` `/compress`
-/// 直接走它的 remove/insert）。
-fn handle_official_command(
+/// **P0：这是 async fn，`/compress` 分支在锁外跑 LLM。**
+/// 此前 `/compress` 用 `block_in_place + block_on` 在持有 `sessions` +
+/// `store` 两把全局锁时同步跑一整轮 LLM —— 一条命令会冻结全频道
+/// （网关事件通道容量仅 256，见 `yq-qqofficial::gateway`），
+/// 而且 `block_in_place` 在 current_thread runtime 上会 panic。
+/// 现在改为「锁内取快照 → 锁外跑 LLM → 锁内写回」三段：
+///
+/// 1. **锁内**：取该会话 Agent（命令需要它的实时状态：R18「每会话的
+///    模型切换与用量互不串扰」）+ 历史快照；
+/// 2. **锁外**：`agent.respond(...)` 整轮 LLM（不持任何全局锁）；
+/// 3. **锁内**：把摘要写回历史（占位用户消息 + 助手摘要两条，结构不变）。
+///
+/// 其余命令（`/new` `/model` `/usage` `/help`）是纯内存操作，仍在两把
+/// 锁内一次性完成，取锁顺序 `sessions → store` 与全代码库一致。
+async fn handle_official_command(
     text: &str,
-    agent: &Agent,
-    sessions: &mut yq_qq::SessionMap,
-    histories: &mut SessionTable<Vec<Message>>,
     key: &str,
+    store: &Arc<tokio::sync::Mutex<SessionStore>>,
+    sessions: &Arc<tokio::sync::Mutex<yq_qq::SessionMap>>,
     verbose: &std::sync::atomic::AtomicBool,
 ) -> String {
     use std::sync::atomic::Ordering;
@@ -3844,10 +3933,28 @@ fn handle_official_command(
         ParseResult::NotACommand => return String::new(),
     };
 
+    // ── `/compress`：三段式，LLM 在锁外跑 ──
+    //
+    // 必须在取两把锁**之前**分派：`compress_history` 自己要取 `store` 锁，
+    // 若此时已持有该锁就会自死锁。
+    if matches!(cmd, Command::Compress) {
+        return compress_history(key, store).await;
+    }
+
+    // 其余命令：纯内存操作，两把锁内一次性完成（取锁顺序 sessions → store）
+    let mut sess = sessions.lock().await;
+    let mut s = store.lock().await;
+    // /model /usage 需要该会话 Agent 的实时状态（R18：每个会话的模型
+    // 切换与用量互不串扰）
+    let agent = match s.agent_for(key) {
+        Ok(agent) => agent,
+        Err(e) => return format!("（内部错误：{e}）"),
+    };
+
     match cmd {
         Command::New => {
-            sessions.reset(key);
-            histories.remove(key);
+            sess.reset(key);
+            s.histories.remove(key);
             yq_qq::new_conversation_text()
         }
 
@@ -3868,55 +3975,91 @@ fn handle_official_command(
             )
         }
 
-        Command::Compress => {
-            let history = histories.get(key).cloned().unwrap_or_default();
-            if history.is_empty() {
-                return yq_qq::compress_empty_text();
-            }
-
-            let before = history.len();
-
-            // 把历史拼成一段文本，交给模型总结
-            let mut transcript = String::new();
-            for m in &history {
-                transcript.push_str(&format!("[{}] {}\n", m.role.as_str(), m.content));
-            }
-
-            let prompt = yq_qq::compress_prompt(&transcript);
-
-            // 用 Agent 跑一次（此时不用历史，避免递归）
-            let rt = tokio::runtime::Handle::current();
-            let result = tokio::task::block_in_place(|| {
-                rt.block_on(agent.respond(
-                    &[],
-                    &[],
-                    &prompt,
-                    |_| {},
-                    |_| {},
-                    crate::stop::StopSignal::new(),
-                ))
-            });
-
-            match result {
-                Ok(reply) => {
-                    let summary = reply.text.trim().to_string();
-                    // 用摘要替换历史（保留为用户+助手两条，维持结构）
-                    histories.insert(
-                        key,
-                        vec![
-                            Message::user(yq_qq::COMPRESS_PLACEHOLDER),
-                            Message::assistant(summary.clone()),
-                        ],
-                    );
-                    yq_qq::compress_done_text(before, &summary)
-                }
-                Err(e) => yq_qq::compress_failed_text(&e.to_string()),
-            }
-        }
+        // `/compress` 已在上方分派出去，这里到不了。
+        // 不写 `unreachable!()`：serve 主循环里的 panic 会打断整个服务，
+        // 宁可退化成「无可压缩历史」也不能崩进程。
+        Command::Compress => yq_qq::compress_empty_text(),
 
         Command::Help => yq_qq::help_text_full(),
 
         Command::Unknown(name) => yq_qq::unknown_command_text(&name),
+    }
+}
+
+/// `/compress`：把该会话历史压成一条摘要。
+///
+/// **P0 三段式（锁内取快照 → 锁外跑 LLM → 锁内写回）**：
+///
+/// - **锁内**：取该会话的 Agent（`respond` 需要它）+ 历史快照；
+/// - **锁外**：`agent.respond(...)` 跑一整轮 LLM，**不持任何全局锁**
+///   —— 这一步是整个改造的核心。此前它在 `sessions` + `store` 两把锁内
+///   用 `block_in_place + block_on` 同步跑，一条 `/compress` 就能冻结
+///   全频道（连 `/stop` 都读不到），并且会把网关事件通道（容量 256）灌满。
+///   另外 `block_in_place` 在 current_thread runtime 上会 panic。
+/// - **锁内**：把摘要写回历史（用户占位消息 + 助手摘要两条，结构与从前一致）。
+///
+/// 语义与返回文案与从前完全一致（`compress_empty_text` /
+/// `compress_done_text` / `compress_failed_text`，摘要取 `reply.text.trim()`，
+/// 写回内容为 `COMPRESS_PLACEHOLDER` + 摘要）。
+async fn compress_history(
+    key: &str,
+    store: &Arc<tokio::sync::Mutex<SessionStore>>,
+) -> String {
+    // ── 阶段 1：锁内取快照 ──
+    let (agent, history) = {
+        let mut s = store.lock().await;
+        let agent = match s.agent_for(key) {
+            Ok(agent) => agent,
+            Err(e) => return format!("（内部错误：{e}）"),
+        };
+        let history = s.history_of(key);
+        (agent, history)
+    };
+
+    if history.is_empty() {
+        return yq_qq::compress_empty_text();
+    }
+
+    let before = history.len();
+
+    // 把历史拼成一段文本，交给模型总结
+    let mut transcript = String::new();
+    for m in &history {
+        transcript.push_str(&format!("[{}] {}\n", m.role.as_str(), m.content));
+    }
+
+    let prompt = yq_qq::compress_prompt(&transcript);
+
+    // ── 阶段 2：锁外跑 LLM（不持任何全局锁）──
+    //
+    // 用 Agent 跑一次（此时不用历史，避免递归）。
+    let result = agent
+        .respond(
+            &[],
+            &[],
+            &prompt,
+            |_| {},
+            |_| {},
+            crate::stop::StopSignal::new(),
+        )
+        .await;
+
+    // ── 阶段 3：锁内写回 ──
+    match result {
+        Ok(reply) => {
+            let summary = reply.text.trim().to_string();
+            let mut s = store.lock().await;
+            // 用摘要替换历史（保留为用户+助手两条，维持结构）
+            s.histories.insert(
+                key,
+                vec![
+                    Message::user(yq_qq::COMPRESS_PLACEHOLDER),
+                    Message::assistant(summary.clone()),
+                ],
+            );
+            yq_qq::compress_done_text(before, &summary)
+        }
+        Err(e) => yq_qq::compress_failed_text(&e.to_string()),
     }
 }
 

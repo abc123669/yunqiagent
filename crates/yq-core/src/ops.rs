@@ -295,6 +295,11 @@ impl Default for BackupConfig {
 }
 
 /// 备份队列句柄。
+///
+/// **克隆共享同一个后台 worker 与同一条通道**（`mpsc::Sender` 是 Clone），
+/// 因此多个 Agent 可以共用一份备份 worker，而不是每个会话各起一个
+/// （会话上限 200 → 200 个常驻 task）。备份产物的路径与内容不变。
+#[derive(Clone)]
 pub struct BackupQueue {
     tx: mpsc::Sender<BackupTask>,
 }

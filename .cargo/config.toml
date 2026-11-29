@@ -10,3 +10,10 @@ linker = "aarch64-linux-musl-gcc"
 # 树莓派本地构建时，为避免系统盘吃紧，
 # 建议通过环境变量 CARGO_TARGET_DIR 指定 U 盘上的目标目录，例如：
 #   export CARGO_TARGET_DIR=/mnt/kingston-data/yunqiagent-target
+#
+# ⚠️ 2026-11-27 起改为**写死**在这里：~/.bashrc 里虽有同名 export，但
+# 非交互 shell（Hermes terminal / cron / ssh 单命令）不加载 .bashrc，
+# 会静默落回项目内 target，形成第二套产物并与主 target 交叉污染
+# （实测主 target 18G 在 U 盘、项目内 target 仅 161M，rustc 读混用产物直接 ICE）。
+[build]
+target-dir = "/mnt/kingston-data/yunqiagent-target"

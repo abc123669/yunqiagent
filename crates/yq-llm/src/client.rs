@@ -1150,6 +1150,31 @@ impl RequestBudget {
     }
 }
 
+/// 可共享的 HTTP 客户端（连接池）。
+///
+/// `reqwest::Client` 内部是 `Arc<ClientRef>`，克隆**共享同一个连接池**
+/// （不是各自建池）。把这个句柄分发给多个会话，即可让 N 个会话共用
+/// 一份 LLM 连接池，而不是 N 份。
+#[derive(Clone)]
+pub struct SharedHttpClient(reqwest::Client);
+
+impl SharedHttpClient {
+    /// 内部客户端（克隆共享同一连接池）。
+    pub fn inner(&self) -> &reqwest::Client {
+        &self.0
+    }
+
+    /// 按配置构造一个**可共享**的 HTTP 客户端（连接池）。
+    ///
+    /// 这是「多会话共用一份 LLM 连接池」的入口：构造一次，把句柄分发给
+    /// 全部会话。构造路径与 [`LlmClient::new`] 完全一致（同样的超时、
+    /// CA 信任链、连接池参数），所以共享不会改变任何网络行为。
+    pub fn build(config: &LlmConfig) -> Result<Self, LlmError> {
+        config.validate()?;
+        Ok(Self(build_http_client(config)?))
+    }
+}
+
 /// LLM 客户端。
 ///
 /// 内部配置放在 `RwLock` 里，支持**运行时切换模型**（`/model` 命令需要），
@@ -1160,35 +1185,69 @@ pub struct LlmClient {
     config: Arc<RwLock<LlmConfig>>,
 }
 
+/// 按配置构造底层 HTTP 客户端（连接池 + 超时 + CA bundle）。
+///
+/// 抽成独立函数是为了让「共享一个 `LlmClient`」与「自建一个 `LlmClient`」
+/// 走**完全相同**的构造路径 —— 连接池大小、超时、CA 信任链都一致，
+/// 不会因为共享而改变任何网络行为。
+fn build_http_client(config: &LlmConfig) -> Result<reqwest::Client, LlmError> {
+    let mut builder = reqwest::Client::builder()
+        // Connect deadline only. A total reqwest timeout would terminate a
+        // healthy long stream even while tokens continue to arrive.
+        .connect_timeout(config.timeout());
+    if let Some(path) = &config.ca_bundle {
+        let pem = fs::read(path)
+            .map_err(|error| LlmError::Config(format!("无法读取 ca_bundle {}: {error}", path.display())))?;
+        let certificates = reqwest::Certificate::from_pem_bundle(&pem)
+            .map_err(|error| LlmError::Config(format!("ca_bundle 不是有效 PEM 证书集合: {error}")))?;
+        if certificates.is_empty() {
+            return Err(LlmError::Config(
+                "ca_bundle 不包含任何 PEM 证书".to_string(),
+            ));
+        }
+        for certificate in certificates {
+            builder = builder.add_root_certificate(certificate);
+        }
+    }
+    Ok(builder.build()?)
+}
+
 impl LlmClient {
     /// 创建客户端（校验配置）。
     pub fn new(config: LlmConfig) -> Result<Self, LlmError> {
         config.validate()?;
-        let mut builder = reqwest::Client::builder()
-            // Connect deadline only. A total reqwest timeout would terminate a
-            // healthy long stream even while tokens continue to arrive.
-            .connect_timeout(config.timeout());
-        if let Some(path) = &config.ca_bundle {
-            let pem = fs::read(path).map_err(|error| {
-                LlmError::Config(format!("无法读取 ca_bundle {}: {error}", path.display()))
-            })?;
-            let certificates = reqwest::Certificate::from_pem_bundle(&pem).map_err(|error| {
-                LlmError::Config(format!("ca_bundle 不是有效 PEM 证书集合: {error}"))
-            })?;
-            if certificates.is_empty() {
-                return Err(LlmError::Config(
-                    "ca_bundle 不包含任何 PEM 证书".to_string(),
-                ));
-            }
-            for certificate in certificates {
-                builder = builder.add_root_certificate(certificate);
-            }
-        }
-        let http = builder.build()?;
+        let http = build_http_client(&config)?;
         Ok(Self {
             http,
             config: Arc::new(RwLock::new(config)),
         })
+    }
+
+    /// 用**共享**的 HTTP 客户端构造：连接池共享，**配置独立**。
+    ///
+    /// 这是「多会话共享一个 LLM 连接池，但 `/model` 仍按会话生效」的支点：
+    /// 连接池（重的那部分：连接、TCP/TLS 状态）共享，
+    /// `Arc<RwLock<LlmConfig>>`（轻的那部分）各建各的。
+    ///
+    /// 若直接把整个 `LlmClient` 共享给所有会话，`/model` 就会变成**跨会话
+    /// 全局**的 —— 那会破坏 R18「每个会话的模型切换互不串扰」的语义。
+    pub fn with_shared_http(
+        http: SharedHttpClient,
+        config: LlmConfig,
+    ) -> Result<Self, LlmError> {
+        config.validate()?;
+        Ok(Self {
+            http: http.inner().clone(),
+            config: Arc::new(RwLock::new(config)),
+        })
+    }
+
+    /// 取出可共享的 HTTP 客户端（连接池）。
+    ///
+    /// `reqwest::Client` 的克隆是**廉价且共享**的（两个句柄用同一个连接池），
+    /// 因此这里返回的句柄可以安全地分发给多个会话。
+    pub fn shared_http(&self) -> SharedHttpClient {
+        SharedHttpClient(self.http.clone())
     }
 
     /// 当前配置快照。

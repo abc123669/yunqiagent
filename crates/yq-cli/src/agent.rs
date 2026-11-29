@@ -449,6 +449,12 @@ impl Agent {
     /// `delegator` 为 `delegate` 工具的真实委派回调（Unified Agent Hub）：
     /// `Some` 时委派真提交并立即返回任务号，`None` 时保持诚实占位失败。
     /// 回调是 `Arc` 闭包（持 hub 句柄），跨会话共享安全。
+    ///
+    /// **共享资源（P0）**：`shared` 给出进程级共享的 LLM 连接池与备份队列；
+    /// 传 `None` 时自建（REPL / TUI / Desktop 等单会话路径）。
+    /// 注意：**配置（模型）仍按实例独立** —— `/model` 只改本会话，
+    /// 共享的只是重的那部分（连接池、备份 worker）。
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         llm_config: LlmConfig,
         prefix: Arc<StaticPrefix>,
@@ -456,8 +462,12 @@ impl Agent {
         config: AgentConfig,
         pool: Option<sqlx::PgPool>,
         delegator: Option<yq_core::tools::delegate::DelegateFn>,
+        shared: Option<crate::shared::SharedResources>,
     ) -> Result<Self> {
-        let llm = LlmClient::new(llm_config)?;
+        let llm = match shared.as_ref().and_then(|shared| shared.llm_shared_http()) {
+            Some(http) => LlmClient::with_shared_http(http, llm_config)?,
+            None => LlmClient::new(llm_config)?,
+        };
         // 注册全部工具（含 memory / todo / distributed_task）。有数据库池时
         // distributed_task 直接接持久化 Master 队列，任务不会随当前聊天进程
         // 退出而丢失；无池测试路径保持诚实失败。
@@ -466,21 +476,28 @@ impl Agent {
         // 它自己的 PG 只绑 127.0.0.1）。此时用 `YQ_DISTRIBUTED_DATABASE_URL`
         // 单独指向一条隧道/远端库：只影响 distributed_task 的 MasterStore，
         // 记忆/会话/审计/采集仍走本机 `pool`（不迁数据、不串库）。
-        let distributed_url = std::env::var("YQ_DISTRIBUTED_DATABASE_URL")
-            .ok()
-            .filter(|value| !value.trim().is_empty());
-        let distributed_pool = distributed_url.as_deref().and_then(|url| {
-            match sqlx::postgres::PgPoolOptions::new()
-                .max_connections(4)
-                .connect_lazy(url.trim())
-            {
-                Ok(pool) => Some(pool),
-                Err(error) => {
-                    tracing::warn!("分布式库连接串无效，distributed_task 回退本机库: {error}");
-                    None
-                }
-            }
-        });
+        //
+        // P0：分布式池**全进程一份**（共享资源里建好），
+        // 不再每会话建一个（200 会话 → 200 个池 / 理论 800 条连接）。
+        // 未配置该环境变量时为 None → 回退本机库，语义与从前一致。
+        let distributed_pool = match &shared {
+            Some(shared) => shared.distributed_pool().cloned(),
+            None => std::env::var("YQ_DISTRIBUTED_DATABASE_URL")
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+                .and_then(|url| {
+                    match sqlx::postgres::PgPoolOptions::new()
+                        .max_connections(4)
+                        .connect_lazy(url.trim())
+                    {
+                        Ok(pool) => Some(pool),
+                        Err(error) => {
+                            tracing::warn!("分布式库连接串无效，distributed_task 回退本机库: {error}");
+                            None
+                        }
+                    }
+                }),
+        };
         let master = distributed_pool
             .as_ref()
             .or(pool.as_ref())
@@ -489,13 +506,19 @@ impl Agent {
         let tools = ToolRegistry::with_memory_todo_and_master(memories, master, delegator);
         // 工具注册后固定，原生协议的 tools 数组构建一次即可
         let native_tools = build_tools_array(&tools.definitions());
+        // 备份队列：共享时用共享的那份（同一个后台 worker、同一条通道），
+        // 否则自建一个（单会话路径行为与从前完全一致）。
+        let backup_queue = match &shared {
+            Some(shared) => shared.backup_queue().clone(),
+            None => yq_core::ops::BackupQueue::spawn(yq_core::ops::BackupConfig::default()),
+        };
         Ok(Self {
             llm,
             tools,
             prefix,
             config,
             usage: Arc::new(std::sync::Mutex::new(UsageStats::default())),
-            backup_queue: yq_core::ops::BackupQueue::spawn(yq_core::ops::BackupConfig::default()),
+            backup_queue,
             journal: Arc::new(std::sync::Mutex::new(crate::stop::OpJournal::new())),
             backup_enabled: true,
             pool,
@@ -3028,6 +3051,7 @@ mod tests {
             yq_memory::Memories::new(pool.clone()),
             AgentConfig::default(),
             Some(pool),
+            None,
             None,
         )
         .expect("agent construction");

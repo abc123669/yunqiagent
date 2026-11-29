@@ -108,6 +108,8 @@ async fn request() -> Result<()> {
         },
         Some(pool.clone()),
         delegator,
+        // Desktop 是单会话路径：不共享，自建（与从前完全一致）。
+        None,
     )?;
     // P4 采集：scope 用本次请求的会话 UUID（与 sessions 归档同一 id）
     if usage_on {
