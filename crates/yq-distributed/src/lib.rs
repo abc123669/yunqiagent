@@ -13,7 +13,14 @@ pub mod diagnostic;
 pub mod executor;
 pub mod spool;
 
-pub const PROTOCOL_VERSION: u16 = 2;
+/// Master and Worker must both speak this version. Registration fails closed
+/// when the peer does not. v3 adds `LeaseRenewed` and `RevokeLease`; a mixed
+/// v2 peer cannot be left on the socket.
+pub const PROTOCOL_VERSION: u16 = 3;
+
+pub fn peer_speaks_current_protocol(peer_version: u16) -> bool {
+    peer_version == PROTOCOL_VERSION
+}
 
 /// RFC 6598 IPv4 carrier-grade NAT space and the Tailscale IPv6 ULA prefix.
 pub fn is_tailnet_ip(ip: std::net::IpAddr) -> bool {
@@ -68,6 +75,25 @@ pub enum AuthenticationKind {
     Other,
 }
 
+/// Whether an adapter's side effects may be run again after a lost attempt.
+///
+/// Absence is `unproven`. Only an explicit `proven` mark means receipts are
+/// sufficient to replay. Current CLI adapters do not set `proven`: a tool
+/// start is not an idempotent completion receipt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplayCapability {
+    Proven,
+    #[default]
+    Unproven,
+}
+
+impl ReplayCapability {
+    pub fn allows_replay(self) -> bool {
+        matches!(self, Self::Proven)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecutorCapabilities {
     pub structured_output: bool,
@@ -80,6 +106,83 @@ pub struct ExecutorCapabilities {
     pub non_interactive: bool,
     pub worktree_isolation: bool,
     pub approval_events: bool,
+    /// Explicit replay contract. Missing JSON stays `unproven`.
+    #[serde(default)]
+    pub replay_capability: ReplayCapability,
+}
+
+/// `start_fenced` is not a replay grant. These stored event names are evidence
+/// that an attempt already executed, so an unproven adapter must not be
+/// requeued from the start fence alone.
+pub const EXECUTION_EVIDENCE_EVENTS: &[&str] = &[
+    "AgentStarted",
+    "ToolCallStarted",
+    "ToolCallCompleted",
+    "AgentProcessCompleted",
+    "LeaseFenced",
+    "ExecutionCancelled",
+];
+
+pub fn event_is_execution_evidence(event_type: &str) -> bool {
+    EXECUTION_EVIDENCE_EVENTS.contains(&event_type)
+}
+
+/// Fail closed unless the stored capability document says `proven`.
+/// A boolean, an omitted field, or `unproven` does not permit replay.
+pub fn capabilities_allow_replay(capabilities: &Value) -> bool {
+    matches!(
+        capabilities
+            .get("replay_capability")
+            .and_then(Value::as_str),
+        Some("proven")
+    )
+}
+
+/// Grace after `lease_expires_at` once the Master socket is gone. A disconnected
+/// Worker stops at the grant plus this grace even if `RevokeLease` never arrives.
+/// It is not a timer that starts at the moment of disconnect.
+pub const OFFLINE_RUN_BUDGET: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// How long a renewal may stay unanswered while the socket is still up.
+/// Long enough for one heartbeat round trip (heartbeats are at most 60 seconds)
+/// and a slow database. It never moves the stop later than `lease_expires_at`.
+pub const CONNECTED_UNANSWERED_BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
+
+pub fn fence_deadline(
+    lease_expires_at: DateTime<Utc>,
+    grace: std::time::Duration,
+) -> DateTime<Utc> {
+    lease_expires_at + chrono::Duration::from_std(grace).unwrap_or_default()
+}
+
+/// Stop time for one attempt.
+///
+/// While connected, an outstanding renewal fences after
+/// [`CONNECTED_UNANSWERED_BUDGET`], but not later than the granted lease.
+/// While disconnected, the stop is the granted lease plus [`OFFLINE_RUN_BUDGET`].
+pub fn attempt_stop_at(
+    lease_expires_at: DateTime<Utc>,
+    renewal_sent_at: Option<DateTime<Utc>>,
+    connected: bool,
+) -> DateTime<Utc> {
+    if !connected {
+        return fence_deadline(lease_expires_at, OFFLINE_RUN_BUDGET);
+    }
+    let Some(sent) = renewal_sent_at else {
+        return lease_expires_at;
+    };
+    let unanswered =
+        sent + chrono::Duration::from_std(CONNECTED_UNANSWERED_BUDGET).unwrap_or_default();
+    unanswered.min(lease_expires_at)
+}
+
+pub fn lease_must_fence(
+    lease_expires_at: DateTime<Utc>,
+    renewal_sent_at: Option<DateTime<Utc>>,
+    connected: bool,
+    now: DateTime<Utc>,
+) -> bool {
+    now >= attempt_stop_at(lease_expires_at, renewal_sent_at, connected)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -283,6 +386,9 @@ pub enum TaskEventKind {
     VerificationCompleted,
     ExecutionRejected,
     ExecutionCancelled,
+    /// The Worker stopped an executor because its lease was revoked or its
+    /// offline run budget ended. This is not an operator cancellation.
+    LeaseFenced,
     TaskVerifying,
     TaskSucceeded,
     TaskFailed,
@@ -443,6 +549,10 @@ pub enum MasterMessage {
         worker_id: WorkerId,
         heartbeat_interval_seconds: u32,
         acknowledged_event_seq: u64,
+        /// Missing on a pre-v3 Master. The default is not [`PROTOCOL_VERSION`],
+        /// so a new Worker refuses the handshake instead of staying up.
+        #[serde(default)]
+        protocol_version: u16,
     },
     LeaseTask {
         worker_id: WorkerId,
@@ -486,6 +596,22 @@ pub enum MasterMessage {
         attempt_id: AttemptId,
         lease_epoch: u64,
         instruction: String,
+    },
+    /// Master accepted a renewal. The Worker may keep running until
+    /// `lease_expires_at` and should clear its offline-contact timer.
+    LeaseRenewed {
+        task_id: TaskId,
+        attempt_id: AttemptId,
+        lease_epoch: u64,
+        lease_expires_at: DateTime<Utc>,
+    },
+    /// The attempt no longer holds the lease. The Worker must stop the
+    /// matching executor and must not report that stop as an operator cancel.
+    RevokeLease {
+        task_id: TaskId,
+        attempt_id: AttemptId,
+        lease_epoch: u64,
+        reason: String,
     },
     SyncState {
         worker_id: WorkerId,
@@ -1588,5 +1714,179 @@ mod tests {
         parallel.insert(c, vec![a]);
         parallel.insert(d, vec![b, c]);
         assert_eq!(find_dependency_cycle(&parallel), None);
+    }
+
+    #[test]
+    fn missing_replay_capability_is_unproven_and_only_proven_allows_replay() {
+        let legacy = r#"{"structured_output":true,"session_resume":false,"steer_running_session":false,"pause":false,"cancel":true,"custom_model_provider":false,"custom_api_base_url":false,"non_interactive":true,"worktree_isolation":false,"approval_events":false}"#;
+        let decoded: ExecutorCapabilities = serde_json::from_str(legacy).unwrap();
+        assert_eq!(decoded.replay_capability, ReplayCapability::Unproven);
+        assert!(!decoded.replay_capability.allows_replay());
+        let stored = serde_json::to_value(decoded).unwrap();
+        assert!(!capabilities_allow_replay(&stored));
+        assert!(!capabilities_allow_replay(&serde_json::json!({
+            "replay_capability": true
+        })));
+        assert!(!capabilities_allow_replay(&serde_json::json!({})));
+        assert!(capabilities_allow_replay(&serde_json::json!({
+            "replay_capability": "proven"
+        })));
+        assert!(event_is_execution_evidence("ToolCallStarted"));
+        assert!(event_is_execution_evidence("LeaseFenced"));
+        assert!(!event_is_execution_evidence("AgentProgress"));
+    }
+
+    #[test]
+    fn registration_rejects_a_peer_that_is_not_protocol_v3() {
+        assert_eq!(PROTOCOL_VERSION, 3);
+        assert!(peer_speaks_current_protocol(3));
+        assert!(!peer_speaks_current_protocol(2));
+        assert!(!peer_speaks_current_protocol(0));
+        let worker = "\"00000000-0000-0000-0000-000000000000\"";
+        let legacy = format!(
+            r#"{{"type":"registered","data":{{"worker_id":{worker},"heartbeat_interval_seconds":10,"acknowledged_event_seq":4}}}}"#
+        );
+        match serde_json::from_str::<MasterMessage>(&legacy).unwrap() {
+            MasterMessage::Registered {
+                protocol_version, ..
+            } => assert!(!peer_speaks_current_protocol(protocol_version)),
+            _ => panic!("expected Registered"),
+        }
+        let v2 = format!(
+            r#"{{"type":"registered","data":{{"worker_id":{worker},"heartbeat_interval_seconds":10,"acknowledged_event_seq":4,"protocol_version":2}}}}"#
+        );
+        match serde_json::from_str::<MasterMessage>(&v2).unwrap() {
+            MasterMessage::Registered {
+                protocol_version, ..
+            } => assert!(!peer_speaks_current_protocol(protocol_version)),
+            _ => panic!("expected Registered"),
+        }
+        let v3 = format!(
+            r#"{{"type":"registered","data":{{"worker_id":{worker},"heartbeat_interval_seconds":10,"acknowledged_event_seq":4,"protocol_version":3}}}}"#
+        );
+        match serde_json::from_str::<MasterMessage>(&v3).unwrap() {
+            MasterMessage::Registered {
+                protocol_version,
+                acknowledged_event_seq,
+                ..
+            } => {
+                assert!(peer_speaks_current_protocol(protocol_version));
+                assert_eq!(acknowledged_event_seq, 4);
+            }
+            _ => panic!("expected Registered"),
+        }
+    }
+
+    #[test]
+    fn connected_unanswered_renewal_waits_out_a_slow_heartbeat_and_not_past_the_lease() {
+        let now = Utc::now();
+        let lease_expires_at = now + chrono::Duration::seconds(300);
+        let sent = now;
+        assert!(
+            !lease_must_fence(
+                lease_expires_at,
+                Some(sent),
+                true,
+                now + chrono::Duration::seconds(15),
+            ),
+            "15 seconds is inside one heartbeat round trip"
+        );
+        assert!(!lease_must_fence(
+            lease_expires_at,
+            Some(sent),
+            true,
+            now + chrono::Duration::seconds(45),
+        ));
+        assert!(lease_must_fence(
+            lease_expires_at,
+            Some(sent),
+            true,
+            now + chrono::Duration::seconds(60),
+        ));
+        let soon = now + chrono::Duration::seconds(20);
+        assert!(!lease_must_fence(
+            soon,
+            Some(sent),
+            true,
+            now + chrono::Duration::seconds(15),
+        ));
+        assert!(
+            lease_must_fence(soon, Some(sent), true, soon),
+            "a connected attempt does not run past the granted lease"
+        );
+        assert!(
+            !lease_must_fence(
+                lease_expires_at,
+                Some(sent),
+                false,
+                now + chrono::Duration::seconds(60),
+            ),
+            "disconnect uses the lease grace, not the connected unanswered budget"
+        );
+        assert!(lease_must_fence(
+            lease_expires_at,
+            Some(sent),
+            false,
+            lease_expires_at + chrono::Duration::seconds(15),
+        ));
+    }
+
+    #[test]
+    fn grace_after_the_granted_lease_is_the_disconnected_fence() {
+        let granted = Utc::now();
+        let lease_expires_at = granted + chrono::Duration::seconds(300);
+        assert!(!lease_must_fence(
+            lease_expires_at,
+            None,
+            false,
+            granted + chrono::Duration::seconds(15),
+        ));
+        assert!(!lease_must_fence(
+            lease_expires_at,
+            None,
+            false,
+            lease_expires_at,
+        ));
+        assert!(lease_must_fence(
+            lease_expires_at,
+            None,
+            false,
+            lease_expires_at + chrono::Duration::from_std(OFFLINE_RUN_BUDGET).unwrap(),
+        ));
+    }
+
+    #[test]
+    fn lease_revocation_and_renewal_messages_round_trip() {
+        let task_id = Uuid::nil();
+        let attempt_id = Uuid::nil();
+        let expires = Utc::now();
+        let revoke = MasterMessage::RevokeLease {
+            task_id,
+            attempt_id,
+            lease_epoch: 4,
+            reason: "lease is no longer held by this attempt".into(),
+        };
+        let encoded = serde_json::to_string(&revoke).unwrap();
+        assert!(encoded.contains("revoke_lease"));
+        assert!(!encoded.contains("cancel_task"));
+        let decoded: MasterMessage = serde_json::from_str(&encoded).unwrap();
+        match decoded {
+            MasterMessage::RevokeLease { lease_epoch, .. } => assert_eq!(lease_epoch, 4),
+            _ => panic!("expected RevokeLease"),
+        }
+        let renewed = MasterMessage::LeaseRenewed {
+            task_id,
+            attempt_id,
+            lease_epoch: 4,
+            lease_expires_at: expires,
+        };
+        let encoded = serde_json::to_string(&renewed).unwrap();
+        let decoded: MasterMessage = serde_json::from_str(&encoded).unwrap();
+        match decoded {
+            MasterMessage::LeaseRenewed {
+                lease_expires_at, ..
+            } => assert_eq!(lease_expires_at, expires),
+            _ => panic!("expected LeaseRenewed"),
+        }
     }
 }

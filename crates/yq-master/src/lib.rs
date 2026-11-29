@@ -53,6 +53,10 @@ pub enum MasterError {
     ReconciliationRequired,
     #[error("task is not in recovering state")]
     NotRecovering,
+    #[error(
+        "adapter is not explicitly marked replay-capable; operator confirmation cannot replay an unproven side-effecting attempt"
+    )]
+    ReplayNotProven,
 }
 
 /// Result of reconciling one `recovering` task back into the normal state
@@ -148,14 +152,92 @@ pub struct SteerDispatch {
 }
 
 /// A reservation can be reassigned only when this Master can prove that
-/// the Worker needed a grant and that the grant was never committed.
+/// the Worker needed a grant, that the grant was never committed, and that
+/// no execution evidence was recorded. `start_fenced` is not a replay grant.
 fn can_requeue_unstarted(
     start_fenced: bool,
     status: &str,
     attempt_count: i16,
     max_attempts: i16,
+    has_execution_evidence: bool,
 ) -> bool {
+    if has_execution_evidence {
+        return false;
+    }
     start_fenced && status == "assigned" && attempt_count < max_attempts
+}
+
+/// Operator confirmation requeues only an attempt whose adapter was explicitly
+/// marked replay-capable. Exhausting the attempt budget fails the task and
+/// does not replay it. An unproven adapter stays `recovering`.
+pub(crate) fn confirmed_replay_outcome(
+    operator_confirmed: bool,
+    replay_capable: bool,
+    attempt_count: i16,
+    max_attempts: i16,
+) -> Result<RecoveryOutcome, MasterError> {
+    if !operator_confirmed {
+        return Err(MasterError::ReconciliationRequired);
+    }
+    if attempt_count >= max_attempts {
+        return Ok(RecoveryOutcome::Failed);
+    }
+    if !replay_capable {
+        return Err(MasterError::ReplayNotProven);
+    }
+    Ok(RecoveryOutcome::Requeued)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FenceSettlement {
+    /// The operator already asked to cancel. The fence receipt is that stop.
+    SettleCancel,
+    /// No cancellation is pending. Keep the attempt for reconciliation.
+    Recover,
+    /// The attempt is already terminal or otherwise not ours to move.
+    RecordOnly,
+}
+
+pub(crate) fn lease_fence_settlement(status: &str, cancel_requested: bool) -> FenceSettlement {
+    if cancel_requested
+        && matches!(
+            status,
+            "assigned" | "running" | "awaiting_approval" | "verifying" | "recovering"
+        )
+    {
+        FenceSettlement::SettleCancel
+    } else if matches!(
+        status,
+        "assigned" | "running" | "awaiting_approval" | "verifying"
+    ) {
+        FenceSettlement::Recover
+    } else {
+        FenceSettlement::RecordOnly
+    }
+}
+
+pub(crate) fn renewal_control(
+    task_id: TaskId,
+    attempt_id: Uuid,
+    lease_epoch: u64,
+    result: Result<DateTime<Utc>, &MasterError>,
+) -> Option<yq_distributed::MasterMessage> {
+    use yq_distributed::MasterMessage;
+    match result {
+        Ok(lease_expires_at) => Some(MasterMessage::LeaseRenewed {
+            task_id,
+            attempt_id,
+            lease_epoch,
+            lease_expires_at,
+        }),
+        Err(MasterError::StaleLease) => Some(MasterMessage::RevokeLease {
+            task_id,
+            attempt_id,
+            lease_epoch,
+            reason: "lease is no longer held by this attempt".into(),
+        }),
+        Err(_) => None,
+    }
 }
 
 async fn apply_lease_loss(
@@ -167,11 +249,25 @@ async fn apply_lease_loss(
     let lease_epoch: i64 = row.try_get("lease_epoch")?;
     let worker_id: WorkerId = row.try_get("assigned_worker_id")?;
     let previous_status: &str = row.try_get("status")?;
+    let has_execution_evidence: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM distributed_task_events WHERE task_id=$1 AND attempt_id=$2 AND event_type = ANY($3))",
+    )
+    .bind(task_id)
+    .bind(attempt_id)
+    .bind(
+        yq_distributed::EXECUTION_EVIDENCE_EVENTS
+            .iter()
+            .map(|kind| (*kind).to_string())
+            .collect::<Vec<_>>(),
+    )
+    .fetch_one(&mut **tx)
+    .await?;
     let requeue = can_requeue_unstarted(
         row.try_get("start_fenced")?,
         previous_status,
         row.try_get("attempt_count")?,
         row.try_get("max_attempts")?,
+        has_execution_evidence,
     );
     let (summary, action) = if requeue {
         let summary = "requeued an unstarted Worker reservation";
@@ -815,7 +911,7 @@ impl MasterStore {
         if authenticated_worker != registration.worker_id {
             return Err(MasterError::WorkerIdentityMismatch);
         }
-        if registration.protocol_version != PROTOCOL_VERSION {
+        if !yq_distributed::peer_speaks_current_protocol(registration.protocol_version) {
             return Err(MasterError::ProtocolVersion {
                 actual: registration.protocol_version,
                 required: PROTOCOL_VERSION,
@@ -953,21 +1049,21 @@ impl MasterStore {
         Ok(rows.len())
     }
 
-    /// Resolves one `recovering` task that has no path back into the normal
-    /// state machine. With attempt budget left it is safely requeued; once the
-    /// budget is exhausted it is marked failed. Either branch writes an audit
-    /// event so the decision is reviewable.
+    /// Resolves one `recovering` task. Requeue requires an explicit
+    /// replay-capable mark on the current attempt plus operator confirmation.
+    /// Confirmation alone leaves an unproven adapter in `recovering`. An
+    /// exhausted attempt budget is failed and is not a replay.
     pub async fn reconcile_recovering_task(
         &self,
         task_id: TaskId,
         operator_confirmed: bool,
     ) -> Result<RecoveryOutcome, MasterError> {
-        if !operator_confirmed {
-            return Err(MasterError::ReconciliationRequired);
-        }
         let mut tx = self.pool.begin().await?;
         let row = sqlx::query(
-            "SELECT attempt_count, max_attempts, goal FROM distributed_tasks WHERE task_id=$1 AND status='recovering' FOR UPDATE",
+            "SELECT t.attempt_count, t.max_attempts, t.goal, a.replay_capable \
+             FROM distributed_tasks t \
+             JOIN distributed_task_attempts a ON a.task_id=t.task_id AND a.attempt_number=t.attempt_count \
+             WHERE t.task_id=$1 AND t.status='recovering' FOR UPDATE OF t",
         )
         .bind(task_id)
         .fetch_optional(&mut *tx)
@@ -978,16 +1074,25 @@ impl MasterStore {
         let attempt_count: i16 = row.try_get("attempt_count")?;
         let max_attempts: i16 = row.try_get("max_attempts")?;
         let goal: String = row.try_get("goal")?;
-        if attempt_count < max_attempts {
-            let summary = "reconciled from recovering: safe to requeue for another attempt";
-            sqlx::query("UPDATE distributed_tasks SET status='queued',assigned_worker_id=NULL,assigned_executor_id=NULL,lease_expires_at=NULL,lease_epoch=lease_epoch+1,cancel_requested_at=NULL,result_summary=$2,updated_at=now(),completed_at=NULL WHERE task_id=$1")
-                .bind(task_id).bind(summary).execute(&mut *tx).await?;
-            sqlx::query("INSERT INTO distributed_task_events (event_id,task_id,occurred_at,event_type,data) VALUES ($1,$2,now(),'TaskQueued',$3)")
-                .bind(Uuid::new_v4()).bind(task_id)
-                .bind(json!({"reason":"recovering_reconciled","goal":goal}))
-                .execute(&mut *tx).await?;
-            tx.commit().await?;
-            return Ok(RecoveryOutcome::Requeued);
+        let replay_capable: bool = row.try_get("replay_capable")?;
+        match confirmed_replay_outcome(
+            operator_confirmed,
+            replay_capable,
+            attempt_count,
+            max_attempts,
+        )? {
+            RecoveryOutcome::Failed => {}
+            RecoveryOutcome::Requeued => {
+                let summary = "reconciled from recovering: adapter is explicitly replay-capable";
+                sqlx::query("UPDATE distributed_tasks SET status='queued',assigned_worker_id=NULL,assigned_executor_id=NULL,lease_expires_at=NULL,lease_epoch=lease_epoch+1,cancel_requested_at=NULL,result_summary=$2,updated_at=now(),completed_at=NULL WHERE task_id=$1")
+                    .bind(task_id).bind(summary).execute(&mut *tx).await?;
+                sqlx::query("INSERT INTO distributed_task_events (event_id,task_id,occurred_at,event_type,data) VALUES ($1,$2,now(),'TaskQueued',$3)")
+                    .bind(Uuid::new_v4()).bind(task_id)
+                    .bind(json!({"reason":"recovering_reconciled","replay_capable":true,"goal":goal}))
+                    .execute(&mut *tx).await?;
+                tx.commit().await?;
+                return Ok(RecoveryOutcome::Requeued);
+            }
         }
         let summary = "recovering task exhausted its attempt budget and was marked failed";
         sqlx::query("UPDATE distributed_tasks SET status='failed',result_summary=$2,updated_at=now(),completed_at=now() WHERE task_id=$1")
@@ -1206,8 +1311,16 @@ impl MasterStore {
         } else {
             None
         };
-        let local_auth_available:bool=sqlx::query_scalar("SELECT local_auth_available FROM distributed_executors WHERE worker_id=$1 AND executor_id=$2")
-            .bind(worker_id).bind(executor_id).fetch_one(&mut *tx).await?;
+        let executor_row = sqlx::query(
+            "SELECT local_auth_available, capabilities FROM distributed_executors WHERE worker_id=$1 AND executor_id=$2",
+        )
+        .bind(worker_id)
+        .bind(executor_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let local_auth_available: bool = executor_row.try_get("local_auth_available")?;
+        let capabilities: serde_json::Value = executor_row.try_get("capabilities")?;
+        let replay_capable = yq_distributed::capabilities_allow_replay(&capabilities);
         let provider = if let Some(provider_id) = preferred_provider.as_deref() {
             match load_verified_provider(&mut tx, provider_id, executor_id, worker_id, false).await
             {
@@ -1294,8 +1407,8 @@ impl MasterStore {
                 .fetch_one(&mut *tx)
                 .await?;
         sqlx::query(
-            "INSERT INTO distributed_task_attempts (attempt_id, task_id, attempt_number, worker_id, executor_id, provider_id, state, start_fenced) \
-             VALUES ($1,$2,$3,$4,$5,$6,'assigned',true)",
+            "INSERT INTO distributed_task_attempts (attempt_id, task_id, attempt_number, worker_id, executor_id, provider_id, state, start_fenced, replay_capable) \
+             VALUES ($1,$2,$3,$4,$5,$6,'assigned',true,$7)",
         )
         .bind(attempt_id)
         .bind(task_id)
@@ -1303,6 +1416,7 @@ impl MasterStore {
         .bind(worker_id)
         .bind(executor_id)
         .bind(&attempt_provider_id)
+        .bind(replay_capable)
         .execute(&mut *tx)
         .await?;
         let lease_expires_at: DateTime<Utc> =
@@ -1977,6 +2091,85 @@ async fn apply_worker_event(
                 .bind(attempt_id).bind(safe_code(code)).bind(event.task_id).bind(event.worker_id).execute(&mut **tx).await?;
             fail_dependent_tasks(tx, event.task_id).await?;
         }
+        yq_distributed::TaskEventKind::LeaseFenced => {
+            let state = sqlx::query(
+                "SELECT t.status, (t.cancel_requested_at IS NOT NULL) AS cancel_requested \
+                 FROM distributed_tasks t JOIN distributed_task_attempts a ON a.task_id=t.task_id AND a.attempt_number=t.attempt_count \
+                 WHERE t.task_id=$1 AND t.assigned_worker_id=$2 AND t.lease_epoch=$3 AND a.attempt_id=$4 \
+                 FOR UPDATE OF t",
+            )
+            .bind(event.task_id)
+            .bind(event.worker_id)
+            .bind(event.lease_epoch as i64)
+            .bind(attempt_id)
+            .fetch_optional(&mut **tx)
+            .await?;
+            let Some(state) = state else {
+                return Ok(());
+            };
+            let status: String = state.try_get("status")?;
+            let cancel_requested: bool = state.try_get("cancel_requested")?;
+            match lease_fence_settlement(&status, cancel_requested) {
+                FenceSettlement::SettleCancel
+                    if matches!(
+                        status.as_str(),
+                        "running" | "awaiting_approval" | "verifying" | "recovering"
+                    ) =>
+                {
+                    if finish_requested_cancellation(
+                        tx,
+                        event.worker_id,
+                        event.task_id,
+                        attempt_id,
+                        event.lease_epoch,
+                        "lease_fence_receipt",
+                    )
+                    .await?
+                    {
+                        return Ok(());
+                    }
+                }
+                FenceSettlement::SettleCancel => {
+                    let changed = sqlx::query(
+                        "UPDATE distributed_tasks SET status='cancelled', result_summary=$2, updated_at=now(), completed_at=now(), lease_expires_at=NULL \
+                         WHERE task_id=$1 AND status='assigned' AND cancel_requested_at IS NOT NULL",
+                    )
+                    .bind(event.task_id)
+                    .bind("cancel requested before the start grant; executor was fenced")
+                    .execute(&mut **tx)
+                    .await?;
+                    if changed.rows_affected() == 1 {
+                        sqlx::query("UPDATE distributed_task_attempts SET state='cancelled', finished_at=now() WHERE attempt_id=$1")
+                            .bind(attempt_id)
+                            .execute(&mut **tx)
+                            .await?;
+                        fail_dependent_tasks(tx, event.task_id).await?;
+                    }
+                    return Ok(());
+                }
+                FenceSettlement::Recover => {
+                    let row = sqlx::query(
+                        "SELECT t.task_id,t.lease_epoch,t.attempt_count,t.max_attempts,t.status,t.assigned_worker_id,a.attempt_id,a.start_fenced \
+                         FROM distributed_tasks t JOIN distributed_task_attempts a ON a.task_id=t.task_id AND a.attempt_number=t.attempt_count \
+                         WHERE t.task_id=$1 AND t.assigned_worker_id=$2 AND t.lease_epoch=$3 AND a.attempt_id=$4 \
+                           AND t.status IN ('assigned','running','awaiting_approval','verifying') \
+                         FOR UPDATE OF t",
+                    )
+                    .bind(event.task_id)
+                    .bind(event.worker_id)
+                    .bind(event.lease_epoch as i64)
+                    .bind(attempt_id)
+                    .fetch_optional(&mut **tx)
+                    .await?;
+                    if let Some(row) = row {
+                        // The fence event is already stored, so execution evidence
+                        // blocks the unstarted requeue path inside apply_lease_loss.
+                        apply_lease_loss(tx, &row).await?;
+                    }
+                }
+                FenceSettlement::RecordOnly => {}
+            }
+        }
         yq_distributed::TaskEventKind::ExecutionCancelled => {
             if finish_requested_cancellation(
                 tx,
@@ -2639,10 +2832,99 @@ mod tests {
 
     #[test]
     fn worker_process_loss_only_requeues_an_ungranted_reservation_with_budget() {
-        assert!(can_requeue_unstarted(true, "assigned", 1, 2));
-        assert!(!can_requeue_unstarted(false, "assigned", 1, 2));
-        assert!(!can_requeue_unstarted(true, "assigned", 2, 2));
-        assert!(!can_requeue_unstarted(true, "running", 1, 2));
+        assert!(can_requeue_unstarted(true, "assigned", 1, 2, false));
+        assert!(!can_requeue_unstarted(false, "assigned", 1, 2, false));
+        assert!(!can_requeue_unstarted(true, "assigned", 2, 2, false));
+        assert!(!can_requeue_unstarted(true, "running", 1, 2, false));
+        assert!(
+            !can_requeue_unstarted(true, "assigned", 1, 2, true),
+            "start_fenced must not replay an attempt that already emitted execution evidence"
+        );
+    }
+
+    #[test]
+    fn lease_fence_settles_a_pending_cancel_and_otherwise_recovers() {
+        use super::{FenceSettlement, lease_fence_settlement};
+        assert_eq!(
+            lease_fence_settlement("running", true),
+            FenceSettlement::SettleCancel
+        );
+        assert_eq!(
+            lease_fence_settlement("recovering", true),
+            FenceSettlement::SettleCancel
+        );
+        assert_eq!(
+            lease_fence_settlement("verifying", true),
+            FenceSettlement::SettleCancel
+        );
+        assert_eq!(
+            lease_fence_settlement("running", false),
+            FenceSettlement::Recover
+        );
+        assert_eq!(
+            lease_fence_settlement("recovering", false),
+            FenceSettlement::RecordOnly
+        );
+        assert_eq!(
+            lease_fence_settlement("succeeded", true),
+            FenceSettlement::RecordOnly
+        );
+    }
+
+    #[test]
+    fn confirmed_replay_requires_an_explicit_capability_mark() {
+        assert!(matches!(
+            confirmed_replay_outcome(false, true, 1, 3),
+            Err(MasterError::ReconciliationRequired)
+        ));
+        assert!(matches!(
+            confirmed_replay_outcome(true, false, 1, 3),
+            Err(MasterError::ReplayNotProven)
+        ));
+        assert_eq!(
+            confirmed_replay_outcome(true, true, 1, 3).unwrap(),
+            RecoveryOutcome::Requeued
+        );
+        assert_eq!(
+            confirmed_replay_outcome(true, false, 3, 3).unwrap(),
+            RecoveryOutcome::Failed
+        );
+    }
+
+    #[test]
+    fn stale_renewal_notifies_revocation_without_dropping_other_errors() {
+        let task_id = Uuid::new_v4();
+        let attempt_id = Uuid::new_v4();
+        let expires = Utc::now();
+        let renewed = renewal_control(task_id, attempt_id, 8, Ok(expires)).unwrap();
+        match renewed {
+            yq_distributed::MasterMessage::LeaseRenewed {
+                lease_epoch,
+                lease_expires_at,
+                ..
+            } => {
+                assert_eq!(lease_epoch, 8);
+                assert_eq!(lease_expires_at, expires);
+            }
+            _ => panic!("expected LeaseRenewed"),
+        }
+        let revoked =
+            renewal_control(task_id, attempt_id, 8, Err(&MasterError::StaleLease)).unwrap();
+        match revoked {
+            yq_distributed::MasterMessage::RevokeLease { lease_epoch, .. } => {
+                assert_eq!(lease_epoch, 8);
+            }
+            _ => panic!("expected RevokeLease"),
+        }
+        assert!(
+            renewal_control(
+                task_id,
+                attempt_id,
+                8,
+                Err(&MasterError::InvalidLeaseDuration)
+            )
+            .is_none()
+        );
     }
 
     #[test]

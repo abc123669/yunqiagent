@@ -192,6 +192,23 @@ async fn verified_provider_failover_and_safety_fences_use_database_state() {
         store.reconcile_recovering_task(task_id, false).await,
         Err(yq_master::MasterError::ReconciliationRequired)
     ));
+    // Codex is not marked replay-capable. Confirmation must not requeue it.
+    assert!(matches!(
+        store.reconcile_recovering_task(task_id, true).await,
+        Err(yq_master::MasterError::ReplayNotProven)
+    ));
+    let still_recovering: String =
+        sqlx::query_scalar("SELECT status FROM distributed_tasks WHERE task_id=$1")
+            .bind(task_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(still_recovering, "recovering");
+    sqlx::query("UPDATE distributed_task_attempts SET replay_capable=true WHERE attempt_id=$1")
+        .bind(quota_task.attempt_id)
+        .execute(&pool)
+        .await
+        .unwrap();
     assert_eq!(
         store
             .reconcile_recovering_task(task_id, true)
