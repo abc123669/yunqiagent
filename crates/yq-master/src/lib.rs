@@ -188,6 +188,34 @@ pub(crate) fn confirmed_replay_outcome(
     Ok(RecoveryOutcome::Requeued)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FenceSettlement {
+    /// The operator already asked to cancel. The fence receipt is that stop.
+    SettleCancel,
+    /// No cancellation is pending. Keep the attempt for reconciliation.
+    Recover,
+    /// The attempt is already terminal or otherwise not ours to move.
+    RecordOnly,
+}
+
+pub(crate) fn lease_fence_settlement(status: &str, cancel_requested: bool) -> FenceSettlement {
+    if cancel_requested
+        && matches!(
+            status,
+            "assigned" | "running" | "awaiting_approval" | "verifying" | "recovering"
+        )
+    {
+        FenceSettlement::SettleCancel
+    } else if matches!(
+        status,
+        "assigned" | "running" | "awaiting_approval" | "verifying"
+    ) {
+        FenceSettlement::Recover
+    } else {
+        FenceSettlement::RecordOnly
+    }
+}
+
 pub(crate) fn renewal_control(
     task_id: TaskId,
     attempt_id: Uuid,
@@ -2064,11 +2092,10 @@ async fn apply_worker_event(
             fail_dependent_tasks(tx, event.task_id).await?;
         }
         yq_distributed::TaskEventKind::LeaseFenced => {
-            let row = sqlx::query(
-                "SELECT t.task_id,t.lease_epoch,t.attempt_count,t.max_attempts,t.status,t.assigned_worker_id,a.attempt_id,a.start_fenced \
+            let state = sqlx::query(
+                "SELECT t.status, (t.cancel_requested_at IS NOT NULL) AS cancel_requested \
                  FROM distributed_tasks t JOIN distributed_task_attempts a ON a.task_id=t.task_id AND a.attempt_number=t.attempt_count \
                  WHERE t.task_id=$1 AND t.assigned_worker_id=$2 AND t.lease_epoch=$3 AND a.attempt_id=$4 \
-                   AND t.status IN ('assigned','running','awaiting_approval','verifying') \
                  FOR UPDATE OF t",
             )
             .bind(event.task_id)
@@ -2077,10 +2104,70 @@ async fn apply_worker_event(
             .bind(attempt_id)
             .fetch_optional(&mut **tx)
             .await?;
-            if let Some(row) = row {
-                // The fence event is already stored, so execution evidence blocks
-                // the unstarted requeue path inside apply_lease_loss.
-                apply_lease_loss(tx, &row).await?;
+            let Some(state) = state else {
+                return Ok(());
+            };
+            let status: String = state.try_get("status")?;
+            let cancel_requested: bool = state.try_get("cancel_requested")?;
+            match lease_fence_settlement(&status, cancel_requested) {
+                FenceSettlement::SettleCancel
+                    if matches!(
+                        status.as_str(),
+                        "running" | "awaiting_approval" | "verifying" | "recovering"
+                    ) =>
+                {
+                    if finish_requested_cancellation(
+                        tx,
+                        event.worker_id,
+                        event.task_id,
+                        attempt_id,
+                        event.lease_epoch,
+                        "lease_fence_receipt",
+                    )
+                    .await?
+                    {
+                        return Ok(());
+                    }
+                }
+                FenceSettlement::SettleCancel => {
+                    let changed = sqlx::query(
+                        "UPDATE distributed_tasks SET status='cancelled', result_summary=$2, updated_at=now(), completed_at=now(), lease_expires_at=NULL \
+                         WHERE task_id=$1 AND status='assigned' AND cancel_requested_at IS NOT NULL",
+                    )
+                    .bind(event.task_id)
+                    .bind("cancel requested before the start grant; executor was fenced")
+                    .execute(&mut **tx)
+                    .await?;
+                    if changed.rows_affected() == 1 {
+                        sqlx::query("UPDATE distributed_task_attempts SET state='cancelled', finished_at=now() WHERE attempt_id=$1")
+                            .bind(attempt_id)
+                            .execute(&mut **tx)
+                            .await?;
+                        fail_dependent_tasks(tx, event.task_id).await?;
+                    }
+                    return Ok(());
+                }
+                FenceSettlement::Recover => {
+                    let row = sqlx::query(
+                        "SELECT t.task_id,t.lease_epoch,t.attempt_count,t.max_attempts,t.status,t.assigned_worker_id,a.attempt_id,a.start_fenced \
+                         FROM distributed_tasks t JOIN distributed_task_attempts a ON a.task_id=t.task_id AND a.attempt_number=t.attempt_count \
+                         WHERE t.task_id=$1 AND t.assigned_worker_id=$2 AND t.lease_epoch=$3 AND a.attempt_id=$4 \
+                           AND t.status IN ('assigned','running','awaiting_approval','verifying') \
+                         FOR UPDATE OF t",
+                    )
+                    .bind(event.task_id)
+                    .bind(event.worker_id)
+                    .bind(event.lease_epoch as i64)
+                    .bind(attempt_id)
+                    .fetch_optional(&mut **tx)
+                    .await?;
+                    if let Some(row) = row {
+                        // The fence event is already stored, so execution evidence
+                        // blocks the unstarted requeue path inside apply_lease_loss.
+                        apply_lease_loss(tx, &row).await?;
+                    }
+                }
+                FenceSettlement::RecordOnly => {}
             }
         }
         yq_distributed::TaskEventKind::ExecutionCancelled => {
@@ -2752,6 +2839,35 @@ mod tests {
         assert!(
             !can_requeue_unstarted(true, "assigned", 1, 2, true),
             "start_fenced must not replay an attempt that already emitted execution evidence"
+        );
+    }
+
+    #[test]
+    fn lease_fence_settles_a_pending_cancel_and_otherwise_recovers() {
+        use super::{FenceSettlement, lease_fence_settlement};
+        assert_eq!(
+            lease_fence_settlement("running", true),
+            FenceSettlement::SettleCancel
+        );
+        assert_eq!(
+            lease_fence_settlement("recovering", true),
+            FenceSettlement::SettleCancel
+        );
+        assert_eq!(
+            lease_fence_settlement("verifying", true),
+            FenceSettlement::SettleCancel
+        );
+        assert_eq!(
+            lease_fence_settlement("running", false),
+            FenceSettlement::Recover
+        );
+        assert_eq!(
+            lease_fence_settlement("recovering", false),
+            FenceSettlement::RecordOnly
+        );
+        assert_eq!(
+            lease_fence_settlement("succeeded", true),
+            FenceSettlement::RecordOnly
         );
     }
 

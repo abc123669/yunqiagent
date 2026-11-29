@@ -45,9 +45,10 @@ cargo clippy --locked -p yq-distributed -p yq-master -p yq-worker -p yq-hub -p y
 - `yq-db` 库测试 17 通过。`upgrade_db` 1 条 ignored，未执行。
 - `yq-distributed` 28 通过，0 失败。
 - `yq-hub` 74 通过，4 条 ignored，0 失败。
-- `yq-master` 库测试 10 通过，1 条 ignored。`provider_failover_db` 2 条 ignored，未执行。
-- `yq-worker` 20 通过，0 失败。
-- 上述命令合计 149 通过，0 失败，8 条 ignored。
+- `yq-master` 库测试 11 通过，1 条 ignored。`provider_failover_db` 2 条 ignored，未执行。
+- `yq-worker` 21 通过，0 失败。
+- 上述命令合计 151 通过，0 失败，8 条 ignored。评审后补了连接期间的围栏、验收租约续期，以及围栏回执结算已请求的取消，然后重跑了同一组测试。
+- 补丁后的 `cargo clippy --locked -p yq-worker -p yq-master --all-targets -- -D warnings` 退出码 0。
 - Clippy 以 `-D warnings` 结束，退出码 0。Cargo 仍打印两则原有清单警告：workspace 依赖 `yq-worker` 未使用，`yq-db` 的 `anyhow` 未使用。这两则不是本轮引入的。
 
 没有执行全工作区测试，也没有 PostgreSQL。因此不能把以前台账里的 873 项或 21 条真库用例说成本轮又通过了一次。
@@ -59,7 +60,7 @@ cargo clippy --locked -p yq-distributed -p yq-master -p yq-worker -p yq-hub -p y
 
 ## 已知风险
 
-- 预算从 Worker 观察到会话结束，或从它发出续租起算。静默半开连接要等这一窗口，不是物理断开的同一瞬间。
+- 预算从会话结束、未应答续租，或连接与发送超过最早围栏时间起算。它仍然不是物理断开的同一瞬间。
 - 执行器被本地围栏后，Master 要等到 `LeaseFenced` 入库或租约清扫，才会把仍在运行的尝试改成 recovering。断电若发生在回执写出之前，Master 只能靠原有租约过期。
 - 旧 Worker 不能解析 `RevokeLease`，会因帧无效断开，不能假定它会停掉执行器。需要配对升级。
 - 15 秒预算短于 30 秒续租请求，也短于首次领取使用的租约。这是故意的：掉线后不允许把整段服务端租约都用来继续产生副作用。
