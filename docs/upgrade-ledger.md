@@ -54,7 +54,7 @@
 
 ## 升级和接续
 
-- 停止接收新的分布任务并记录正在执行的 attempt，备份 PostgreSQL，用新二进制运行 \`yunqiagent migrate\`。迁移 012、013 为新增字段和表。协调替换 Master 与 Worker。旧协议已有的未完成尝试需要查看日志及工作区，人工确认后才使用 \`reconcile-task <uuid> --confirmed-safe-to-replay\`。
+- 停止接收新的分布任务并记录正在执行的 attempt，备份 PostgreSQL，用新二进制运行 \`yunqiagent migrate\`。迁移 012、013 为新增字段和表。协调替换 Master 与 Worker。当前 unproven 适配器（Codex、Claude Code、Hermes、OpenCode、DeepSeek Harness）不能把 \`yunqiagent reconcile-task <uuid> --confirmed-safe-to-replay\` 当作恢复手段。该命令不会重新入队：确认重放返回 \`ReplayNotProven\`，任务保持 recovering。操作员应清理现场后提交新任务。步骤见 docs/release-rollback.md。
 - 根据需要显式配置 \`YQ_ONEBOT_ACCESS_TOKEN\`、\`YQ_TRUSTED_ONEBOT_USER_ID\`、\`YQ_TRUSTED_OFFICIAL_OPENID\`、\`YQ_LIFE_OFFICIAL_C2C_OPENID\`。推荐先在回环端点用测试账号验证授权策略。历史记忆由本机 \`mem list\` 管理，按可信归属迁入对应 \`conversation:<session-key>\`。
 - 先完成隔离数据库和跨机故障演练，并落实对账证据的采集，再接事件驱动认知。下一批优先做作用域内的记忆版本、冲突与承诺，以及有权限边界的目标到注意力队列接线。
 - 使用一次性数据库运行 \`cargo test --workspace --locked -- --ignored\` 之前，需要为真实适配器用例准备各自环境。以 \`YQ_TEST_DATABASE_URL\` 指定隔离数据库，优先分别运行本台账验证部分所列用例。
@@ -193,7 +193,7 @@ yunqiagent mem resolve-proposal <PROPOSAL_ID> reject --session <SESSION_KEY>
 
 ## DIST-04 软件控制（2026-11-29）
 
-基线是 `9e600af77e9f316674c4871907585626b6e44e40`。本轮只做能在工作区证明的三项控制，DIST-04 仍是部分修复。
+PR #1 的开发起点是 `9e600af77e9f316674c4871907585626b6e44e40`，只作为合入前的 `v2.0.0-dev` 标签目标，不是当前操作基线。当前操作基线是合并提交 `68014554ee8a3ffcf9a845d496ba3de97375e248`（短 `6801455`）。本轮只做能在工作区证明的三项控制，DIST-04 仍是部分修复，不是可发布基线。发布与回滚见 docs/release-rollback.md，soak 与跨机入口见 docs/soak-acceptance.md。
 
 - **租约撤销通知。** 续租成功回 `LeaseRenewed`，`StaleLease` 回 `RevokeLease`。数据库错误不当作租约丢失，也不拆掉 Worker 会话。Worker 对匹配的 attempt 杀掉已启动执行器，并写 `LeaseFenced`。这不是操作员取消，不会走 `ExecutionCancelled`。没有取消请求时，Master 把仍在执行的尝试收成 `recovering`。已经请求取消时，同一条围栏回执把任务标成 `cancelled`。非 v3 Worker 在注册时被拒绝，不会进入会收到 `RevokeLease` 的会话，也不能假定它自己停掉执行器。
 - **可重放标记。** `ExecutorCapabilities.replay_capability` 缺省和未知都是 `unproven`。只有 JSON 字符串 `proven` 算可重放。领取尝试时把该标记写入 `distributed_task_attempts.replay_capable`（迁移 022，旧行默认 false）。`start_fenced` 只表示 v2 需要启动授权。一旦有 `AgentStarted`、`ToolCallStarted`、`ToolCallCompleted`、`AgentProcessCompleted`、`LeaseFenced` 或 `ExecutionCancelled`，即使状态仍是 `assigned` 也不自动重领。`--confirmed-safe-to-replay` 不能重放未标记的适配器；尝试次数用尽时仍标记失败，那不是重放。当前 Codex、Claude Code、Hermes、OpenCode 和 DeepSeek Harness 都显式标为 `unproven`。

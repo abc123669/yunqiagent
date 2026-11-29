@@ -5,7 +5,8 @@
 ## 基线
 
 - 仓库：https://github.com/abc123669/yunqiagent
-- 分支起点：`main` @ `9e600af77e9f316674c4871907585626b6e44e40`（v2.0.0-dev）
+- 分支起点：`main` @ `9e600af77e9f316674c4871907585626b6e44e40`。该提交只是 PR #1 之前的 `v2.0.0-dev` 标签目标，不是当前操作基线。
+- 当前操作基线：合并提交 `68014554ee8a3ffcf9a845d496ba3de97375e248`（短 `6801455`）。发布与回滚见 `docs/release-rollback.md`，soak 与跨机入口见 `docs/soak-acceptance.md`。DIST-04 仍是部分修复，2/6/24h soak 与跨机/断电未验收。
 - 维护署名：云栖。既有版权与上游声明保持原样。
 
 ## 目标
