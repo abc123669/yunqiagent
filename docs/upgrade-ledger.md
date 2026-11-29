@@ -37,7 +37,7 @@
 | DIST-03 | P1 | 部分修复 | Worker 执行错误有时占住并行槽，验证 timeout 只包等待进程且可能卡在输出管道。增加退出通知并限制整个验证调用。跨平台杀进程树、续租确认、验证取消仍未验收 |
 | SEC-05 | P1 | 待办 | 本机或授权私聊的执行能力与 OS 帐号权限相关，备份并非沙箱。需要受限执行身份、子进程树隔离、统一结构授权和明确的危险操作审批 |
 | LIFE-01 | P1 | 待办 | 候选分享的数据库 claim 与对外确认存在不确定窗口。多实例并发 claim、一条消息的分片失败、日志渠道与真实送达状态需单独治理 |
-| DIST-04 | P1 | 部分修复 | 软件控制已接入，真实断电浸泡未做，不能记为验收通过。Master 拒绝续租时发 RevokeLease；Worker 在最后授予的 `lease_expires_at` 再加 15 秒宽限后本地停止执行器，断线或未收到 RevokeLease 也不会把这改成更早的 15 秒计时。回执是 LeaseFenced。迁移 022 的 replay_capable 默认 false，只有显式 proven 才允许确认后重放；当前 Codex、Claude Code、Hermes 都标 unproven。没有执行证据的 v2 未授权预约仍可自动重领 |
+| DIST-04 | P1 | 部分修复 | 软件控制已接入，真实断电浸泡未做，不能记为验收通过。协议升到 v3，注册时双方都拒绝非 v3 对端。Master 拒绝续租时发 RevokeLease。连接还在时，未应答续租要满 60 秒才围栏，并且不超过授予的 `lease_expires_at`。断线后停在 `lease_expires_at` 加 15 秒宽限，即使没有 RevokeLease。回执是 LeaseFenced。迁移 022 的 replay_capable 默认 false，当前适配器都是 unproven，确认重放不会把它们重新排队。没有执行证据的 v2 未授权预约仍可自动重领 |
 | HUB-01 | P2 | 待办 | 一次性 Hub CLI 提交会随进程退出终止执行协程。需持久化消费者、可恢复任务工作台和动态能力发现 |
 | CTX-01 | P2 | 待办 | 已有静态前缀、预算、部分 Provider 备用链。按任务动态工具、缓存命中可观测、成本模型路由和上下文溢出主动压缩尚未统一 |
 | CKP-01 | P2 | 待办 | 本地 JSONL 检查点适用于审计和人工恢复。缺少安全自动重放和完整变更对账。/stop 回滚与工具退出窗口仍需压力测试 |
@@ -197,13 +197,13 @@ yunqiagent mem resolve-proposal <PROPOSAL_ID> reject --session <SESSION_KEY>
 
 - **租约撤销通知。** 续租成功回 `LeaseRenewed`，`StaleLease` 回 `RevokeLease`。数据库错误不当作租约丢失，也不拆掉 Worker 会话。Worker 对匹配的 attempt 杀掉已启动执行器，并写 `LeaseFenced`。这不是操作员取消，不会走 `ExecutionCancelled`。没有取消请求时，Master 把仍在执行的尝试收成 `recovering`。已经请求取消时，同一条围栏回执把任务标成 `cancelled`。旧 Worker 不能解析 `RevokeLease`，不能假定它会停掉执行器。
 - **可重放标记。** `ExecutorCapabilities.replay_capability` 缺省和未知都是 `unproven`。只有 JSON 字符串 `proven` 算可重放。领取尝试时把该标记写入 `distributed_task_attempts.replay_capable`（迁移 022，旧行默认 false）。`start_fenced` 只表示 v2 需要启动授权。一旦有 `AgentStarted`、`ToolCallStarted`、`ToolCallCompleted`、`AgentProcessCompleted`、`LeaseFenced` 或 `ExecutionCancelled`，即使状态仍是 `assigned` 也不自动重领。`--confirmed-safe-to-replay` 不能重放未标记的适配器；尝试次数用尽时仍标记失败，那不是重放。当前 Codex、Claude Code、Hermes、OpenCode 和 DeepSeek Harness 都显式标为 `unproven`。
-- **离线宽限。** `OFFLINE_RUN_BUDGET` 是 15 秒，加在最后一次授予的 `lease_expires_at` 之后，不是从断线时刻另起的更短截止。连接和发送如果超过这个绝对时间，会先停掉执行器再放弃这次会话。验收在执行器槽释放后仍续自己的租约；联系正常且租约能续上时，不会用 15 秒砍掉长达 600 秒的检查。重新授权只来自匹配 attempt 的 `LeaseRenewed`。已请求取消的尝试收到 `LeaseFenced` 后按取消结算，没有取消请求的仍进入 recovering。
+- **连接中的未应答预算和断线宽限。** 套接字还在时，未应答的 `LeaseRenew` 使用 60 秒预算，覆盖一次最长心跳往返，并且不会晚于授予的 `lease_expires_at`。15 秒不再作为连接仍在时的围栏。断线后停在 `lease_expires_at` 加 15 秒宽限，即使没有 `RevokeLease`。连接和发送如果超过当前截止，会先停掉执行器再放弃这次会话。验收在执行器槽释放后仍续自己的租约。已请求取消的尝试收到 `LeaseFenced` 后按取消结算，没有取消请求的仍进入 recovering。
 
 未授权且没有执行证据的 v2 预约仍会自动重领，DIST-01 的这条规则保留。事件仍按连续序号应用，本轮没有改 ACK 规则。
 
 本环境没有带 pgvector 的一次性 PostgreSQL，因此 `provider_failover_db` 里更新后的重放断言和 `upgrade_db` 里 `replay_capable` 默认 false 的检查都没有执行。它们仍是 `ignored`。工作区里跑过的命令和结果记在 `docs/rd-status.md`。
 
-升级要配对更换 Master 与 Worker。旧 Worker 读到 `RevokeLease` 会因无法解析帧而断开，不能依赖它自己停掉执行器。应用迁移 022 前先备份。已有 recovering 任务不会因为这次升级变成可重放。`--confirmed-safe-to-replay` 对当前适配器会返回未证明，任务保持 recovering。
+协议现在是 v3。Master 在注册时拒绝非 v3 Worker。Worker 要求注册应答带 `protocol_version: 3`，缺省或旧值会直接退出，不再重连续租。因此不能只靠文档要求配对升级。旧 Worker 仍然解析不了 `RevokeLease`，但新 Master 不会让它进入会话。应用迁移 022 前先备份。已有 recovering 任务不会因为这次升级变成可重放。`--confirmed-safe-to-replay` 对当前适配器会返回未证明，任务保持 recovering。这是故意的失败关闭，不是日常恢复路径。
 
 真实多机断电、半开连接在租约宽限内的物理行为、进程树在跨机器掉电后的状态，都还没有验收。DIST-03 里 Unix 跨机器、混合 Worker 和物理断开仍未验收。下一次进入 DIST-04 应从断电浸泡和上述被忽略的数据库用例开始，而不是把本轮记成关闭。
 

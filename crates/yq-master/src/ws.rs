@@ -185,6 +185,7 @@ async fn handle_worker(stream: TcpStream, store: MasterStore) -> Result<(), Tran
             worker_id,
             heartbeat_interval_seconds: 10,
             acknowledged_event_seq: acknowledged,
+            protocol_version: yq_distributed::PROTOCOL_VERSION,
         },
     )
     .await?;

@@ -14,9 +14,9 @@ use tokio::{
 use tokio_tungstenite::{connect_async, tungstenite::Message as WsMessage};
 use uuid::Uuid;
 use yq_distributed::{
-    AttemptId, EventId, ExecutorInfo, LeasedTask, MasterMessage, OFFLINE_RUN_BUDGET,
-    OperatingSystem, PROTOCOL_VERSION, TaskEvent, TaskEventKind, TaskId, WorkerHeartbeat,
-    WorkerLoad, WorkerMessage, WorkerRegistration, lease_must_fence,
+    AttemptId, EventId, ExecutorInfo, LeasedTask, MasterMessage, OperatingSystem, PROTOCOL_VERSION,
+    TaskEvent, TaskEventKind, TaskId, WorkerHeartbeat, WorkerLoad, WorkerMessage,
+    WorkerRegistration, lease_must_fence,
 };
 use zeroize::Zeroize;
 
@@ -89,11 +89,10 @@ pub async fn run(config_path: PathBuf, local_only: bool) -> Result<()> {
                 let now = Utc::now();
                 note_contact_lost(&mut active, now);
                 note_verification_contact_lost(&mut verifying, now);
-                enforce_run_budget(&mut active, &mut verifying, now, OFFLINE_RUN_BUDGET);
-                let wait =
-                    next_budget_wait(&active, &verifying, Utc::now(), OFFLINE_RUN_BUDGET, retry);
+                enforce_run_budget(&mut active, &mut verifying, now, false);
+                let wait = next_budget_wait(&active, &verifying, Utc::now(), false, retry);
                 sleep(wait).await;
-                enforce_run_budget(&mut active, &mut verifying, Utc::now(), OFFLINE_RUN_BUDGET);
+                enforce_run_budget(&mut active, &mut verifying, Utc::now(), false);
                 retry = (retry * 2).min(Duration::from_secs(30));
             }
         }
@@ -193,6 +192,7 @@ async fn connect_session(
         WsMessage::Text(token_frame.clone().into()),
         active,
         verifying,
+        false,
     )
     .await?;
     token_frame.zeroize();
@@ -205,20 +205,21 @@ async fn connect_session(
         }
         _ => anyhow::bail!("Master sent a non-text registration frame"),
     };
-    let acknowledged_seq = match registered {
-        MasterMessage::Registered {
-            worker_id,
-            acknowledged_event_seq,
-            ..
-        } if worker_id == config.worker_id => acknowledged_event_seq,
-        MasterMessage::AuthRejected { code } => {
-            return Err(RegistrationRejected(safe_auth_code(&code)).into());
-        }
-        _ => anyhow::bail!("Master registration response did not match this Worker"),
+    let acknowledged_seq = match accept_registration(config.worker_id, &registered) {
+        Ok(sequence) => sequence,
+        Err(code) => return Err(RegistrationRejected(code).into()),
     };
     spool.lock().await.acknowledge(acknowledged_seq)?;
     let mut sent_through = acknowledged_seq;
-    flush_outbox(&mut socket, &spool, &mut sent_through, active, verifying).await?;
+    flush_outbox(
+        &mut socket,
+        &spool,
+        &mut sent_through,
+        active,
+        verifying,
+        true,
+    )
+    .await?;
     let mut pending: HashMap<TaskId, Box<LeasedTask>> = HashMap::new();
     let mut heartbeat = interval(Duration::from_secs(config.heartbeat_interval_seconds));
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -231,12 +232,12 @@ async fn connect_session(
                 // attempts that are still allowed to run. Verification has no
                 // executor slot after the agent exits, so this wake is what
                 // keeps a long check inside its Master lease.
-                enforce_run_budget(active, verifying, Utc::now(), OFFLINE_RUN_BUDGET);
-                send_lease_renewals(&mut socket, active, verifying).await?;
+                enforce_run_budget(active, verifying, Utc::now(), true);
+                send_lease_renewals(&mut socket, active, verifying, true).await?;
             }
             _ = heartbeat.tick() => {
                 pending.retain(|_, offer| offer.lease_expires_at > Utc::now());
-                flush_outbox(&mut socket, &spool, &mut sent_through, active, verifying).await?;
+                flush_outbox(&mut socket, &spool, &mut sent_through, active, verifying, true).await?;
                 let (last_acked, load) = {
                     let spool = spool.lock().await;
                     (spool.acknowledged_seq(), WorkerLoad { active_processes: (active.len() + pending.len()) as u16, max_processes: config.max_parallel })
@@ -252,14 +253,15 @@ async fn connect_session(
                     }))?.into()),
                     active,
                     verifying,
+                    true,
                 ).await?;
-                send_lease_renewals(&mut socket, active, verifying).await?;
-                flush_outbox(&mut socket, &spool, &mut sent_through, active, verifying).await?;
+                send_lease_renewals(&mut socket, active, verifying, true).await?;
+                flush_outbox(&mut socket, &spool, &mut sent_through, active, verifying, true).await?;
             }
             Some(signal) = notify_rx.recv() => {
                 match signal {
                     RunnerSignal::Outbox => {
-                        flush_outbox(&mut socket, &spool, &mut sent_through, active, verifying).await?;
+                        flush_outbox(&mut socket, &spool, &mut sent_through, active, verifying, true).await?;
                     }
                     RunnerSignal::Finished { task_id, attempt_id, lease_epoch } => {
                         if active.get(&task_id).is_some_and(|task| {
@@ -267,7 +269,7 @@ async fn connect_session(
                         }) {
                             active.remove(&task_id);
                         }
-                        flush_outbox(&mut socket, &spool, &mut sent_through, active, verifying).await?;
+                        flush_outbox(&mut socket, &spool, &mut sent_through, active, verifying, true).await?;
                     }
                 }
             }
@@ -292,7 +294,7 @@ async fn connect_session(
                                     anyhow::bail!("Master offered more tasks than this Worker capacity");
                                 }
                                 pending.insert(task_id, leased);
-                                send_frame(&mut socket, WsMessage::Text(serde_json::to_string(&WorkerMessage::TaskAccepted { task_id, attempt_id, lease_epoch })?.into()), active, verifying).await?;
+                                send_frame(&mut socket, WsMessage::Text(serde_json::to_string(&WorkerMessage::TaskAccepted { task_id, attempt_id, lease_epoch })?.into()), active, verifying, true).await?;
                             }
                             MasterMessage::StartTask { task_id, attempt_id, lease_epoch, lease_expires_at } => {
                                 let eligible = pending.get(&task_id).is_some_and(|offer| {
@@ -404,7 +406,7 @@ async fn connect_session(
                                 });
                                 send_frame(&mut socket, WsMessage::Text(serde_json::to_string(&WorkerMessage::TaskCommandResult {
                                     command_id, accepted, code: if accepted { "delivered" } else { "unsupported_or_stale" }.into()
-                                })?.into()), active, verifying).await?;
+                                })?.into()), active, verifying, true).await?;
                             }
                             MasterMessage::TaskFinalized { task_id, lease_epoch, .. } => {
                                 if active.get(&task_id).is_some_and(|task| task.lease_epoch == lease_epoch) {
@@ -418,7 +420,7 @@ async fn connect_session(
                         }
                     }
                     WsMessage::Ping(payload) => {
-                        send_frame(&mut socket, WsMessage::Pong(payload), active, verifying).await?
+                        send_frame(&mut socket, WsMessage::Pong(payload), active, verifying, true).await?
                     }
                     WsMessage::Close(_) => anyhow::bail!("Master closed the WebSocket"),
                     WsMessage::Binary(_) => anyhow::bail!("Master sent unsupported binary frame"),
@@ -482,7 +484,7 @@ async fn connect_within_fence(
             active,
             verifying,
             Utc::now(),
-            OFFLINE_RUN_BUDGET,
+            false,
             Duration::from_secs(3600),
         );
         tokio::select! {
@@ -492,7 +494,7 @@ async fn connect_within_fence(
                 return Ok(socket);
             }
             _ = sleep(wait) => {
-                enforce_run_budget(active, verifying, Utc::now(), OFFLINE_RUN_BUDGET);
+                enforce_run_budget(active, verifying, Utc::now(), false);
             }
         }
     }
@@ -504,13 +506,13 @@ async fn recv_frame_within_fence(
     verifying: &mut PendingVerifications,
     cap: Duration,
 ) -> Result<WsMessage> {
-    let wait = next_budget_wait(active, verifying, Utc::now(), OFFLINE_RUN_BUDGET, cap);
+    let wait = next_budget_wait(active, verifying, Utc::now(), false, cap);
     match timeout(wait, socket.next()).await {
         Ok(frame) => frame
             .context("Master closed the WebSocket")?
             .context("Master socket read failed"),
         Err(_) => {
-            enforce_run_budget(active, verifying, Utc::now(), OFFLINE_RUN_BUDGET);
+            enforce_run_budget(active, verifying, Utc::now(), false);
             anyhow::bail!("Master read exceeded the offline run budget");
         }
     }
@@ -521,6 +523,7 @@ async fn send_frame(
     frame: WsMessage,
     active: &mut HashMap<TaskId, ActiveTask>,
     verifying: &mut PendingVerifications,
+    connected: bool,
 ) -> Result<()> {
     if !live_work(active, verifying) {
         return socket.send(frame).await.context("failed to send to Master");
@@ -529,13 +532,13 @@ async fn send_frame(
         active,
         verifying,
         Utc::now(),
-        OFFLINE_RUN_BUDGET,
+        connected,
         Duration::from_secs(3600),
     );
     match timeout(wait, socket.send(frame)).await {
         Ok(result) => result.context("failed to send to Master"),
         Err(_) => {
-            enforce_run_budget(active, verifying, Utc::now(), OFFLINE_RUN_BUDGET);
+            enforce_run_budget(active, verifying, Utc::now(), connected);
             anyhow::bail!("Master send exceeded the offline run budget");
         }
     }
@@ -545,6 +548,7 @@ async fn send_lease_renewals(
     socket: &mut MasterSocket,
     active: &mut HashMap<TaskId, ActiveTask>,
     verifying: &mut PendingVerifications,
+    connected: bool,
 ) -> Result<()> {
     let renewals = lease_renewal_messages(active, verifying, LEASE_RENEWAL_SECONDS);
     let sent_at = Utc::now();
@@ -557,6 +561,7 @@ async fn send_lease_renewals(
             WsMessage::Text(serde_json::to_string(&message)?.into()),
             active,
             verifying,
+            connected,
         )
         .await?;
     }
@@ -571,6 +576,7 @@ async fn flush_outbox(
     sent_through: &mut u64,
     active: &mut HashMap<TaskId, ActiveTask>,
     verifying: &mut PendingVerifications,
+    connected: bool,
 ) -> Result<()> {
     let events = spool.lock().await.pending(128)?;
     let events: Vec<_> = events
@@ -586,6 +592,7 @@ async fn flush_outbox(
         WsMessage::Text(serde_json::to_string(&WorkerMessage::Events(events))?.into()),
         active,
         verifying,
+        connected,
     )
     .await?;
     *sent_through = through;
@@ -646,13 +653,7 @@ fn session_wake(
     verifying: &PendingVerifications,
     now: DateTime<Utc>,
 ) -> Duration {
-    let fence = next_budget_wait(
-        active,
-        verifying,
-        now,
-        OFFLINE_RUN_BUDGET,
-        Duration::from_secs(3600),
-    );
+    let fence = next_budget_wait(active, verifying, now, true, Duration::from_secs(3600));
     if verifying.values().any(|watch| !watch.fenced) {
         fence.min(VERIFICATION_RENEWAL_INTERVAL)
     } else {
@@ -777,11 +778,13 @@ fn enforce_run_budget(
     active: &mut HashMap<TaskId, ActiveTask>,
     verifying: &mut PendingVerifications,
     now: DateTime<Utc>,
-    budget: Duration,
+    connected: bool,
 ) {
     let due: Vec<LeaseIdentity> = active
         .values()
-        .filter(|task| lease_must_fence(task.lease_expires_at, now, budget))
+        .filter(|task| {
+            lease_must_fence(task.lease_expires_at, task.renewal_sent_at, connected, now)
+        })
         .map(|task| LeaseIdentity {
             task_id: task.task_id,
             attempt_id: task.attempt_id,
@@ -793,7 +796,15 @@ fn enforce_run_budget(
     }
     let verify_due: Vec<LeaseIdentity> = verifying
         .iter()
-        .filter(|(_, watch)| !watch.fenced && lease_must_fence(watch.lease_expires_at, now, budget))
+        .filter(|(_, watch)| {
+            !watch.fenced
+                && lease_must_fence(
+                    watch.lease_expires_at,
+                    watch.renewal_sent_at,
+                    connected,
+                    now,
+                )
+        })
         .map(|((task_id, attempt_id, lease_epoch), _)| LeaseIdentity {
             task_id: *task_id,
             attempt_id: *attempt_id,
@@ -809,7 +820,7 @@ fn next_budget_wait(
     active: &HashMap<TaskId, ActiveTask>,
     verifying: &PendingVerifications,
     now: DateTime<Utc>,
-    budget: Duration,
+    connected: bool,
     cap: Duration,
 ) -> Duration {
     let mut earliest: Option<DateTime<Utc>> = None;
@@ -820,16 +831,18 @@ fn next_budget_wait(
         });
     };
     for task in active.values() {
-        consider(yq_distributed::fence_deadline(
+        consider(yq_distributed::attempt_stop_at(
             task.lease_expires_at,
-            budget,
+            task.renewal_sent_at,
+            connected,
         ));
     }
     for watch in verifying.values() {
         if !watch.fenced {
-            consider(yq_distributed::fence_deadline(
+            consider(yq_distributed::attempt_stop_at(
                 watch.lease_expires_at,
-                budget,
+                watch.renewal_sent_at,
+                connected,
             ));
         }
     }
@@ -839,6 +852,27 @@ fn next_budget_wait(
         None => cap,
     };
     wait.min(cap).max(Duration::from_millis(1))
+}
+
+fn accept_registration(
+    expected_worker: Uuid,
+    message: &MasterMessage,
+) -> Result<u64, &'static str> {
+    match message {
+        MasterMessage::Registered {
+            worker_id,
+            acknowledged_event_seq,
+            protocol_version,
+            ..
+        } if *worker_id == expected_worker
+            && yq_distributed::peer_speaks_current_protocol(*protocol_version) =>
+        {
+            Ok(*acknowledged_event_seq)
+        }
+        MasterMessage::Registered { .. } => Err("unsupported_protocol_version"),
+        MasterMessage::AuthRejected { code } => Err(safe_auth_code(code)),
+        _ => Err("registration_rejected"),
+    }
 }
 
 fn safe_auth_code(code: &str) -> &'static str {
@@ -917,7 +951,59 @@ mod tests {
         // The Master dispatches with a 45s lease; renewals must arrive well
         // before that so a delayed heartbeat cannot expire a live lease.
         assert!(LEASE_RENEWAL_SECONDS < 45);
-        assert!(OFFLINE_RUN_BUDGET.as_secs() < u64::from(LEASE_RENEWAL_SECONDS));
+        assert!(yq_distributed::OFFLINE_RUN_BUDGET.as_secs() < u64::from(LEASE_RENEWAL_SECONDS));
+        assert!(yq_distributed::CONNECTED_UNANSWERED_BUDGET.as_secs() >= 45);
+        assert!(yq_distributed::CONNECTED_UNANSWERED_BUDGET.as_secs() <= 60);
+    }
+
+    #[test]
+    fn registration_refuses_a_master_that_is_not_protocol_v3() {
+        let worker_id = Uuid::nil();
+        let legacy = MasterMessage::Registered {
+            worker_id,
+            heartbeat_interval_seconds: 10,
+            acknowledged_event_seq: 7,
+            protocol_version: 0,
+        };
+        assert_eq!(
+            accept_registration(worker_id, &legacy),
+            Err("unsupported_protocol_version")
+        );
+        let v2 = MasterMessage::Registered {
+            worker_id,
+            heartbeat_interval_seconds: 10,
+            acknowledged_event_seq: 7,
+            protocol_version: 2,
+        };
+        assert_eq!(
+            accept_registration(worker_id, &v2),
+            Err("unsupported_protocol_version")
+        );
+        assert_eq!(
+            accept_registration(
+                worker_id,
+                &MasterMessage::Registered {
+                    worker_id,
+                    heartbeat_interval_seconds: 10,
+                    acknowledged_event_seq: 7,
+                    protocol_version: yq_distributed::PROTOCOL_VERSION,
+                }
+            ),
+            Ok(7)
+        );
+        let other = Uuid::new_v4();
+        assert_eq!(
+            accept_registration(
+                other,
+                &MasterMessage::Registered {
+                    worker_id,
+                    heartbeat_interval_seconds: 10,
+                    acknowledged_event_seq: 7,
+                    protocol_version: yq_distributed::PROTOCOL_VERSION,
+                }
+            ),
+            Err("unsupported_protocol_version")
+        );
     }
 
     fn leased(task_id: TaskId, attempt_id: AttemptId, lease_epoch: u64) -> Box<LeasedTask> {
@@ -1041,7 +1127,7 @@ mod tests {
             &mut active,
             &mut verifying,
             lost + chrono::Duration::seconds(15),
-            OFFLINE_RUN_BUDGET,
+            false,
         );
         assert!(
             active.contains_key(&task_id),
@@ -1052,14 +1138,15 @@ mod tests {
             &mut active,
             &mut verifying,
             lease_expires_at + chrono::Duration::seconds(14),
-            OFFLINE_RUN_BUDGET,
+            false,
         );
         assert!(active.contains_key(&task_id));
         enforce_run_budget(
             &mut active,
             &mut verifying,
-            lease_expires_at + chrono::Duration::from_std(OFFLINE_RUN_BUDGET).unwrap(),
-            OFFLINE_RUN_BUDGET,
+            lease_expires_at
+                + chrono::Duration::from_std(yq_distributed::OFFLINE_RUN_BUDGET).unwrap(),
+            false,
         );
         assert!(active.is_empty());
         assert!(matches!(control_rx.try_recv(), Ok(TaskControl::Fence)));
@@ -1130,19 +1217,18 @@ mod tests {
             &mut active,
             &mut verifying,
             sent + chrono::Duration::seconds(15),
-            OFFLINE_RUN_BUDGET,
+            true,
         );
         assert!(
             active.contains_key(&task_id),
-            "an unanswered renewal does not replace the granted lease"
+            "15 seconds of a slow renewal does not fence a still-valid lease"
         );
         assert!(control_rx.try_recv().is_err());
-        let expired = active[&task_id].lease_expires_at;
         enforce_run_budget(
             &mut active,
             &mut verifying,
-            expired + chrono::Duration::from_std(OFFLINE_RUN_BUDGET).unwrap(),
-            OFFLINE_RUN_BUDGET,
+            sent + chrono::Duration::seconds(60),
+            true,
         );
         assert!(active.is_empty());
         assert!(matches!(control_rx.try_recv(), Ok(TaskControl::Fence)));
@@ -1201,17 +1287,17 @@ mod tests {
             &mut active,
             &mut verifying,
             sent + chrono::Duration::seconds(15),
-            OFFLINE_RUN_BUDGET,
+            true,
         );
         assert!(
             !verifying[&(task_id, attempt_id, 2)].fenced,
-            "a healthy renewable lease is not cut off by the offline grace"
+            "a slow renewal does not cut off verification inside one heartbeat"
         );
         enforce_run_budget(
             &mut active,
             &mut verifying,
-            extended + chrono::Duration::from_std(OFFLINE_RUN_BUDGET).unwrap(),
-            OFFLINE_RUN_BUDGET,
+            sent + chrono::Duration::seconds(60),
+            true,
         );
         assert!(verifying[&(task_id, attempt_id, 2)].fenced);
     }

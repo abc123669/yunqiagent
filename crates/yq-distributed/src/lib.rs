@@ -13,7 +13,14 @@ pub mod diagnostic;
 pub mod executor;
 pub mod spool;
 
-pub const PROTOCOL_VERSION: u16 = 2;
+/// Master and Worker must both speak this version. Registration fails closed
+/// when the peer does not. v3 adds `LeaseRenewed` and `RevokeLease`; a mixed
+/// v2 peer cannot be left on the socket.
+pub const PROTOCOL_VERSION: u16 = 3;
+
+pub fn peer_speaks_current_protocol(peer_version: u16) -> bool {
+    peer_version == PROTOCOL_VERSION
+}
 
 /// RFC 6598 IPv4 carrier-grade NAT space and the Tailscale IPv6 ULA prefix.
 pub fn is_tailnet_ip(ip: std::net::IpAddr) -> bool {
@@ -131,16 +138,16 @@ pub fn capabilities_allow_replay(capabilities: &Value) -> bool {
     )
 }
 
-/// Grace after the last granted `lease_expires_at` before the Worker fences
-/// locally. Disconnect and an unanswered renewal do not move this earlier.
-/// A healthy session renews the grant instead of treating this as a 15-second
-/// cap on a still-valid lease.
+/// Grace after `lease_expires_at` once the Master socket is gone. A disconnected
+/// Worker stops at the grant plus this grace even if `RevokeLease` never arrives.
+/// It is not a timer that starts at the moment of disconnect.
 pub const OFFLINE_RUN_BUDGET: std::time::Duration = std::time::Duration::from_secs(15);
 
-/// Local stop time: the granted lease plus [`OFFLINE_RUN_BUDGET`] as grace.
-///
-/// This is absolute. It applies while disconnected and when no `RevokeLease`
-/// arrives. It is not replaced by a timer that starts at disconnect.
+/// How long a renewal may stay unanswered while the socket is still up.
+/// Long enough for one heartbeat round trip (heartbeats are at most 60 seconds)
+/// and a slow database. It never moves the stop later than `lease_expires_at`.
+pub const CONNECTED_UNANSWERED_BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
+
 pub fn fence_deadline(
     lease_expires_at: DateTime<Utc>,
     grace: std::time::Duration,
@@ -148,12 +155,34 @@ pub fn fence_deadline(
     lease_expires_at + chrono::Duration::from_std(grace).unwrap_or_default()
 }
 
+/// Stop time for one attempt.
+///
+/// While connected, an outstanding renewal fences after
+/// [`CONNECTED_UNANSWERED_BUDGET`], but not later than the granted lease.
+/// While disconnected, the stop is the granted lease plus [`OFFLINE_RUN_BUDGET`].
+pub fn attempt_stop_at(
+    lease_expires_at: DateTime<Utc>,
+    renewal_sent_at: Option<DateTime<Utc>>,
+    connected: bool,
+) -> DateTime<Utc> {
+    if !connected {
+        return fence_deadline(lease_expires_at, OFFLINE_RUN_BUDGET);
+    }
+    let Some(sent) = renewal_sent_at else {
+        return lease_expires_at;
+    };
+    let unanswered =
+        sent + chrono::Duration::from_std(CONNECTED_UNANSWERED_BUDGET).unwrap_or_default();
+    unanswered.min(lease_expires_at)
+}
+
 pub fn lease_must_fence(
     lease_expires_at: DateTime<Utc>,
+    renewal_sent_at: Option<DateTime<Utc>>,
+    connected: bool,
     now: DateTime<Utc>,
-    grace: std::time::Duration,
 ) -> bool {
-    now >= fence_deadline(lease_expires_at, grace)
+    now >= attempt_stop_at(lease_expires_at, renewal_sent_at, connected)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -520,6 +549,10 @@ pub enum MasterMessage {
         worker_id: WorkerId,
         heartbeat_interval_seconds: u32,
         acknowledged_event_seq: u64,
+        /// Missing on a pre-v3 Master. The default is not [`PROTOCOL_VERSION`],
+        /// so a new Worker refuses the handshake instead of staying up.
+        #[serde(default)]
+        protocol_version: u16,
     },
     LeaseTask {
         worker_id: WorkerId,
@@ -1704,33 +1737,121 @@ mod tests {
     }
 
     #[test]
-    fn grace_after_the_granted_lease_is_the_only_local_fence() {
-        let granted = Utc::now();
-        let lease_expires_at = granted + chrono::Duration::seconds(300);
-        let grace = OFFLINE_RUN_BUDGET;
+    fn registration_rejects_a_peer_that_is_not_protocol_v3() {
+        assert_eq!(PROTOCOL_VERSION, 3);
+        assert!(peer_speaks_current_protocol(3));
+        assert!(!peer_speaks_current_protocol(2));
+        assert!(!peer_speaks_current_protocol(0));
+        let worker = "\"00000000-0000-0000-0000-000000000000\"";
+        let legacy = format!(
+            r#"{{"type":"registered","data":{{"worker_id":{worker},"heartbeat_interval_seconds":10,"acknowledged_event_seq":4}}}}"#
+        );
+        match serde_json::from_str::<MasterMessage>(&legacy).unwrap() {
+            MasterMessage::Registered {
+                protocol_version, ..
+            } => assert!(!peer_speaks_current_protocol(protocol_version)),
+            _ => panic!("expected Registered"),
+        }
+        let v2 = format!(
+            r#"{{"type":"registered","data":{{"worker_id":{worker},"heartbeat_interval_seconds":10,"acknowledged_event_seq":4,"protocol_version":2}}}}"#
+        );
+        match serde_json::from_str::<MasterMessage>(&v2).unwrap() {
+            MasterMessage::Registered {
+                protocol_version, ..
+            } => assert!(!peer_speaks_current_protocol(protocol_version)),
+            _ => panic!("expected Registered"),
+        }
+        let v3 = format!(
+            r#"{{"type":"registered","data":{{"worker_id":{worker},"heartbeat_interval_seconds":10,"acknowledged_event_seq":4,"protocol_version":3}}}}"#
+        );
+        match serde_json::from_str::<MasterMessage>(&v3).unwrap() {
+            MasterMessage::Registered {
+                protocol_version,
+                acknowledged_event_seq,
+                ..
+            } => {
+                assert!(peer_speaks_current_protocol(protocol_version));
+                assert_eq!(acknowledged_event_seq, 4);
+            }
+            _ => panic!("expected Registered"),
+        }
+    }
+
+    #[test]
+    fn connected_unanswered_renewal_waits_out_a_slow_heartbeat_and_not_past_the_lease() {
+        let now = Utc::now();
+        let lease_expires_at = now + chrono::Duration::seconds(300);
+        let sent = now;
         assert!(
             !lease_must_fence(
                 lease_expires_at,
-                granted + chrono::Duration::seconds(15),
-                grace
+                Some(sent),
+                true,
+                now + chrono::Duration::seconds(15),
             ),
-            "disconnect or a 15s budget must not replace a still-valid lease"
+            "15 seconds is inside one heartbeat round trip"
         );
-        assert!(!lease_must_fence(lease_expires_at, lease_expires_at, grace));
+        assert!(!lease_must_fence(
+            lease_expires_at,
+            Some(sent),
+            true,
+            now + chrono::Duration::seconds(45),
+        ));
         assert!(lease_must_fence(
             lease_expires_at,
-            lease_expires_at + chrono::Duration::from_std(grace).unwrap(),
-            grace,
+            Some(sent),
+            true,
+            now + chrono::Duration::seconds(60),
         ));
-        let short_lease = granted + chrono::Duration::seconds(5);
+        let soon = now + chrono::Duration::seconds(20);
+        assert!(!lease_must_fence(
+            soon,
+            Some(sent),
+            true,
+            now + chrono::Duration::seconds(15),
+        ));
         assert!(
-            !lease_must_fence(short_lease, short_lease, grace),
-            "the grant itself is not yet the fence; grace still applies"
+            lease_must_fence(soon, Some(sent), true, soon),
+            "a connected attempt does not run past the granted lease"
+        );
+        assert!(
+            !lease_must_fence(
+                lease_expires_at,
+                Some(sent),
+                false,
+                now + chrono::Duration::seconds(60),
+            ),
+            "disconnect uses the lease grace, not the connected unanswered budget"
         );
         assert!(lease_must_fence(
-            short_lease,
-            short_lease + chrono::Duration::seconds(15),
-            grace,
+            lease_expires_at,
+            Some(sent),
+            false,
+            lease_expires_at + chrono::Duration::seconds(15),
+        ));
+    }
+
+    #[test]
+    fn grace_after_the_granted_lease_is_the_disconnected_fence() {
+        let granted = Utc::now();
+        let lease_expires_at = granted + chrono::Duration::seconds(300);
+        assert!(!lease_must_fence(
+            lease_expires_at,
+            None,
+            false,
+            granted + chrono::Duration::seconds(15),
+        ));
+        assert!(!lease_must_fence(
+            lease_expires_at,
+            None,
+            false,
+            lease_expires_at,
+        ));
+        assert!(lease_must_fence(
+            lease_expires_at,
+            None,
+            false,
+            lease_expires_at + chrono::Duration::from_std(OFFLINE_RUN_BUDGET).unwrap(),
         ));
     }
 

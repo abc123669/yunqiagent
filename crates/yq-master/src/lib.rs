@@ -911,7 +911,7 @@ impl MasterStore {
         if authenticated_worker != registration.worker_id {
             return Err(MasterError::WorkerIdentityMismatch);
         }
-        if registration.protocol_version != PROTOCOL_VERSION {
+        if !yq_distributed::peer_speaks_current_protocol(registration.protocol_version) {
             return Err(MasterError::ProtocolVersion {
                 actual: registration.protocol_version,
                 required: PROTOCOL_VERSION,
