@@ -1,0 +1,43 @@
+# ═══════════════════════════════════════════════════════════════
+#  yq-life —— Life Loop（心迹）后端最小闭环
+# ═══════════════════════════════════════════════════════════════
+[package]
+name        = "yq-life"
+description = "yunqiagent Life Loop：定时唤醒、LLM 规划、只读探索、分享门禁（P3 最小闭环）"
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+authors.workspace      = true
+
+[dependencies]
+tokio       = { workspace = true }
+sqlx        = { workspace = true }
+serde       = { workspace = true }
+serde_json  = { workspace = true }
+toml        = { workspace = true }
+thiserror   = { workspace = true }
+tracing     = { workspace = true }
+chrono      = { workspace = true }
+uuid        = { workspace = true }
+# 手写 UUIDv5（wake_id 确定性推导）：WSL 离线 vendor 环境无 uuid/v5 的
+# sha1_smol 依赖，改用已 vendor 的 sha1（与 yq-master 同版本）。
+sha1        = "0.10"
+url         = { workspace = true }
+reqwest     = { version = "0.12", default-features = false, features = [
+    "json",
+    "stream",
+    "rustls-tls",
+] }
+futures-util = "0.3"
+
+# path 依赖：复用连接池与 LLM 客户端；**不依赖 yq-hub**——委派出口用泛型回调
+# （SubmitFn 函数指针注入）保持解耦，见 lib.rs。
+yq-db       = { path = "../yq-db" }
+yq-llm      = { path = "../yq-llm" }
+
+yq-memory      = { workspace = true }
+yq-distributed = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }

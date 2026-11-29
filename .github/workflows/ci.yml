@@ -1,30 +1,63 @@
+# ═══════════════════════════════════════════════════════════════
+#  yunqiagent 持续集成 —— 格式检查 / 静态检查 / 单元测试
+#
+#  触发时机：
+#    push / pull_request 到 main
+#
+#  关于 clippy 的 -D warnings：
+#    2026-10-07 已把存量 clippy 警告清零（曾经 50 条），因此这里**启用**
+#    -D warnings —— 它现在是一道真正的"回归红线"：任何新引入的警告都会
+#    让 CI 直接红掉，而不是像以前那样淹没在既有噪声里。
+#    极少数刻意为之的告警（如常量范围守卫断言）已在源码处用
+#    #[allow(...)] 显式放行，并附中文说明，不依赖 CI 的宽容。
+#
+#  关于构建目标：
+#    仓库里的 .cargo/config.toml 只针对 aarch64-unknown-linux-musl 指定了
+#    musl 链接器，本文件不传 --target，因此普通 x86_64 runner 会走原生
+#    x86_64-unknown-linux-gnu，不需要任何交叉编译工具链。
+# ═══════════════════════════════════════════════════════════════
+
 name: CI
 
 on:
   push:
+    branches: [main]
   pull_request:
+    branches: [main]
+
+# 同一分支连续推送时取消上一轮，避免排队浪费配额
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  desktop:
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          cache: npm
-      - run: npm ci
-      - run: npm run build
-      - run: npm test
-      - run: npm run test:desktop
-
-  agent-core:
+  check:
+    name: fmt + clippy + test
     runs-on: ubuntu-latest
+
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      # 用 stable 工具链拉齐本地与 CI 的编译器版本；
+      # components 里补上 clippy 与 rustfmt，dtolnay action 不会自带
+      - name: 安装 Rust 工具链
+        uses: dtolnay/rust-toolchain@stable
         with:
-          workspaces: server/core
-      - run: cargo test --workspace --locked
-        working-directory: server/core
+          components: rustfmt, clippy
+
+      # 缓存 ~/.cargo 与 target/，由 Cargo.lock 哈希作为 key 自动失效，
+      # 省掉每次重编全部依赖的时间
+      - name: 依赖缓存
+        uses: Swatinem/rust-cache@v2
+
+      # 快速反馈：格式问题最先暴露，不必等编译
+      - name: 格式检查
+        run: cargo fmt --check
+
+      # 静态检查：-D warnings 让任何新警告直接失败（存量已清零）
+      - name: 静态检查
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: 单元测试
+        run: cargo test --workspace

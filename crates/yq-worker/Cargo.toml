@@ -1,0 +1,36 @@
+[package]
+name = "yq-worker"
+description = "Lightweight local executor inventory and Worker runtime for YunqiAgent"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "yunqiagent-worker"
+path = "src/main.rs"
+
+[dependencies]
+thiserror = { workspace = true }
+anyhow = { workspace = true }
+chrono = { workspace = true }
+clap = { workspace = true }
+futures-util = "0.3"
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = "0.10"
+tokio = { workspace = true }
+tokio-tungstenite = "0.24"
+toml = { workspace = true }
+tracing = { workspace = true }
+url = "2"
+uuid = { workspace = true }
+yq-distributed = { workspace = true }
+zeroize = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_Threading"] }

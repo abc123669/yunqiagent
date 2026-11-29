@@ -1,0 +1,21 @@
+[package]
+name        = "yq-memory"
+description = "yunqiagent 分层记忆：仓储读写、检索（阶段一提供基础读写）"
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+authors.workspace      = true
+
+[dependencies]
+tokio     = { workspace = true }
+sqlx      = { workspace = true }
+serde     = { workspace = true }
+chrono    = { workspace = true }
+thiserror = { workspace = true }
+tracing   = { workspace = true }
+yq-db     = { workspace = true }
+serde_json = { workspace = true }
+uuid       = { workspace = true }
+url        = { workspace = true }
+reqwest    = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots"] }

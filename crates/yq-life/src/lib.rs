@@ -1,0 +1,1618 @@
+//! yq-life —— Life Loop（心迹）后端最小闭环（P3 任务书）。
+//!
+//! ## 组成
+//!   · [`types`]：封闭枚举的公共数据类型（无伪造出口）；
+//!   · [`store`]：009 七表读写（显式列 SELECT——arm pgvector SIGSEGV 教训；
+//!     活动 UNIQUE 幂等 ON CONFLICT DO NOTHING）；
+//!   · [`scheduler`]：ticker 循环（90min ± 20% 抖动、种子=当日+序号可测；
+//!     `MissedTickBehavior::Delay`）+ **确定性门禁**（先门禁后模型，
+//!     验收：大部分心跳 0 模型成本）+ wake_id（计划时刻取整分钟）幂等；
+//!   · [`planner`]：一次小预算 LLM 调用出结构化决策；解析失败/越权 → none；
+//!     **模型决定内容，Rust 决定权限**；
+//!   · [`explore`]：只读抓取（域名白名单、GET only、20s/128KB、每跳复核）+
+//!     `<untrusted>` 包裹与注入中和；
+//!   · [`share`]：候选门禁纯函数管道（mode 分级 / 勿扰 defer / 日配额 /
+//!     bigram≥0.85 判重 / 过期）；
+//!   · [`config`]：`[life]` TOML 段 + env 覆盖，**enabled 默认 false**。
+//!
+//! ## 与 Hub 的边界（解耦约定）
+//! 本 crate **不依赖 yq-hub**：委派出口是注入的 [`SubmitFn`] 回调，其入参
+//! [`DelegationSpec`] 逐字段镜像 `yq_hub::manager::SubmitRequest`（goal /
+//! workspace / executor / timeout / idempotency_key / source），lead 接线时
+//! 一行适配 `spawn_task` 即可；重研究提交前必须过 [`QueueProbe`]（Hub 执行器
+//! 空闲 + 队列空才委派，否则降级轻活动——任务书"让位用户任务"）。
+//!
+//! ## lead 接线最小面（main.rs，本任务不动）
+//! ```text
+//! let life = LifeLoop::new(pool.clone(), Arc::new(llm), life_cfg)
+//!     .with_submit(|spec| async move { hub.manager.spawn_task(From::from(spec)).await })
+//!     .with_queue_probe(move || async move { hub_idle_and_empty().await })
+//!     .with_notify_sink(move |text| qa_channel_send(text));
+//! life.start();                    // serve 启动路径（enabled=false 内部直接跳过）
+//! // 对话注入：today_memory_items() 的结果喂给
+//! // yq_core::tools::memory::build_memory_block(&items, INJECTION_CHAR_BUDGET)
+//! ```
+
+#![allow(clippy::too_many_arguments)]
+#![allow(clippy::redundant_closure)]
+#![allow(clippy::field_reassign_with_default)]
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+
+use chrono::{DateTime, Datelike, Utc};
+use uuid::Uuid;
+use yq_llm::LlmClient;
+
+pub mod capabilities;
+pub mod cognition;
+pub mod config;
+pub mod explore;
+pub mod planner;
+pub mod scheduler;
+pub mod share;
+pub mod store;
+pub mod types;
+
+#[cfg(test)]
+mod test_http;
+
+pub use config::LifeConfig;
+pub use explore::{ExploreError, Explorer, strip_external_content};
+pub use planner::{PlannerContext, parse_decision, plan, validate};
+pub use scheduler::{GateInput, GateVerdict, wake_id_for};
+pub use share::{ShareVerdict, gate as share_gate};
+pub use store::{ActivityWrite, LifeStore, StoreError};
+pub use types::{
+    ActivityEvent, ActivityKind, ActivityOutcome, ExplorationThread, InterestState, LifeMode,
+    NewActivity, NewShareCandidate, QuietHours, ShareCandidate, WakeDecision, WakeReport,
+};
+
+/// 装箱 future 别名（回调签名用，避免拉 async-trait 依赖面）。
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// 委派出口入参：**逐字段镜像 `yq_hub::manager::SubmitRequest`**（不依赖 yq-hub，
+/// lead 接线一个 From/字段拷贝即通）。
+#[derive(Debug, Clone)]
+pub struct DelegationSpec {
+    pub goal: String,
+    pub workspace: String,
+    pub executor: String,
+    pub timeout_seconds: Option<u64>,
+    pub idempotency_key: Option<String>,
+    pub source: String,
+}
+
+impl DelegationSpec {
+    /// 幂等键：同一 wake 同一线程的委派重放不产生第二个 Hub 任务。
+    pub fn with_wake_idempotency(mut self, wake_id: Uuid) -> Self {
+        if self.idempotency_key.is_none() {
+            self.idempotency_key = Some(format!("life-{wake_id}"));
+        }
+        self
+    }
+}
+
+/// 委派回调：`Ok(task_id)` = Hub 已受理（提交即返回语义，不等待执行完成）。
+pub type SubmitFn =
+    Arc<dyn Fn(DelegationSpec) -> BoxFuture<'static, Result<String, String>> + Send + Sync>;
+
+/// 队列探针：`true` = Hub 空闲可委派（执行器空闲 **且** 用户任务队列为空）。
+/// 保守缺省（未接线）= `false`，delegate 一律降级为轻活动。
+pub type QueueProbe = Arc<dyn Fn() -> BoxFuture<'static, bool> + Send + Sync>;
+
+/// 分享出口：serve 接 QQ/Kenkin 用。`None` = 只入库（notification channel='log'），
+/// 不发送——测试与未接线环境的安全默认。
+pub type NotifySink = Arc<dyn Fn(String) -> BoxFuture<'static, ()> + Send + Sync>;
+
+/// 可失败的通知出口。`Err` 表示本轮实际发送失败，调度器会做有限重试并把候选
+/// 推迟到下轮；成功后才把候选推进到 `sent`。保留上面的 [`NotifySink`] 是为了
+/// 不破坏既有 yq-cli 接线。
+pub type NotifySinkResult =
+    Arc<dyn Fn(String) -> BoxFuture<'static, Result<(), String>> + Send + Sync>;
+
+/// 单轮通知最多尝试次数（首次 + 两次重试）。
+pub const NOTIFY_MAX_ATTEMPTS: u32 = 3;
+
+/// 通知失败后的重试间隔（5 分钟），避免通道短暂故障时在同一次唤醒里死循环。
+pub const NOTIFY_RETRY_AFTER_SECS: i64 = 300;
+
+/// 通知发送失败的有限指数退避基础间隔。测试注入 0 以免拖慢单元测试。
+const NOTIFY_BACKOFF_BASE_MS: u64 = 100;
+
+/// 委派执行路由：只要 Hub 无法证明空闲，或没有提交出口，就降级为轻浏览。
+/// 这是“用户突然开始高优先级任务时，自主任务必须让出资源”的确定性判定。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DelegateExecution {
+    Submit,
+    DegradeToBrowse,
+}
+
+pub fn delegate_execution(queue_idle: bool, submit_available: bool) -> DelegateExecution {
+    if queue_idle && submit_available {
+        DelegateExecution::Submit
+    } else {
+        DelegateExecution::DegradeToBrowse
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum LifeError {
+    #[error("存储层失败: {0}")]
+    Store(#[from] StoreError),
+    #[error("探索失败: {0}")]
+    Explore(#[from] ExploreError),
+    #[error(transparent)]
+    Cognitive(#[from] cognition::CognitiveError),
+}
+
+/// 生效值合成（纯函数）：**用户硬设置（rhythm origin=user_set）优先于
+/// learned，learned 优先于静态 config**（任务书 §7 + 设计稿原则）。
+pub fn effective_mode(rhythm: &[types::RhythmRow], cfg: &LifeConfig) -> LifeMode {
+    for want_user_set in [true, false] {
+        for row in rhythm {
+            if row.key != "mode" {
+                continue;
+            }
+            let is_user = row.origin == "user_set";
+            if is_user != want_user_set {
+                continue;
+            }
+            if let Some(s) = row.value.as_str() {
+                if let Some(m) = LifeMode::parse(s) {
+                    return m;
+                }
+            }
+        }
+    }
+    LifeMode::parse(&cfg.mode).unwrap_or_default()
+}
+
+/// 生效勿扰窗合成（同优先级；rhythm value 形如 {"start":"22:00","end":"07:00"}）。
+pub fn effective_quiet(rhythm: &[types::RhythmRow], cfg: &LifeConfig) -> Option<QuietHours> {
+    for want_user_set in [true, false] {
+        for row in rhythm {
+            if row.key != "quiet_hours" {
+                continue;
+            }
+            if (row.origin == "user_set") != want_user_set {
+                continue;
+            }
+            let (Some(start), Some(end)) = (
+                row.value.get("start").and_then(|v| v.as_str()),
+                row.value.get("end").and_then(|v| v.as_str()),
+            ) else {
+                continue;
+            };
+            let (Ok(s), Ok(e)) = (parse_hhmm_pub(start), parse_hhmm_pub(end)) else {
+                continue;
+            };
+            return Some(QuietHours {
+                start_min: s,
+                end_min: e,
+            });
+        }
+    }
+    cfg.quiet_minutes()
+}
+
+fn parse_hhmm_pub(s: &str) -> Result<u32, ()> {
+    let (h, m) = s.trim().split_once(':').ok_or(())?;
+    let h: u32 = h.trim().parse().map_err(|_| ())?;
+    let m: u32 = m.trim().parse().map_err(|_| ())?;
+    if h < 24 && m < 60 {
+        Ok(h * 60 + m)
+    } else {
+        Err(())
+    }
+}
+
+/// 探索默认种子页（goal 文本里没带 URL 时用；均为白名单公开只读页）。
+pub const DEFAULT_SEED_URLS: &[&str] = &[
+    "https://news.ycombinator.com",
+    "https://github.com/trending",
+];
+
+/// 从决策文本里抠 http(s) URL（最多 4 个；防跑飞）。
+/// URL 体只接受可打印 ASCII（percent-encoding 是正规形态）；非 ASCII（中文、
+/// 全角标点）一律作分隔符，避免把"。还有"粘进 URL。
+pub fn urls_from_text(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"http") {
+            let mut j = i;
+            while j < bytes.len()
+                && bytes[j].is_ascii()
+                && bytes[j].is_ascii_graphic()
+                && !matches!(bytes[j], b'"' | b'\'' | b'<' | b'>' | b')' | b'(')
+            {
+                j += 1;
+            }
+            let mut url = text[i..j].to_string();
+            while url.ends_with(['.', ',', ';', ':', '!', '?', '=']) {
+                url.pop();
+            }
+            if !url.is_empty() && !out.contains(&url) {
+                out.push(url);
+                if out.len() >= 4 {
+                    break;
+                }
+            }
+            i = j.max(i + 1);
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeliveryDisposition {
+    Delivered { attempts: u32 },
+    RecoveredClaim,
+    Deferred,
+}
+
+/// 有限重试一个已经离开门禁的分享文本。每次调用都使用 clone，避免把失败尝试
+/// 的副作用泄漏给下一轮。返回实际尝试次数，调用方据此记账与观测。
+async fn deliver_with_retry(
+    sink: &NotifySinkResult,
+    text: String,
+    max_attempts: u32,
+    backoff_base: std::time::Duration,
+) -> Result<u32, String> {
+    let attempts = max_attempts.max(1);
+    let mut last_error = String::from("通知出口未执行");
+    for attempt in 1..=attempts {
+        match sink(text.clone()).await {
+            Ok(()) => return Ok(attempt),
+            Err(error) => last_error = error,
+        }
+        if attempt < attempts {
+            let factor = 1u32 << (attempt - 1).min(8);
+            tokio::time::sleep(backoff_base.saturating_mul(factor)).await;
+        }
+    }
+    Err(format!("{last_error}（已尝试 {attempts} 次）"))
+}
+
+/// 把一条已通过分享门禁的候选送到第三态。通知行先于外部调用落库，承担跨重启
+/// claim；只有外部明确失败才删除 claim 并把候选推迟。这样：
+///   · 成功后被重启：claim 仍在，下轮只补记 `sent`，不重复发送；
+///   · 已知失败：claim 删除，有限重试耗尽后留 deferred，下一轮再试；
+///   · `notify_sink=None`：只写 log 渠道，不伪造外部发送。
+async fn deliver_candidate(
+    store: &LifeStore,
+    candidate_id: i64,
+    text: String,
+    sink: Option<&NotifySinkResult>,
+    day: chrono::NaiveDate,
+) -> Result<DeliveryDisposition, StoreError> {
+    if store
+        .notification_for_candidate(candidate_id)
+        .await?
+        .is_some()
+    {
+        store
+            .mark_candidate_delivered_once(candidate_id, day)
+            .await?;
+        return Ok(DeliveryDisposition::RecoveredClaim);
+    }
+
+    let channel = if sink.is_some() { "sink" } else { "log" };
+    let claim = store.insert_notification(candidate_id, channel).await?;
+    let disposition = match sink {
+        Some(sink) => match deliver_with_retry(
+            sink,
+            text,
+            NOTIFY_MAX_ATTEMPTS,
+            std::time::Duration::from_millis(NOTIFY_BACKOFF_BASE_MS),
+        )
+        .await
+        {
+            Ok(attempts) => {
+                store
+                    .mark_candidate_delivered_once(candidate_id, day)
+                    .await?;
+                DeliveryDisposition::Delivered { attempts }
+            }
+            Err(error) => {
+                store.delete_notification(claim).await?;
+                store
+                    .mark_candidate(
+                        candidate_id,
+                        types::ShareStatus::Deferred,
+                        Some(Utc::now() + chrono::Duration::seconds(NOTIFY_RETRY_AFTER_SECS)),
+                        Some("delivery_error"),
+                        None,
+                    )
+                    .await?;
+                tracing::warn!("life 通知发送失败，候选将于下轮重试: {error}");
+                DeliveryDisposition::Deferred
+            }
+        },
+        None => {
+            store
+                .mark_candidate_delivered_once(candidate_id, day)
+                .await?;
+            DeliveryDisposition::Delivered { attempts: 0 }
+        }
+    };
+    Ok(disposition)
+}
+
+/// 重试到期 candidate 与补记崩溃 claim。该函数不碰模型、不产生新活动，仅在当前
+/// 心跳已通过总门禁后执行；独立于 `run_once` 的新候选生成，可在重启后的第一拍
+/// 自动恢复。
+async fn retry_due_candidates(
+    store: &LifeStore,
+    cfg: &LifeConfig,
+    mode: types::LifeMode,
+    quiet: Option<QuietHours>,
+    minute_of_day: u32,
+    sink: Option<&NotifySinkResult>,
+    now: DateTime<Utc>,
+) -> Result<(), StoreError> {
+    let day = scheduler::local_day(now);
+    for candidate in store.pending_candidates(20).await? {
+        if store
+            .notification_for_candidate(candidate.id)
+            .await?
+            .is_some()
+        {
+            store
+                .mark_candidate_delivered_once(candidate.id, day)
+                .await?;
+            continue;
+        }
+        if candidate.defer_until.is_some_and(|until| until > now) {
+            continue;
+        }
+        let budget = store.budget_for_day(day).await?;
+        let recent_sent = store
+            .recent_sent(20)
+            .await?
+            .into_iter()
+            .map(|c| share::RecentShare {
+                id: c.id,
+                text: c.draft_text,
+                sent_at: c.created_at,
+            })
+            .collect();
+        let snap = share::GateSnapshot {
+            mode,
+            alert_threshold: 0.7,
+            quiet,
+            minute_of_day,
+            now,
+            ttl: chrono::Duration::hours(cfg.share_ttl_hours),
+            shares_sent: budget.shares_sent,
+            daily_share_cap: budget.cap_shares.unwrap_or(cfg.caps.shares),
+            recent_sent,
+            dedup_threshold: cfg.dedup_threshold,
+        };
+        let facts = share::CandidateFacts {
+            id: candidate.id,
+            draft_text: candidate.draft_text.clone(),
+            novelty: candidate.novelty,
+            created_at: candidate.created_at,
+        };
+        match share_gate(&facts, &snap) {
+            ShareVerdict::Sent => {
+                deliver_candidate(store, candidate.id, candidate.draft_text, sink, day).await?;
+            }
+            ShareVerdict::Defer { until } => {
+                store
+                    .mark_candidate(
+                        candidate.id,
+                        types::ShareStatus::Deferred,
+                        Some(until),
+                        None,
+                        None,
+                    )
+                    .await?;
+            }
+            ShareVerdict::Discard { reason, dup_of } => {
+                store
+                    .mark_candidate(
+                        candidate.id,
+                        types::ShareStatus::Discarded,
+                        None,
+                        Some(reason.as_str()),
+                        dup_of,
+                    )
+                    .await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Life Loop 组装体。
+pub struct LifeLoop {
+    store: LifeStore,
+    llm: Arc<LlmClient>,
+    cfg: LifeConfig,
+    submit: Option<SubmitFn>,
+    queue_probe: Option<QueueProbe>,
+    notify_sink: Option<NotifySinkResult>,
+    foreground_busy: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+}
+
+impl LifeLoop {
+    pub fn new(pool: sqlx::PgPool, llm: Arc<LlmClient>, cfg: LifeConfig) -> Self {
+        Self {
+            store: LifeStore::new(pool),
+            llm,
+            cfg,
+            submit: None,
+            queue_probe: None,
+            notify_sink: None,
+            foreground_busy: None,
+        }
+    }
+
+    pub fn store(&self) -> &LifeStore {
+        &self.store
+    }
+
+    pub fn config(&self) -> &LifeConfig {
+        &self.cfg
+    }
+
+    /// 注入 Hub 委派出口（lead 接线用）。
+    pub fn with_submit(
+        mut self,
+        f: impl Fn(DelegationSpec) -> BoxFuture<'static, Result<String, String>> + Send + Sync + 'static,
+    ) -> Self {
+        self.submit = Some(Arc::new(f));
+        self
+    }
+
+    pub fn with_queue_probe(
+        mut self,
+        f: impl Fn() -> BoxFuture<'static, bool> + Send + Sync + 'static,
+    ) -> Self {
+        self.queue_probe = Some(Arc::new(f));
+        self
+    }
+
+    /// 注入分享出口（serve 接 QQ：text → 发送 future）。
+    pub fn with_notify_sink(
+        mut self,
+        f: impl Fn(String) -> BoxFuture<'static, ()> + Send + Sync + 'static,
+    ) -> Self {
+        self.notify_sink = Some(Arc::new(move |text| {
+            let fut = f(text);
+            Box::pin(async move {
+                fut.await;
+                Ok(())
+            })
+        }));
+        self
+    }
+
+    /// 可观测成功/失败的通知出口；生产接线优先使用此方法。
+    pub fn with_notify_sink_result(
+        mut self,
+        f: impl Fn(String) -> BoxFuture<'static, Result<(), String>> + Send + Sync + 'static,
+    ) -> Self {
+        self.notify_sink = Some(Arc::new(f));
+        self
+    }
+
+    pub fn set_notify_sink_result(&mut self, sink: Option<NotifySinkResult>) {
+        self.notify_sink = sink;
+    }
+
+    pub fn set_notify_sink(&mut self, sink: Option<NotifySink>) {
+        self.notify_sink = sink.map(|f| {
+            Arc::new(move |text| {
+                let fut = f(text);
+                Box::pin(async move {
+                    fut.await;
+                    Ok(())
+                }) as BoxFuture<'static, Result<(), String>>
+            }) as NotifySinkResult
+        });
+    }
+
+    pub fn with_foreground_busy(mut self, busy: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        self.foreground_busy = Some(Arc::new(busy));
+        self
+    }
+
+    /// 启动 ticker 循环（serve 接线口）。`enabled=false` 直接不启动（零成本）。
+    /// 间隔 = interval_minutes ± jitter_ratio，抖动种子 = 当日序 + 唤醒序号
+    /// （scheduler::jittered_interval，确定性可测）；等价
+    /// `MissedTickBehavior::Delay`：一轮做完才进入下一段等待，积压不连发。
+    pub fn start(&self) -> Option<tokio::task::JoinHandle<()>> {
+        if !self.cfg.enabled {
+            tracing::info!("life.enabled=false，Life Loop 不启动");
+            return None;
+        }
+        let inner = LifeLoopInner {
+            store: self.store.clone_pool(),
+            llm: Arc::clone(&self.llm),
+            cfg: self.cfg.clone(),
+            submit: self.submit.clone(),
+            queue_probe: self.queue_probe.clone(),
+            notify_sink: self.notify_sink.clone(),
+            foreground_busy: self.foreground_busy.clone(),
+        };
+        Some(tokio::spawn(async move {
+            // 抖动间隔 + 每拍重算 → 用「先干活、再按抖动时长 sleep」循环实现，
+            // 语义即 MissedTickBehavior::Delay：一轮做完才开始等下一段，
+            // 积压/慢轮不连发（对照 worker 教训）。
+            let base = std::time::Duration::from_millis(inner.cfg.interval_minutes * 60_000);
+            let mut seq: u32 = 0;
+            let mut poll = tokio::time::interval(std::time::Duration::from_secs(5));
+            poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                let now = chrono::Utc::now();
+                let day_seed = (now.year() as u64 * 512 + now.ordinal() as u64) as u32;
+                let wait =
+                    scheduler::jittered_interval(day_seed, seq, base, inner.cfg.jitter_ratio);
+                let wake = tokio::time::sleep(wait);
+                tokio::pin!(wake);
+                loop {
+                    tokio::select! {
+                        biased;
+                        () = &mut wake => break,
+                        _ = poll.tick() => {
+                            if inner.foreground_busy.as_ref().is_some_and(|busy| busy()) { continue; }
+                            match inner.store.all_rhythm().await {
+                                Ok(rhythm) => {
+                                    let quiet = effective_quiet(&rhythm, &inner.cfg)
+                                        .is_some_and(|q| q.contains(scheduler::local_minute_of_day(Utc::now())));
+                                    if !quiet && effective_mode(&rhythm, &inner.cfg) == LifeMode::Full
+                                        && let Err(error) = cognition::run_one_with_foreground(inner.store.pool(), &inner.llm, inner.foreground_busy.as_deref()).await
+                                    {
+                                        tracing::warn!(%error, "background cognition poll failed");
+                                    }
+                                }
+                                Err(error) => tracing::warn!(%error, "could not read Life rhythm"),
+                            }
+                        }
+                    }
+                }
+                if inner.foreground_busy.as_ref().is_some_and(|busy| busy()) {
+                    seq = seq.wrapping_add(1);
+                    continue;
+                }
+                let planned = scheduler::floor_minute(chrono::Utc::now());
+                let wake_id = wake_id_for(planned);
+                match run_scheduled_wake(
+                    &inner.store,
+                    &inner.llm,
+                    &inner.cfg,
+                    inner.submit.as_ref(),
+                    inner.queue_probe.as_ref(),
+                    inner.notify_sink.as_ref(),
+                    planned,
+                    wake_id,
+                )
+                .await
+                {
+                    Ok(report) => {
+                        tracing::debug!(
+                            "life wake {wake_id} 完成: skipped={:?} calls={} tokens={}",
+                            report.skipped,
+                            report.model_calls,
+                            report.tokens_spent
+                        );
+                    }
+                    Err(e) => tracing::warn!("life wake {wake_id} 失败: {e}"),
+                }
+                seq = seq.wrapping_add(1);
+            }
+        }))
+    }
+
+    /// 手动受控单轮（CLI `life run-once` / 测试用）。now = 当前时刻取整分钟。
+    pub async fn run_once(&self) -> Result<WakeReport, LifeError> {
+        let planned = scheduler::floor_minute(Utc::now());
+        let wake_id = wake_id_for(planned);
+        self.run_once_at(planned, wake_id).await
+    }
+
+    /// 指定计划时刻的一轮（测试可注入固定 planned_at → wake_id 可复现）。
+    pub async fn run_once_at(
+        &self,
+        planned_at: DateTime<Utc>,
+        wake_id: Uuid,
+    ) -> Result<WakeReport, LifeError> {
+        run_once_core(
+            &self.store,
+            &self.llm,
+            &self.cfg,
+            self.submit.as_ref(),
+            self.queue_probe.as_ref(),
+            self.notify_sink.as_ref(),
+            planned_at,
+            wake_id,
+        )
+        .await
+    }
+
+    /// "今天做了什么"的结构化答案源（当日全部活动，时间正序）。
+    pub async fn today_log(&self) -> Result<Vec<ActivityEvent>, LifeError> {
+        Ok(self
+            .store
+            .activities_on_day(scheduler::local_day(Utc::now()))
+            .await?)
+    }
+
+    /// 兼容对话注入面：产出 `(kind, content)` 条目，直接喂
+    /// `yq_core::tools::memory::build_memory_block(&items, INJECTION_CHAR_BUDGET)`
+    /// （yq-cli 的 memories.retrieve 形态一致，lead 零胶水）。
+    pub async fn today_memory_items(&self) -> Result<Vec<(String, String)>, LifeError> {
+        let events = self.today_log().await?;
+        Ok(events
+            .iter()
+            .map(|e| {
+                let src = if e.sources.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "（来源：{}）",
+                        e.sources
+                            .iter()
+                            .map(|s| s.url.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                };
+                (
+                    format!("life_{}", e.kind.as_str()),
+                    format!(
+                        "{} {}{}{}",
+                        e.started_at.format("%H:%M"),
+                        if e.summary.is_empty() {
+                            "(无摘要)"
+                        } else {
+                            &e.summary
+                        },
+                        src,
+                        e.error
+                            .as_ref()
+                            .map(|x| format!(" 错误: {x}"))
+                            .unwrap_or_default()
+                    ),
+                )
+            })
+            .collect())
+    }
+}
+
+/// `start()` 的 clone 载体（JoinHandle 需要 'static）。
+struct LifeLoopInner {
+    store: LifeStore,
+    llm: Arc<LlmClient>,
+    cfg: LifeConfig,
+    submit: Option<SubmitFn>,
+    queue_probe: Option<QueueProbe>,
+    notify_sink: Option<NotifySinkResult>,
+    foreground_busy: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_scheduled_wake(
+    store: &LifeStore,
+    llm: &Arc<LlmClient>,
+    cfg: &LifeConfig,
+    submit: Option<&SubmitFn>,
+    queue_probe: Option<&QueueProbe>,
+    notify_sink: Option<&NotifySinkResult>,
+    planned_at: DateTime<Utc>,
+    wake_id: Uuid,
+) -> Result<WakeReport, LifeError> {
+    if !cognition::claim_life_tick(store.pool(), wake_id).await? {
+        return Ok(WakeReport::short_circuit(
+            wake_id,
+            planned_at,
+            ActivityOutcome::Ok,
+        ));
+    }
+    let result = run_once_core(
+        store,
+        llm,
+        cfg,
+        submit,
+        queue_probe,
+        notify_sink,
+        planned_at,
+        wake_id,
+    )
+    .await;
+    cognition::settle_life_tick(store.pool(), wake_id, result.as_ref().ok()).await?;
+    result
+}
+
+/// 单轮主干（run_once 与 start 共用；拆成自由函数便于传回调引用）。
+async fn run_once_core(
+    store: &LifeStore,
+    llm: &Arc<LlmClient>,
+    cfg: &LifeConfig,
+    submit: Option<&SubmitFn>,
+    queue_probe: Option<&QueueProbe>,
+    notify_sink: Option<&NotifySinkResult>,
+    planned_at: DateTime<Utc>,
+    wake_id: Uuid,
+) -> Result<WakeReport, LifeError> {
+    // ── 1. 确定性门禁（先门禁后模型：本步全部是库读，0 模型成本）──
+    let day = scheduler::local_day(planned_at);
+    let rhythm = store.all_rhythm().await?;
+    let mode = effective_mode(&rhythm, cfg);
+    let quiet = effective_quiet(&rhythm, cfg);
+    let budget = store.budget_for_day(day).await?;
+    let failures = store.consecutive_failures().await?;
+    let already = store.activity_for_wake(wake_id).await?;
+
+    let input = GateInput {
+        enabled: cfg.enabled,
+        mode,
+        already_waked: already.is_some(),
+        wakes_used: budget.wakes,
+        cap_wakes: budget.cap_wakes.unwrap_or(cfg.caps.wakes),
+        model_calls_used: budget.model_calls,
+        cap_model_calls: budget.cap_model_calls.unwrap_or(cfg.caps.model_calls),
+        tokens_used: budget.tokens_spent,
+        cap_tokens: budget.cap_tokens.unwrap_or(cfg.caps.tokens),
+        consecutive_failures: failures,
+        fail_backoff_at: config::DEFAULT_FAIL_BACKOFF_AFTER,
+        quiet,
+        minute_of_day: scheduler::local_minute_of_day(planned_at),
+    };
+    let verdict = scheduler::gate(&input);
+
+    // 重放短路：库里已有该 wake 的活动（崩溃重启），不写新行不再执行。
+    if matches!(verdict, GateVerdict::Skip(ActivityOutcome::Ok)) {
+        tracing::info!("life wake {wake_id} 重放检测命中，跳过");
+        return Ok(WakeReport::short_circuit(
+            wake_id,
+            planned_at,
+            ActivityOutcome::Ok,
+        ));
+    }
+    if let GateVerdict::Skip(outcome) = verdict {
+        // 门禁拒绝：记 none 活动（幂等；0 模型成本，验收第一条）
+        let mut a = NewActivity::skipped(wake_id, planned_at, outcome);
+        a.summary = scheduler::skip_summary(&verdict).to_string();
+        store.insert_activity(&a).await?;
+        return Ok(WakeReport::short_circuit(wake_id, planned_at, outcome));
+    }
+
+    // ── 2. 预算计数：唤醒落账 ──
+    store.bump_wakes(day).await?;
+
+    // ── 2.5 恢复上次明确失败的通知 / 补记崩溃时已开始的投递 claim ──
+    retry_due_candidates(
+        store,
+        cfg,
+        mode,
+        quiet,
+        input.minute_of_day,
+        notify_sink,
+        Utc::now(),
+    )
+    .await?;
+
+    // 通知补发可能刚刚消费了当日分享配额；后续 planner/prompt 与新候选门禁必须
+    // 读刷新后的预算，不能用门禁前的旧快照造成同日超发。
+    let budget = store.budget_for_day(day).await?;
+
+    // ── 3. planner：一次 LLM 调用 ──
+    let interests = store.top_interests(8).await?;
+    let threads = store.open_threads(8).await?;
+    let recent = store.recent_activities(12).await?;
+    let budget_line = format!(
+        "wakes {}/{}, model_calls {}/{}, tokens {}/{}, shares {}/{}（本地 {day}）",
+        budget.wakes,
+        input.cap_wakes,
+        budget.model_calls,
+        input.cap_model_calls,
+        budget.tokens_spent,
+        input.cap_tokens,
+        budget.shares_sent,
+        budget.cap_shares.unwrap_or(cfg.caps.shares),
+    );
+    let ctx = PlannerContext {
+        interests,
+        threads: threads.clone(),
+        recent,
+        now: planned_at,
+        budget_line,
+    };
+    let outcome_plan = planner::plan_with_notification(
+        llm,
+        &ctx,
+        cfg.planner_max_tokens,
+        notify_sink.is_some() && matches!(mode, LifeMode::Full | LifeMode::AlertsOnly),
+    )
+    .await;
+    let tokens = outcome_plan.tokens_spent;
+    store
+        .record_model_usage(day, tokens, outcome_plan.estimated)
+        .await?;
+    if let Some(err) = &outcome_plan.llm_error {
+        // LLM 调用失败：记 error 活动并进入退避计数（连续失败退避门禁的依据）
+        let a = NewActivity {
+            wake_id,
+            kind: ActivityKind::None,
+            thread_id: None,
+            tool_used: None,
+            sources: vec![],
+            summary: "planner 调用失败".into(),
+            outcome: ActivityOutcome::Error,
+            cost_tokens: tokens,
+            estimated_cost: outcome_plan.estimated,
+            error: Some(err.clone()),
+            started_at: planned_at,
+            finished_at: Some(Utc::now()),
+        };
+        let (_, activity) = store.insert_activity(&a).await?;
+        store.bump_failures().await?;
+        return Ok(WakeReport {
+            wake_id,
+            planned_at,
+            skipped: None,
+            decision: None,
+            activity,
+            share_candidate_id: None,
+            model_calls: outcome_plan.model_calls,
+            tokens_spent: tokens,
+        });
+    }
+
+    // ── 4. Rust 权限校验（模型决定内容，Rust 决定权限）──
+    let delegation_allowed =
+        cfg.delegation_enabled && mode != LifeMode::ExploreOnly && mode != LifeMode::AlertsOnly;
+    let vin = planner::ValidatorInput {
+        known_thread_ids: threads.iter().map(|t| t.id).collect(),
+        model_calls_remaining: (input.cap_model_calls - budget.model_calls).max(0),
+        delegation_allowed,
+        allow_share: mode == LifeMode::Full || mode == LifeMode::AlertsOnly,
+        max_goal_chars: 200,
+        threads: &threads,
+    };
+    let validated = match planner::validate(&outcome_plan.decision, &vin) {
+        planner::Validated::Ok(d) => d,
+        planner::Validated::DelegationBlocked => {
+            // delegate 被禁 → 任务书语义"降级为轻活动"：browse
+            WakeDecision {
+                action: ActivityKind::Browse,
+                thread_id: outcome_plan.decision.thread_id,
+                goal: outcome_plan.decision.goal.clone(),
+                share: None,
+                stop_condition: None,
+            }
+        }
+        other => {
+            // 超预算 / 幻觉线程 / 空目标 → none + skipped_budget 留痕
+            let a = NewActivity {
+                wake_id,
+                kind: ActivityKind::None,
+                thread_id: None,
+                tool_used: None,
+                sources: vec![],
+                summary: format!("决策被 Rust 校验拒绝: {other:?}"),
+                outcome: ActivityOutcome::SkippedBudget,
+                cost_tokens: tokens,
+                estimated_cost: outcome_plan.estimated,
+                error: None,
+                started_at: planned_at,
+                finished_at: Some(Utc::now()),
+            };
+            let (_, activity) = store.insert_activity(&a).await?;
+            store.reset_failures().await?; // 校验拒绝是门禁正常工作，不是执行失败
+            return Ok(WakeReport {
+                wake_id,
+                planned_at,
+                skipped: Some(ActivityOutcome::SkippedBudget),
+                decision: Some(outcome_plan.decision.clone()),
+                activity,
+                share_candidate_id: None,
+                model_calls: outcome_plan.model_calls,
+                tokens_spent: tokens,
+            });
+        }
+    };
+
+    // ── 4.5 模型选 none：保守静默一轮（记 ok/none 活动，留"想过但没动"的事实）──
+    if validated.action == ActivityKind::None {
+        let a = NewActivity {
+            wake_id,
+            kind: ActivityKind::None,
+            thread_id: None,
+            tool_used: None,
+            sources: vec![],
+            summary: "规划器判定无需行动".into(),
+            outcome: ActivityOutcome::Ok,
+            cost_tokens: tokens,
+            estimated_cost: outcome_plan.estimated,
+            error: None,
+            started_at: planned_at,
+            finished_at: Some(Utc::now()),
+        };
+        let (_, activity) = store.insert_activity(&a).await?;
+        store.reset_failures().await?;
+        return Ok(WakeReport {
+            wake_id,
+            planned_at,
+            skipped: None,
+            decision: Some(validated),
+            activity,
+            share_candidate_id: None,
+            model_calls: outcome_plan.model_calls,
+            tokens_spent: tokens,
+        });
+    }
+
+    // ── 5. 执行（按 kind 分派；全部真实动作，不伪造）──
+    let started = Utc::now();
+    let (
+        kind,
+        mut summary,
+        mut sources,
+        mut tool_used,
+        mut thread_id,
+        mut act_outcome,
+        mut act_error,
+    ) = (
+        validated.action,
+        validated.goal.clone(),
+        Vec::new(),
+        None::<String>,
+        validated.thread_id,
+        ActivityOutcome::Ok,
+        None::<String>,
+    );
+
+    match kind {
+        ActivityKind::Browse | ActivityKind::Research => {
+            let mut urls = urls_from_text(&validated.goal);
+            if let Some(t) = threads.iter().find(|t| Some(t.id) == thread_id) {
+                // 线程已知来源优先复核
+                for f in t.known_findings.iter().rev().take(2) {
+                    if !f.source_url.is_empty() && !urls.contains(&f.source_url) {
+                        urls.push(f.source_url.clone());
+                    }
+                }
+            }
+            if urls.is_empty() {
+                urls.extend(DEFAULT_SEED_URLS.iter().map(|s| s.to_string()));
+            }
+            let refs: Vec<&str> = urls.iter().map(|s| s.as_str()).collect();
+            let explorer = Explorer::new(
+                cfg.whitelist.clone(),
+                cfg.fetch_max_bytes,
+                cfg.fetch_timeout_secs,
+            )
+            .map_err(|e| LifeError::Explore(e))?;
+            let round = explorer.explore(&refs).await;
+            sources = round.sources();
+            if round.pages.is_empty() {
+                act_outcome = if round.errors.is_empty() {
+                    ActivityOutcome::Empty
+                } else {
+                    ActivityOutcome::Error
+                };
+                act_error = Some(round.errors.join("; "));
+            } else if !round.errors.is_empty() {
+                summary.push_str(&format!("（部分失败: {}）", round.errors.join("; ")));
+            }
+            let titles: Vec<&str> = round.pages.iter().map(|p| p.title.as_str()).collect();
+            summary = format!("{summary}｜读到: {}", titles.join(" / "));
+            summary.truncate_chars(500);
+            tool_used = Some("web_fetch".into());
+        }
+        ActivityKind::Create => {
+            // 开新线程（why 用 goal；停止条件模型没给就用保守默认，防无限搜索）
+            let id = Uuid::new_v4();
+            let now = Utc::now();
+            let t = ExplorationThread {
+                id,
+                topic_id: None,
+                why: validated.goal.clone(),
+                open_questions: vec![validated.goal.clone()],
+                known_findings: vec![],
+                next_step: validated.stop_condition.clone(),
+                stop_condition: validated
+                    .stop_condition
+                    .clone()
+                    .unwrap_or_else(|| "读满 3 个来源或无新信息即止".into()),
+                status: types::ThreadStatus::Active,
+                created_at: now,
+                last_active_at: now,
+            };
+            store.insert_thread(&t).await?;
+            thread_id = Some(id);
+            tool_used = Some("thread:create".into());
+        }
+        ActivityKind::Review => {
+            if let Some(tid) = thread_id {
+                if let Some(mut t) = store.get_thread(tid).await? {
+                    t.last_active_at = Utc::now();
+                    store.update_thread(&t).await?;
+                }
+            }
+            tool_used = Some("thread:touch".into());
+        }
+        ActivityKind::Delegate => {
+            // 让位用户任务：队列探针非空即降级 browse（任务书硬约束）
+            let idle_ok = match queue_probe {
+                Some(p) => p().await,
+                None => false, // 未接线 = 保守不可委派
+            };
+            match delegate_execution(idle_ok, submit.is_some()) {
+                DelegateExecution::Submit => {
+                    let f = submit.expect("delegate_execution 已确认 submit 存在");
+                    let spec = DelegationSpec {
+                        goal: validated.goal.clone(),
+                        workspace: String::new(),
+                        executor: String::new(),
+                        timeout_seconds: Some(3600),
+                        idempotency_key: None,
+                        source: "life".into(),
+                    }
+                    .with_wake_idempotency(wake_id);
+                    match f(spec).await {
+                        Ok(task_id) => {
+                            tool_used = Some(format!("hub:{task_id}"));
+                            summary = format!("{summary}｜已委派 Hub 任务 {task_id}");
+                        }
+                        Err(e) => {
+                            act_outcome = ActivityOutcome::Error;
+                            act_error = Some(e);
+                        }
+                    }
+                }
+                DelegateExecution::DegradeToBrowse => {
+                    // 降级轻活动：记一条 none/empty 活动（"想委派但让位"的事实留痕），
+                    // 单轮单活动，不与统一留痕路径叠加（避免一个 wake 两条主活动）。
+                    let a = NewActivity {
+                        wake_id,
+                        kind: ActivityKind::None,
+                        thread_id,
+                        tool_used: None,
+                        sources: vec![],
+                        summary: format!(
+                            "delegate 降级（{}）：轻活动 {}",
+                            if idle_ok {
+                                "submit 未接线"
+                            } else {
+                                "Hub 忙/未接线"
+                            },
+                            validated.goal
+                        ),
+                        outcome: ActivityOutcome::Empty,
+                        cost_tokens: tokens,
+                        estimated_cost: outcome_plan.estimated,
+                        error: None,
+                        started_at: planned_at,
+                        finished_at: Some(Utc::now()),
+                    };
+                    let (_, activity) = store.insert_activity(&a).await?;
+                    store.reset_failures().await?;
+                    return Ok(WakeReport {
+                        wake_id,
+                        planned_at,
+                        skipped: None,
+                        decision: Some(validated),
+                        activity,
+                        share_candidate_id: None,
+                        model_calls: outcome_plan.model_calls,
+                        tokens_spent: tokens,
+                    });
+                }
+            }
+        }
+        ActivityKind::None => unreachable!("validate 已把 None 短路"),
+    }
+
+    // ── 6. 活动留痕（幂等）+ 失败退避账 ──
+    let a = NewActivity {
+        wake_id,
+        kind,
+        thread_id,
+        tool_used,
+        sources,
+        summary,
+        outcome: act_outcome,
+        cost_tokens: tokens,
+        estimated_cost: outcome_plan.estimated,
+        error: act_error.clone(),
+        started_at: started.max(planned_at),
+        finished_at: Some(Utc::now()),
+    };
+    let (_write, activity) = store.insert_activity(&a).await?;
+    if act_outcome.counts_as_failure() {
+        store.bump_failures().await?;
+    } else {
+        store.reset_failures().await?;
+    }
+
+    // 若活动行是幂等命中（Duplicate 回读到的既有行），仍继续候选评估（候选插入
+    // 自身按内容判重，重放不会重复发送：配额 shares_sent 已计）。
+    let activity = activity.or(already);
+
+    // ── 7. 分享候选（与活动分离：值得做 ≠ 值得说；发不发由 Rust 门禁算）──
+    let mut candidate_id = None;
+    if let Some(draft) = validated.share.clone() {
+        // mode=explore_only 已被 validate(allow_share) 剥掉，这里只会是 full/alerts
+        let cid = store
+            .insert_candidate(&NewShareCandidate {
+                activity_id: activity.as_ref().map(|e| e.id),
+                novelty: None,
+                relevance: None,
+                draft_text: draft.clone(),
+            })
+            .await?;
+        candidate_id = Some(cid);
+        // 门禁评估这一条（recent_sent 取近 20 条已发作去重基准）
+        let recent_sent: Vec<share::RecentShare> = store
+            .recent_sent(20)
+            .await?
+            .into_iter()
+            .map(|c| share::RecentShare {
+                id: c.id,
+                text: c.draft_text,
+                sent_at: c.created_at,
+            })
+            .collect();
+        let snap = share::GateSnapshot {
+            mode,
+            alert_threshold: 0.7,
+            quiet,
+            minute_of_day: input.minute_of_day,
+            now: Utc::now(),
+            ttl: chrono::Duration::hours(cfg.share_ttl_hours),
+            shares_sent: budget.shares_sent,
+            daily_share_cap: budget.cap_shares.unwrap_or(cfg.caps.shares),
+            recent_sent,
+            dedup_threshold: cfg.dedup_threshold,
+        };
+        let facts = share::CandidateFacts {
+            id: cid,
+            draft_text: draft,
+            novelty: None,
+            created_at: snap.now, // 新候选即现在创建
+        };
+        match share_gate(&facts, &snap) {
+            ShareVerdict::Sent => {
+                deliver_candidate(store, cid, facts.draft_text.clone(), notify_sink, day).await?;
+            }
+            ShareVerdict::Defer { until } => {
+                store
+                    .mark_candidate(cid, types::ShareStatus::Deferred, Some(until), None, None)
+                    .await?;
+            }
+            ShareVerdict::Discard { reason, dup_of } => {
+                store
+                    .mark_candidate(
+                        cid,
+                        types::ShareStatus::Discarded,
+                        None,
+                        Some(reason.as_str()),
+                        dup_of,
+                    )
+                    .await?;
+            }
+        }
+    }
+
+    Ok(WakeReport {
+        wake_id,
+        planned_at,
+        skipped: None,
+        decision: Some(validated),
+        activity,
+        share_candidate_id: candidate_id,
+        model_calls: outcome_plan.model_calls,
+        tokens_spent: tokens,
+    })
+}
+
+/// chrono-safe 截断（按字符）。
+trait TruncateChars {
+    fn truncate_chars(&mut self, max: usize);
+}
+impl TruncateChars for String {
+    fn truncate_chars(&mut self, max: usize) {
+        if let Some((idx, _)) = self.char_indices().nth(max) {
+            self.truncate(idx);
+            self.push('…');
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+    use serde_json::json;
+    use std::sync::OnceLock;
+
+    // Real ignored tests intentionally accept a caller-provided disposable
+    // database. Serialize their shared-table setup so running all ignored
+    // tests together cannot reset global failure/claim state underneath a
+    // different test. The production scheduler remains fully concurrent.
+    static REAL_DB_TEST_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+
+    async fn serialize_real_db_test() -> tokio::sync::MutexGuard<'static, ()> {
+        REAL_DB_TEST_LOCK
+            .get_or_init(|| tokio::sync::Mutex::new(()))
+            .lock()
+            .await
+    }
+
+    fn rhythm_row(key: &str, value: serde_json::Value, origin: &str) -> types::RhythmRow {
+        types::RhythmRow {
+            key: key.into(),
+            value,
+            origin: origin.into(),
+            confidence: None,
+            updated_at: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn effective_mode_user_set_wins() {
+        let cfg = LifeConfig {
+            mode: "full".into(),
+            ..Default::default()
+        };
+        let rows = vec![
+            rhythm_row("mode", json!("explore_only"), "learned"),
+            rhythm_row("mode", json!("paused"), "user_set"),
+        ];
+        // 用户硬设置优先于 learned（任务书 §7）
+        assert_eq!(effective_mode(&rows, &cfg), LifeMode::Paused);
+        let rows2 = vec![rhythm_row("mode", json!("alerts_only"), "learned")];
+        assert_eq!(effective_mode(&rows2, &cfg), LifeMode::AlertsOnly);
+        assert_eq!(effective_mode(&[], &cfg), LifeMode::Full);
+        // DB 脏值忽略，回落 config
+        let rows3 = vec![rhythm_row("mode", json!("weird"), "user_set")];
+        assert_eq!(effective_mode(&rows3, &cfg), LifeMode::Full);
+    }
+
+    #[test]
+    fn effective_quiet_user_set_wins_over_config() {
+        let mut cfg = LifeConfig::default();
+        cfg.quiet_hours = Some(config::QuietWindow {
+            start: "09:00".into(),
+            end: "10:00".into(),
+        });
+        let rows = vec![rhythm_row(
+            "quiet_hours",
+            json!({"start": "22:00", "end": "07:00"}),
+            "user_set",
+        )];
+        let q = effective_quiet(&rows, &cfg).unwrap();
+        assert_eq!((q.start_min, q.end_min), (1320, 420));
+        // 无 DB 行 → config 值
+        let q2 = effective_quiet(&[], &cfg).unwrap();
+        assert_eq!((q2.start_min, q2.end_min), (540, 600));
+        // 非法 DB 值回落 config
+        let rows3 = vec![rhythm_row("quiet_hours", json!("garbage"), "user_set")];
+        assert_eq!(effective_quiet(&rows3, &cfg).unwrap(), q2);
+    }
+
+    #[test]
+    fn urls_extraction_caps_and_splits() {
+        let u = urls_from_text(
+            "读 https://github.com/x 和 https://arxiv.org/abs/1。还有 https://news.ycombinator.com 吧",
+        );
+        assert_eq!(u[0], "https://github.com/x");
+        assert!(u.iter().any(|x| x.starts_with("https://arxiv.org")));
+        // 上限 4
+        let many = urls_from_text(&"http://a.github.com ".repeat(10));
+        assert!(many.len() <= 4);
+        assert!(urls_from_text("没有链接").is_empty());
+    }
+
+    #[test]
+    fn delegation_spec_idempotency_key() {
+        let s = DelegationSpec {
+            goal: "g".into(),
+            workspace: String::new(),
+            executor: String::new(),
+            timeout_seconds: None,
+            idempotency_key: None,
+            source: "life".into(),
+        };
+        let wid = Uuid::new_v4();
+        let s1 = s.clone().with_wake_idempotency(wid);
+        assert_eq!(s1.idempotency_key, Some(format!("life-{wid}")));
+        // 已有键不覆盖
+        let s2 = DelegationSpec {
+            idempotency_key: Some("keep".into()),
+            ..s
+        }
+        .with_wake_idempotency(wid);
+        assert_eq!(s2.idempotency_key.as_deref(), Some("keep"));
+    }
+
+    #[test]
+    fn user_work_preempts_delegation_unless_hub_is_proven_idle() {
+        assert_eq!(delegate_execution(true, true), DelegateExecution::Submit);
+        assert_eq!(
+            delegate_execution(false, true),
+            DelegateExecution::DegradeToBrowse
+        );
+        assert_eq!(
+            delegate_execution(true, false),
+            DelegateExecution::DegradeToBrowse
+        );
+        assert_eq!(
+            delegate_execution(false, false),
+            DelegateExecution::DegradeToBrowse
+        );
+    }
+
+    #[tokio::test]
+    async fn notification_retry_is_bounded_and_recovers() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observer = Arc::clone(&calls);
+        let sink: NotifySinkResult = Arc::new(move |text| {
+            assert_eq!(text, "hello");
+            let attempt = observer.fetch_add(1, Ordering::SeqCst) + 1;
+            Box::pin(async move {
+                if attempt < 3 {
+                    Err(format!("temporary-{attempt}"))
+                } else {
+                    Ok(())
+                }
+            })
+        });
+        let attempts = deliver_with_retry(
+            &sink,
+            "hello".into(),
+            NOTIFY_MAX_ATTEMPTS,
+            std::time::Duration::ZERO,
+        )
+        .await
+        .unwrap();
+        assert_eq!(attempts, 3);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        calls.store(0, Ordering::SeqCst);
+        let observer = Arc::clone(&calls);
+        let always_fail: NotifySinkResult = Arc::new(move |_text| {
+            observer.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Err("offline".into()) })
+        });
+        let error = deliver_with_retry(
+            &always_fail,
+            "hello".into(),
+            NOTIFY_MAX_ATTEMPTS,
+            std::time::Duration::ZERO,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("已尝试 3 次"), "{error}");
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires YQ_TEST_DATABASE_URL pointing at a disposable PostgreSQL database"]
+    async fn notification_failure_retry_and_restart_claim_against_real_db() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let _db_test_guard = serialize_real_db_test().await;
+
+        let url = std::env::var("YQ_TEST_DATABASE_URL").expect("set YQ_TEST_DATABASE_URL");
+        let pool = yq_db::connect(&url).await.expect("connect");
+        yq_db::run_migrations(&pool).await.expect("migrations");
+        let store = LifeStore::new(pool);
+        // 使用测试专用日期，避免同一 disposable 库中其它 ignored 测试
+        // 同时运行时共享“今天”的 budget 行；生产逻辑仍使用真实日期。
+        let day = chrono::NaiveDate::from_ymd_opt(2099, 1, 1).expect("valid fixture date");
+        // 该测试可能在历史 disposable 库上重复执行；不要把共享库中
+        // 之前的 shares_sent=1/2 当作本轮结果。验证本轮相对增量，且
+        // 候选 UUID 已保证与其它运行不冲突。
+        let shares_before = store.budget_for_day(day).await.unwrap().shares_sent;
+        let candidate = store
+            .insert_candidate(&NewShareCandidate {
+                activity_id: None,
+                novelty: Some(0.9),
+                relevance: Some(0.8),
+                draft_text: format!("notification-retry-{}", Uuid::new_v4()),
+            })
+            .await
+            .unwrap();
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observer = Arc::clone(&calls);
+        let sink: NotifySinkResult = Arc::new(move |_text| {
+            let attempt = observer.fetch_add(1, Ordering::SeqCst) + 1;
+            Box::pin(async move {
+                if attempt <= NOTIFY_MAX_ATTEMPTS as usize {
+                    Err("channel temporarily unavailable".into())
+                } else {
+                    Ok(())
+                }
+            })
+        });
+
+        let first = deliver_candidate(&store, candidate, "hello".into(), Some(&sink), day)
+            .await
+            .unwrap();
+        assert_eq!(first, DeliveryDisposition::Deferred);
+        assert!(
+            store
+                .notification_for_candidate(candidate)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // 下一轮（重启后的独立调用）恢复；成功后才进入 sent/第三态并计配额一次。
+        let second = deliver_candidate(&store, candidate, "hello".into(), Some(&sink), day)
+            .await
+            .unwrap();
+        assert_eq!(second, DeliveryDisposition::Delivered { attempts: 1 });
+        let calls_after_delivery = calls.load(Ordering::SeqCst);
+        let for_restart = deliver_candidate(&store, candidate, "hello".into(), Some(&sink), day)
+            .await
+            .unwrap();
+        assert_eq!(for_restart, DeliveryDisposition::RecoveredClaim);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            calls_after_delivery,
+            "重启不得重发"
+        );
+        assert_eq!(
+            store.budget_for_day(day).await.unwrap().shares_sent,
+            shares_before + 1,
+            "本轮只能新增一次通知配额，不能依赖测试库初始状态"
+        );
+        store.pool().close().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires YQ_TEST_DATABASE_URL pointing at a disposable PostgreSQL database"]
+    async fn three_model_errors_trigger_persistent_backoff_against_real_db() {
+        use yq_llm::LlmConfig;
+
+        let _db_test_guard = serialize_real_db_test().await;
+
+        let error_round = || crate::test_http::Reply::Http {
+            status: 503,
+            content_type: "application/json",
+            body: r#"{"error":{"type":"server_error","message":"outage"}}"#.into(),
+        };
+        let server =
+            crate::test_http::ScriptedServer::start((0..6).map(|_| error_round()).collect());
+        let llm = Arc::new(
+            LlmClient::new(LlmConfig {
+                base_url: format!("{}/v1", server.base_url()),
+                api_key: "test-key".into(),
+                model: "test-model".into(),
+                ..LlmConfig::default()
+            })
+            .unwrap(),
+        );
+        let url = std::env::var("YQ_TEST_DATABASE_URL").expect("set YQ_TEST_DATABASE_URL");
+        let pool = yq_db::connect(&url).await.expect("connect");
+        yq_db::run_migrations(&pool).await.expect("migrations");
+        let cfg = LifeConfig {
+            enabled: true,
+            ..LifeConfig::default()
+        };
+        let life = LifeLoop::new(pool.clone(), llm, cfg);
+        life.store().reset_failures().await.unwrap();
+
+        for minute in 0..3 {
+            let planned =
+                chrono::TimeZone::with_ymd_and_hms(&Utc, 2099, 1, 2, 2, minute, 0).unwrap();
+            let report = life
+                .run_once_at(planned, wake_id_for(planned))
+                .await
+                .unwrap();
+            assert_eq!(
+                report.activity.as_ref().unwrap().outcome,
+                ActivityOutcome::Error
+            );
+        }
+        assert_eq!(life.store().consecutive_failures().await.unwrap(), 3);
+
+        let cooled = Utc.with_ymd_and_hms(2099, 1, 2, 2, 3, 0).unwrap();
+        let report = life.run_once_at(cooled, wake_id_for(cooled)).await.unwrap();
+        assert_eq!(report.skipped, Some(ActivityOutcome::SkippedBudget));
+        assert_eq!(report.model_calls, 0);
+        assert_eq!(server.hits(), 6, "退避后的心跳不得再调用模型");
+        life.store().reset_failures().await.unwrap();
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires YQ_TEST_DATABASE_URL pointing at a disposable PostgreSQL database"]
+    async fn replay_same_wake_does_not_execute_or_call_model_twice_against_real_db() {
+        use yq_llm::LlmConfig;
+
+        let _db_test_guard = serialize_real_db_test().await;
+
+        let server = crate::test_http::ScriptedServer::start(vec![
+            crate::test_http::Reply::Http {
+                status: 200,
+                content_type: "application/json",
+                body: r#"{"choices":[{"message":{"role":"assistant","content":"{\"action\":\"none\"}"},"finish_reason":"stop"}]}"#.into(),
+            },
+        ]);
+        let llm = Arc::new(
+            LlmClient::new(LlmConfig {
+                base_url: format!("{}/v1", server.base_url()),
+                api_key: "test-key".into(),
+                model: "test-model".into(),
+                ..LlmConfig::default()
+            })
+            .unwrap(),
+        );
+        let url = std::env::var("YQ_TEST_DATABASE_URL").expect("set YQ_TEST_DATABASE_URL");
+        let pool = yq_db::connect(&url).await.expect("connect");
+        yq_db::run_migrations(&pool).await.expect("migrations");
+        let life = LifeLoop::new(
+            pool.clone(),
+            llm,
+            LifeConfig {
+                enabled: true,
+                ..LifeConfig::default()
+            },
+        );
+        life.store().reset_failures().await.unwrap();
+        let planned = Utc.with_ymd_and_hms(2099, 1, 3, 3, 0, 0).unwrap();
+        let wake_id = wake_id_for(planned);
+
+        let first = life.run_once_at(planned, wake_id).await.unwrap();
+        assert_eq!(first.decision.as_ref().unwrap().action, ActivityKind::None);
+        let replay = life.run_once_at(planned, wake_id).await.unwrap();
+        assert_eq!(replay.skipped, Some(ActivityOutcome::Ok));
+        assert_eq!(replay.model_calls, 0);
+        assert_eq!(server.hits(), 1, "同一 wake 重放不得再次调用模型或危险执行");
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn loop_assembles_without_db() {
+        // 只做类型/组装面编译断言（真库路径在 store.rs #[ignore] 测试与 .99 实测）
+        use yq_llm::LlmConfig;
+        let mut lc = LlmConfig::default();
+        lc.api_key = "k".into();
+        lc.base_url = "http://127.0.0.1:1/v1".into();
+        lc.model = "m".into();
+        let llm = Arc::new(LlmClient::new(lc).unwrap());
+        let cfg = LifeConfig::default();
+        // connect_lazy 不建物理连接（但需要 tokio 上下文，故本测试是 #[tokio::test]）
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect_lazy("postgres://lazy:lazy@127.0.0.1:1/lazy")
+            .unwrap();
+        let life = LifeLoop::new(pool, llm, cfg)
+            .with_submit(|_spec| Box::pin(async { Ok("task-1".to_string()) }))
+            .with_queue_probe(|| Box::pin(async { false }))
+            .with_notify_sink(|_t| Box::pin(async {}));
+        // enabled=false：start 直接返回 None，零线程零成本
+        assert!(life.start().is_none());
+    }
+
+    #[test]
+    fn wake_report_short_circuit_shape() {
+        let r = WakeReport::short_circuit(
+            Uuid::nil(),
+            Utc.with_ymd_and_hms(2026, 11, 10, 1, 0, 0).unwrap(),
+            ActivityOutcome::SkippedDisabled,
+        );
+        assert_eq!(r.model_calls, 0);
+        assert_eq!(r.tokens_spent, 0);
+        assert_eq!(r.skipped, Some(ActivityOutcome::SkippedDisabled));
+        let json = serde_json::to_string(&r).unwrap();
+        assert!(json.contains("skipped_disabled"));
+    }
+}

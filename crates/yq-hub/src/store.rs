@@ -1,0 +1,1290 @@
+//! hub 四表的读写层。
+//!
+//! 连接复用 [`yq_db::connect`]（池参数、TLS 特性集与 yq-db 完全一致）。
+//! SQL 全部运行期 `sqlx::query`，**不使用编译期宏**（无 DATABASE_URL 时编译会挂）。
+//!
+//! 为让 manager / 幂等逻辑可在无库环境单测，这里把表读写抽成 [`HubStore`]
+//! trait：生产走 [`PgStore`]（PostgreSQL），测试走 [`InMemoryStore`]。
+//!
+//! 列选择纪律（arm 教训）：所有 SELECT 只取显式普通列，绝不 SELECT 表达式列 /
+//! 聚合列（MAX/COUNT/CAST 等）作为结果集返回；seq 游标推进靠
+//! `ORDER BY seq DESC LIMIT 1` 取回普通列，或直接由应用侧计数。
+
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sqlx::PgPool;
+use thiserror::Error;
+use uuid::Uuid;
+
+/// hub_tasks.status 的状态机取值（与 008 迁移的 CHECK 一致）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskStatus {
+    Queued,
+    Running,
+    Verifying,
+    AwaitingApproval,
+    Recovering,
+    NeedsReview,
+    Succeeded,
+    Failed,
+    Cancelled,
+}
+
+impl TaskStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Running => "running",
+            Self::Verifying => "verifying",
+            Self::AwaitingApproval => "awaiting_approval",
+            Self::Recovering => "recovering",
+            Self::NeedsReview => "needs_review",
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "queued" => Some(Self::Queued),
+            "running" => Some(Self::Running),
+            "verifying" => Some(Self::Verifying),
+            "awaiting_approval" => Some(Self::AwaitingApproval),
+            "recovering" => Some(Self::Recovering),
+            "needs_review" => Some(Self::NeedsReview),
+            "succeeded" => Some(Self::Succeeded),
+            "failed" => Some(Self::Failed),
+            "cancelled" => Some(Self::Cancelled),
+            _ => None,
+        }
+    }
+
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Succeeded | Self::Failed | Self::Cancelled)
+    }
+
+    /// queued → running → verifying → 终态；允许直接落终态（启动即失败）。
+    pub fn can_transition_to(self, next: Self) -> bool {
+        use TaskStatus::*;
+        matches!(
+            (self, next),
+            (Queued, Running | Failed | Cancelled)
+                | (Running, Verifying | Succeeded | Failed | Cancelled)
+                | (Verifying, Succeeded | Failed | Cancelled)
+        )
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum StoreError {
+    #[error("数据库操作失败: {0}")]
+    Sqlx(#[from] sqlx::Error),
+    #[error("非法状态转移: {from} -> {to}")]
+    IllegalTransition { from: String, to: String },
+    #[error("任务不存在: {0}")]
+    TaskNotFound(Uuid),
+    #[error("执行记录不存在: {0}")]
+    ExecutionNotFound(Uuid),
+    #[error("执行器不存在: {0}")]
+    ExecutorNotFound(String),
+    #[error("数据库连接失败: {0}")]
+    Connect(String),
+}
+
+/// `hub_executors` 行。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExecutorRow {
+    pub name: String,
+    pub kind: String,
+    pub path: String,
+    pub version: String,
+    pub enabled: bool,
+    pub capabilities: Value,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// `hub_tasks` 行。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskRow {
+    pub id: Uuid,
+    pub goal: String,
+    pub workspace: String,
+    pub executor: String,
+    pub model: Option<String>,
+    pub status: TaskStatus,
+    pub source: String,
+    pub payload: Value,
+    pub result: Option<Value>,
+    pub error: Option<String>,
+    pub idempotency_key: Option<String>,
+    pub attempts: i32,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub finished_at: Option<DateTime<Utc>>,
+}
+
+/// `hub_task_events` 行。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EventRow {
+    pub task_id: Uuid,
+    pub seq: i64,
+    pub kind: String,
+    pub data: Value,
+    pub at: DateTime<Utc>,
+}
+
+/// `hub_executions` 行。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExecutionRow {
+    pub id: Uuid,
+    pub task_id: Uuid,
+    pub executor: String,
+    pub pid: Option<i32>,
+    pub state: String,
+    pub external_session_id: Option<String>,
+    pub started_at: DateTime<Utc>,
+    pub last_output_at: Option<DateTime<Utc>>,
+    pub exit_code: Option<i32>,
+    pub note: Option<String>,
+}
+
+/// 提交任务入参（store 层视角，最小字段集）。
+#[derive(Debug, Clone)]
+pub struct NewTask {
+    pub id: Uuid,
+    pub goal: String,
+    pub workspace: String,
+    pub executor: String,
+    pub model: Option<String>,
+    pub source: String,
+    pub payload: Value,
+    pub idempotency_key: Option<String>,
+}
+
+/// 幂等提交的返回值：新建 or 命中既有。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SubmitResult {
+    Created(Uuid),
+    /// 同 idempotency_key 已存在，返回既有 task_id（不重复执行）。
+    Existing(Uuid),
+}
+
+#[derive(Debug, Clone)]
+pub struct NewExecution {
+    pub id: Uuid,
+    pub task_id: Uuid,
+    pub executor: String,
+    pub state: String,
+}
+
+/// 表读写抽象：生产 = PgStore，测试 = InMemoryStore。
+#[async_trait]
+pub trait HubStore: Send + Sync {
+    async fn insert_task(&self, task: &NewTask) -> Result<SubmitResult, StoreError>;
+    async fn get_task(&self, id: Uuid) -> Result<Option<TaskRow>, StoreError>;
+    /// 状态机更新；终态时写 finished_at。非法转移返回错误（绝不悄悄改库）。
+    async fn set_task_status(
+        &self,
+        id: Uuid,
+        status: TaskStatus,
+        result: Option<Value>,
+        error: Option<String>,
+    ) -> Result<(), StoreError>;
+    /// P2 路由回填：不改状态机，仅写 `executor` 列 + 把决策 JSON 合并进
+    /// `payload.routing`（`hub_tasks` 无 reason/score 列且迁移不可改；
+    /// 列存在 → 选中执行器直接填 executor，完整中文理由走 payload 与
+    /// hub_task_events 的 routed 事件）。表达式只出现在 UPDATE SET 里，
+    /// SELECT 仍全纯列（arm 教训）。路由失败时 executor 传空串占位。
+    async fn set_task_routing(
+        &self,
+        id: Uuid,
+        executor: &str,
+        decision: Value,
+    ) -> Result<(), StoreError>;
+
+    async fn append_event(
+        &self,
+        task_id: Uuid,
+        seq: i64,
+        kind: &str,
+        data: Value,
+    ) -> Result<(), StoreError>;
+    async fn events_after(
+        &self,
+        task_id: Uuid,
+        after: i64,
+        limit: usize,
+    ) -> Result<Vec<EventRow>, StoreError>;
+    /// 已写入的最大 seq（无事件 = 0）。供重启后游标续写。
+    async fn last_event_seq(&self, task_id: Uuid) -> Result<i64, StoreError>;
+
+    async fn insert_execution(&self, execution: &NewExecution) -> Result<(), StoreError>;
+    /// 参数是行级 UPDATE 的自然展开（COALESCE 语义要求区分 NULL/不更新）；
+    /// 再包一层结构体反而更啰嗦，显式豁免 clippy 参数计数。
+    #[allow(clippy::too_many_arguments)]
+    async fn update_execution(
+        &self,
+        id: Uuid,
+        state: &str,
+        pid: Option<i32>,
+        external_session_id: Option<String>,
+        exit_code: Option<i32>,
+        note: Option<String>,
+        touch_output: bool,
+    ) -> Result<(), StoreError>;
+    async fn list_executions_in_states(
+        &self,
+        states: &[&str],
+    ) -> Result<Vec<ExecutionRow>, StoreError>;
+    /// 路由评分用：按 started_at 倒序取最近 limit 条（P2 路由历史窗口；
+    /// 纯列 SELECT，limit 由调用方给保守值，绝不 SELECT 聚合表达式）。
+    async fn list_recent_executions_in_states(
+        &self,
+        states: &[&str],
+        limit: usize,
+    ) -> Result<Vec<ExecutionRow>, StoreError>;
+    /// 关联任务当前状态（供接管时把任务落败）。
+    async fn task_status(&self, task_id: Uuid) -> Result<Option<TaskStatus>, StoreError>;
+    async fn list_tasks_in_status(&self, status: TaskStatus) -> Result<Vec<TaskRow>, StoreError>;
+    /// 路由粘性用：按 updated_at 倒序取最近 limit 条同状态任务。
+    async fn list_recent_tasks_in_status(
+        &self,
+        status: TaskStatus,
+        limit: usize,
+    ) -> Result<Vec<TaskRow>, StoreError>;
+
+    async fn upsert_executor(&self, row: &ExecutorRow) -> Result<(), StoreError>;
+    async fn list_executors(&self) -> Result<Vec<ExecutorRow>, StoreError>;
+    async fn set_executor_enabled(&self, name: &str, enabled: bool) -> Result<(), StoreError>;
+}
+
+// ═══════════════════════════════════════════════════════════════
+// PostgreSQL 实现
+// ═══════════════════════════════════════════════════════════════
+
+pub struct PgStore {
+    pool: PgPool,
+}
+
+impl PgStore {
+    pub fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
+
+    pub fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+}
+
+/// 连接复用 yq-db：行为、池参数与 Master/Worker 路径完全一致。
+pub async fn connect(database_url: &str) -> Result<PgPool, StoreError> {
+    yq_db::connect(database_url)
+        .await
+        .map_err(|error| StoreError::Connect(error.to_string()))
+}
+
+#[async_trait]
+impl HubStore for PgStore {
+    async fn insert_task(&self, task: &NewTask) -> Result<SubmitResult, StoreError> {
+        // 幂等：ON CONFLICT (idempotency_key) DO NOTHING + 回查既有行。
+        // key 为 NULL 时 PG 唯一索引不约束，直接插入。
+        let affected = sqlx::query(
+            r#"
+            INSERT INTO hub_tasks (id, goal, workspace, executor, model, status, source,
+                                    payload, idempotency_key)
+            VALUES ($1, $2, $3, $4, $5, 'queued', $6, $7, $8)
+            ON CONFLICT (idempotency_key) DO NOTHING
+            "#,
+        )
+        .bind(task.id)
+        .bind(task.goal.as_str())
+        .bind(task.workspace.as_str())
+        .bind(task.executor.as_str())
+        .bind(task.model.as_deref())
+        .bind(if task.source.is_empty() {
+            "hub"
+        } else {
+            task.source.as_str()
+        })
+        .bind(&task.payload)
+        .bind(task.idempotency_key.as_deref())
+        .execute(&self.pool)
+        .await?;
+        if affected.rows_affected() == 1 {
+            return Ok(SubmitResult::Created(task.id));
+        }
+        let existing: Option<Uuid> =
+            sqlx::query_scalar("SELECT id FROM hub_tasks WHERE idempotency_key = $1")
+                .bind(
+                    task.idempotency_key
+                        .as_deref()
+                        .expect("conflict implies a key"),
+                )
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(existing
+            .map(SubmitResult::Existing)
+            .unwrap_or(SubmitResult::Created(task.id)))
+    }
+
+    async fn get_task(&self, id: Uuid) -> Result<Option<TaskRow>, StoreError> {
+        // 纯列 SELECT（arm 教训：不 SELECT 表达式列）。
+        let row = sqlx::query_as::<_, TaskRecord>(
+            r#"
+            SELECT id, goal, workspace, executor, model, status, source, payload, result,
+                   error, idempotency_key, attempts, created_at, updated_at, started_at,
+                   finished_at
+            FROM hub_tasks WHERE id = $1
+            "#,
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(TaskRecord::into_row))
+    }
+
+    async fn set_task_status(
+        &self,
+        id: Uuid,
+        status: TaskStatus,
+        result: Option<Value>,
+        error: Option<String>,
+    ) -> Result<(), StoreError> {
+        // 先读当前状态校验状态机，拒绝非法转移（并发竞争时最后写入者胜，
+        // 语义与 InMemoryStore 一致；本机 Hub 单写者场景足够）。
+        let current = self
+            .get_task(id)
+            .await?
+            .ok_or(StoreError::TaskNotFound(id))?;
+        if !current.status.can_transition_to(status) {
+            return Err(StoreError::IllegalTransition {
+                from: current.status.as_str().to_string(),
+                to: status.as_str().to_string(),
+            });
+        }
+        sqlx::query(
+            r#"
+            UPDATE hub_tasks
+            SET status = $2,
+                result = COALESCE($3, result),
+                error  = COALESCE($4, error),
+                updated_at = now(),
+                started_at = CASE WHEN $2 = 'running' THEN COALESCE(started_at, now())
+                                  ELSE started_at END,
+                finished_at = CASE WHEN $2 IN ('succeeded','failed','cancelled')
+                                   THEN now() ELSE finished_at END,
+                attempts = CASE WHEN $2 = 'running' THEN attempts + 1 ELSE attempts END
+            WHERE id = $1
+            "#,
+        )
+        .bind(id)
+        .bind(status.as_str())
+        .bind(result)
+        .bind(error)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn append_event(
+        &self,
+        task_id: Uuid,
+        seq: i64,
+        kind: &str,
+        data: Value,
+    ) -> Result<(), StoreError> {
+        sqlx::query(
+            r#"
+            INSERT INTO hub_task_events (task_id, seq, kind, data)
+            VALUES ($1, $2, $3, $4)
+            ON CONFLICT (task_id, seq) DO NOTHING
+            "#,
+        )
+        .bind(task_id)
+        .bind(seq)
+        .bind(kind)
+        .bind(data)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn set_task_routing(
+        &self,
+        id: Uuid,
+        executor: &str,
+        decision: Value,
+    ) -> Result<(), StoreError> {
+        // 表达式只出现在 UPDATE SET 的赋值侧（jsonb_set / now()），SELECT
+        // 仍全纯列（arm 教训）。COALESCE 保证 payload 为 NULL 时不整列丢失。
+        let affected = sqlx::query(
+            r#"
+            UPDATE hub_tasks
+            SET executor = $2,
+                payload = jsonb_set(COALESCE(payload, '{}'::jsonb), '{routing}', $3::jsonb, true),
+                updated_at = now()
+            WHERE id = $1
+            "#,
+        )
+        .bind(id)
+        .bind(executor)
+        .bind(decision)
+        .execute(&self.pool)
+        .await?;
+        if affected.rows_affected() == 0 {
+            return Err(StoreError::TaskNotFound(id));
+        }
+        Ok(())
+    }
+
+    async fn events_after(
+        &self,
+        task_id: Uuid,
+        after: i64,
+        limit: usize,
+    ) -> Result<Vec<EventRow>, StoreError> {
+        let rows = sqlx::query_as::<_, EventRecord>(
+            r#"
+            SELECT task_id, seq, kind, data, at
+            FROM hub_task_events
+            WHERE task_id = $1 AND seq > $2
+            ORDER BY seq ASC
+            LIMIT $3
+            "#,
+        )
+        .bind(task_id)
+        .bind(after)
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(EventRecord::into_row).collect())
+    }
+
+    async fn last_event_seq(&self, task_id: Uuid) -> Result<i64, StoreError> {
+        // ORDER BY 取普通列，不用 MAX() 表达式列（arm 教训）。
+        let seq: Option<i64> = sqlx::query_scalar(
+            "SELECT seq FROM hub_task_events WHERE task_id = $1 ORDER BY seq DESC LIMIT 1",
+        )
+        .bind(task_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(seq.unwrap_or(0))
+    }
+
+    async fn insert_execution(&self, execution: &NewExecution) -> Result<(), StoreError> {
+        sqlx::query(
+            r#"
+            INSERT INTO hub_executions (id, task_id, executor, state)
+            VALUES ($1, $2, $3, $4)
+            "#,
+        )
+        .bind(execution.id)
+        .bind(execution.task_id)
+        .bind(&execution.executor)
+        .bind(&execution.state)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn update_execution(
+        &self,
+        id: Uuid,
+        state: &str,
+        pid: Option<i32>,
+        external_session_id: Option<String>,
+        exit_code: Option<i32>,
+        note: Option<String>,
+        touch_output: bool,
+    ) -> Result<(), StoreError> {
+        sqlx::query(
+            r#"
+            UPDATE hub_executions
+            SET state = $2,
+                pid = COALESCE($3, pid),
+                external_session_id = COALESCE($4, external_session_id),
+                exit_code = COALESCE($5, exit_code),
+                note = COALESCE($6, note),
+                last_output_at = CASE WHEN $7 THEN now() ELSE last_output_at END
+            WHERE id = $1
+            "#,
+        )
+        .bind(id)
+        .bind(state)
+        .bind(pid)
+        .bind(external_session_id)
+        .bind(exit_code)
+        .bind(note)
+        .bind(touch_output)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn list_executions_in_states(
+        &self,
+        states: &[&str],
+    ) -> Result<Vec<ExecutionRow>, StoreError> {
+        let rows = sqlx::query_as::<_, ExecutionRecord>(
+            r#"
+            SELECT id, task_id, executor, pid, state, external_session_id, started_at,
+                   last_output_at, exit_code, note
+            FROM hub_executions
+            WHERE state = ANY($1)
+            ORDER BY started_at ASC
+            "#,
+        )
+        .bind(
+            states
+                .iter()
+                .map(|state| state.to_string())
+                .collect::<Vec<String>>(),
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(ExecutionRecord::into_row).collect())
+    }
+
+    async fn list_recent_executions_in_states(
+        &self,
+        states: &[&str],
+        limit: usize,
+    ) -> Result<Vec<ExecutionRow>, StoreError> {
+        // 纯列 SELECT + LIMIT 参数（arm 教训：不 SELECT 表达式/聚合列）。
+        let rows = sqlx::query_as::<_, ExecutionRecord>(
+            r#"
+            SELECT id, task_id, executor, pid, state, external_session_id, started_at,
+                   last_output_at, exit_code, note
+            FROM hub_executions
+            WHERE state = ANY($1)
+            ORDER BY started_at DESC
+            LIMIT $2
+            "#,
+        )
+        .bind(
+            states
+                .iter()
+                .map(|state| state.to_string())
+                .collect::<Vec<String>>(),
+        )
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(ExecutionRecord::into_row).collect())
+    }
+
+    async fn task_status(&self, task_id: Uuid) -> Result<Option<TaskStatus>, StoreError> {
+        let status: Option<String> =
+            sqlx::query_scalar("SELECT status FROM hub_tasks WHERE id = $1")
+                .bind(task_id)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(status.as_deref().and_then(TaskStatus::parse))
+    }
+
+    async fn list_tasks_in_status(&self, status: TaskStatus) -> Result<Vec<TaskRow>, StoreError> {
+        let rows = sqlx::query_as::<_, TaskRecord>(
+            r#"
+            SELECT id, goal, workspace, executor, model, status, source, payload, result,
+                   error, idempotency_key, attempts, created_at, updated_at, started_at,
+                   finished_at
+            FROM hub_tasks WHERE status = $1 ORDER BY created_at ASC
+            "#,
+        )
+        .bind(status.as_str())
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(TaskRecord::into_row).collect())
+    }
+
+    async fn list_recent_tasks_in_status(
+        &self,
+        status: TaskStatus,
+        limit: usize,
+    ) -> Result<Vec<TaskRow>, StoreError> {
+        // 纯列 SELECT（payload JSONB 取回后在 Rust 侧解析 routing 标签，
+        // 绝不在 SQL 里 SELECT `payload->>'routing'` 表达式列，arm 教训）。
+        let rows = sqlx::query_as::<_, TaskRecord>(
+            r#"
+            SELECT id, goal, workspace, executor, model, status, source, payload, result,
+                   error, idempotency_key, attempts, created_at, updated_at, started_at,
+                   finished_at
+            FROM hub_tasks WHERE status = $1 ORDER BY updated_at DESC LIMIT $2
+            "#,
+        )
+        .bind(status.as_str())
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(TaskRecord::into_row).collect())
+    }
+
+    async fn upsert_executor(&self, row: &ExecutorRow) -> Result<(), StoreError> {
+        sqlx::query(
+            r#"
+            INSERT INTO hub_executors (name, kind, path, version, enabled, capabilities, updated_at)
+            VALUES ($1, $2, $3, $4, $5, $6, now())
+            ON CONFLICT (name) DO UPDATE SET
+                kind = EXCLUDED.kind,
+                path = EXCLUDED.path,
+                version = EXCLUDED.version,
+                capabilities = EXCLUDED.capabilities,
+                updated_at = now()
+            "#,
+        )
+        .bind(&row.name)
+        .bind(&row.kind)
+        .bind(&row.path)
+        .bind(&row.version)
+        .bind(row.enabled)
+        .bind(&row.capabilities)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn list_executors(&self) -> Result<Vec<ExecutorRow>, StoreError> {
+        let rows = sqlx::query_as::<_, ExecutorRecord>(
+            r#"
+            SELECT name, kind, path, version, enabled, capabilities, updated_at
+            FROM hub_executors ORDER BY name
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(ExecutorRecord::into_row).collect())
+    }
+
+    async fn set_executor_enabled(&self, name: &str, enabled: bool) -> Result<(), StoreError> {
+        let affected = sqlx::query(
+            "UPDATE hub_executors SET enabled = $2, updated_at = now() WHERE name = $1",
+        )
+        .bind(name)
+        .bind(enabled)
+        .execute(&self.pool)
+        .await?;
+        if affected.rows_affected() == 0 {
+            return Err(StoreError::ExecutorNotFound(name.to_string()));
+        }
+        Ok(())
+    }
+}
+
+// —— 行映射（sqlx FromRow 的私有记录类型 → 公共结构） ——
+
+#[derive(sqlx::FromRow)]
+struct TaskRecord {
+    id: Uuid,
+    goal: String,
+    workspace: String,
+    executor: String,
+    model: Option<String>,
+    status: String,
+    source: String,
+    payload: Value,
+    result: Option<Value>,
+    error: Option<String>,
+    idempotency_key: Option<String>,
+    attempts: i32,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+    started_at: Option<DateTime<Utc>>,
+    finished_at: Option<DateTime<Utc>>,
+}
+
+impl TaskRecord {
+    fn into_row(self) -> TaskRow {
+        TaskRow {
+            status: TaskStatus::parse(&self.status).unwrap_or(TaskStatus::Failed),
+            id: self.id,
+            goal: self.goal,
+            workspace: self.workspace,
+            executor: self.executor,
+            model: self.model,
+            source: self.source,
+            payload: self.payload,
+            result: self.result,
+            error: self.error,
+            idempotency_key: self.idempotency_key,
+            attempts: self.attempts,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+            started_at: self.started_at,
+            finished_at: self.finished_at,
+        }
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct EventRecord {
+    task_id: Uuid,
+    seq: i64,
+    kind: String,
+    data: Value,
+    at: DateTime<Utc>,
+}
+
+impl EventRecord {
+    fn into_row(self) -> EventRow {
+        EventRow {
+            task_id: self.task_id,
+            seq: self.seq,
+            kind: self.kind,
+            data: self.data,
+            at: self.at,
+        }
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct ExecutionRecord {
+    id: Uuid,
+    task_id: Uuid,
+    executor: String,
+    pid: Option<i32>,
+    state: String,
+    external_session_id: Option<String>,
+    started_at: DateTime<Utc>,
+    last_output_at: Option<DateTime<Utc>>,
+    exit_code: Option<i32>,
+    note: Option<String>,
+}
+
+impl ExecutionRecord {
+    fn into_row(self) -> ExecutionRow {
+        ExecutionRow {
+            id: self.id,
+            task_id: self.task_id,
+            executor: self.executor,
+            pid: self.pid,
+            state: self.state,
+            external_session_id: self.external_session_id,
+            started_at: self.started_at,
+            last_output_at: self.last_output_at,
+            exit_code: self.exit_code,
+            note: self.note,
+        }
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct ExecutorRecord {
+    name: String,
+    kind: String,
+    path: String,
+    version: String,
+    enabled: bool,
+    capabilities: Value,
+    updated_at: DateTime<Utc>,
+}
+
+impl ExecutorRecord {
+    fn into_row(self) -> ExecutorRow {
+        ExecutorRow {
+            name: self.name,
+            kind: self.kind,
+            path: self.path,
+            version: self.version,
+            enabled: self.enabled,
+            capabilities: self.capabilities,
+            updated_at: self.updated_at,
+        }
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════
+// 内存实现（逻辑层单测用；语义与 PgStore 逐条对齐）
+// ═══════════════════════════════════════════════════════════════
+
+#[derive(Debug, Default)]
+struct MemState {
+    tasks: BTreeMap<Uuid, TaskRow>,
+    by_key: BTreeMap<String, Uuid>,
+    events: BTreeMap<Uuid, Vec<EventRow>>,
+    executions: BTreeMap<Uuid, ExecutionRow>,
+    executors: BTreeMap<String, ExecutorRow>,
+}
+
+#[derive(Debug, Default)]
+pub struct InMemoryStore {
+    state: Mutex<MemState>,
+}
+
+impl InMemoryStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+#[async_trait]
+impl HubStore for InMemoryStore {
+    async fn insert_task(&self, task: &NewTask) -> Result<SubmitResult, StoreError> {
+        let mut state = self.state.lock().expect("store lock");
+        if let Some(key) = task.idempotency_key.as_ref() {
+            if let Some(existing) = state.by_key.get(key) {
+                return Ok(SubmitResult::Existing(*existing));
+            }
+        }
+        let now = Utc::now();
+        let row = TaskRow {
+            id: task.id,
+            goal: task.goal.clone(),
+            workspace: task.workspace.clone(),
+            executor: task.executor.clone(),
+            model: task.model.clone(),
+            status: TaskStatus::Queued,
+            source: if task.source.is_empty() {
+                "hub".into()
+            } else {
+                task.source.clone()
+            },
+            payload: task.payload.clone(),
+            result: None,
+            error: None,
+            idempotency_key: task.idempotency_key.clone(),
+            attempts: 0,
+            created_at: now,
+            updated_at: now,
+            started_at: None,
+            finished_at: None,
+        };
+        if let Some(key) = task.idempotency_key.clone() {
+            state.by_key.insert(key, task.id);
+        }
+        state.tasks.insert(task.id, row);
+        Ok(SubmitResult::Created(task.id))
+    }
+
+    async fn get_task(&self, id: Uuid) -> Result<Option<TaskRow>, StoreError> {
+        Ok(self
+            .state
+            .lock()
+            .expect("store lock")
+            .tasks
+            .get(&id)
+            .cloned())
+    }
+
+    async fn set_task_status(
+        &self,
+        id: Uuid,
+        status: TaskStatus,
+        result: Option<Value>,
+        error: Option<String>,
+    ) -> Result<(), StoreError> {
+        let mut state = self.state.lock().expect("store lock");
+        let row = state
+            .tasks
+            .get_mut(&id)
+            .ok_or(StoreError::TaskNotFound(id))?;
+        if !row.status.can_transition_to(status) {
+            return Err(StoreError::IllegalTransition {
+                from: row.status.as_str().to_string(),
+                to: status.as_str().to_string(),
+            });
+        }
+        let now = Utc::now();
+        if status == TaskStatus::Running {
+            row.started_at = row.started_at.or(Some(now));
+            row.attempts += 1;
+        }
+        if status.is_terminal() {
+            row.finished_at = Some(now);
+        }
+        row.status = status;
+        if result.is_some() {
+            row.result = result;
+        }
+        if error.is_some() {
+            row.error = error;
+        }
+        row.updated_at = now;
+        Ok(())
+    }
+
+    async fn append_event(
+        &self,
+        task_id: Uuid,
+        seq: i64,
+        kind: &str,
+        data: Value,
+    ) -> Result<(), StoreError> {
+        let mut state = self.state.lock().expect("store lock");
+        let events = state.events.entry(task_id).or_default();
+        if events.iter().any(|event| event.seq == seq) {
+            return Ok(()); // ON CONFLICT DO NOTHING 语义
+        }
+        events.push(EventRow {
+            task_id,
+            seq,
+            kind: kind.to_string(),
+            data,
+            at: Utc::now(),
+        });
+        Ok(())
+    }
+
+    async fn set_task_routing(
+        &self,
+        id: Uuid,
+        executor: &str,
+        decision: Value,
+    ) -> Result<(), StoreError> {
+        let mut state = self.state.lock().expect("store lock");
+        let row = state
+            .tasks
+            .get_mut(&id)
+            .ok_or(StoreError::TaskNotFound(id))?;
+        row.executor = executor.to_string();
+        if !row.payload.is_object() {
+            row.payload = Value::Object(Default::default());
+        }
+        row.payload["routing"] = decision;
+        row.updated_at = Utc::now();
+        Ok(())
+    }
+
+    async fn events_after(
+        &self,
+        task_id: Uuid,
+        after: i64,
+        limit: usize,
+    ) -> Result<Vec<EventRow>, StoreError> {
+        let state = self.state.lock().expect("store lock");
+        let events = state.events.get(&task_id).cloned().unwrap_or_default();
+        Ok(events
+            .into_iter()
+            .filter(|event| event.seq > after)
+            .take(limit)
+            .collect())
+    }
+
+    async fn last_event_seq(&self, task_id: Uuid) -> Result<i64, StoreError> {
+        let state = self.state.lock().expect("store lock");
+        Ok(state
+            .events
+            .get(&task_id)
+            .map(|events| events.iter().map(|event| event.seq).max().unwrap_or(0))
+            .unwrap_or(0))
+    }
+
+    async fn insert_execution(&self, execution: &NewExecution) -> Result<(), StoreError> {
+        let mut state = self.state.lock().expect("store lock");
+        state.executions.insert(
+            execution.id,
+            ExecutionRow {
+                id: execution.id,
+                task_id: execution.task_id,
+                executor: execution.executor.clone(),
+                pid: None,
+                state: execution.state.clone(),
+                external_session_id: None,
+                started_at: Utc::now(),
+                last_output_at: None,
+                exit_code: None,
+                note: None,
+            },
+        );
+        Ok(())
+    }
+
+    async fn update_execution(
+        &self,
+        id: Uuid,
+        state_key: &str,
+        pid: Option<i32>,
+        external_session_id: Option<String>,
+        exit_code: Option<i32>,
+        note: Option<String>,
+        touch_output: bool,
+    ) -> Result<(), StoreError> {
+        let mut state = self.state.lock().expect("store lock");
+        let row = state
+            .executions
+            .get_mut(&id)
+            .ok_or(StoreError::TaskNotFound(id))?;
+        row.state = state_key.to_string();
+        if pid.is_some() {
+            row.pid = pid;
+        }
+        if external_session_id.is_some() {
+            row.external_session_id = external_session_id;
+        }
+        if exit_code.is_some() {
+            row.exit_code = exit_code;
+        }
+        if note.is_some() {
+            row.note = note;
+        }
+        if touch_output {
+            row.last_output_at = Some(Utc::now());
+        }
+        Ok(())
+    }
+
+    async fn list_executions_in_states(
+        &self,
+        states: &[&str],
+    ) -> Result<Vec<ExecutionRow>, StoreError> {
+        let state = self.state.lock().expect("store lock");
+        Ok(state
+            .executions
+            .values()
+            .filter(|row| states.contains(&row.state.as_str()))
+            .cloned()
+            .collect())
+    }
+
+    async fn list_recent_executions_in_states(
+        &self,
+        states: &[&str],
+        limit: usize,
+    ) -> Result<Vec<ExecutionRow>, StoreError> {
+        let mut rows: Vec<ExecutionRow> = self
+            .list_executions_in_states(states)
+            .await?
+            .into_iter()
+            .collect();
+        // 与 PgStore 对齐：started_at 倒序 + limit。
+        rows.sort_by_key(|row| std::cmp::Reverse(row.started_at));
+        rows.truncate(limit);
+        Ok(rows)
+    }
+
+    async fn task_status(&self, task_id: Uuid) -> Result<Option<TaskStatus>, StoreError> {
+        Ok(self
+            .state
+            .lock()
+            .expect("store lock")
+            .tasks
+            .get(&task_id)
+            .map(|task| task.status))
+    }
+
+    async fn list_tasks_in_status(&self, status: TaskStatus) -> Result<Vec<TaskRow>, StoreError> {
+        Ok(self
+            .state
+            .lock()
+            .expect("store lock")
+            .tasks
+            .values()
+            .filter(|task| task.status == status)
+            .cloned()
+            .collect())
+    }
+
+    async fn list_recent_tasks_in_status(
+        &self,
+        status: TaskStatus,
+        limit: usize,
+    ) -> Result<Vec<TaskRow>, StoreError> {
+        let mut rows = self.list_tasks_in_status(status).await?;
+        rows.sort_by_key(|row| std::cmp::Reverse(row.updated_at));
+        rows.truncate(limit);
+        Ok(rows)
+    }
+
+    async fn upsert_executor(&self, row: &ExecutorRow) -> Result<(), StoreError> {
+        let mut state = self.state.lock().expect("store lock");
+        let mut stored = row.clone();
+        stored.updated_at = Utc::now();
+        // 与 PgStore 一致：重复探测不覆盖人工 disable 的 enabled 位。
+        if let Some(existing) = state.executors.get(&row.name) {
+            stored.enabled = existing.enabled;
+        }
+        state.executors.insert(row.name.clone(), stored);
+        Ok(())
+    }
+
+    async fn list_executors(&self) -> Result<Vec<ExecutorRow>, StoreError> {
+        Ok(self
+            .state
+            .lock()
+            .expect("store lock")
+            .executors
+            .values()
+            .cloned()
+            .collect())
+    }
+
+    async fn set_executor_enabled(&self, name: &str, enabled: bool) -> Result<(), StoreError> {
+        let mut state = self.state.lock().expect("store lock");
+        let row = state
+            .executors
+            .get_mut(name)
+            .ok_or_else(|| StoreError::ExecutorNotFound(name.to_string()))?;
+        row.enabled = enabled;
+        row.updated_at = Utc::now();
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn new_task(key: Option<&str>) -> NewTask {
+        NewTask {
+            id: Uuid::new_v4(),
+            goal: "add tests".into(),
+            workspace: "/tmp/ws".into(),
+            executor: "codex-cli".into(),
+            model: None,
+            source: "hub".into(),
+            payload: json!({"timeout_seconds": 60}),
+            idempotency_key: key.map(str::to_string),
+        }
+    }
+
+    #[tokio::test]
+    async fn idempotency_key_returns_existing_task_id() {
+        let store = InMemoryStore::new();
+        let first = new_task(Some("k-1"));
+        let a = store.insert_task(&first).await.unwrap();
+        let task_id = match a {
+            SubmitResult::Created(id) => id,
+            _ => panic!("first submit must create"),
+        };
+        let mut second = new_task(Some("k-1"));
+        second.id = Uuid::new_v4(); // 不同 UUID、同 key
+        let b = store.insert_task(&second).await.unwrap();
+        assert_eq!(b, SubmitResult::Existing(task_id));
+    }
+
+    #[tokio::test]
+    async fn null_idempotency_key_never_dedupes() {
+        let store = InMemoryStore::new();
+        let a = store.insert_task(&new_task(None)).await.unwrap();
+        let b = store.insert_task(&new_task(None)).await.unwrap();
+        match (a, b) {
+            (SubmitResult::Created(x), SubmitResult::Created(y)) => assert_ne!(x, y),
+            _ => panic!("keyless submits both create"),
+        }
+    }
+
+    #[tokio::test]
+    async fn status_machine_rejects_illegal_transitions() {
+        let store = InMemoryStore::new();
+        let task = new_task(Some("k-2"));
+        let id = match store.insert_task(&task).await.unwrap() {
+            SubmitResult::Created(id) => id,
+            _ => unreachable!(),
+        };
+        // queued → succeeded 非法（缺 running）
+        assert!(matches!(
+            store
+                .set_task_status(id, TaskStatus::Succeeded, None, None)
+                .await,
+            Err(StoreError::IllegalTransition { .. })
+        ));
+        store
+            .set_task_status(id, TaskStatus::Running, None, None)
+            .await
+            .unwrap();
+        store
+            .set_task_status(
+                id,
+                TaskStatus::Succeeded,
+                Some(json!({"exit_code": 0})),
+                None,
+            )
+            .await
+            .unwrap();
+        let row = store.get_task(id).await.unwrap().unwrap();
+        assert_eq!(row.status, TaskStatus::Succeeded);
+        assert!(row.finished_at.is_some());
+        assert_eq!(row.attempts, 1);
+        // 终态不可复活
+        assert!(
+            store
+                .set_task_status(id, TaskStatus::Running, None, None)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn events_use_seq_cursor() {
+        let store = InMemoryStore::new();
+        let task = new_task(Some("k-3"));
+        let id = task.id;
+        store.insert_task(&task).await.unwrap();
+        for seq in 1..=5 {
+            store
+                .append_event(id, seq, "progress", json!({"n": seq}))
+                .await
+                .unwrap();
+        }
+        // 重复 seq 被忽略（ON CONFLICT DO NOTHING 语义）
+        store
+            .append_event(id, 3, "progress", json!({"dup": true}))
+            .await
+            .unwrap();
+        let page = store.events_after(id, 2, 2).await.unwrap();
+        assert_eq!(page.len(), 2);
+        assert_eq!(page[0].seq, 3);
+        assert_eq!(page[1].seq, 4);
+        assert_eq!(store.last_event_seq(id).await.unwrap(), 5);
+    }
+
+    #[test]
+    fn status_round_trips_snake_case() {
+        for status in [
+            TaskStatus::Queued,
+            TaskStatus::Running,
+            TaskStatus::Verifying,
+            TaskStatus::Succeeded,
+            TaskStatus::Failed,
+            TaskStatus::Cancelled,
+        ] {
+            assert_eq!(TaskStatus::parse(status.as_str()), Some(status));
+        }
+        assert_eq!(
+            serde_json::to_string(&TaskStatus::Queued).unwrap(),
+            "\"queued\""
+        );
+        assert_eq!(TaskStatus::parse("zombie"), None);
+    }
+
+    // 真实库路径需要一次性可丢弃的 PostgreSQL；与 yq-master 现有做法对齐
+    // （tests/provider_failover_db.rs），CI 默认跳过。
+    #[tokio::test]
+    #[ignore = "requires YQ_TEST_DATABASE_URL pointing at a disposable PostgreSQL database"]
+    async fn pg_store_matches_semantics() {
+        let url = std::env::var("YQ_TEST_DATABASE_URL").expect("set YQ_TEST_DATABASE_URL");
+        let pool = connect(&url).await.unwrap();
+        yq_db::run_migrations(&pool).await.unwrap();
+        let store = PgStore::new(pool);
+        let task = new_task(Some("pg-k-1"));
+        let id = match store.insert_task(&task).await.unwrap() {
+            SubmitResult::Created(id) => id,
+            _ => panic!("fresh key must create"),
+        };
+        let mut dup = new_task(Some("pg-k-1"));
+        dup.id = Uuid::new_v4();
+        assert_eq!(
+            store.insert_task(&dup).await.unwrap(),
+            SubmitResult::Existing(id)
+        );
+        store
+            .set_task_status(id, TaskStatus::Running, None, None)
+            .await
+            .unwrap();
+        store
+            .append_event(id, 1, "progress", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(store.last_event_seq(id).await.unwrap(), 1);
+        let row = store.get_task(id).await.unwrap().unwrap();
+        assert_eq!(row.status, TaskStatus::Running);
+    }
+}

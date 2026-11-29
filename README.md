@@ -1,57 +1,131 @@
 # YunqiAgent
 
-YunqiAgent is an open-source, self-hosted coding agent with a Rust execution core and a customizable Windows desktop client. It connects to an agent host over SSH, streams model output, runs tools, and keeps task-relevant memory between turns.
+YunqiAgent is a Rust-based, self-hosted personal AI agent runtime. It provides a distributed Master/Worker execution layer, long-term memory, an event-driven cognitive loop, and optional dispatch to external coding agents such as Codex and Claude Code.
 
-云栖 Agent 是一个可自托管的开源编程 Agent，包含 Rust 执行核心与可定制的 Windows 桌面客户端。客户端通过 SSH 连接 Agent 主机，支持流式对话、工具执行和任务相关记忆。
+云栖 Agent 是一个用 Rust 编写、可自托管的个人 AI Agent 运行时。它面向长期陪伴，而不是一次性聊天窗口：在授权范围内执行任务、积累记忆，并把复杂的专业工作交给合适的外部 Agent。
 
-## Features
+## 当前状态
 
-- Rust agent loop with read, write, edit, shell, memory, and task tools.
-- SSH and NDJSON desktop bridge; output streams into the client while tools run.
-- Memory search with freshness and importance ranking, plus bounded context injection.
-- Declarative JSON UI plugins. Plugins can add, move, update, hide, or remove supported interface components without running arbitrary JavaScript.
-- Windows desktop security using Electron sandboxing, context isolation, host-key checks, and Windows DPAPI-backed credential storage.
-- OpenAI-compatible model gateways. Configure the model endpoint on the agent host; the client can select a model per connection.
+这是 YunqiAgent 2.0 第三阶段的源码。已经落地的能力包括：
 
-## Requirements
+- Rust Master / Worker 分布式执行，以及持久化任务、取消、本机断线恢复和独立结果核验
+- 世界模型与目标引擎
+- 长期记忆、会话隔离、记忆更正和修订历史
+- 持久化认知事件与原生 Tool Calling
+- 基础预算管理、权限控制和事件筛选
+- 工作区回归测试 873 项通过（24 项默认跳过），另有 21 项 PostgreSQL 集成测试通过
 
-- Rust 1.85 or newer for the agent core.
-- Node.js 22.12 or newer on Windows x64 or Linux x64 for the desktop client.
-- PostgreSQL with pgvector for persistent memory and conversation storage.
-- An SSH account on the agent host and a model endpoint supported by the gateway.
+它还不是可以长期无人值守的正式版。跨物理机器与物理断网后的恢复、真实消息送达、以及 6 小时与 24 小时耐久测试尚未完成；执行器目前仍由操作者选择；向量召回还没有质量对照。不要把「测试通过」理解成「已经可以长期挂机」。
 
-## Build the agent
+更细的验收记录见 [`docs/stage3-acceptance.md`](docs/stage3-acceptance.md)，升级与切版约束见 [`docs/upgrade-ledger.md`](docs/upgrade-ledger.md)。
 
-```sh
-cd server/core
+## 设计原则
+
+- 模型负责认知与语义判断，Rust 程序负责执行、权限、预算和安全边界
+- 原生 Tool Calling 优先；默认事件驱动，没有值得处理的事情就保持安静
+- 短核心提示词，固定 KV-cache 前缀，按需加载上下文
+- 不绑定特定模型厂商，优先使用免费或低成本模型，复杂任务再升级
+- 不写入虚构记忆，不在未授权时扩大权限
+- 重大能力以真实环境验收为准
+
+## 架构
+
+```
+yunqiagent/
+├── crates/
+│   ├── yq-core          # 工具、KV-cache 前缀、备份队列
+│   ├── yq-master        # 分布式 Master、租约、任务状态
+│   ├── yq-worker        # Worker 执行与进程树隔离
+│   ├── yq-distributed   # 分布式协议与任务模型
+│   ├── yq-life          # Life Loop / 认知循环
+│   ├── yq-memory        # 长期记忆与检索
+│   ├── yq-hub           # 本机 Agent Hub（默认关闭）
+│   ├── yq-llm           # OpenAI 兼容模型层
+│   ├── yq-usage         # 用量统计
+│   ├── yq-db            # PostgreSQL / 迁移
+│   ├── yq-cli           # 主命令行
+│   ├── yq-tui           # 全屏 TUI
+│   ├── yq-heartbeat     # 非阻塞心跳
+│   ├── yq-onebot        # OneBot11
+│   ├── yq-qq            # QQ 业务层
+│   ├── yq-qqofficial    # QQ 开放平台官方机器人
+│   └── yq-plugin        # 插件宿主（尚未被其他 crate 依赖）
+├── docs/                # 升级台账与第三阶段验收
+├── docker-compose.yml   # PostgreSQL 16 + pgvector
+└── systemd/             # 服务单元
+```
+
+当前需要知道的边界：
+
+- 本机 Hub 适配器目前有 `codex-cli`、`opencode`、`deepseek-harness`。`claude-code` 与 `hermes` 可被 PATH 探测，但还没有专用本机适配器；自动路由会排除它们，显式指定也会失败，不会静默回退到 Codex。
+- `yq-plugin` 已在仓库中，默认走 stdio JSON-RPC，WASM 需打开 feature；其他 crate 尚未依赖它。
+- MCP 客户端仍在规格中，还不是 workspace 成员。
+
+## 环境要求
+
+- Rust 1.85 或更新（edition 2024）
+- PostgreSQL 16 + pgvector（推荐 `pgvector/pgvector:pg16`）
+- 一个 OpenAI 兼容的模型网关
+
+配置和密钥放在 `~/.yunqiagent/config.toml`（权限 600），不要放进仓库。
+
+## 快速开始
+
+```bash
+docker compose up -d
+cargo build -p yq-cli --bin yunqiagent
+
+yunqiagent config --init    # 生成配置模板
+yunqiagent config           # 查看当前配置（密钥会遮蔽）
+# 编辑 ~/.yunqiagent/config.toml，填入 [llm].api_key
+
+yunqiagent migrate          # 数据库迁移
+yunqiagent repl             # 交互式对话
+yunqiagent tui              # 全屏 TUI
+```
+
+常用命令：
+
+```bash
+yunqiagent master --bind <addr>          # 启动分布式 Master
+yunqiagent provision-worker --name <n>   # 为 Worker 签发凭据
+yunqiagent workers                       # 查看已注册 Worker
+yunqiagent enqueue-task --goal "..." --workspace <ws>
+yunqiagent reconcile-task <id> --confirmed-safe-to-replay
+yunqiagent state                         # 世界事实与目标
+yunqiagent mem list
+yunqiagent hub scan
+yunqiagent life
+yunqiagent usage
+yunqiagent serve                         # OneBot11
+yunqiagent serve-official                # QQ 官方机器人
+yunqiagent desktop-stdio                 # 桌面客户端桥接
+```
+
+调试 KV-cache 前缀：
+
+```bash
+yunqiagent --debug-cache-prefix repl
+```
+
+## 测试
+
+```bash
 cargo test --workspace
-cargo build --release -p yq-cli --bin yunqiagent
 ```
 
-The desktop bridge command is `yunqiagent desktop-stdio`. Configure the database and model endpoint in the agent host's `~/.yunqiagent/config.toml` or through the documented environment variables. Keep credentials and host-specific configuration outside this repository.
+默认工作区回归覆盖核心逻辑。需要 PostgreSQL 的集成测试按 [`docs/stage3-acceptance.md`](docs/stage3-acceptance.md) 中的说明单独运行。
 
-## Build the Windows client
+## 文档
 
-```powershell
-npm ci
-npm run build
-npm test
-npm run dist
-npm run dist:linux
-```
+- [`docs/stage3-acceptance.md`](docs/stage3-acceptance.md) — 第三阶段验收记录
+- [`docs/upgrade-ledger.md`](docs/upgrade-ledger.md) — 升级台账与切版约束
+- [`SPEC.md`](SPEC.md) — 较早的设计规格，如与 `docs/` 或源码冲突，以验收记录和源码为准
 
-Windows builds a portable executable; Linux builds an AppImage. In **Settings**, enter the SSH host, port, username, agent binary path, and the host's SHA256 fingerprint. Leave the model field empty to use the agent host's default model. The first connection requires the SSH password; Windows stores it through Electron `safeStorage`.
+## 历史版本
 
-For development, use `npm start`; `npm run dev` starts a browser preview that does not have desktop IPC or SSH access. `npm run test:desktop` runs the desktop UI checks. Live model tests are opt-in and require `YUNQI_TEST_PASSWORD` in the environment.
+2026-11-07 公开发布的 v0.2.18 树（含 Electron 桌面客户端和更早的 Agent 核心）保留在 [`archive/v0.2.18-desktop`](https://github.com/abc123669/yunqiagent/tree/archive/v0.2.18-desktop) 分支。当前 `main` 是 2.0 第三阶段源码。
 
-## UI plugins
+## 许可
 
-Plugins are JSON manifests. The examples in `examples/` show how to add shortcuts and change supported components. The editor validates operations, rolls back a failed plugin, and keeps a recovery action available if a layout becomes unusable. Plugins cannot inject scripts or arbitrary HTML.
-
-## Security
-
-The desktop client verifies the SSH host key before connecting. Credentials are stored using Electron `safeStorage`, backed by Windows DPAPI. The renderer has no Node.js access. Configure only trusted SSH hosts and model gateways, and do not commit API keys, passwords, private keys, local workspace data, or server configuration.
-
-## License
-
-Licensed under either the Apache License, Version 2.0 or the MIT license, at your option. See [LICENSE-APACHE](LICENSE-APACHE) and [LICENSE-MIT](LICENSE-MIT).
+采用 [Apache License 2.0](LICENSE-APACHE) 或 [MIT](LICENSE-MIT) 双许可，由使用者任选其一。

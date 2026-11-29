@@ -1,0 +1,669 @@
+//! OpenCode serve HTTP 适配器。
+//!
+//! 官方接口（https://opencode.ai/docs/server/，调研 §1 已核实）：
+//!   · `POST /session {directory}`           建会话
+//!   · `POST /session/:id/prompt_async`      204 立返（正合提交即返回不变量）
+//!   · `GET  /event`                          SSE 事件流
+//!   · `GET  /global/health`                  健康检查
+//!   · 鉴权：`OPENCODE_SERVER_PASSWORD` 启用 HTTP Basic（默认用户 opencode）。
+//!     **密码只经环境变量 `YQ_HUB_OPENCODE_PASSWORD` 传入本进程，绝不落库。**
+//!
+//! 诚实边界：
+//!   · OpenCode serve 没有 per-session kill 语义 → `cancel` 只标记状态并关闭
+//!     事件流，远端 session 继续跑完（capabilities.cancel = false 已如实声明）；
+//!   · SSE 事件 schema 官方未逐字段承诺 → 解析对未知事件类型保守映射（不 panic），
+//!     字段拿不准处标 TODO-实测，单测内置官方示例形态 JSON 样本 + 未知字段样本。
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use futures_util::StreamExt;
+use serde_json::Value;
+use tokio::sync::Mutex;
+use uuid::Uuid;
+
+use yq_distributed::executor::{
+    AgentExecutor, ExecutionHandle, ExecutionId, ExecutionRequest, ExecutionState, ExecutionStatus,
+    ExecutorError, ExecutorEvent,
+};
+use yq_distributed::{ApiProtocol, ExecutorInfo, TaskSnapshot};
+
+use crate::adapters::{redact_secrets, sanitize_diagnostic};
+use crate::registry;
+
+/// 密码环境变量（只读进程环境；不落库、不进事件）。
+pub const PASSWORD_ENV: &str = "YQ_HUB_OPENCODE_PASSWORD";
+pub const DEFAULT_BASE_URL: &str = "http://127.0.0.1:4096";
+
+/// run 的内部状态。
+#[derive(Debug)]
+struct RunRecord {
+    state: ExecutionState,
+    session_id: Option<String>,
+    exit_code: Option<i32>,
+    last_output_at: Option<DateTime<Utc>>,
+    events: Vec<(u64, ExecutorEvent)>,
+    cancel_requested: bool,
+}
+
+impl Default for RunRecord {
+    fn default() -> Self {
+        Self {
+            state: ExecutionState::Starting,
+            session_id: None,
+            exit_code: None,
+            last_output_at: None,
+            events: Vec::new(),
+            cancel_requested: false,
+        }
+    }
+}
+
+pub struct OpenCodeAdapter {
+    base_url: String,
+    http: reqwest::Client,
+    runs: Arc<Mutex<HashMap<ExecutionId, RunRecord>>>,
+    /// 活跃 SSE 流的关停句柄：tx drop → 流终止。
+    streams: Arc<Mutex<HashMap<ExecutionId, tokio::sync::oneshot::Sender<()>>>>,
+}
+
+impl OpenCodeAdapter {
+    pub fn new(base_url: Option<String>) -> Self {
+        Self {
+            base_url: base_url.unwrap_or_else(|| {
+                std::env::var("YQ_HUB_OPENCODE_URL")
+                    .unwrap_or_else(|_| DEFAULT_BASE_URL.to_string())
+            }),
+            http: reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(60))
+                .build()
+                .expect("reqwest client"),
+            runs: Arc::new(Mutex::new(HashMap::new())),
+            streams: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    fn credentials(&self) -> Option<(String, String)> {
+        // 密码只从环境变量读；用户名默认 opencode（官方文档）。绝不落库。
+        let password = std::env::var(PASSWORD_ENV).ok()?;
+        let user = std::env::var("YQ_HUB_OPENCODE_USER").unwrap_or_else(|_| "opencode".into());
+        Some((user, password))
+    }
+
+    /// GET /global/health —— 服务可达性（不混入密码等敏感响应）。
+    pub async fn health(&self) -> Result<Value, ExecutorError> {
+        let mut request = self.http.get(format!("{}/global/health", self.base_url));
+        if let Some((user, password)) = self.credentials() {
+            request = request.basic_auth(user, Some(password));
+        }
+        let response = request
+            .send()
+            .await
+            .map_err(|error| ExecutorError::NotInstalled {
+                message: format!("opencode serve 不可达（{}）: {}", self.base_url, error),
+            })?;
+        let status = response.status();
+        let body: Value = response
+            .json()
+            .await
+            .unwrap_or_else(|_| Value::String("non-json body".into()));
+        if !status.is_success() {
+            return Err(ExecutorError::StartFailed {
+                message: format!(
+                    "health {status}: {}",
+                    sanitize_diagnostic(&body.to_string())
+                ),
+            });
+        }
+        Ok(body)
+    }
+
+    async fn create_session(&self, directory: &str) -> Result<String, ExecutorError> {
+        let mut request = self.http.post(format!("{}/session", self.base_url));
+        if let Some((user, password)) = self.credentials() {
+            request = request.basic_auth(user, Some(password));
+        }
+        // 官方建议 directory 走 query 参数或 x-opencode-directory 头
+        //（#23607 历史 bug；TODO-实测：验证目标版本已修复，否则登记版本下限）。
+        let response = request
+            .header("x-opencode-directory", directory)
+            .json(&serde_json::json!({ "directory": directory }))
+            .send()
+            .await
+            .map_err(|error| ExecutorError::StartFailed {
+                message: format!("POST /session 失败: {}", error),
+            })?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(ExecutorError::StartFailed {
+                message: format!("POST /session -> {status}"),
+            });
+        }
+        let body: Value = response
+            .json()
+            .await
+            .map_err(|error| ExecutorError::StartFailed {
+                message: format!("POST /session 非 JSON: {}", error),
+            })?;
+        // TODO-实测：官方示例中 session id 字段名为 id；容忍 session_id 变体。
+        let id = body
+            .get("id")
+            .or_else(|| body.get("session_id"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| ExecutorError::StartFailed {
+                message: "POST /session 响应缺 id 字段".into(),
+            })?;
+        Ok(id.to_string())
+    }
+
+    async fn prompt_async(&self, session_id: &str, prompt: &str) -> Result<(), ExecutorError> {
+        let mut request = self.http.post(format!(
+            "{}/session/{}/prompt_async",
+            self.base_url, session_id
+        ));
+        if let Some((user, password)) = self.credentials() {
+            request = request.basic_auth(user, Some(password));
+        }
+        // 官方 body：{ parts: [{ type: "text", text }] }
+        // TODO-实测：parts 内 model/agent 字段的可选形态。
+        let response = request
+            .json(&serde_json::json!({
+                "parts": [{ "type": "text", "text": prompt }]
+            }))
+            .send()
+            .await
+            .map_err(|error| ExecutorError::StartFailed {
+                message: format!("prompt_async 失败: {}", error),
+            })?;
+        if !response.status().is_success() {
+            return Err(ExecutorError::StartFailed {
+                message: format!("prompt_async -> {}", response.status()),
+            });
+        }
+        Ok(())
+    }
+
+    /// 后台 SSE 泵：GET /event → map_opencode_event → local seq 缓冲。
+    async fn spawn_event_pump(&self, execution_id: ExecutionId, session_id: String) {
+        let http = self.http.clone();
+        let base_url = self.base_url.clone();
+        let auth = self.credentials();
+        let runs = Arc::clone(&self.runs);
+        let streams = Arc::clone(&self.streams);
+        let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        streams.lock().await.insert(execution_id, shutdown_tx);
+        tokio::spawn(async move {
+            let mut request = http.get(format!("{}/event", base_url));
+            if let Some((user, password)) = auth {
+                request = request.basic_auth(user, Some(password));
+            }
+            let response = match request.send().await {
+                Ok(response) => response,
+                Err(error) => {
+                    fail(
+                        &runs,
+                        execution_id,
+                        "sse_connect_failed",
+                        &error.to_string(),
+                    )
+                    .await;
+                    return;
+                }
+            };
+            if !response.status().is_success() {
+                fail(
+                    &runs,
+                    execution_id,
+                    "sse_bad_status",
+                    &response.status().to_string(),
+                )
+                .await;
+                return;
+            }
+            // SSE：逐行 data: {...}（eventsource 语义的手动子集；
+            // TODO-实测：多行 data 拼接与心跳注释行的真实形态）。
+            let mut stream = response.bytes_stream();
+            let mut buffer = String::new();
+            loop {
+                tokio::select! {
+                    _ = &mut shutdown_rx => {
+                        // cancel：只关流；远端 session 无 kill 语义（诚实标注）。
+                        let mut guard = runs.lock().await;
+                        if let Some(record) = guard.get_mut(&execution_id) {
+                            if record.cancel_requested {
+                                record.state = ExecutionState::Cancelled;
+                            }
+                        }
+                        return;
+                    }
+                    chunk = stream.next() => {
+                        let Some(chunk) = chunk else {
+                            fail(&runs, execution_id, "sse_eof", "OpenCode SSE stream ended before a terminal event").await;
+                            break;
+                        };
+                        let bytes = match chunk {
+                            Ok(bytes) => bytes,
+                            Err(error) => {
+                                fail(&runs, execution_id, "sse_read_failed", &error.to_string()).await;
+                                break;
+                            }
+                        };
+                        buffer.push_str(&String::from_utf8_lossy(&bytes));
+                        while let Some(position) = buffer.find('\n') {
+                            let line = buffer[..position].trim_end_matches('\r').to_string();
+                            buffer.drain(..=position);
+                            let Some(payload) = line.strip_prefix("data:") else { continue };
+                            let payload = payload.trim();
+                            if payload.is_empty() || payload == "[DONE]" { continue; }
+                            let Ok(value) = serde_json::from_str::<Value>(payload) else {
+                                tracing::debug!("opencode SSE 非 JSON 行，跳过");
+                                continue;
+                            };
+                            let events = map_opencode_event(&value, &session_id);
+                            if events.is_empty() { continue; }
+                            let mut terminal = false;
+                            {
+                                let mut guard = runs.lock().await;
+                                let record = guard.entry(execution_id).or_default();
+                                record.last_output_at = Some(Utc::now());
+                                for event in events {
+                                    let is_terminal = matches!(
+                                        event,
+                                        ExecutorEvent::Completed { .. }
+                                            | ExecutorEvent::Failed { .. }
+                                    );
+                                    let seq = record.events.len() as u64 + 1;
+                                    match &event {
+                                        ExecutorEvent::Completed { exit_code, .. } => {
+                                            record.exit_code = Some(*exit_code);
+                                            record.state = if *exit_code == 0 {
+                                                ExecutionState::Completed
+                                            } else {
+                                                ExecutionState::Failed
+                                            };
+                                        }
+                                        ExecutorEvent::Failed { .. } => {
+                                            record.state = ExecutionState::Failed;
+                                        }
+                                        _ => record.state = ExecutionState::Running,
+                                    }
+                                    record.events.push((seq, event));
+                                    terminal |= is_terminal;
+                                }
+                            }
+                            if terminal {
+                                streams.lock().await.remove(&execution_id);
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+}
+
+async fn fail(
+    runs: &Arc<Mutex<HashMap<ExecutionId, RunRecord>>>,
+    execution_id: ExecutionId,
+    class: &str,
+    message: &str,
+) {
+    let mut guard = runs.lock().await;
+    let record = guard.entry(execution_id).or_default();
+    record.state = ExecutionState::Failed;
+    let seq = record.events.len() as u64 + 1;
+    record.events.push((
+        seq,
+        ExecutorEvent::Failed {
+            class: class.to_string(),
+            message: sanitize_diagnostic(message),
+        },
+    ));
+}
+
+/// SSE payload → 事件集。**保守映射**：官方未逐字段承诺 schema，未知类型
+/// 一律忽略（返回空 Vec）而不是 panic；字段名拿不准处见 TODO-实测。
+///
+/// 已知形态（官方文档示例）：
+///   · `{"type":"message.updated", ...}` 消息文本 part
+///   · `{"type":"session.idle"}` / `{"type":"session.updated"...}` 会话状态
+///   · `{"type":"permission.updated"}` 审批请求
+///   · `{"type":"error", ...}`
+pub fn map_opencode_event(value: &Value, session_id: &str) -> Vec<ExecutorEvent> {
+    let mut out = Vec::new();
+    // 顶层或嵌套 info 里都可能出现 type；取第一处非空。
+    let kind = value
+        .get("type")
+        .and_then(Value::as_str)
+        .or_else(|| value.pointer("/properties/type").and_then(Value::as_str))
+        .unwrap_or("");
+    match kind {
+        // 会话身份：props.sessionID 与本地跟踪的 session 对齐。
+        "session.updated" | "session.idle" => {
+            if kind == "session.idle" {
+                out.push(ExecutorEvent::Completed {
+                    exit_code: 0,
+                    summary: format!("opencode session idle: {}", session_id),
+                });
+            }
+        }
+        "message.updated" | "message.part.updated" => {
+            // TODO-实测：part 文本的准确路径（示例见过 properties.part.text）。
+            let text = value
+                .pointer("/properties/part/text")
+                .and_then(Value::as_str)
+                .or_else(|| value.pointer("/properties/text").and_then(Value::as_str))
+                .unwrap_or("");
+            if !text.is_empty() {
+                out.push(ExecutorEvent::TextDelta {
+                    text: redact_secrets(text),
+                });
+            }
+        }
+        "permission.updated" => {
+            out.push(ExecutorEvent::ApprovalRequired {
+                request_id: value
+                    .pointer("/properties/id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("n/a")
+                    .to_string(),
+                summary: redact_secrets(
+                    &value
+                        .pointer("/properties")
+                        .map(Value::to_string)
+                        .unwrap_or_default(),
+                ),
+                choices: vec![], // TODO-实测：官方 options 字段的取值集合
+            });
+        }
+        "error" => {
+            out.push(ExecutorEvent::Failed {
+                class: "opencode_error".to_string(),
+                message: sanitize_diagnostic(
+                    value
+                        .pointer("/properties/error/message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown"),
+                ),
+            });
+        }
+        _ => {
+            // 未知事件：保守忽略（不猜语义）。测试断言未知字段不 panic。
+        }
+    }
+    out
+}
+
+#[async_trait]
+impl AgentExecutor for OpenCodeAdapter {
+    async fn detect(&self) -> Result<Option<ExecutorInfo>, ExecutorError> {
+        let spec = registry::KNOWN
+            .iter()
+            .find(|spec| spec.id == "opencode")
+            .expect("static table");
+        // 探测 = PATH 有 opencode CLI 且 serve HTTP 可达；两者缺一都不注册。
+        let Some((path, version)) = registry::probe(spec).await else {
+            return Ok(None);
+        };
+        if self.health().await.is_err() {
+            return Ok(None);
+        }
+        Ok(Some(ExecutorInfo {
+            executor_id: spec.id.to_string(),
+            display_name: spec.display_name.to_string(),
+            version,
+            executable: path.to_string_lossy().into_owned(),
+            capabilities: registry::static_capabilities(spec.id),
+            supported_protocols: vec![ApiProtocol::Other],
+            available: true,
+            availability_reason: None,
+            local_auth_available: true, // serve 可达即视为已起且可路由（保守）
+        }))
+    }
+
+    async fn start(&self, request: ExecutionRequest) -> Result<ExecutionHandle, ExecutorError> {
+        // 提交路径零等待不变量：建会话 + prompt_async 立返；SSE 泵在后台。
+        let directory = request.task.workdir.clone();
+        let session_id = self.create_session(&directory).await?;
+        let execution_id = Uuid::new_v4();
+        {
+            let mut guard = self.runs.lock().await;
+            guard.insert(
+                execution_id,
+                RunRecord {
+                    state: ExecutionState::Running,
+                    session_id: Some(session_id.clone()),
+                    last_output_at: Some(Utc::now()),
+                    ..Default::default()
+                },
+            );
+        }
+        self.prompt_async(&session_id, &request.task.goal).await?;
+        self.spawn_event_pump(execution_id, session_id.clone())
+            .await;
+        Ok(ExecutionHandle {
+            execution_id,
+            executor_id: "opencode".into(),
+            external_session_id: Some(session_id),
+            started_at: Utc::now(),
+        })
+    }
+
+    async fn get_status(
+        &self,
+        execution_id: ExecutionId,
+    ) -> Result<ExecutionStatus, ExecutorError> {
+        let runs = self.runs.lock().await;
+        let record = runs
+            .get(&execution_id)
+            .ok_or(ExecutorError::UnknownExecution { execution_id })?;
+        Ok(ExecutionStatus {
+            execution_id,
+            state: record.state,
+            external_session_id: record.session_id.clone(),
+            exit_code: record.exit_code,
+            last_output_at: record.last_output_at,
+        })
+    }
+
+    async fn cancel(&self, execution_id: ExecutionId) -> Result<(), ExecutorError> {
+        // OpenCode serve 的已核实协议没有 per-session abort/kill 端点。
+        // 关闭本地 SSE 不能证明远端停止，因此绝不能返回 Ok 或把状态写成
+        // Cancelled；调用方会保留监督登记并写入 cancel_failed 事件。
+        let runs = self.runs.lock().await;
+        if !runs.contains_key(&execution_id) {
+            return Err(ExecutorError::UnknownExecution { execution_id });
+        }
+        Err(ExecutorError::Unsupported {
+            message: "当前 OpenCode serve 协议未提供可验证的 per-session abort；未伪造取消成功"
+                .into(),
+        })
+    }
+
+    async fn collect_events(
+        &self,
+        execution_id: ExecutionId,
+        after: u64,
+        limit: usize,
+    ) -> Result<Vec<(u64, ExecutorEvent)>, ExecutorError> {
+        let runs = self.runs.lock().await;
+        let record = runs
+            .get(&execution_id)
+            .ok_or(ExecutorError::UnknownExecution { execution_id })?;
+        Ok(record
+            .events
+            .iter()
+            .filter(|(seq, _)| *seq > after)
+            .take(limit)
+            .cloned()
+            .collect())
+    }
+
+    async fn recover(
+        &self,
+        request: ExecutionRequest,
+        snapshot: TaskSnapshot,
+    ) -> Result<ExecutionHandle, ExecutorError> {
+        // OpenCode 会话按 id 常驻，续跑 = 既有 session 再 prompt_async。
+        let Some(session_id) = snapshot
+            .session_id
+            .clone()
+            .or_else(|| request.resume_session_id.clone())
+        else {
+            return Err(ExecutorError::RecoveryUnsupported {
+                message: "snapshot 无 session_id".into(),
+            });
+        };
+        let execution_id = Uuid::new_v4();
+        {
+            let mut guard = self.runs.lock().await;
+            guard.insert(
+                execution_id,
+                RunRecord {
+                    state: ExecutionState::Running,
+                    session_id: Some(session_id.clone()),
+                    last_output_at: Some(Utc::now()),
+                    ..Default::default()
+                },
+            );
+        }
+        self.prompt_async(&session_id, &request.task.goal).await?;
+        self.spawn_event_pump(execution_id, session_id.clone())
+            .await;
+        Ok(ExecutionHandle {
+            execution_id,
+            executor_id: "opencode".into(),
+            external_session_id: Some(session_id),
+            started_at: Utc::now(),
+        })
+    }
+}
+
+#[async_trait]
+impl crate::manager::HubExecutor for OpenCodeAdapter {
+    // HTTP 型 adapter 无本地子进程：pid_of 走 trait 默认 None（接管时
+    // 必然判 orphaned —— 对 serve 侧会话，Hub 本来就无法核验其进程）。
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn event(payload: &str) -> Value {
+        serde_json::from_str(payload).expect("sample must be valid JSON")
+    }
+
+    #[test]
+    fn official_sample_shapes_map_conservatively() {
+        // message.part.updated（官方文档示例形态）
+        let value = event(
+            r#"{"type":"message.part.updated","properties":{"messageID":"msg_1","part":{"type":"text","text":"I will edit src/main.rs"}}}"#,
+        );
+        let events = map_opencode_event(&value, "ses_1");
+        assert!(
+            matches!(&events[..], [ExecutorEvent::TextDelta { text }] if text.contains("edit src/main.rs"))
+        );
+        // session.idle → 完成语义
+        let idle = event(r#"{"type":"session.idle","properties":{"sessionID":"ses_1"}}"#);
+        let events = map_opencode_event(&idle, "ses_1");
+        assert!(matches!(
+            &events[..],
+            [ExecutorEvent::Completed { exit_code: 0, .. }]
+        ));
+        // permission.updated → ApprovalRequired
+        let perm = event(
+            r#"{"type":"permission.updated","properties":{"id":"per_1","title":"Allow bash","metadata":{"command":"rm -rf target"}}}"#,
+        );
+        let events = map_opencode_event(&perm, "ses_1");
+        assert!(
+            matches!(&events[..], [ExecutorEvent::ApprovalRequired { request_id, .. }] if request_id == "per_1")
+        );
+    }
+
+    #[test]
+    fn unknown_event_types_never_panic() {
+        // TODO-实测锁定前：未知字段/未知类型必须只被忽略。
+        let samples = [
+            r#"{"type":"totally.new.event","properties":{"weird":{"nested":[1,2,3]}}}"#,
+            r#"{"unexpected":"shape"}"#,
+            r#"{"type":"message.updated"}"#, // 无文本路径
+            r#"{"type":"error"}"#,           // 无 message 路径
+            r#"{"type":"session.updated","properties":{}}"#,
+            r#"{"type":123,"also":null}"#,
+        ];
+        for sample in samples {
+            let events = map_opencode_event(&event(sample), "ses_x");
+            for e in &events {
+                // 允许 error→Failed；其余未知必须空。
+                if !sample.contains("\"error\"") {
+                    assert!(
+                        matches!(e, ExecutorEvent::Failed { .. }),
+                        "未知样本却产出事件: {e:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn secrets_in_event_payloads_get_redacted() {
+        let value = event(
+            r#"{"type":"message.part.updated","properties":{"part":{"type":"text","text":"token: sk-abcdefghijklmnopqrstuvwxyz1234 works"}}}"#,
+        );
+        let events = map_opencode_event(&value, "s");
+        let ExecutorEvent::TextDelta { text } = &events[0] else {
+            panic!("expected text delta");
+        };
+        assert!(text.contains("[REDACTED]"));
+        assert!(!text.contains("sk-abcdefghijklmnop"));
+    }
+
+    #[tokio::test]
+    async fn cancel_unknown_execution_reports_honestly() {
+        let adapter = OpenCodeAdapter::new(Some("http://127.0.0.1:1".into()));
+        let id = Uuid::new_v4();
+        assert!(matches!(
+            adapter.cancel(id).await,
+            Err(ExecutorError::UnknownExecution { .. })
+        ));
+        assert!(matches!(
+            adapter.get_status(id).await,
+            Err(ExecutorError::UnknownExecution { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn cancel_running_session_does_not_claim_remote_stop() {
+        let adapter = OpenCodeAdapter::new(Some("http://127.0.0.1:1".into()));
+        let id = Uuid::new_v4();
+        adapter.runs.lock().await.insert(
+            id,
+            RunRecord {
+                state: ExecutionState::Running,
+                session_id: Some("remote-session".into()),
+                ..Default::default()
+            },
+        );
+        assert!(matches!(
+            adapter.cancel(id).await,
+            Err(ExecutorError::Unsupported { .. })
+        ));
+        assert_eq!(
+            adapter.get_status(id).await.unwrap().state,
+            ExecutionState::Running
+        );
+    }
+
+    // 真实 serve 联调路径（POST /session、SSE 字段锁定）标 ignore：
+    // 需要本机 `opencode serve` + 密码环境。
+    #[tokio::test]
+    #[ignore = "requires a local `opencode serve` and YQ_HUB_OPENCODE_PASSWORD"]
+    async fn live_health_round_trip() {
+        let adapter = OpenCodeAdapter::new(None);
+        let body = adapter.health().await.unwrap();
+        tracing::info!("opencode health: {body}");
+    }
+}

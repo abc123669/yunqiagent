@@ -1,0 +1,73 @@
+# ═══════════════════════════════════════════════════════════════
+#  yunqiagent 官方 QQ 机器人服务（QQ 开放平台）
+#
+#  安装：
+#    cargo build --release -p yq-cli
+#    sudo install -m 755 target/release/yunqiagent /usr/local/bin/yunqiagent
+#    sudo cp systemd/yunqiagent-official.service /etc/systemd/system/
+#    sudo systemctl daemon-reload
+#    sudo systemctl enable --now yunqiagent-official
+#
+#  查看日志：
+#    journalctl -u yunqiagent-official -f
+#
+#  凭据：~/.yunqiagent/config.toml 的 [qq_official] 段（600 权限）
+#
+#  ⚠️ 同一 AppID 只能有一个 WebSocket 连接 —— 勿让两个进程抢同一个 bot。
+# ═══════════════════════════════════════════════════════════════
+
+[Unit]
+Description=yunqiagent —— 云栖 AI Agent（QQ 官方机器人）
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=yq
+Group=yq
+WorkingDirectory=/home/yq
+
+# ── 环境 ──
+# 内网网关（192.168.0.99:3020）与官方 API 都要绕开代理直连
+Environment=RUST_LOG=yq_qqofficial=info,yq_cli=info,info
+Environment=NO_PROXY=192.168.0.99,127.0.0.1,localhost
+Environment=no_proxy=192.168.0.99,127.0.0.1,localhost
+
+ExecStart=/usr/local/bin/yunqiagent serve-official
+
+# 崩溃自动重启（配合启动循环守卫：连续重启会被记入 restart_history.txt 并告警）
+Restart=always
+RestartSec=5s
+
+# ── 内存约束（树莓派 4B / 4GB）──
+MemoryHigh=120M
+MemoryMax=180M
+MemoryAccounting=true
+
+# ── 安全加固 ──
+#
+# ⚠️ 注意：**不能**用 ProtectSystem=strict / ProtectHome=read-only。
+# 本服务的核心能力就是「跑 shell 命令 + 读写文件」——
+# 那会让 agent 变成一个只会聊天的废物（实测过：连 ~/x.txt 都写不了）。
+#
+# 因此采取「半开放」策略：
+#   · ProtectSystem=full  → /usr /boot /etc 只读，其余可写（挡住最危险的篡改）
+#   · ProtectHome=no      → 允许操作 home 下的文件（agent 要干活）
+#   · 其余硬化项保持开启（提权、内核、设备、临时目录都很安全）
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=no
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+# 明确声明可写路径（文档化意图，也便于审计）
+ReadWritePaths=/home/yq /mnt/kingston-data
+
+# ── 日志 ──
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

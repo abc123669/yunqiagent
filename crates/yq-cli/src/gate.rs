@@ -1,0 +1,135 @@
+//! 全局消息并发闸门 —— 进程级信号量。
+//!
+//! ## 为什么需要
+//!
+//! serve 路径此前对每条消息 `tokio::spawn` 一个任务处理，**没有并发上限**。
+//! 洪峰时（例如群机器人被大量触发、或多个群同时发消息）会同时拉起
+//! 任意多个 Agent 任务，而每个任务都可能：
+//!
+//! - 跑一整轮 LLM（单轮重试预算最高 120 次，单次 HTTP 超时按配置）
+//! - 调工具、写数据库
+//!
+//! 于是并发任务数**只受 tokio 线程池与系统资源限制**，既可能把内存打爆，
+//! 也会把上游网关打爆。
+//!
+//! ## 关键取舍：`try_acquire` 而**不是**排队
+//!
+//! 用 `acquire().await` 排队看似温和，实则把洪峰**转成内存积压**：
+//! 任务照样全被 spawn 出来、排在信号量上，每个都占着会话的 Agent 实例、
+//! 历史快照和守卫。更糟的是排在后面的 `/stop` 语义会错乱
+//! （用户以为停了，其实还在队列里排着）。
+//!
+//! 所以这里用 `try_acquire` **快速拒绝**：拿不到许可就立刻回一句
+//! 「当前任务过多，请稍后再试」，任务根本不会被 spawn。
+//! 这与本项目「任何旁路都不许阻塞主流程」的纪律一致。
+//!
+//! ## 作用域：**进程级共享**，不是每会话一个
+//!
+//! 闸门的意义在于限制**整个进程**同时在跑多少个重任务。若每会话各有一把
+//! 闸门，总并发仍然是「会话数 × 每会话上限」，等于没限。
+//! 因此用 `OnceLock<Arc<Semaphore>>` 做进程级单例。
+
+use std::sync::{Arc, OnceLock};
+
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+/// 全局并发上限（同时在跑的消息处理任务数）。
+///
+/// 4 是保守值：单轮 LLM 往返 + 工具执行的时间尺度在秒级，
+/// 4 个并发足以让多个群正常对话，同时把内存与上游压力封顶。
+const MAX_CONCURRENT_MESSAGES: usize = 4;
+
+/// 进程级共享的信号量（`OnceLock` 保证全进程只建一次）。
+fn gate() -> &'static Arc<Semaphore> {
+    static GATE: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    GATE.get_or_init(|| Arc::new(Semaphore::new(MAX_CONCURRENT_MESSAGES)))
+}
+
+/// 尝试拿一个全局许可（**不排队**）。
+///
+/// - `Some(permit)`：拿到了许可。permit 必须随整个处理任务存活
+///   （`OwnedSemaphorePermit` move 进 spawn 的闭包），任务结束时自动释放。
+/// - `None`：闸门已满，立刻拒绝。
+pub fn try_acquire_message_permit() -> Option<OwnedSemaphorePermit> {
+    gate().clone().try_acquire_owned().ok()
+}
+
+pub fn foreground_busy() -> bool {
+    gate().available_permits() < MAX_CONCURRENT_MESSAGES
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 测试串行锁。
+    ///
+    /// 闸门是**进程级**单例，而 Rust 的测试默认并行跑 —— 多个测试同时
+    /// 抢同一把信号量会互相干扰（ flaky）。这里用一把测试专用锁把
+    /// 「碰闸门」的测试串起来。
+    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn lock() -> std::sync::MutexGuard<'static, ()> {
+        TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 闸门必须是**进程级**共享的：两次调用拿到的是同一个信号量。
+    #[test]
+    fn gate_is_process_level_singleton() {
+        let _guard = lock();
+        let a = gate();
+        let b = gate();
+        assert!(std::sync::Arc::ptr_eq(a, b), "闸门必须是进程级单例");
+    }
+
+    /// `try_acquire` 必须**快速拒绝**而不是排队：
+    /// 拿满许可后再取，应当立刻拿到 `None`（而不是挂起等待）。
+    #[tokio::test]
+    async fn try_acquire_rejects_instead_of_queueing() {
+        let _guard = lock();
+        // 拿满全部许可
+        let mut permits = Vec::new();
+        for _ in 0..MAX_CONCURRENT_MESSAGES {
+            let permit = try_acquire_message_permit().expect("前 N 次应拿到许可");
+            permits.push(permit);
+        }
+        // 第 N+1 次必须立刻失败（不排队、不等待）
+        let rejected = try_acquire_message_permit();
+        assert!(rejected.is_none(), "闸门满时必须快速拒绝");
+        // 释放一个后又能拿到
+        drop(permits.pop());
+        let again = try_acquire_message_permit();
+        assert!(again.is_some(), "释放后必须能再拿到许可");
+    }
+
+    /// 许可必须随持有者存活 —— 提前 drop 才会释放。
+    ///
+    /// 闸门容量是 N（>1），所以不能只拿 1 个就期望被拒：必须先拿满，
+    /// 确认第 N+1 次拒绝，再 drop 一个验证许可能重新被获取。
+    #[tokio::test]
+    async fn permit_is_released_only_on_drop() {
+        let _guard = lock();
+        let mut permits = Vec::new();
+        for _ in 0..MAX_CONCURRENT_MESSAGES {
+            permits.push(try_acquire_message_permit().expect("前 N 次应拿到许可"));
+        }
+        // 拿满后：其它请求拿不到
+        assert!(try_acquire_message_permit().is_none(), "闸门满时必须拒绝");
+        // drop 掉最后一个许可后必须能再拿到 —— 证明许可是随 drop 释放的
+        drop(permits.pop());
+        assert!(
+            try_acquire_message_permit().is_some(),
+            "drop 后许可应被释放"
+        );
+    }
+
+    /// 闸门容量必须是一个合理的正数（太小会误伤正常运营）。
+    #[test]
+    fn gate_capacity_is_sane() {
+        assert!(MAX_CONCURRENT_MESSAGES >= 1, "闸门不能为 0");
+        assert!(
+            MAX_CONCURRENT_MESSAGES <= 64,
+            "闸门过大失去意义：{MAX_CONCURRENT_MESSAGES}"
+        );
+    }
+}
