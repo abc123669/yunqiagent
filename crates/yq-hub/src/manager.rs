@@ -4,6 +4,14 @@
 //! 一次 INSERT + 一个 `tokio::spawn`，零网络零等待。执行协程：
 //!   queued → running →（事件循环写 hub_task_events，seq 递增）→ 终态。
 //!
+//! HUB-01 第一步把「入队」和「启动」拆开：
+//!   · [`Manager::enqueue_task`] 只插入 `queued`，不启动执行；
+//!   · [`Manager::spawn_queued_consumer`] 是 serve / [`crate::Hub::boot`]
+//!     里的常驻消费者，只领取**还没有** `hub_executions` 行的 queued 任务；
+//!   · `running` / `orphaned` / `recovered_unknown`（以及任何已有执行行的
+//!     任务）一律不自动领取、不自动重放。领取在 `adapter.start` 之前写入
+//!     `starting` 行，崩溃后走接管标 orphaned，而不是再跑一遍。
+//!
 //! 重启接管：Hub 重启后扫 `hub_executions` 中 state ∈ {starting, running}
 //! 的行，按 pid 存活核验（Unix kill(0) / Windows tasklist）；核验失败标
 //! 'orphaned'，**绝不自动重放**（对照审计毒丸教训 —— 已起副作用的任务
@@ -27,8 +35,7 @@ use crate::adapters::dsh::DshHeadlessAdapter;
 use crate::adapters::opencode::OpenCodeAdapter;
 use crate::routing::{NoopClassifier, RouteClassifier, RoutePolicy};
 use crate::store::{
-    EventRow, ExecutionRow, HubStore, NewExecution, NewTask, PgStore, StoreError, SubmitResult,
-    TaskStatus,
+    EventRow, ExecutionRow, HubStore, NewTask, PgStore, StoreError, SubmitResult, TaskStatus,
 };
 
 /// `hub_executions.state` 的字面量集合（TEXT 列不加 CHECK，见 008 注释）。
@@ -310,8 +317,23 @@ impl Manager {
         &self.store
     }
 
+    /// 只把任务插入 `queued`。不领取、不 `tokio::spawn`、不调用适配器。
+    ///
+    /// 这是 `hub submit` 的默认路径。同 idempotency key 命中既有行时返回
+    /// 那个 id，同样不启动。真正的执行只发生在常驻消费者或显式
+    /// [`Self::drive_unstarted_task`]（`--wait` 本机验证）里。
+    pub async fn enqueue_task(&self, request: SubmitRequest) -> Result<Uuid, StoreError> {
+        Ok(match self.insert_submission(&request).await? {
+            SubmitResult::Created(id) | SubmitResult::Existing(id) => id,
+        })
+    }
+
     /// **提交即返回**：INSERT（含幂等回查）+ tokio::spawn 执行协程。
     /// 单测断言该路径 <100ms（零网络零等待的架构不变量）。
+    ///
+    /// 进程内调用方（delegate、Life、既有测试）仍走这里：协程里先
+    /// [`HubStore::claim_unstarted_queued`]，再监督执行。幂等命中不二次启动。
+    /// 一次性 CLI 不要用这个方法；默认提交走 [`Self::enqueue_task`]。
     ///
     /// P2 路由接线：`request.executor` 为空串 / `auto`（见
     /// [`crate::routing::is_auto_selection`]）时，**路由决策在执行协程内做**
@@ -329,12 +351,58 @@ impl Manager {
     /// 显式指定执行器时沿用直发路径（尊重用户；不经读库核验在线性）。
     /// 但如果本机 Hub 没有该执行器的专用 adapter，则显式失败，禁止错跑另一种 agent。
     pub async fn spawn_task(&self, request: SubmitRequest) -> Result<Uuid, StoreError> {
+        match self.insert_submission(&request).await? {
+            SubmitResult::Created(id) => {
+                self.runtime().launch_claim_and_supervise(id);
+                Ok(id)
+            }
+            // 幂等命中：既有任务不再执行，直接返回其 id。
+            SubmitResult::Existing(id) => Ok(id),
+        }
+    }
+
+    /// 本机验证（`hub submit --wait`）：只尝试领取这一条尚未开始的 queued 任务。
+    ///
+    /// 不扫描队列里的其它任务。任务已不是 queued，或已经有执行行
+    /// （running / orphaned / recovered_unknown / starting）时返回 false，
+    /// 不调用适配器。
+    pub async fn drive_unstarted_task(&self, task_id: Uuid) -> Result<bool, StoreError> {
+        self.runtime().drive_unstarted_task(task_id).await
+    }
+
+    /// 扫一遍 `queued`，领取其中还没有执行行的任务。
+    ///
+    /// 已有执行行的任务全部跳过，包括 state 为 `running`、`orphaned`、
+    /// `recovered_unknown` 的行。返回本轮新领取的 task id。
+    pub async fn poll_unstarted_queued(&self) -> Result<Vec<Uuid>, StoreError> {
+        self.runtime().poll_unstarted_queued().await
+    }
+
+    /// serve / [`crate::Hub::boot`] 的常驻消费者。进程活着就一直轮询。
+    ///
+    /// 只调用 [`Self::poll_unstarted_queued`]。接管扫描必须先做完：
+    /// 本方法不会把 running / orphaned / recovered_unknown 拉回 queued。
+    pub fn spawn_queued_consumer(&self) {
+        let runtime = self.runtime();
+        tokio::spawn(async move {
+            tracing::info!(
+                "hub queued consumer started; claiming only queued tasks with no execution row"
+            );
+            loop {
+                if let Err(error) = runtime.poll_unstarted_queued().await {
+                    tracing::warn!("hub queued consumer poll failed: {error}");
+                }
+                tokio::time::sleep(QUEUED_CONSUMER_POLL).await;
+            }
+        });
+    }
+
+    async fn insert_submission(&self, request: &SubmitRequest) -> Result<SubmitResult, StoreError> {
         let task_id = Uuid::new_v4();
         let payload = json!({
             "timeout_seconds": request.timeout_seconds,
             "model": request.model,
         });
-        let auto_route = crate::routing::is_auto_selection(&request.executor);
         let new_task = NewTask {
             id: task_id,
             goal: request.goal.clone(),
@@ -349,115 +417,19 @@ impl Manager {
             payload,
             idempotency_key: request.idempotency_key.clone(),
         };
-        let submission = self.store.insert_task(&new_task).await?;
-        let task_id = match submission {
-            SubmitResult::Created(id) => id,
-            // 幂等命中：既有任务不再执行，直接返回其 id。
-            SubmitResult::Existing(id) => return Ok(id),
-        };
-        let store = Arc::clone(&self.store);
-        let codex = Arc::clone(&self.codex);
-        let opencode = Arc::clone(&self.opencode);
-        let dsh = Arc::clone(&self.dsh);
-        let classifier = Arc::clone(&self.classifier);
-        let policy = self.policy.clone();
-        let active = Arc::clone(&self.active);
-        tokio::spawn(async move {
-            // 协程内完成（自动）路由 → 构造协议请求 → 选 adapter → 监督执行。
-            let mut request = request;
-            if auto_route {
-                let decision = decide_executor(
-                    store.as_ref(),
-                    classifier.as_ref(),
-                    &policy,
-                    &request.goal,
-                    &request.workspace,
-                )
-                .await;
-                match decision {
-                    Ok(RouteDecision::Selected(plan)) => {
-                        let selected = plan.selected.clone();
-                        let data = crate::routing::plan_to_json(&plan);
-                        if let Err(error) = store
-                            .set_task_routing(task_id, &selected, data.clone())
-                            .await
-                        {
-                            tracing::warn!(
-                                "hub task {task_id} 路由回填失败（继续按选中执行）: {error}"
-                            );
-                        }
-                        let seq = store.last_event_seq(task_id).await.unwrap_or(0) + 1;
-                        store.append_event(task_id, seq, "routed", data).await.ok();
-                        request.executor = selected;
-                    }
-                    Ok(RouteDecision::Rejected(rejection)) => {
-                        // 落任务事件 + 终态，绝不静默排队。
-                        let message = rejection.message();
-                        let data = crate::routing::no_executor_to_json(&rejection);
-                        let _ = store
-                            .set_task_routing(task_id, NO_EXECUTOR_MARKER, data.clone())
-                            .await;
-                        let seq = store.last_event_seq(task_id).await.unwrap_or(0) + 1;
-                        store
-                            .append_event(task_id, seq, "no_executor", data)
-                            .await
-                            .ok();
-                        let _ = store
-                            .set_task_status(task_id, TaskStatus::Failed, None, Some(message))
-                            .await;
-                        return;
-                    }
-                    Err(error) => {
-                        // 读库失败：不猜执行器，如实落败。
-                        let message = format!("路由决策失败（读 hub_* 表出错）: {error}");
-                        let seq = store.last_event_seq(task_id).await.unwrap_or(0) + 1;
-                        store
-                            .append_event(
-                                task_id,
-                                seq,
-                                "routing_error",
-                                json!({"error": message.clone()}),
-                            )
-                            .await
-                            .ok();
-                        let _ = store
-                            .set_task_status(task_id, TaskStatus::Failed, None, Some(message))
-                            .await;
-                        return;
-                    }
-                }
-            }
-            let execution_request = request.to_execution_request(task_id);
-            let executor = request.executor.clone();
-            let Some(adapter) = adapter_for(&codex, &opencode, &dsh, &executor) else {
-                // Explicitly naming an executor is not permission to run a
-                // different binary. Claude/Hermes are currently Worker-only
-                // in this crate; never silently fall through to Codex.
-                let message = format!(
-                    "本机 Hub 尚未提供 {executor} 专用适配器；可用执行器：codex-cli、opencode、deepseek-harness"
-                );
-                let seq = store.last_event_seq(task_id).await.unwrap_or(0) + 1;
-                store
-                    .append_event(
-                        task_id,
-                        seq,
-                        "start_failed",
-                        json!({"executor": executor, "error": message.clone()}),
-                    )
-                    .await
-                    .ok();
-                let _ = store
-                    .set_task_status(task_id, TaskStatus::Failed, None, Some(message))
-                    .await;
-                return;
-            };
-            if let Err(error) =
-                run_task(store, adapter, active, task_id, executor, execution_request).await
-            {
-                tracing::warn!("hub task {task_id} 监督协程异常: {error}");
-            }
-        });
-        Ok(task_id)
+        self.store.insert_task(&new_task).await
+    }
+
+    fn runtime(&self) -> HubRuntime {
+        HubRuntime {
+            store: Arc::clone(&self.store),
+            codex: Arc::clone(&self.codex),
+            opencode: Arc::clone(&self.opencode),
+            dsh: Arc::clone(&self.dsh),
+            active: Arc::clone(&self.active),
+            classifier: Arc::clone(&self.classifier),
+            policy: self.policy.clone(),
+        }
     }
 
     fn adapter_for(&self, executor: &str) -> Option<Arc<dyn HubExecutor>> {
@@ -607,6 +579,245 @@ pub fn pg_manager(pool: sqlx::PgPool) -> Manager {
     Manager::new(Arc::new(PgStore::new(pool)))
 }
 
+/// 常驻消费者的轮询间隔。只影响「入队之后多久被 serve 领取」，
+/// 不参与 `--wait` 或 `spawn_task` 的立即领取。
+const QUEUED_CONSUMER_POLL: Duration = Duration::from_millis(200);
+
+/// 监督执行所需的进程内句柄。消费者和 `spawn_task` 共用这一份，
+/// 避免两套启动路径。
+#[derive(Clone)]
+struct HubRuntime {
+    store: Arc<dyn HubStore>,
+    codex: Arc<dyn HubExecutor>,
+    opencode: Arc<dyn HubExecutor>,
+    dsh: Arc<dyn HubExecutor>,
+    active: Arc<Mutex<HashMap<Uuid, ActiveRun>>>,
+    classifier: Arc<dyn RouteClassifier>,
+    policy: RoutePolicy,
+}
+
+impl HubRuntime {
+    fn launch_claim_and_supervise(&self, task_id: Uuid) {
+        let runtime = self.clone();
+        tokio::spawn(async move {
+            let execution_id = Uuid::new_v4();
+            match runtime
+                .store
+                .claim_unstarted_queued(task_id, execution_id)
+                .await
+            {
+                Ok(Some(execution_row_id)) => runtime.launch_supervise(task_id, execution_row_id),
+                Ok(None) => {}
+                Err(error) => tracing::warn!("hub task {task_id} 领取失败: {error}"),
+            }
+        });
+    }
+
+    fn launch_supervise(&self, task_id: Uuid, execution_row_id: Uuid) {
+        let runtime = self.clone();
+        tokio::spawn(async move {
+            if let Err(error) = runtime.supervise(task_id, execution_row_id).await {
+                tracing::warn!("hub task {task_id} 监督协程异常: {error}");
+            }
+        });
+    }
+
+    async fn drive_unstarted_task(&self, task_id: Uuid) -> Result<bool, StoreError> {
+        let execution_id = Uuid::new_v4();
+        match self
+            .store
+            .claim_unstarted_queued(task_id, execution_id)
+            .await?
+        {
+            Some(execution_row_id) => {
+                self.launch_supervise(task_id, execution_row_id);
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    async fn poll_unstarted_queued(&self) -> Result<Vec<Uuid>, StoreError> {
+        let queued = self.store.list_tasks_in_status(TaskStatus::Queued).await?;
+        let mut claimed = Vec::new();
+        for task in queued {
+            if self.drive_unstarted_task(task.id).await? {
+                claimed.push(task.id);
+            }
+        }
+        Ok(claimed)
+    }
+
+    async fn supervise(&self, task_id: Uuid, execution_row_id: Uuid) -> Result<(), StoreError> {
+        let Some(task) = self.store.get_task(task_id).await? else {
+            return Ok(());
+        };
+        if task.status != TaskStatus::Queued {
+            // 领取之后、启动之前被取消或已终态：关掉 starting 行，避免下次
+            // 接管把它当成还在跑。不调用适配器。
+            if task.status.is_terminal() {
+                self.store
+                    .update_execution(
+                        execution_row_id,
+                        states::SETTLED,
+                        None,
+                        None,
+                        None,
+                        Some("task left the queue before the adapter started".into()),
+                        false,
+                    )
+                    .await
+                    .ok();
+            }
+            return Ok(());
+        }
+        let mut request = submit_request_from_task(&task);
+        if crate::routing::is_auto_selection(&request.executor) {
+            match decide_executor(
+                self.store.as_ref(),
+                self.classifier.as_ref(),
+                &self.policy,
+                &request.goal,
+                &request.workspace,
+            )
+            .await
+            {
+                Ok(RouteDecision::Selected(plan)) => {
+                    let selected = plan.selected.clone();
+                    let data = crate::routing::plan_to_json(&plan);
+                    if let Err(error) = self
+                        .store
+                        .set_task_routing(task_id, &selected, data.clone())
+                        .await
+                    {
+                        tracing::warn!(
+                            "hub task {task_id} 路由回填失败（继续按选中执行）: {error}"
+                        );
+                    }
+                    let seq = self.store.last_event_seq(task_id).await.unwrap_or(0) + 1;
+                    self.store
+                        .append_event(task_id, seq, "routed", data)
+                        .await
+                        .ok();
+                    self.store
+                        .set_execution_executor(execution_row_id, &selected)
+                        .await
+                        .ok();
+                    request.executor = selected;
+                }
+                Ok(RouteDecision::Rejected(rejection)) => {
+                    let message = rejection.message();
+                    let data = crate::routing::no_executor_to_json(&rejection);
+                    let _ = self
+                        .store
+                        .set_task_routing(task_id, NO_EXECUTOR_MARKER, data.clone())
+                        .await;
+                    fail_claimed(
+                        &self.store,
+                        task_id,
+                        execution_row_id,
+                        "no_executor",
+                        message,
+                        data,
+                    )
+                    .await;
+                    return Ok(());
+                }
+                Err(error) => {
+                    let message = format!("路由决策失败（读 hub_* 表出错）: {error}");
+                    fail_claimed(
+                        &self.store,
+                        task_id,
+                        execution_row_id,
+                        "routing_error",
+                        message.clone(),
+                        json!({"error": message}),
+                    )
+                    .await;
+                    return Ok(());
+                }
+            }
+        }
+        let executor = request.executor.clone();
+        let Some(adapter) = adapter_for(&self.codex, &self.opencode, &self.dsh, &executor) else {
+            // Explicitly naming an executor is not permission to run a
+            // different binary. Claude/Hermes are currently Worker-only
+            // in this crate; never silently fall through to Codex.
+            let message = format!(
+                "本机 Hub 尚未提供 {executor} 专用适配器；可用执行器：codex-cli、opencode、deepseek-harness"
+            );
+            fail_claimed(
+                &self.store,
+                task_id,
+                execution_row_id,
+                "start_failed",
+                message,
+                json!({"executor": executor}),
+            )
+            .await;
+            return Ok(());
+        };
+        let execution_request = request.to_execution_request(task_id);
+        run_task(
+            Arc::clone(&self.store),
+            adapter,
+            Arc::clone(&self.active),
+            task_id,
+            executor,
+            execution_request,
+            execution_row_id,
+        )
+        .await
+    }
+}
+
+fn submit_request_from_task(task: &crate::store::TaskRow) -> SubmitRequest {
+    let timeout_seconds = task.payload.get("timeout_seconds").and_then(Value::as_u64);
+    SubmitRequest {
+        goal: task.goal.clone(),
+        workspace: task.workspace.clone(),
+        executor: task.executor.clone(),
+        model: task.model.clone(),
+        timeout_seconds,
+        idempotency_key: task.idempotency_key.clone(),
+        source: task.source.clone(),
+    }
+}
+
+/// 领取之后无法启动：执行行落 failed，任务落 Failed。留下 starting 行会让
+/// 下次启动把一个没跑起来的任务标成 orphaned，但更直接的是这里就终态，
+/// 两种做法都不重放。
+async fn fail_claimed(
+    store: &Arc<dyn HubStore>,
+    task_id: Uuid,
+    execution_row_id: Uuid,
+    kind: &str,
+    message: String,
+    mut data: Value,
+) {
+    if let Some(object) = data.as_object_mut() {
+        object
+            .entry("error")
+            .or_insert_with(|| Value::String(message.clone()));
+    }
+    let _ = store
+        .update_execution(
+            execution_row_id,
+            states::FAILED,
+            None,
+            None,
+            None,
+            Some(message.clone()),
+            false,
+        )
+        .await;
+    let seq = store.last_event_seq(task_id).await.unwrap_or(0) + 1;
+    let _ = store.append_event(task_id, seq, kind, data).await;
+    let _ = store
+        .set_task_status(task_id, TaskStatus::Failed, None, Some(message))
+        .await;
+}
+
 /// adapter 选择（自由函数版，供 spawn_task 协程内使用，避免捕获 &self）。
 ///
 /// 语义与 `Manager::adapter_for` 一致；**路由层已保证自动路径只会派到
@@ -708,6 +919,7 @@ async fn run_task(
     task_id: Uuid,
     executor: String,
     request: ExecutionRequest,
+    execution_row_id: Uuid,
 ) -> Result<(), StoreError> {
     // 超时上限必须在 request 被 move 进 adapter 前取走。
     let ceiling = Duration::from_secs(
@@ -722,6 +934,17 @@ async fn run_task(
         Ok(handle) => handle,
         Err(error) => {
             let message = crate::adapters::sanitize_diagnostic(&error.to_string());
+            let _ = store
+                .update_execution(
+                    execution_row_id,
+                    states::FAILED,
+                    None,
+                    None,
+                    None,
+                    Some(message.clone()),
+                    false,
+                )
+                .await;
             let seq = store.last_event_seq(task_id).await? + 1;
             store
                 .append_event(
@@ -758,17 +981,8 @@ async fn run_task(
         return Ok(());
     }
 
-    // hub_executions 监督行（pid 尽力回填：CLI adapter 有；HTTP 无）。
-    let execution_row_id = Uuid::new_v4();
+    // 领取时已经写下 starting 行。这里只回填 pid / session，不另插一行。
     let pid = adapter.pid_of(execution_id).await.map(|pid| pid as i32);
-    store
-        .insert_execution(&NewExecution {
-            id: execution_row_id,
-            task_id,
-            executor: executor.clone(),
-            state: states::RUNNING.into(),
-        })
-        .await?;
     store
         .update_execution(
             execution_row_id,
@@ -967,7 +1181,7 @@ pub mod tests_support {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::InMemoryStore;
+    use crate::store::{InMemoryStore, NewExecution};
     use std::sync::atomic::{AtomicU32, Ordering};
     use yq_distributed::TaskSnapshot;
     use yq_distributed::executor::{ExecutionHandle, ExecutionStatus, ExecutorError};
@@ -1855,5 +2069,241 @@ mod tests {
         assert_eq!(states::ROUTING_ACTIVE, states::UNFINISHED);
         assert!(!states::ROUTING_HISTORY_STATES.contains(&"orphaned"));
         assert!(!states::ROUTING_HISTORY_STATES.contains(&"cancelled"));
+        assert_eq!(states::STARTING, "starting");
+        assert_eq!(QUEUED_CONSUMER_POLL, Duration::from_millis(200));
+    }
+
+    async fn seed_task(
+        store: &Arc<InMemoryStore>,
+        status: TaskStatus,
+        execution_state: Option<&str>,
+    ) -> Uuid {
+        let id = Uuid::new_v4();
+        store
+            .insert_task(&NewTask {
+                id,
+                goal: format!("seed-{id}"),
+                workspace: "/tmp".into(),
+                executor: "codex-cli".into(),
+                model: None,
+                source: "hub".into(),
+                payload: json!({}),
+                idempotency_key: Some(format!("seed-{id}")),
+            })
+            .await
+            .unwrap();
+        if status != TaskStatus::Queued {
+            store
+                .set_task_status(id, TaskStatus::Running, None, None)
+                .await
+                .unwrap();
+            if status != TaskStatus::Running {
+                store.set_task_status(id, status, None, None).await.unwrap();
+            }
+        }
+        if let Some(state) = execution_state {
+            store
+                .insert_execution(&NewExecution {
+                    id: Uuid::new_v4(),
+                    task_id: id,
+                    executor: "codex-cli".into(),
+                    state: state.into(),
+                })
+                .await
+                .unwrap();
+        }
+        id
+    }
+
+    fn execution_states() -> &'static [&'static str] {
+        &[
+            states::STARTING,
+            states::RUNNING,
+            states::ORPHANED,
+            states::RECOVERED_UNKNOWN,
+            states::SUCCEEDED,
+            states::FAILED,
+            states::CANCELLED,
+            states::SETTLED,
+        ]
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn enqueue_task_stays_queued_and_does_not_start() {
+        let store = Arc::new(InMemoryStore::new());
+        let fake = Arc::new(FakeExecutor::new(vec![ExecutorEvent::Completed {
+            exit_code: 0,
+            summary: "must not run".into(),
+        }]));
+        let manager = Manager::with_adapters(store.clone(), fake.clone(), fake.clone());
+        let task_id = manager
+            .enqueue_task(submit_request("queue only", "/tmp", "codex-cli"))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            store.task_status(task_id).await.unwrap(),
+            Some(TaskStatus::Queued)
+        );
+        assert_eq!(fake.start_counter.load(Ordering::SeqCst), 0);
+        assert!(
+            store
+                .list_executions_in_states(execution_states())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn consumer_claims_only_unstarted_queued_tasks() {
+        let store = Arc::new(InMemoryStore::new());
+        let fake = Arc::new(FakeExecutor::new(vec![ExecutorEvent::Completed {
+            exit_code: 0,
+            summary: "done".into(),
+        }]));
+        let manager = Manager::with_adapters(store.clone(), fake.clone(), fake.clone());
+        let fresh = seed_task(&store, TaskStatus::Queued, None).await;
+        let running = seed_task(&store, TaskStatus::Running, Some(states::RUNNING)).await;
+        let starting = seed_task(&store, TaskStatus::Queued, Some(states::STARTING)).await;
+        let orphaned = seed_task(&store, TaskStatus::Queued, Some(states::ORPHANED)).await;
+        let recovered =
+            seed_task(&store, TaskStatus::Queued, Some(states::RECOVERED_UNKNOWN)).await;
+        let failed = seed_task(&store, TaskStatus::Failed, Some(states::ORPHANED)).await;
+
+        let claimed = manager.poll_unstarted_queued().await.unwrap();
+        assert_eq!(claimed, vec![fresh]);
+        let again = manager.poll_unstarted_queued().await.unwrap();
+        assert!(again.is_empty(), "a second poll must not reclaim {again:?}");
+        assert_eq!(wait_terminal(&store, fresh).await, TaskStatus::Succeeded);
+        assert_eq!(fake.start_counter.load(Ordering::SeqCst), 1);
+        assert!(manager.poll_unstarted_queued().await.unwrap().is_empty());
+        assert_eq!(fake.start_counter.load(Ordering::SeqCst), 1);
+
+        assert_eq!(
+            store.task_status(running).await.unwrap(),
+            Some(TaskStatus::Running)
+        );
+        assert_eq!(
+            store.task_status(starting).await.unwrap(),
+            Some(TaskStatus::Queued)
+        );
+        assert_eq!(
+            store.task_status(orphaned).await.unwrap(),
+            Some(TaskStatus::Queued)
+        );
+        assert_eq!(
+            store.task_status(recovered).await.unwrap(),
+            Some(TaskStatus::Queued)
+        );
+        assert_eq!(
+            store.task_status(failed).await.unwrap(),
+            Some(TaskStatus::Failed)
+        );
+        for task_id in [running, starting, orphaned, recovered, failed] {
+            assert!(
+                !manager.drive_unstarted_task(task_id).await.unwrap(),
+                "{task_id} must not be claimed"
+            );
+        }
+        assert_eq!(fake.start_counter.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn boot_takeover_then_consumer_does_not_replay_guarded_rows() {
+        let store = Arc::new(InMemoryStore::new());
+        let fake = Arc::new(FakeExecutor::new(vec![ExecutorEvent::Completed {
+            exit_code: 0,
+            summary: "done".into(),
+        }]));
+        let manager = Manager::with_adapters(store.clone(), fake.clone(), fake.clone())
+            .with_liveness(Arc::new(tests_support::FakeLiveness(vec![7001])));
+        let alive = seed_task(&store, TaskStatus::Running, Some(states::RUNNING)).await;
+        let dead = seed_task(&store, TaskStatus::Running, Some(states::RUNNING)).await;
+        let already_orphaned = seed_task(&store, TaskStatus::Failed, Some(states::ORPHANED)).await;
+        let already_unknown =
+            seed_task(&store, TaskStatus::Failed, Some(states::RECOVERED_UNKNOWN)).await;
+        let rows = store
+            .list_executions_in_states(states::UNFINISHED)
+            .await
+            .unwrap();
+        for (task_id, pid) in [(alive, Some(7001)), (dead, Some(7002))] {
+            let row = rows.iter().find(|row| row.task_id == task_id).unwrap();
+            store
+                .update_execution(row.id, states::RUNNING, pid, None, None, None, true)
+                .await
+                .unwrap();
+        }
+        let fresh = manager
+            .enqueue_task(submit_request("fresh queued", "/tmp", "codex-cli"))
+            .await
+            .unwrap();
+
+        let report = manager.take_over_running().await.unwrap();
+        assert_eq!(report.recovered_unknown, vec![alive]);
+        assert_eq!(report.orphaned, vec![dead]);
+        assert!(report.settled.is_empty());
+        manager.spawn_queued_consumer();
+        assert_eq!(wait_terminal(&store, fresh).await, TaskStatus::Succeeded);
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(fake.start_counter.load(Ordering::SeqCst), 1);
+        for task_id in [alive, dead, already_orphaned, already_unknown] {
+            assert_ne!(
+                store.task_status(task_id).await.unwrap(),
+                Some(TaskStatus::Running)
+            );
+            assert_ne!(
+                store.task_status(task_id).await.unwrap(),
+                Some(TaskStatus::Queued)
+            );
+        }
+        assert_eq!(
+            store.task_status(already_orphaned).await.unwrap(),
+            Some(TaskStatus::Failed)
+        );
+        assert_eq!(
+            store.task_status(already_unknown).await.unwrap(),
+            Some(TaskStatus::Failed)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn drive_unstarted_runs_only_the_requested_task() {
+        let store = Arc::new(InMemoryStore::new());
+        let fake = Arc::new(FakeExecutor::new(vec![ExecutorEvent::Completed {
+            exit_code: 0,
+            summary: "done".into(),
+        }]));
+        let manager = Manager::with_adapters(store.clone(), fake.clone(), fake.clone());
+        let chosen = manager
+            .enqueue_task(submit_request("chosen", "/tmp", "codex-cli"))
+            .await
+            .unwrap();
+        let other = manager
+            .enqueue_task(submit_request("other", "/tmp", "codex-cli"))
+            .await
+            .unwrap();
+        let orphaned = seed_task(&store, TaskStatus::Queued, Some(states::ORPHANED)).await;
+        assert!(manager.drive_unstarted_task(chosen).await.unwrap());
+        assert!(!manager.drive_unstarted_task(chosen).await.unwrap());
+        assert!(!manager.drive_unstarted_task(orphaned).await.unwrap());
+        assert_eq!(wait_terminal(&store, chosen).await, TaskStatus::Succeeded);
+        assert_eq!(fake.start_counter.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            store.task_status(other).await.unwrap(),
+            Some(TaskStatus::Queued)
+        );
+        assert!(
+            store
+                .list_executions_in_states(execution_states())
+                .await
+                .unwrap()
+                .iter()
+                .all(|row| row.task_id != other)
+        );
+        assert_eq!(
+            store.task_status(orphaned).await.unwrap(),
+            Some(TaskStatus::Queued)
+        );
     }
 }

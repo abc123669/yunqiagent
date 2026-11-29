@@ -227,6 +227,21 @@ pub trait HubStore: Send + Sync {
     async fn last_event_seq(&self, task_id: Uuid) -> Result<i64, StoreError>;
 
     async fn insert_execution(&self, execution: &NewExecution) -> Result<(), StoreError>;
+    /// Claim a queued task that has never started.
+    ///
+    /// Inserts one `hub_executions` row in state `starting` only when the
+    /// task is still `queued` and has no execution row at all. Any existing
+    /// row — `starting`, `running`, `orphaned`, `recovered_unknown`, or a
+    /// terminal execution state — refuses the claim. The row is the fence
+    /// against replaying work that may already have had side effects.
+    /// Returns the new execution id when this caller won the claim.
+    async fn claim_unstarted_queued(
+        &self,
+        task_id: Uuid,
+        execution_id: Uuid,
+    ) -> Result<Option<Uuid>, StoreError>;
+    /// Routing fills the real executor after a claim that stored `auto`.
+    async fn set_execution_executor(&self, id: Uuid, executor: &str) -> Result<(), StoreError>;
     /// 参数是行级 UPDATE 的自然展开（COALESCE 语义要求区分 NULL/不更新）；
     /// 再包一层结构体反而更啰嗦，显式豁免 clippy 参数计数。
     #[allow(clippy::too_many_arguments)]
@@ -492,6 +507,61 @@ impl HubStore for PgStore {
         .bind(&execution.state)
         .execute(&self.pool)
         .await?;
+        Ok(())
+    }
+
+    async fn claim_unstarted_queued(
+        &self,
+        task_id: Uuid,
+        execution_id: Uuid,
+    ) -> Result<Option<Uuid>, StoreError> {
+        // Lock the task row so two consumers cannot both observe "no
+        // execution" and both insert. Dropping the transaction rolls back.
+        let mut tx = self.pool.begin().await?;
+        let status: Option<String> =
+            sqlx::query_scalar("SELECT status FROM hub_tasks WHERE id = $1 FOR UPDATE")
+                .bind(task_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if status.as_deref() != Some(TaskStatus::Queued.as_str()) {
+            return Ok(None);
+        }
+        let existing: Option<Uuid> =
+            sqlx::query_scalar("SELECT id FROM hub_executions WHERE task_id = $1 LIMIT 1")
+                .bind(task_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if existing.is_some() {
+            return Ok(None);
+        }
+        let executor: String = sqlx::query_scalar("SELECT executor FROM hub_tasks WHERE id = $1")
+            .bind(task_id)
+            .fetch_one(&mut *tx)
+            .await?;
+        sqlx::query(
+            r#"
+            INSERT INTO hub_executions (id, task_id, executor, state)
+            VALUES ($1, $2, $3, 'starting')
+            "#,
+        )
+        .bind(execution_id)
+        .bind(task_id)
+        .bind(&executor)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(Some(execution_id))
+    }
+
+    async fn set_execution_executor(&self, id: Uuid, executor: &str) -> Result<(), StoreError> {
+        let affected = sqlx::query("UPDATE hub_executions SET executor = $2 WHERE id = $1")
+            .bind(id)
+            .bind(executor)
+            .execute(&self.pool)
+            .await?;
+        if affected.rows_affected() == 0 {
+            return Err(StoreError::ExecutionNotFound(id));
+        }
         Ok(())
     }
 
@@ -993,6 +1063,50 @@ impl HubStore for InMemoryStore {
                 note: None,
             },
         );
+        Ok(())
+    }
+
+    async fn claim_unstarted_queued(
+        &self,
+        task_id: Uuid,
+        execution_id: Uuid,
+    ) -> Result<Option<Uuid>, StoreError> {
+        let mut state = self.state.lock().expect("store lock");
+        let Some(task) = state.tasks.get(&task_id) else {
+            return Ok(None);
+        };
+        if task.status != TaskStatus::Queued {
+            return Ok(None);
+        }
+        if state.executions.values().any(|row| row.task_id == task_id) {
+            return Ok(None);
+        }
+        let executor = task.executor.clone();
+        state.executions.insert(
+            execution_id,
+            ExecutionRow {
+                id: execution_id,
+                task_id,
+                executor,
+                pid: None,
+                state: "starting".into(),
+                external_session_id: None,
+                started_at: Utc::now(),
+                last_output_at: None,
+                exit_code: None,
+                note: None,
+            },
+        );
+        Ok(Some(execution_id))
+    }
+
+    async fn set_execution_executor(&self, id: Uuid, executor: &str) -> Result<(), StoreError> {
+        let mut state = self.state.lock().expect("store lock");
+        let row = state
+            .executions
+            .get_mut(&id)
+            .ok_or(StoreError::ExecutionNotFound(id))?;
+        row.executor = executor.to_string();
         Ok(())
     }
 

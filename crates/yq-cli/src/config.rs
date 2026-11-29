@@ -87,7 +87,8 @@ impl QqOfficialConfig {
 ///
 /// 对应 config.toml 的 `[hub]` 段。**默认关闭**：`enabled=true` 时
 /// serve / serve-official 启动会执行 `Hub::boot`（重扫执行器 + 接管遗留
-/// running），失败只 warn，绝不拖垮主服务；同时 `delegate` 工具接真委派
+/// running，不重放 + 常驻消费者只领取未开始的 queued 任务），失败只 warn，
+/// 绝不拖垮主服务；同时 `delegate` 工具接真委派
 /// （提交即返回任务号，绝不等待完成）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HubConfig {

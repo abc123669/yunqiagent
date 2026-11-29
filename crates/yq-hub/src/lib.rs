@@ -5,9 +5,11 @@
 //!   · [`adapters`]：实现 `yq_distributed::executor::AgentExecutor`
 //!     （唯一 Adapter 抽象，**不另造类型**）—— Codex CLI 进程版 +
 //!     OpenCode serve HTTP 版；
-//!   · [`manager`]：`spawn_task` 提交即返回（架构不变量：<100ms、零网络
-//!     零等待）+ 事件循环写 `hub_task_events`（seq 游标）+ 重启接管
-//!     （pid 存活核验，核验失败标 orphaned，**绝不自动重放**）；
+//!   · [`manager`]：`enqueue_task` 只入队；`spawn_task` 仍是进程内调用方的
+//!     提交即返回（架构不变量：<100ms、零网络零等待）+ 事件循环写
+//!     `hub_task_events`（seq 游标）+ 重启接管（pid 存活核验，核验失败标
+//!     orphaned，**绝不自动重放**）。`Hub::boot` 另起常驻消费者，只领取
+//!     还没有执行行的 `queued` 任务；
 //!   · [`store`]：四表读写（008_agent_hub.sql），PgStore + InMemoryStore
 //!     （逻辑层测试无库可跑；真实库测试标 `#[ignore]` + YQ_TEST_DATABASE_URL，
 //!     对齐 yq-master 现有做法）；
@@ -69,7 +71,9 @@ impl Hub {
         Ok(Self::new(pool))
     }
 
-    /// 启动序：迁移已跑 → 重扫执行器 → 接管遗留 running。
+    /// 启动序：迁移已跑 → 重扫执行器 → 接管遗留 running（不重放）→
+    /// 启动常驻消费者。消费者只领取还没有 `hub_executions` 行的 queued
+    /// 任务，不碰 running / orphaned / recovered_unknown。
     /// 返回（新注册执行器数, 接管报告）。
     pub async fn boot(&self) -> Result<(usize, TakeoverReport), store::StoreError> {
         let scanned = registry::scan_executors(self.store.as_ref()).await?;
@@ -82,6 +86,10 @@ impl Hub {
                 report.settled.len()
             );
         }
+        // 接管完成之后才领取。先启动消费者会在接管把 running 标成
+        // orphaned / recovered_unknown 之前看到旧行；那些行本来也不是
+        // queued，但顺序固定为「先封存、再领新的」。
+        self.manager.spawn_queued_consumer();
         Ok((scanned.len(), report))
     }
 }

@@ -351,7 +351,7 @@ enum HubAction {
         json: bool,
     },
 
-    /// 提交一个 Hub 任务（立即返回 task id，零等待）
+    /// 提交一个 Hub 任务。默认只入队为 queued，不启动执行。
     Submit {
         /// 任务目标（给执行器的 prompt）
         #[arg(long, conflicts_with = "goal_stdin")]
@@ -371,7 +371,8 @@ enum HubAction {
         /// 幂等键（同键重复提交返回既有 task id）
         #[arg(long)]
         idempotency_key: Option<String>,
-        /// 打印 task id 后继续等待任务到终态（默认立即返回）
+        /// 本机验证：领取这一条尚未开始的 queued 任务并等待终态。
+        /// 默认关闭。不扫描其它任务，也不重放 running / orphaned / recovered_unknown。
         #[arg(long)]
         wait: bool,
         /// 输出机器可读 JSON（任务、提交耗时、终态与事件）
@@ -1174,11 +1175,25 @@ async fn cmd_hub_executors(pool: &sqlx::PgPool, json_output: bool) -> Result<()>
     Ok(())
 }
 
-/// `hub submit`：构造 SubmitRequest → Manager::spawn_task，**立即返回**。
+/// `hub submit` 的入队动作。默认只 [`Manager::enqueue_task`]；
+/// `--wait` 才对这一条尚未开始的 queued 任务调用
+/// [`Manager::drive_unstarted_task`]。
+async fn submit_hub_request(
+    manager: &yq_hub::Manager,
+    request: yq_hub::SubmitRequest,
+    wait: bool,
+) -> Result<Uuid, yq_hub::store::StoreError> {
+    let task_id = manager.enqueue_task(request).await?;
+    if wait {
+        manager.drive_unstarted_task(task_id).await?;
+    }
+    Ok(task_id)
+}
+
+/// `hub submit`：默认只把任务写成 `queued` 并立即返回。
 ///
-/// 打印提交耗时（架构不变量：<100ms，零网络等待零阻塞）。
-/// 诚实提示：CLI 是一次性进程，spawn 的执行协程随进程退出而终止；
-/// 要让任务真正跑完，请加 `--wait`，或在 serve（[hub] enabled=true）内提交。
+/// 不在一次性进程里启动执行协程。执行由 serve（`[hub] enabled=true`）
+/// 的常驻消费者领取；`--wait` 是本机验证的显式开关，只驱动这一条任务。
 async fn cmd_hub_submit(
     pool: &sqlx::PgPool,
     request: yq_hub::SubmitRequest,
@@ -1190,33 +1205,48 @@ async fn cmd_hub_submit(
         .await
         .context("hub 需要 008_agent_hub 迁移表")?;
     let start = std::time::Instant::now();
-    let task_id = hub
-        .manager
-        .spawn_task(request)
+    let task_id = submit_hub_request(&hub.manager, request, wait)
         .await
         .context("任务提交失败")?;
     let elapsed_ms = start.elapsed().as_millis();
-    if !json_output {
-        println!("Task ID: {task_id}");
-        println!("提交耗时: {elapsed_ms} ms（提交即返回；应远小于 100ms）");
-    }
     if !wait {
-        if json_output {
+        let status = hub
+            .store
+            .task_status(task_id)
+            .await
+            .context("任务状态查询失败")?;
+        if !json_output {
+            println!("Task ID: {task_id}");
+            println!("提交耗时: {elapsed_ms} ms（只入队，未启动执行）");
+            match status {
+                Some(status) => println!("状态: {}", status.as_str()),
+                None => println!("状态: missing"),
+            }
+            if matches!(status, Some(yq_hub::TaskStatus::Queued)) {
+                println!("尚未启动。serve 的 Hub 消费者只领取没有执行记录的 queued 任务。");
+            } else {
+                println!("这是已有任务的当前状态；本次提交没有启动执行。");
+            }
+            println!(
+                "本机验证请显式加 --wait。running、orphaned、recovered_unknown 不会自动重放。"
+            );
+        } else {
             println!(
                 "{}",
                 serde_json::json!({
                     "task_id": task_id,
                     "elapsed_ms": elapsed_ms,
-                    "terminal": false,
-                    "status": null,
+                    "terminal": status.is_some_and(yq_hub::TaskStatus::is_terminal),
+                    "status": status.map(yq_hub::TaskStatus::as_str),
+                    "started": false,
                 })
             );
-        } else {
-            println!("⚠️ 本命令为一次性进程：退出后执行协程即终止（任务停在 running，");
-            println!("   重启 serve 时会被接管核验标 orphaned，绝不自动重放）。");
-            println!("   要看任务真跑完：加 --wait；或经 serve（[hub] enabled=true）提交。");
         }
         return Ok(());
+    }
+    if !json_output {
+        println!("Task ID: {task_id}");
+        println!("提交耗时: {elapsed_ms} ms（已入队；--wait 只领取这一条尚未开始的任务）");
     }
     // --wait：轮询到终态（仅用于本机验证；serve 内提交不需要）。
     loop {
@@ -1353,7 +1383,7 @@ fn spawn_hub_boot(pool: sqlx::PgPool, cfg: &AppConfig) {
         match hub.boot().await {
             Ok((scanned, report)) => {
                 tracing::info!(
-                    "hub 已接线：执行器 {} 个；接管 recovered_unknown={} orphaned={} settled={}",
+                    "hub 已接线：执行器 {} 个；接管 recovered_unknown={} orphaned={} settled={}；queued 消费者已启动",
                     scanned,
                     report.recovered_unknown.len(),
                     report.orphaned.len(),
@@ -4883,6 +4913,43 @@ mod hub_cli_tests {
         assert!(req.timeout_seconds.is_none());
     }
 
+    #[tokio::test]
+    async fn default_hub_submit_enqueues_without_starting() {
+        use yq_hub::HubStore;
+        let store = Arc::new(yq_hub::store::InMemoryStore::new());
+        let manager = yq_hub::Manager::new(Arc::clone(&store) as Arc<dyn yq_hub::HubStore>);
+        let request = hub_submit_request(
+            "do not start".into(),
+            "codex-cli".into(),
+            Some("/tmp".into()),
+            None,
+            Some(format!("enqueue-only-{}", Uuid::new_v4())),
+        );
+        let task_id = submit_hub_request(&manager, request, false).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(
+            store.task_status(task_id).await.unwrap(),
+            Some(yq_hub::TaskStatus::Queued)
+        );
+        let executions = store
+            .list_executions_in_states(&[
+                "starting",
+                "running",
+                "orphaned",
+                "recovered_unknown",
+                "succeeded",
+                "failed",
+                "cancelled",
+                "settled",
+            ])
+            .await
+            .unwrap();
+        assert!(
+            executions.iter().all(|row| row.task_id != task_id),
+            "default submit must not write an execution row"
+        );
+    }
+
     #[test]
     fn hub_submit_request_passes_optional_fields() {
         let req = hub_submit_request(
@@ -5035,8 +5102,42 @@ mod hub_integration_tests {
         // scan：流程通即可（本机 PATH 未必有 codex；探测全空不算失败）
         cmd_hub_scan(&pool, false).await.unwrap();
 
-        // submit：构造一个必失败的目标（不存在的 executor 路径由 adapter
-        // 兜底为 start_failed → failed，绝不影响提交即返回的时延断言）。
+        // 默认 submit 只入队。短等之后仍是 queued，且没有执行行。
+        let hub = yq_hub::Hub::new(pool.clone());
+        let queued_request = hub_submit_request(
+            "hub-cli enqueue only".into(),
+            "codex-cli".into(),
+            Some(std::env::temp_dir().to_string_lossy().into_owned()),
+            None,
+            Some(format!("cli-enqueue-{}", Uuid::new_v4())),
+        );
+        let queued_id = submit_hub_request(&hub.manager, queued_request, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            hub.store.task_status(queued_id).await.unwrap(),
+            Some(yq_hub::TaskStatus::Queued)
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(
+            hub.store.task_status(queued_id).await.unwrap(),
+            Some(yq_hub::TaskStatus::Queued)
+        );
+        let executions = hub
+            .store
+            .list_executions_in_states(&[
+                "starting",
+                "running",
+                "orphaned",
+                "recovered_unknown",
+                "succeeded",
+                "failed",
+            ])
+            .await
+            .unwrap();
+        assert!(executions.iter().all(|row| row.task_id != queued_id));
+
+        // spawn_task 仍是进程内立即启动路径，时延断言保持 <100ms。
         let request = hub_submit_request(
             "hub-cli smoke: 说你好".into(),
             "codex-cli".into(),
@@ -5044,7 +5145,6 @@ mod hub_integration_tests {
             None,
             Some(format!("cli-smoke-{}", Uuid::new_v4())),
         );
-        let hub = yq_hub::Hub::new(pool.clone());
         let start = std::time::Instant::now();
         let task_id = hub.manager.spawn_task(request.clone()).await.unwrap();
         let elapsed = start.elapsed();
