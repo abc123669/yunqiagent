@@ -474,12 +474,26 @@ IFS= read -r quota || exit 14
 case "$quota" in *'"method":"account/rateLimits/read"'*) ;; *) exit 15;; esac
 printf '%s\n' '{"id":1,"result":{"rateLimits":{"primary":{"usedPercent":23}}}}'
 "##;
-        std::fs::write(&path, script).unwrap();
+        let mut file = std::fs::File::create(&path).unwrap();
+        std::io::Write::write_all(&mut file, script.as_bytes()).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
         let mut permissions = std::fs::metadata(&path).unwrap().permissions();
         permissions.set_mode(0o700);
         std::fs::set_permissions(&path, permissions).unwrap();
 
-        let result = codex_quota_probe_with(path.to_str().unwrap(), Duration::from_secs(2)).await;
+        // Linux can return ETXTBSY if the new script is executed before the
+        // write is fully closed. Retry only that race; a protocol failure still fails.
+        let bin = path.to_str().unwrap();
+        let mut result = codex_quota_probe_with(bin, Duration::from_secs(2)).await;
+        for _ in 0..5 {
+            let busy = matches!(&result, Err(QuotaProbeError::Spawn(message)) if message.contains("Text file busy"));
+            if !busy {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            result = codex_quota_probe_with(bin, Duration::from_secs(2)).await;
+        }
         let _ = std::fs::remove_file(&path);
         let quota = result.expect("协议握手后应能读取配额");
         assert_eq!(quota.primary.unwrap().used_percent, Some(23.0));
