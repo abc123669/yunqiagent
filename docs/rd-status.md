@@ -62,8 +62,8 @@ cargo clippy --locked -p yq-distributed -p yq-master -p yq-worker -p yq-hub -p y
 
 - 连接还在时，未应答续租满 60 秒会围栏，但不会超过授予租约。断线后的停止点是授予租约加 15 秒宽限，即使没有 `RevokeLease`。这仍然不是物理断开的同一瞬间。
 - 执行器被本地围栏后，Master 要等到 `LeaseFenced` 入库或租约清扫，才会把仍在运行且未请求取消的尝试改成 recovering。已请求取消的围栏回执会把任务标成 cancelled。断电若发生在回执写出之前，Master 只能靠原有租约过期。
-- 旧 Worker 不能解析 `RevokeLease`，会因帧无效断开，不能假定它会停掉执行器。需要配对升级。
-- 15 秒只在断线后加在授予租约上。连接还在时不用它切断未应答续租。旧 Worker 解析不了 `RevokeLease`，但 v3 注册会拒绝它，不能假定旧进程自己停掉执行器。
+- 非 v3 的 Worker 在注册时被拒绝，到不了会收到 `RevokeLease` 的会话。不能假定旧进程自己停掉执行器。
+- 15 秒只在断线后加在授予租约上。连接还在时不用它切断未应答续租。
 - 进程树在 Windows Job 与 Unix 进程组上的原有终止路径被围栏复用。跨机器和真实断电仍未证明子进程一定退出。
 
 ## 下一入口
