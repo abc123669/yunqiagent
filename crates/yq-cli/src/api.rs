@@ -566,6 +566,7 @@ async fn handle_chat_completions(
         let _permit = permit;
         let injected = build_injected_context(&state, &parsed).await;
         let reasoning_buf = std::sync::Mutex::new(String::new());
+        let streamed_content = AtomicBool::new(false);
         let stop = StopSignal::new();
         let completed = Arc::new(AtomicBool::new(false));
         let _guard = StopOnDrop {
@@ -577,12 +578,16 @@ async fn handle_chat_completions(
                 &parsed.history,
                 &injected,
                 &parsed.user_input,
-                |delta| {
-                    if let StreamDelta::Reasoning(r) = delta {
+                |delta| match delta {
+                    StreamDelta::Reasoning(r) if !r.is_empty() => {
                         if let Ok(mut buf) = reasoning_buf.lock() {
                             buf.push_str(r);
                         }
                     }
+                    StreamDelta::Content(c) if !c.is_empty() => {
+                        streamed_content.store(true, Ordering::Relaxed);
+                    }
+                    _ => {}
                 },
                 |progress| {
                     if !progress.tool_notes.is_empty() {
@@ -613,14 +618,21 @@ async fn handle_chat_completions(
         };
 
         let usage = agent.usage();
+        let reasoning_text = reasoning_buf
+            .lock()
+            .map(|buf| buf.clone())
+            .unwrap_or_default();
+        let final_content = if streamed_content.load(Ordering::Relaxed) {
+            reply.text
+        } else {
+            select_stream_content_fallback(&reply.text, &reasoning_text).unwrap_or_default()
+        };
         let mut message = json!({
             "role": "assistant",
-            "content": reply.text,
+            "content": final_content,
         });
-        if let Ok(buf) = reasoning_buf.lock() {
-            if !buf.is_empty() {
-                message["reasoning_content"] = json!(&*buf);
-            }
+        if !reasoning_text.is_empty() {
+            message["reasoning_content"] = json!(reasoning_text);
         }
 
         return Json(json!({
@@ -652,6 +664,7 @@ async fn handle_chat_completions(
         let _permit = permit;
         let injected = build_injected_context(&state, &parsed).await;
         let mut streamed_content = false;
+        let mut streamed_reasoning = String::new();
 
         let result = agent
             .respond_stream(
@@ -660,6 +673,7 @@ async fn handle_chat_completions(
                 &parsed.user_input,
                 |delta| match delta {
                     StreamDelta::Reasoning(r) if !r.is_empty() => {
+                        streamed_reasoning.push_str(r);
                         let _ = tx.send(ApiEvent::Reasoning(r.to_string()));
                     }
                     StreamDelta::Content(c) if !c.is_empty() => {
@@ -681,8 +695,12 @@ async fn handle_chat_completions(
         completed_for_task.store(true, Ordering::Relaxed);
         match result {
             Ok(reply) => {
-                if !streamed_content && !reply.text.is_empty() {
-                    let _ = tx.send(ApiEvent::Content(reply.text));
+                if !streamed_content {
+                    if let Some(fallback) =
+                        select_stream_content_fallback(&reply.text, &streamed_reasoning)
+                    {
+                        let _ = tx.send(ApiEvent::Content(fallback));
+                    }
                 }
                 let u = agent.usage();
                 let usage = (u.rounds > 0).then_some(OpenAiUsage {
@@ -828,6 +846,49 @@ async fn handle_chat_completions(
     );
 
     (sse_headers, sse).into_response()
+}
+
+/// 从 `AgentReply.text` 中提取可用于 `!streamed_content` 兜底的面向用户正文：
+/// 1. 过滤混入的内部调试/状态行（如含 `finish_reason=` 的行）；
+/// 2. 已通过 `delta.reasoning_content` 流出的思维链不再回灌进 `delta.content`；
+/// 3. 保留真正的用户正文或干净兜底提示，避免确实无流式正文时静默丢答复。
+fn select_stream_content_fallback(reply_text: &str, streamed_reasoning: &str) -> Option<String> {
+    let mut removed_internal = false;
+    let mut kept_lines = Vec::new();
+    for line in reply_text.lines() {
+        if line.contains("finish_reason=") {
+            removed_internal = true;
+        } else {
+            kept_lines.push(line);
+        }
+    }
+
+    let candidate = if removed_internal {
+        kept_lines.join("\n")
+    } else {
+        reply_text.to_string()
+    };
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let reasoning_trimmed = streamed_reasoning.trim();
+    if !reasoning_trimmed.is_empty() {
+        if trimmed == reasoning_trimmed {
+            return None;
+        }
+        // 防御性去重：若兜底文本是已流出思维链的末尾切片，禁止重复回灌进 content
+        if trimmed.chars().count() >= 16 && reasoning_trimmed.ends_with(trimmed) {
+            return None;
+        }
+    }
+
+    Some(if removed_internal {
+        trimmed.to_string()
+    } else {
+        candidate
+    })
 }
 
 async fn build_injected_context(state: &ApiState, parsed: &ParsedConversation) -> Vec<String> {
@@ -1066,5 +1127,163 @@ mod tests {
         assert!(body.contains("\"content\":\"你好旅行者\""), "body: {body}");
         assert!(body.contains("\"finish_reason\":\"stop\""), "body: {body}");
         assert!(body.contains("data: [DONE]"), "body: {body}");
+    }
+
+    #[test]
+    fn stream_content_fallback_filters_internal_status_and_reasoning_duplicates() {
+        // 真正的用户正文（未流式下发时）必须保留兜底语义
+        assert_eq!(
+            select_stream_content_fallback("你好，我在！", "用户打招呼"),
+            Some("你好，我在！".to_string())
+        );
+
+        // 含 finish_reason=... 且其余内容与已流出思维链相同：全部拦截，不回灌 content
+        assert_eq!(
+            select_stream_content_fallback(
+                "（模型思考过程未产出正式答复，finish_reason=stop）\n\nSimple arithmetic: 17*23 = 391,",
+                "\nSimple arithmetic: 17*23 = 391,"
+            ),
+            None
+        );
+
+        // 仅含已流出思维链的末尾切片：不重复回灌
+        let long_reasoning = "第一段详细分析过程，第二段继续推导，最后得出中间步骤 17*23=391";
+        let tail_slice = "最后得出中间步骤 17*23=391";
+        assert_eq!(
+            select_stream_content_fallback(tail_slice, long_reasoning),
+            None
+        );
+
+        // 干净的用户兜底提示（不含 finish_reason、不重复思维链）：照常下发
+        assert_eq!(
+            select_stream_content_fallback(
+                "（模型本次未产出正式答复，请重试）",
+                "Simple arithmetic: 17*23 = 391,"
+            ),
+            Some("（模型本次未产出正式答复，请重试）".to_string())
+        );
+
+        // 简短真实正文偶然出现在思维链里时，不应被误杀
+        assert_eq!(
+            select_stream_content_fallback("在的", "用户问在吗，回答在的"),
+            Some("在的".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn sse_endpoint_reasoning_only_never_leaks_finish_reason_or_repeats_reasoning() {
+        let mock_sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"思考段落一：\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"17*23 = 391,\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":16,\"total_tokens\":28}}\n\n",
+            "data: [DONE]\n\n"
+        );
+
+        let mock_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mock_addr = mock_listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut sock, _)) = mock_listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{mock_sse}"
+                );
+                let _ = sock.write_all(resp.as_bytes());
+                let _ = sock.flush();
+            }
+        });
+
+        let mut app_cfg = AppConfig::default();
+        app_cfg.llm.base_url = format!("http://{mock_addr}/v1");
+        app_cfg.llm.api_key = "test-key".into();
+        app_cfg.llm.model = "test-reasoning-model".into();
+        app_cfg.usage.enabled = false;
+
+        let tools_prefix = ToolRegistry::render_for_prefix_with_memory_state(false);
+        let prefix = Arc::new(StaticPrefix::build(
+            SYSTEM_PROMPT,
+            &tools_prefix,
+            &Persona::default(),
+            STATIC_RULES,
+        ));
+        let shared = SharedResources::new(app_cfg.llm.clone());
+        let lazy_pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect_lazy("postgres://u:p@127.0.0.1:1/yq_test")
+            .unwrap();
+
+        let state = ApiState {
+            app_cfg,
+            prefix,
+            shared,
+            memories: Memories::new(lazy_pool),
+            pool: None,
+            delegator: None,
+            bearer_token: Some("local-secret".into()),
+            semaphore: Arc::new(Semaphore::new(4)),
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, build_router(state)).await;
+        });
+
+        let body = {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut stream = tokio::net::TcpStream::connect(api_addr).await.unwrap();
+            let payload = json!({
+                "model": "yunqiagent",
+                "messages": [{"role": "user", "content": "请计算 17*23"}],
+                "stream": true
+            })
+            .to_string();
+            let req = format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: {api_addr}\r\nContent-Type: application/json\r\nAuthorization: Bearer local-secret\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                payload.len(),
+                payload
+            );
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let mut buf = Vec::new();
+            stream.read_to_end(&mut buf).await.unwrap();
+            String::from_utf8_lossy(&buf).into_owned()
+        };
+
+        assert!(body.starts_with("HTTP/1.1 200"), "body: {body}");
+        assert!(body.contains("data: [DONE]"), "body: {body}");
+
+        let mut reasoning_all = String::new();
+        let mut content_all = String::new();
+        for line in body.lines() {
+            let Some(data) = line.strip_prefix("data: ") else {
+                continue;
+            };
+            let data = data.trim();
+            if data == "[DONE]" {
+                continue;
+            }
+            if let Ok(v) = serde_json::from_str::<Value>(data) {
+                if let Some(r) = v["choices"][0]["delta"]["reasoning_content"].as_str() {
+                    reasoning_all.push_str(r);
+                }
+                if let Some(c) = v["choices"][0]["delta"]["content"].as_str() {
+                    content_all.push_str(c);
+                }
+            }
+        }
+
+        assert_eq!(reasoning_all, "思考段落一：17*23 = 391,");
+        assert!(
+            !content_all.contains("finish_reason"),
+            "delta.content 不得包含 finish_reason，实际: {content_all:?}"
+        );
+        assert!(
+            !content_all.contains("思考段落一") && !content_all.contains("17*23 = 391"),
+            "已通过 reasoning_content 流出的思维链不得回灌进 delta.content，实际: {content_all:?}"
+        );
+        assert!(
+            !content_all.trim().is_empty(),
+            "无流式正文时应保留干净的用户可见兜底提示"
+        );
     }
 }

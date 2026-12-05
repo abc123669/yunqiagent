@@ -1023,36 +1023,7 @@ impl Agent {
                 None => turn_usage.add_estimated_output(output_charge as i64),
             }
 
-            let text = response.first_text().unwrap_or_default();
-
-            // 推理模型兼容：思维链吃满 token 时 `content` 可能为空，
-            // 此时用思维链末尾兜底（避免"模型有输出却回空"）
-            let text = if text.trim().is_empty() {
-                if let Some(reasoning) = response.first_reasoning() {
-                    if !reasoning.trim().is_empty() {
-                        tracing::warn!("模型正文为空（推理模型 token 用尽？），降级使用思维链");
-                        let finish = response.finish_reason().unwrap_or_default();
-                        format!(
-                            "（模型思考过程未产出正式答复，finish_reason={}）\n{}",
-                            finish,
-                            tail_chars(&reasoning, 400)
-                        )
-                    } else {
-                        text
-                    }
-                } else {
-                    text
-                }
-            } else {
-                text
-            };
-
-            let text = if text.trim().is_empty() {
-                // 彻底空响应：明确告知，不静默
-                "（模型未返回任何内容，请重试或换模型）".to_string()
-            } else {
-                text
-            };
+            let text = resolve_round_text(&response);
 
             // 调试探针：落盘模型原始响应，便于诊断工具调用解析问题
             if std::env::var("YQ_DEBUG_RAW").is_ok() {
@@ -1525,6 +1496,7 @@ impl Agent {
         // 原生流式工具调用：终止片上由 yq-llm 聚合好，这里收集后回填到响应，
         // 否则 TUI（streaming:true + Auto）路径会静默丢弃工具调用。
         let mut tool_calls: Vec<yq_llm::types::ChatToolCall> = Vec::new();
+        let mut stream_finish_reason: Option<String> = None;
         let mut filter = crate::desktop::ToolTextFilter::default();
         let mut rx = tokio::select! {
             result = self.llm.complete_stream_with_budget(request, budget) => result?,
@@ -1551,6 +1523,9 @@ impl Agent {
             if !chunk.tool_calls.is_empty() {
                 tool_calls = chunk.tool_calls.clone();
             }
+            if chunk.finish_reason.is_some() {
+                stream_finish_reason = chunk.finish_reason.clone();
+            }
             if chunk.is_final {
                 break;
             }
@@ -1573,11 +1548,12 @@ impl Agent {
         if stop.is_stopped() && text.trim().is_empty() {
             text = "（已停止生成）".into();
         }
-        // 有工具调用时 finish_reason 用 tool_calls，让 Agent 循环走原生协议分支。
-        let finish_reason = if tool_calls.is_empty() {
-            "stop"
-        } else {
+        // 有工具调用时 finish_reason 用 tool_calls，让 Agent 循环走原生协议分支；
+        // 否则保留上游真实 finish_reason（如 length），便于截断检测与日志诊断。
+        let finish_reason = if !tool_calls.is_empty() {
             "tool_calls"
+        } else {
+            stream_finish_reason.as_deref().unwrap_or("stop")
         };
         let reasoning_opt = (!reasoning.is_empty()).then_some(reasoning);
         let message = if tool_calls.is_empty() {
@@ -2358,13 +2334,35 @@ fn render_tool_result(
     out.push_str("\n[/TOOL_RESULT]");
     out
 }
-/// 取字符串末尾 `n` 个字符（保留推理模型思考的收尾部分）。
-fn tail_chars(s: &str, n: usize) -> String {
-    let chars: Vec<char> = s.chars().collect();
-    if chars.len() <= n {
-        return s.to_string();
+/// 解析单轮响应中面向用户的正文文本。
+///
+/// 纪律：
+/// 1. 存在正文时原样返回；
+/// 2. 仅有原生 `tool_calls` 而正文为空时保持空串，不注入误导性兜底文案；
+/// 3. 推理模型仅产出 `reasoning_content` 而正文为空时，内部状态（`finish_reason` 等）
+///    只记入日志，**绝不**拼进面向用户的 `reply.text`，也**绝不**把思维链回灌进正文；
+/// 4. 既无正文也无思维链与工具调用时，给出明确的空响应提示。
+fn resolve_round_text(response: &yq_llm::types::ChatResponse) -> String {
+    let text = response.first_text().unwrap_or_default();
+    if !text.trim().is_empty() {
+        return text;
     }
-    chars[chars.len() - n..].iter().collect()
+    if !response.first_tool_calls().is_empty() {
+        return String::new();
+    }
+    if let Some(reasoning) = response.first_reasoning() {
+        if !reasoning.trim().is_empty() {
+            let finish = response.finish_reason().unwrap_or_default();
+            tracing::warn!(
+                finish_reason = %finish,
+                reasoning_chars = reasoning.chars().count(),
+                "模型正文为空（推理模型未产出正式答复），仅保留思维链于 reasoning 通道"
+            );
+            return "（模型本次未产出正式答复，请重试）".to_string();
+        }
+    }
+    // 彻底空响应：明确告知，不静默
+    "（模型未返回任何内容，请重试或换模型）".to_string()
 }
 
 /// Conservative completion-token estimate for providers that omit `usage`.
@@ -4713,5 +4711,77 @@ mod tests {
         assert_eq!(ToolProtocol::parse(""), ToolProtocol::Auto);
         // 默认即 Auto
         assert_eq!(ToolProtocol::default(), ToolProtocol::Auto);
+    }
+
+    #[test]
+    fn resolve_round_text_never_leaks_finish_reason_or_reasoning_into_content() {
+        // 推理模型仅返回思维链、正文为空：不得包含 finish_reason，不得回灌思维链
+        let reasoning_only: yq_llm::types::ChatResponse = serde_json::from_value(serde_json::json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "reasoning_content": "Simple arithmetic: 17*23 = 391,"
+                },
+                "finish_reason": "length"
+            }]
+        }))
+        .unwrap();
+        let resolved = resolve_round_text(&reasoning_only);
+        assert!(
+            !resolved.contains("finish_reason"),
+            "reply.text 不得包含内部 finish_reason 字段，实际: {resolved:?}"
+        );
+        assert!(
+            !resolved.contains("Simple arithmetic"),
+            "reply.text 不得回灌思维链正文，实际: {resolved:?}"
+        );
+        assert!(!resolved.trim().is_empty(), "应保留干净的用户可见兜底提示");
+
+        // 正常正文：原样透传
+        let normal: yq_llm::types::ChatResponse = serde_json::from_value(serde_json::json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "在的，有什么需要帮忙？",
+                    "reasoning_content": "用户问在吗"
+                },
+                "finish_reason": "stop"
+            }]
+        }))
+        .unwrap();
+        assert_eq!(resolve_round_text(&normal), "在的，有什么需要帮忙？");
+
+        // 原生 tool_calls 且无正文：保持空串，不污染工具调用历史
+        let native_tool: yq_llm::types::ChatResponse = serde_json::from_value(serde_json::json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "reasoning_content": "先读文件",
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "read", "arguments": "{\"path\":\"/tmp/a\"}"}
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        }))
+        .unwrap();
+        assert_eq!(resolve_round_text(&native_tool), "");
+
+        // 彻底空响应（无正文、无思维链、无工具）：给出空响应兜底提示
+        let empty: yq_llm::types::ChatResponse = serde_json::from_value(serde_json::json!({
+            "choices": [{
+                "message": {"role": "assistant", "content": ""},
+                "finish_reason": "stop"
+            }]
+        }))
+        .unwrap();
+        assert_eq!(
+            resolve_round_text(&empty),
+            "（模型未返回任何内容，请重试或换模型）"
+        );
     }
 }
