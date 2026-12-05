@@ -1,8 +1,8 @@
 # yunqiagent
 
 > 整合 Hermes / Pi Agent / Cloud Code / OpenClaw / DSH 五家精华的 AI Agent，
-> 通过 OneBot11 接入 QQ，日常在 TUI / REPL 使用。
-> 完整规格见 [`SPEC.md`](./SPEC.md)。
+> 通过 OneBot11 / QQ 官方机器人 / OpenAI 兼容 HTTP API 接入，日常在 TUI / REPL 使用。
+> 完整规格见 [`SPEC.md`](./SPEC.md)，后续演进与接手指南见 [`docs/后续计划.md`](./docs/后续计划.md)。
 
 ## 三条硬性约束
 
@@ -20,9 +20,9 @@
 | 四 | yq-plugin（双轨）+ yq-llm（真实模型）+ RRF 混合检索 | ✅ |
 | 五 | 可观测性 + 性能调优 | 🟡 可观测性已完成（内存监控 + 崩溃循环守卫），性能调优进行中 |
 | 追加 | **yq-qqofficial**（QQ 开放平台官方机器人接入） | ✅ |
+| 追加 | **HTTP API（`serve-api`）**（OpenAI 兼容流式 SSE / 鉴权 / 多轮 / 断连取消） | 🟡 已编译与本地端到端通过；真实上游首帧待有效 API Key 复测 |
 
-**当前状态：可运行、可上线。** 全 workspace 编译通过，**307 个测试全绿**，
-REPL 与工具调用已接真实模型端到端验证；官方 QQ 机器人链路已用真实腾讯 API 验证。
+**当前状态（2026-12-05 复核）：** 全 workspace（17 个 crate）编译通过，**882 个测试全绿**（11 个依赖外部 DB/实环境的测试 ignored）。REPL、工具调用、官方 QQ 机器人与分布式 Master/Worker 已验证；`serve-api` 已通过编译、单测（4/4）与本地模拟上游零缓冲流式端到端测试，真实上游首帧时间因 mc99 当前 API Key 失效（401）待补测。
 
 ## 环境要求
 
@@ -39,19 +39,28 @@ yunqiagent/
 ├── docker-compose.yml         # PostgreSQL 16 + pgvector + 树莓派调优
 ├── systemd/
 │   └── yunqiagent.service     # systemd 单元（MemoryMax=150M）
+├── docs/
+│   └── 后续计划.md             # 项目现状、P0/P1/P2 清单、接手建议与两周里程碑
+├── 修复说明.md                # 历史修复清单与验收证据
 ├── crates/
 │   ├── yq-core/               # Agent 核心：五工具 + KV-cache 前缀组装 + persona + 备份队列
 │   │   └── tests/cache_prefix_stability.rs
-│   ├── yq-db/                 # sqlx 连接池 + 迁移
+│   ├── yq-db/                 # sqlx 连接池 + 迁移（001~011）
 │   ├── yq-memory/             # 分层记忆 + RRF 混合检索（search.rs）
-│   ├── yq-llm/                # 模型层：OpenAI 兼容 + 流式 SSE + KV-cache 友好组装
+│   ├── yq-llm/                # 模型层：OpenAI 兼容 + 流式 SSE + KV-cache 友好组装 + fallback
 │   ├── yq-heartbeat/          # 非阻塞心跳调度
 │   ├── yq-onebot/             # OneBot11 协议层（正向 + 反向 WS）
 │   ├── yq-qqofficial/         # QQ 开放平台官方机器人（Access Token + WS 网关 + REST）
 │   ├── yq-qq/                 # QQ 业务层（触发判定 / 路由 / 分片）
 │   ├── yq-plugin/             # 插件宿主（WASM feature + 外部进程轨）
 │   ├── yq-tui/                # ratatui 全屏界面
-│   └── yq-cli/                # 主二进制（migrate/repl/tui/serve/serve-official/mem/config）
+│   ├── yq-distributed/        # 分布式任务/Worker/Provider 协议定义
+│   ├── yq-master/             # 分布式 Master 控制面（Tailnet WS + 租约调度）
+│   ├── yq-worker/             # 轻量级本地 Worker（执行器探测与任务拉取）
+│   ├── yq-hub/                # Unified Agent Hub（本机直管外部执行器调度）
+│   ├── yq-usage/              # Usage Center（用量流水、配额快照与采集）
+│   ├── yq-life/               # Life Loop（心迹：定时唤醒探索与分享门禁）
+│   └── yq-cli/                # 主二进制（migrate/repl/tui/serve/serve-official/serve-api/hub/life/usage/mem/config）
 └── .env.example
 ```
 
@@ -91,6 +100,7 @@ yunqiagent repl              # 交互式对话（真实模型）
 yunqiagent tui               # 全屏 TUI
 yunqiagent serve             # QQ 服务（OneBot11 + 心跳）
 yunqiagent serve-official    # QQ 官方机器人服务
+yunqiagent serve-api         # OpenAI 兼容流式 HTTP API（默认 127.0.0.1:18900）
 yunqiagent mem list          # 记忆列表
 yunqiagent config            # 查看生效配置（密钥遮蔽）
 ```
@@ -216,6 +226,56 @@ yunqiagent serve-official           # 正式服务
 - **关闭码 4009 必须重新 Identify**，不能 Resume（会话已失效）
 - **@ 判定用 `mentions[].bot`**，不要用 `<@` 字符串匹配（@ 普通用户也会产生 `<@xxx>`）
 - ⚠️ **同一 AppID 只能有一个 WebSocket 连接** —— 与 Hermes 网关共用同一 bot 会互相抢事件
+
+### HTTP API（`serve-api`）
+
+面向 Hermes Chat 等本地前端暴露 **OpenAI 兼容流式 HTTP API**（实现位于 [`crates/yq-cli/src/api.rs`](./crates/yq-cli/src/api.rs)），复用 `yq-llm` + `Agent` 的完整流式管线、KV-cache 固定前缀与记忆注入能力。
+
+**启动命令与默认监听**：
+
+```bash
+# 默认监听 127.0.0.1:18900（本地免密）
+yunqiagent serve-api
+
+# 指定监听地址与 Bearer 鉴权令牌（也支持环境变量 YQ_API_BIND / YQ_API_TOKEN）
+yunqiagent serve-api --bind 127.0.0.1:18900 --token "your-local-token"
+
+# 附带打印 KV-cache 固定区前缀 SHA256
+yunqiagent --debug-cache-prefix serve-api
+```
+
+**端点与事件格式**：
+
+| 端点 | 鉴权 | 说明 |
+|---|---|---|
+| `GET /health` | 无 | 健康检查，返回 `ok`、`service`、`model`、`db_connected` |
+| `GET /v1/models` | Bearer（若配置） | 返回 OpenAI 模型列表，固定包含 `"yunqiagent"` 及当前主模型与 `fallback` 模型 |
+| `POST /v1/chat/completions` | Bearer（若配置） | 支持 `stream: true`（SSE）与 `stream: false`（JSON）；`model` 别名 `yunqiagent`/`yunqi`/`default`/`auto`/`hermes-agent` 映射主模型 |
+
+- **SSE 流式事件（`stream: true`）**：
+  - 响应头附带 `Cache-Control: no-cache, no-transform` 与 `X-Accel-Buffering: no`，每 15 秒发送一次 keep-alive 帧
+  - 首帧含 `choices[0].delta.role = "assistant"`
+  - 思考过程实时逐片透传为 `choices[0].delta.reasoning_content`（工具执行进度摘要同样通过 `delta.reasoning_content` 推送）
+  - 正文实时逐片透传为 `choices[0].delta.content`
+  - 结束帧含 `choices[0].finish_reason = "stop"` 及 `usage`（若有），随后发送 `data: [DONE]`
+  - 上游失败时输出 OpenAI 风格 `{"error": {...}}` 数据帧并以 `data: [DONE]` 结束
+- **非流式响应（`stream: false` 或缺省）**：返回标准 `chat.completion` JSON，`choices[0].message` 含 `content` 与可选 `reasoning_content`，并附带 `usage`。
+
+**鉴权、多轮与断连取消**：
+
+- **鉴权与 CORS**：配置 `--token` 或 `YQ_API_TOKEN` 后，`/v1/*` 强制校验 `Authorization: Bearer <token>`（缺失或错误返回 `401 invalid_api_key`）；监听非回环地址且未配令牌会输出 warning；全端点启用 CORS（`Access-Control-Allow-Origin: *`，允许 `GET, POST, OPTIONS` 与 `Authorization, Content-Type`）。
+- **多轮 `messages`**：支持 `system` / `developer`（追加至动态区客户端指令，不污染固定前缀）、`user`、`assistant`、`tool`（保留 `tool_call_id`）及 OpenAI 内容数组中的 `text` 项；取最后一条非空 `user` 消息为本轮输入，其余作为历史上下文（`history_window >= 40`）。
+- **并发与降级**：最多 16 并发请求（超限返回 `429 rate_limit_exceeded`）；启动时 PostgreSQL 连接超时 2s 自动降级无库模式继续运行；单轮记忆检索限时 300ms，超时自动跳过以保障首帧速度。
+- **断连取消**：SSE 流绑定 `StopOnDrop` 守卫，客户端提前断连（Drop 响应流）时自动触发 `StopSignal`，立即中止上游 LLM 请求与工具循环并释放并发许可。
+
+**验证状态（2026-12-05，mc99 x86_64）**：
+
+| 检查项 | 状态 | 实测记录 |
+|---|---|---|
+| 编译与单测 | ✅ 已通过 | 全 workspace 与 `yq-cli` 编译通过；`api::tests` 4/4 通过（同步修复了选中 fallback 模型时 `resolve_llm_config` 重复追加自身导致 `500 agent_init_failed` 的问题） |
+| 真实环境启动与 `/health`、`/v1/models` | ✅ 已通过 | 本机 `127.0.0.1:18900` 被既有 `node` 进程（pid=2724484）占用，改绑 `127.0.0.1:18901` 启动成功；本机 PG 报 `global/pg_filenode.map: Permission denied` 自动降级无库模式；`/health` 200（9.8ms）；`/v1/models` 无令牌 401 / 带令牌 200（0.9ms） |
+| 本地模拟 SSE 上游端到端（零缓冲 / 多轮 / 断连） | ✅ 已通过 | 绑定 `127.0.0.1:18902`，模拟上游 20ms 发首帧 `reasoning_content`、再隔 350ms 发 `content`：实测首个 `delta.reasoning_content` 到达 **24.0ms**（自身转发开销 ~4ms），首个 `delta.content` 到达 **374.1ms**；多轮上下文、非流式响应与客户端断连取消均通过 |
+| 真实上游首帧 `delta.reasoning_content`（目标 `<3s`） | ❌ 未通过（凭据阻塞） | mc99 当前 `~/.yunqiagent/config.toml` 配置的 `https://api2.cxnnn.cn/v1` 返回上游 `401 invalid_api_key`（1.219s 收到透传错误帧与 `[DONE]`），未测得真实模型首帧时间，需更换有效 API Key 后复测 |
 
 ### 记忆系统
 

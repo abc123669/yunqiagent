@@ -5,6 +5,7 @@
 //!   repl                       交互式 REPL（已接入真实 LLM）
 //!   tui                        全屏 TUI（ratatui 流式界面）
 //!   serve                      启动 QQ 服务（OneBot11 正向/反向 WS + 心跳）
+//!   serve-api                  启动 OpenAI 兼容流式 HTTP API（默认 127.0.0.1:18900）
 //!   mem add <kind> <content>   写入一条记忆
 //!   mem list [--kind <k>]      列出记忆
 //!
@@ -23,6 +24,7 @@
 #![allow(clippy::assertions_on_constants)]
 
 mod agent;
+mod api;
 mod checkpoint;
 mod config;
 mod delivery;
@@ -203,6 +205,16 @@ enum Command {
         /// 只测试连通性：获取 token + 查机器人信息后退出
         #[arg(long)]
         probe: bool,
+    },
+
+    /// 启动 OpenAI 兼容流式 HTTP API（供 Hermes Chat 等本地前端接入）
+    ServeApi {
+        /// 监听地址（默认 127.0.0.1:18900，可用 YQ_API_BIND 覆盖）
+        #[arg(long, env = "YQ_API_BIND", default_value = "127.0.0.1:18900")]
+        bind: SocketAddr,
+        /// Bearer 鉴权令牌（可选；未设置时不校验，或通过 YQ_API_TOKEN 启用）
+        #[arg(long, env = "YQ_API_TOKEN")]
+        token: Option<String>,
     },
 
     /// 记忆相关操作
@@ -429,6 +441,7 @@ async fn main() -> Result<()> {
         Command::Usage { action } => usage_cli::cmd_usage(action).await,
         Command::Config { init } => cmd_config(init),
         Command::ServeOfficial { probe } => cmd_serve_official(probe).await,
+        Command::ServeApi { bind, token } => api::run(bind, token, cli.debug_cache_prefix).await,
         Command::Checkpoint {
             dir,
             task_id,

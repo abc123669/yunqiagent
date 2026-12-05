@@ -168,6 +168,15 @@ pub struct RawToolCall {
 const MAX_MALFORMED_ROUNDS: usize = 3;
 const MAX_PARALLEL_READS: usize = 4;
 
+/// 流式输出增量事件（区分思维链与可见正文，供 HTTP SSE 等调用方实时消费）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamDelta<'a> {
+    /// 思维链增量（`delta.reasoning_content`）
+    Reasoning(&'a str),
+    /// 可见正文增量（已过滤工具调用标记）
+    Content(&'a str),
+}
+
 /// 单轮进度（用于实时汇报）。
 #[derive(Debug, Clone)]
 pub struct RoundProgress {
@@ -736,11 +745,57 @@ impl Agent {
         memories: &[String],
         user: &str,
         mut on_delta: F,
-        mut on_progress: H,
+        on_progress: H,
         stop: crate::stop::StopSignal,
     ) -> Result<AgentReply>
     where
         F: FnMut(&str),
+        H: FnMut(&RoundProgress),
+    {
+        self.respond_inner(
+            history,
+            memories,
+            user,
+            |ev| {
+                if let StreamDelta::Content(s) = ev {
+                    on_delta(s);
+                }
+            },
+            on_progress,
+            stop,
+        )
+        .await
+    }
+
+    /// 与 [`respond`] 同源，但流式回调同时实时下发思维链增量与正文增量。
+    pub async fn respond_stream<F, H>(
+        &self,
+        history: &[Message],
+        memories: &[String],
+        user: &str,
+        on_delta: F,
+        on_progress: H,
+        stop: crate::stop::StopSignal,
+    ) -> Result<AgentReply>
+    where
+        F: FnMut(StreamDelta<'_>),
+        H: FnMut(&RoundProgress),
+    {
+        self.respond_inner(history, memories, user, on_delta, on_progress, stop)
+            .await
+    }
+
+    async fn respond_inner<F, H>(
+        &self,
+        history: &[Message],
+        memories: &[String],
+        user: &str,
+        mut on_delta: F,
+        mut on_progress: H,
+        stop: crate::stop::StopSignal,
+    ) -> Result<AgentReply>
+    where
+        F: FnMut(StreamDelta<'_>),
         H: FnMut(&RoundProgress),
     {
         // 滚动窗口：只保留最近 N 条历史
@@ -1443,7 +1498,7 @@ impl Agent {
         // 流式重放给调用方（保证 UI 呈现一致：真实流式与非流式共用同一回调路径）
         if !self.config.streaming {
             for ch in final_text.chars() {
-                on_delta(&ch.to_string());
+                on_delta(StreamDelta::Content(&ch.to_string()));
             }
         }
 
@@ -1457,7 +1512,7 @@ impl Agent {
     }
 
     /// Consume SSE while keeping cancellation responsive during both headers and token reads.
-    async fn desktop_stream<F: FnMut(&str)>(
+    async fn desktop_stream<F: FnMut(StreamDelta<'_>)>(
         &self,
         request: yq_llm::types::ChatRequest,
         stop: &crate::stop::StopSignal,
@@ -1465,6 +1520,7 @@ impl Agent {
         budget: &mut yq_llm::client::RequestBudget,
     ) -> Result<yq_llm::types::ChatResponse> {
         let mut text = String::new();
+        let mut reasoning = String::new();
         let mut usage: Option<yq_llm::types::Usage> = None;
         // 原生流式工具调用：终止片上由 yq-llm 聚合好，这里收集后回填到响应，
         // 否则 TUI（streaming:true + Auto）路径会静默丢弃工具调用。
@@ -1498,15 +1554,21 @@ impl Agent {
             if chunk.is_final {
                 break;
             }
-            text.push_str(&chunk.text);
-            let visible = filter.push(&chunk.text);
-            if !visible.is_empty() {
-                on_delta(&visible);
+            if !chunk.reasoning.is_empty() {
+                reasoning.push_str(&chunk.reasoning);
+                on_delta(StreamDelta::Reasoning(&chunk.reasoning));
+            }
+            if !chunk.text.is_empty() {
+                text.push_str(&chunk.text);
+                let visible = filter.push(&chunk.text);
+                if !visible.is_empty() {
+                    on_delta(StreamDelta::Content(&visible));
+                }
             }
         }
         let rest = filter.finish();
         if !rest.is_empty() {
-            on_delta(&rest);
+            on_delta(StreamDelta::Content(&rest));
         }
         if stop.is_stopped() && text.trim().is_empty() {
             text = "（已停止生成）".into();
@@ -1517,10 +1579,20 @@ impl Agent {
         } else {
             "tool_calls"
         };
+        let reasoning_opt = (!reasoning.is_empty()).then_some(reasoning);
         let message = if tool_calls.is_empty() {
-            serde_json::json!({"role":"assistant","content":text})
+            serde_json::json!({
+                "role": "assistant",
+                "content": text,
+                "reasoning_content": reasoning_opt
+            })
         } else {
-            serde_json::json!({"role":"assistant","content":text,"tool_calls":tool_calls})
+            serde_json::json!({
+                "role": "assistant",
+                "content": text,
+                "reasoning_content": reasoning_opt,
+                "tool_calls": tool_calls
+            })
         };
         Ok(serde_json::from_value(serde_json::json!({
             "choices":[{"message":message,"finish_reason":finish_reason}],

@@ -493,11 +493,13 @@ impl StreamEvent {
     }
 }
 
-/// 面向调用方的 token 分片（TUI / REPL 逐 token 渲染用）。
+/// 面向调用方的 token 分片（TUI / REPL / API 逐 token 渲染用）。
 #[derive(Debug, Clone)]
 pub struct TokenChunk {
     /// 文本分片
     pub text: String,
+    /// 思维链分片（推理模型 `delta.reasoning_content` 实时增量）
+    pub reasoning: String,
     /// 是否最后一片
     pub is_final: bool,
     /// Terminal error diagnostic. Failed streams must not resemble successful

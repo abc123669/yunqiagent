@@ -68,8 +68,9 @@ url        = "2.5"
 thiserror = "2"
 anyhow    = "1"
 
-# CLI
+# CLI / HTTP
 clap = { version = "4", features = ["derive", "env"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 
 # 日志
 tracing            = "0.1"

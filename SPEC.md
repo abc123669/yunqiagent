@@ -358,3 +358,59 @@ yunqiagent/
 不要问选型，不要问要不要 Rust。KV-cache 前缀固定是硬性要求，心跳非阻塞是硬性要求，备份后台慢速是硬性要求。
 
 以上 8 份全部读完后再开始。收到请回复"全部已读，开始阶段一"。
+
+---
+
+# 补充规格（2026-12-05）
+
+## 二十、HTTP API 服务规格（`serve-api`）
+
+面向 Hermes Chat 等本地前端暴露 OpenAI 兼容的流式 HTTP API，复用 `yq-llm` + `Agent` 的流式管线、KV-cache 固定前缀与分层记忆注入能力。
+
+### 1. 启动与监听
+
+- 命令：`yunqiagent serve-api [--bind <ADDR>] [--token <TOKEN>] [--debug-cache-prefix]`
+- 默认监听地址：`127.0.0.1:18900`（可用 `--bind` 或环境变量 `YQ_API_BIND` 覆盖）
+- 鉴权令牌：可选，支持 `--token` 或环境变量 `YQ_API_TOKEN`；未设置时本地免密，监听非回环地址且未设令牌时打印告警日志
+- 响应头：支持 CORS（`Access-Control-Allow-Origin: *`，允许 `GET, POST, OPTIONS` 与 `Authorization, Content-Type`）；SSE 响应强制附带 `Cache-Control: no-cache, no-transform` 与 `X-Accel-Buffering: no` 防止代理缓冲
+
+### 2. 端点清单
+
+| 方法与路径 | 鉴权 | 说明 |
+|---|---|---|
+| `GET /health` | 否 | 健康检查，返回 `{"ok": true, "service": "yunqiagent-api", "model": "...", "db_connected": bool}` |
+| `GET /v1/models` | 是（启用令牌时） | 返回 OpenAI 模型列表对象，固定包含 `"yunqiagent"` 及当前主模型与 `fallback` 模型 ID |
+| `POST /v1/chat/completions` | 是（启用令牌时） | 支持 `stream: true`（SSE 流式）与 `stream: false`（同步 JSON），支持可选 `temperature`、`max_tokens`、`model` 别名路由（`yunqiagent` / `yunqi` / `default` / `auto` / `hermes-agent` 均映射到主模型） |
+
+### 3. 事件与响应格式
+
+- **流式模式（`stream: true`）**：
+  - 首条业务帧注入 `delta.role = "assistant"`
+  - 实时逐片透传思考增量 `delta.reasoning_content` 与正文增量 `delta.content`（零缓冲，工具执行摘要以 `delta.reasoning_content` 推送）
+  - 结束时发送 `finish_reason = "stop"` 帧（若存在有效统计则附带 `usage`），随后发送终止帧 `data: [DONE]`
+  - 每 15 秒发送一次 SSE keep-alive 注释帧，防止空闲连接超时
+  - 运行期上游失败时在 SSE 流中发送 OpenAI 风格 `{"error": {...}}` 数据帧并以 `data: [DONE]` 收尾
+- **非流式模式（`stream: false` 或缺省）**：
+  - 返回标准 `chat.completion` JSON，`choices[0].message` 包含 `role`、`content`，若有思考过程则附带 `reasoning_content`，并附带 `usage` 统计
+- **鉴权与请求错误**：
+  - 未带或无效 Bearer Token 返回 HTTP `401`（`code: "invalid_api_key"`）
+  - 非法 `messages` 返回 HTTP `400`（`code: "invalid_messages"`）
+  - 超出并发上限返回 HTTP `429`（`code: "rate_limit_exceeded"`）
+
+### 4. 多轮会话、并发、降级与断连取消
+
+- **多轮 `messages` 解析**：兼容 `system` / `developer`（注入动态区客户端系统指令）、`user`、`assistant`、`tool`（保留 `tool_call_id`）及 OpenAI 多段内容数组中的 `text` 字段；最后一条非空 `user` 消息作为当前轮输入，其余前置消息作为历史上下文（`history_window >= 40`）
+- **KV-cache 纪律**：复用 `StaticPrefix` 固定区，客户端 `system` 指令与记忆检索结果一律仅追加至动态区
+- **并发与降级**：内置 `Semaphore(16)` 并发上限；启动时 PostgreSQL 连接超时 2 秒即自动降级为无库模式（不阻断 HTTP 服务启动）；每轮记忆检索设 300ms 超时，超时跳过注入以保护首帧延迟
+- **断连取消**：通过 `StopOnDrop` 守卫绑定 SSE 响应流生命周期，客户端提前断开时立即触发 `StopSignal` 中止上游 LLM 流与工具循环，并释放并发许可
+
+### 5. 延迟目标与当前验证状态（2026-12-05，mc99 x86_64）
+
+- **目标**：流式请求首个 `delta.reasoning_content` 帧到达时间 `< 3s`
+- **已验证项**：
+  - 全 workspace 与 `yq-cli` 编译通过；`api::tests` 单元测试 4/4 通过（并修复选中 fallback 模型时重复追加自身导致 `LlmConfig::validate()` 报 500 的问题）
+  - 本地 mock SSE 上游端到端实测（`127.0.0.1:18902`）：上游 20ms 发首帧时，客户端 **24.0ms** 收到首帧 `delta.reasoning_content`（服务自身转发开销 ~4ms，确认零缓冲实时透传）；`delta.content` 按上游节奏于 374.1ms 到达；Bearer 鉴权、多轮上下文、非流式响应与客户端断连取消均通过
+  - 真实环境启动与基础接口（因 `127.0.0.1:18900` 被本机 `node` 进程占用，实测绑定 `127.0.0.1:18901`）：`GET /health` 200（9.8ms，PG 权限故障时自动降级无库模式），`GET /v1/models` 无令牌 401 / 带令牌 200（0.9ms）
+- **未通过 / 阻塞项**：
+  - 真实上游 LLM 首帧 `< 3s` **未通过（受环境凭据阻塞）**：mc99 当前 `~/.yunqiagent/config.toml` 配置的 `https://api2.cxnnn.cn/v1` 返回上游 `401 invalid_api_key`（1.219s 收到透传错误帧与 `[DONE]`），需配置有效 API Key 后补测真实模型首帧时间
+

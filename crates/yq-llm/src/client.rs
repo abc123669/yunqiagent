@@ -1730,6 +1730,7 @@ impl LlmClient {
                         let _ = tx
                             .send(TokenChunk {
                                 text: String::new(),
+                                reasoning: String::new(),
                                 is_final: true,
                                 error,
                                 error_class: class,
@@ -1763,31 +1764,27 @@ impl LlmClient {
                             if ev.usage.is_some() {
                                 stream_usage = ev.usage.clone();
                             }
-                            if let Some(text) = ev.delta_text() {
-                                if !text.is_empty() {
-                                    sent_any = true;
-                                    if tx
-                                        .send(TokenChunk {
-                                            text: text.to_string(),
-                                            is_final: false,
-                                            error: None,
-                                            error_class: None,
-                                            usage: None,
-                                            tool_calls: Vec::new(),
-                                            finish_reason: None,
-                                        })
-                                        .await
-                                        .is_err()
-                                    {
-                                        return; // 接收端关闭
-                                    }
-                                }
-                            }
-                            // 推理模型可能只流 reasoning_content：只要出现过推理，
-                            // 就不能把「正文为空」当成失败终止（否则会误报）。
-                            if let Some(reasoning) = ev.delta_reasoning() {
-                                if !reasoning.is_empty() {
-                                    sent_any = true;
+                            // 实时透传推理模型思维链增量与正文增量：只要任一非空就立刻发送分片，
+                            // 不等推理结束再出正文（保证首帧 <3s 与逐字思考）。
+                            let text_delta = ev.delta_text().filter(|s| !s.is_empty());
+                            let reasoning_delta = ev.delta_reasoning().filter(|s| !s.is_empty());
+                            if text_delta.is_some() || reasoning_delta.is_some() {
+                                sent_any = true;
+                                if tx
+                                    .send(TokenChunk {
+                                        text: text_delta.unwrap_or("").to_string(),
+                                        reasoning: reasoning_delta.unwrap_or("").to_string(),
+                                        is_final: false,
+                                        error: None,
+                                        error_class: None,
+                                        usage: None,
+                                        tool_calls: Vec::new(),
+                                        finish_reason: None,
+                                    })
+                                    .await
+                                    .is_err()
+                                {
+                                    return; // 接收端关闭
                                 }
                             }
                             // 原生工具调用增量：按 index 聚合，终止片统一下发。
@@ -1819,6 +1816,7 @@ impl LlmClient {
                                 let _ = tx
                                     .send(TokenChunk {
                                         text: String::new(),
+                                        reasoning: String::new(),
                                         is_final: true,
                                         error,
                                         error_class: class,
@@ -1877,6 +1875,7 @@ impl LlmClient {
             let _ = tx
                 .send(TokenChunk {
                     text: String::new(),
+                    reasoning: String::new(),
                     is_final: true,
                     error: stream_error,
                     error_class: stream_error_class,
@@ -1909,8 +1908,10 @@ impl LlmClient {
             if chunk.is_final {
                 break;
             }
-            out.push_str(&chunk.text);
-            on_delta(&chunk.text);
+            if !chunk.text.is_empty() {
+                out.push_str(&chunk.text);
+                on_delta(&chunk.text);
+            }
         }
         Ok(out)
     }
@@ -3488,6 +3489,50 @@ data: [DONE]
         assert_eq!(tool_calls[0].id, "call_1");
         assert_eq!(tool_calls[0].function.name, "read");
         assert_eq!(tool_calls[0].function.arguments, "{\"path\":\"/tmp/x\"}");
+    }
+
+    #[tokio::test]
+    async fn streaming_reasoning_content_chunks_arrive_incrementally() {
+        let body = r#"data: {"choices":[{"delta":{"role":"assistant","content":""},"finish_reason":null}]}
+
+data: {"choices":[{"delta":{"reasoning_content":"先想"},"finish_reason":null}]}
+
+data: {"choices":[{"delta":{"reasoning_content":"一下"},"finish_reason":null}]}
+
+data: {"choices":[{"delta":{"content":"答案"},"finish_reason":null}]}
+
+data: {"choices":[{"delta":{},"finish_reason":"stop"}]}
+
+data: [DONE]
+
+"#;
+        let server = MockHttpServer::start(200, "text/event-stream", body, None);
+        let client = LlmClient::new(LlmConfig {
+            base_url: server.base_url.clone(),
+            api_key: "test-key".into(),
+            ..LlmConfig::default()
+        })
+        .unwrap();
+
+        let mut rx = client.complete_stream(test_request()).await.unwrap();
+        let mut events = Vec::new();
+        while let Some(chunk) = rx.recv().await {
+            if let Some(error) = chunk.error {
+                panic!("流式推理不应报错: {error}");
+            }
+            if chunk.is_final {
+                break;
+            }
+            events.push((chunk.reasoning, chunk.text));
+        }
+        assert_eq!(
+            events,
+            vec![
+                ("先想".to_string(), String::new()),
+                ("一下".to_string(), String::new()),
+                (String::new(), "答案".to_string()),
+            ]
+        );
     }
 
     #[tokio::test]
