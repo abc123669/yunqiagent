@@ -640,22 +640,26 @@ pub(crate) fn build_static_prefix_for(delegate_active: bool) -> Arc<StaticPrefix
     ))
 }
 
-/// 加载 persona：优先 `~/.yunqiagent/persona.toml`，缺失则用默认。
+/// 加载 persona：优先 `YQ_PERSONA_PATH`，否则 `~/.yunqiagent/persona.toml`，缺失或解析失败回落默认中性人格。
 fn load_persona() -> Persona {
     let path = dirs_persona_path();
-    match std::fs::read_to_string(&path) {
-        Ok(text) => toml::from_str(&text).unwrap_or_else(|e| {
-            tracing::warn!("persona 解析失败（{}），使用默认 persona", e);
-            Persona::default()
-        }),
-        Err(_) => Persona::default(),
-    }
+    Persona::load_or_default(path)
 }
 
-/// persona 文件路径：`~/.yunqiagent/persona.toml`。
-fn dirs_persona_path() -> String {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    format!("{}/.yunqiagent/persona.toml", home)
+/// persona 文件路径：支持 `YQ_PERSONA_PATH` 覆盖，默认 `~/.yunqiagent/persona.toml`。
+fn dirs_persona_path() -> std::path::PathBuf {
+    if let Ok(custom) = std::env::var("YQ_PERSONA_PATH") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            return std::path::PathBuf::from(trimmed);
+        }
+    }
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .unwrap_or_else(|_| ".".to_string());
+    std::path::PathBuf::from(home)
+        .join(".yunqiagent")
+        .join("persona.toml")
 }
 
 /// `~/.yunqiagent` 目录路径。
@@ -2286,7 +2290,7 @@ async fn cmd_repl(session: Option<String>, debug_cache_prefix: bool) -> Result<(
         let input = match input_src.next_message() {
             Ok(NextInput::Message(m)) => m,
             Ok(NextInput::Quit) => {
-                println!("👋 呀吼！那本堂主先告退啦，旅行者～");
+                println!("👋 已退出对话，下次见。");
                 break;
             }
             Ok(NextInput::Eof) => {

@@ -25,6 +25,7 @@ fn test_persona() -> Persona {
         forbidden_words: vec!["敷衍".to_string(), "随便".to_string()],
         preferences: vec!["中文".to_string(), "直接".to_string()],
         extra_rules: vec!["保持一致性".to_string(), "不臆造数据".to_string()],
+        ..Persona::default()
     }
 }
 
@@ -192,4 +193,50 @@ fn tool_registry_order_is_fixed() {
         r2.render_for_prefix(),
         "工具定义前缀渲染不稳定"
     );
+}
+
+/// 验证人格块完全位于 `[PERSONA]` 段，且不同人格仅换前缀哈希、相同人格字节级一致。
+#[test]
+fn persona_block_rendered_in_persona_section_and_deterministic() {
+    let registry = ToolRegistry::new_default();
+    let tools_prefix = registry.render_for_prefix();
+
+    let persona = Persona::from_toml_str(
+        r#"
+name = "测试角色"
+title = "系统管理员"
+address = "工程师"
+tone = "简明直接"
+style = "分点陈述"
+traits = ["严谨", "诚实"]
+greeting = "你好"
+language = "简体中文"
+forbidden_words = ["随便"]
+preferences = ["贴原文"]
+"#,
+    )
+    .expect("应能解析测试 persona");
+
+    let p1 = StaticPrefix::build(SYSTEM_PROMPT, &tools_prefix, &persona, STATIC_RULES);
+    let p2 = StaticPrefix::build(SYSTEM_PROMPT, &tools_prefix, &persona, STATIC_RULES);
+
+    assert_eq!(p1.text(), p2.text(), "相同 persona 两次构建必须字节一致");
+    assert_eq!(p1.sha256(), p2.sha256());
+
+    let (system_part, rest) = p1
+        .text()
+        .split_once("[TOOLS]\n")
+        .expect("固定区应包含 [TOOLS] 段");
+    assert!(
+        !system_part.contains("〖PERSONA_LOAD〗"),
+        "[SYSTEM] 段不应包含硬编码人格块"
+    );
+    assert!(
+        rest.contains("[PERSONA]\n〖PERSONA_LOAD〗\n"),
+        "[PERSONA] 段应包含 〖PERSONA_LOAD〗 块"
+    );
+    assert!(rest.contains("NAME: 测试角色\n"));
+    assert!(rest.contains("USER_ADDRESS: 工程师\n"));
+    assert!(rest.contains("TONE: 简明直接\n"));
+    assert!(rest.contains("〖END〗\n"));
 }
