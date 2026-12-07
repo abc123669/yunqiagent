@@ -20,6 +20,7 @@ members = [
     "crates/yq-core",
     "crates/yq-tui",
     "crates/yq-distributed",
+    "crates/yq-redact",
     "crates/yq-master",
     "crates/yq-worker",
     "crates/yq-hub",
@@ -93,6 +94,7 @@ yq-qq     = { path = "crates/yq-qq" }
 yq-qqofficial = { path = "crates/yq-qqofficial" }
 yq-heartbeat = { path = "crates/yq-heartbeat" }
 yq-distributed = { path = "crates/yq-distributed" }
+yq-redact      = { path = "crates/yq-redact" }
 yq-master = { path = "crates/yq-master" }
 yq-worker = { path = "crates/yq-worker" }
 yq-hub    = { path = "crates/yq-hub" }

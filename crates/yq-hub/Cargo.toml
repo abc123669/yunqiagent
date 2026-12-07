@@ -28,3 +28,4 @@ uuid        = { workspace = true }
 # path 依赖：复用既有协议类型与连接池（不另造一套类型）。
 yq-db           = { path = "../yq-db" }
 yq-distributed  = { path = "../yq-distributed" }
+yq-redact       = { path = "../yq-redact" }

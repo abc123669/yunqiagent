@@ -4452,6 +4452,7 @@ dependencies = [
  "uuid",
  "yq-db",
  "yq-distributed",
+ "yq-redact",
 ]
 
 [[package]]
@@ -4491,6 +4492,7 @@ dependencies = [
  "toml",
  "tracing",
  "yq-core",
+ "yq-redact",
 ]
 
 [[package]]
@@ -4594,6 +4596,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "yq-redact"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "yq-tui"
 version = "0.1.0"
 dependencies = [
@@ -4641,6 +4650,7 @@ dependencies = [
  "uuid",
  "windows-sys 0.61.2",
  "yq-distributed",
+ "yq-redact",
  "zeroize",
 ]
 

@@ -26,6 +26,7 @@ use yq_distributed::{
     GitDiffCheckRun, LeasedTask, ProviderProfile, RecordedOperation, TaskEvent, TaskEventKind,
     TaskRequest, TaskSnapshot, VerificationCheckResult, VerificationResult, WorkerId,
 };
+use yq_redact::redact_secrets;
 use zeroize::Zeroizing;
 
 use crate::{
@@ -1917,105 +1918,6 @@ fn set_private_dir(path: &Path) -> Result<()> {
 #[cfg(not(unix))]
 fn set_private_dir(_path: &Path) -> Result<()> {
     Ok(())
-}
-
-fn redact_secrets(input: &str) -> String {
-    let words: Vec<&str> = input.split_whitespace().collect();
-    let mut output = Vec::with_capacity(words.len());
-    let mut index = 0;
-    while index < words.len() {
-        let word = words[index];
-        let normalized = word
-            .trim_matches(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_' && ch != '-')
-            .to_ascii_lowercase();
-
-        if normalized == "bearer" {
-            output.push("[REDACTED]".to_string());
-            index = (index + 2).min(words.len());
-            continue;
-        }
-        if looks_like_secret(word) {
-            output.push("[REDACTED]".to_string());
-            index += 1;
-            continue;
-        }
-
-        if let Some((key, value)) = word.split_once('=') {
-            if is_sensitive_key(key) {
-                output.push(format!("{key}=[REDACTED]"));
-                index += 1;
-                continue;
-            }
-            let _ = value;
-        }
-        if let Some((key, value)) = word.split_once(':') {
-            if is_sensitive_key(key) {
-                output.push(format!("{key}:[REDACTED]"));
-                let value_is_bearer = value.eq_ignore_ascii_case("bearer");
-                let empty_value = value.is_empty();
-                index += if value_is_bearer {
-                    2
-                } else if empty_value {
-                    3
-                } else {
-                    1
-                };
-                index = index.min(words.len());
-                continue;
-            }
-        }
-        if is_sensitive_key(&normalized) {
-            output.push("[REDACTED]".to_string());
-            index += if matches!(normalized.as_str(), "authorization" | "auth") {
-                3
-            } else {
-                2
-            };
-            index = index.min(words.len());
-            continue;
-        }
-        output.push(word.to_string());
-        index += 1;
-    }
-    output.join(" ")
-}
-
-fn looks_like_secret(word: &str) -> bool {
-    let word = word.trim_matches(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_' && ch != '-');
-    (word.starts_with("sk-") && word.len() >= 24)
-        || (word.starts_with("ghp_") && word.len() >= 24)
-        || (word.starts_with("github_pat_") && word.len() >= 32)
-        || ((word.starts_with("xoxb-") || word.starts_with("xoxp-")) && word.len() >= 24)
-        || (word.starts_with("AIza") && word.len() >= 30)
-        || (word.starts_with("eyJ") && word.len() >= 32)
-}
-
-fn is_sensitive_key(key: &str) -> bool {
-    let key = key
-        .trim_matches(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_' && ch != '-')
-        .to_ascii_lowercase();
-    matches!(
-        key.as_str(),
-        "key"
-            | "api_key"
-            | "apikey"
-            | "api-key"
-            | "x_api_key"
-            | "x-api-key"
-            | "authorization"
-            | "auth"
-            | "auth_token"
-            | "token"
-            | "access_token"
-            | "refresh_token"
-            | "client_secret"
-            | "secret"
-            | "password"
-            | "credential"
-            | "credentials"
-    ) || key.ends_with("_api_key")
-        || key.ends_with("_token")
-        || key.ends_with("_secret")
 }
 
 fn sanitize_diagnostic(input: &str) -> String {

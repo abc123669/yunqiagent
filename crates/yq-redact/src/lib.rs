@@ -1,0 +1,312 @@
+//! 共享脱敏：把日志、事件与诊断里的凭据统一抹掉。
+//!
+//! 之前 `yq-hub`（写 `hub_task_events`）、`yq-worker`（写执行事件）和
+//! `yq-llm`（拼用户可见的诊断）各自维护一份同源实现，三份已经分叉：
+//! hub / worker 的版本不认 URL 里内嵌的凭据（`https://user:pass@host`、
+//! `?api_key=…`），worker 还不认分隔符后空一格的值（`api_key= hunter2`），
+//! 而 hub / worker 正是凭据落库的入口。这里收成一份，三处共用，
+//! 避免再靠人工同步。
+//!
+//! 两个入口：
+//!   · [`redact_secrets`] —— 纯文本，按空白切词后逐个判断；
+//!   · [`redact_json_body`] —— 先按 JSON 解析，敏感字段整字段替换，
+//!     其余字符串递归走文本脱敏，解析失败时退回纯文本。
+
+/// 键名是否属于敏感字段（调用方负责先剥掉引号/括号等包裹字符）。
+pub fn sensitive_key(key: &str) -> bool {
+    let key = key.to_ascii_lowercase().replace('-', "_");
+    matches!(
+        key.as_str(),
+        "api_key"
+            | "apikey"
+            | "authorization"
+            | "auth"
+            | "access_token"
+            | "refresh_token"
+            | "auth_token"
+            | "token"
+            | "password"
+            | "passwd"
+            | "secret"
+            | "client_secret"
+            | "credential"
+            | "credentials"
+            | "x_api_key"
+    ) || key.ends_with("_api_key")
+        || key.ends_with("_token")
+        || key.ends_with("_secret")
+}
+
+/// 认证方案词：凭据在它后面那个词里。
+fn is_scheme_word(word: &str) -> bool {
+    matches!(
+        word.trim_matches(|ch: char| !ch.is_ascii_alphanumeric())
+            .to_ascii_lowercase()
+            .as_str(),
+        "bearer" | "basic" | "digest"
+    )
+}
+
+/// 去掉词元两端的非标识符字符（引号、括号、逗号、冒号等），用于比较键名。
+fn trim_token_punct(word: &str) -> &str {
+    word.trim_matches(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_' && ch != '-')
+}
+
+/// 常见的凭据前缀形态。
+fn has_secret_prefix(word: &str) -> bool {
+    let word = trim_token_punct(word);
+    (word.starts_with("sk-") && word.len() >= 24)
+        || (word.starts_with("ghp_") && word.len() >= 24)
+        || (word.starts_with("github_pat_") && word.len() >= 32)
+        || ((word.starts_with("xoxb-") || word.starts_with("xoxp-")) && word.len() >= 24)
+        || (word.starts_with("AIza") && word.len() >= 30)
+        || (word.starts_with("eyJ") && word.len() >= 32)
+}
+
+/// 脱敏文本：按空白切词，逐词判定。
+pub fn redact_secrets(input: &str) -> String {
+    let words: Vec<&str> = input.split_whitespace().collect();
+    let mut output = Vec::with_capacity(words.len());
+    let mut index = 0;
+    while index < words.len() {
+        let word = words[index];
+
+        // URL 里的凭据不是空格分隔的键值（`https://user:pass@host`、
+        // `https://host/v1?api_key=…`），必须在键值分支之前处理。
+        if let Some(redacted) = redact_url_credentials(word) {
+            output.push(redacted);
+            index += 1;
+            continue;
+        }
+
+        let (key, value) = word
+            .split_once('=')
+            .or_else(|| word.split_once(':'))
+            .unwrap_or(("", ""));
+        // 键可能带引号或包裹字符：`{"api_key": "…"}` 的键是 `"api_key"`。
+        if !key.is_empty() && sensitive_key(trim_token_punct(key)) {
+            output.push("[REDACTED]".to_string());
+            index += if value.is_empty() {
+                // 值在下一个词里（`password: hunter2`、`"api_key": "…"`）；
+                // 若是 `Bearer` / `Basic` 这类认证方案词，令牌还在再下一个词。
+                if words
+                    .get(index + 1)
+                    .is_some_and(|next| is_scheme_word(next))
+                {
+                    3
+                } else {
+                    2
+                }
+            } else if is_scheme_word(value) {
+                // `Authorization:Basic <base64>`：方案词和值挤在同一个词里。
+                2
+            } else {
+                1
+            };
+            index = index.min(words.len());
+            continue;
+        }
+
+        let normalized = trim_token_punct(word).to_ascii_lowercase();
+        // 没有分隔符的 `password hunter2` 形态：键本身是敏感词。
+        // 独立的 Scheme 词只认 `bearer`：`Basic` / `Digest` 在普通英文里
+        // 也会出现（`Basic setup`），单独出现时按方案词处理会把后文一起吞掉。
+        if sensitive_key(&normalized) || normalized == "bearer" {
+            output.push("[REDACTED]".to_string());
+            index = (index + 2).min(words.len());
+            continue;
+        }
+        if has_secret_prefix(word) || looks_like_bare_secret(word) {
+            output.push("[REDACTED]".to_string());
+            index += 1;
+            continue;
+        }
+        output.push(word.to_string());
+        index += 1;
+    }
+    output.join(" ")
+}
+
+/// 脱敏 URL 里内嵌的凭据：
+///
+///   · userinfo：`https://user:pass@host` → `https://[REDACTED]@host`；
+///   · 查询串里的敏感参数：`?api_key=…&page=2` → `?api_key=[REDACTED]&page=2`。
+///
+/// 只在 `@` 位于第一个路径/查询/片段分隔符之前时才算 userinfo，
+/// 因此 `https://host/@user` 这类路径里的 `@` 不受影响。返回 `None`
+/// 表示这个词不是带凭据的 URL，交给后续分支处理。
+fn redact_url_credentials(word: &str) -> Option<String> {
+    let scheme_end = word.find("://")?;
+    let prefix = &word[..scheme_end + 3];
+    let mut rest = word[scheme_end + 3..].to_string();
+    let mut changed = false;
+
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    if let Some(at) = rest[..authority_end].find('@') {
+        rest.replace_range(..=at, "[REDACTED]@");
+        changed = true;
+    }
+
+    if let Some(query_start) = rest.find('?') {
+        let (head, query) = rest.split_at(query_start + 1);
+        let redacted = query
+            .split('&')
+            .map(|pair| match pair.split_once('=') {
+                Some((key, _)) if sensitive_key(trim_token_punct(key)) => {
+                    format!("{key}=[REDACTED]")
+                }
+                _ => pair.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join("&");
+        if redacted != query {
+            changed = true;
+        }
+        rest = format!("{head}{redacted}");
+    }
+
+    changed.then(|| format!("{prefix}{rest}"))
+}
+
+/// 识别**没有**常见前缀、但形态像凭证的裸字符串。
+///
+/// 覆盖三类：JWT（`header.payload.signature`）、长十六进制串、长 base64url 串。
+/// 刻意保守：只匹配无空格、无 `.`/`/`/`=` 的纯 token 形态，避免误伤模型名、
+/// 路径或普通长单词。
+fn looks_like_bare_secret(word: &str) -> bool {
+    let is_b64url = |s: &str| {
+        !s.is_empty()
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    };
+
+    // JWT：三段 base64url，各至少 8 字符。
+    let parts: Vec<&str> = word.split('.').collect();
+    if parts.len() == 3 && parts.iter().all(|p| p.len() >= 8 && is_b64url(p)) {
+        return true;
+    }
+
+    // 长十六进制（32+）：常见 API key / hash 形态。
+    if word.len() >= 32 && word.chars().all(|c| c.is_ascii_hexdigit()) {
+        return true;
+    }
+
+    // 长 base64url（40+）：无 `.`/`/`/`=` 的高熵串。
+    if word.len() >= 40 && is_b64url(word) {
+        return true;
+    }
+
+    false
+}
+
+/// 脱敏 JSON 正文：敏感字段整字段替换，其余字符串递归文本脱敏。
+/// 解析失败时退回 [`redact_secrets`]。
+pub fn redact_json_body(body: &str) -> String {
+    if let Ok(mut value) = serde_json::from_str::<serde_json::Value>(body) {
+        redact_value(&mut value);
+        serde_json::to_string(&value).unwrap_or_else(|_| "[unparseable provider error]".into())
+    } else {
+        redact_secrets(body)
+    }
+}
+
+fn redact_value(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(fields) => {
+            for (key, child) in fields.iter_mut() {
+                if sensitive_key(key) {
+                    *child = serde_json::Value::String("[REDACTED]".into());
+                } else {
+                    redact_value(child);
+                }
+            }
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(redact_value),
+        serde_json::Value::String(text) => *text = redact_secrets(text),
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redacts_url_embedded_credentials() {
+        // 回归：hub / worker 此前完全不处理 URL 里的凭据，curl 回显、
+        // 代理地址、带查询串的请求都会把密码写进事件表。
+        let out = redact_secrets("curl https://user:pass@api.example.com/v1");
+        assert!(!out.contains("pass"), "{out}");
+        assert!(out.contains("api.example.com"), "{out}");
+
+        let out = redact_secrets("https://api.example.com/v1?api_key=abcd1234&page=2");
+        assert!(!out.contains("abcd1234"), "{out}");
+        assert!(out.contains("page=2"), "{out}");
+
+        // 路径里的 `@` 不是凭据，不能误伤。
+        let out = redact_secrets("https://example.com/@user/profile");
+        assert_eq!(out, "https://example.com/@user/profile");
+    }
+
+    #[test]
+    fn redacts_space_separated_values_and_quoted_keys() {
+        for (input, secret) in [
+            ("password: hunter2", "hunter2"),
+            ("token: s3cr3tvalue", "s3cr3tvalue"),
+            ("x-api-key: abcdef123456", "abcdef123456"),
+            (r#"{"api_key": "abcd1234efgh"}"#, "abcd1234efgh"),
+            ("client_secret: plaintextsecret", "plaintextsecret"),
+            ("password hunter2", "hunter2"),
+            // 回归：worker 的 `key=` 分支此前无条件只跳一个词，
+            // 分隔符后空一格的值会原样留下。
+            ("api_key= hunter2", "hunter2"),
+        ] {
+            let out = redact_secrets(input);
+            assert!(!out.contains(secret), "{input} -> {out}");
+            assert!(out.contains("[REDACTED]"), "{input} -> {out}");
+        }
+    }
+
+    #[test]
+    fn redacts_scheme_word_values() {
+        assert!(!redact_secrets("Authorization: Basic dXNlcjpwYXNz").contains("dXNlcjpwYXNz"));
+        assert!(!redact_secrets("Authorization: Bearer abc123").contains("abc123"));
+        // 方案词和值挤在一起：`Authorization:Basic <token>`。
+        assert!(!redact_secrets("Authorization:Basic dXNlcjpwYXNz").contains("dXNlcjpwYXNz"));
+        assert_eq!(redact_secrets("Bearer abc123 extra"), "[REDACTED] extra");
+    }
+
+    #[test]
+    fn keeps_words_after_inline_values() {
+        let out = redact_secrets("api_key=sk-abcdefghijklmnopqrstuvwx done");
+        assert!(out.ends_with("done"), "{out}");
+        let out = redact_secrets("https://example.com/path?page=2 retrying");
+        assert!(out.contains("https://example.com/path?page=2"), "{out}");
+        assert!(out.ends_with("retrying"), "{out}");
+    }
+
+    #[test]
+    fn does_not_over_redact_ordinary_words() {
+        let text =
+            "model deepseek-chat path /tmp/x uuid 3f2504e0-4f89-11d3-9a0c-0305e82c3301 retrying";
+        assert_eq!(redact_secrets(text), text);
+    }
+
+    #[test]
+    fn keeps_ordinary_prose_around_scheme_words() {
+        // `Basic` 在普通英文里也会出现，单独出现时不能当认证方案词吞掉后文。
+        let text = "Basic setup failed, retrying";
+        assert_eq!(redact_secrets(text), text);
+    }
+
+    #[test]
+    fn redacts_json_body_fields() {
+        let out = redact_json_body(
+            r#"{"api_key":"sk-proj-secretvalue","error":{"message":"Authorization: Bearer eyJsecretvalue"},"page":2}"#,
+        );
+        assert!(!out.contains("sk-proj-secretvalue"), "{out}");
+        assert!(!out.contains("eyJsecretvalue"), "{out}");
+        assert!(out.contains("[REDACTED]"), "{out}");
+        assert!(out.contains("\"page\":2"), "{out}");
+    }
+}
