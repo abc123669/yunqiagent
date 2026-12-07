@@ -34,7 +34,23 @@ pub fn redact_secrets(input: &str) -> String {
             if is_sensitive_key(key) {
                 let sep = if word.contains('=') { '=' } else { ':' };
                 output.push(format!("{key}{sep}[REDACTED]"));
-                index += 1;
+                // 值可能不在同一个词里：`password: hunter2`、`"api_key": "…"`、
+                // `x-api-key: …` 都是「键+分隔符」一个词、值在下一个词。只跳过
+                // 当前词会把密钥原样留在输出里（事件表/诊断里就是明文凭据），
+                // 所以这里必须把分隔符后空着的那个词一并吞掉；若下一个词
+                // 是 `Bearer` / `Basic` 这类认证方案词，令牌还在再下一个词。
+                index += if value.is_empty() {
+                    match words
+                        .get(index + 1)
+                        .map(|next| trim_word(next).to_ascii_lowercase())
+                    {
+                        Some(scheme) if matches!(scheme.as_str(), "bearer" | "basic") => 3,
+                        _ => 2,
+                    }
+                } else {
+                    1
+                };
+                index = index.min(words.len());
                 continue;
             }
             let _ = value;
@@ -126,5 +142,41 @@ mod tests {
         assert!(redact_secrets("api_key=sk-abcdefghijklmnopqrstuvwx").contains("[REDACTED]"));
         assert!(!redact_secrets("api_key=sk-abcdefghijklmnopqrstuvwx").contains("sk-abcdef"));
         assert_eq!(redact_secrets("plain workflow text"), "plain workflow text");
+    }
+
+    #[test]
+    fn redaction_covers_key_followed_by_space_separated_value() {
+        // 回归：`key:` 与值之间隔一个空格时，此前只跳过键词，值原样落进
+        // 事件表。四种真实写法都必须让值消失。
+        for (input, secret) in [
+            ("password: hunter2", "hunter2"),
+            ("token: s3cr3tvalue", "s3cr3tvalue"),
+            ("x-api-key: abcdef123456", "abcdef123456"),
+            (r#"{"api_key": "abcd1234efgh"}"#, "abcd1234efgh"),
+            ("client_secret: plaintextsecret", "plaintextsecret"),
+        ] {
+            let out = redact_secrets(input);
+            assert!(!out.contains(secret), "{input} -> {out}");
+            assert!(out.contains("[REDACTED]"), "{input} -> {out}");
+        }
+    }
+
+    #[test]
+    fn redaction_covers_scheme_word_before_space_separated_value() {
+        // `Authorization: Basic <base64>` 的密码在 scheme 之后那个词里，
+        // 只跳一个词同样会漏。
+        let out = redact_secrets("Authorization: Basic dXNlcjpwYXNz");
+        assert!(!out.contains("dXNlcjpwYXNz"), "{out}");
+        assert!(out.contains("[REDACTED]"), "{out}");
+
+        let out = redact_secrets("Authorization: Bearer abc123");
+        assert!(!out.contains("abc123"), "{out}");
+    }
+
+    #[test]
+    fn redaction_keeps_words_after_an_inline_value() {
+        // 值就在同一个词里（`api_key=…`）时只跳过该词，不吞后文。
+        let out = redact_secrets("api_key=sk-abcdefghijklmnopqrstuvwx done");
+        assert!(out.ends_with("done"), "{out}");
     }
 }
