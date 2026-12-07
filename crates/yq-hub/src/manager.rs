@@ -639,13 +639,66 @@ impl HubRuntime {
 
     async fn poll_unstarted_queued(&self) -> Result<Vec<Uuid>, StoreError> {
         let queued = self.store.list_tasks_in_status(TaskStatus::Queued).await?;
+        if queued.is_empty() {
+            return Ok(Vec::new());
+        }
+        // 自动选择的任务只在有空闲并发位时领取。满载时留在队列里等下一轮，
+        // 而不是先领取再被路由判成 `no_executor` 永久失败：排队语义的全部
+        // 价值就在于等一个空位，而不是把瞬时的满载变成终态失败。
+        //
+        // 显式指定执行器的任务不受这道闸门约束（路由本来就跳过并发策略，
+        // 尊重用户的显式选择），照旧无条件领取。
+        let mut free_auto = self.auto_capacity().await?;
         let mut claimed = Vec::new();
         for task in queued {
+            let auto = crate::routing::is_auto_selection(&task.executor);
+            if auto && free_auto == Some(0) {
+                continue;
+            }
             if self.drive_unstarted_task(task.id).await? {
                 claimed.push(task.id);
+                if auto {
+                    if let Some(slots) = free_auto.as_mut() {
+                        *slots = slots.saturating_sub(1);
+                    }
+                }
             }
         }
         Ok(claimed)
+    }
+
+    /// 自动路由还能用几个并发位（各可派发执行器「上限 − 活跃」之和）。
+    ///
+    /// `None` = 没有可核验的容量口径（注册表为空，或表里没有可派发的执行器）。
+    /// 此时不设闸门，任务照原路被领取并如实失败——项目纪律是「绝不静默排队」，
+    /// 把「根本没有执行器」伪装成排队会让任务永远不动。
+    ///
+    /// 已知残余：并发位是领取前的快照，两个 auto 任务若在同一轮里被不同的
+    /// 候选吸引到同一个执行器，仍可能撞上后者的上限（路由与领取之间没有
+    /// 预留）。本方法消除的是「整队一起撞墙」的常见形态。
+    async fn auto_capacity(&self) -> Result<Option<usize>, StoreError> {
+        let executors = self.store.list_executors().await?;
+        let usable: Vec<&crate::store::ExecutorRow> = executors
+            .iter()
+            .filter(|row| row.enabled && self.policy.is_supported(&row.name))
+            .collect();
+        if usable.is_empty() {
+            return Ok(None);
+        }
+        let active = self
+            .store
+            .list_executions_in_states(states::ROUTING_ACTIVE)
+            .await?;
+        let mut used: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+        for execution in &active {
+            *used.entry(execution.executor.as_str()).or_default() += 1;
+        }
+        let mut free = 0usize;
+        for row in usable {
+            let limit = self.policy.concurrency_for(&row.kind);
+            free += limit.saturating_sub(used.get(row.name.as_str()).copied().unwrap_or(0));
+        }
+        Ok(Some(free))
     }
 
     async fn supervise(&self, task_id: Uuid, execution_row_id: Uuid) -> Result<(), StoreError> {
@@ -2305,5 +2358,104 @@ mod tests {
             store.task_status(orphaned).await.unwrap(),
             Some(TaskStatus::Queued)
         );
+    }
+
+    /// HUB-01 队列：满载时 queued 任务必须原地等待，不能被领取后判成
+    /// `no_executor` 永久失败。默认 cli 并发上限是 1，这里先占住唯一一位。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn auto_queued_task_waits_for_a_free_slot_instead_of_failing() {
+        let store = Arc::new(InMemoryStore::new());
+        register_async(&store, "codex-cli", "cli").await;
+        let occupant = seed_task(&store, TaskStatus::Running, Some(states::RUNNING)).await;
+
+        let fake = Arc::new(FakeExecutor::new(vec![ExecutorEvent::Completed {
+            exit_code: 0,
+            summary: "done".into(),
+        }]));
+        let manager = Manager::with_adapters(store.clone(), fake.clone(), fake.clone());
+        let queued = manager
+            .enqueue_task(submit_request(
+                "wait for the only slot",
+                &temp_workspace(),
+                AUTO_EXECUTOR,
+            ))
+            .await
+            .unwrap();
+
+        let claimed = manager.poll_unstarted_queued().await.unwrap();
+        assert!(
+            claimed.is_empty(),
+            "满载时不应领取 queued 任务，实得 {claimed:?}"
+        );
+        assert_eq!(
+            store.task_status(queued).await.unwrap(),
+            Some(TaskStatus::Queued),
+            "满载时任务必须留在队列里等待"
+        );
+        assert_eq!(fake.start_counter.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            store.task_status(occupant).await.unwrap(),
+            Some(TaskStatus::Running)
+        );
+    }
+
+    /// 空位释放后，同一条 queued 任务应被下一轮领取并真正跑完（不是只等待）。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn auto_queued_task_runs_after_a_slot_frees() {
+        let store = Arc::new(InMemoryStore::new());
+        register_async(&store, "codex-cli", "cli").await;
+        let occupant = seed_task(&store, TaskStatus::Running, None).await;
+        let occupant_execution = Uuid::new_v4();
+        store
+            .insert_execution(&NewExecution {
+                id: occupant_execution,
+                task_id: occupant,
+                executor: "codex-cli".into(),
+                state: states::RUNNING.into(),
+            })
+            .await
+            .unwrap();
+
+        let fake = Arc::new(FakeExecutor::new(vec![ExecutorEvent::Completed {
+            exit_code: 0,
+            summary: "done".into(),
+        }]));
+        let manager = Manager::with_adapters(store.clone(), fake.clone(), fake.clone());
+        let queued = manager
+            .enqueue_task(submit_request(
+                "run when the slot frees",
+                &temp_workspace(),
+                AUTO_EXECUTOR,
+            ))
+            .await
+            .unwrap();
+
+        assert!(
+            manager.poll_unstarted_queued().await.unwrap().is_empty(),
+            "满载时不应领取"
+        );
+        assert_eq!(
+            store.task_status(queued).await.unwrap(),
+            Some(TaskStatus::Queued)
+        );
+
+        // 占位任务收尾，释放唯一并发位。
+        store
+            .update_execution(
+                occupant_execution,
+                states::SUCCEEDED,
+                None,
+                None,
+                Some(0),
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+
+        let claimed = manager.poll_unstarted_queued().await.unwrap();
+        assert_eq!(claimed, vec![queued], "空位出现后应领取该任务");
+        assert_eq!(wait_terminal(&store, queued).await, TaskStatus::Succeeded);
+        assert_eq!(fake.start_counter.load(Ordering::SeqCst), 1);
     }
 }
