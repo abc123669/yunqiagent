@@ -27,6 +27,7 @@ tracing = { workspace = true }
 url = "2"
 uuid = { workspace = true }
 yq-distributed = { workspace = true }
+yq-redact     = { workspace = true }
 zeroize = "1"
 
 [target.'cfg(unix)'.dependencies]
