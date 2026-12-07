@@ -524,47 +524,128 @@ fn sensitive_key(key: &str) -> bool {
             | "client_secret"
             | "credential"
             | "credentials"
-    )
+            | "x_api_key"
+    ) || key.ends_with("_api_key")
+        || key.ends_with("_token")
+        || key.ends_with("_secret")
 }
 
 fn sanitize_diagnostic_text(input: &str) -> String {
-    let mut output = Vec::new();
-    let mut redact_next = false;
-    for word in input.split_whitespace() {
-        if redact_next {
-            output.push("[REDACTED]");
-            // Authorization headers commonly serialize as two tokens:
-            // `Authorization: Bearer <credential>`.
-            redact_next = word.eq_ignore_ascii_case("Bearer");
+    let words: Vec<&str> = input.split_whitespace().collect();
+    let mut output = Vec::with_capacity(words.len());
+    let mut index = 0;
+    while index < words.len() {
+        let word = words[index];
+
+        // URL 里的凭据不是空格分隔的键值（`https://user:pass@host`、
+        // `https://host/v1?api_key=…`），必须在键值分支之前处理。
+        if let Some(redacted) = redact_url_credentials(word) {
+            output.push(redacted);
+            index += 1;
             continue;
         }
+
         let (key, value) = word
             .split_once('=')
             .or_else(|| word.split_once(':'))
             .unwrap_or(("", ""));
-        if sensitive_key(key) {
-            output.push("[REDACTED]");
-            redact_next = value.is_empty() && key.eq_ignore_ascii_case("authorization");
+        // 键可能带引号或包裹字符：`{"api_key": "…"}` 的键是 `"api_key"`。
+        // 2026-12-08 修正：此前不剥引号，非 JSON 正文里的引号键会整条漏掉。
+        if !key.is_empty() && sensitive_key(trim_token_punct(key)) {
+            output.push("[REDACTED]".to_string());
+            index += if value.is_empty() {
+                // 值在下一个词里（`password: hunter2`、`"api_key": "…"`）；
+                // 若是 `Bearer` / `Basic` 之类的认证方案词，令牌还在再下一个词。
+                // 2026-12-08 修正：此前只对 authorization 跳过下一个词，
+                // `password: hunter2` 和 `Authorization: Basic <base64>` 都会漏。
+                match words
+                    .get(index + 1)
+                    .map(|next| trim_token_punct(next).to_ascii_lowercase())
+                    .as_deref()
+                {
+                    Some("bearer") | Some("basic") | Some("digest") | Some("token") => 3,
+                    _ => 2,
+                }
+            } else {
+                1
+            };
+            index = index.min(words.len());
             continue;
         }
-        let lower = word.to_ascii_lowercase();
-        if lower == "bearer" {
-            output.push("[REDACTED]");
-            redact_next = true;
-        } else if ["sk-", "ghp_", "github_pat_", "xoxb-", "xoxp-", "AIza"]
+
+        let normalized = trim_token_punct(word).to_ascii_lowercase();
+        if sensitive_key(&normalized) {
+            // 没有分隔符的 `password hunter2` 形态：键本身是敏感词。
+            output.push("[REDACTED]".to_string());
+            index = (index + 2).min(words.len());
+            continue;
+        }
+        if normalized == "bearer" {
+            output.push("[REDACTED]".to_string());
+            index = (index + 2).min(words.len());
+            continue;
+        }
+        if ["sk-", "ghp_", "github_pat_", "xoxb-", "xoxp-", "AIza"]
             .iter()
             .any(|prefix| word.starts_with(prefix))
+            || looks_like_bare_secret(word)
         {
-            output.push("[REDACTED]");
-        } else if looks_like_bare_secret(word) {
             // 2026-11-09 修正：此前只认固定前缀，裸 JWT / 长十六进制 / 长 base64url
             // 令牌会原样进入诊断日志。这里按形态兜底。
-            output.push("[REDACTED]");
-        } else {
-            output.push(word);
+            output.push("[REDACTED]".to_string());
+            index += 1;
+            continue;
         }
+        output.push(word.to_string());
+        index += 1;
     }
     output.join(" ")
+}
+
+/// 去掉词元两端的非标识符字符（引号、括号、逗号、冒号等），用于比较键名。
+fn trim_token_punct(word: &str) -> &str {
+    word.trim_matches(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_' && ch != '-')
+}
+
+/// 脱敏 URL 里内嵌的凭据：
+///
+///   · userinfo：`https://user:pass@host` → `https://[REDACTED]@host`；
+///   · 查询串里的敏感参数：`?api_key=…&page=2` → `?api_key=[REDACTED]&page=2`。
+///
+/// 只在 `@` 位于第一个路径/查询/片段分隔符之前时才算 userinfo，
+/// 因此 `https://host/@user` 这类路径里的 `@` 不受影响。返回 `None`
+/// 表示这个词不是带凭据的 URL，交给后续分支处理。
+fn redact_url_credentials(word: &str) -> Option<String> {
+    let scheme_end = word.find("://")?;
+    let prefix = &word[..scheme_end + 3];
+    let mut rest = word[scheme_end + 3..].to_string();
+    let mut changed = false;
+
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    if let Some(at) = rest[..authority_end].find('@') {
+        rest.replace_range(..=at, "[REDACTED]@");
+        changed = true;
+    }
+
+    if let Some(query_start) = rest.find('?') {
+        let (head, query) = rest.split_at(query_start + 1);
+        let redacted = query
+            .split('&')
+            .map(|pair| match pair.split_once('=') {
+                Some((key, _)) if sensitive_key(trim_token_punct(key)) => {
+                    format!("{key}=[REDACTED]")
+                }
+                _ => pair.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join("&");
+        if redacted != query {
+            changed = true;
+        }
+        rest = format!("{head}{redacted}");
+    }
+
+    changed.then(|| format!("{prefix}{rest}"))
 }
 
 /// 识别**没有**常见前缀、但形态像凭证的裸字符串。
@@ -3147,6 +3228,50 @@ mod fallback_tests {
         let safe = sanitize_diagnostic_text(&format!("key {hex} and {b64} done"));
         assert!(!safe.contains(hex), "长十六进制必须被脱敏: {safe}");
         assert!(!safe.contains(b64), "长 base64url 必须被脱敏: {safe}");
+    }
+
+    #[test]
+    fn diagnostics_redact_space_separated_and_json_quoted_values() {
+        // 回归：键与值之间隔一个空格时，此前只丢掉键，值原样进入诊断日志；
+        // 带引号的 JSON 键此前也不被识别。
+        for (input, secret) in [
+            ("password: hunter2", "hunter2"),
+            ("token: s3cr3tvalue", "s3cr3tvalue"),
+            ("x-api-key: abcdef123456", "abcdef123456"),
+            (r#"{"api_key": "abcd1234efgh"}"#, "abcd1234efgh"),
+            ("client_secret: plaintextsecret", "plaintextsecret"),
+            ("password hunter2", "hunter2"),
+        ] {
+            let safe = sanitize_diagnostic_text(input);
+            assert!(!safe.contains(secret), "{input} -> {safe}");
+            assert!(safe.contains("[REDACTED]"), "{input} -> {safe}");
+        }
+    }
+
+    #[test]
+    fn diagnostics_redact_basic_auth_and_url_credentials() {
+        // `Authorization: Basic <base64>` 的凭据在方案词后面，此前只认 Bearer。
+        let safe = sanitize_diagnostic_text("Authorization: Basic dXNlcjpwYXNz");
+        assert!(!safe.contains("dXNlcjpwYXNz"), "{safe}");
+
+        // URL userinfo 里的密码与令牌。
+        let safe = sanitize_diagnostic_text("curl https://user:pass@api.example.com/v1");
+        assert!(!safe.contains("pass"), "{safe}");
+        assert!(safe.contains("api.example.com"), "{safe}");
+
+        // 查询串里的敏感参数只脱敏值，其余参数保持原样。
+        let safe = sanitize_diagnostic_text("https://api.example.com/v1?api_key=abcd1234&page=2");
+        assert!(!safe.contains("abcd1234"), "{safe}");
+        assert!(safe.contains("page=2"), "{safe}");
+    }
+
+    #[test]
+    fn diagnostics_keep_words_after_inline_values() {
+        let safe = sanitize_diagnostic_text("api_key=sk-abcdefghijklmnopqrstuvwx done");
+        assert!(safe.ends_with("done"), "{safe}");
+        let safe = sanitize_diagnostic_text("https://example.com/path?page=2 retrying");
+        assert!(safe.contains("retrying"), "{safe}");
+        assert!(safe.contains("example.com/path?page=2"), "{safe}");
     }
 
     #[test]
