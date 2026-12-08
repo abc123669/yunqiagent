@@ -35,8 +35,8 @@ use crate::adapters::dsh::DshHeadlessAdapter;
 use crate::adapters::opencode::OpenCodeAdapter;
 use crate::routing::{NoopClassifier, RouteClassifier, RoutePolicy};
 use crate::store::{
-    CapacityLimits, EventRow, ExecutionRow, HubStore, NewTask, PgStore, StoreError, SubmitResult,
-    TaskStatus,
+    CapacityLimits, EventRow, ExecutionRow, ExecutorReservation, HubStore, NewTask, PgStore,
+    StoreError, SubmitResult, TaskStatus,
 };
 
 /// `hub_executions.state` 的字面量集合（TEXT 列不加 CHECK，见 008 注释）。
@@ -805,47 +805,79 @@ impl HubRuntime {
                 &self.policy,
                 &request.goal,
                 &request.workspace,
-                Some(task_id),
             )
             .await
             {
-                Ok(RouteDecision::Selected(plan)) => {
-                    let selected = plan.selected.clone();
-                    let data = crate::routing::plan_to_json(&plan);
-                    if let Err(error) = self
+                Ok(RouteDecision::Selected(mut plan)) => {
+                    let limits = match self.capacity_limits().await {
+                        Ok(limits) => limits,
+                        Err(error) => {
+                            tracing::warn!(
+                                "hub task {task_id} 读取容量口径失败，收回尚未启动的领取: {error}"
+                            );
+                            self.release_unstarted_claim_with_retry(task_id, execution_row_id)
+                                .await;
+                            return Ok(());
+                        }
+                    };
+                    let candidates = reservation_candidates(&plan, &limits);
+                    match self
                         .store
-                        .set_task_routing(task_id, &selected, data.clone())
+                        .reserve_executor_for_starting_claim(execution_row_id, &candidates)
                         .await
                     {
-                        tracing::warn!(
-                            "hub task {task_id} 路由回填失败（继续按选中执行）: {error}"
-                        );
-                    }
-                    let seq = self.store.last_event_seq(task_id).await.unwrap_or(0) + 1;
-                    self.store
-                        .append_event(task_id, seq, "routed", data)
-                        .await
-                        .ok();
-                    self.store
-                        .set_execution_executor(execution_row_id, &selected)
-                        .await
-                        .ok();
-                    request.executor = selected;
-                }
-                Ok(RouteDecision::Rejected(rejection)) if rejection.capacity_only() => {
-                    // 领取成功、路由时才发现所有候选都并发放满：这是瞬时容量，
-                    // 不是「没有执行器」。收回这条尚未启动的 starting 行，把
-                    // 任务留在 queued，下一轮再路由；写成 no_executor 终态会
-                    // 让一条本来能跑的任务永远不再运行。
-                    match self.store.release_unstarted_claim(execution_row_id).await {
-                        Ok(true) => {}
-                        Ok(false) => tracing::debug!(
-                            "hub task {task_id} 的 starting 行已不是可回收状态，保留原样"
-                        ),
+                        Ok(ExecutorReservation::Reserved(selected)) => {
+                            // 锁内可能改选了优先序里下一个仍有空位的候选。
+                            if plan.selected != selected {
+                                plan.summary =
+                                    format!("{}；容量锁内改选 {}", plan.summary, selected);
+                            }
+                            plan.selected = selected.clone();
+                            let data = crate::routing::plan_to_json(&plan);
+                            if let Err(error) = self
+                                .store
+                                .set_task_routing(task_id, &selected, data.clone())
+                                .await
+                            {
+                                tracing::warn!(
+                                    "hub task {task_id} 路由回填失败（继续按选中执行）: {error}"
+                                );
+                            }
+                            let seq = self.store.last_event_seq(task_id).await.unwrap_or(0) + 1;
+                            self.store
+                                .append_event(task_id, seq, "routed", data)
+                                .await
+                                .ok();
+                            request.executor = selected;
+                        }
+                        Ok(ExecutorReservation::Saturated) => {
+                            // 评分时具体占用还有空位，但锁内发现候选都已被
+                            // 先完成预留的领取占住。收回 starting 行，留在队列。
+                            self.release_unstarted_claim_with_retry(task_id, execution_row_id)
+                                .await;
+                            return Ok(());
+                        }
+                        Ok(ExecutorReservation::NotReservable) => {
+                            tracing::debug!(
+                                "hub task {task_id} 的领取行已不是可预留的 starting，不启动适配器"
+                            );
+                            return Ok(());
+                        }
                         Err(error) => {
-                            tracing::warn!("hub task {task_id} 收回 starting 行失败: {error}")
+                            tracing::warn!("hub task {task_id} 按执行器预留失败: {error}");
+                            self.release_unstarted_claim_with_retry(task_id, execution_row_id)
+                                .await;
+                            return Ok(());
                         }
                     }
+                }
+                Ok(RouteDecision::Rejected(rejection)) if rejection.capacity_only() => {
+                    // 领取成功、路由时才发现所有候选的**具体**并发都已满：
+                    // 这是瞬时容量，不是「没有执行器」。收回这条尚未启动的
+                    // starting 行，把任务留在 queued，下一轮再路由；写成
+                    // no_executor 终态会让一条本来能跑的任务永远不再运行。
+                    self.release_unstarted_claim_with_retry(task_id, execution_row_id)
+                        .await;
                     return Ok(());
                 }
                 Ok(RouteDecision::Rejected(rejection)) => {
@@ -1055,6 +1087,54 @@ async fn persist_status_until_durable(
     }
 }
 
+/// 路由计划里的候选，按优先序附上各自的并发上限，交给按执行器预留。
+///
+/// 注册表为空时容量口径也是空的：兜底执行器没有可核验上限，传
+/// `usize::MAX` 表示不设闸门，避免把「尚未 scan」误判成并发已满。
+fn reservation_candidates(
+    plan: &crate::routing::RoutePlan,
+    limits: &CapacityLimits,
+) -> Vec<(String, usize)> {
+    let unlimited = limits.executors.is_empty();
+    plan.ranked
+        .iter()
+        .map(|candidate| {
+            let limit = limits
+                .executors
+                .iter()
+                .find(|(name, _)| name == &candidate.executor)
+                .map(|(_, limit)| *limit)
+                .unwrap_or(if unlimited { usize::MAX } else { 0 });
+            (candidate.executor.clone(), limit)
+        })
+        .collect()
+}
+
+impl HubRuntime {
+    /// 收回尚未启动的 starting 行。数据库瞬时失败时重试，避免任务停在
+    /// `queued` 却带着执行行，之后的领取一直把它当成已被领走。
+    async fn release_unstarted_claim_with_retry(&self, task_id: Uuid, execution_row_id: Uuid) {
+        const ATTEMPTS: usize = 3;
+        for attempt in 1..=ATTEMPTS {
+            match self.store.release_unstarted_claim(execution_row_id).await {
+                Ok(true) => return,
+                Ok(false) => {
+                    tracing::debug!("hub task {task_id} 的 starting 行已不是可回收状态，保留原样");
+                    return;
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        "hub task {task_id} 收回 starting 行失败（第 {attempt}/{ATTEMPTS} 次）: {error}"
+                    );
+                    if attempt < ATTEMPTS {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// adapter 选择（自由函数版，供 spawn_task 协程内使用，避免捕获 &self）。
 ///
 /// 语义与 `Manager::adapter_for` 一致；**路由层已保证自动路径只会派到
@@ -1092,7 +1172,6 @@ pub async fn decide_executor(
     policy: &crate::routing::RoutePolicy,
     goal: &str,
     workspace: &str,
-    current_task: Option<Uuid>,
 ) -> Result<RouteDecision, StoreError> {
     use crate::routing;
 
@@ -1107,27 +1186,19 @@ pub async fn decide_executor(
         .list_recent_tasks_in_status(TaskStatus::Succeeded, policy.sticky_window)
         .await?;
 
-    // 活跃并发（只数白名单外的行也照实数，评分只用候选行）。
+    // 活跃并发只数已经回填成具体执行器的行。仍是 `auto` 的在途领取不摊到
+    // 每个候选上：按最坏情况把它们算进每个候选，会让「领取数等于总并发」
+    // 的一整批在路由时互相判定全满，全部退回队列，下一轮再重复。
+    // 按执行器的占位改由 `reserve_executor_for_starting_claim` 在容量
+    // advisory 锁内按优先序写入，后到的路由会看到前一条已经写上的执行器。
     let mut active_counts: std::collections::HashMap<String, usize> =
         std::collections::HashMap::new();
     for execution in &active {
+        if crate::routing::is_auto_selection(&execution.executor) {
+            continue;
+        }
         *active_counts.entry(execution.executor.clone()).or_default() += 1;
     }
-    // 已领取但还没回填执行器的行（`executor=auto`）：领取事务只看**总**空闲，
-    // 两个 Hub 可以各领一条，随后都按当时的快照选中同一个 `cli` 执行器
-    // （上限 1）——这正是 #41 之后剩下的按执行器超领窗口。这里把每一条这样
-    // 的「在途领取」按最坏情况算进**每个**候选的占用：它们最终会落到某个
-    // 执行器上，提前扣减才能让第二个 Hub 改选还有空位的候选。
-    //
-    // 当前任务自己的行不算（`current_task` 就是正在路由的这条，它已经领到
-    // 一个位，再算一次会把自己挤掉）。
-    let in_flight_claims = active
-        .iter()
-        .filter(|execution| {
-            crate::routing::is_auto_selection(&execution.executor)
-                && Some(execution.task_id) != current_task
-        })
-        .count();
     let outcome_map = routing::build_outcome_map(&history);
 
     let candidates: Vec<routing::ExecutorSnapshot> = executors
@@ -1137,7 +1208,7 @@ pub async fn decide_executor(
             kind: row.kind.clone(),
             enabled: row.enabled,
             capabilities: row.capabilities.clone(),
-            active_runs: active_counts.get(&row.name).copied().unwrap_or(0) + in_flight_claims,
+            active_runs: active_counts.get(&row.name).copied().unwrap_or(0),
             // 查不到历史 = None → 成功率不参与评分（绝不伪造 0 样本比率）。
             outcomes: outcome_map.get(&row.name).copied(),
         })
@@ -2638,7 +2709,6 @@ mod tests {
             &policy,
             "写一份说明文档",
             &temp_workspace(),
-            None,
         )
         .await
         .unwrap();
@@ -3176,14 +3246,14 @@ mod tests {
         );
     }
 
-    /// 回归：别的 Hub 已领取、还没回填执行器的 `auto` 行要算进候选占用。
+    /// 回归：还没回填执行器的 `auto` 在途领取，不能按最坏情况占住每个候选。
     ///
-    /// 领取事务只看**总**空闲：codex-cli(1)+opencode(2) 时两个 Hub 会各领一条，
-    /// 随后各自按「已回填行」的快照选中同一个 cli 执行器（上限 1），实际跑两个
-    /// 子进程。把在途领取按最坏情况算进每个候选后，第二个路由应改选还有空位的
-    /// opencode。
+    /// #48 把这类行加进每个候选的占用。codex-cli(1)+opencode(2)、三条都还是
+    /// `auto` 时，每条路由都看到另外两条，两个候选都显示并发已满，三条一起
+    /// 退回队列，下一轮重复。评分阶段只看已经回填的具体执行器；按执行器的
+    /// 占位在 `reserve_executor_for_starting_claim` 的容量锁里按优先序写入。
     #[tokio::test]
-    async fn routing_reserves_slots_for_in_flight_claims() {
+    async fn routing_does_not_charge_unassigned_claims_to_every_candidate() {
         let store = Arc::new(InMemoryStore::new());
         register_async(&store, "codex-cli", "cli").await;
         register_async(&store, "opencode", "http").await;
@@ -3219,92 +3289,183 @@ mod tests {
             &policy,
             "写一份说明文档",
             &temp_workspace(),
-            Some(Uuid::new_v4()),
         )
         .await
         .unwrap();
         let RouteDecision::Selected(plan) = decision else {
-            panic!("opencode 还有空位，应能选中");
+            panic!("未回填的 auto 领取不应把候选都判成并发已满");
         };
         assert_eq!(
-            plan.selected, "opencode",
-            "codex-cli 上限 1 已被在途领取占住，不应再选它"
+            plan.selected, "codex-cli",
+            "评分只看已回填的具体执行器，未回填的 auto 行不预先占住 codex-cli"
         );
-        assert!(
-            plan.excluded
-                .iter()
-                .any(|item| item.executor == "codex-cli" && item.reason.starts_with("并发已满")),
-            "{:?}",
-            plan.excluded
-        );
-
-        // 当前任务自己的在途行不能把自己算成占位（否则它永远选不到执行器）。
-        let alone = Arc::new(InMemoryStore::new());
-        register_async(&alone, "codex-cli", "cli").await;
-        register_async(&alone, "opencode", "http").await;
-        let own = Uuid::new_v4();
-        alone
-            .insert_task(&NewTask {
-                id: own,
-                goal: "routing own claim".into(),
-                workspace: temp_workspace(),
-                executor: AUTO_EXECUTOR.into(),
-                model: None,
-                source: "hub".into(),
-                payload: json!({}),
-                idempotency_key: Some(format!("own-{own}")),
-            })
-            .await
-            .unwrap();
-        alone
-            .insert_execution(&NewExecution {
-                id: Uuid::new_v4(),
-                task_id: own,
-                executor: AUTO_EXECUTOR.into(),
-                state: states::STARTING.into(),
-            })
-            .await
-            .unwrap();
-        let decision = decide_executor(
-            alone.as_ref(),
-            &crate::routing::NoopClassifier,
-            &policy,
-            "写一份说明文档",
-            &temp_workspace(),
-            Some(own),
-        )
-        .await
-        .unwrap();
-        let RouteDecision::Selected(plan) = decision else {
-            panic!("自己的领取不算占位，应能选中");
-        };
-        assert_eq!(plan.selected, "codex-cli");
     }
 
-    /// 回归：领取之后才发现并发全满，不能把任务写成 `no_executor` 终态。
+    /// 回归：同一批尚未回填的领取，按优先序在锁内分别占住不同执行器。
     ///
-    /// 这是 #41「先算容量再领取」之后剩下的窗口：领取事务只保证总空闲 > 0，
-    /// 路由时每个候选都可能已被别的在途领取占满。此时任务应留在 `queued`，
-    /// 收回那条还没启动的 `starting` 行，下一轮再路由；写成终态会让一条
-    /// 本来能跑的任务永远不再运行。
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn saturated_routing_returns_the_claim_to_the_queue() {
+    /// codex-cli 上限 1、opencode 上限 2。三条 auto starting 依次预留，应得到
+    /// codex-cli、opencode、opencode，而不是三条都失败退回队列。
+    #[tokio::test]
+    async fn locked_reservation_spreads_a_full_unassigned_batch() {
         let store = Arc::new(InMemoryStore::new());
-        register_async(&store, "codex-cli", "cli").await;
-        register_async(&store, "opencode", "http").await;
-
-        for tag in ["a", "b"] {
-            let id = Uuid::new_v4();
+        let mut rows = Vec::new();
+        for tag in ["a", "b", "c"] {
+            let task_id = Uuid::new_v4();
+            let execution_id = Uuid::new_v4();
             store
                 .insert_task(&NewTask {
-                    id,
-                    goal: format!("in flight {tag}"),
+                    id: task_id,
+                    goal: format!("batch {tag}"),
                     workspace: temp_workspace(),
                     executor: AUTO_EXECUTOR.into(),
                     model: None,
                     source: "hub".into(),
                     payload: json!({}),
-                    idempotency_key: Some(format!("inflight-{tag}-{id}")),
+                    idempotency_key: Some(format!("batch-{tag}-{task_id}")),
+                })
+                .await
+                .unwrap();
+            store
+                .insert_execution(&NewExecution {
+                    id: execution_id,
+                    task_id,
+                    executor: AUTO_EXECUTOR.into(),
+                    state: states::STARTING.into(),
+                })
+                .await
+                .unwrap();
+            rows.push(execution_id);
+        }
+        let candidates = vec![("codex-cli".to_string(), 1), ("opencode".to_string(), 2)];
+        let mut reserved = Vec::new();
+        for row in &rows {
+            let outcome = store
+                .reserve_executor_for_starting_claim(*row, &candidates)
+                .await
+                .unwrap();
+            reserved.push(outcome);
+        }
+        assert_eq!(
+            reserved,
+            vec![
+                ExecutorReservation::Reserved("codex-cli".into()),
+                ExecutorReservation::Reserved("opencode".into()),
+                ExecutorReservation::Reserved("opencode".into()),
+            ]
+        );
+        let fourth = Uuid::new_v4();
+        store
+            .insert_execution(&NewExecution {
+                id: fourth,
+                task_id: Uuid::new_v4(),
+                executor: AUTO_EXECUTOR.into(),
+                state: states::STARTING.into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .reserve_executor_for_starting_claim(fourth, &candidates)
+                .await
+                .unwrap(),
+            ExecutorReservation::Saturated,
+            "三个具体位都占满后，下一条不能再预留"
+        );
+    }
+
+    /// 回归：旧版本留下的「已经在跑、执行行仍是 auto」要按最坏情况占住每个候选。
+    ///
+    /// 它不是尚未预留的领取。跳过它时，codex-cli 上限 1 仍会被新领取占上。
+    #[tokio::test]
+    async fn legacy_running_auto_row_blocks_every_candidate() {
+        let store = Arc::new(InMemoryStore::new());
+        let legacy_task = Uuid::new_v4();
+        store
+            .insert_task(&NewTask {
+                id: legacy_task,
+                goal: "legacy running auto".into(),
+                workspace: temp_workspace(),
+                executor: AUTO_EXECUTOR.into(),
+                model: None,
+                source: "hub".into(),
+                payload: json!({}),
+                idempotency_key: Some(format!("legacy-{legacy_task}")),
+            })
+            .await
+            .unwrap();
+        store
+            .set_task_status(legacy_task, TaskStatus::Running, None, None)
+            .await
+            .unwrap();
+        store
+            .insert_execution(&NewExecution {
+                id: Uuid::new_v4(),
+                task_id: legacy_task,
+                executor: AUTO_EXECUTOR.into(),
+                state: states::RUNNING.into(),
+            })
+            .await
+            .unwrap();
+
+        let pending_task = Uuid::new_v4();
+        let pending_execution = Uuid::new_v4();
+        store
+            .insert_task(&NewTask {
+                id: pending_task,
+                goal: "pending auto claim".into(),
+                workspace: temp_workspace(),
+                executor: AUTO_EXECUTOR.into(),
+                model: None,
+                source: "hub".into(),
+                payload: json!({}),
+                idempotency_key: Some(format!("pending-{pending_task}")),
+            })
+            .await
+            .unwrap();
+        store
+            .insert_execution(&NewExecution {
+                id: pending_execution,
+                task_id: pending_task,
+                executor: AUTO_EXECUTOR.into(),
+                state: states::STARTING.into(),
+            })
+            .await
+            .unwrap();
+
+        let candidates = vec![("codex-cli".to_string(), 1), ("opencode".to_string(), 1)];
+        assert_eq!(
+            store
+                .reserve_executor_for_starting_claim(pending_execution, &candidates)
+                .await
+                .unwrap(),
+            ExecutorReservation::Saturated,
+            "已在跑的旧 auto 行占住每个候选时，新领取不能再预留"
+        );
+    }
+
+    /// 回归：具体执行器都已满时，已领取的任务留在队列，不落 `no_executor`。
+    #[tokio::test]
+    async fn saturated_routing_returns_the_claim_to_the_queue() {
+        let store = Arc::new(InMemoryStore::new());
+        register_async(&store, "codex-cli", "cli").await;
+        register_async(&store, "opencode", "http").await;
+
+        for (tag, executor) in [
+            ("codex", "codex-cli"),
+            ("http-a", "opencode"),
+            ("http-b", "opencode"),
+        ] {
+            let id = Uuid::new_v4();
+            store
+                .insert_task(&NewTask {
+                    id,
+                    goal: format!("running {tag}"),
+                    workspace: temp_workspace(),
+                    executor: executor.into(),
+                    model: None,
+                    source: "hub".into(),
+                    payload: json!({}),
+                    idempotency_key: Some(format!("busy-{tag}-{id}")),
                 })
                 .await
                 .unwrap();
@@ -3312,18 +3473,19 @@ mod tests {
                 .insert_execution(&NewExecution {
                     id: Uuid::new_v4(),
                     task_id: id,
-                    executor: AUTO_EXECUTOR.into(),
-                    state: states::STARTING.into(),
+                    executor: executor.into(),
+                    state: states::RUNNING.into(),
                 })
                 .await
                 .unwrap();
         }
 
         let target = Uuid::new_v4();
+        let target_execution = Uuid::new_v4();
         store
             .insert_task(&NewTask {
                 id: target,
-                goal: "queued behind capacity".into(),
+                goal: "queued behind concrete capacity".into(),
                 workspace: temp_workspace(),
                 executor: AUTO_EXECUTOR.into(),
                 model: None,
@@ -3333,29 +3495,31 @@ mod tests {
             })
             .await
             .unwrap();
+        store
+            .insert_execution(&NewExecution {
+                id: target_execution,
+                task_id: target,
+                executor: AUTO_EXECUTOR.into(),
+                state: states::STARTING.into(),
+            })
+            .await
+            .unwrap();
 
         let fake = Arc::new(FakeExecutor::new(vec![ExecutorEvent::Completed {
             exit_code: 0,
             summary: "done".into(),
         }]));
         let manager = Manager::with_adapters(store.clone(), fake.clone(), fake.clone());
-        assert!(
-            manager
-                .runtime()
-                .drive_unstarted_task(target)
-                .await
-                .unwrap()
-        );
+        manager
+            .runtime()
+            .supervise(target, target_execution)
+            .await
+            .unwrap();
 
-        let mut released = false;
-        for _ in 0..100 {
-            if !store.task_has_execution(target).await.unwrap() {
-                released = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        assert!(released, "并发全满时领取行应被收回，而不是留在 starting");
+        assert!(
+            !store.task_has_execution(target).await.unwrap(),
+            "具体并发全满时领取行应被收回，而不是留在 starting"
+        );
         assert_eq!(
             store.task_status(target).await.unwrap(),
             Some(TaskStatus::Queued),
