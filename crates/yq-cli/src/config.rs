@@ -95,7 +95,9 @@ pub struct HubConfig {
     /// 是否在 serve 启动时接线 Hub（默认 false）
     #[serde(default)]
     pub enabled: bool,
-    /// delegate 委派任务的缺省 workspace（空 = `"."` 当前目录）。
+    /// delegate 与 Life Loop 的缺省 workspace（空 = `"."` 当前目录）。
+    /// 这两条无人值守路径会把该目录收成工作区边界：不能指到它外面，
+    /// 也不能使用文件系统根。操作员自己的 `hub submit` 不走这条边界。
     /// 陪伴会话没有显式工作目录概念，取此静态缺省；可扩展为按会话覆盖。
     #[serde(default)]
     pub default_workspace: String,

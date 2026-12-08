@@ -35,7 +35,7 @@
 | MEM-01 | P1 | 修复，需真库验收 | 工具从有限范围寻找唯一条目、先查后写导致并发重复和覆盖修改。按作用域和 kind 串行精确去重，唯一匹配在数据库查找，更新和删除携带快照条件 |
 | MEM-02 | P1 | 部分修复 | 无相关性条目依然进入 Prompt，且模型写入无来源。召回需要全文、词元或向量命中。模型写入标记 agent_tool 与待核实。没有自动语义冲突合并或事实验证 |
 | DIST-03 | P1 | 部分修复 | Worker 执行错误有时占住并行槽，验证 timeout 只包等待进程且可能卡在输出管道。增加退出通知并限制整个验证调用。跨平台杀进程树、续租确认、验证取消仍未验收 |
-| SEC-05 | P1 | 待办 | 本机或授权私聊的执行能力与 OS 帐号权限相关，备份并非沙箱。需要受限执行身份、子进程树隔离、统一结构授权和明确的危险操作审批 |
+| SEC-05 | P1 | 部分修复 | 共享 `confine_path`：边界开启时 read/write/edit 拒绝越出工作区的路径（含 `..`、绝对路径、符号链接），bash 的 cwd 钉在工作区根。Life Loop 与 companion_delegate 把工作目录收进 `[hub].default_workspace`，Hub 启动前拒绝非规范化目录；Worker 任务目录和验收文件走同一 helper。默认交互注册表（REPL / TUI / 桌面 / 授权私聊 / `hub submit`）仍无边界。shell 命令文本、独立执行身份、进程树隔离、统一结构授权和危险操作审批都未做，不能记为验收通过 |
 | LIFE-01 | P1 | 待办 | 候选分享的数据库 claim 与对外确认存在不确定窗口。多实例并发 claim、一条消息的分片失败、日志渠道与真实送达状态需单独治理 |
 | DIST-04 | P1 | 部分修复 | 软件控制已接入，真实断电浸泡未做，不能记为验收通过。协议升到 v3，注册时双方都拒绝非 v3 对端。Master 拒绝续租时发 RevokeLease。连接还在时，未应答续租要满 60 秒才围栏，并且不超过授予的 `lease_expires_at`。断线后停在 `lease_expires_at` 加 15 秒宽限，即使没有 RevokeLease。回执是 LeaseFenced。迁移 022 的 replay_capable 默认 false，当前适配器都是 unproven，确认重放不会把它们重新排队。没有执行证据的 v2 未授权预约仍可自动重领 |
 | HUB-01 | P2 | 第一步 | 默认 `hub submit` 只把任务入队为 queued，不自行启动。serve / `Hub::boot` 的常驻消费者只领取还没有 execution 行的 queued 任务。running、orphaned、recovered_unknown 不自动重放。`--wait` 只做本机验证。可恢复任务工作台和动态能力发现仍未做。本步不把 DIST-04、soak 或跨机断电记为验收通过 |
@@ -214,3 +214,30 @@ PR #1 的开发起点是 `9e600af77e9f316674c4871907585626b6e44e40`，只作为�
 `running`、`orphaned`、`recovered_unknown` 不在领取范围内。已有执行行的任务也不会因为状态仍显示 queued 而被再领一次。接管扫描仍按 pid 把未完成执行标成 recovered_unknown 或 orphaned，不重放。`--wait` 只对本条尚未开始的任务做本机验证，不扫其它队列，也不是默认路径。
 
 这一步没有任务工作台，也没有动态能力发现。它不改变 DIST-04：当前适配器仍是 unproven，不自动重放未证明的执行，真实断电、soak 和跨机掉电仍未验收。
+
+## SEC-05 工作区路径边界（部分修复）
+
+本机 read / write / edit / bash 以及 Hub 拉起的外部 agent，原先都按进程的 OS 帐号活动。备份只是事后副本，不是沙箱。台账要求的受限执行身份、子进程树隔离、统一结构授权和危险操作审批，这一轮都没有做，所以 SEC-05 仍是部分修复，不是验收通过。
+
+这一轮只加一条路径边界，并且只在无人值守入口打开：
+
+- `yq_distributed::confine_path` / `WorkspaceBoundary` 是共用判断。相对路径拼在工作区根上；绝对路径、`..` 和指到外面的符号链接都拒绝。尚不存在的文件尾部可以留下，供 write 创建，但父级一旦越界就失败。
+- 边界打开时，read / write / edit 在读盘或建目录之前走这条判断。bash 子进程的 cwd 钉在工作区根。破坏性 shell 目标如果越界，快照阶段直接拒绝执行，避免备份去读工作区外面的文件。
+- Life Loop 委派和 `companion_delegate` 用 `[hub].default_workspace`（空则是提交时的进程当前目录）当根。模型另行给出的目录必须落在这棵根里，结果写成规范化绝对路径。文件系统根（`/`）不能当这个根。
+- Hub 对 `source` 为 `life` 或 `companion_delegate` 的任务，在适配器启动前要求工作目录已经是规范化的真实目录。`.`、`..` 和被换成符号链接的路径不会启动。操作员的 `hub submit`（`source=cli`）不走这道闸。
+- Worker 的任务相对目录和验收 `required_files` 改为同一 helper。注册工作区本身仍由操作员配置，本轮不另加更窄的根。
+
+没有打开边界的入口：REPL、TUI、桌面、授权私聊，以及 `ToolRegistry::new_default` / `Agent::new`。台账把本机和授权私聊的执行能力记在 OS 帐号上，这一轮不改默认交互注册表。
+
+仍未覆盖，不能写成已关闭：
+
+- bash 命令文本仍可写出绝对路径或 `cd` 离开工作区。cwd 不是操作系统沙箱。
+- 没有单独的执行身份。进程仍是服务帐号。
+- Hub 的进程组回收是另一条线，本轮没有把它接到这道路径边界上，也没有覆盖 Worker 以外的进程树。
+- 没有统一的结构授权，危险操作仍然不审批、直接执行后备份。
+- 检查发生在打开文件之前，不是对后续系统调用的强制隔离，替换目录的竞态不在本轮范围内。
+- 直接往 `hub_tasks` 写入一条 `source=life` 且工作目录已是任意规范化绝对路径的记录，Hub 只验证它仍是这个真实目录，不再次对照 `[hub].default_workspace`。允许根在 Life 和 companion_delegate 的提交点生效。
+
+怎么打开：在 `config.toml` 的 `[hub]` 里把 `default_workspace` 设成一个已存在、且不是文件系统根的目录。Life 与 delegate 会把工作目录收进该目录。留空时用进程当前目录，当前目录若是 `/` 则委派直接失败。
+
+怎么核对：`cargo test --locked -p yq-distributed confine::`、`cargo test --locked -p yq-core boundary_tests`、`cargo test --locked -p yq-hub unattended_life_task`、`cargo test --locked -p yq-cli bounded_agent_does_not_snapshot`。默认注册表无边界由 `database_backed_agent_wires_distributed_task_to_master` 里的断言覆盖。

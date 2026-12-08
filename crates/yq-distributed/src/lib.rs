@@ -9,9 +9,15 @@ use serde_json::Value;
 use thiserror::Error;
 use uuid::Uuid;
 
+pub mod confine;
 pub mod diagnostic;
 pub mod executor;
 pub mod spool;
+
+pub use confine::{
+    ConfineError, WorkspaceBoundary, confine_path, pin_unattended_workdir, unattended_hub_source,
+    unattended_workspace,
+};
 
 /// Master and Worker must both speak this version. Registration fails closed
 /// when the peer does not. v3 adds `LeaseRenewed` and `RevokeLease`; a mixed

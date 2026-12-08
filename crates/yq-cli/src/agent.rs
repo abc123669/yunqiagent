@@ -465,6 +465,25 @@ impl Agent {
         delegator: Option<yq_core::tools::delegate::DelegateFn>,
         shared: Option<crate::shared::SharedResources>,
     ) -> Result<Self> {
+        Self::new_with_workspace_boundary(
+            llm_config, prefix, memories, config, pool, delegator, shared, None,
+        )
+    }
+
+    /// 与 [`Self::new`] 相同，但文件系统工具和 bash 的 cwd 收进 `boundary`。
+    ///
+    /// 交互操作员（REPL / TUI / 桌面 / 授权私聊）继续走 [`Self::new`]，不传边界。
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_workspace_boundary(
+        llm_config: LlmConfig,
+        prefix: Arc<StaticPrefix>,
+        memories: yq_memory::Memories,
+        config: AgentConfig,
+        pool: Option<sqlx::PgPool>,
+        delegator: Option<yq_core::tools::delegate::DelegateFn>,
+        shared: Option<crate::shared::SharedResources>,
+        boundary: Option<yq_core::tools::WorkspaceBoundary>,
+    ) -> Result<Self> {
         let llm = match shared.as_ref().and_then(|shared| shared.llm_shared_http()) {
             Some(http) => LlmClient::with_shared_http(http, llm_config)?,
             None => LlmClient::new(llm_config)?,
@@ -506,7 +525,9 @@ impl Agent {
             .or(pool.as_ref())
             .map(|pool| yq_master::MasterStore::new(pool.clone()));
 
-        let tools = ToolRegistry::with_memory_todo_and_master(memories, master, delegator);
+        let tools = ToolRegistry::with_memory_todo_master_and_boundary(
+            memories, master, delegator, boundary,
+        );
         // 工具注册后固定，原生协议的 tools 数组构建一次即可
         let native_tools = build_tools_array(&tools.definitions());
         // 备份队列：共享时用共享的那份（同一个后台 worker、同一条通道），
@@ -566,6 +587,38 @@ impl Agent {
         }
     }
 
+    /// 无边界时原样使用调用方给出的路径。有边界时先展开 `~` 再收进工作区，
+    /// 越界则在碰磁盘之前拒绝，避免快照去读工作区外面的文件。
+    fn confine_snapshot_path(&self, raw: &str) -> Result<std::path::PathBuf, String> {
+        let Some(boundary) = self.tools.workspace_boundary() else {
+            return Ok(std::path::PathBuf::from(raw));
+        };
+        let expanded = yq_core::tools::expand_tilde(raw);
+        boundary
+            .confine(&expanded)
+            .map_err(|error| format!("路径越出工作区，已拒绝: {error}"))
+    }
+
+    fn confine_bash_targets(
+        &self,
+        paths: Vec<std::path::PathBuf>,
+    ) -> Result<Vec<std::path::PathBuf>, String> {
+        let Some(boundary) = self.tools.workspace_boundary() else {
+            return Ok(paths);
+        };
+        let mut confined = Vec::with_capacity(paths.len());
+        for path in paths {
+            let expanded = yq_core::tools::expand_tilde(&path.to_string_lossy());
+            match boundary.confine(&expanded) {
+                Ok(path) => confined.push(path),
+                Err(error) => {
+                    return Err(format!("shell 目标越出工作区，命令未执行: {error}"));
+                }
+            }
+        }
+        Ok(confined)
+    }
+
     /// 危险操作执行前做快照备份。
     ///
     /// 返回 `Some(OpRecord)` 表示已备份、可回滚；
@@ -587,7 +640,10 @@ impl Agent {
                 let Some(p) = call.arguments.get("path").and_then(|v| v.as_str()) else {
                     return Ok(None);
                 };
-                let pb = std::path::PathBuf::from(p);
+                let pb = match self.confine_snapshot_path(p) {
+                    Ok(path) => path,
+                    Err(reason) => return Err(reason),
+                };
                 // 只备份**已存在**的文件（新建文件无需备份，回滚=删除）
                 if !pb.exists() {
                     return Ok(Some(crate::stop::OpRecord {
@@ -604,7 +660,10 @@ impl Agent {
                     return Ok(None);
                 };
                 // 只对含破坏性语义的命令备份
-                let paths = extract_bash_targets(cmd);
+                let paths = match self.confine_bash_targets(extract_bash_targets(cmd)) {
+                    Ok(paths) => paths,
+                    Err(reason) => return Err(reason),
+                };
                 if paths.is_empty() {
                     return if bash_requires_snapshot(cmd) {
                         Err("危险 shell 操作的目标无法安全识别或备份；命令未执行。请改用 write/edit 工具，或把操作拆成可核验的单目标命令。".into())
@@ -3085,6 +3144,61 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains("Master 数据库操作失败"), "{message}");
         assert!(!message.contains("未配置"), "{message}");
+        assert!(agent.tools.workspace_boundary().is_none());
+    }
+
+    #[tokio::test]
+    async fn bounded_agent_does_not_snapshot_or_write_outside_its_workspace() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(50))
+            .connect_lazy("postgres://u:p@127.0.0.1:1/yq_test")
+            .expect("lazy pool");
+        let scratch =
+            std::env::temp_dir().join(format!("yq-agent-boundary-{}", std::process::id()));
+        let root = scratch.join("ws");
+        std::fs::create_dir_all(&root).unwrap();
+        let outside = scratch.join("secret.txt");
+        std::fs::write(&outside, "keep").unwrap();
+        let boundary = yq_core::tools::WorkspaceBoundary::open(&root).unwrap();
+        let agent = Agent::new_with_workspace_boundary(
+            LlmConfig {
+                api_key: "test-only".into(),
+                ..LlmConfig::default()
+            },
+            crate::build_static_prefix_for(true),
+            yq_memory::Memories::new(pool),
+            AgentConfig::default(),
+            None,
+            None,
+            None,
+            Some(boundary),
+        )
+        .expect("bounded agent");
+        let call = RawToolCall {
+            tool: "write".into(),
+            arguments: serde_json::json!({
+                "path": outside.to_str().unwrap(),
+                "content": "changed"
+            }),
+        };
+        let snapshot = agent.snapshot_before(&call).await;
+        assert!(snapshot.is_err(), "{snapshot:?}");
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep");
+        let outcome = agent.execute_tool(&call).await;
+        assert!(outcome.is_error, "{}", outcome.content);
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep");
+        let inside = agent
+            .execute_tool(&RawToolCall {
+                tool: "write".into(),
+                arguments: serde_json::json!({"path": "inside.txt", "content": "yes"}),
+            })
+            .await;
+        assert!(!inside.is_error, "{}", inside.content);
+        assert_eq!(
+            std::fs::read_to_string(root.join("inside.txt")).unwrap(),
+            "yes"
+        );
+        let _ = std::fs::remove_dir_all(&scratch);
     }
 
     #[test]

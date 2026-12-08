@@ -623,13 +623,18 @@ fn build_serve_loop(
             let workspace = workspace.clone();
             let executor = executor.clone();
             Box::pin(async move {
+                // 心迹是无人值守路径：模型给出的 workspace 必须落在配置的根里。
+                let requested = spec.workspace.trim().to_string();
+                let workspace = match yq_core::tools::unattended_workspace(
+                    std::path::Path::new(&workspace),
+                    std::path::Path::new(&requested),
+                ) {
+                    Ok(path) => path.to_string_lossy().into_owned(),
+                    Err(error) => return Err(format!("心迹工作区被拒绝: {error}")),
+                };
                 let request = yq_hub::SubmitRequest {
                     goal: spec.goal,
-                    workspace: if spec.workspace.trim().is_empty() {
-                        workspace
-                    } else {
-                        spec.workspace
-                    },
+                    workspace,
                     executor: if spec.executor.trim().is_empty() {
                         executor
                     } else {

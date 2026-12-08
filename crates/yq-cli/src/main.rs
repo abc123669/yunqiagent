@@ -1446,8 +1446,16 @@ fn make_delegate_fn(
     let hub = Arc::new(yq_hub::Hub::new(pool));
     Arc::new(move |req| {
         let hub = Arc::clone(&hub);
-        let workspace = default_workspace.clone();
+        let workspace_root = default_workspace.clone();
         Box::pin(async move {
+            // 陪伴委派无人值守：工作目录钉在 [hub].default_workspace，不能改指别处。
+            let workspace = match yq_core::tools::unattended_workspace(
+                std::path::Path::new(&workspace_root),
+                std::path::Path::new(""),
+            ) {
+                Ok(path) => path.to_string_lossy().into_owned(),
+                Err(error) => return Err(format!("委派工作区被拒绝: {error}")),
+            };
             let request = delegate_submit_request(req, &workspace);
             hub.manager
                 .spawn_task(request)
