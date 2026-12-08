@@ -18,7 +18,8 @@ use futures_util::future::join_all;
 use serde_json::json;
 use uuid::Uuid;
 use yq_hub::store::{
-    CapacityLimits, ExecutorRow, HubStore, NewTask, PgStore, SubmitResult, TaskStatus,
+    CapacityLimits, ExecutorReservation, ExecutorRow, HubStore, NewExecution, NewTask, PgStore,
+    SubmitResult, TaskStatus,
 };
 
 fn new_auto_task(tag: &str) -> NewTask {
@@ -309,4 +310,81 @@ async fn release_unstarted_claim_only_deletes_starting_rows() {
         .update_execution(running_execution, "settled", None, None, None, None, false)
         .await
         .unwrap();
+}
+
+/// 三条尚未回填的 auto starting 行并发预留：codex-cli 上限 1、opencode 上限 2。
+/// 锁内按优先序分配，三条都应拿到具体执行器，且 codex-cli 只出现一次。
+#[tokio::test]
+#[ignore = "requires YQ_TEST_DATABASE_URL pointing at a disposable PostgreSQL database"]
+async fn concurrent_reservations_spread_across_executor_slots() {
+    let url = std::env::var("YQ_TEST_DATABASE_URL").expect("set YQ_TEST_DATABASE_URL");
+    let pool = yq_db::connect(&url).await.unwrap();
+    yq_db::run_migrations(&pool).await.unwrap();
+    let store = PgStore::new(pool);
+
+    for row in store
+        .list_executions_in_states(&["starting", "running"])
+        .await
+        .unwrap()
+    {
+        store
+            .update_execution(row.id, "settled", None, None, None, None, false)
+            .await
+            .unwrap();
+    }
+
+    let mut rows = Vec::new();
+    for tag in ["a", "b", "c"] {
+        let task = new_auto_task(&format!("reserve-{tag}"));
+        let task_id = match store.insert_task(&task).await.unwrap() {
+            SubmitResult::Created(id) => id,
+            SubmitResult::Existing(_) => unreachable!(),
+        };
+        let execution_id = Uuid::new_v4();
+        store
+            .insert_execution(&NewExecution {
+                id: execution_id,
+                task_id,
+                executor: "auto".into(),
+                state: "starting".into(),
+            })
+            .await
+            .unwrap();
+        rows.push(execution_id);
+    }
+
+    let candidates = vec![
+        ("codex-cli".to_string(), 1usize),
+        ("opencode".to_string(), 2usize),
+    ];
+    let results = join_all(rows.iter().map(|execution_id| {
+        let store = &store;
+        let candidates = &candidates;
+        async move {
+            store
+                .reserve_executor_for_starting_claim(*execution_id, candidates)
+                .await
+                .unwrap()
+        }
+    }))
+    .await;
+
+    let mut codex = 0;
+    let mut opencode = 0;
+    for outcome in &results {
+        match outcome {
+            ExecutorReservation::Reserved(name) if name == "codex-cli" => codex += 1,
+            ExecutorReservation::Reserved(name) if name == "opencode" => opencode += 1,
+            other => panic!("三条都应预留成功，实得 {other:?}"),
+        }
+    }
+    assert_eq!(codex, 1, "codex-cli 上限 1");
+    assert_eq!(opencode, 2, "opencode 上限 2");
+
+    for execution_id in rows {
+        store
+            .update_execution(execution_id, "settled", None, None, None, None, false)
+            .await
+            .unwrap();
+    }
 }

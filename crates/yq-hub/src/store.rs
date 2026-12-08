@@ -209,6 +209,17 @@ pub struct NewExecution {
     pub state: String,
 }
 
+/// 按执行器预留一条尚未启动的 `starting` 领取行的结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExecutorReservation {
+    /// 已把这条 `starting` 行写成该执行器（或它本来就是这个具体执行器）。
+    Reserved(String),
+    /// 候选都还在，但每个候选的具体并发都已满。
+    Saturated,
+    /// 这条执行行不存在，或已经不是 `starting`。
+    NotReservable,
+}
+
 /// 自动路由的容量规格：每个可派发执行器的并发上限。
 ///
 /// 由调用方从 `hub_executors` 快照 + [`crate::routing::RoutePolicy`] 构建，
@@ -370,6 +381,22 @@ pub trait HubStore: Send + Sync {
     /// 只删 `state = starting` 的行：adapter 还没启动，没有任何副作用可丢。
     /// 返回是否真的删掉；行已进入其它状态时返回 false，调用方保留原样。
     async fn release_unstarted_claim(&self, execution_row_id: Uuid) -> Result<bool, StoreError>;
+
+    /// 在容量 advisory 锁内，按候选优先序把尚未回填执行器的 `starting`
+    /// 领取行写成第一个仍有具体并发空位的执行器。
+    ///
+    /// 只统计已经回填成具体执行器名的活跃行（`starting` / `running`）。
+    /// 仍是 `auto` 的在途领取不计入任何一个候选：它们会在同一把锁里随后
+    /// 自己预留。若把它们按最坏情况算进每个候选，一整批领取会互相判定
+    /// 「全部并发已满」，全部退回队列，下一轮再重复，队列不再前进。
+    ///
+    /// `candidates` 是 `(执行器名, 并发上限)`，顺序即路由的优先序。
+    /// 上限为 `usize::MAX` 表示没有可核验口径（注册表为空的兜底），不设闸门。
+    async fn reserve_executor_for_starting_claim(
+        &self,
+        execution_row_id: Uuid,
+        candidates: &[(String, usize)],
+    ) -> Result<ExecutorReservation, StoreError>;
 
     /// 这个任务是否已经有 `hub_executions` 行（任何状态）。
     ///
@@ -899,6 +926,73 @@ impl HubStore for PgStore {
             .await?
             .rows_affected();
         Ok(affected > 0)
+    }
+
+    async fn reserve_executor_for_starting_claim(
+        &self,
+        execution_row_id: Uuid,
+        candidates: &[(String, usize)],
+    ) -> Result<ExecutorReservation, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        // 与领取共用同一把事务级 advisory 锁：预留和领取都先拿它，
+        // 两个 Hub 不会在「数具体执行器占用」和「写回执行器」之间交错。
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(HUB_CAPACITY_ADVISORY_KEY)
+            .execute(&mut *tx)
+            .await?;
+        let row: Option<(String, String)> =
+            sqlx::query_as("SELECT executor, state FROM hub_executions WHERE id = $1 FOR UPDATE")
+                .bind(execution_row_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some((executor, state)) = row else {
+            return Ok(ExecutorReservation::NotReservable);
+        };
+        if state != crate::manager::states::STARTING {
+            return Ok(ExecutorReservation::NotReservable);
+        }
+        if !crate::routing::is_auto_selection(&executor) {
+            tx.commit().await?;
+            return Ok(ExecutorReservation::Reserved(executor));
+        }
+        let active: Vec<String> =
+            sqlx::query_scalar("SELECT executor FROM hub_executions WHERE state = ANY($1)")
+                .bind(
+                    crate::manager::states::ROUTING_ACTIVE
+                        .iter()
+                        .map(|state| state.to_string())
+                        .collect::<Vec<String>>(),
+                )
+                .fetch_all(&mut *tx)
+                .await?;
+        let mut used: HashMap<String, usize> = HashMap::new();
+        for name in active {
+            if crate::routing::is_auto_selection(&name) {
+                continue;
+            }
+            *used.entry(name).or_default() += 1;
+        }
+        for (candidate, limit) in candidates {
+            let count = used.get(candidate).copied().unwrap_or(0);
+            if count < *limit {
+                let affected = sqlx::query(
+                    "UPDATE hub_executions SET executor = $2 WHERE id = $1 AND state = $3",
+                )
+                .bind(execution_row_id)
+                .bind(candidate)
+                .bind(crate::manager::states::STARTING)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+                if affected == 0 {
+                    return Ok(ExecutorReservation::NotReservable);
+                }
+                tx.commit().await?;
+                return Ok(ExecutorReservation::Reserved(candidate.clone()));
+            }
+        }
+        tx.commit().await?;
+        Ok(ExecutorReservation::Saturated)
     }
 }
 
@@ -1533,6 +1627,45 @@ impl HubStore for InMemoryStore {
             state.executions.remove(&execution_row_id);
         }
         Ok(removable)
+    }
+
+    async fn reserve_executor_for_starting_claim(
+        &self,
+        execution_row_id: Uuid,
+        candidates: &[(String, usize)],
+    ) -> Result<ExecutorReservation, StoreError> {
+        let mut state = self.state.lock().expect("store lock");
+        let Some(row) = state.executions.get(&execution_row_id) else {
+            return Ok(ExecutorReservation::NotReservable);
+        };
+        if row.state != crate::manager::states::STARTING {
+            return Ok(ExecutorReservation::NotReservable);
+        }
+        if !crate::routing::is_auto_selection(&row.executor) {
+            return Ok(ExecutorReservation::Reserved(row.executor.clone()));
+        }
+        let mut used: HashMap<String, usize> = HashMap::new();
+        for execution in state.executions.values() {
+            let active = crate::manager::states::ROUTING_ACTIVE
+                .iter()
+                .any(|item| execution.state == *item);
+            if !active || crate::routing::is_auto_selection(&execution.executor) {
+                continue;
+            }
+            *used.entry(execution.executor.clone()).or_default() += 1;
+        }
+        for (candidate, limit) in candidates {
+            let count = used.get(candidate).copied().unwrap_or(0);
+            if count < *limit {
+                let row = state
+                    .executions
+                    .get_mut(&execution_row_id)
+                    .expect("row checked above");
+                row.executor = candidate.clone();
+                return Ok(ExecutorReservation::Reserved(candidate.clone()));
+            }
+        }
+        Ok(ExecutorReservation::Saturated)
     }
 }
 

@@ -1871,7 +1871,6 @@ mod tests {
             &policy,
             "写一份说明文档",
             &workspace,
-            None,
         )
         .await
         .unwrap();
