@@ -182,6 +182,10 @@ YunqiAgent 的本体专注于认知、记忆、规划、决策与陪伴，将复
 
 **我们所构建的不只是软件，而是一份能够被时间延续的记忆。**
 
+## 从源码跑起来
+
+桌面和 TUI 不是这条线的前提。朋友按 [docs/first-usable.md](docs/first-usable.md) 在本仓库里编译 `yunqiagent` 和 `yunqiagent-worker`。这里没有现成的二进制下载地址。
+
 ## 🤝 Contributing
 
 YunqiAgent 欢迎所有对自主智能、长期记忆、分布式计算及 AI 陪伴感兴趣的开发者参与。

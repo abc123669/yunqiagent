@@ -1,0 +1,203 @@
+# 第一版可用：从源码跑 CLI、核心和服务
+
+这一页给朋友用。目标是：不装桌面、不开 TUI，从本仓库编译出命令行，配上本机数据库，跑通迁移和 Hub 冒烟。
+
+它不是验收记录，也不是发布包说明。DIST-04 的 soak、SEC-05 的 shell 边界、LIFE-01 的真实 QQ 送达，都还按台账保持未关闭。见文末「已知缺口」。
+
+维护署名：云栖。本文件与仓库同许可（MIT OR Apache-2.0）。
+
+## 在范围内
+
+- 两个二进制，都从本仓库编译，没有单独的下载地址：
+  - `yunqiagent`：`crates/yq-cli`，里面有迁移、配置、记忆、Hub、Master、OneBot / 官方 QQ 服务。
+  - `yunqiagent-worker`：`crates/yq-worker`，本机发现执行器，以及连上 Master 之后跑任务。
+- 配置住在家目录的 `config.toml`，或用环境变量临时覆盖。密钥不要进仓库。
+- 本机 PostgreSQL，必须带 pgvector。迁移 `001` 会执行 `CREATE EXTENSION vector`。
+- 不碰模型、不碰 QQ 也能做的冒烟：`--help`、`config`、`worker discover`；有库之后再加上 `migrate`、`hub scan`、`hub tasks`、`mem list`。
+
+## 不在范围内
+
+- 桌面桥 `desktop-stdio` 和全屏 `tui`。它们在二进制里，但不是这条线的前提。
+- 没有 `serve-api` 子命令，仓库里也没有对外的 HTTP API 服务。`serve` 是 OneBot11 WebSocket。`serve-official` 是 QQ 开放平台机器人。Hub 里 OpenCode 标成 `http`，是去连外部已经启动的 `opencode serve`（默认 `http://127.0.0.1:4096`）。那个端口不属于 `yunqiagent`。
+- 没有可复制的二进制 URL，也没有 GitHub Release 资产。台账开头说的「完整包」是当时的源码归档，不是给朋友下载的安装包。
+- `systemd/install-official.sh` 不要跑。它写死了旧主机路径，会把 unit 装进系统目录并立刻重启。发布约束见 [release-rollback.md](release-rollback.md)。
+- `verify_phase1.sh` 不是这条入口。它假定特定磁盘、代理和本机容器用户。
+- `scripts/release-cutover.sh` 是隔离环境的检查和打印脚本，不是安装器。见下文「和发布脚本的关系」。
+
+## 准备
+
+1. Rust。根清单 `Cargo.toml` 写的是 `rust-version = "1.85"`，edition 2024。1.83 读不了这份清单。仓库没有 `rust-toolchain` 文件。CI 用 stable，见 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml)。装当前 stable 即可，不必对齐台账里某一次验证用过的编译器小版本。
+2. 带 pgvector 的 PostgreSQL。仓库自带的是 [`docker-compose.yml`](../docker-compose.yml)，镜像名 `pgvector/pgvector:pg17`，端口只绑 `127.0.0.1:5432`。
+3. 一个不会提交进 git 的数据库口令和 LLM 令牌。下面的示例只用占位符。
+
+## 编译
+
+在仓库根目录：
+
+```bash
+cargo build --locked -p yq-cli -p yq-worker
+```
+
+`Cargo.lock` 在仓库里，加上 `--locked`。产物：
+
+- `target/debug/yunqiagent`
+- `target/debug/yunqiagent-worker`
+
+要给隔离演练留一份更小的二进制时，把上面的命令加上 `--release`，产物改到 `target/release/`。Master 用的是 `yunqiagent` 里的 `master` 子命令，不是第三个二进制。Worker 是另一个文件。
+
+后面的命令假定你还在仓库根目录，并且已经：
+
+```bash
+export YQ=target/debug/yunqiagent
+export YW=target/debug/yunqiagent-worker
+```
+
+拷到别的目录再调用也可以，只要两个文件来自同一次编译，并把这两个变量指过去。
+
+## 最小配置
+
+配置路径是 `$HOME/.yunqiagent/config.toml`。命令只认 `HOME`。Windows 上如果没有 `HOME`，CLI 会把配置写到当前目录的 `.yunqiagent`。Worker 还会看 `USERPROFILE`，两边可能不一致。Windows 上先设好 `HOME`。
+
+不连数据库也可以生成模板。已存在的文件不会被覆盖。
+
+```bash
+"$YQ" config --init
+"$YQ" config
+```
+
+`config` 不带 `--init` 时会打印当前生效项，数据库口令打成 `***`，短密钥也打成 `***`。不要把这份输出或 `config.toml` 贴进 issue、PR 或聊天。
+
+打开 `~/.yunqiagent/config.toml`，至少改这两处：
+
+- `[database].url`：指向你的本机库。模板里的 `<用户名>:<密码>` 是占位，不是可用口令。
+- `[llm].api_key`：只有要跑 `repl` 或真实模型时才填。冒烟迁移和 `hub scan` 不需要它。默认 `base_url` 是 `http://127.0.0.1:3000/v1`，`model` 是 `deepseek-chat`。没有网关就不要跑 `repl`。
+
+`[hub]` 默认 `enabled = false`。第一天保持关闭。`serve` 在它为 false 时不会拉起 Hub 常驻消费者。`default_workspace` 留空时，Life 和 `companion_delegate` 用进程当前目录当边界；当前目录若是文件系统根 `/`，这两条委派会直接失败。要试这条边界时，把它设成一个已经存在、而且不是 `/` 的目录。操作员自己的 `hub submit` 不走这条边界。
+
+也可以不写文件，用环境变量。名称和 `.env.example` 一致，复制后自己改，不要把填好的 `.env` 提交：
+
+- `DATABASE_URL`
+- `YQ_LLM_BASE_URL`、`YQ_LLM_API_KEY`、`YQ_LLM_MODEL`（可选）
+
+环境变量会盖过文件里的同名项。
+
+## 数据库
+
+在仓库根目录，自己设口令再起容器。文件头里那条带 `/mnt/kingston-data` 的 `docker run` 是作者机器上的旧记录，不要照抄。
+
+```bash
+export POSTGRES_PASSWORD='换成你自己的口令'
+docker compose -f docker-compose.yml up -d
+```
+
+默认用户 `yunqi`，库名 `yunqiagent`，只监听本机。对应连接串：
+
+```text
+postgres://yunqi:<你的口令>@127.0.0.1:5432/yunqiagent
+```
+
+把这串写进 `[database].url` 或 `DATABASE_URL`。本机没有 compose 插件时，自己准备一台带 pgvector、只监听 `127.0.0.1` 的 PostgreSQL，连接串按实际用户和库名写。不要为了绕过 compose 去改系统 unit。
+
+然后：
+
+```bash
+"$YQ" migrate
+```
+
+成功时打印「数据库迁移完成」。没有 `vector` 扩展时，`001` 会失败，这是预期，换带 pgvector 的库再跑。
+
+## 冒烟
+
+### 不需要数据库
+
+```bash
+"$YQ" --help
+"$YQ" config
+"$YW" discover
+```
+
+`discover` 只看 PATH 里有没有 `codex`、`claude`、`hermes`。什么都没有时，打印「没有检测到可运行的 Codex、Claude Code 或 Hermes CLI。」这是空结果，不是程序坏了。它不读数据库，也不打印凭据。
+
+### 需要数据库
+
+先完成上面的 `migrate`。
+
+```bash
+"$YQ" hub scan
+"$YQ" hub tasks
+"$YQ" mem list --limit 5
+```
+
+`hub scan` 会再确保 Hub 相关迁移已经加上，然后探测 PATH。探测的名字比 Worker 多两个：`opencode` 和 `dsh`。一个都没有时，打印「（探测全空：PATH 中没有 codex/claude/hermes/opencode）」。空表是成功的冒烟。
+
+`hub tasks` 在新库上应为空。`mem list` 同样可以为空。
+
+不要把 `hub submit --wait` 当成第一天的冒烟。默认 `hub submit` 只把任务写成 `queued` 并返回，不启动执行器。`--wait` 会真的领取这一条任务并等待外部程序。没有对应 CLI 时不必跑。
+
+### 可选：本机 Master
+
+这不是第一天必做，也配不成一套「本机 Worker 已连上」的冒烟。Master 必须显式给地址，不会绑 `0.0.0.0`。数据库已经能连上之后，可以单独听回环：
+
+```bash
+"$YQ" master --local-only --bind 127.0.0.1:7428
+```
+
+`--local-only` 只接受回环地址。不带这个开关时，`--bind` 只接受 Tailscale 地址，公网和通配地址会被拒绝。不给 `--bind`、也没有 `YQ_MASTER_BIND` 时，进程直接退出，提示必须指定地址。
+
+`provision-worker --name <名字>` 在有库之后会把凭据写到 `~/.yunqiagent/worker-tokens/<id>.token`（权限 600）。终端只打印路径和 Worker ID，不打印令牌正文。
+
+先不要接着跑 `yunqiagent-worker init` 去连 `127.0.0.1`。`init` 写文件时按 Tailnet 地址校验 `--master-url`，回环地址会被拒绝，错误是 `master_url host is outside the Tailscale address range`。`run --local-only` 读配置时才接受回环，但 `init` 写不进这样的 URL。要配 Worker，用你自己的 Tailscale 地址，旗标以 `"$YW" init --help` 为准：必填 `--worker-id`、`--name`、`--master-url`、`--credential-file`，工作区写成 `--workspace id=/已经存在的目录`。不带 `--local-only` 的 `run` 同样只接受 Tailnet 上的 `ws://`。
+
+听一个回环端口不是跨机器验收，也不是断电验收。
+
+## serve，以及并不存在的 serve-api
+
+仓库里没有名为 `serve-api` 的命令。不要找一个 HTTP 端口来当「API 已就绪」。
+
+| 命令 | 实际做什么 | 第一天怎么处理 |
+| --- | --- | --- |
+| `yunqiagent serve` | OneBot11 服务，外加心跳 | 先别开。模板里的反向端点是 `0.0.0.0:6700`，会听所有网卡。非回环要配 `YQ_ONEBOT_ACCESS_TOKEN`。主机工具只给 `YQ_TRUSTED_ONEBOT_USER_ID` 指向的那个私聊 |
+| `yunqiagent serve-kenkin` | 连 Kenkin 的反向 WebSocket | 需要你自己的令牌，写在 `[kenkin]`，不要提交 |
+| `yunqiagent serve-official --probe` | 用官方机器人凭据取 token 并查机器人信息，然后退出 | 有自己的 AppID / Secret 才跑。成功只说明网关认这个机器人，不是 Life 分享已经送到 QQ |
+| `yunqiagent master` | Worker 的 WebSocket 控制面 | 见上一节，只绑你显式给出的地址 |
+
+官方机器人凭据放在 `[qq_official]` 的 `app_id` / `client_secret`，或环境变量 `QQ_OPEN_APPID` / `QQ_OPEN_SECRET`。Life 主动私聊收件人是 `YQ_LIFE_OFFICIAL_C2C_OPENID`。这些都留在本机。
+
+## 已知缺口
+
+下面每条都还开着。编译通过、`migrate` 成功、`hub scan` 印出空表，都不能把它们改成已验收。
+
+- **DIST-04。** 协议和租约控制已经在代码里，2 小时 / 6 小时 / 24 小时 soak、跨物理机器、断电都没有验收。入口和「怎样才算通过」写在 [soak-acceptance.md](soak-acceptance.md)，这一轮做到哪一步写在 [rd-status.md](rd-status.md)。[#24](https://github.com/abc123669/yunqiagent/pull/24) 只是让两条真库用例可以在 CI 里跑。
+- **SEC-05。** [#25](https://github.com/abc123669/yunqiagent/pull/25) 给无人值守路径加了工作区边界，仍然是部分修复。边界打开时，read / write / edit 拒绝越出工作区的路径，bash 的当前目录钉在工作区根。shell 命令文本仍然可以写绝对路径，或者 `cd` 离开工作区。当前目录不是操作系统沙箱。REPL、TUI、桌面、授权私聊，以及操作员的 `hub submit`，默认没有这条边界。细节在 [upgrade-ledger.md](upgrade-ledger.md) 的 SEC-05 一节。
+- **LIFE-01。** [#28](https://github.com/abc123669/yunqiagent/pull/28) 把占坑和送达分开记了，仍然是部分修复。`confirmed_at` 只表示出口 Future 返回了 `Ok`，不是 QQ 平台回执。没有真实 QQ / OneBot 送达，也没有 soak，就不能当成投递已经证明。要看完整行为，读 [upgrade-ledger.md](upgrade-ledger.md) 的 LIFE-01 一节。不要把还不会写 `outcome` 的旧二进制和这一版同时对着同一个库跑。
+- **SEC-04。** [#27](https://github.com/abc123669/yunqiagent/pull/27) 已把检查点、工具证据和控制台诊断接进共享脱敏。没有线上或 soak 验收。同一轮回灌给模型的工具结果原文和会话正文不在那条范围。
+- 当前 Codex、Claude Code、Hermes、OpenCode、DeepSeek Harness 都是 `unproven`。`yunqiagent reconcile-task <uuid> --confirmed-safe-to-replay` 不会把它们重新入队。清理现场后提交新任务。说明见 [release-rollback.md](release-rollback.md)。
+
+## 和发布脚本的关系
+
+朋友这一页到 `migrate` 和 `hub scan` 就可以停。隔离切换才用 [`scripts/release-cutover.sh`](../scripts/release-cutover.sh)。
+
+它默认只检查和打印。子命令是 `preflight`、`backup`、`isolated-verify`、`print-cutover`、`print-rollback`。只有对明确的隔离目标加上 `--apply` 才会写备份或迁隔离库。它不下载二进制，不调用 `reconcile-task`，也不去改 `/etc/systemd`。
+
+`preflight` 要求你自己指出四个已经存在的文件，以及备份目录。Master 指向这次编译的 `yunqiagent`，Worker 指向 `yunqiagent-worker`：
+
+```bash
+export NEW_MASTER_BIN=/绝对路径/yunqiagent
+export NEW_WORKER_BIN=/绝对路径/yunqiagent-worker
+export OLD_MASTER_BIN=/绝对路径/上一版/yunqiagent
+export OLD_WORKER_BIN=/绝对路径/上一版/yunqiagent-worker
+export YQ_OPS_BACKUP_DIR=/绝对路径/隔离备份目录
+export YQ_ISOLATED_DATABASE_URL='postgres://yq_test@127.0.0.1:5432/yq_isolated_restore'
+scripts/release-cutover.sh preflight
+```
+
+没有旧二进制时不要编一个 URL。先只做上面的源码冒烟。真要切换时，按 [release-rollback.md](release-rollback.md) 在隔离环境走，Master 和 Worker 必须来自同一提交，并且一起换、一起回。先不要对真实生产执行 `--apply`。
+
+## 相关文档
+
+- [upgrade-ledger.md](upgrade-ledger.md)：问题状态。以那里的「部分修复 / 未验收」为准，不以本页的冒烟为准。
+- [release-rollback.md](release-rollback.md)：隔离发布和回滚。
+- [soak-acceptance.md](soak-acceptance.md)：soak 与跨机缺口。
+- [rd-status.md](rd-status.md)：DIST-04 软件控制做到哪一步。
+- [stage3-acceptance.md](stage3-acceptance.md)：更早的阶段验收记录，不是这一页的通过标准。
+- [multi-agent-lanes.md](multi-agent-lanes.md)：并行修改时的车道。本页不改变车道分工。
