@@ -170,6 +170,8 @@ impl DshHeadlessAdapter {
             // The Desktop executable is an Electron binary; this asks its bundled Node runtime to run the CLI.
             command.env("ELECTRON_RUN_AS_NODE", "1");
         }
+        // 独立进程组：dsh 派生的工具进程都归这一组，cancel 与超时能连它们一起收掉。
+        crate::adapters::process::contain(&mut command);
         let mut child = command
             .spawn()
             .map_err(|error| ExecutorError::StartFailed {
@@ -398,6 +400,9 @@ async fn monitor(
             }
             Ok(None) => {
                 if let Some(mut child) = children.lock().await.remove(&execution_id) {
+                    if let Some(pid) = child.id() {
+                        crate::adapters::process::kill_group(pid);
+                    }
                     let _ = child.kill().await;
                 }
                 pids.lock().await.remove(&execution_id);
@@ -491,6 +496,9 @@ impl AgentExecutor for DshHeadlessAdapter {
         let child = guard
             .get_mut(&execution_id)
             .ok_or(ExecutorError::UnknownExecution { execution_id })?;
+        if let Some(pid) = child.id() {
+            crate::adapters::process::kill_group(pid);
+        }
         child
             .kill()
             .await

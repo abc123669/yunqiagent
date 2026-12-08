@@ -29,3 +29,7 @@ uuid        = { workspace = true }
 yq-db           = { path = "../yq-db" }
 yq-distributed  = { path = "../yq-distributed" }
 yq-redact       = { path = "../yq-redact" }
+
+# 取消/超时要对 agent 的整个进程组发信号（见 adapters/process.rs）。
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
