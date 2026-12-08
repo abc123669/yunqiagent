@@ -17,7 +17,8 @@ pub fn sensitive_key(key: &str) -> bool {
     let key = key.to_ascii_lowercase().replace('-', "_");
     matches!(
         key.as_str(),
-        "api_key"
+        "key"
+            | "api_key"
             | "apikey"
             | "authorization"
             | "auth"
@@ -43,7 +44,7 @@ fn is_scheme_word(word: &str) -> bool {
         word.trim_matches(|ch: char| !ch.is_ascii_alphanumeric())
             .to_ascii_lowercase()
             .as_str(),
-        "bearer" | "basic" | "digest"
+        "bearer" | "basic" | "digest" | "token"
     )
 }
 
@@ -86,34 +87,45 @@ pub fn redact_secrets(input: &str) -> String {
         // 键可能带引号或包裹字符：`{"api_key": "…"}` 的键是 `"api_key"`。
         if !key.is_empty() && sensitive_key(trim_token_punct(key)) {
             output.push("[REDACTED]".to_string());
-            index += if value.is_empty() {
-                // 值在下一个词里（`password: hunter2`、`"api_key": "…"`）；
-                // 若是 `Bearer` / `Basic` 这类认证方案词，令牌还在再下一个词。
-                if words
-                    .get(index + 1)
-                    .is_some_and(|next| is_scheme_word(next))
-                {
-                    3
-                } else {
-                    2
-                }
+            if value.is_empty() {
+                // 值在下一个词里。方案词（Bearer/Basic/Digest/Token）后面还有令牌。
+                index = consume_secret_value(&words, index + 1);
             } else if is_scheme_word(value) {
-                // `Authorization:Basic <base64>`：方案词和值挤在同一个词里。
-                2
+                // Authorization:Basic <base64>：方案词粘在键后面。
+                index = consume_secret_value(&words, index + 1);
+            } else if let Some(quote) = leading_quote(value) {
+                if quoted_fragment_closed(value, quote, true) {
+                    index += 1;
+                } else {
+                    index = consume_quoted_tail(&words, index + 1, quote);
+                }
             } else {
-                1
-            };
+                index += 1;
+            }
             index = index.min(words.len());
             continue;
         }
 
         let normalized = trim_token_punct(word).to_ascii_lowercase();
-        // 没有分隔符的 `password hunter2` 形态：键本身是敏感词。
-        // 独立的 Scheme 词只认 `bearer`：`Basic` / `Digest` 在普通英文里
-        // 也会出现（`Basic setup`），单独出现时按方案词处理会把后文一起吞掉。
-        if sensitive_key(&normalized) || normalized == "bearer" {
+        // 没有分隔符的 password hunter2：键本身是敏感词。
+        // 独立方案词只认 bearer，避免 Basic setup 这类普通英文被吞。
+        // password : hunter2 这种分隔符单独成词时，跳过分隔符再吞值。
+        let separated = words
+            .get(index + 1)
+            .is_some_and(|next| is_separator_token(next));
+        // 裸词 key 在普通句子里很常见（sort key ascending），只有后面紧跟
+        // 分隔符（key : value）或它本身是 key=value 时才当凭据键。
+        // JSON 字段名 key 仍由 sensitive_key 在结构化脱敏里整字段替换。
+        let standalone_sensitive = (sensitive_key(&normalized)
+            && (normalized != "key" || separated))
+            || normalized == "bearer";
+        if standalone_sensitive {
             output.push("[REDACTED]".to_string());
-            index = (index + 2).min(words.len());
+            let mut value_at = index + 1;
+            if separated {
+                value_at += 1;
+            }
+            index = consume_secret_value(&words, value_at);
             continue;
         }
         if has_secret_prefix(word) || looks_like_bare_secret(word) {
@@ -148,24 +160,122 @@ fn redact_url_credentials(word: &str) -> Option<String> {
     }
 
     if let Some(query_start) = rest.find('?') {
-        let (head, query) = rest.split_at(query_start + 1);
-        let redacted = query
-            .split('&')
-            .map(|pair| match pair.split_once('=') {
-                Some((key, _)) if sensitive_key(trim_token_punct(key)) => {
-                    format!("{key}=[REDACTED]")
-                }
-                _ => pair.to_string(),
-            })
-            .collect::<Vec<_>>()
-            .join("&");
-        if redacted != query {
-            changed = true;
-        }
-        rest = format!("{head}{redacted}");
+        let (head, query_and_fragment) = rest.split_at(query_start + 1);
+        let (query, fragment) = split_fragment(query_and_fragment);
+        let (redacted_query, query_changed) = redact_param_list(query);
+        let (redacted_fragment, fragment_changed) = redact_param_list(fragment);
+        changed |= query_changed || fragment_changed;
+        rest = if query_and_fragment.contains('#') {
+            format!("{head}{redacted_query}#{redacted_fragment}")
+        } else {
+            format!("{head}{redacted_query}")
+        };
+    } else if let Some(fragment_start) = rest.find('#') {
+        let (head, fragment) = rest.split_at(fragment_start + 1);
+        let (redacted_fragment, fragment_changed) = redact_param_list(fragment);
+        changed |= fragment_changed;
+        rest = format!("{head}{redacted_fragment}");
     }
 
     changed.then(|| format!("{prefix}{rest}"))
+}
+
+fn split_fragment(query_and_fragment: &str) -> (&str, &str) {
+    match query_and_fragment.split_once('#') {
+        Some((query, fragment)) => (query, fragment),
+        None => (query_and_fragment, ""),
+    }
+}
+
+fn redact_param_list(params: &str) -> (String, bool) {
+    let mut changed = false;
+    let redacted = params
+        .split('&')
+        .map(|pair| match pair.split_once('=') {
+            Some((key, _)) if sensitive_key(trim_token_punct(key)) => {
+                changed = true;
+                format!("{key}=[REDACTED]")
+            }
+            _ => pair.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("&");
+    (redacted, changed)
+}
+
+fn is_separator_token(word: &str) -> bool {
+    matches!(word.trim(), ":" | "=" | ":=")
+}
+
+fn leading_quote(fragment: &str) -> Option<char> {
+    let trimmed = fragment.trim_start_matches([':', '=', ',', ' ']);
+    match trimmed.chars().next() {
+        Some(quote @ ('"' | '\'')) => Some(quote),
+        _ => None,
+    }
+}
+
+fn quoted_fragment_closed(fragment: &str, quote: char, skip_open: bool) -> bool {
+    let mut chars = fragment.chars();
+    if skip_open {
+        let mut seen_open = false;
+        for ch in chars.by_ref() {
+            if ch == quote {
+                seen_open = true;
+                break;
+            }
+        }
+        if !seen_open {
+            return false;
+        }
+    }
+    let mut escaped = false;
+    for ch in chars {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == quote {
+            return true;
+        }
+    }
+    false
+}
+
+fn consume_quoted_tail(words: &[&str], start: usize, quote: char) -> usize {
+    let mut index = start;
+    while index < words.len() {
+        let closed = quoted_fragment_closed(words[index], quote, false);
+        index += 1;
+        if closed {
+            break;
+        }
+    }
+    index
+}
+
+fn consume_secret_value(words: &[&str], start: usize) -> usize {
+    if start >= words.len() {
+        return words.len();
+    }
+    let mut index = start;
+    if is_scheme_word(words[index]) {
+        index += 1;
+        if index >= words.len() {
+            return index;
+        }
+    }
+    if let Some(quote) = leading_quote(words[index]) {
+        if quoted_fragment_closed(words[index], quote, true) {
+            return index + 1;
+        }
+        return consume_quoted_tail(words, index + 1, quote);
+    }
+    index + 1
 }
 
 /// 识别**没有**常见前缀、但形态像凭证的裸字符串。
@@ -308,5 +418,28 @@ mod tests {
         assert!(!out.contains("eyJsecretvalue"), "{out}");
         assert!(out.contains("[REDACTED]"), "{out}");
         assert!(out.contains("\"page\":2"), "{out}");
+    }
+
+    #[test]
+    fn redacts_regressions_from_shared_module() {
+        let quoted = r#""password": "correct horse battery staple""#;
+        for (input, secret) in [
+            ("key=SUPERSECRETVALUE", "SUPERSECRETVALUE"),
+            ("key: SUPERSECRETVALUE", "SUPERSECRETVALUE"),
+            ("key : SUPERSECRETVALUE", "SUPERSECRETVALUE"),
+            ("password : hunter2", "hunter2"),
+            ("password = hunter2", "hunter2"),
+            (quoted, "horse"),
+            ("Authorization: Token tokvalue", "tokvalue"),
+            ("Authorization:Token tokvalue", "tokvalue"),
+            ("https://auth.example/cb#token=abcd1234", "abcd1234"),
+            ("https://h/p?page=2#access_token=abcd1234", "abcd1234"),
+        ] {
+            let out = redact_secrets(input);
+            assert!(!out.contains(secret), "{input} -> {out}");
+        }
+        let json = redact_json_body(r#"{"key":"SUPERSECRETVALUE"}"#);
+        assert!(!json.contains("SUPERSECRETVALUE"), "{json}");
+        assert_eq!(redact_secrets("sort key ascending"), "sort key ascending");
     }
 }
