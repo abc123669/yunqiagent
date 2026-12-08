@@ -907,10 +907,84 @@ async fn fail_claimed(
         )
         .await;
     let seq = store.last_event_seq(task_id).await.unwrap_or(0) + 1;
-    let _ = store.append_event(task_id, seq, kind, data).await;
-    let _ = store
-        .set_task_status(task_id, TaskStatus::Failed, None, Some(message))
-        .await;
+    // 这两条以前都是 `let _ =`：一次瞬时写库失败就把「任务为什么永久失败」
+    // 的唯一解释吞掉，操作员只看到一条没有原因的 failed 任务。这条路径上
+    // 没有事件循环的待写队列，所以退避重试到落库为止。
+    persist_event_until_durable(store, task_id, seq, kind, data).await;
+    persist_status_until_durable(store, task_id, TaskStatus::Failed, None, Some(message)).await;
+}
+
+/// 把一条事件写进 `hub_task_events`，直到成功为止（退避 50ms 起、1s 封顶）。
+///
+/// 只给「启动即失败 / 无法启动」这类没有事件循环可用的路径用；正常执行
+/// 路径的落库重试走 [`stage_event`] + [`flush_pending_events`] 的有序队列。
+async fn persist_event_until_durable(
+    store: &Arc<dyn HubStore>,
+    task_id: Uuid,
+    seq: i64,
+    kind: &str,
+    data: Value,
+) {
+    let mut delay = Duration::from_millis(50);
+    let mut attempts = 0u32;
+    loop {
+        match store.append_event(task_id, seq, kind, data.clone()).await {
+            Ok(()) => return,
+            Err(error) => {
+                attempts += 1;
+                if attempts == 3 || attempts % 20 == 0 {
+                    tracing::error!(
+                        "hub task {task_id} 的 {kind} 事件第 {attempts} 次写库失败，继续重试: {error}"
+                    );
+                }
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_secs(1));
+            }
+        }
+    }
+}
+
+/// 把任务落到终态，直到成功为止。
+///
+/// 与事件同理：终态写失败会让任务停在 `queued` / `running`，下一次接管会
+/// 把它当成「还在跑」去核验 pid，最后标成 `orphaned`。非法转移（取消抢先）
+/// 和「任务不存在」都不重试——那不是写库抖动，重试也不会变。
+async fn persist_status_until_durable(
+    store: &Arc<dyn HubStore>,
+    task_id: Uuid,
+    status: TaskStatus,
+    result: Option<Value>,
+    error: Option<String>,
+) {
+    let mut delay = Duration::from_millis(50);
+    let mut attempts = 0u32;
+    loop {
+        match store
+            .set_task_status(task_id, status, result.clone(), error.clone())
+            .await
+        {
+            Ok(()) => return,
+            Err(StoreError::IllegalTransition { .. }) => {
+                // 合法竞争（cancel_task 抢先落终态），不再是失败。
+                tracing::debug!("hub task {task_id} 终态竞争（{status:?}）");
+                return;
+            }
+            Err(error @ StoreError::TaskNotFound(_)) => {
+                tracing::warn!("hub task {task_id} 终态写入放弃：{error}");
+                return;
+            }
+            Err(error) => {
+                attempts += 1;
+                if attempts == 3 || attempts % 20 == 0 {
+                    tracing::error!(
+                        "hub task {task_id} 终态 {status:?} 第 {attempts} 次写库失败，继续重试: {error}"
+                    );
+                }
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_secs(1));
+            }
+        }
+    }
 }
 
 /// adapter 选择（自由函数版，供 spawn_task 协程内使用，避免捕获 &self）。
@@ -1041,17 +1115,17 @@ async fn run_task(
                 )
                 .await;
             let seq = store.last_event_seq(task_id).await? + 1;
-            store
-                .append_event(
-                    task_id,
-                    seq,
-                    "start_failed",
-                    json!({"executor": executor, "error": message}),
-                )
-                .await
-                .ok();
-            let _ = store
-                .set_task_status(task_id, TaskStatus::Failed, None, Some(message))
+            // 启动就失败时事件循环还没建起来：这条 start_failed 是任务为什么
+            // 失败的唯一解释，一次写库抖动不能把它吞掉（以前是 `.ok()`）。
+            persist_event_until_durable(
+                &store,
+                task_id,
+                seq,
+                "start_failed",
+                json!({"executor": executor, "error": message}),
+            )
+            .await;
+            persist_status_until_durable(&store, task_id, TaskStatus::Failed, None, Some(message))
                 .await;
             return Ok(());
         }
@@ -2134,6 +2208,64 @@ mod tests {
         assert!(error.contains("已禁用"), "{error}");
         assert!(error.contains("专用适配器"), "{error}");
         assert_eq!(task.payload["routing"]["mode"], "no_executor");
+    }
+
+    /// 启动即失败的路径以前是 `let _ = append_event(...)` + `let _ = set_task_status(...)`：
+    /// 写库抖动一次就把「任务为什么永久失败」的解释吞掉，只留下一条没有原因的
+    /// failed 任务。现在必须退避重试到事件与终态都真的落库。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn no_executor_explanation_survives_transient_write_failures() {
+        let store = Arc::new(InMemoryStore::new());
+        // 登记表里只有被禁用的 + 无 adapter 的：没有任何可用执行器。
+        store
+            .upsert_executor(&crate::store::ExecutorRow {
+                name: "codex-cli".into(),
+                kind: "cli".into(),
+                path: "/usr/bin/codex".into(),
+                version: "test".into(),
+                enabled: false,
+                capabilities: crate::registry::capabilities_json("codex-cli"),
+                updated_at: chrono::Utc::now(),
+            })
+            .await
+            .unwrap();
+        register_async(&store, "hermes", "cli").await;
+        let fake = Arc::new(FakeExecutor::new(vec![ExecutorEvent::Completed {
+            exit_code: 0,
+            summary: "should never run".into(),
+        }]));
+        let manager = Manager::with_adapters(
+            store.clone() as Arc<dyn HubStore>,
+            fake.clone() as Arc<dyn HubExecutor>,
+            Arc::clone(&fake) as Arc<dyn HubExecutor>,
+        );
+        // 前三次写库全部失败：退避 50 + 100 + 200ms 之后第四次必须成功。
+        store.fail_next_appends(3);
+        let task_id = manager
+            .spawn_task(SubmitRequest {
+                goal: "实现功能".into(),
+                workspace: temp_workspace(),
+                executor: AUTO_EXECUTOR.into(),
+                model: None,
+                timeout_seconds: None,
+                idempotency_key: None,
+                source: "hub".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(wait_terminal(&store, task_id).await, TaskStatus::Failed);
+        wait_events(&store, task_id, &["no_executor"]).await;
+        let task = store.get_task(task_id).await.unwrap().unwrap();
+        let error = task.error.clone().unwrap_or_default();
+        assert!(
+            error.contains("无可用执行器"),
+            "终态原因不能因为写库抖动而丢失: {error}"
+        );
+        assert_eq!(
+            fake.start_counter.load(Ordering::SeqCst),
+            0,
+            "无可用执行器时不得派任何进程"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
