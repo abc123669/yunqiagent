@@ -486,18 +486,63 @@ async fn pump(
         }
     }
 
-    // 回收子进程，记退出码；cancel/timeout 语义优先。
-    // remove 与 wait 分离：锁只在 swap 瞬间持有，避免与 cancel 的 kill 争锁。
-    let mut child = {
-        let mut child_guard = children.lock().await;
-        child_guard.remove(&execution_id)
-    };
-    let exit_code = match child.as_mut() {
-        Some(child) => match child.wait().await {
-            Ok(status) => status.code(),
-            Err(_) => None,
-        },
-        None => None, // 已被 cancel kill 掉，退出码未知
+    // stdout 结束不等于子进程已经退出：Codex 可以先关掉自己的 stdout，进程还在跑。
+    // 以前这里先把 Child 从 children 拿走再 wait。拿走之后 cancel() 和超时都
+    // 找不到句柄，只能把状态写成 Cancelled，子进程继续跑。
+    // 句柄留在 children 里，用 try_wait 轮询，直到确认退出才摘掉。
+    // 这样 stdout 关闭之后的这段等待里，cancel 仍能杀掉进程组。
+    // 截止时间也继续生效：stdout 循环退出后不再 select deadline，挂住的子进程
+    // 不会因为管道已关就逃过超时。
+    let exit_code = loop {
+        enum ChildPoll {
+            Exited(Option<i32>),
+            Running,
+            Gone,
+            Failed,
+        }
+        let poll = {
+            let mut guard = children.lock().await;
+            if !guard.contains_key(&execution_id) {
+                ChildPoll::Gone
+            } else {
+                match guard
+                    .get_mut(&execution_id)
+                    .expect("checked contains")
+                    .try_wait()
+                {
+                    Ok(Some(status)) => {
+                        // 同一把锁里摘掉：reap 之后、摘掉之前 cancel 不能再拿到这个句柄。
+                        guard.remove(&execution_id);
+                        ChildPoll::Exited(status.code())
+                    }
+                    Ok(None) => ChildPoll::Running,
+                    Err(_) => {
+                        guard.remove(&execution_id);
+                        ChildPoll::Failed
+                    }
+                }
+            }
+        };
+        match poll {
+            ChildPoll::Exited(code) => break code,
+            // cancel 或超时路径已经拿走句柄并杀掉。
+            ChildPoll::Gone => break None,
+            ChildPoll::Failed => break None,
+            ChildPoll::Running => {
+                if timed_out {
+                    kill(&children, execution_id).await;
+                    break None;
+                }
+                tokio::select! {
+                    _ = &mut deadline => {
+                        timed_out = true;
+                        kill(&children, execution_id).await;
+                        break None;
+                    }
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
+                }
+            }
+        }
     };
     let stderr_bytes = stderr_task.await.unwrap_or_default();
     let stderr_tail = String::from_utf8_lossy(&stderr_bytes).to_string();
@@ -1077,6 +1122,57 @@ exit 0
             )),
             "回收子进程后应补上 Failed 事件: {events:?}"
         );
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// 回归：stdout 已经关闭，子进程却还在跑。
+    /// 泵不能先摘掉 Child 再 wait，否则 cancel 找不到句柄，进程会留下。
+    #[tokio::test]
+    async fn cancel_kills_child_after_stdout_closes_while_process_runs() {
+        let path = fake_codex(
+            r#"#!/bin/sh
+printf '%s\n' '{"type":"turn.failed","message":"boom"}'
+exec 1>&-
+sleep 30
+"#,
+        );
+        let adapter = CodexAdapter::with_executable(&path);
+        let mut request =
+            crate::manager::tests_support::sample_request("codex-stdout-closed-cancel");
+        request.task.timeout_seconds = Some(60);
+        let handle = start_retrying_busy(&adapter, request).await;
+        wait_for_progress(&adapter, handle.execution_id).await;
+
+        // 给泵一点时间看到 stdout EOF，并进入「等子进程退出」的阶段。
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+        let pid = adapter
+            .pid_of(handle.execution_id)
+            .await
+            .expect("启动时应记下 pid");
+        assert!(unix_process_running(pid), "stdout 关闭后子进程应仍在运行");
+        assert_eq!(
+            adapter.get_status(handle.execution_id).await.unwrap().state,
+            ExecutionState::Running,
+            "子进程还在跑时不能提前落终态"
+        );
+
+        adapter.cancel(handle.execution_id).await.unwrap();
+        assert_eq!(
+            adapter.get_status(handle.execution_id).await.unwrap().state,
+            ExecutionState::Cancelled
+        );
+
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                if !unix_process_running(pid) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("stdout 已关闭时，取消仍应杀掉子进程");
         let _ = std::fs::remove_file(path);
     }
 }
