@@ -62,7 +62,7 @@ CI 全绿，并且和仍在认领中的路径没有冲突，就可以合。云�
 
 | 代理 | 车道 | 分支 | 触及路径 | PR | 开始（Asia/Shanghai） |
 | --- | --- | --- | --- | --- | --- |
-| （空，待认领） | A | — | — | — | — |
+| 小云（巡查） | A | `patrol/route-reserve-in-flight-claims` | `crates/yq-hub/src/{manager,routing,store}.rs`、`crates/yq-hub/tests/capacity_claim_db.rs` | TBD | 2026-12-09 06:35 |
 | （空，待云栖点名） | B | — | — | — | — |
 
 分支或 PR 一旦出现，由占着这一行的代理把 `尚未推送` / `TBD` 改成实链。
