@@ -466,6 +466,13 @@ impl Manager {
             );
             return Ok(false);
         };
+        // 执行已经成功或失败时，取消不能把终态改写成 cancelled。
+        // 事件还在待写队列里时，库里的任务可能仍是 running，登记也还在
+        // active；这时客户端取消若发布 Cancelled，--wait 会在 final /
+        // 输出事件落库之前看到终态。
+        if adapter_finished_successfully_or_failed(adapter.as_ref(), run.execution_id).await {
+            return Ok(false);
+        }
         if let Err(error) = adapter.cancel(run.execution_id).await {
             // 保持 Running/active，监督协程继续核对真实状态；明确写事件，
             // 供 UI 与人工恢复区分“取消失败”与“已取消”。
@@ -482,6 +489,11 @@ impl Manager {
                     json!({"error": crate::adapters::sanitize_diagnostic(&error.to_string())}),
                 )
                 .await?;
+            return Ok(false);
+        }
+        // cancel 与完成可能交错。适配器若保住了已有的成功/失败，这里再看一次，
+        // 不要发布 cancelled，也不要摘掉 active（监督协程还要等事件落库）。
+        if adapter_finished_successfully_or_failed(adapter.as_ref(), run.execution_id).await {
             return Ok(false);
         }
         self.active.lock().await.remove(&task_id);
@@ -1212,17 +1224,16 @@ async fn run_task(
             break;
         }
         // 快速感知启动即败/终态但无事件（fake adapter 或 HTTP 静默）。
-        // 待写队列还没清空时不要因为终态退出：这一轮跳过了 collect，
-        // adapter 缓冲里可能还有 cursor 之后的事件。
-        if pending.is_empty() {
-            if let Ok(status) = adapter.get_status(execution_id).await {
-                if matches!(
-                    status.state,
-                    ExecutionState::Completed | ExecutionState::Failed | ExecutionState::Cancelled
-                ) {
-                    exit_code = status.exit_code;
-                    break;
-                }
+        // 背压时本轮不 collect，但状态仍要看：adapter 已经终态就退出循环，
+        // 循环后的 drain_remaining_adapter_events 会把 cursor 之后的事件收进
+        // 同一条有序队列。若等到看门狗，完成的运行会被 cancel 改写成取消。
+        if let Ok(status) = adapter.get_status(execution_id).await {
+            if matches!(
+                status.state,
+                ExecutionState::Completed | ExecutionState::Failed | ExecutionState::Cancelled
+            ) {
+                exit_code = status.exit_code;
+                break;
             }
         }
         if started.elapsed() > ceiling {
@@ -1230,22 +1241,35 @@ async fn run_task(
             // stop the underlying work before publishing the failure; this
             // kills local children and lets adapters with only local cancel
             // semantics make that limitation explicit.
-            if let Err(error) = adapter.cancel(execution_id).await {
-                tracing::warn!(
-                    "hub watchdog cancel {task_id}: {}",
-                    crate::adapters::redact_secrets(&error.to_string())
-                );
+            // 再确认一次：上面的状态检查和这里之间，运行可能刚好结束。
+            let adapter_finished = matches!(
+                adapter
+                    .get_status(execution_id)
+                    .await
+                    .ok()
+                    .map(|status| status.state),
+                Some(
+                    ExecutionState::Completed | ExecutionState::Failed | ExecutionState::Cancelled
+                )
+            );
+            if !adapter_finished {
+                if let Err(error) = adapter.cancel(execution_id).await {
+                    tracing::warn!(
+                        "hub watchdog cancel {task_id}: {}",
+                        crate::adapters::redact_secrets(&error.to_string())
+                    );
+                }
+                durable_seq += 1;
+                stage_event(
+                    &store,
+                    task_id,
+                    &mut pending,
+                    durable_seq,
+                    "watchdog_timeout".to_string(),
+                    json!({"ceiling_seconds": ceiling.as_secs()}),
+                )
+                .await;
             }
-            durable_seq += 1;
-            stage_event(
-                &store,
-                task_id,
-                &mut pending,
-                durable_seq,
-                "watchdog_timeout".to_string(),
-                json!({"ceiling_seconds": ceiling.as_secs()}),
-            )
-            .await;
             break;
         }
         tokio::time::sleep(poll).await;
@@ -1337,6 +1361,22 @@ async fn run_task(
     }
     active.lock().await.remove(&task_id);
     Ok(())
+}
+
+/// adapter 是否已经成功或失败。Cancelled 不算：那是取消本身的结果，
+/// 客户端取消仍应把库里的 running 收成 cancelled。
+async fn adapter_finished_successfully_or_failed(
+    adapter: &dyn HubExecutor,
+    execution_id: ExecutionId,
+) -> bool {
+    matches!(
+        adapter
+            .get_status(execution_id)
+            .await
+            .ok()
+            .map(|status| status.state),
+        Some(ExecutionState::Completed | ExecutionState::Failed)
+    )
 }
 
 /// 把一条事件写入库；若前面已有未落库事件，或本次写入失败，就排到队尾。
@@ -1585,7 +1625,13 @@ mod tests {
             })
         }
         async fn cancel(&self, _execution_id: ExecutionId) -> Result<(), ExecutorError> {
-            self.inner.lock().await.state = ExecutionState::Cancelled;
+            let mut inner = self.inner.lock().await;
+            if !matches!(
+                inner.state,
+                ExecutionState::Completed | ExecutionState::Failed
+            ) {
+                inner.state = ExecutionState::Cancelled;
+            }
             Ok(())
         }
         async fn collect_events(
@@ -1827,6 +1873,57 @@ mod tests {
             fake.inner.lock().await.state,
             ExecutionState::Cancelled,
             "adapter 必须收到 kill"
+        );
+    }
+
+    /// 回归：#20 Codex P2。事件落库持续失败时，监督协程还在补写，任务仍登记在
+    /// active，库状态可能仍是 running。若 adapter 已经 Completed，客户端取消
+    /// 不能发布 Cancelled，否则 --wait 会在 final / 输出事件落库前退出。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancel_does_not_override_completed_run_while_events_are_pending() {
+        let concrete = Arc::new(InMemoryStore::new());
+        let store: Arc<dyn HubStore> = concrete.clone();
+        let fake = Arc::new(FakeExecutor::new(vec![ExecutorEvent::Completed {
+            exit_code: 0,
+            summary: "done".into(),
+        }]));
+        let manager = Manager::with_adapters(store.clone(), fake.clone(), fake.clone());
+        // 后续 append 一直失败，监督协程停在终态事件补写，不会发布任务终态。
+        concrete.fail_next_appends(1_000_000);
+        let task_id = manager
+            .spawn_task(submit_request("done job", "/tmp", "codex-cli"))
+            .await
+            .unwrap();
+        for _ in 0..400 {
+            if fake.start_counter.load(Ordering::SeqCst) > 0
+                && fake.inner.lock().await.state == ExecutionState::Completed
+                && manager.active.lock().await.contains_key(&task_id)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(fake.inner.lock().await.state, ExecutionState::Completed);
+        assert!(
+            manager.active.lock().await.contains_key(&task_id),
+            "事件未落库前监督协程应仍登记着任务"
+        );
+
+        let cancelled = manager.cancel_task(task_id).await.unwrap();
+        assert!(!cancelled, "已经完成的运行不能被取消改写成 cancelled");
+        assert_eq!(
+            fake.inner.lock().await.state,
+            ExecutionState::Completed,
+            "adapter 终态必须保持 Completed"
+        );
+        assert_ne!(
+            store.task_status(task_id).await.unwrap(),
+            Some(TaskStatus::Cancelled),
+            "库里的任务不能在事件补写完成前被写成 cancelled"
+        );
+        assert!(
+            manager.active.lock().await.contains_key(&task_id),
+            "拒绝取消后仍应保留监督登记，好让事件按序落库"
         );
     }
 

@@ -559,7 +559,14 @@ impl AgentExecutor for DshHeadlessAdapter {
                 })?;
         }
         if let Some(record) = self.runs.lock().await.get_mut(&execution_id) {
-            record.state = ExecutionState::Cancelled;
+            // 已经成功或失败时保留原终态。子进程句柄若还在，上面的 kill 仍执行；
+            // 这里只避免把 Completed/Failed 改写成 Cancelled。
+            if !matches!(
+                record.state,
+                ExecutionState::Completed | ExecutionState::Failed
+            ) {
+                record.state = ExecutionState::Cancelled;
+            }
         }
         self.pids.lock().await.remove(&execution_id);
         Ok(())
