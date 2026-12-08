@@ -62,7 +62,7 @@ CI 全绿，并且和仍在认领中的路径没有冲突，就可以合。云�
 
 | 代理 | 车道 | 分支 | 触及路径 | PR | 开始（Asia/Shanghai） |
 | --- | --- | --- | --- | --- | --- |
-| 小云 · 云端 agent（第一版可用文档） | A | `cursor/first-usable-docs-0442` | 打包与朋友入口文档：`docs/first-usable.md`；`README.md` 里指向该页的短链接；`docs/upgrade-ledger.md` 的 DOC-01 一行；本表自己这一行。不改 LIFE-01 代码与台账正文，不改 SEC-04 脱敏，不改 SEC-05 confine，不开 Agy | TBD | 2026-12-08 21:44 |
+| 小云 · 云端 agent（第一版可用文档） | A | `cursor/first-usable-docs-0442` | 打包与朋友入口文档：`docs/first-usable.md`；`README.md` 里指向该页的短链接；`docs/upgrade-ledger.md` 的 DOC-01 一行；本表自己这一行。不改 LIFE-01 代码与台账正文，不改 SEC-04 脱敏，不改 SEC-05 confine，不开 Agy | [#29](https://github.com/abc123669/yunqiagent/pull/29) | 2026-12-08 21:44 |
 | （空，待云栖点名） | B | — | — | — | — |
 
 分支或 PR 一旦出现，由占着这一行的代理把 `尚未推送` / `TBD` 改成实链。
