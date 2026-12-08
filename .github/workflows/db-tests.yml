@@ -2,11 +2,16 @@
 #  PostgreSQL 真库用例 —— 把长期 ignored 的祖宗级用例接进 CI
 #
 #  为什么单独一个 workflow：
-#    这两条用例改过断言（DIST-04 的租约围栏和 replay_capable 默认值），
-#    但本地没有带 pgvector 的一次性库，所以从 2026-12-08 起一直是
-#    `#[ignore]`，docs/rd-status.md 明确写着"未执行、不能记作通过"。
-#    没有真实库的情况下，它们等于不存在；把库放进 CI 之后，每一次 push
-#    和 PR 都会真的跑一遍，不再依赖人手。
+#    这些用例改过断言（DIST-04 的租约围栏和 replay_capable 默认值），
+#    但本地没有带 pgvector 的一次性库，所以长期是 `#[ignore]`，
+#    docs/rd-status.md 明确写着"未执行、不能记作通过"。没有真实库的情况下，
+#    它们等于不存在；把库放进 CI 之后，每一次 push 和 PR 都会真的跑一遍，
+#    不再依赖人手。
+#
+#  2026-12-09 扩展：除两条 DIST-04 用例与三条 Hub/Master 并发用例外，
+#  又把 yq-hub 里三条长期 ignored 的库内真库用例接进来
+#  （store 语义、Hub::boot 组装、路由读真库快照），各自一个一次性库。
+#  它们仍不是 soak，也不改变 DIST-04 的验收结论。
 #
 #  为什么用 pgvector/pgvector:pg17：
 #    迁移 001 就 `CREATE EXTENSION IF NOT EXISTS vector`，普通 postgres
@@ -70,7 +75,8 @@ jobs:
       # 每条用例一个新库：CREATE DATABASE 不能在事务里，所以单独一步
       - name: 建立一次性数据库
         run: |
-          for db in yq_upgrade_011 yq_provider_failover yq_hub_terminal yq_master_steer yq_hub_capacity; do
+          for db in yq_upgrade_011 yq_provider_failover yq_hub_terminal yq_master_steer yq_hub_capacity \
+                    yq_hub_store yq_hub_boot yq_hub_routing; do
             psql -h 127.0.0.1 -U postgres -d postgres -c "CREATE DATABASE $db;"
           done
 
@@ -103,3 +109,21 @@ jobs:
         env:
           YQ_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/yq_hub_capacity
         run: cargo test --locked -p yq-hub --test capacity_claim_db -- --ignored --nocapture --test-threads=1
+
+      # Hub 存储语义：幂等键、事件序号、状态机在真实事务路径上成立
+      - name: pg_store_matches_semantics（Hub 存储真实语义）
+        env:
+          YQ_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/yq_hub_store
+        run: cargo test --locked -p yq-hub --lib -- --ignored --exact store::tests::pg_store_matches_semantics --nocapture --test-threads=1
+
+      # Hub::boot 的真库组装：接管报告为空库，提交后事件流能落库
+      - name: hub_boot_against_real_database（Hub::boot 真库组装）
+        env:
+          YQ_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/yq_hub_boot
+        run: cargo test --locked -p yq-hub --lib -- --ignored --exact tests::hub_boot_against_real_database --nocapture --test-threads=1
+
+      # 路由决策读的是 hub_executors / hub_executions / hub_tasks 的真库快照
+      - name: decide_executor_reads_real_store_snapshots（路由读真库快照）
+        env:
+          YQ_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/yq_hub_routing
+        run: cargo test --locked -p yq-hub --lib -- --ignored --exact routing::tests::decide_executor_reads_real_store_snapshots --nocapture --test-threads=1
