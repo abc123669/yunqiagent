@@ -639,7 +639,14 @@ impl AgentExecutor for CodexAdapter {
             let record = runs
                 .get_mut(&execution_id)
                 .ok_or(ExecutorError::UnknownExecution { execution_id })?;
-            record.state = ExecutionState::Cancelled;
+            // 已经成功或失败的运行不能被取消改写成 Cancelled。
+            // 事件落库背压期间，监督协程和客户端取消都可能走到这里。
+            if !matches!(
+                record.state,
+                ExecutionState::Completed | ExecutionState::Failed
+            ) {
+                record.state = ExecutionState::Cancelled;
+            }
         }
         kill(&self.children, execution_id).await;
         Ok(())
