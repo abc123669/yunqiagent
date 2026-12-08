@@ -95,6 +95,27 @@ pub struct OpenCodeAdapter {
     streams: Arc<Mutex<HashMap<ExecutionId, tokio::sync::oneshot::Sender<()>>>>,
 }
 
+/// 取出缓冲区里所有完整行（按 `\n` 切分，行尾的 `\r` 去掉），不完整的残留
+/// 留在缓冲区里等下一个 chunk。
+///
+/// 旧写法每取一行就 `buffer.drain(..=position)`：一次 chunk 里带很多行、
+/// 或者缓冲区里积着长历史时，每次 drain 都要把后面所有字节往前挪一遍，
+/// 整体退化成 O(n²)。这里先只读地扫一遍切分点，最后统一 drain 一次，
+/// 每个字节只搬一次。
+fn take_complete_lines(buffer: &mut String) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut consumed = 0usize;
+    while let Some(offset) = buffer[consumed..].find('\n') {
+        let end = consumed + offset;
+        lines.push(buffer[consumed..end].trim_end_matches('\r').to_string());
+        consumed = end + 1;
+    }
+    if consumed > 0 {
+        buffer.drain(..consumed);
+    }
+    lines
+}
+
 impl OpenCodeAdapter {
     pub fn new(base_url: Option<String>) -> Self {
         Self {
@@ -287,9 +308,7 @@ impl OpenCodeAdapter {
                                 }
                             };
                             buffer.push_str(&String::from_utf8_lossy(&bytes));
-                            while let Some(position) = buffer.find('\n') {
-                                let line = buffer[..position].trim_end_matches('\r').to_string();
-                                buffer.drain(..=position);
+                            for line in take_complete_lines(&mut buffer) {
                                 let Some(payload) = line.strip_prefix("data:") else { continue };
                                 let payload = payload.trim();
                                 if payload.is_empty() || payload == "[DONE]" { continue; }
@@ -598,6 +617,29 @@ impl crate::manager::HubExecutor for OpenCodeAdapter {
 
 #[cfg(test)]
 mod tests {
+
+    /// 回归：切行只搬一次字节，且不完整的尾行要留在缓冲区里等下一个 chunk。
+    #[test]
+    fn take_complete_lines_drains_once_and_keeps_partial_tail() {
+        let mut buffer = String::from("data: a\n\r\ndata: b\npartial");
+        let lines = take_complete_lines(&mut buffer);
+        assert_eq!(
+            lines,
+            vec!["data: a".to_string(), String::new(), "data: b".to_string()]
+        );
+        assert_eq!(buffer, "partial", "未闭合的尾行必须留在缓冲区");
+
+        // 一次 chunk 里几千行：只要结果完整、残留为空即可（旧实现这里会逐行搬移）。
+        let mut big = String::new();
+        for index in 0..5_000 {
+            big.push_str(&format!("data: {{\"n\":{index}}}\n"));
+        }
+        big.push_str("data: tail");
+        let lines = take_complete_lines(&mut big);
+        assert_eq!(lines.len(), 5_000);
+        assert_eq!(lines[4_999], "data: {\"n\":4999}");
+        assert_eq!(big, "data: tail");
+    }
     use super::*;
 
     fn event(payload: &str) -> Value {
