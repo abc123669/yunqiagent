@@ -5,9 +5,27 @@ use serde_json::Value;
 
 use super::{Tool, ToolDefinition};
 use crate::error::ToolError;
+use crate::workspace::{SharedBoundary, WorkspaceBoundary};
 
 /// edit 工具。
-pub struct EditTool;
+///
+/// 与 read 共用同一条工作区边界：越界文件既读不到也改不了（SEC-05）。
+pub struct EditTool {
+    boundary: SharedBoundary,
+}
+
+impl EditTool {
+    /// 用显式边界构造（测试与自定义工作区用）。
+    pub fn new(boundary: SharedBoundary) -> Self {
+        Self { boundary }
+    }
+}
+
+impl Default for EditTool {
+    fn default() -> Self {
+        Self::new(std::sync::Arc::new(WorkspaceBoundary::from_env()))
+    }
+}
 
 /// 参数 JSON Schema —— 编译期字面量，直接进固定区。
 const EDIT_INPUT_SCHEMA: &str = r#"{"type":"object","properties":{"path":{"type":"string","description":"目标文件路径"},"old_string":{"type":"string","description":"被替换的原文"},"new_string":{"type":"string","description":"替换后的新文本"},"replace_all":{"type":"boolean","description":"是否替换所有匹配（默认 false）"}},"required":["path","old_string","new_string"]}"#;
@@ -28,9 +46,9 @@ impl Tool for EditTool {
             .and_then(|v| v.as_str())
             .ok_or(ToolError::MissingArgument("path"))?;
 
-        // 展开开头的 `~`（模型很自然会写 ~/xxx，PathBuf 不认）
-        let path_buf = super::expand_tilde(raw_path);
-        let path = path_buf
+        // 先过工作区边界（与 read 同一套判定：canonicalize 后再比根）。
+        let resolved = self.boundary.resolve_existing(raw_path)?;
+        let path = resolved
             .to_str()
             .ok_or_else(|| ToolError::InvalidArguments("路径包含非 UTF-8 字符".to_string()))?;
         let old_string = args
@@ -52,7 +70,7 @@ impl Tool for EditTool {
             ));
         }
 
-        let content = tokio::fs::read_to_string(path)
+        let content = tokio::fs::read_to_string(&resolved)
             .await
             .map_err(ToolError::Io)?;
 
@@ -76,7 +94,7 @@ impl Tool for EditTool {
             content.replacen(old_string, new_string, 1)
         };
 
-        tokio::fs::write(path, &new_content)
+        tokio::fs::write(&resolved, &new_content)
             .await
             .map_err(ToolError::Io)?;
 

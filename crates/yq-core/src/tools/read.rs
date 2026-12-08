@@ -5,9 +5,27 @@ use serde_json::Value;
 
 use super::{Tool, ToolDefinition};
 use crate::error::ToolError;
+use crate::workspace::{SharedBoundary, WorkspaceBoundary};
 
 /// read 工具。
-pub struct ReadTool;
+///
+/// 持有工作区边界：越界路径在打开文件之前就被拒绝（SEC-05）。
+pub struct ReadTool {
+    boundary: SharedBoundary,
+}
+
+impl ReadTool {
+    /// 用显式边界构造（测试与自定义工作区用）。
+    pub fn new(boundary: SharedBoundary) -> Self {
+        Self { boundary }
+    }
+}
+
+impl Default for ReadTool {
+    fn default() -> Self {
+        Self::new(std::sync::Arc::new(WorkspaceBoundary::from_env()))
+    }
+}
 
 const MAX_READ_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_READ_OUTPUT_BYTES: usize = 128 * 1024;
@@ -31,9 +49,9 @@ impl Tool for ReadTool {
             .and_then(|v| v.as_str())
             .ok_or(ToolError::MissingArgument("path"))?;
 
-        // 展开开头的 `~`（模型很自然会写 ~/xxx，PathBuf 不认）
-        let path_buf = super::expand_tilde(raw_path);
-        let path = path_buf
+        // 先过工作区边界：`~` 展开、相对路径落在主根、符号链接出根一律拒绝。
+        let resolved = self.boundary.resolve_existing(raw_path)?;
+        let path = resolved
             .to_str()
             .ok_or_else(|| ToolError::InvalidArguments("路径包含非 UTF-8 字符".to_string()))?;
 
@@ -48,14 +66,16 @@ impl Tool for ReadTool {
             .unwrap_or(2000)
             .max(1) as usize;
 
-        let metadata = tokio::fs::metadata(path).await.map_err(ToolError::Io)?;
+        let metadata = tokio::fs::symlink_metadata(path)
+            .await
+            .map_err(ToolError::Io)?;
         if metadata.len() > MAX_READ_FILE_BYTES {
             return Err(ToolError::Other(format!(
                 "文件大于 {} MiB；请用 offset/limit 或 bash 分段读取",
                 MAX_READ_FILE_BYTES / (1024 * 1024)
             )));
         }
-        let content = tokio::fs::read_to_string(path)
+        let content = tokio::fs::read_to_string(&resolved)
             .await
             .map_err(ToolError::Io)?;
 
@@ -90,5 +110,68 @@ impl Tool for ReadTool {
             out.push_str("(文件为空或指定范围无内容)\n");
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workspace::WorkspaceBoundary;
+    use serde_json::json;
+    use std::sync::Arc;
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "yq-read-{}-{}-{name}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::canonicalize(&dir).unwrap()
+    }
+
+    fn tool_for(root: &std::path::Path) -> ReadTool {
+        ReadTool::new(Arc::new(WorkspaceBoundary::with_roots(vec![
+            root.to_path_buf(),
+        ])))
+    }
+
+    #[tokio::test]
+    async fn reads_a_file_inside_the_workspace() {
+        let root = scratch("inside");
+        std::fs::write(root.join("note.txt"), "第一行\n第二行\n").unwrap();
+        let out = tool_for(&root)
+            .execute(json!({"path": "note.txt"}))
+            .await
+            .unwrap();
+        assert!(out.contains("1|第一行"));
+        assert!(out.contains("2|第二行"));
+    }
+
+    #[tokio::test]
+    async fn denies_a_parent_dir_escape() {
+        let root = scratch("escape");
+        std::fs::write(root.join("note.txt"), "x").unwrap();
+        let err = tool_for(&root)
+            .execute(json!({"path": "../outside.txt"}))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ToolError::PathOutOfBounds(_)));
+    }
+
+    #[tokio::test]
+    async fn denies_an_absolute_path_outside_the_workspace() {
+        let root = scratch("abs-root");
+        let outside = scratch("abs-outside");
+        std::fs::write(outside.join("secret.txt"), "secret").unwrap();
+        let err = tool_for(&root)
+            .execute(json!({"path": outside.join("secret.txt")}))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ToolError::PathOutOfBounds(_)));
+        assert!(err.to_string().contains("允许的工作区"));
     }
 }

@@ -17,10 +17,13 @@ pub mod read;
 pub mod todo;
 pub mod write;
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use serde_json::Value;
 
 use crate::error::ToolError;
+use crate::workspace::{SharedBoundary, WorkspaceBoundary};
 
 /// 展开路径开头的 `~` 为用户家目录。
 ///
@@ -118,10 +121,13 @@ impl ToolRegistry {
     /// `new_default` 的实现体：五工具顺序写死，仅第 5 位 delegate 接受
     /// 可选委派器（None = 诚实占位态；Some = Unified Agent Hub 真提交态）。
     fn new_default_with_delegator(delegator: Option<delegate::DelegateFn>) -> Self {
+        // 四个文件工具共用同一份边界：注册表构造时读一次 `YQ_WORKSPACE_ROOTS`，
+        // 避免每个工具各读一次环境变量后出现不一致。
+        let boundary: SharedBoundary = Arc::new(WorkspaceBoundary::from_env());
         let tools: Vec<Box<dyn Tool>> = vec![
-            Box::new(read::ReadTool),
-            Box::new(write::WriteTool),
-            Box::new(edit::EditTool),
+            Box::new(read::ReadTool::new(Arc::clone(&boundary))),
+            Box::new(write::WriteTool::new(Arc::clone(&boundary))),
+            Box::new(edit::EditTool::new(Arc::clone(&boundary))),
             Box::new(bash::BashTool),
             match delegator {
                 Some(f) => Box::new(delegate::DelegateTool::with_delegator(f)),
