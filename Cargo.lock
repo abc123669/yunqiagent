@@ -4403,7 +4403,6 @@ dependencies = [
 name = "yq-db"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "dotenvy",
  "sqlx",
  "thiserror 2.0.21",
