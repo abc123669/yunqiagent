@@ -4439,7 +4439,6 @@ dependencies = [
 name = "yq-hub"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "async-trait",
  "chrono",
  "futures-util",
