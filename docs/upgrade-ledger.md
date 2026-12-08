@@ -36,7 +36,7 @@
 | MEM-02 | P1 | 部分修复 | 无相关性条目依然进入 Prompt，且模型写入无来源。召回需要全文、词元或向量命中。模型写入标记 agent_tool 与待核实。没有自动语义冲突合并或事实验证 |
 | DIST-03 | P1 | 部分修复 | Worker 执行错误有时占住并行槽，验证 timeout 只包等待进程且可能卡在输出管道。增加退出通知并限制整个验证调用。跨平台杀进程树、续租确认、验证取消仍未验收 |
 | SEC-05 | P1 | 部分修复 | 共享 `confine_path`：边界开启时 read/write/edit 拒绝越出工作区的路径（含 `..`、绝对路径、符号链接），bash 的 cwd 钉在工作区根。Life Loop 与 companion_delegate 把工作目录收进 `[hub].default_workspace`，Hub 启动前拒绝非规范化目录；Worker 任务目录和验收文件走同一 helper。默认交互注册表（REPL / TUI / 桌面 / 授权私聊 / `hub submit`）仍无边界。shell 命令文本、独立执行身份、进程树隔离、统一结构授权和危险操作审批都未做，不能记为验收通过 |
-| LIFE-01 | P1 | 待办 | 候选分享的数据库 claim 与对外确认存在不确定窗口。多实例并发 claim、一条消息的分片失败、日志渠道与真实送达状态需单独治理 |
+| LIFE-01 | P1 | 部分修复 | 官方分享路径把占坑和送达拆开（迁移 023）。同一候选只有一条通知。发送还没开始的过期占坑可以接手；已经进入 attempting，或后续分片失败，都失败关闭，不标 sent，也不整段重发。`logged` 只记意图，不计 `shares_sent`。没有线上渠道验收，也没有 soak |
 | DIST-04 | P1 | 部分修复 | 软件控制已接入，真实断电浸泡未做，不能记为验收通过。协议升到 v3，注册时双方都拒绝非 v3 对端。Master 拒绝续租时发 RevokeLease。连接还在时，未应答续租要满 60 秒才围栏，并且不超过授予的 `lease_expires_at`。断线后停在 `lease_expires_at` 加 15 秒宽限，即使没有 RevokeLease。回执是 LeaseFenced。迁移 022 的 replay_capable 默认 false，当前适配器都是 unproven，确认重放不会把它们重新排队。没有执行证据的 v2 未授权预约仍可自动重领 |
 | HUB-01 | P2 | 第一步 | 默认 `hub submit` 只把任务入队为 queued，不自行启动。serve / `Hub::boot` 的常驻消费者只领取还没有 execution 行的 queued 任务。running、orphaned、recovered_unknown 不自动重放。`--wait` 只做本机验证。可恢复任务工作台和动态能力发现仍未做。本步不把 DIST-04、soak 或跨机断电记为验收通过 |
 | CTX-01 | P2 | 待办 | 已有静态前缀、预算、部分 Provider 备用链。按任务动态工具、缓存命中可观测、成本模型路由和上下文溢出主动压缩尚未统一 |
@@ -241,3 +241,26 @@ PR #1 的开发起点是 `9e600af77e9f316674c4871907585626b6e44e40`，只作为�
 怎么打开：在 `config.toml` 的 `[hub]` 里把 `default_workspace` 设成一个已存在、且不是文件系统根的目录。Life 与 delegate 会把工作目录收进该目录。留空时用进程当前目录，当前目录若是 `/` 则委派直接失败。
 
 怎么核对：`cargo test --locked -p yq-distributed confine::`、`cargo test --locked -p yq-core boundary_tests`、`cargo test --locked -p yq-hub unattended_life_task`、`cargo test --locked -p yq-cli bounded_agent_does_not_snapshot`。默认注册表无边界由 `database_backed_agent_wires_distributed_task_to_master` 里的断言覆盖。
+
+## LIFE-01 占坑与送达（部分修复）
+
+官方分享原先先插入 `life_notifications`，再调用出口。任何已有行在下一轮都被当成 sent：发送还没开始时崩溃会丢消息还记成送达；两个实例可以各插一行各发一次；分片送到一半失败后删掉占坑，下一轮把整段再发一遍。`channel=log` 同样把候选标成 sent 并计入 `shares_sent`。
+
+这一轮只改这条路径：
+
+- 迁移 023 给通知行加上 `outcome`、`owner_boot`、`claimed_at`、`confirmed_at`、`detail`，并给 `candidate_id` 加唯一索引。升级前的行按当时能证明的事实回填：`log` 仍是 `logged`；候选已经是 sent 且不是 log 的记成 `delivered`；有占坑但候选还没 sent 的记成 `attempting`，不猜成已送达。009 原文不改。
+- 发送权只给插入赢家，或比较并交换赢下「过期的 claimed」和「明确 failed」的那一个。`claimed` 超过 30 秒仍没进入发送，才允许接手，因为这时外部调用还没开始。
+- 进入出口之前写成 `attempting`。这个窗口里不重发。超过 15 分钟仍没有确认，候选收成 `delivery_unconfirmed`，通知行保持 `attempting`，不标 sent，不计配额。
+- 出口整段明确失败写成 `failed`，候选 deferred，下一轮过了门禁可以重领。
+- 第 0 片失败保持普通错误，整段可以重试。后面的片失败带 `life_partial_shard`，写成 `partial`，候选收成 `partial_shard`，同一次调用和下一轮都不再发整段。
+- 没有出口时写 `logged`，候选收成 `logged_only`。这不是送达，不增加 `shares_sent`。
+
+没有做，不能写成已关闭：
+
+- 没有真实 QQ / OneBot 送达验收，也没有 soak。`confirmed_at` 只表示出口 Future 返回了 `Ok`，不是平台侧回执。
+- `attempting` 超过等待后失败关闭，不带「补发」标记再发。不确定的消息可能没送到，这一轮选择不自动重发。
+- 官方 API 超时仍可能发生在服务端已经收下之后。这种错误没有单独的平台回执，整段明确失败的重试沿用原来的有限次数。
+- 不要把还不会写 `outcome` 的旧二进制和这一版同时对着同一个库跑。旧进程看到通知行仍会把它当成 sent。
+- 真库用例 `share_claim_avoids_double_send_and_keeps_log_distinct` 与原有的失败重试用例仍是 `ignored`，要 `YQ_TEST_DATABASE_URL` 指向一次性库才跑。默认 `cargo test` 覆盖的是占坑判定、分片错误和「分片失败不再重试」这些不连库的路径。
+
+本工作区用 Rust 1.100.1 跑过 `cargo fmt --all -- --check`、`cargo clippy --locked -p yq-db -p yq-life -p yq-cli --all-targets -- -D warnings`，以及这三个 crate 的默认测试：yq-db 19 通过，yq-life 114 通过 / 8 忽略，yq-cli 276 通过 / 2 忽略。忽略的真库占坑用例没有跑，这里没有带 pgvector 的 PostgreSQL。

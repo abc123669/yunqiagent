@@ -172,11 +172,11 @@ impl DshHeadlessAdapter {
         }
         // 独立进程组：dsh 派生的工具进程都归这一组，cancel 与超时能连它们一起收掉。
         crate::adapters::process::contain(&mut command);
-        let mut child = command
-            .spawn()
-            .map_err(|error| ExecutorError::StartFailed {
+        let mut child = spawn_retrying_busy(&mut command).await.map_err(|error| {
+            ExecutorError::StartFailed {
                 message: sanitize_diagnostic(&format!("dsh headless launch failed: {error}")),
-            })?;
+            }
+        })?;
         let stdout = child
             .stdout
             .take()
@@ -242,6 +242,26 @@ impl DshHeadlessAdapter {
             external_session_id: None,
             started_at: Utc::now(),
         })
+    }
+}
+
+/// Linux 上刚写完就 exec 的脚本会偶发 ETXTBSY（Text file busy）。
+/// 写端已经关掉之后再试一次就能起来；其它错误原样返回。
+async fn spawn_retrying_busy(command: &mut Command) -> std::io::Result<Child> {
+    const ATTEMPTS: u32 = 5;
+    let mut attempt = 0u32;
+    loop {
+        match command.spawn() {
+            Ok(child) => return Ok(child),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && attempt + 1 < ATTEMPTS =>
+            {
+                attempt += 1;
+                tokio::time::sleep(Duration::from_millis(20 * u64::from(attempt))).await;
+            }
+            Err(error) => return Err(error),
+        }
     }
 }
 
@@ -590,11 +610,35 @@ mod tests {
     fn fake_dsh(contents: &str) -> std::path::PathBuf {
         let id = Uuid::new_v4();
         let path = std::env::temp_dir().join(format!("dsh-headless-{id}.sh"));
-        std::fs::write(&path, contents).unwrap();
+        let mut file = std::fs::File::create(&path).unwrap();
+        std::io::Write::write_all(&mut file, contents.as_bytes()).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
         let mut permissions = std::fs::metadata(&path).unwrap().permissions();
         permissions.set_mode(0o700);
         std::fs::set_permissions(&path, permissions).unwrap();
         path
+    }
+
+    #[tokio::test]
+    async fn spawn_retries_while_the_script_is_still_open_for_write() {
+        let path = fake_dsh("#!/bin/sh\nprintf 'ok\\n'\n");
+        let hold = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            drop(hold);
+        });
+        let mut command = Command::new(&path);
+        command.stdout(Stdio::null()).stderr(Stdio::null());
+        let mut child = spawn_retrying_busy(&mut command)
+            .await
+            .expect("短暂 ETXTBSY 之后应能启动");
+        let status = tokio::time::timeout(Duration::from_secs(3), child.wait())
+            .await
+            .expect("fake script should exit")
+            .unwrap();
+        assert!(status.success());
+        let _ = std::fs::remove_file(path);
     }
 
     #[tokio::test]

@@ -58,16 +58,17 @@ CI 全绿，并且和仍在认领中的路径没有冲突，就可以合。云�
 
 ## 当前占用
 
-快照时间：2026-12-08 21:16 +08。当时没有开着的 PR。
+快照时间：2026-12-08 21:28 +08。当时没有开着的 PR。
 
 | 代理 | 车道 | 分支 | 触及路径 | PR | 开始（Asia/Shanghai） |
 | --- | --- | --- | --- | --- | --- |
-| 小云 · 云端 agent [SEC-04 finish remaining redaction](https://cursor.com/agents/bc-8712e4ad-2ae8-5ce0-8c39-2eef766a0f21) | A | 尚未推送 | SEC-04 剩余脱敏：`crates/yq-cli/src/checkpoint.rs`（检查点文件）；`crates/yq-cli/src/agent.rs` 里的工具证据 / `[TOOL_TRACE]` 与检查点写入；`crates/yq-cli` 里尚未走 `yq-redact` 的控制台全面诊断写出口；只为这一片扩展规则时才改 `crates/yq-redact`。已接入的 Hub / Worker / LLM 诊断不在本条 | TBD | 2026-12-08 21:08 |
+| Lane A · LIFE-01 | A | `cursor/life-01-share-delivery-1d45` | LIFE-01 分享 claim 与送达：`crates/yq-life/src/lib.rs` 的候选投递；`crates/yq-life/src/store.rs` 的 `life_notifications`；`crates/yq-life/src/share_delivery.rs`；`crates/yq-cli/src/life_cli.rs` 的 `LifeNotifier::deliver` 分片；`crates/yq-db/migrations/023_life_share_delivery.sql`；`crates/yq-db/src/lib.rs` 里确认迁移 023 已嵌入；`docs/upgrade-ledger.md` 的 LIFE-01。CI 补了一处 `crates/yq-hub/src/adapters/dsh.rs` 的 ETXTBSY 重试，不是 Hub 功能改动。不改 SEC-04 脱敏，不改 SEC-05 confine | [#28](https://github.com/abc123669/yunqiagent/pull/28) | 2026-12-08 21:28 |
 | （空，待云栖点名） | B | — | — | — | — |
 
 分支或 PR 一旦出现，由占着这一行的代理把 `尚未推送` / `TBD` 改成实链。
 
 备注：
 
+- SEC-04：[#27](https://github.com/abc123669/yunqiagent/pull/27) 已合入 `main`（`74b3079`）。上一行占用已释放，不再占着检查点 / 工具证据 / 控制台脱敏路径。
 - SEC-05：[#25](https://github.com/abc123669/yunqiagent/pull/25) 已于 2026-12-08 21:15 +08 合入 `main`（`081ba1a`）。这是部分修复，不是一条占用。后续加深从这条 `main` 另开小片。
 - DIST-04 仍是部分修复。[#24](https://github.com/abc123669/yunqiagent/pull/24) 只让两条真库用例可在 CI 里跑。soak 未验收。
