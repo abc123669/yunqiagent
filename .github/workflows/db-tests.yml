@@ -70,7 +70,7 @@ jobs:
       # 每条用例一个新库：CREATE DATABASE 不能在事务里，所以单独一步
       - name: 建立一次性数据库
         run: |
-          for db in yq_upgrade_011 yq_provider_failover; do
+          for db in yq_upgrade_011 yq_provider_failover yq_master_steer; do
             psql -h 127.0.0.1 -U postgres -d postgres -c "CREATE DATABASE $db;"
           done
 
