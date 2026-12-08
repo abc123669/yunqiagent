@@ -1086,18 +1086,32 @@ async fn run_task(
     let started = Instant::now();
     // 看门狗上限：adapter 泵自带 deadline kill；这里多给 60s 宽限防泵丢失。
     let mut exit_code: Option<i32> = None;
+    // 写库失败的事件先留在队列里重试，不再只 warn 一句就丢：hub_task_events
+    // 的 seq 是下游判断「有没有漏事件」的唯一依据，少写一条就是永久缺口。
+    let mut pending: std::collections::VecDeque<(i64, String, Value)> =
+        std::collections::VecDeque::new();
     loop {
-        let drained = adapter
-            .collect_events(execution_id, cursor, 256)
-            .await
-            .unwrap_or_default();
+        // 上一轮没落库的先补写；还失败就本轮不吞新事件（背压），下一轮再试。
+        flush_pending_events(&store, task_id, &mut pending).await;
+        let drained = if pending.is_empty() {
+            adapter
+                .collect_events(execution_id, cursor, 256)
+                .await
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let mut terminal_event_seen = false;
         for (seq, event) in drained {
             cursor = cursor.max(seq);
             durable_seq += 1;
             let (kind, data) = event_to_row(&event);
-            if let Err(error) = store.append_event(task_id, durable_seq, &kind, data).await {
-                tracing::warn!("hub event 写库失败（继续跑）: {error}");
+            if let Err(error) = store
+                .append_event(task_id, durable_seq, &kind, data.clone())
+                .await
+            {
+                tracing::warn!("hub event 写库失败，保留待重试: {error}");
+                pending.push_back((durable_seq, kind, data));
             }
             if let ExecutorEvent::Completed {
                 exit_code: code, ..
@@ -1149,6 +1163,9 @@ async fn run_task(
         tokio::time::sleep(poll).await;
     }
 
+    // 收尾前把还欠着的事件补写一遍：终态事件丢一条，事后就查不出结局。
+    flush_pending_events(&store, task_id, &mut pending).await;
+
     // 终态判定：以 adapter 状态为准，绝不臆测成功。
     let status = adapter.get_status(execution_id).await.ok();
     let final_state = status
@@ -1195,16 +1212,37 @@ async fn run_task(
         tracing::debug!("hub task {task_id} 终态竞争（可能已 cancel）: {task_status:?}");
     }
     durable_seq += 1;
-    store
-        .append_event(
-            task_id,
-            durable_seq,
-            "final",
-            json!({"state": state_name, "exit_code": exit_code}),
-        )
-        .await
-        .ok();
+    pending.push_back((
+        durable_seq,
+        "final".to_string(),
+        json!({"state": state_name, "exit_code": exit_code}),
+    ));
+    for _ in 0..3 {
+        if flush_pending_events(&store, task_id, &mut pending).await {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     Ok(())
+}
+
+/// 把还没落库的事件按序补写进 `hub_task_events`。
+///
+/// 返回 `true` 表示队列已清空。写失败就停在队头、下一轮从这一条重试，
+/// 因此 seq 顺序不会被打乱，也不会出现「warn 一句就丢」的静默缺口。
+async fn flush_pending_events(
+    store: &Arc<dyn HubStore>,
+    task_id: Uuid,
+    pending: &mut std::collections::VecDeque<(i64, String, Value)>,
+) -> bool {
+    while let Some((seq, kind, data)) = pending.front() {
+        if let Err(error) = store.append_event(task_id, *seq, kind, data.clone()).await {
+            tracing::warn!("hub event 写库失败，保留待重试: {error}");
+            return false;
+        }
+        pending.pop_front();
+    }
+    true
 }
 
 /// ExecutorEvent → (kind, data)：kind snake_case；data 用枚举 serde 形态。
@@ -2517,5 +2555,37 @@ mod tests {
             Some(TaskStatus::Queued),
             "auto 任务不能被判成 no_executor 永久失败"
         );
+    }
+
+    /// 回归：事件写库失败不能被 `warn` 一句吞掉，要留在队列里按序补写。
+    #[tokio::test]
+    async fn failed_event_write_is_retried_instead_of_dropped() {
+        let concrete = Arc::new(InMemoryStore::new());
+        let store: Arc<dyn HubStore> = concrete.clone();
+        let task_id = Uuid::new_v4();
+        let mut pending = std::collections::VecDeque::from(vec![
+            (
+                1i64,
+                "started".to_string(),
+                json!({"execution_id": "exec-1"}),
+            ),
+            (2i64, "final".to_string(), json!({"state": "succeeded"})),
+        ]);
+        concrete.fail_next_appends(2);
+
+        // 两次瞬时失败：每次都应保留队列，不推进任何东西。
+        for attempt in 0..2 {
+            assert!(
+                !flush_pending_events(&store, task_id, &mut pending).await,
+                "第 {attempt} 次：写库失败应返回未清空"
+            );
+            assert_eq!(pending.len(), 2, "失败的事件必须留在队列里");
+            assert_eq!(store.last_event_seq(task_id).await.unwrap(), 0);
+        }
+
+        // 存储恢复后队列按序补写，seq 不出现缺口。
+        assert!(flush_pending_events(&store, task_id, &mut pending).await);
+        assert!(pending.is_empty());
+        assert_eq!(store.last_event_seq(task_id).await.unwrap(), 2);
     }
 }

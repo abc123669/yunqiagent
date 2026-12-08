@@ -886,11 +886,20 @@ struct MemState {
 #[derive(Debug, Default)]
 pub struct InMemoryStore {
     state: Mutex<MemState>,
+    /// 测试用故障注入：还剩多少次 `append_event` 要故意失败（0 = 正常）。
+    append_failures: std::sync::atomic::AtomicUsize,
 }
 
 impl InMemoryStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 让接下来 `times` 次 `append_event` 返回错误，用于验证事件补写重试。
+    #[doc(hidden)]
+    pub fn fail_next_appends(&self, times: usize) {
+        self.append_failures
+            .store(times, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -987,6 +996,15 @@ impl HubStore for InMemoryStore {
         kind: &str,
         data: Value,
     ) -> Result<(), StoreError> {
+        // 故障注入：模拟 PG 瞬时不可用，用来验证 manager 的补写重试。
+        let remaining = self
+            .append_failures
+            .load(std::sync::atomic::Ordering::SeqCst);
+        if remaining > 0 {
+            self.append_failures
+                .store(remaining - 1, std::sync::atomic::Ordering::SeqCst);
+            return Err(StoreError::Sqlx(sqlx::Error::PoolTimedOut));
+        }
         let mut state = self.state.lock().expect("store lock");
         let events = state.events.entry(task_id).or_default();
         if events.iter().any(|event| event.seq == seq) {
