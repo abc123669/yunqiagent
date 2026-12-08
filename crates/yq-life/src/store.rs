@@ -23,6 +23,11 @@ use sqlx::PgPool;
 use thiserror::Error;
 use uuid::Uuid;
 
+use crate::share_delivery::{
+    ATTEMPT_HOLD, CLAIM_LEASE, ClaimDecision, ClaimSnapshot, NotificationOutcome, ShareClaim,
+    claim_age, decide_claim, truncate_detail,
+};
+
 use crate::types::{
     ActivityEvent, ActivityKind, ActivityOutcome, BudgetDay, ExplorationThread, InterestKind,
     InterestState, NewActivity, NewShareCandidate, RhythmRow, ShareCandidate, ShareStatus,
@@ -646,26 +651,34 @@ impl LifeStore {
         Ok(())
     }
 
-    /// 写入通知占位行。发送前先落这一行，作为跨重启的投递 claim：若进程在
-    /// 外部发送成功与候选状态更新之间崩溃，重启后看到 claim 会补记状态而不会
-    /// 再发一次。ledger_id 先留 NULL——delivery_ledger 关联由 lead 接线。
+    /// 写入一条通知。`log` 记成 logged，其它渠道记成 claimed。
+    ///
+    /// 这是测试和旧调用点用的直接插入。正式发送走 [`Self::claim_share_delivery`]，
+    /// 那里才会用唯一索引保证同一候选只有一个赢家。
     pub async fn insert_notification(&self, candidate_id: i64, channel: &str) -> Result<i64> {
+        let outcome = if channel == "log" {
+            NotificationOutcome::Logged
+        } else {
+            NotificationOutcome::Claimed
+        };
         let id: i64 = sqlx::query_scalar(
             r#"
-            INSERT INTO life_notifications (candidate_id, channel)
-            VALUES ($1, $2)
+            INSERT INTO life_notifications
+                (candidate_id, channel, outcome, owner_boot, claimed_at)
+            VALUES ($1, $2, $3, $4, now())
             RETURNING id
             "#,
         )
         .bind(candidate_id)
         .bind(channel)
+        .bind(outcome.as_str())
+        .bind(crate::share_delivery::process_owner_boot())
         .fetch_one(&self.pool)
         .await?;
         Ok(id)
     }
 
-    /// 该候选是否已有投递 claim。存在即表示发送已开始（可能已完成），重启路径
-    /// 必须补记状态而不是再次调用外部通知通道。
+    /// 该候选是否已有通知行。有行只表示占过坑，不表示已经送达。
     pub async fn notification_for_candidate(&self, candidate_id: i64) -> Result<Option<i64>> {
         let id = sqlx::query_scalar(
             "SELECT id FROM life_notifications WHERE candidate_id = $1 ORDER BY id ASC LIMIT 1",
@@ -676,13 +689,137 @@ impl LifeStore {
         Ok(id)
     }
 
-    /// 仅在通道明确返回失败时删除 claim，让候选可在下一轮安全重试。
-    pub async fn delete_notification(&self, notification_id: i64) -> Result<()> {
-        sqlx::query("DELETE FROM life_notifications WHERE id = $1")
-            .bind(notification_id)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
+    /// 读出送达结果。未知字符串当成没有可解析的结果，调用方不得把它当成 sent。
+    pub async fn notification_outcome(
+        &self,
+        candidate_id: i64,
+    ) -> Result<Option<NotificationOutcome>> {
+        let value: Option<String> = sqlx::query_scalar(
+            "SELECT outcome FROM life_notifications WHERE candidate_id = $1 ORDER BY id ASC LIMIT 1",
+        )
+        .bind(candidate_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(value.as_deref().and_then(NotificationOutcome::parse))
+    }
+
+    /// 独占一条候选的发送权。插入成功，或比较并交换赢下过期 claimed / 明确失败，才返回 Proceed。
+    pub async fn claim_share_delivery(
+        &self,
+        candidate_id: i64,
+        channel: &str,
+        owner: i64,
+    ) -> Result<ShareClaim> {
+        let mut tx = self.pool.begin().await?;
+        let inserted: Option<i64> = sqlx::query_scalar(
+            r#"
+            INSERT INTO life_notifications
+                (candidate_id, channel, outcome, owner_boot, claimed_at)
+            VALUES ($1, $2, 'claimed', $3, now())
+            ON CONFLICT (candidate_id) DO NOTHING
+            RETURNING id
+            "#,
+        )
+        .bind(candidate_id)
+        .bind(channel)
+        .bind(owner)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(notification_id) = inserted {
+            tx.commit().await?;
+            return Ok(ShareClaim::Proceed { notification_id });
+        }
+        let claim = settle_existing(&mut tx, candidate_id, channel, owner, false).await?;
+        tx.commit().await?;
+        Ok(claim)
+    }
+
+    /// 没有外发通道时只记 logged。不把已有的真实占坑改成日志，也不返回 Proceed。
+    pub async fn record_log_intent(&self, candidate_id: i64, owner: i64) -> Result<ShareClaim> {
+        let mut tx = self.pool.begin().await?;
+        let inserted: Option<i64> = sqlx::query_scalar(
+            r#"
+            INSERT INTO life_notifications
+                (candidate_id, channel, outcome, owner_boot, claimed_at)
+            VALUES ($1, 'log', 'logged', $2, now())
+            ON CONFLICT (candidate_id) DO NOTHING
+            RETURNING id
+            "#,
+        )
+        .bind(candidate_id)
+        .bind(owner)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if inserted.is_some() {
+            tx.commit().await?;
+            return Ok(ShareClaim::Logged);
+        }
+        let claim = settle_existing(&mut tx, candidate_id, "log", owner, true).await?;
+        tx.commit().await?;
+        Ok(claim)
+    }
+
+    /// 进入外部发送前把 claimed 收成 attempting。返回 false 表示这行已经不属于本次占坑。
+    pub async fn mark_notification_attempting(&self, id: i64, owner: i64) -> Result<bool> {
+        let changed = sqlx::query(
+            r#"
+            UPDATE life_notifications
+            SET outcome = 'attempting', claimed_at = now()
+            WHERE id = $1 AND owner_boot = $2 AND outcome = 'claimed'
+            "#,
+        )
+        .bind(id)
+        .bind(owner)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        Ok(changed == 1)
+    }
+
+    /// 只允许本次 attempting 的主人写下最终结果。delivered 才写 confirmed_at。
+    pub async fn finish_notification(
+        &self,
+        id: i64,
+        owner: i64,
+        outcome: NotificationOutcome,
+        detail: Option<&str>,
+    ) -> Result<bool> {
+        let detail = detail.map(truncate_detail);
+        let changed = sqlx::query(
+            r#"
+            UPDATE life_notifications
+            SET outcome = $2,
+                detail = $3,
+                confirmed_at = CASE WHEN $4 THEN now() ELSE confirmed_at END
+            WHERE id = $1 AND owner_boot = $5 AND outcome = 'attempting'
+            "#,
+        )
+        .bind(id)
+        .bind(outcome.as_str())
+        .bind(detail.as_deref())
+        .bind(outcome == NotificationOutcome::Delivered)
+        .bind(owner)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        Ok(changed == 1)
+    }
+
+    /// 候选还开着时收成 discarded。已经 sent 的行不动，避免把历史送达改掉。
+    pub async fn close_candidate_if_open(&self, id: i64, reason: &str) -> Result<bool> {
+        let changed = sqlx::query(
+            r#"
+            UPDATE life_share_candidates
+            SET status = 'discarded', defer_until = NULL, discard_reason = $2, dup_of = NULL
+            WHERE id = $1 AND status IN ('pending', 'deferred')
+            "#,
+        )
+        .bind(id)
+        .bind(reason)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        Ok(changed == 1)
     }
 
     /// 原子推进 candidate→sent 并只累计一次当日分享配额。
@@ -959,6 +1096,163 @@ impl LifeStore {
         }
         Ok(out)
     }
+}
+
+#[derive(sqlx::FromRow)]
+struct NotificationClaimRow {
+    id: i64,
+    outcome: String,
+    owner_boot: i64,
+    claimed_at: DateTime<Utc>,
+    status: String,
+}
+
+async fn settle_existing(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    candidate_id: i64,
+    channel: &str,
+    owner: i64,
+    log_only: bool,
+) -> Result<ShareClaim> {
+    let Some(row) = lock_notification(tx, candidate_id).await? else {
+        return Ok(ShareClaim::InFlight);
+    };
+    let Some(outcome) = NotificationOutcome::parse(&row.outcome) else {
+        return Ok(ShareClaim::Unconfirmed {
+            outcome: NotificationOutcome::Attempting,
+        });
+    };
+    let snapshot = ClaimSnapshot {
+        outcome,
+        owner_boot: row.owner_boot,
+        age: claim_age(row.claimed_at, Utc::now()),
+        candidate_already_sent: row.status == "sent",
+    };
+    let mut decision = decide_claim(Some(snapshot), owner, CLAIM_LEASE, ATTEMPT_HOLD);
+    if log_only
+        && matches!(
+            decision,
+            ClaimDecision::TakeOverExpired
+                | ClaimDecision::RetryFailed
+                | ClaimDecision::InsertFresh
+        )
+    {
+        // 没有外发通道时不能接手一条真实占坑，否则会把失败重试改写成“只记了日志”。
+        decision = ClaimDecision::InFlight;
+    }
+    match decision {
+        ClaimDecision::InsertFresh | ClaimDecision::InFlight => Ok(ShareClaim::InFlight),
+        ClaimDecision::TakeOverExpired => {
+            let won = cas_reclaim(tx, &row, owner, channel, "claimed", true).await?;
+            Ok(proceed_or_inflight(won, row.id))
+        }
+        ClaimDecision::RetryFailed => {
+            let won = cas_reclaim(tx, &row, owner, channel, "failed", false).await?;
+            Ok(proceed_or_inflight(won, row.id))
+        }
+        ClaimDecision::RecoverDelivered => {
+            repair_delivered(tx, row.id).await?;
+            Ok(ShareClaim::AlreadyDelivered)
+        }
+        ClaimDecision::AlreadyLogged => Ok(ShareClaim::AlreadyLogged),
+        ClaimDecision::HoldUnconfirmed => Ok(ShareClaim::Unconfirmed { outcome }),
+    }
+}
+
+fn proceed_or_inflight(won: bool, notification_id: i64) -> ShareClaim {
+    if won {
+        ShareClaim::Proceed { notification_id }
+    } else {
+        ShareClaim::InFlight
+    }
+}
+
+async fn lock_notification(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    candidate_id: i64,
+) -> Result<Option<NotificationClaimRow>> {
+    let row = sqlx::query_as::<_, NotificationClaimRow>(
+        r#"
+        SELECT n.id, n.outcome, n.owner_boot, n.claimed_at, c.status
+        FROM life_notifications AS n
+        JOIN life_share_candidates AS c ON c.id = n.candidate_id
+        WHERE n.candidate_id = $1
+        FOR UPDATE OF n
+        "#,
+    )
+    .bind(candidate_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(row)
+}
+
+async fn cas_reclaim(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    row: &NotificationClaimRow,
+    owner: i64,
+    channel: &str,
+    expected_outcome: &str,
+    require_expired: bool,
+) -> Result<bool> {
+    let changed = if require_expired {
+        sqlx::query(
+            r#"
+            UPDATE life_notifications
+            SET owner_boot = $2, channel = $3, outcome = 'claimed', claimed_at = now(), detail = NULL
+            WHERE id = $1
+              AND outcome = $4
+              AND owner_boot = $5
+              AND claimed_at <= now() - make_interval(secs => $6)
+            "#,
+        )
+        .bind(row.id)
+        .bind(owner)
+        .bind(channel)
+        .bind(expected_outcome)
+        .bind(row.owner_boot)
+        .bind(i32::try_from(CLAIM_LEASE.num_seconds()).unwrap_or(30))
+        .execute(&mut **tx)
+        .await?
+        .rows_affected()
+    } else {
+        sqlx::query(
+            r#"
+            UPDATE life_notifications
+            SET owner_boot = $2, channel = $3, outcome = 'claimed', claimed_at = now(), detail = NULL
+            WHERE id = $1
+              AND outcome = $4
+              AND owner_boot = $5
+            "#,
+        )
+        .bind(row.id)
+        .bind(owner)
+        .bind(channel)
+        .bind(expected_outcome)
+        .bind(row.owner_boot)
+        .execute(&mut **tx)
+        .await?
+        .rows_affected()
+    };
+    Ok(changed == 1)
+}
+
+async fn repair_delivered(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    notification_id: i64,
+) -> Result<()> {
+    sqlx::query(
+        r#"
+        UPDATE life_notifications
+        SET outcome = 'delivered',
+            confirmed_at = COALESCE(confirmed_at, now())
+        WHERE id = $1
+          AND outcome NOT IN ('delivered', 'logged', 'partial')
+        "#,
+    )
+    .bind(notification_id)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }
 
 #[cfg(test)]

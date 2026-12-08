@@ -62,7 +62,7 @@ CI 全绿，并且和仍在认领中的路径没有冲突，就可以合。云�
 
 | 代理 | 车道 | 分支 | 触及路径 | PR | 开始（Asia/Shanghai） |
 | --- | --- | --- | --- | --- | --- |
-| Lane A · LIFE-01 | A | `cursor/life-01-share-delivery-1d45` | LIFE-01 分享 claim 与送达：`crates/yq-life/src/lib.rs` 的候选投递；`crates/yq-life/src/store.rs` 的 `life_notifications`；`crates/yq-life/src/share_delivery.rs`；`crates/yq-cli/src/life_cli.rs` 的 `LifeNotifier::deliver` 分片；`crates/yq-db/migrations/023_life_share_delivery.sql`；`docs/upgrade-ledger.md` 的 LIFE-01。不改 SEC-04 脱敏，不改 SEC-05 confine | TBD | 2026-12-08 21:28 |
+| Lane A · LIFE-01 | A | `cursor/life-01-share-delivery-1d45` | LIFE-01 分享 claim 与送达：`crates/yq-life/src/lib.rs` 的候选投递；`crates/yq-life/src/store.rs` 的 `life_notifications`；`crates/yq-life/src/share_delivery.rs`；`crates/yq-cli/src/life_cli.rs` 的 `LifeNotifier::deliver` 分片；`crates/yq-db/migrations/023_life_share_delivery.sql`；`crates/yq-db/src/lib.rs` 里确认迁移 023 已嵌入；`docs/upgrade-ledger.md` 的 LIFE-01。不改 SEC-04 脱敏，不改 SEC-05 confine | TBD | 2026-12-08 21:28 |
 | （空，待云栖点名） | B | — | — | — | — |
 
 分支或 PR 一旦出现，由占着这一行的代理把 `尚未推送` / `TBD` 改成实链。

@@ -520,8 +520,8 @@ async fn cmd_life_run_once(verbose: bool) -> Result<()> {
 ///   · `serve-official`（官方机器人）→ `OfficialApi` + 最近一次会话的
 ///     scene/openid：真实 HTTP，内部 spawn，sink 立刻返回。
 ///
-/// 两者都没有时传 `None`：`notify_sink=None` 在 yq-life 里就是
-/// `channel='log'` 语义（候选照常落库，只是不外发），**绝不因没通道而卡住循环**。
+/// 两者都没有时传 `None`：`notify_sink=None` 在 yq-life 里记 `outcome=logged`，
+/// 候选收成 `logged_only`，不计分享配额，也不当成已经送达。
 #[derive(Clone)]
 pub enum LifeNotifier {
     /// OneBot11 出站队列（目标群沿用既有缺省 `YQ_HEARTBEAT_GROUP`）。
@@ -531,6 +531,24 @@ pub enum LifeNotifier {
         api: yq_qqofficial::api::OfficialApi,
         user_openid: String,
     },
+}
+
+/// 按顺序发送分片。第 0 片失败时错误保持原样，整段还可以重试。
+/// 后面的片失败时带上已经接受的片数，调用方不得把整段再发一遍。
+async fn send_parts<F, Fut>(parts: &[String], mut send_one: F) -> Result<(), String>
+where
+    F: FnMut(&str) -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    for (idx, part) in parts.iter().enumerate() {
+        if let Err(error) = send_one(part).await {
+            if idx > 0 {
+                tracing::warn!("心迹分享在已送出 {idx} 片后失败，不会整段重发: {error}");
+            }
+            return Err(yq_life::shard_failure_error(idx, &error));
+        }
+    }
+    Ok(())
 }
 
 impl LifeNotifier {
@@ -543,26 +561,30 @@ impl LifeNotifier {
                     tracing::debug!("心迹分享未投递（未配置 YQ_HEARTBEAT_GROUP），仅落库");
                     return Err("未配置 YQ_HEARTBEAT_GROUP".into());
                 };
-                for part in yq_qq::format_reply(&text) {
-                    let action = yq_onebot::Action::send_group_msg(gid, part);
-                    if let Err(e) = actions.try_send(action) {
-                        tracing::warn!("心迹分享入队失败（跳过该条）: {e}");
-                        return Err(format!("OneBot 出站队列不可用: {e}"));
+                let parts = yq_qq::format_reply(&text);
+                send_parts(&parts, |part| {
+                    let action = yq_onebot::Action::send_group_msg(gid, part.to_string());
+                    async move {
+                        actions
+                            .try_send(action)
+                            .map_err(|e| format!("OneBot 出站队列不可用: {e}"))
                     }
-                }
-                Ok(())
+                })
+                .await
             }
             Self::Official { api, user_openid } => {
                 let plain = yq_qq::markdown_to_plain(&yq_qq::sanitize_or_replace(&text));
-                for part in yq_qq::format_reply_with_limit(&plain, yq_qq::QQ_OFFICIAL_MAX_CHARS) {
-                    let body = yq_qqofficial::api::SendMessageBody::text(&part);
-                    let result = api.send_c2c_message(user_openid, &body).await;
-                    if let Err(e) = result {
-                        tracing::warn!("心迹分享官方通道投递失败: {e}");
-                        return Err(format!("官方机器人投递失败: {e}"));
+                let parts = yq_qq::format_reply_with_limit(&plain, yq_qq::QQ_OFFICIAL_MAX_CHARS);
+                send_parts(&parts, |part| {
+                    let body = yq_qqofficial::api::SendMessageBody::text(part);
+                    async move {
+                        api.send_c2c_message(user_openid, &body)
+                            .await
+                            .map(|_| ())
+                            .map_err(|e| format!("官方机器人投递失败: {e}"))
                     }
-                }
-                Ok(())
+                })
+                .await
             }
         }
     }
@@ -1180,6 +1202,35 @@ shares = 2
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         }
         // 不 panic 即通过
+    }
+
+    #[tokio::test]
+    async fn later_shard_failure_names_how_many_were_accepted() {
+        let parts = vec!["一".into(), "二".into(), "三".into()];
+        let err = send_parts(&parts, |part| {
+            let part = part.to_string();
+            async move {
+                if part == "二" {
+                    Err("rejected".into())
+                } else {
+                    Ok(())
+                }
+            }
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(yq_life::share_delivery::partial_shards_sent(&err), Some(1));
+        assert!(err.contains("rejected"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn first_shard_failure_stays_retryable() {
+        let parts = vec!["一".into(), "二".into()];
+        let err = send_parts(&parts, |_part| async { Err::<(), String>("down".into()) })
+            .await
+            .unwrap_err();
+        assert_eq!(err, "down");
+        assert_eq!(yq_life::share_delivery::partial_shards_sent(&err), None);
     }
 
     #[tokio::test]
