@@ -80,6 +80,30 @@ impl TaskStatus {
                 | (Verifying, Succeeded | Failed | Cancelled)
         )
     }
+
+    /// [`Self::can_transition_to`] 的反向映射：允许转移到 `self` 的前驱状态。
+    ///
+    /// 供 PostgreSQL 侧的条件更新使用 —— 把状态机判断写进 `UPDATE ... WHERE
+    /// status = ANY($predecessors)` 的 WHERE 子句，读与写变成同一条语句，两个
+    /// 并发写入不会再各自「读到 running 就都放行」，从而互相覆盖终态。
+    /// 表与 `can_transition_to` 必须一一对应，由 `predecessors_match_state_machine`
+    /// 用例守住。
+    pub fn predecessors(self) -> &'static [TaskStatus] {
+        use TaskStatus::*;
+        // 注意：常量数组里不能写 `TaskStatus::` 前缀以外的求值表达式。
+        const NONE: &[TaskStatus] = &[];
+        const RUNNING: &[TaskStatus] = &[Queued];
+        const VERIFYING: &[TaskStatus] = &[Running];
+        const SUCCEEDED: &[TaskStatus] = &[Running, Verifying];
+        const FAILED: &[TaskStatus] = &[Queued, Running, Verifying];
+        match self {
+            Queued | AwaitingApproval | Recovering | NeedsReview => NONE,
+            Running => RUNNING,
+            Verifying => VERIFYING,
+            Succeeded => SUCCEEDED,
+            Failed | Cancelled => FAILED,
+        }
+    }
 }
 
 #[derive(Debug, Error)]
@@ -373,19 +397,20 @@ impl HubStore for PgStore {
         result: Option<Value>,
         error: Option<String>,
     ) -> Result<(), StoreError> {
-        // 先读当前状态校验状态机，拒绝非法转移（并发竞争时最后写入者胜，
-        // 语义与 InMemoryStore 一致；本机 Hub 单写者场景足够）。
-        let current = self
-            .get_task(id)
-            .await?
-            .ok_or(StoreError::TaskNotFound(id))?;
-        if !current.status.can_transition_to(status) {
-            return Err(StoreError::IllegalTransition {
-                from: current.status.as_str().to_string(),
-                to: status.as_str().to_string(),
-            });
-        }
-        sqlx::query(
+        // 状态机校验必须和写入是同一条语句。以前是「先 SELECT 校验、再无条件
+        // UPDATE」，两个并发写入（监督协程落 failed 与 cancel_task 落 cancelled）
+        // 会各自读到 running 后都放行，后写的把先写的终态覆盖掉 —— 任务明明
+        // 被取消过，库里却成了 succeeded。
+        //
+        // 现在把合法前驱集合塞进 WHERE：只有当前状态确实允许转移到目标状态时
+        // 才更新。0 行受影响说明「行不存在」或「状态已变」，再读一次拿到准确
+        // 原因（仍是竞态下的近似，但不会再覆盖任何终态）。
+        let predecessors: Vec<&str> = status
+            .predecessors()
+            .iter()
+            .map(|state| state.as_str())
+            .collect();
+        let affected = sqlx::query(
             r#"
             UPDATE hub_tasks
             SET status = $2,
@@ -397,16 +422,28 @@ impl HubStore for PgStore {
                 finished_at = CASE WHEN $2 IN ('succeeded','failed','cancelled')
                                    THEN now() ELSE finished_at END,
                 attempts = CASE WHEN $2 = 'running' THEN attempts + 1 ELSE attempts END
-            WHERE id = $1
+            WHERE id = $1 AND status = ANY($5)
             "#,
         )
         .bind(id)
         .bind(status.as_str())
         .bind(result)
         .bind(error)
+        .bind(&predecessors)
         .execute(&self.pool)
-        .await?;
-        Ok(())
+        .await?
+        .rows_affected();
+        if affected > 0 {
+            return Ok(());
+        }
+        let current = self
+            .get_task(id)
+            .await?
+            .ok_or(StoreError::TaskNotFound(id))?;
+        Err(StoreError::IllegalTransition {
+            from: current.status.as_str().to_string(),
+            to: status.as_str().to_string(),
+        })
     }
 
     async fn append_event(
@@ -1263,6 +1300,35 @@ impl HubStore for InMemoryStore {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// `predecessors` 是 `can_transition_to` 的反向映射：两者必须一一对应。
+    ///
+    /// 条件更新把状态机搬进了 SQL，一旦两份表漂移，PostgreSQL 侧就会静默
+    /// 拒绝合法转移（或放行非法转移），而 InMemoryStore 的用例看不出来。
+    #[test]
+    fn predecessors_match_state_machine() {
+        const ALL: [TaskStatus; 9] = [
+            TaskStatus::Queued,
+            TaskStatus::Running,
+            TaskStatus::Verifying,
+            TaskStatus::AwaitingApproval,
+            TaskStatus::Recovering,
+            TaskStatus::NeedsReview,
+            TaskStatus::Succeeded,
+            TaskStatus::Failed,
+            TaskStatus::Cancelled,
+        ];
+        for next in ALL {
+            for prev in ALL {
+                let expected = prev.can_transition_to(next);
+                let listed = next.predecessors().contains(&prev);
+                assert_eq!(
+                    listed, expected,
+                    "predecessors({next:?}) 与 can_transition_to({prev:?}, _) 不一致"
+                );
+            }
+        }
+    }
 
     fn new_task(key: Option<&str>) -> NewTask {
         NewTask {
