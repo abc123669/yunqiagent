@@ -58,7 +58,7 @@ CI 全绿，并且和仍在认领中的路径没有冲突，就可以合。云�
 
 ## 当前占用
 
-快照时间：2026-12-08 22:16 +08。开着的 PR：[#30](https://github.com/abc123669/yunqiagent/pull/30)（只释放已合入的第一版可用文档占用，不打二进制包）。
+快照时间：2026-12-08 22:37 +08。开着的 PR：[#31](https://github.com/abc123669/yunqiagent/pull/31)（第一版可用二进制包）。
 
 | 代理 | 车道 | 分支 | 触及路径 | PR | 开始（Asia/Shanghai） |
 | --- | --- | --- | --- | --- | --- |
@@ -69,8 +69,8 @@ CI 全绿，并且和仍在认领中的路径没有冲突，就可以合。云�
 
 备注：
 
-- SEC-04：[#27](https://github.com/abc123669/yunqiagent/pull/27) 已合入 `main`（`74b3079`）。上一行占用已释放，不再占着检查点 / 工具证据 / 控制台脱敏路径。
+- SEC-04：[#27](https://github.com/abc123669/yunqiagent/pull/27) 已合入 `main`（`74b3079`）。上一行占用已释放，不再占着检查点 / 工具证据 / 控制台脱敏路径。[#32](https://github.com/abc123669/yunqiagent/pull/32) 已合入 `main`（`01bc95d`）：检查点参数预览先脱敏再截断，TUI 错误事件同样脱敏。仍是部分修复，不是一条占用。
 - SEC-05：[#25](https://github.com/abc123669/yunqiagent/pull/25) 已于 2026-12-08 21:15 +08 合入 `main`（`081ba1a`）。这是部分修复，不是一条占用。后续加深从这条 `main` 另开小片。
 - LIFE-01：[#28](https://github.com/abc123669/yunqiagent/pull/28) 已合入 `main`（`df99c05`）。部分修复，不是一条占用。真实 QQ 送达未验收。原先占着 life 路径的那一行已释放。
 - DIST-04 仍是部分修复。[#24](https://github.com/abc123669/yunqiagent/pull/24) 只让两条真库用例可在 CI 里跑。soak 未验收。
-- 第一版可用文档：[#29](https://github.com/abc123669/yunqiagent/pull/29) 已合入 `main`（`fa28cc1`）。占用已释放。`docs/first-usable.md` 仍是朋友入口，不是验收。[#30](https://github.com/abc123669/yunqiagent/pull/30) 只做这行释放；二进制包由上面的占用接着改下载地址。
+- 第一版可用文档：[#29](https://github.com/abc123669/yunqiagent/pull/29) 已合入 `main`（`fa28cc1`）。占用行已释放。`docs/first-usable.md` 是朋友入口，不是验收。[#30](https://github.com/abc123669/yunqiagent/pull/30) 已合入 `main`（`79f605a`），只做这行释放。二进制包由上面的占用接着改下载地址。

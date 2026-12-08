@@ -78,7 +78,11 @@ pub struct ToolCallSummary {
 impl ToolCallSummary {
     /// 构造一条摘要，参数预览最多保留 [`ARGUMENTS_PREVIEW_CHARS`] 字符。
     pub fn new(tool: impl Into<String>, arguments: impl AsRef<str>, outcome: &str) -> Self {
-        let arguments = arguments.as_ref();
+        // 先对完整参数脱敏，再截成预览。反过来做时，截断点可能落在
+        // URL userinfo 的 @ 之前，URL 凭据规则认不出残片，
+        // 密码前缀会原样进检查点 JSONL。
+        let redacted = yq_redact::redact_secrets(arguments.as_ref());
+        let arguments = redacted.as_str();
         let preview = if arguments.chars().count() > ARGUMENTS_PREVIEW_CHARS {
             let cut: String = arguments
                 .chars()
@@ -362,10 +366,42 @@ mod tests {
 
     #[test]
     fn arguments_preview_is_truncated() {
-        let long = "x".repeat(ARGUMENTS_PREVIEW_CHARS + 50);
+        // 带空格的普通长文本。单个超长的纯字母数字串会被裸凭据规则整段抹掉，
+        // 那样测不到「超长时截断并加省略号」。
+        let long = "word ".repeat(ARGUMENTS_PREVIEW_CHARS);
         let summary = ToolCallSummary::new("bash", long.as_str(), "ok");
         assert!(summary.arguments_preview.chars().count() <= ARGUMENTS_PREVIEW_CHARS);
         assert!(summary.arguments_preview.ends_with('…'));
+    }
+
+    #[test]
+    fn arguments_preview_is_redacted_before_truncation() {
+        // 回归：长密码把 URL userinfo 的 @ 推到预览上限之外时，
+        // 先截断再脱敏会把密码前缀原样写进检查点。
+        let password = "Ab3xY9".repeat(ARGUMENTS_PREVIEW_CHARS / 3);
+        let arguments =
+            format!(r#"{{"command":"curl https://user:{password}@api.example.com/v1"}}"#);
+        let summary = ToolCallSummary::new("bash", arguments.as_str(), "ok");
+        assert!(
+            !summary.arguments_preview.contains(&"Ab3xY9".repeat(3)),
+            "{}",
+            summary.arguments_preview
+        );
+        assert!(
+            summary.arguments_preview.contains("[REDACTED]"),
+            "{}",
+            summary.arguments_preview
+        );
+        assert!(summary.arguments_preview.chars().count() <= ARGUMENTS_PREVIEW_CHARS);
+
+        // 落盘路径同样不能留下残片。
+        let dir = temp_dir("preview-redact");
+        let store = CheckpointStore::open(&dir, "task-preview").unwrap();
+        let mut rec = record("task-preview", "executing", Vec::new());
+        rec.completed_tools.push(summary);
+        store.save(&rec).unwrap();
+        let raw = fs::read_to_string(store.path()).unwrap();
+        assert!(!raw.contains(&"Ab3xY9".repeat(3)), "{raw}");
     }
 
     #[test]
