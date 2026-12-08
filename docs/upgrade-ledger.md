@@ -213,6 +213,15 @@ PR #1 的开发起点是 `9e600af77e9f316674c4871907585626b6e44e40`，只作为�
 
 `running`、`orphaned`、`recovered_unknown` 不在领取范围内。已有执行行的任务也不会因为状态仍显示 queued 而被再领一次。接管扫描仍按 pid 把未完成执行标成 recovered_unknown 或 orphaned，不重放。`--wait` 只对本条尚未开始的任务做本机验证，不扫其它队列，也不是默认路径。
 
+2026-12-09 补一片容量预留：路由把「已领取、还没回填执行器」的 `auto` 行按
+最坏情况算进每个候选的占用（`decide_executor` 的 `current_task` 排除自己的
+那一条），两个 Hub 不会再按同一份快照选中同一个单并发执行器。领取之后路由
+才发现全部候选并发已满时（`NoExecutorAvailable::capacity_only`），收回那条
+尚未启动的 `starting` 行（`HubStore::release_unstarted_claim`），任务留在
+`queued` 等下一轮，不再写成 `no_executor` 终态。这一步仍不是按执行器的原子
+预留：预留发生在领取之后，`hub_executions` 没有执行器维度的唯一约束；也没有
+改变 DIST-04 或 soak 的验收结论。
+
 这一步没有任务工作台，也没有动态能力发现。它不改变 DIST-04：当前适配器仍是 unproven，不自动重放未证明的执行，真实断电、soak 和跨机掉电仍未验收。
 
 ## SEC-05 工作区路径边界（部分修复）

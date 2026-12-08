@@ -365,6 +365,12 @@ pub trait HubStore: Send + Sync {
     async fn upsert_executor(&self, row: &ExecutorRow) -> Result<(), StoreError>;
     async fn list_executors(&self) -> Result<Vec<ExecutorRow>, StoreError>;
     async fn set_executor_enabled(&self, name: &str, enabled: bool) -> Result<(), StoreError>;
+    /// 收回一条尚未启动的 `starting` 执行行（路由发现并发已满时用）。
+    ///
+    /// 只删 `state = starting` 的行：adapter 还没启动，没有任何副作用可丢。
+    /// 返回是否真的删掉；行已进入其它状态时返回 false，调用方保留原样。
+    async fn release_unstarted_claim(&self, execution_row_id: Uuid) -> Result<bool, StoreError>;
+
     /// 这个任务是否已经有 `hub_executions` 行（任何状态）。
     ///
     /// 领取返回 `None` 时，调用方用它区分「满载，值得下一轮再试」和
@@ -880,6 +886,19 @@ impl HubStore for PgStore {
                 .fetch_optional(&self.pool)
                 .await?;
         Ok(existing.is_some())
+    }
+
+    async fn release_unstarted_claim(&self, execution_row_id: Uuid) -> Result<bool, StoreError> {
+        // 只删还没启动的 starting 行：adapter.start 尚未调用，删除不丢任何
+        // 已发生的副作用。带 state 条件是为了和「另一处已把它推进到 running
+        // 或终态」竞争时保持保守——那时返回 false，调用方不去改它。
+        let affected = sqlx::query("DELETE FROM hub_executions WHERE id = $1 AND state = $2")
+            .bind(execution_row_id)
+            .bind(crate::manager::states::STARTING)
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
+        Ok(affected > 0)
     }
 }
 
@@ -1502,6 +1521,18 @@ impl HubStore for InMemoryStore {
     async fn task_has_execution(&self, task_id: Uuid) -> Result<bool, StoreError> {
         let state = self.state.lock().expect("store lock");
         Ok(state.executions.values().any(|row| row.task_id == task_id))
+    }
+
+    async fn release_unstarted_claim(&self, execution_row_id: Uuid) -> Result<bool, StoreError> {
+        let mut state = self.state.lock().expect("store lock");
+        let removable = state
+            .executions
+            .get(&execution_row_id)
+            .is_some_and(|row| row.state == crate::manager::states::STARTING);
+        if removable {
+            state.executions.remove(&execution_row_id);
+        }
+        Ok(removable)
     }
 }
 

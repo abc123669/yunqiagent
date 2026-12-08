@@ -217,3 +217,96 @@ async fn blocked_claim_succeeds_after_a_slot_frees() {
         "空位出现后任务必须能被真正领取，而不是永远卡在 queued"
     );
 }
+
+/// `release_unstarted_claim` 只回收还没启动的 `starting` 行：删掉之后任务
+/// 仍是 `queued`、没有执行行，下一轮可以重新领取；已经推进到 `running` 的
+/// 行不会被删掉（adapter 可能已经起了子进程）。
+#[tokio::test]
+#[ignore = "requires YQ_TEST_DATABASE_URL pointing at a disposable PostgreSQL database"]
+async fn release_unstarted_claim_only_deletes_starting_rows() {
+    let url = std::env::var("YQ_TEST_DATABASE_URL").expect("set YQ_TEST_DATABASE_URL");
+    let pool = yq_db::connect(&url).await.unwrap();
+    yq_db::run_migrations(&pool).await.unwrap();
+    let store = PgStore::new(pool);
+    register_cli_executor(&store).await;
+
+    // 与同库其它用例隔离：先把遗留的活跃行落终态，从「全空」开始。
+    for row in store
+        .list_executions_in_states(&["starting", "running"])
+        .await
+        .unwrap()
+    {
+        store
+            .update_execution(row.id, "settled", None, None, None, None, false)
+            .await
+            .unwrap();
+    }
+
+    let limits = CapacityLimits {
+        executors: vec![("codex-cli".into(), 1)],
+    };
+    let task = new_auto_task("release-claim");
+    let task_id = match store.insert_task(&task).await.unwrap() {
+        SubmitResult::Created(id) => id,
+        SubmitResult::Existing(_) => unreachable!(),
+    };
+    let execution_id = Uuid::new_v4();
+    assert_eq!(
+        store
+            .claim_unstarted_queued_within_capacity(task_id, execution_id, &limits)
+            .await
+            .unwrap(),
+        Some(execution_id)
+    );
+
+    assert!(
+        store.release_unstarted_claim(execution_id).await.unwrap(),
+        "starting 行应被收回"
+    );
+    assert!(!store.task_has_execution(task_id).await.unwrap());
+    assert_eq!(
+        store.task_status(task_id).await.unwrap(),
+        Some(TaskStatus::Queued),
+        "收回领取不改任务状态"
+    );
+    assert!(
+        !store.release_unstarted_claim(execution_id).await.unwrap(),
+        "重复回收返回 false"
+    );
+
+    // 已经推进到 running 的行不能回收（子进程可能已经在跑）。
+    let running_execution = Uuid::new_v4();
+    assert_eq!(
+        store
+            .claim_unstarted_queued_within_capacity(task_id, running_execution, &limits)
+            .await
+            .unwrap(),
+        Some(running_execution)
+    );
+    store
+        .update_execution(
+            running_execution,
+            "running",
+            Some(1),
+            None,
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(
+        !store
+            .release_unstarted_claim(running_execution)
+            .await
+            .unwrap(),
+        "running 行不回收"
+    );
+    assert!(store.task_has_execution(task_id).await.unwrap());
+
+    // 同库其它用例假定从「空位可用」开始：把这条 running 行落终态再退出。
+    store
+        .update_execution(running_execution, "settled", None, None, None, None, false)
+        .await
+        .unwrap();
+}
