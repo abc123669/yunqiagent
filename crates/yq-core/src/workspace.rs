@@ -71,7 +71,7 @@ impl WorkspaceBoundary {
         for root in roots {
             let root = root.into();
             let candidate = std::fs::canonicalize(&root).unwrap_or(root);
-            if !resolved.iter().any(|existing| *existing == candidate) {
+            if !resolved.contains(&candidate) {
                 resolved.push(candidate);
             }
         }

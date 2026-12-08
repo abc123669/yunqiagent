@@ -9,9 +9,27 @@ use tokio::process::Command;
 
 use super::{Tool, ToolDefinition};
 use crate::error::ToolError;
+use crate::workspace::{SharedBoundary, WorkspaceBoundary};
 
 /// bash 工具。
-pub struct BashTool;
+///
+/// 在工作区主根里启动，并且跑在自己的进程组中：超时按组收尾（SEC-05）。
+pub struct BashTool {
+    boundary: SharedBoundary,
+}
+
+impl BashTool {
+    /// 用显式边界构造（测试与自定义工作区用）。
+    pub fn new(boundary: SharedBoundary) -> Self {
+        Self { boundary }
+    }
+}
+
+impl Default for BashTool {
+    fn default() -> Self {
+        Self::new(std::sync::Arc::new(WorkspaceBoundary::from_env()))
+    }
+}
 
 /// 默认超时秒数。
 ///
@@ -79,14 +97,19 @@ impl Tool for BashTool {
 
         let timeout_secs = resolve_timeout_secs(&args);
 
-        let mut child = Command::new("bash")
+        let mut builder = Command::new("bash");
+        builder
             .arg("-c")
             .arg(command)
+            .current_dir(self.boundary.primary_root())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(ToolError::Io)?;
+            .kill_on_drop(true);
+        // 新进程组：超时那一刻 bash 派生出去的 shell / 编译器 / 测试进程一起收，
+        // 否则它们会在任务「已超时」之后继续写工作区。
+        super::super::exec::contain(&mut builder);
+        let mut child = builder.spawn().map_err(ToolError::Io)?;
+        let child_pid = child.id();
         let stdout = child
             .stdout
             .take()
@@ -96,9 +119,21 @@ impl Tool for BashTool {
             .take()
             .ok_or_else(|| ToolError::Other("stderr pipe unavailable".into()))?;
         let fut = async { tokio::join!(child.wait(), drain_capped(stdout), drain_capped(stderr)) };
-        let (status, stdout, stderr) = tokio::time::timeout(Duration::from_secs(timeout_secs), fut)
-            .await
-            .map_err(|_| ToolError::Other(format!("命令执行超时（{} 秒）", timeout_secs)))?;
+        let (status, stdout, stderr) =
+            match tokio::time::timeout(Duration::from_secs(timeout_secs), fut).await {
+                Ok(outcome) => outcome,
+                Err(_) => {
+                    // 先收整组再报错：只丢下 `child` 让 kill_on_drop 杀组长时，
+                    // 孙进程会活下来继续动工作区。
+                    if let Some(pid) = child_pid {
+                        super::super::exec::kill_group(pid);
+                    }
+                    return Err(ToolError::Other(format!(
+                        "命令执行超时（{} 秒）",
+                        timeout_secs
+                    )));
+                }
+            };
         let status = status.map_err(ToolError::Io)?;
         let (stdout, stdout_cut) = stdout.map_err(ToolError::Io)?;
         let (stderr, stderr_cut) = stderr.map_err(ToolError::Io)?;
@@ -142,7 +177,7 @@ mod tests {
     #[tokio::test]
     #[cfg(unix)]
     async fn unsuccessful_command_is_an_error_with_diagnostics() {
-        let result = BashTool
+        let result = BashTool::default()
             .execute(json!({"command":"printf failure >&2; exit 7"}))
             .await;
         let err = result.unwrap_err().to_string();
@@ -223,5 +258,74 @@ mod tests {
         let (captured, truncated) = drain_capped(std::io::Cursor::new(input)).await.unwrap();
         assert_eq!(captured.len(), MAX_CAPTURE_BYTES);
         assert!(truncated);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod workspace_tests {
+    use super::*;
+    use crate::workspace::WorkspaceBoundary;
+    use serde_json::json;
+    use std::sync::Arc;
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "yq-bash-{}-{}-{name}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::canonicalize(&dir).unwrap()
+    }
+
+    fn tool_for(root: &std::path::Path) -> BashTool {
+        BashTool::new(Arc::new(WorkspaceBoundary::with_roots(vec![
+            root.to_path_buf(),
+        ])))
+    }
+
+    fn alive(pid: u32) -> bool {
+        // SAFETY: 信号 0 只做存在性检查，不投递任何信号。
+        unsafe { libc::kill(pid as i32, 0) == 0 }
+    }
+
+    /// 命令在工作区主根里跑，而不是进程自己的 cwd。
+    #[tokio::test]
+    async fn command_runs_inside_the_workspace_root() {
+        let root = scratch("cwd");
+        let out = tool_for(&root)
+            .execute(json!({"command": "pwd"}))
+            .await
+            .unwrap();
+        assert!(out.contains(&root.display().to_string()), "实际输出：{out}");
+    }
+
+    /// 回归：超时之后 bash 派生出去的孙进程不能留下。
+    #[tokio::test]
+    async fn timeout_kills_the_whole_process_group() {
+        let root = scratch("timeout");
+        let err = tool_for(&root)
+            .execute(json!({
+                "command": "sleep 30 & echo $! > grandchild.pid; wait",
+                "timeout_secs": 1
+            }))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("超时"), "实际错误：{err}");
+
+        let pid_text = std::fs::read_to_string(root.join("grandchild.pid")).unwrap();
+        let grandchild: u32 = pid_text.trim().parse().unwrap();
+        let mut gone = false;
+        for _ in 0..50 {
+            if !alive(grandchild) {
+                gone = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(gone, "孙进程 {grandchild} 在超时后仍在运行");
     }
 }

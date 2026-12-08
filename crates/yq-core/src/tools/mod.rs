@@ -128,7 +128,7 @@ impl ToolRegistry {
             Box::new(read::ReadTool::new(Arc::clone(&boundary))),
             Box::new(write::WriteTool::new(Arc::clone(&boundary))),
             Box::new(edit::EditTool::new(Arc::clone(&boundary))),
-            Box::new(bash::BashTool),
+            Box::new(bash::BashTool::new(Arc::clone(&boundary))),
             match delegator {
                 Some(f) => Box::new(delegate::DelegateTool::with_delegator(f)),
                 None => Box::new(delegate::DelegateTool::new()),

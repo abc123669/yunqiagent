@@ -22,3 +22,7 @@ yq-master   = { workspace = true }
 yq-distributed = { workspace = true }
 uuid        = { workspace = true }
 sha2        = "0.10"
+
+# 超时时按进程组收尾（见 src/exec.rs）。
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
