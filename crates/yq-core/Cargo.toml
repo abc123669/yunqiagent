@@ -14,7 +14,6 @@ serde_json  = { workspace = true }
 toml        = { workspace = true }
 chrono      = { workspace = true }
 thiserror   = { workspace = true }
-anyhow      = { workspace = true }
 tracing     = { workspace = true }
 async-trait = "0.1"
 yq-memory   = { workspace = true }

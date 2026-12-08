@@ -33,7 +33,6 @@ futures-util = "0.3"
 
 # path 依赖：复用连接池与 LLM 客户端；**不依赖 yq-hub**——委派出口用泛型回调
 # （SubmitFn 函数指针注入）保持解耦，见 lib.rs。
-yq-db       = { path = "../yq-db" }
 yq-llm      = { path = "../yq-llm" }
 
 yq-memory      = { workspace = true }
@@ -41,3 +40,5 @@ yq-distributed = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true }
+# 真库用例（cognition.rs / lib.rs 里 #[ignore] + YQ_TEST_DATABASE_URL）只在测试构建里用。
+yq-db = { path = "../yq-db" }

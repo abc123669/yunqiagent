@@ -14,8 +14,11 @@ serde     = { workspace = true }
 chrono    = { workspace = true }
 thiserror = { workspace = true }
 tracing   = { workspace = true }
-yq-db     = { workspace = true }
 serde_json = { workspace = true }
 uuid       = { workspace = true }
 url        = { workspace = true }
 reqwest    = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots"] }
+
+[dev-dependencies]
+# embedding.rs 的真库用例（#[ignore] + YQ_TEST_DATABASE_URL）只在测试构建里用。
+yq-db = { workspace = true }
