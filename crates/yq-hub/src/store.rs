@@ -10,7 +10,7 @@
 //! 聚合列（MAX/COUNT/CAST 等）作为结果集返回；seq 游标推进靠
 //! `ORDER BY seq DESC LIMIT 1` 取回普通列，或直接由应用侧计数。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 
 use async_trait::async_trait;
@@ -209,6 +209,45 @@ pub struct NewExecution {
     pub state: String,
 }
 
+/// 自动路由的容量规格：每个可派发执行器的并发上限。
+///
+/// 由调用方从 `hub_executors` 快照 + [`crate::routing::RoutePolicy`] 构建，
+/// 交给 [`HubStore::claim_unstarted_queued_within_capacity`] 在**同一个事务**
+/// 里重新统计活跃执行数再决定是否领取——消除「读容量快照 → 领取」之间两个
+/// Hub 都能看到同一个空位的竞态（[`CapacityLimits::free`] 是纯函数，便于单测）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CapacityLimits {
+    /// `(执行器名, 并发上限)`。空 = 没有可核验的容量口径，不设闸门。
+    pub executors: Vec<(String, usize)>,
+}
+
+impl CapacityLimits {
+    /// 自动路由还能领几个任务；`None` = 没有可核验口径（不设闸门）。
+    ///
+    /// 统计口径与旧 `manager::auto_capacity` 一致：活跃行按执行器归位；已领取
+    /// 但尚未路由回填的 `auto` 行计入 `unassigned`，从总空闲里扣掉——它们
+    /// 最终会占住某个执行器的位，提前扣减才不会让两个 Hub 同时超领。
+    pub fn free<'a>(&self, active_executors: impl IntoIterator<Item = &'a str>) -> Option<usize> {
+        if self.executors.is_empty() {
+            return None;
+        }
+        let mut used: HashMap<&str, usize> = HashMap::new();
+        let mut unassigned = 0usize;
+        for executor in active_executors {
+            if crate::routing::is_auto_selection(executor) {
+                unassigned += 1;
+            } else {
+                *used.entry(executor).or_default() += 1;
+            }
+        }
+        let mut free = 0usize;
+        for (name, limit) in &self.executors {
+            free += limit.saturating_sub(used.get(name.as_str()).copied().unwrap_or(0));
+        }
+        Some(free.saturating_sub(unassigned))
+    }
+}
+
 /// 表读写抽象：生产 = PgStore，测试 = InMemoryStore。
 #[async_trait]
 pub trait HubStore: Send + Sync {
@@ -270,6 +309,22 @@ pub trait HubStore: Send + Sync {
         &self,
         task_id: Uuid,
         execution_id: Uuid,
+    ) -> Result<Option<Uuid>, StoreError>;
+    /// 容量感知的领取：在**一个事务**里重新统计活跃执行数，只有自动路由仍有
+    /// 空闲并发位时才插入 `starting` 行（并返回 `Some(execution_id)`）。
+    ///
+    /// 与 [`Self::claim_unstarted_queued`] 的区别只在多了一道容量闸门，且这道
+    /// 闸门与领取同属一个事务：两个 Hub 不会各自读到「还有一个空位」再一起
+    /// 领取（旧实现先 `auto_capacity` 读快照、后领取，中间隔着两次库往返）。
+    ///
+    /// `limits.executors` 为空 = 没有可核验口径，等价于不设闸门、照常领取
+    /// （由路由如实报 `no_executor`）。返回 `None` 表示这一刻没有空位，或任务
+    /// 已不在队列——两种都让任务原地等待，**绝不写终态**。
+    async fn claim_unstarted_queued_within_capacity(
+        &self,
+        task_id: Uuid,
+        execution_id: Uuid,
+        limits: &CapacityLimits,
     ) -> Result<Option<Uuid>, StoreError>;
     /// Routing fills the real executor after a claim that stored `auto`.
     async fn set_execution_executor(&self, id: Uuid, executor: &str) -> Result<(), StoreError>;
@@ -574,39 +629,48 @@ impl HubStore for PgStore {
         // Lock the task row so two consumers cannot both observe "no
         // execution" and both insert. Dropping the transaction rolls back.
         let mut tx = self.pool.begin().await?;
-        let status: Option<String> =
-            sqlx::query_scalar("SELECT status FROM hub_tasks WHERE id = $1 FOR UPDATE")
-                .bind(task_id)
-                .fetch_optional(&mut *tx)
-                .await?;
-        if status.as_deref() != Some(TaskStatus::Queued.as_str()) {
-            return Ok(None);
-        }
-        let existing: Option<Uuid> =
-            sqlx::query_scalar("SELECT id FROM hub_executions WHERE task_id = $1 LIMIT 1")
-                .bind(task_id)
-                .fetch_optional(&mut *tx)
-                .await?;
-        if existing.is_some() {
-            return Ok(None);
-        }
-        let executor: String = sqlx::query_scalar("SELECT executor FROM hub_tasks WHERE id = $1")
-            .bind(task_id)
-            .fetch_one(&mut *tx)
-            .await?;
-        sqlx::query(
-            r#"
-            INSERT INTO hub_executions (id, task_id, executor, state)
-            VALUES ($1, $2, $3, 'starting')
-            "#,
-        )
-        .bind(execution_id)
-        .bind(task_id)
-        .bind(&executor)
-        .execute(&mut *tx)
-        .await?;
+        let claimed = claim_unstarted_in_tx(&mut tx, task_id, execution_id).await?;
         tx.commit().await?;
-        Ok(Some(execution_id))
+        Ok(claimed)
+    }
+
+    async fn claim_unstarted_queued_within_capacity(
+        &self,
+        task_id: Uuid,
+        execution_id: Uuid,
+        limits: &CapacityLimits,
+    ) -> Result<Option<Uuid>, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        // 固定键的事务级 advisory 锁：把「数活跃执行 → 插入 starting 行」
+        // 串行化。锁随事务提交/回滚释放，不遗留给连接池里的下一条语句；
+        // 所有领取者都先拿这把锁再碰任务行，不会与自身形成环。
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(HUB_CAPACITY_ADVISORY_KEY)
+            .execute(&mut *tx)
+            .await?;
+        if let Some(free) = limits.free(
+            sqlx::query_scalar::<_, String>(
+                "SELECT executor FROM hub_executions WHERE state = ANY($1)",
+            )
+            .bind(
+                crate::manager::states::ROUTING_ACTIVE
+                    .iter()
+                    .map(|state| state.to_string())
+                    .collect::<Vec<String>>(),
+            )
+            .fetch_all(&mut *tx)
+            .await?
+            .iter()
+            .map(String::as_str),
+        ) {
+            if free == 0 {
+                // 满载：不领取、不写终态，任务原地等待。事务回滚释放 advisory 锁。
+                return Ok(None);
+            }
+        }
+        let claimed = claim_unstarted_in_tx(&mut tx, task_id, execution_id).await?;
+        tx.commit().await?;
+        Ok(claimed)
     }
 
     async fn set_execution_executor(&self, id: Uuid, executor: &str) -> Result<(), StoreError> {
@@ -926,6 +990,54 @@ impl ExecutorRecord {
     }
 }
 
+/// 容量闸门的固定 advisory 锁键（`yqhubcap` 的 ASCII）。所有
+/// [`PgStore::claim_unstarted_queued_within_capacity`] 调用共用它，把
+/// 「数活跃执行 → 插入 starting 行」串行化。
+const HUB_CAPACITY_ADVISORY_KEY: i64 = 0x7971_6875_6263_6170;
+
+/// 领取的核心 SQL：锁任务行 → 确认 `queued` 且没有执行行 → 插入 `starting`
+/// 行。调用方负责事务边界；返回 `None` = 任务已被别处领走 / 已离开队列。
+async fn claim_unstarted_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    task_id: Uuid,
+    execution_id: Uuid,
+) -> Result<Option<Uuid>, StoreError> {
+    // Lock the task row so two consumers cannot both observe "no execution"
+    // and both insert. Dropping the transaction rolls back.
+    let status: Option<String> =
+        sqlx::query_scalar("SELECT status FROM hub_tasks WHERE id = $1 FOR UPDATE")
+            .bind(task_id)
+            .fetch_optional(&mut **tx)
+            .await?;
+    if status.as_deref() != Some(TaskStatus::Queued.as_str()) {
+        return Ok(None);
+    }
+    let existing: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM hub_executions WHERE task_id = $1 LIMIT 1")
+            .bind(task_id)
+            .fetch_optional(&mut **tx)
+            .await?;
+    if existing.is_some() {
+        return Ok(None);
+    }
+    let executor: String = sqlx::query_scalar("SELECT executor FROM hub_tasks WHERE id = $1")
+        .bind(task_id)
+        .fetch_one(&mut **tx)
+        .await?;
+    sqlx::query(
+        r#"
+        INSERT INTO hub_executions (id, task_id, executor, state)
+        VALUES ($1, $2, $3, 'starting')
+        "#,
+    )
+    .bind(execution_id)
+    .bind(task_id)
+    .bind(&executor)
+    .execute(&mut **tx)
+    .await?;
+    Ok(Some(execution_id))
+}
+
 // ═══════════════════════════════════════════════════════════════
 // 内存实现（逻辑层单测用；语义与 PgStore 逐条对齐）
 // ═══════════════════════════════════════════════════════════════
@@ -1156,6 +1268,54 @@ impl HubStore for InMemoryStore {
         execution_id: Uuid,
     ) -> Result<Option<Uuid>, StoreError> {
         let mut state = self.state.lock().expect("store lock");
+        let Some(task) = state.tasks.get(&task_id) else {
+            return Ok(None);
+        };
+        if task.status != TaskStatus::Queued {
+            return Ok(None);
+        }
+        if state.executions.values().any(|row| row.task_id == task_id) {
+            return Ok(None);
+        }
+        let executor = task.executor.clone();
+        state.executions.insert(
+            execution_id,
+            ExecutionRow {
+                id: execution_id,
+                task_id,
+                executor,
+                pid: None,
+                state: "starting".into(),
+                external_session_id: None,
+                started_at: Utc::now(),
+                last_output_at: None,
+                exit_code: None,
+                note: None,
+            },
+        );
+        Ok(Some(execution_id))
+    }
+
+    async fn claim_unstarted_queued_within_capacity(
+        &self,
+        task_id: Uuid,
+        execution_id: Uuid,
+        limits: &CapacityLimits,
+    ) -> Result<Option<Uuid>, StoreError> {
+        // 单把锁同时覆盖「数活跃执行」和「插入 starting 行」，语义与 PG 侧的
+        // 事务 + advisory 锁一致：中途没有 await 点，两个并发领取者不会各自
+        // 读到同一个空位。
+        let mut state = self.state.lock().expect("store lock");
+        let active = state.executions.values().filter(|row| {
+            crate::manager::states::ROUTING_ACTIVE
+                .iter()
+                .any(|state| row.state == *state)
+        });
+        if let Some(free) = limits.free(active.map(|row| row.executor.as_str())) {
+            if free == 0 {
+                return Ok(None);
+            }
+        }
         let Some(task) = state.tasks.get(&task_id) else {
             return Ok(None);
         };
@@ -1480,6 +1640,138 @@ mod tests {
             "\"queued\""
         );
         assert_eq!(TaskStatus::parse("zombie"), None);
+    }
+
+    // 容量口径：活跃行按执行器归位；已领取但未路由的 auto 行从总空闲里扣掉。
+    #[test]
+    fn capacity_limits_free_counts_limits_and_unassigned_auto() {
+        let limits = CapacityLimits {
+            executors: vec![("codex-cli".into(), 1), ("opencode".into(), 2)],
+        };
+        // 空活跃 → 上限之和。
+        assert_eq!(limits.free(std::iter::empty()), Some(3));
+        // 一个 codex 在跑 → codex 位满，opencode 仍有 2 位。
+        assert_eq!(limits.free(["codex-cli"]), Some(2));
+        // 一条已领取未路由的 auto 行：占用一个「未来会落到某执行器」的位。
+        assert_eq!(limits.free(["codex-cli", "auto"]), Some(1));
+        // 全部占满。
+        assert_eq!(
+            limits.free(["codex-cli", "opencode", "opencode", "自动选择"]),
+            Some(0)
+        );
+        // 空规格 = 没有可核验口径，不设闸门。
+        assert_eq!(CapacityLimits::default().free(["codex-cli"]), None);
+    }
+
+    #[tokio::test]
+    async fn claim_within_capacity_returns_none_when_full_and_claims_after_slot_frees() {
+        let store = InMemoryStore::new();
+        let limits = CapacityLimits {
+            executors: vec![("codex-cli".into(), 1)],
+        };
+        // 占住唯一的 cli 并发位。
+        let occupant = new_task(Some("occupant"));
+        let occupant_id = match store.insert_task(&occupant).await.unwrap() {
+            SubmitResult::Created(id) => id,
+            _ => unreachable!(),
+        };
+        let occupant_execution = Uuid::new_v4();
+        store
+            .insert_execution(&NewExecution {
+                id: occupant_execution,
+                task_id: occupant_id,
+                executor: "codex-cli".into(),
+                state: "running".into(),
+            })
+            .await
+            .unwrap();
+
+        // 一条 auto 任务：满载时领不到，且没有被写执行行。
+        let auto = new_task(Some("auto"));
+        let auto_id = match store.insert_task(&auto).await.unwrap() {
+            SubmitResult::Created(id) => id,
+            _ => unreachable!(),
+        };
+        let auto_execution = Uuid::new_v4();
+        assert_eq!(
+            store
+                .claim_unstarted_queued_within_capacity(auto_id, auto_execution, &limits)
+                .await
+                .unwrap(),
+            None
+        );
+        assert!(
+            store
+                .list_executions_in_states(&["starting", "running"])
+                .await
+                .unwrap()
+                .iter()
+                .all(|row| row.task_id != auto_id),
+            "满载时不能写入执行行"
+        );
+        assert_eq!(
+            store.task_status(auto_id).await.unwrap(),
+            Some(TaskStatus::Queued)
+        );
+
+        // 释放并发位后同一条任务可以领取。
+        store
+            .update_execution(
+                occupant_execution,
+                "succeeded",
+                None,
+                None,
+                Some(0),
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+        let claimed = store
+            .claim_unstarted_queued_within_capacity(auto_id, auto_execution, &limits)
+            .await
+            .unwrap();
+        assert_eq!(claimed, Some(auto_execution));
+        // 并发领取：同一条任务第二次只能拿到 None（已有执行行）。
+        assert_eq!(
+            store
+                .claim_unstarted_queued_within_capacity(auto_id, Uuid::new_v4(), &limits)
+                .await
+                .unwrap(),
+            None
+        );
+    }
+
+    // 并发领取：两个调用者同时抢同一个空位，只能有一个成功——容量判断与
+    // 领取在同一个临界区里（PG 侧是同一事务 + advisory 锁），不存在「各自
+    // 读到还有一个空位」的窗口。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_capacity_claims_never_exceed_one_slot() {
+        for round in 0..20 {
+            let store = InMemoryStore::new();
+            let limits = CapacityLimits {
+                executors: vec![("codex-cli".into(), 1)],
+            };
+            let first = new_task(Some(&format!("round-{round}-a")));
+            let first_id = match store.insert_task(&first).await.unwrap() {
+                SubmitResult::Created(id) => id,
+                _ => unreachable!(),
+            };
+            let second = new_task(Some(&format!("round-{round}-b")));
+            let second_id = match store.insert_task(&second).await.unwrap() {
+                SubmitResult::Created(id) => id,
+                _ => unreachable!(),
+            };
+            let (a, b) = tokio::join!(
+                store.claim_unstarted_queued_within_capacity(first_id, Uuid::new_v4(), &limits),
+                store.claim_unstarted_queued_within_capacity(second_id, Uuid::new_v4(), &limits),
+            );
+            let wins = [a.unwrap(), b.unwrap()]
+                .iter()
+                .filter(|claimed| claimed.is_some())
+                .count();
+            assert_eq!(wins, 1, "第 {round} 轮：一个并发位只能被领取一次");
+        }
     }
 
     // 真实库路径需要一次性可丢弃的 PostgreSQL；与 yq-master 现有做法对齐

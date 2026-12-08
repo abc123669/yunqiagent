@@ -35,7 +35,8 @@ use crate::adapters::dsh::DshHeadlessAdapter;
 use crate::adapters::opencode::OpenCodeAdapter;
 use crate::routing::{NoopClassifier, RouteClassifier, RoutePolicy};
 use crate::store::{
-    EventRow, ExecutionRow, HubStore, NewTask, PgStore, StoreError, SubmitResult, TaskStatus,
+    CapacityLimits, EventRow, ExecutionRow, HubStore, NewTask, PgStore, StoreError, SubmitResult,
+    TaskStatus,
 };
 
 /// `hub_executions.state` 的字面量集合（TEXT 列不加 CHECK，见 008 注释）。
@@ -635,15 +636,16 @@ impl HubRuntime {
     /// 进程内提交路径的领取：auto 任务在并发位全满时**留在队列里等**，
     /// 而不是先领取再被路由判成 `no_executor` 永久失败。
     ///
-    /// `poll_unstarted_queued` 早就按领取前的容量快照设了闸门；`spawn_task`
-    /// 走的这条协程没有，满载提交时路由的硬过滤会看到「并发已满」，把本该
-    /// 等一个空位的任务落成终态。这里复用同一份快照口径：只有 `Some(0)`
-    /// （有可派发执行器但这一刻全满）才等；`None`（注册表为空或没有专用
-    /// 适配器）不拦——那不是容量问题，交给路由如实报 `no_executor`。
+    /// 容量判断与领取在 store 的**同一个事务**里完成
+    /// （[`HubStore::claim_unstarted_queued_within_capacity`]）：旧实现先读
+    /// 一份容量快照、再单独领取，两次库往返之间两个 Hub 会各自看到同一个
+    /// 空位后一起超领。现在满载时 `claim_*` 返回 `None`，任务留在 `queued`、
+    /// 没有执行行、也不占并发位；被取消或被别的消费者领走时 `get_task` 也会
+    /// 返回 `None`，循环自然退出。
     ///
-    /// 等待期间任务仍是 `queued`、没有执行行，也不占任何并发位；被取消或
-    /// 被别的消费者领走时 `get_task` / `claim_unstarted_queued` 会返回
-    /// `None`，循环自然退出。
+    /// `limits.executors` 为空（注册表为空或没有专用适配器）时
+    /// [`CapacityLimits::free`] 返回 `None`，不设闸门——那不是容量问题，
+    /// 交给路由如实报 `no_executor`。
     async fn claim_when_auto_capacity(&self, task_id: Uuid) -> Result<Option<Uuid>, StoreError> {
         loop {
             let Some(task) = self.store.get_task(task_id).await? else {
@@ -652,17 +654,27 @@ impl HubRuntime {
             if task.status != TaskStatus::Queued {
                 return Ok(None);
             }
-            if crate::routing::is_auto_selection(&task.executor)
-                && self.auto_capacity().await? == Some(0)
-            {
+            let auto = crate::routing::is_auto_selection(&task.executor);
+            let execution_id = Uuid::new_v4();
+            let claimed = if auto {
+                let limits = self.capacity_limits().await?;
+                self.store
+                    .claim_unstarted_queued_within_capacity(task_id, execution_id, &limits)
+                    .await?
+            } else {
+                self.store
+                    .claim_unstarted_queued(task_id, execution_id)
+                    .await?
+            };
+            if claimed.is_some() {
+                return Ok(claimed);
+            }
+            if auto {
+                // 满载（或刚被别处领走）：下一轮再看。
                 tokio::time::sleep(QUEUED_CONSUMER_POLL).await;
                 continue;
             }
-            let execution_id = Uuid::new_v4();
-            return self
-                .store
-                .claim_unstarted_queued(task_id, execution_id)
-                .await;
+            return Ok(None);
         }
     }
 
@@ -676,12 +688,21 @@ impl HubRuntime {
     }
 
     async fn drive_unstarted_task(&self, task_id: Uuid) -> Result<bool, StoreError> {
+        let Some(task) = self.store.get_task(task_id).await? else {
+            return Ok(false);
+        };
         let execution_id = Uuid::new_v4();
-        match self
-            .store
-            .claim_unstarted_queued(task_id, execution_id)
-            .await?
-        {
+        let claimed = if crate::routing::is_auto_selection(&task.executor) {
+            let limits = self.capacity_limits().await?;
+            self.store
+                .claim_unstarted_queued_within_capacity(task_id, execution_id, &limits)
+                .await?
+        } else {
+            self.store
+                .claim_unstarted_queued(task_id, execution_id)
+                .await?
+        };
+        match claimed {
             Some(execution_row_id) => {
                 self.launch_supervise(task_id, execution_row_id);
                 Ok(true)
@@ -695,16 +716,10 @@ impl HubRuntime {
         if queued.is_empty() {
             return Ok(Vec::new());
         }
-        // 自动选择的任务只在有空闲并发位时领取。满载时留在队列里等下一轮，
-        // 而不是先领取再被路由判成 `no_executor` 永久失败：排队语义的全部
-        // 价值就在于等一个空位，而不是把瞬时的满载变成终态失败。
-        //
-        // 显式指定执行器的任务不受这道闸门约束（路由本来就跳过并发策略，
-        // 尊重用户的显式选择），照旧无条件领取。
-        // 先领取显式指定执行器的任务。它们不受并发闸门约束，但领取会写入
-        // starting 行；若和 auto 任务同一轮交错领取，auto 的路由可能看到
-        // 这个 starting 行占满并发，从而把本该排队等待的 auto 任务判成
-        // no_executor 永久失败。先落显式领取，再按领取后的容量决定 auto。
+        // 显式指定执行器的任务不受并发闸门约束（路由本来就跳过并发策略，
+        // 尊重用户的显式选择），先落它们的领取：它们写入的 starting 行会被
+        // 随后 auto 的容量统计看到，从而不会把本该排队等待的 auto 任务判成
+        // no_executor 永久失败。
         let mut claimed = Vec::new();
         for task in &queued {
             if crate::routing::is_auto_selection(&task.executor) {
@@ -714,63 +729,43 @@ impl HubRuntime {
                 claimed.push(task.id);
             }
         }
-        let mut free_auto = self.auto_capacity().await?;
+        // auto 任务：每条都走「容量检查 + 领取」的原子事务。满载时返回
+        // `None`，任务留在队列里等下一轮——不再用领取前算好的快照依次扣减
+        // （那正是两个 Hub 各自看到同一个空位、一起超领的来源）。
+        let limits = self.capacity_limits().await?;
         for task in &queued {
             if !crate::routing::is_auto_selection(&task.executor) {
                 continue;
             }
-            if free_auto == Some(0) {
-                continue;
-            }
-            if self.drive_unstarted_task(task.id).await? {
+            let execution_id = Uuid::new_v4();
+            if self
+                .store
+                .claim_unstarted_queued_within_capacity(task.id, execution_id, &limits)
+                .await?
+                .is_some()
+            {
+                self.launch_supervise(task.id, execution_id);
                 claimed.push(task.id);
-                if let Some(slots) = free_auto.as_mut() {
-                    *slots = slots.saturating_sub(1);
-                }
             }
         }
         Ok(claimed)
     }
 
-    /// 自动路由还能用几个并发位（各可派发执行器「上限 − 活跃」之和）。
+    /// 自动路由的容量规格：可派发执行器（`enabled` 且在路由白名单内）及其
+    /// 并发上限（`hub_executors` 没有并发列，取 [`RoutePolicy`] 的策略常量）。
     ///
-    /// `None` = 没有可核验的容量口径（注册表为空，或表里没有可派发的执行器）。
-    /// 此时不设闸门，任务照原路被领取并如实失败——项目纪律是「绝不静默排队」，
-    /// 把「根本没有执行器」伪装成排队会让任务永远不动。
-    ///
-    /// 已知残余：并发位是领取前的快照，两个 auto 任务若在同一轮里被不同的
-    /// 候选吸引到同一个执行器，仍可能撞上后者的上限（路由与领取之间没有
-    /// 预留）。本方法消除的是「整队一起撞墙」的常见形态。
-    async fn auto_capacity(&self) -> Result<Option<usize>, StoreError> {
+    /// 空列表 = 没有可核验口径，[`CapacityLimits::free`] 返回 `None`，领取
+    /// 不设闸门——项目纪律是「绝不静默排队」，把「根本没有执行器」伪装成
+    /// 排队会让任务永远不动。
+    async fn capacity_limits(&self) -> Result<CapacityLimits, StoreError> {
         let executors = self.store.list_executors().await?;
-        let usable: Vec<&crate::store::ExecutorRow> = executors
-            .iter()
-            .filter(|row| row.enabled && self.policy.is_supported(&row.name))
-            .collect();
-        if usable.is_empty() {
-            return Ok(None);
-        }
-        let active = self
-            .store
-            .list_executions_in_states(states::ROUTING_ACTIVE)
-            .await?;
-        let mut used: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
-        let mut unassigned_auto = 0usize;
-        for execution in &active {
-            if crate::routing::is_auto_selection(&execution.executor) {
-                // 领取时执行行还写着 auto，路由回填真实执行器之前，
-                // 这一位已经被占住，但不能记到某个具体执行器名下。
-                unassigned_auto += 1;
-            } else {
-                *used.entry(execution.executor.as_str()).or_default() += 1;
-            }
-        }
-        let mut free = 0usize;
-        for row in usable {
-            let limit = self.policy.concurrency_for(&row.kind);
-            free += limit.saturating_sub(used.get(row.name.as_str()).copied().unwrap_or(0));
-        }
-        Ok(Some(free.saturating_sub(unassigned_auto)))
+        Ok(CapacityLimits {
+            executors: executors
+                .iter()
+                .filter(|row| row.enabled && self.policy.is_supported(&row.name))
+                .map(|row| (row.name.clone(), self.policy.concurrency_for(&row.kind)))
+                .collect(),
+        })
     }
 
     async fn supervise(&self, task_id: Uuid, execution_row_id: Uuid) -> Result<(), StoreError> {
