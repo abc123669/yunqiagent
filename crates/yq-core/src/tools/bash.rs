@@ -7,11 +7,21 @@ use async_trait::async_trait;
 use serde_json::Value;
 use tokio::process::Command;
 
-use super::{Tool, ToolDefinition};
+use super::{Tool, ToolDefinition, WorkspaceBoundary};
 use crate::error::ToolError;
 
-/// bash 工具。
-pub struct BashTool;
+/// bash 工具。`boundary == None` 时继承进程当前目录（交互操作员默认）。
+/// 有边界时子进程的 cwd 钉在工作区根；命令文本本身仍不是沙箱。
+#[derive(Debug, Clone, Default)]
+pub struct BashTool {
+    boundary: Option<WorkspaceBoundary>,
+}
+
+impl BashTool {
+    pub fn with_boundary(boundary: Option<WorkspaceBoundary>) -> Self {
+        Self { boundary }
+    }
+}
 
 /// 默认超时秒数。
 ///
@@ -79,14 +89,24 @@ impl Tool for BashTool {
 
         let timeout_secs = resolve_timeout_secs(&args);
 
-        let mut child = Command::new("bash")
+        let mut command_builder = Command::new("bash");
+        command_builder
             .arg("-c")
             .arg(command)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(ToolError::Io)?;
+            .kill_on_drop(true);
+        if let Some(boundary) = &self.boundary {
+            let root = boundary.root();
+            if !root.is_dir() {
+                return Err(ToolError::PathOutOfBounds(format!(
+                    "工作区不可用: {}",
+                    root.display()
+                )));
+            }
+            command_builder.current_dir(root);
+        }
+        let mut child = command_builder.spawn().map_err(ToolError::Io)?;
         let stdout = child
             .stdout
             .take()
@@ -142,7 +162,7 @@ mod tests {
     #[tokio::test]
     #[cfg(unix)]
     async fn unsuccessful_command_is_an_error_with_diagnostics() {
-        let result = BashTool
+        let result = BashTool::default()
             .execute(json!({"command":"printf failure >&2; exit 7"}))
             .await;
         let err = result.unwrap_err().to_string();

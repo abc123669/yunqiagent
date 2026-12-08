@@ -4,7 +4,7 @@
 use std::{
     collections::HashMap,
     io::Write,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
 };
@@ -302,20 +302,13 @@ async fn run_verification(
         .context("verification workdir does not exist")?;
     let mut present_files = Vec::new();
     for relative in &spec.required_files {
-        let relative = Path::new(relative);
-        if relative.is_absolute()
-            || relative.components().any(|component| {
-                matches!(
-                    component,
-                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
-                )
-            })
-        {
+        let relative_path = Path::new(relative);
+        if relative_path.is_absolute() {
             continue;
         }
-        if let Ok(path) = root.join(relative).canonicalize() {
-            if path.starts_with(&root) && path.is_file() {
-                present_files.push(relative.to_string_lossy().into_owned());
+        if let Ok(path) = yq_distributed::confine_path(&root, relative_path) {
+            if path.is_file() {
+                present_files.push(relative.clone());
             }
         }
     }
@@ -1475,12 +1468,13 @@ async fn create_isolated_worktree(
         bail!("git could not create an isolated worktree")
     }
     let root = worktree.canonicalize()?;
-    let cwd = worktree.join(relative_dir);
-    tokio::fs::create_dir_all(&cwd).await?;
-    let cwd = cwd.canonicalize()?;
-    if !cwd.starts_with(&root) {
-        bail!("resolved workdir escaped its isolated worktree")
+    let cwd = yq_distributed::confine_path(&root, &relative_dir)
+        .with_context(|| "resolved workdir escaped its isolated worktree")?;
+    if cwd != root {
+        tokio::fs::create_dir_all(&cwd).await?;
     }
+    let cwd = yq_distributed::confine_path(&root, &relative_dir)
+        .with_context(|| "resolved workdir escaped its isolated worktree")?;
     Ok((cwd, workspace_id.to_string()))
 }
 
@@ -1704,24 +1698,25 @@ async fn append_event(spool: &SharedSpool, event: TaskEvent) -> Result<()> {
 }
 
 fn resolve_workspace(path: &Path, relative: &str) -> Result<(PathBuf, PathBuf)> {
-    let root = path
-        .canonicalize()
-        .context("configured workspace does not exist")?;
-    if !root.is_dir() {
-        bail!("configured workspace is not a directory")
-    }
     let rel = Path::new(relative);
-    if rel.is_absolute()
-        || rel.components().any(|c| {
-            matches!(
-                c,
-                Component::ParentDir | Component::RootDir | Component::Prefix(_)
-            )
-        })
-    {
+    if rel.is_absolute() {
         bail!("task workdir must remain relative to its workspace")
     }
-    Ok((root, rel.to_path_buf()))
+    // 根与 confine_path 使用同一套规范化，避免和调用方各自 canonicalize 对不上。
+    let root = yq_distributed::confine_path(path, Path::new("")).with_context(|| {
+        format!(
+            "configured workspace does not exist ({})",
+            path.display()
+        )
+    })?;
+    let confined = yq_distributed::confine_path(&root, rel).with_context(|| {
+        format!("task workdir must remain relative to its workspace ({relative})")
+    })?;
+    let relative_dir = confined
+        .strip_prefix(&root)
+        .with_context(|| "confined workdir lost its workspace prefix")?
+        .to_path_buf();
+    Ok((root, relative_dir))
 }
 
 #[derive(Serialize)]

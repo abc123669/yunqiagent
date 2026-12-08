@@ -829,6 +829,26 @@ impl HubRuntime {
             .await;
             return Ok(());
         };
+        if yq_distributed::unattended_hub_source(&request.source) {
+            match yq_distributed::pin_unattended_workdir(&request.workspace) {
+                Ok(pinned) => {
+                    request.workspace = pinned.to_string_lossy().into_owned();
+                }
+                Err(error) => {
+                    let message = format!("无人值守工作目录被拒绝: {error}");
+                    fail_claimed(
+                        &self.store,
+                        task_id,
+                        execution_row_id,
+                        "workdir_rejected",
+                        message.clone(),
+                        json!({"workspace": request.workspace, "error": message}),
+                    )
+                    .await;
+                    return Ok(());
+                }
+            }
+        }
         let execution_request = request.to_execution_request(task_id);
         run_task(
             Arc::clone(&self.store),
@@ -1537,6 +1557,51 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         panic!("执行协程未收敛到终态");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unattended_life_task_rejects_a_relative_workdir() {
+        let store = Arc::new(InMemoryStore::new());
+        let manager = fake_manager(store.clone(), vec![]);
+        let mut request = submit_request("life roam", ".", "codex-cli");
+        request.source = "life".into();
+        let task_id = manager.spawn_task(request).await.unwrap();
+        let status = wait_terminal(&store, task_id).await;
+        assert_eq!(status, TaskStatus::Failed);
+        let task = store.get_task(task_id).await.unwrap().unwrap();
+        let error = task.error.unwrap_or_default();
+        assert!(
+            error.contains("无人值守工作目录"),
+            "expected workdir rejection, got {error}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unattended_life_task_runs_inside_a_canonical_directory() {
+        let scratch = std::env::temp_dir().join(format!(
+            "yq-hub-boundary-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&scratch).unwrap();
+        let workspace = std::fs::canonicalize(&scratch).unwrap();
+        let store = Arc::new(InMemoryStore::new());
+        let manager = fake_manager(
+            store.clone(),
+            vec![ExecutorEvent::Completed {
+                exit_code: 0,
+                summary: "done".into(),
+            }],
+        );
+        let mut request = submit_request("life inside", &workspace.to_string_lossy(), "codex-cli");
+        request.source = "life".into();
+        let task_id = manager.spawn_task(request).await.unwrap();
+        let status = wait_terminal(&store, task_id).await;
+        let _ = std::fs::remove_dir_all(&scratch);
+        assert_eq!(status, TaskStatus::Succeeded);
     }
 
     // ── 提交即返回 + 状态流转（fake adapter，无网络无进程） ──
