@@ -469,7 +469,10 @@ impl Manager {
         if let Err(error) = adapter.cancel(run.execution_id).await {
             // 保持 Running/active，监督协程继续核对真实状态；明确写事件，
             // 供 UI 与人工恢复区分“取消失败”与“已取消”。
-            tracing::warn!("adapter cancel {task_id} failed: {error}");
+            tracing::warn!(
+                "adapter cancel {task_id} failed: {}",
+                crate::adapters::redact_secrets(&error.to_string())
+            );
             let seq = self.store.last_event_seq(task_id).await? + 1;
             self.store
                 .append_event(
@@ -1154,7 +1157,10 @@ async fn run_task(
             // kills local children and lets adapters with only local cancel
             // semantics make that limitation explicit.
             if let Err(error) = adapter.cancel(execution_id).await {
-                tracing::warn!("hub watchdog cancel {task_id}: {error}");
+                tracing::warn!(
+                    "hub watchdog cancel {task_id}: {}",
+                    crate::adapters::redact_secrets(&error.to_string())
+                );
             }
             durable_seq += 1;
             stage_event(

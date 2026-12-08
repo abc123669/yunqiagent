@@ -32,7 +32,7 @@ fn carries_cancel(read: std::io::Result<usize>, line: &str) -> bool {
 
 pub async fn run() -> Result<()> {
     if let Err(e) = request().await {
-        emit(json!({"type":"error", "message":format!("{e:#}")}));
+        emit(json!({"type":"error", "message": yq_redact::redact_secrets(&format!("{e:#}"))}));
     }
     Ok(())
 }

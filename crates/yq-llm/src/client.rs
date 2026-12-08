@@ -1355,7 +1355,7 @@ impl LlmClient {
                     tracing::warn!(
                         "模型 {} 调用失败（{}），降级到 {}（第 {}/{} 档）",
                         cfg.model,
-                        error,
+                        sanitize_diagnostic_text(&error.to_string()),
                         candidates[next].model,
                         next + 1,
                         total
@@ -1426,7 +1426,7 @@ impl LlmClient {
                     tracing::warn!(
                         "模型 {} 流式调用失败（{}），降级到 {}（第 {}/{} 档）",
                         cfg.model,
-                        error,
+                        sanitize_diagnostic_text(&error.to_string()),
                         candidates[next].model,
                         next + 1,
                         total
@@ -1446,7 +1446,7 @@ impl LlmClient {
                     tracing::warn!(
                         "模型 {} 返回非流式错误响应（{}），降级到 {}（第 {}/{} 档）",
                         cfg.model,
-                        err,
+                        sanitize_diagnostic_text(&err.to_string()),
                         candidates[next].model,
                         next + 1,
                         total
@@ -1577,7 +1577,7 @@ impl LlmClient {
                             "流式读取出错（模型 {}，已发送 {} 个分片）: {}",
                             model,
                             if sent_any { ">0" } else { "0" },
-                            e
+                            sanitize_diagnostic_text(&e.to_string())
                         );
                         stream_error = Some("provider stream transport failed".into());
                         stream_error_class = Some(ProviderFailureClass::NetworkFailure);

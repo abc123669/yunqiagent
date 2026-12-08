@@ -71,7 +71,7 @@ pub async fn connect_with_token(
             let token = token.clone();
             tokio::spawn(async move {
                 if let Err(e) = forward_loop(&url, token, event_tx, action_rx).await {
-                    tracing::error!("正向 WS 连接结束: {}", e);
+                    tracing::error!("正向 WS 连接结束: {}", console_text(&format!("{e:#}")));
                 }
             });
         }
@@ -89,7 +89,7 @@ pub async fn connect_with_token(
                 .with_context(|| format!("无法监听反向 WS 地址: {addr}"))?;
             tokio::spawn(async move {
                 if let Err(e) = reverse_loop(listener, token, event_tx, action_rx).await {
-                    tracing::error!("反向 WS 服务结束: {}", e);
+                    tracing::error!("反向 WS 服务结束: {}", console_text(&format!("{e:#}")));
                 }
             });
         }
@@ -121,7 +121,7 @@ async fn forward_loop(
 
     let mut request = url
         .into_client_request()
-        .with_context(|| format!("构造 WS 请求失败: {}", url))?;
+        .with_context(|| format!("构造 WS 请求失败: {}", console_text(url)))?;
 
     if let Some(token) = bearer_token.as_deref() {
         if !token.trim().is_empty() {
@@ -138,8 +138,8 @@ async fn forward_loop(
 
     let (ws_stream, _) = tokio_tungstenite::connect_async(request)
         .await
-        .with_context(|| format!("无法连接正向 WS: {}", url))?;
-    tracing::info!("正向 WS 已连接: {}", url);
+        .with_context(|| format!("无法连接正向 WS: {}", console_text(url)))?;
+    tracing::info!("正向 WS 已连接: {}", console_text(url));
 
     let (mut write, mut read) = ws_stream.split();
 
@@ -250,6 +250,11 @@ async fn reverse_loop(
     }
 }
 
+/// 控制台与错误链里的连接地址。URL 用户信息在这里抹掉，普通地址原样保留。
+fn console_text(text: &str) -> String {
+    yq_redact::redact_secrets(text)
+}
+
 /// 解析 OneBot 响应文本。
 pub fn parse_response(text: &str) -> Option<ApiResponse> {
     serde_json::from_str(text).ok()
@@ -302,5 +307,17 @@ mod tests {
             client.close(None).await.unwrap();
         }
         server.abort();
+    }
+
+    #[test]
+    fn connection_log_redacts_url_userinfo() {
+        let out = console_text("无法连接正向 WS: https://user:pass@example.com/ws");
+        assert!(!out.contains("user:pass"), "{out}");
+        assert!(out.contains("example.com"), "{out}");
+        assert!(out.contains("[REDACTED]"), "{out}");
+        assert_eq!(
+            console_text("ws://127.0.0.1:8080/onebot"),
+            "ws://127.0.0.1:8080/onebot"
+        );
     }
 }
