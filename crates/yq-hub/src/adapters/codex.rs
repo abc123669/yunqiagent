@@ -312,6 +312,9 @@ impl CodexAdapter {
             // 上层已准备好的目录经 environment_profile 传入）。
             command.env("CODEX_HOME", profile);
         }
+        // 独立进程组：codex 派生的 shell / 编译 / 测试进程都归这一组，
+        // cancel 与超时才能连它们一起收掉（否则取消后仍在写工作区）。
+        crate::adapters::process::contain(&mut command);
         let mut child = command
             .spawn()
             .map_err(|error| ExecutorError::StartFailed {
@@ -549,6 +552,10 @@ async fn kill(children: &Arc<Mutex<HashMap<ExecutionId, Child>>>, execution_id: 
     // remove 保证 wait 回收只发生一次。
     let child = children.lock().await.remove(&execution_id);
     if let Some(mut child) = child {
+        // 先收整组（agent 派生的子孙），再收组长并回收，避免孙进程成为孤儿。
+        if let Some(pid) = child.id() {
+            crate::adapters::process::kill_group(pid);
+        }
         let _ = child.kill().await;
         let _ = child.wait().await;
     }

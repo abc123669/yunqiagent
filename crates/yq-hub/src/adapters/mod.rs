@@ -7,6 +7,8 @@ pub mod codex;
 pub mod dsh;
 pub mod opencode;
 
+mod process;
+
 pub use codex::CodexAdapter;
 pub use dsh::DshHeadlessAdapter;
 pub use opencode::OpenCodeAdapter;
