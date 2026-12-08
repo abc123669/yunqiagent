@@ -809,7 +809,17 @@ impl HubRuntime {
             .await
             {
                 Ok(RouteDecision::Selected(mut plan)) => {
-                    let limits = self.capacity_limits().await?;
+                    let limits = match self.capacity_limits().await {
+                        Ok(limits) => limits,
+                        Err(error) => {
+                            tracing::warn!(
+                                "hub task {task_id} 读取容量口径失败，收回尚未启动的领取: {error}"
+                            );
+                            self.release_unstarted_claim_with_retry(task_id, execution_row_id)
+                                .await;
+                            return Ok(());
+                        }
+                    };
                     let candidates = reservation_candidates(&plan, &limits);
                     match self
                         .store
