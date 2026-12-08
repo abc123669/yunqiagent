@@ -50,6 +50,7 @@ DIST-04 在软件控制落地后仍是**部分修复**。下一轮应从上述�
 
 ## 4. CI 与验收的边界
 
+- `db-tests.yml` 从 2026-12-09 起还跑 `yq-hub` 的三条库内真库用例（存储语义、`Hub::boot` 组装、路由读真库快照），各用一个一次性库。它们只证明这些路径在真实事务上成立，不是 soak，也不改变 DIST-04 的验收结论。
 - 常规 CI 的 `cargo clippy` 与 `cargo test` 带 `--locked`。`cargo fmt` 要把 `--locked` 写在子命令前（`cargo --locked fmt --check`），写在后面不会被接受。
 - 长 soak（2h/6h/24h）和跨机/断电演练不要放进 GitHub Actions。
 - `yq-hub` 里 DSH 夹具若再出现 `Text file busy (os error 26)`，这是刚写入的测试脚本在 exec 时的夹具竞态，不是产品启动路径失败，也不得当作本轮验收失败或通过的依据。
