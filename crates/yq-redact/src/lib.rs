@@ -64,80 +64,119 @@ fn has_secret_prefix(word: &str) -> bool {
         || (word.starts_with("eyJ") && word.len() >= 32)
 }
 
+/// 按 Unicode 空白切词，同时给出每个词在原文里的字节区间。
+fn word_spans(input: &str) -> (Vec<&str>, Vec<(usize, usize)>) {
+    let mut words = Vec::new();
+    let mut spans = Vec::new();
+    let mut start: Option<usize> = None;
+    for (offset, ch) in input.char_indices() {
+        if ch.is_whitespace() {
+            if let Some(begin) = start.take() {
+                words.push(&input[begin..offset]);
+                spans.push((begin, offset));
+            }
+        } else if start.is_none() {
+            start = Some(offset);
+        }
+    }
+    if let Some(begin) = start {
+        words.push(&input[begin..]);
+        spans.push((begin, input.len()));
+    }
+    (words, spans)
+}
+
 /// 脱敏文本：按空白切词，逐词判定。
+///
+/// 判定按词元走，**输出时保留原文空白**：事件表和诊断里存的是 agent 的
+/// 多行输出，整段 `split_whitespace` + `join(" ")` 会把换行、缩进压成单个
+/// 空格，多行日志、分步输出和堆栈帧在排查时糊成一行，看不出结构。
+/// 这里只替换命中的词元区间，其余字节原样搬运。
 pub fn redact_secrets(input: &str) -> String {
-    let words: Vec<&str> = input.split_whitespace().collect();
-    let mut output = Vec::with_capacity(words.len());
+    let (words, spans) = word_spans(input);
+    let mut output = String::with_capacity(input.len());
+    // 已经原样搬运到 output 的原文前缀长度。
+    let mut cursor = 0usize;
     let mut index = 0;
     while index < words.len() {
         let word = words[index];
-
-        // URL 里的凭据不是空格分隔的键值（`https://user:pass@host`、
-        // `https://host/v1?api_key=…`），必须在键值分支之前处理。
+        // 命中时替换成什么；None 表示这个词原样保留。
+        let mut replacement: Option<String> = None;
+        let mut next = index + 1;
         if let Some(redacted) = redact_url_credentials(word) {
-            output.push(redacted);
-            index += 1;
-            continue;
-        }
-
-        // 同一个词里可能同时有冒号和等号：api_key:abc=def、紧凑 JSON
-        // {"api_key":"abc=def"}。若总是先按等号切，键会变成 api_key:abc，
-        // 敏感键判断失败，等号后面的凭据原文留下。改为从左到右找第一个
-        // 左侧是敏感键的冒号或等号，并跳过 URL 方案里的 ://。
-        let (key, value) = split_sensitive_assignment(word).unwrap_or(("", ""));
-        // 键可能带引号或包裹字符：`{"api_key": "…"}` 的键是 `"api_key"`。
-        if !key.is_empty() && sensitive_key(trim_token_punct(key)) {
-            output.push("[REDACTED]".to_string());
-            if value.is_empty() {
-                // 值在下一个词里。方案词（Bearer/Basic/Digest/Token）后面还有令牌。
-                index = consume_secret_value(&words, index + 1);
-            } else if is_scheme_word(value) {
-                // Authorization:Basic <base64>：方案词粘在键后面。
-                index = consume_secret_value(&words, index + 1);
-            } else if let Some(quote) = leading_quote(value) {
-                if quoted_fragment_closed(value, quote, true) {
-                    index += 1;
+            // URL 里的凭据不是空格分隔的键值（`https://user:pass@host`、
+            // `https://host/v1?api_key=…`），必须在键值分支之前处理。
+            replacement = Some(redacted);
+        } else {
+            // 同一个词里可能同时有冒号和等号：api_key:abc=def、紧凑 JSON
+            // {"api_key":"abc=def"}。若总是先按等号切，键会变成 api_key:abc，
+            // 敏感键判断失败，等号后面的凭据原文留下。改为从左到右找第一个
+            // 左侧是敏感键的冒号或等号，并跳过 URL 方案里的 ://。
+            let (key, value) = split_sensitive_assignment(word).unwrap_or(("", ""));
+            // 键可能带引号或包裹字符：`{"api_key": "…"}` 的键是 `"api_key"`。
+            if !key.is_empty() && sensitive_key(trim_token_punct(key)) {
+                replacement = Some("[REDACTED]".to_string());
+                next = if value.is_empty() {
+                    // 值在下一个词里。方案词（Bearer/Basic/Digest/Token）后面还有令牌。
+                    consume_secret_value(&words, index + 1)
+                } else if is_scheme_word(value) {
+                    // Authorization:Basic <base64>：方案词粘在键后面。
+                    consume_secret_value(&words, index + 1)
+                } else if let Some(quote) = leading_quote(value) {
+                    if quoted_fragment_closed(value, quote, true) {
+                        index + 1
+                    } else {
+                        consume_quoted_tail(&words, index + 1, quote)
+                    }
                 } else {
-                    index = consume_quoted_tail(&words, index + 1, quote);
-                }
+                    index + 1
+                };
             } else {
+                let normalized = trim_token_punct(word).to_ascii_lowercase();
+                // 没有分隔符的 password hunter2：键本身是敏感词。
+                // 独立方案词只认 bearer，避免 Basic setup 这类普通英文被吞。
+                // password : hunter2 这种分隔符单独成词时，跳过分隔符再吞值。
+                let separated = words
+                    .get(index + 1)
+                    .is_some_and(|following| is_separator_token(following));
+                // 裸词 key 在普通句子里很常见（sort key ascending），只有后面紧跟
+                // 分隔符（key : value）或它本身是 key=value 时才当凭据键。
+                // JSON 字段名 key 仍由 sensitive_key 在结构化脱敏里整字段替换。
+                let standalone_sensitive = (sensitive_key(&normalized)
+                    && (normalized != "key" || separated))
+                    || normalized == "bearer";
+                if standalone_sensitive {
+                    replacement = Some("[REDACTED]".to_string());
+                    let mut value_at = index + 1;
+                    if separated {
+                        value_at += 1;
+                    }
+                    next = consume_secret_value(&words, value_at);
+                } else if has_secret_prefix(word) || looks_like_bare_secret(word) {
+                    replacement = Some("[REDACTED]".to_string());
+                }
+            }
+        }
+        next = next.min(words.len()).max(index + 1);
+
+        match replacement {
+            Some(text) => {
+                // 命中的词元（含被一起吞掉的多词值）整体换成一个占位符，
+                // 前后空白由后续的原文搬运保留。
+                output.push_str(&input[cursor..spans[index].0]);
+                output.push_str(&text);
+                cursor = spans[next - 1].1;
+                index = next;
+            }
+            None => {
+                output.push_str(&input[cursor..spans[index].1]);
+                cursor = spans[index].1;
                 index += 1;
             }
-            index = index.min(words.len());
-            continue;
         }
-
-        let normalized = trim_token_punct(word).to_ascii_lowercase();
-        // 没有分隔符的 password hunter2：键本身是敏感词。
-        // 独立方案词只认 bearer，避免 Basic setup 这类普通英文被吞。
-        // password : hunter2 这种分隔符单独成词时，跳过分隔符再吞值。
-        let separated = words
-            .get(index + 1)
-            .is_some_and(|next| is_separator_token(next));
-        // 裸词 key 在普通句子里很常见（sort key ascending），只有后面紧跟
-        // 分隔符（key : value）或它本身是 key=value 时才当凭据键。
-        // JSON 字段名 key 仍由 sensitive_key 在结构化脱敏里整字段替换。
-        let standalone_sensitive = (sensitive_key(&normalized)
-            && (normalized != "key" || separated))
-            || normalized == "bearer";
-        if standalone_sensitive {
-            output.push("[REDACTED]".to_string());
-            let mut value_at = index + 1;
-            if separated {
-                value_at += 1;
-            }
-            index = consume_secret_value(&words, value_at);
-            continue;
-        }
-        if has_secret_prefix(word) || looks_like_bare_secret(word) {
-            output.push("[REDACTED]".to_string());
-            index += 1;
-            continue;
-        }
-        output.push(word.to_string());
-        index += 1;
     }
-    output.join(" ")
+    output.push_str(&input[cursor..]);
+    output
 }
 
 /// 标识符字节：与 trim_token_punct 保留的字符一致。
@@ -640,5 +679,27 @@ mod tests {
             redact_secrets("see https://example.com/path"),
             "see https://example.com/path"
         );
+    }
+
+    #[test]
+    fn preserves_line_breaks_and_indentation() {
+        // 回归：逐词 `split_whitespace` 再 `join(" ")` 会把 agent 的多行输出压成
+        // 一行——事件表里的缩进、分步日志和堆栈帧糊在一起，排查时读不出结构。
+        // 脱敏只该替换命中的词元，其余空白必须原样保留。
+        let input = "step 1: build ok\n  password=hunter2SECRET\n\tapi_key=sk-abcSECRET\nstack:\n    at foo (bar.rs:42)\r\n";
+        let out = redact_secrets(input);
+        assert!(!out.contains("hunter2SECRET"), "{out}");
+        assert!(!out.contains("sk-abcSECRET"), "{out}");
+        assert_eq!(
+            out,
+            "step 1: build ok\n  [REDACTED]\n\t[REDACTED]\nstack:\n    at foo (bar.rs:42)\r\n"
+        );
+    }
+
+    #[test]
+    fn preserves_whitespace_around_multi_word_values() {
+        // 值跨词被一起吞掉时，只该留下一个占位符，且两侧原有空白不丢。
+        let out = redact_secrets("head  password : \"two words\"  tail");
+        assert_eq!(out, "head  [REDACTED]  tail");
     }
 }
