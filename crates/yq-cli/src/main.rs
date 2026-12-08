@@ -630,10 +630,10 @@ fn cmd_checkpoint(
                 rec.phase,
                 rec.completed_tools.len(),
                 rec.output_tokens_used,
-                rec.provider
+                yq_redact::redact_secrets(&rec.provider)
             );
             if let Some(note) = &rec.note {
-                println!("      备注: {}", note);
+                println!("      备注: {}", yq_redact::redact_secrets(note));
             }
             if let Some(pending) = &rec.pending_tool {
                 println!(
@@ -2612,7 +2612,10 @@ async fn cmd_repl(session: Option<String>, debug_cache_prefix: bool) -> Result<(
         {
             Ok(r) => r,
             Err(e) => {
-                println!("\n（调用模型失败: {}）", e);
+                println!(
+                    "\n（调用模型失败: {}）",
+                    yq_redact::redact_secrets(&e.to_string())
+                );
                 continue;
             }
         };
@@ -3059,7 +3062,10 @@ async fn cmd_serve(
                         |_| {},
                         |progress| {
                             if let Some(text) = progress.render(false) {
-                                tracing::info!("进度: {}", text.replace('\n', " | "));
+                                tracing::info!(
+                                    "进度: {}",
+                                    yq_redact::redact_secrets(&text.replace('\n', " | "))
+                                );
                             }
                         },
                         signal,
@@ -3068,11 +3074,17 @@ async fn cmd_serve(
                 {
                     Ok(r) => r,
                     Err(e) => {
-                        tracing::error!("Agent 调用失败: {}", e);
+                        tracing::error!(
+                            "Agent 调用失败: {}",
+                            yq_redact::redact_secrets(&e.to_string())
+                        );
                         let _ = actions
                             .send(yq_onebot::Action::send_group_msg(
                                 msg.group_id.unwrap_or(0),
-                                format!("（出错了：{}）", e),
+                                format!(
+                                    "（出错了：{}）",
+                                    yq_redact::redact_secrets(&e.to_string())
+                                ),
                             ))
                             .await;
                         return;
@@ -3762,8 +3774,14 @@ async fn handle_official_message(
     let reply = match result {
         Ok(r) => r,
         Err(e) => {
-            tracing::error!("Agent 调用失败: {}", e);
-            let notice = yq_qq::markdown_to_plain(&format!("（调用模型失败：{}）", e));
+            tracing::error!(
+                "Agent 调用失败: {}",
+                yq_redact::redact_secrets(&e.to_string())
+            );
+            let notice = yq_qq::markdown_to_plain(&format!(
+                "（调用模型失败：{}）",
+                yq_redact::redact_secrets(&e.to_string())
+            ));
             let body = yq_qqofficial::api::SendMessageBody::reply(
                 &notice,
                 &msg.message_id,

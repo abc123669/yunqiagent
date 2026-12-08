@@ -186,7 +186,8 @@ impl RoundProgress {
 
         if verbose {
             if let Some(r) = &self.reasoning {
-                let preview = truncate_chars(r.trim(), 200);
+                let redacted = yq_redact::redact_secrets(r.trim());
+                let preview = truncate_chars(redacted.trim(), 200);
                 if !preview.is_empty() {
                     lines.push(format!("💭 {}", preview));
                 }
@@ -208,7 +209,8 @@ impl RoundProgress {
 
         // 不加轮次前缀：进度消息本身就是简短的一段，
         // 加 [第 N 轮] 显得冗余（用户反馈）。
-        Some(lines.join("\n"))
+        // 进度会进控制台、QQ 和桌面通道，这里再过一遍，保留换行。
+        Some(yq_redact::redact_secrets(&lines.join("\n")))
     }
 }
 
@@ -513,7 +515,8 @@ impl Agent {
                         Ok(pool) => Some(pool),
                         Err(error) => {
                             tracing::warn!(
-                                "分布式库连接串无效，distributed_task 回退本机库: {error}"
+                                "分布式库连接串无效，distributed_task 回退本机库: {}",
+                                yq_redact::redact_secrets(&error.to_string())
                             );
                             None
                         }
@@ -944,7 +947,10 @@ impl Agent {
                             && self.config.tool_protocol == ToolProtocol::Auto
                             && is_downgradeable_stream_error(&err)
                         {
-                            tracing::warn!("流式原生协议请求失败（{}），降级为文本协议重试", err);
+                            tracing::warn!(
+                                "流式原生协议请求失败（{}），降级为文本协议重试",
+                                yq_redact::redact_secrets(&err.to_string())
+                            );
                             native_downgraded = true;
                             let assembled = build_chat_request(
                                 &self.prefix,
@@ -979,7 +985,10 @@ impl Agent {
                             && self.config.tool_protocol == ToolProtocol::Auto
                             && e.is_tool_protocol_compatibility_error()
                         {
-                            tracing::warn!("原生协议请求失败（{}），降级为文本协议重试", e);
+                            tracing::warn!(
+                                "原生协议请求失败（{}），降级为文本协议重试",
+                                yq_redact::redact_secrets(&e.to_string())
+                            );
                             native_downgraded = true;
                             let assembled = build_chat_request(
                                 &self.prefix,
@@ -1066,11 +1075,13 @@ impl Agent {
                 text
             };
 
-            // 调试探针：落盘模型原始响应，便于诊断工具调用解析问题
+            // 调试探针：落盘模型响应，便于诊断工具调用解析问题。
+            // 这是完整诊断副本，凭据先抹掉再写盘；排版保留，方便看工具块结构。
             if std::env::var("YQ_DEBUG_RAW").is_ok() {
                 let path = format!("/tmp/yq_raw_round{}.txt", iteration);
-                let _ = std::fs::write(&path, &text);
-                tracing::info!("原始响应已落盘: {} ({} 字节)", path, text.len());
+                let dumped = yq_redact::redact_secrets(&text);
+                let _ = std::fs::write(&path, &dumped);
+                tracing::info!("原始响应已落盘: {} ({} 字节)", path, dumped.len());
             }
 
             // ── 协议路由：原生 tool_calls 优先，其次文本协议块 ──
@@ -1619,9 +1630,15 @@ impl Agent {
         use yq_core::ops::{AuditOutcome, AuditTool, audit_error_summary, audit_target};
 
         let tool = AuditTool::from_tool_name(&call.tool);
-        let target = audit_target(&call.tool, &call.arguments);
+        let target = audit_target(&call.tool, &redact_tool_arguments(&call.arguments));
         let outcome = AuditOutcome::from_is_error(is_error);
-        let error = audit_error_summary(is_error, content, was_interrupted);
+        // 错误摘要在限长之前脱敏。先截断会把凭据切成规则对不上的残片。
+        // target 的二次脱敏在 `op_audit` 写入边界，避免这里和库各写一套。
+        let error = audit_error_summary(
+            is_error,
+            &yq_redact::redact_secrets(content),
+            was_interrupted,
+        );
 
         let mut rec = yq_db::audit::AuditRecord::new(tool.as_str(), target, outcome.as_str());
         if let Some(e) = error {
@@ -2428,7 +2445,8 @@ pub fn summarize_args(args: &serde_json::Value) -> String {
     for key in ["path", "command", "goal", "query", "pattern"] {
         if let Some(v) = obj.get(key).and_then(|v| v.as_str()) {
             let limit = if key == "command" { 40 } else { 50 };
-            return truncate_chars(v, limit);
+            // 先脱敏再截断。命令前 40 字里经常就有 URL 凭据或 api_key。
+            return truncate_chars(&yq_redact::redact_secrets(v), limit);
         }
     }
 
@@ -2447,8 +2465,10 @@ fn truncate_chars(s: &str, max: usize) -> String {
 }
 
 /// 截断日志文本（保留换行的可见形式，便于诊断格式问题）。
+///
+/// 先对全文脱敏再截断：截断点若落在凭据中间，残片对不上规则，仍会进日志。
 fn truncate_for_log(s: &str, max: usize) -> String {
-    truncate_chars(s, max).replace('\n', "\\n")
+    truncate_chars(&yq_redact::redact_secrets(s), max).replace('\n', "\\n")
 }
 
 /// 把工具调用格式化成一条**简短通知**（发给用户的形态）。
@@ -3072,8 +3092,18 @@ fn trace_mark(is_error: bool, interrupted: bool) -> &'static str {
 /// 复用它是为了让 `[TOOL_TRACE]` 与 `op_audit.target` 描述同一件事，
 /// 两处证据永不打架；唯一额外处理是 bash 命令压到 40 字符
 /// （证据串要进历史，命令原文太长会浪费上下文）。
+/// 工具参数里的字符串先脱敏，再交给会截断的摘要函数。
+fn redact_tool_arguments(args: &serde_json::Value) -> serde_json::Value {
+    let safe = yq_redact::redact_json_body(&args.to_string());
+    serde_json::from_str(&safe).unwrap_or_else(|_| args.clone())
+}
+
 fn trace_arg_summary(tool: &str, args: &serde_json::Value) -> String {
-    let s = yq_core::ops::audit_target(tool, args);
+    // 参数先脱敏，再取命令/路径并限长。先截断会把凭据切成规则对不上的残片。
+    let s = yq_redact::redact_secrets(&yq_core::ops::audit_target(
+        tool,
+        &redact_tool_arguments(args),
+    ));
     if tool == "bash" {
         truncate_chars(&s, 40)
     } else {
@@ -4247,6 +4277,50 @@ mod tests {
             true,
         );
         assert_eq!(e, "bash(sleep 9)stop");
+    }
+
+    #[test]
+    fn tool_evidence_and_console_diagnostics_redact_secrets() {
+        let entry = trace_entry(
+            "bash",
+            &serde_json::json!({"command": "curl https://user:pass@api.example.com/v1"}),
+            false,
+            false,
+        );
+        assert!(!entry.contains("user:pass"), "{entry}");
+        assert!(entry.contains("[REDACTED]"), "{entry}");
+        assert!(entry.starts_with("bash("), "{entry}");
+        assert!(entry.contains("api.example.com"), "{entry}");
+
+        let summary =
+            summarize_args(&serde_json::json!({"command": "api_key=sk-abcdefghijklmnopqrstuvwx"}));
+        assert!(
+            !summary.contains("sk-abcdefghijklmnopqrstuvwx"),
+            "{summary}"
+        );
+        assert!(summary.contains("[REDACTED]"), "{summary}");
+        assert_eq!(
+            summarize_args(&serde_json::json!({"command": "cargo test"})),
+            "cargo test"
+        );
+
+        let logged = truncate_for_log(
+            "tool failed\napi_key=sk-abcdefghijklmnopqrstuvwx\nnext",
+            300,
+        );
+        assert!(!logged.contains("sk-abcdefghijklmnopqrstuvwx"), "{logged}");
+        assert!(logged.contains("\\n"), "{logged}");
+        assert!(logged.contains("next"), "{logged}");
+        assert!(logged.contains("[REDACTED]"), "{logged}");
+
+        let progress = RoundProgress {
+            reasoning: Some("see Authorization: Bearer abc123 then continue".into()),
+            tool_notes: vec!["🔧 bash（cargo test）".into()],
+        };
+        let rendered = progress.render(true).expect("progress");
+        assert!(!rendered.contains("abc123"), "{rendered}");
+        assert!(rendered.contains("cargo test"), "{rendered}");
+        assert!(rendered.contains('\n'), "{rendered}");
     }
 
     #[test]

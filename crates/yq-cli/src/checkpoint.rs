@@ -21,6 +21,8 @@
 //!   且其覆盖范围本身有限）。
 //! - 检查点只保存**摘要**（工具名 + 参数预览 + 结果），不保存完整 transcript，
 //!   避免把整段对话混入持久化层。
+//! - 落盘前用 `yq-redact` 抹掉参数预览、备注、待办和 provider 里的凭据。
+//!   已有文件不回写。恢复读到的是脱敏后的摘要，本来也不会自动重放。
 //!
 //! # 2026-11-09 背景
 //!
@@ -156,6 +158,9 @@ impl CheckpointStore {
         }
         let line = serde_json::to_string(record)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        // 内存中的 record 不改。文件才是会留下来的那份，凭据在这一步抹掉。
+        // 先整段序列化再脱敏，避免先截断把凭据切成规则对不上的残片。
+        let line = yq_redact::redact_json_body(&line);
         let mut guard = self.file.lock().expect("检查点文件锁未中毒");
         guard.write_all(line.as_bytes())?;
         guard.write_all(b"\n")?;
@@ -368,5 +373,50 @@ mod tests {
         let rendered = render_todo(&[(true, "完成 A".into()), (false, "做 B".into())]);
         assert_eq!(rendered[0], "[x] 完成 A");
         assert_eq!(rendered[1], "[ ] 做 B");
+    }
+
+    #[test]
+    fn save_redacts_secrets_and_keeps_multiline_notes() {
+        let dir = temp_dir("redact");
+        let store = CheckpointStore::open(&dir, "task-redact").unwrap();
+        let mut rec = record(
+            "task-redact",
+            "executing",
+            vec!["token: s3cr3tvalue".to_string(), "[ ] 读文件".to_string()],
+        );
+        rec.completed_tools.push(ToolCallSummary::new(
+            "bash",
+            r#"{"command":"curl https://user:pass@api.example.com/v1"}"#,
+            "ok",
+        ));
+        rec.provider = "https://user:pass@api.example.com/v1:deepseek-chat".into();
+        rec.note = Some("line1\npassword: hunter2\nline3".into());
+        store.save(&rec).unwrap();
+
+        let raw = fs::read_to_string(store.path()).unwrap();
+        assert!(!raw.contains("s3cr3tvalue"), "{raw}");
+        assert!(!raw.contains("user:pass"), "{raw}");
+        assert!(!raw.contains("hunter2"), "{raw}");
+        assert!(raw.contains("[REDACTED]"), "{raw}");
+        assert!(raw.contains("读文件"), "{raw}");
+
+        let loaded = store.load_latest().unwrap().expect("应能读到脱敏后的记录");
+        let note = loaded.note.expect("note");
+        assert!(note.contains("line1\n"), "{note}");
+        assert!(note.contains("\nline3"), "{note}");
+        assert!(!note.contains("hunter2"), "{note}");
+        assert_eq!(loaded.todo[1], "[ ] 读文件");
+        assert!(
+            !loaded.provider.contains("user:pass"),
+            "{}",
+            loaded.provider
+        );
+        assert!(
+            !loaded.completed_tools[0]
+                .arguments_preview
+                .contains("user:pass"),
+            "{}",
+            loaded.completed_tools[0].arguments_preview
+        );
     }
 }

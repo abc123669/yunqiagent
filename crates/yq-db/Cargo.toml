@@ -13,3 +13,4 @@ sqlx      = { workspace = true }
 thiserror = { workspace = true }
 tracing   = { workspace = true }
 dotenvy   = { workspace = true }
+yq-redact = { workspace = true }
