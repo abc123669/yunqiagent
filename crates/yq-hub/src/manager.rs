@@ -1101,43 +1101,31 @@ async fn run_task(
         } else {
             Vec::new()
         };
-        let mut terminal_event_seen = false;
-        for (seq, event) in drained {
-            cursor = cursor.max(seq);
-            durable_seq += 1;
-            let (kind, data) = event_to_row(&event);
-            if let Err(error) = store
-                .append_event(task_id, durable_seq, &kind, data.clone())
-                .await
-            {
-                tracing::warn!("hub event 写库失败，保留待重试: {error}");
-                pending.push_back((durable_seq, kind, data));
-            }
-            if let ExecutorEvent::Completed {
-                exit_code: code, ..
-            } = &event
-            {
-                exit_code = Some(*code);
-            }
-            if matches!(
-                event,
-                ExecutorEvent::Completed { .. } | ExecutorEvent::Failed { .. }
-            ) {
-                terminal_event_seen = true;
-                break;
-            }
-        }
+        let terminal_event_seen = absorb_adapter_events(
+            &store,
+            task_id,
+            &mut cursor,
+            &mut durable_seq,
+            &mut pending,
+            drained,
+            &mut exit_code,
+        )
+        .await;
         if terminal_event_seen {
             break;
         }
         // 快速感知启动即败/终态但无事件（fake adapter 或 HTTP 静默）。
-        if let Ok(status) = adapter.get_status(execution_id).await {
-            if matches!(
-                status.state,
-                ExecutionState::Completed | ExecutionState::Failed | ExecutionState::Cancelled
-            ) {
-                exit_code = status.exit_code;
-                break;
+        // 待写队列还没清空时不要因为终态退出：这一轮跳过了 collect，
+        // adapter 缓冲里可能还有 cursor 之后的事件。
+        if pending.is_empty() {
+            if let Ok(status) = adapter.get_status(execution_id).await {
+                if matches!(
+                    status.state,
+                    ExecutionState::Completed | ExecutionState::Failed | ExecutionState::Cancelled
+                ) {
+                    exit_code = status.exit_code;
+                    break;
+                }
             }
         }
         if started.elapsed() > ceiling {
@@ -1149,22 +1137,33 @@ async fn run_task(
                 tracing::warn!("hub watchdog cancel {task_id}: {error}");
             }
             durable_seq += 1;
-            store
-                .append_event(
-                    task_id,
-                    durable_seq,
-                    "watchdog_timeout",
-                    json!({"ceiling_seconds": ceiling.as_secs()}),
-                )
-                .await
-                .ok();
+            stage_event(
+                &store,
+                task_id,
+                &mut pending,
+                durable_seq,
+                "watchdog_timeout".to_string(),
+                json!({"ceiling_seconds": ceiling.as_secs()}),
+            )
+            .await;
             break;
         }
         tokio::time::sleep(poll).await;
     }
 
-    // 收尾前把还欠着的事件补写一遍：终态事件丢一条，事后就查不出结局。
-    flush_pending_events(&store, task_id, &mut pending).await;
+    // 循环可能在待写队列未清空、或本轮因背压没 collect 时退出。
+    // 退出前把 adapter 本地缓冲里 cursor 之后的事件收进同一条有序队列。
+    drain_remaining_adapter_events(
+        &store,
+        adapter.as_ref(),
+        task_id,
+        execution_id,
+        &mut cursor,
+        &mut durable_seq,
+        &mut pending,
+        &mut exit_code,
+    )
+    .await;
 
     // 终态判定：以 adapter 状态为准，绝不臆测成功。
     let status = adapter.get_status(execution_id).await.ok();
@@ -1173,7 +1172,6 @@ async fn run_task(
         .map(|status| status.state)
         .unwrap_or(ExecutionState::Unknown);
     let exit_code = exit_code.or(status.as_ref().and_then(|status| status.exit_code));
-    active.lock().await.remove(&task_id);
 
     let (state_name, task_status) = match final_state {
         ExecutionState::Completed => (states::SUCCEEDED, TaskStatus::Succeeded),
@@ -1182,6 +1180,39 @@ async fn run_task(
         // 泵丢失/看门狗到点且 adapter 无终态：诚实判失败。
         _ => (states::UNKNOWN, TaskStatus::Failed),
     };
+    let result = json!({
+        "exit_code": exit_code,
+        "execution_id": execution_id.to_string(),
+        "state": state_name,
+    });
+    let error_text = matches!(task_status, TaskStatus::Failed | TaskStatus::Cancelled)
+        .then(|| format!("executor {executor} ended in state {state_name} (exit {exit_code:?})"));
+    durable_seq += 1;
+    stage_event(
+        &store,
+        task_id,
+        &mut pending,
+        durable_seq,
+        "final".to_string(),
+        json!({"state": state_name, "exit_code": exit_code}),
+    )
+    .await;
+    // 进程还活着就不要丢掉待写队列。库恢复之前一直按序重试；
+    // 任务终态也等事件落库之后再发布，避免 --wait 看到终态就退出、
+    // 把还在内存里的 final / 输出事件一起带走。
+    let mut retry_delay = Duration::from_millis(50);
+    let mut flush_attempts = 0u32;
+    while !flush_pending_events(&store, task_id, &mut pending).await {
+        flush_attempts += 1;
+        if flush_attempts == 3 || flush_attempts % 20 == 0 {
+            tracing::error!(
+                "hub task {task_id} 仍有 {} 条事件未落库，继续按序重试",
+                pending.len()
+            );
+        }
+        tokio::time::sleep(retry_delay).await;
+        retry_delay = (retry_delay * 2).min(Duration::from_secs(1));
+    }
     store
         .update_execution(
             execution_row_id,
@@ -1196,13 +1227,6 @@ async fn run_task(
         )
         .await
         .ok();
-    let result = json!({
-        "exit_code": exit_code,
-        "execution_id": execution_id.to_string(),
-        "state": state_name,
-    });
-    let error_text = matches!(task_status, TaskStatus::Failed | TaskStatus::Cancelled)
-        .then(|| format!("executor {executor} ended in state {state_name} (exit {exit_code:?})"));
     if store
         .set_task_status(task_id, task_status, Some(result), error_text)
         .await
@@ -1211,19 +1235,98 @@ async fn run_task(
         // cancel_task 抢先落终态是合法竞争；其它非法转移记日志即可。
         tracing::debug!("hub task {task_id} 终态竞争（可能已 cancel）: {task_status:?}");
     }
-    durable_seq += 1;
-    pending.push_back((
-        durable_seq,
-        "final".to_string(),
-        json!({"state": state_name, "exit_code": exit_code}),
-    ));
-    for _ in 0..3 {
-        if flush_pending_events(&store, task_id, &mut pending).await {
+    active.lock().await.remove(&task_id);
+    Ok(())
+}
+
+/// 把一条事件写入库；若前面已有未落库事件，或本次写入失败，就排到队尾。
+///
+/// 这样同一批里 seq N 写失败时，N+1 不会抢先落库。下游用 exclusive
+/// events_after 游标时，不会因为先看到更大的 seq 而永远跳过 N。
+async fn stage_event(
+    store: &Arc<dyn HubStore>,
+    task_id: Uuid,
+    pending: &mut std::collections::VecDeque<(i64, String, Value)>,
+    seq: i64,
+    kind: String,
+    data: Value,
+) {
+    if !pending.is_empty() {
+        pending.push_back((seq, kind, data));
+        return;
+    }
+    if let Err(error) = store.append_event(task_id, seq, &kind, data.clone()).await {
+        tracing::warn!("hub event 写库失败，保留待重试: {error}");
+        pending.push_back((seq, kind, data));
+    }
+}
+
+/// 把 adapter 这一批事件按序纳入 durable seq。
+///
+/// 遇到 completed / failed 只记终态，不中断本批：同一批里终态之后若还有
+/// 事件，提前 break 会把它们留在已前移的 cursor 之外。
+async fn absorb_adapter_events(
+    store: &Arc<dyn HubStore>,
+    task_id: Uuid,
+    cursor: &mut u64,
+    durable_seq: &mut i64,
+    pending: &mut std::collections::VecDeque<(i64, String, Value)>,
+    drained: Vec<(u64, ExecutorEvent)>,
+    exit_code: &mut Option<i32>,
+) -> bool {
+    let mut terminal_event_seen = false;
+    for (seq, event) in drained {
+        *cursor = (*cursor).max(seq);
+        *durable_seq += 1;
+        let (kind, data) = event_to_row(&event);
+        stage_event(store, task_id, pending, *durable_seq, kind, data).await;
+        if let ExecutorEvent::Completed {
+            exit_code: code, ..
+        } = &event
+        {
+            *exit_code = Some(*code);
+        }
+        if matches!(
+            event,
+            ExecutorEvent::Completed { .. } | ExecutorEvent::Failed { .. }
+        ) {
+            terminal_event_seen = true;
+        }
+    }
+    terminal_event_seen
+}
+
+/// 把 adapter 本地缓冲里 cursor 之后尚未取走的事件全部纳入待写队列。
+#[allow(clippy::too_many_arguments)]
+async fn drain_remaining_adapter_events(
+    store: &Arc<dyn HubStore>,
+    adapter: &dyn HubExecutor,
+    task_id: Uuid,
+    execution_id: ExecutionId,
+    cursor: &mut u64,
+    durable_seq: &mut i64,
+    pending: &mut std::collections::VecDeque<(i64, String, Value)>,
+    exit_code: &mut Option<i32>,
+) {
+    loop {
+        let drained = adapter
+            .collect_events(execution_id, *cursor, 256)
+            .await
+            .unwrap_or_default();
+        if drained.is_empty() {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        absorb_adapter_events(
+            store,
+            task_id,
+            cursor,
+            durable_seq,
+            pending,
+            drained,
+            exit_code,
+        )
+        .await;
     }
-    Ok(())
 }
 
 /// 把还没落库的事件按序补写进 `hub_task_events`。
@@ -2587,5 +2690,155 @@ mod tests {
         assert!(flush_pending_events(&store, task_id, &mut pending).await);
         assert!(pending.is_empty());
         assert_eq!(store.last_event_seq(task_id).await.unwrap(), 2);
+    }
+
+    /// 回归：同一批里前一条写库失败后，后面的 seq 不能抢先落库。
+    #[tokio::test]
+    async fn later_events_stay_behind_the_first_failed_write() {
+        let concrete = Arc::new(InMemoryStore::new());
+        let store: Arc<dyn HubStore> = concrete.clone();
+        let task_id = Uuid::new_v4();
+        let mut pending = std::collections::VecDeque::new();
+        let mut cursor = 0u64;
+        let mut durable_seq = 0i64;
+        let mut exit_code = None;
+        concrete.fail_next_appends(1);
+        let drained = vec![
+            (1, ExecutorEvent::TextDelta { text: "one".into() }),
+            (2, ExecutorEvent::TextDelta { text: "two".into() }),
+            (
+                3,
+                ExecutorEvent::Progress {
+                    summary: "three".into(),
+                },
+            ),
+        ];
+        let terminal = absorb_adapter_events(
+            &store,
+            task_id,
+            &mut cursor,
+            &mut durable_seq,
+            &mut pending,
+            drained,
+            &mut exit_code,
+        )
+        .await;
+        assert!(!terminal);
+        assert_eq!(pending.len(), 3, "首条失败后，同批后续事件必须排在它后面");
+        assert_eq!(
+            store.events_after(task_id, 0, 10).await.unwrap().len(),
+            0,
+            "失败批次不能把更大的 seq 先写进去"
+        );
+        assert!(flush_pending_events(&store, task_id, &mut pending).await);
+        let seqs: Vec<i64> = store
+            .events_after(task_id, 0, 10)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|event| event.seq)
+            .collect();
+        assert_eq!(seqs, vec![1, 2, 3]);
+    }
+
+    /// 回归：同批里终态事件后面还有输出时，不能提前结束本批。
+    #[tokio::test]
+    async fn terminal_event_keeps_later_events_in_the_same_batch() {
+        let concrete = Arc::new(InMemoryStore::new());
+        let store: Arc<dyn HubStore> = concrete.clone();
+        let task_id = Uuid::new_v4();
+        let mut pending = std::collections::VecDeque::new();
+        let mut cursor = 0u64;
+        let mut durable_seq = 0i64;
+        let mut exit_code = None;
+        let drained = vec![
+            (
+                1,
+                ExecutorEvent::Completed {
+                    exit_code: 0,
+                    summary: "done".into(),
+                },
+            ),
+            (
+                2,
+                ExecutorEvent::TextDelta {
+                    text: "tail".into(),
+                },
+            ),
+        ];
+        let terminal = absorb_adapter_events(
+            &store,
+            task_id,
+            &mut cursor,
+            &mut durable_seq,
+            &mut pending,
+            drained,
+            &mut exit_code,
+        )
+        .await;
+        assert!(terminal);
+        assert_eq!(exit_code, Some(0));
+        assert_eq!(cursor, 2);
+        let kinds: Vec<String> = store
+            .events_after(task_id, 0, 10)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|event| event.kind)
+            .collect();
+        assert_eq!(
+            kinds,
+            vec!["completed".to_string(), "text_delta".to_string()]
+        );
+    }
+
+    /// 回归：监督因终态退出时，adapter 缓冲里 cursor 之后的事件仍要收进来。
+    #[tokio::test]
+    async fn drain_remaining_collects_buffered_adapter_events() {
+        let concrete = Arc::new(InMemoryStore::new());
+        let store: Arc<dyn HubStore> = concrete.clone();
+        let task_id = Uuid::new_v4();
+        let fake = FakeExecutor::new(vec![
+            ExecutorEvent::TextDelta {
+                text: "buffered".into(),
+            },
+            ExecutorEvent::Completed {
+                exit_code: 0,
+                summary: "done".into(),
+            },
+        ]);
+        // FakeExecutor 在 start 时才把脚本写入缓冲。
+        let handle = fake
+            .start(tests_support::sample_request("drain-remaining"))
+            .await
+            .unwrap();
+        let mut pending = std::collections::VecDeque::new();
+        let mut cursor = 0u64;
+        let mut durable_seq = 0i64;
+        let mut exit_code = None;
+        drain_remaining_adapter_events(
+            &store,
+            &fake,
+            task_id,
+            handle.execution_id,
+            &mut cursor,
+            &mut durable_seq,
+            &mut pending,
+            &mut exit_code,
+        )
+        .await;
+        assert!(pending.is_empty());
+        let kinds: Vec<String> = store
+            .events_after(task_id, 0, 10)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|event| event.kind)
+            .collect();
+        assert_eq!(
+            kinds,
+            vec!["text_delta".to_string(), "completed".to_string()]
+        );
+        assert_eq!(cursor, 2);
     }
 }
