@@ -2296,7 +2296,10 @@ async fn cmd_tui(debug_cache_prefix: bool) -> Result<()> {
                     });
                 }
                 Err(error) => {
-                    let _ = worker_tx.send(yq_tui::TuiEvent::Error(format!("请求失败: {error:#}")));
+                    let _ = worker_tx.send(yq_tui::TuiEvent::Error(format!(
+                        "请求失败: {}",
+                        yq_redact::redact_secrets(&format!("{error:#}"))
+                    )));
                 }
             }
         }
