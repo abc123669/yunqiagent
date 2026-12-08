@@ -1,0 +1,299 @@
+#!/usr/bin/env bash
+# 打第一版可用二进制包。
+#
+# 包里只有本仓库能编出来的两个程序、两份许可证、docs/first-usable.md
+# 和中文 PACK-README。没有图形桌面，也不读取 .env。
+# 不调用 release-cutover.sh，不改 systemd，不碰生产。
+#
+# 用法（在仓库根目录，或任意目录）：
+#   scripts/package-first-usable.sh --build --target x86_64-unknown-linux-gnu
+#   scripts/package-first-usable.sh --build --target x86_64-pc-windows-msvc
+#
+# 不传 --target 时用当前 rustc 的 host。只接受下面这些 x86_64 目标：
+#   x86_64-unknown-linux-gnu   -> dist/*.tar.gz
+#   x86_64-pc-windows-msvc     -> dist/*.zip
+#   x86_64-pc-windows-gnu      -> dist/*.zip（同样标成 windows-x86_64）
+#
+# 版本默认 0.1.0-first-usable，可用 --version 或 PACK_VERSION 覆盖。
+# 前缀 v 会去掉，避免文件名变成 vv0.1.0-...。
+# 成功后把相对路径写到 dist/last-archive.txt。
+
+set -euo pipefail
+
+umask 022
+
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+BUILD=0
+TARGET=""
+VERSION="${PACK_VERSION:-0.1.0-first-usable}"
+
+usage() {
+  sed -n '2,19p' "$0" | sed 's/^# \?//'
+  exit "${1:-2}"
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --build)
+      BUILD=1
+      shift
+      ;;
+    --target)
+      [[ $# -ge 2 ]] || usage
+      TARGET="$2"
+      shift 2
+      ;;
+    --version)
+      [[ $# -ge 2 ]] || usage
+      VERSION="$2"
+      shift 2
+      ;;
+    -h|--help)
+      usage 0
+      ;;
+    *)
+      echo "未知参数: $1" >&2
+      usage
+      ;;
+  esac
+done
+
+VERSION="${VERSION#v}"
+if [[ ! "$VERSION" =~ ^[0-9A-Za-z._+-]+$ ]]; then
+  echo "版本号含非法字符: $VERSION" >&2
+  exit 2
+fi
+
+if [[ -z "$TARGET" ]]; then
+  TARGET=$(rustc -vV | sed -n 's/^host: //p')
+fi
+
+case "$TARGET" in
+  x86_64-unknown-linux-gnu)
+    os_slug=linux
+    exe=""
+    archive_ext=tar.gz
+    ;;
+  x86_64-pc-windows-msvc|x86_64-pc-windows-gnu)
+    os_slug=windows
+    exe=".exe"
+    archive_ext=zip
+    ;;
+  *)
+    echo "不支持的目标: $TARGET" >&2
+    echo "只打 Linux x86_64 与 Windows x86_64。" >&2
+    exit 2
+    ;;
+esac
+
+if python3 -c 'import sys' >/dev/null 2>&1; then
+  PY=python3
+elif python -c 'import sys' >/dev/null 2>&1; then
+  PY=python
+else
+  echo "需要能运行的 python3 或 python。" >&2
+  exit 1
+fi
+
+cd "$ROOT"
+
+for required in \
+  LICENSE-MIT \
+  LICENSE-APACHE \
+  docs/first-usable.md \
+  packaging/PACK-README.md
+do
+  if [[ ! -f "$required" ]]; then
+    echo "缺少 $required" >&2
+    exit 1
+  fi
+done
+
+if [[ "$BUILD" -eq 1 ]]; then
+  cargo build --locked --release -p yq-cli -p yq-worker --target "$TARGET"
+fi
+
+rel_dir="$ROOT/target/$TARGET/release"
+cli="$rel_dir/yunqiagent$exe"
+worker="$rel_dir/yunqiagent-worker$exe"
+if [[ ! -s "$cli" || ! -s "$worker" ]]; then
+  echo "找不到 release 二进制。先加 --build，或确认已经编过 $TARGET。" >&2
+  echo "期望: $cli" >&2
+  echo "期望: $worker" >&2
+  exit 1
+fi
+
+cli_help=$("$cli" --help)
+worker_help=$("$worker" --help)
+grep -q 'desktop-stdio' <<<"$cli_help"
+grep -q 'tui' <<<"$cli_help"
+grep -q 'yunqiagent-worker' <<<"$worker_help"
+
+name="yunqiagent-${VERSION}-${os_slug}-x86_64"
+stage="$ROOT/dist/$name"
+rm -rf "$stage"
+mkdir -p "$stage/docs"
+
+cp "$cli" "$worker" "$stage/"
+chmod 755 "$stage/yunqiagent$exe" "$stage/yunqiagent-worker$exe" || true
+cp "$ROOT/LICENSE-MIT" "$ROOT/LICENSE-APACHE" "$stage/"
+cp "$ROOT/docs/first-usable.md" "$stage/docs/first-usable.md"
+pack_tag="v${VERSION}"
+PACK_TAG="$pack_tag" SRC="$ROOT/packaging/PACK-README.md" DST="$stage/PACK-README.md" "$PY" - <<'PY'
+import os
+from pathlib import Path
+
+src = Path(os.environ["SRC"]).read_text(encoding="utf-8")
+tag = os.environ["PACK_TAG"]
+if "__PACK_TAG__" not in src:
+    raise SystemExit("packaging/PACK-README.md 缺少 __PACK_TAG__ 占位符")
+text = src.replace("__PACK_TAG__", tag)
+if "__PACK_TAG__" in text:
+    raise SystemExit("PACK-README 仍有未替换的 __PACK_TAG__")
+with open(os.environ["DST"], "w", encoding="utf-8", newline="\n") as handle:
+    handle.write(text if text.endswith("\n") else text + "\n")
+PY
+
+cargo_version=$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$ROOT/Cargo.toml" | head -n 1)
+git_sha=$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo unknown)
+cat > "$stage/BUILD.txt" <<EOF
+pack_version=${VERSION}
+cargo_version=${cargo_version}
+target=${TARGET}
+git=${git_sha}
+binaries=yunqiagent${exe},yunqiagent-worker${exe}
+note=first-usable CLI and worker pack; not the 2.0 release; DIST-04 soak is not accepted
+EOF
+
+STAGE="$stage" "$PY" - <<'PY'
+import hashlib
+import os
+
+stage = os.environ["STAGE"]
+lines = []
+for dirpath, _, filenames in os.walk(stage):
+    for filename in filenames:
+        full = os.path.join(dirpath, filename)
+        rel = os.path.relpath(full, stage).replace(os.sep, "/")
+        digest = hashlib.sha256()
+        with open(full, "rb") as handle:
+            while True:
+                block = handle.read(1 << 20)
+                if not block:
+                    break
+                digest.update(block)
+        lines.append(f"{digest.hexdigest()}  {rel}")
+lines.sort(key=lambda item: item.split("  ", 1)[1])
+with open(os.path.join(stage, "SHA256SUMS"), "w", encoding="utf-8", newline="\n") as handle:
+    handle.write("\n".join(lines) + "\n")
+PY
+
+mkdir -p "$ROOT/dist"
+archive="$ROOT/dist/${name}.${archive_ext}"
+rm -f "$archive"
+
+if [[ "$archive_ext" == tar.gz ]]; then
+  tar -C "$ROOT/dist" -czf "$archive" "$name"
+else
+  STAGE="$stage" ARCHIVE="$archive" NAME="$name" "$PY" - <<'PY'
+import os
+import zipfile
+
+stage = os.environ["STAGE"]
+archive = os.environ["ARCHIVE"]
+name = os.environ["NAME"]
+with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+    for dirpath, _, filenames in os.walk(stage):
+        for filename in sorted(filenames):
+            full = os.path.join(dirpath, filename)
+            rel = os.path.relpath(full, stage).replace(os.sep, "/")
+            info = zipfile.ZipInfo(f"{name}/{rel}")
+            info.date_time = (2026, 1, 1, 0, 0, 0)
+            info.compress_type = zipfile.ZIP_DEFLATED
+            info.create_system = 3
+            mode = 0o100755 if filename.startswith("yunqiagent") else 0o100644
+            info.external_attr = mode << 16
+            with open(full, "rb") as handle:
+                zf.writestr(info, handle.read())
+PY
+fi
+
+verify_tmp=$(mktemp -d)
+cleanup() { rm -rf "$verify_tmp"; }
+trap cleanup EXIT
+
+ARCHIVE="$archive" DEST="$verify_tmp" NAME="$name" EXE="$exe" "$PY" - <<'PY'
+import hashlib
+import os
+import tarfile
+import zipfile
+
+archive = os.environ["ARCHIVE"]
+dest = os.environ["DEST"]
+name = os.environ["NAME"]
+exe = os.environ["EXE"]
+if archive.endswith(".zip"):
+    with zipfile.ZipFile(archive) as zf:
+        zf.extractall(dest)
+elif archive.endswith(".tar.gz"):
+    with tarfile.open(archive, "r:gz") as tf:
+        if hasattr(tarfile, "data_filter"):
+            tf.extractall(dest, filter="data")
+        else:
+            tf.extractall(dest)
+else:
+    raise SystemExit(f"unknown archive: {archive}")
+
+root = os.path.join(dest, name)
+
+def member(rel):
+    return os.path.join(root, *rel.split("/"))
+
+required = [
+    f"yunqiagent{exe}",
+    f"yunqiagent-worker{exe}",
+    "LICENSE-MIT",
+    "LICENSE-APACHE",
+    "PACK-README.md",
+    "BUILD.txt",
+    "SHA256SUMS",
+    "docs/first-usable.md",
+]
+missing = [rel for rel in required if not os.path.isfile(member(rel))]
+if missing:
+    raise SystemExit("archive missing: " + ", ".join(missing))
+
+def digest(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as handle:
+        while True:
+            block = handle.read(1 << 20)
+            if not block:
+                break
+            h.update(block)
+    return h.hexdigest()
+
+seen = set()
+with open(member("SHA256SUMS"), encoding="utf-8") as handle:
+    for line in handle:
+        line = line.strip()
+        if not line:
+            continue
+        file_hash, rel = line.split("  ", 1)
+        got = digest(member(rel))
+        if got != file_hash:
+            raise SystemExit(f"checksum mismatch: {rel}")
+        seen.add(rel)
+expected = set(required) - {"SHA256SUMS"}
+if not expected <= seen:
+    raise SystemExit("SHA256SUMS missing: " + ", ".join(sorted(expected - seen)))
+PY
+
+if [[ "$archive_ext" == tar.gz ]]; then
+  extracted_cli="$verify_tmp/$name/yunqiagent"
+  chmod 755 "$extracted_cli" "$verify_tmp/$name/yunqiagent-worker"
+  grep -q 'desktop-stdio' <<<"$("$extracted_cli" --help)"
+fi
+
+printf '%s\n' "dist/${name}.${archive_ext}" > "$ROOT/dist/last-archive.txt"
+echo "packed dist/${name}.${archive_ext}"

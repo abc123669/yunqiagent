@@ -1,0 +1,125 @@
+# 第一版可用二进制包。
+#
+# pull_request：Linux 与 Windows 各编一次 release，上传 Actions 产物，不发 Release。
+# 推送匹配 v*-first-usable 的标签：同样打包，再挂到该标签的 GitHub Release（预发布）。
+#   只有 event_name == push 且 ref 是标签才会发 Release。
+# workflow_dispatch：只打包上传产物。即便对着标签点 Run workflow，也不发 Release。
+#
+# 预发布不会取代 v0.2.18 的 Latest。本工作流不跑 soak，也不改生产。
+
+name: Release packs
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - ".github/workflows/release-packs.yml"
+      - "scripts/package-first-usable.sh"
+      - "packaging/**"
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "docs/first-usable.md"
+      - "README.md"
+  push:
+    tags:
+      - "v*-first-usable"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: release-packs-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pack:
+    name: pack (${{ matrix.slug }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            slug: linux-x86_64
+            archive: dist/*.tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            slug: windows-x86_64
+            archive: dist/*.zip
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Rust 工具链
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: 依赖缓存
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: 编译并打包
+        shell: bash
+        env:
+          PACK_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || '0.1.0-first-usable' }}
+        run: bash scripts/package-first-usable.sh --build --target "${{ matrix.target }}"
+
+      - name: 上传压缩包
+        uses: actions/upload-artifact@v4
+        with:
+          name: pack-${{ matrix.slug }}
+          path: ${{ matrix.archive }}
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    name: 发布到 GitHub Release
+    needs: pack
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      actions: write
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 下载两个平台的包
+        uses: actions/download-artifact@v4
+        with:
+          pattern: pack-*
+          path: packs
+          merge-multiple: true
+
+      - name: 校验并创建预发布
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          linux=(packs/*linux-x86_64.tar.gz)
+          windows=(packs/*windows-x86_64.zip)
+          if [[ ${#linux[@]} -ne 1 || ${#windows[@]} -ne 1 ]]; then
+            echo "需要恰好一个 Linux tar.gz 和一个 Windows zip" >&2
+            ls -la packs >&2 || true
+            exit 1
+          fi
+          (
+            cd packs
+            sha256sum -- *.tar.gz *.zip > SHA256SUMS
+          )
+          gh release create "$GITHUB_REF_NAME" \
+            packs/*.tar.gz \
+            packs/*.zip \
+            packs/SHA256SUMS \
+            --prerelease \
+            --title "YunqiAgent ${GITHUB_REF_NAME} · 第一版可用二进制" \
+            --notes-file packaging/RELEASE-NOTES.md

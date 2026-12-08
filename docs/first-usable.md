@@ -1,14 +1,14 @@
 # 第一版可用：从源码跑 CLI、核心和服务
 
-这一页给朋友用。目标是：不装桌面、不开 TUI，从本仓库编译出命令行，配上本机数据库，跑通迁移和 Hub 冒烟。
+这一页给朋友用。目标是：不装桌面、不开 TUI，用命令行配上本机数据库，跑通迁移和 Hub 冒烟。可以直接下二进制包，也可以自己编译。
 
-它不是验收记录，也不是发布包说明。DIST-04 的 soak、SEC-05 的 shell 边界、LIFE-01 的真实 QQ 送达，都还按台账保持未关闭。见文末「已知缺口」。
+它不是验收记录。DIST-04 的 soak、SEC-05 的 shell 边界、LIFE-01 的真实 QQ 送达，都还按台账保持未关闭。见文末「已知缺口」。
 
 维护署名：云栖。本文件与仓库同许可（MIT OR Apache-2.0）。
 
 ## 在范围内
 
-- 两个二进制，都从本仓库编译，没有单独的下载地址：
+- 两个二进制。预发布包见下面「二进制包」，也可以从本仓库编译：
   - `yunqiagent`：`crates/yq-cli`，里面有迁移、配置、记忆、Hub、Master、OneBot / 官方 QQ 服务。
   - `yunqiagent-worker`：`crates/yq-worker`，本机发现执行器，以及连上 Master 之后跑任务。
 - 配置住在家目录的 `config.toml`，或用环境变量临时覆盖。密钥不要进仓库。
@@ -19,10 +19,30 @@
 
 - 桌面桥 `desktop-stdio` 和全屏 `tui`。它们在二进制里，但不是这条线的前提。
 - 没有 `serve-api` 子命令，仓库里也没有对外的 HTTP API 服务。`serve` 是 OneBot11 WebSocket。`serve-official` 是 QQ 开放平台机器人。Hub 里 OpenCode 标成 `http`，是去连外部已经启动的 `opencode serve`（默认 `http://127.0.0.1:4096`）。那个端口不属于 `yunqiagent`。
-- 没有可复制的二进制 URL，也没有 GitHub Release 资产。台账开头说的「完整包」是当时的源码归档，不是给朋友下载的安装包。
+- 二进制包只含上面两个程序、许可证和说明，没有 Linux 图形桌面，也没有 Windows 图形客户端。`desktop-stdio` 仍在 `yunqiagent` 里，给已经另有 Windows 桌面客户端的人做 NDJSON 桥。旧的 [v0.2.18](https://github.com/abc123669/yunqiagent/releases/tag/v0.2.18) AppImage / exe 是另一条桌面源码，不要和这个包混用。台账开头说的「完整包」是当时的源码归档，不是这个发布。
 - `systemd/install-official.sh` 不要跑。它写死了旧主机路径，会把 unit 装进系统目录并立刻重启。发布约束见 [release-rollback.md](release-rollback.md)。
 - `verify_phase1.sh` 不是这条入口。它假定特定磁盘、代理和本机容器用户。
 - `scripts/release-cutover.sh` 是隔离环境的检查和打印脚本，不是安装器。见下文「和发布脚本的关系」。
+
+## 二进制包
+
+预发布标签 [`v0.1.0-first-usable`](https://github.com/abc123669/yunqiagent/releases/tag/v0.1.0-first-usable)：
+
+- Linux x86_64：`yunqiagent-0.1.0-first-usable-linux-x86_64.tar.gz`
+- Windows x86_64：`yunqiagent-0.1.0-first-usable-windows-x86_64.zip`
+
+解压后先看包里的 `PACK-README.md`。两个程序要来自同一个包。Linux 没有单独的桌面图形程序；`tui` 只是终端界面。Windows 图形客户端不在本仓库，有那套客户端时才用 `desktop-stdio`。Linux 包在 `ubuntu-24.04` 上编译，需要 glibc 2.39 或更新。
+
+工作区版本仍是 `0.1.0`。标签上的 `first-usable` 只表示这一包，不是 2.0 Release，也不会把 DIST-04 标成已验收。它是预发布，不会取代 [v0.2.18](https://github.com/abc123669/yunqiagent/releases/tag/v0.2.18) 在 GitHub 上的 Latest。
+
+要自己重打：在仓库根目录运行 [`scripts/package-first-usable.sh`](../scripts/package-first-usable.sh) `--build`。包内 `PACK-README.md` 的标签和发布链接由 `PACK_VERSION` 填入。只有 `git push` 匹配 `v*-first-usable` 的标签时，[`.github/workflows/release-packs.yml`](../.github/workflows/release-packs.yml) 才会发 GitHub Release。Actions 里手动 `workflow_dispatch` 只上传产物，即使点在某个标签上也不发 Release。不要 force-push `main`。
+
+发布步骤：
+
+1. 含该 workflow 的提交就是要标记的那一次提交。
+2. `git tag -a v0.1.0-first-usable <提交> -m "yunqiagent 0.1.0 first-usable packs"`
+3. `git push origin v0.1.0-first-usable`
+4. 等 Release packs 工作流变绿。资产出现在上面的标签页，旁边有一份压缩包的 `SHA256SUMS`。
 
 ## 准备
 
