@@ -96,7 +96,6 @@ yq-heartbeat = { path = "crates/yq-heartbeat" }
 yq-distributed = { path = "crates/yq-distributed" }
 yq-redact      = { path = "crates/yq-redact" }
 yq-master = { path = "crates/yq-master" }
-yq-worker = { path = "crates/yq-worker" }
 yq-hub    = { path = "crates/yq-hub" }
 
 # ── 发布 / 性能 ──

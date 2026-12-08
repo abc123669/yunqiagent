@@ -11,6 +11,5 @@ authors.workspace      = true
 tokio     = { workspace = true }
 sqlx      = { workspace = true }
 thiserror = { workspace = true }
-anyhow    = { workspace = true }
 tracing   = { workspace = true }
 dotenvy   = { workspace = true }
