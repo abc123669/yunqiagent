@@ -670,7 +670,13 @@ impl HubRuntime {
                 return Ok(claimed);
             }
             if auto {
-                // 满载（或刚被别处领走）：下一轮再看。
+                // 领取返回 None 有两种原因：满载，或别处已经插入了执行行
+                // 而任务还停在 queued（starting 行写入后、状态改成 running 前）。
+                // 后者这个协程再也领不到，继续每 200ms 发一次容量事务只会空转。
+                if self.store.task_has_execution(task_id).await? {
+                    return Ok(None);
+                }
+                // 满载：下一轮再看。
                 tokio::time::sleep(QUEUED_CONSUMER_POLL).await;
                 continue;
             }
@@ -3078,6 +3084,62 @@ mod tests {
             "空位出现后任务必须真正跑起来，而不是留成 queued"
         );
         assert_eq!(fake.start_counter.load(Ordering::SeqCst), 1);
+    }
+
+    /// 回归：别处已经给这条 queued 任务写入 starting 行时，`spawn_task` 的
+    /// 领取协程必须退出，而不是把「领不到」一律当成满载、每 200ms 再发一次
+    /// 容量事务。starting 行写入后、任务状态改成 running 前存在这个窗口。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn capacity_wait_stops_when_another_consumer_already_inserted_execution() {
+        let store = Arc::new(InMemoryStore::new());
+        register_async(&store, "codex-cli", "cli").await;
+        let task_id = Uuid::new_v4();
+        store
+            .insert_task(&NewTask {
+                id: task_id,
+                goal: "claimed elsewhere".into(),
+                workspace: temp_workspace(),
+                executor: AUTO_EXECUTOR.into(),
+                model: None,
+                source: "hub".into(),
+                payload: json!({}),
+                idempotency_key: Some(format!("claimed-elsewhere-{task_id}")),
+            })
+            .await
+            .unwrap();
+        store
+            .insert_execution(&NewExecution {
+                id: Uuid::new_v4(),
+                task_id,
+                executor: AUTO_EXECUTOR.into(),
+                state: states::STARTING.into(),
+            })
+            .await
+            .unwrap();
+        assert!(store.task_has_execution(task_id).await.unwrap());
+        assert_eq!(
+            store.task_status(task_id).await.unwrap(),
+            Some(TaskStatus::Queued)
+        );
+
+        let fake = Arc::new(FakeExecutor::new(vec![ExecutorEvent::Completed {
+            exit_code: 0,
+            summary: "done".into(),
+        }]));
+        let manager = Manager::with_adapters(store.clone(), fake.clone(), fake.clone());
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(2),
+            manager.runtime().claim_when_auto_capacity(task_id),
+        )
+        .await
+        .expect("已有执行行时领取协程不应一直轮询");
+        assert_eq!(outcome.unwrap(), None);
+        assert_eq!(fake.start_counter.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            store.task_status(task_id).await.unwrap(),
+            Some(TaskStatus::Queued),
+            "退出等待不能改任务状态"
+        );
     }
 
     /// 回归：取消失败不能借用 `hub_task_events` 的序号。

@@ -365,6 +365,12 @@ pub trait HubStore: Send + Sync {
     async fn upsert_executor(&self, row: &ExecutorRow) -> Result<(), StoreError>;
     async fn list_executors(&self) -> Result<Vec<ExecutorRow>, StoreError>;
     async fn set_executor_enabled(&self, name: &str, enabled: bool) -> Result<(), StoreError>;
+    /// 这个任务是否已经有 `hub_executions` 行（任何状态）。
+    ///
+    /// 领取返回 `None` 时，调用方用它区分「满载，值得下一轮再试」和
+    /// 「别处已经领走（哪怕任务还停在 queued）」：后者再轮询也不会领到，
+    /// 应当停止重试。
+    async fn task_has_execution(&self, task_id: Uuid) -> Result<bool, StoreError>;
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -865,6 +871,15 @@ impl HubStore for PgStore {
             return Err(StoreError::ExecutorNotFound(name.to_string()));
         }
         Ok(())
+    }
+
+    async fn task_has_execution(&self, task_id: Uuid) -> Result<bool, StoreError> {
+        let existing: Option<Uuid> =
+            sqlx::query_scalar("SELECT id FROM hub_executions WHERE task_id = $1 LIMIT 1")
+                .bind(task_id)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(existing.is_some())
     }
 }
 
@@ -1482,6 +1497,11 @@ impl HubStore for InMemoryStore {
         row.enabled = enabled;
         row.updated_at = Utc::now();
         Ok(())
+    }
+
+    async fn task_has_execution(&self, task_id: Uuid) -> Result<bool, StoreError> {
+        let state = self.state.lock().expect("store lock");
+        Ok(state.executions.values().any(|row| row.task_id == task_id))
     }
 }
 

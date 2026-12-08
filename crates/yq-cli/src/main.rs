@@ -1276,7 +1276,24 @@ async fn cmd_hub_submit(
                 }
                 return Ok(());
             }
-            Some(_) => tokio::time::sleep(std::time::Duration::from_millis(200)).await,
+            Some(status) => {
+                // 仍是 queued 且没有执行行：开头那一次领取可能因为满载没领到。
+                // 这个进程里没有 serve 的常驻消费者，所以由 --wait 自己再试。
+                // 别处已经写入执行行时不再领取，只等那一方把任务推到终态。
+                if status == yq_hub::TaskStatus::Queued
+                    && !hub
+                        .store
+                        .task_has_execution(task_id)
+                        .await
+                        .context("执行记录查询失败")?
+                {
+                    hub.manager
+                        .drive_unstarted_task(task_id)
+                        .await
+                        .context("任务领取失败")?;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await
+            }
             None => {
                 println!("⚠️ 任务 {task_id} 在库中不存在（不应发生）");
                 return Ok(());
