@@ -70,7 +70,7 @@ jobs:
       # 每条用例一个新库：CREATE DATABASE 不能在事务里，所以单独一步
       - name: 建立一次性数据库
         run: |
-          for db in yq_upgrade_011 yq_provider_failover; do
+          for db in yq_upgrade_011 yq_provider_failover yq_hub_terminal; do
             psql -h 127.0.0.1 -U postgres -d postgres -c "CREATE DATABASE $db;"
           done
 
@@ -85,3 +85,9 @@ jobs:
         env:
           YQ_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/yq_provider_failover
         run: cargo test --locked -p yq-master --test provider_failover_db -- --ignored --nocapture --test-threads=1
+
+      # Hub 终态写入的并发围栏：两个终态写入只能有一个赢家（条件 UPDATE）
+      - name: terminal_state_db（并发终态写入不互相覆盖）
+        env:
+          YQ_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/yq_hub_terminal
+        run: cargo test --locked -p yq-hub --test terminal_state_db -- --ignored --nocapture --test-threads=1
