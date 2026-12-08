@@ -338,7 +338,9 @@ async fn monitor(
         match status {
             Ok(Some(status)) => {
                 children.lock().await.remove(&execution_id);
-                pids.lock().await.remove(&execution_id);
+                // 直接子进程被回收后，它派生的工具仍可能占着 stdout/stderr。
+                // 进程组 id 就是启动时记下的 pid；这里不能丢掉，否则后面的
+                // 超时和 cancel 找不到组，派生进程会继续写工作区。
                 let mut guard = runs.lock().await;
                 if let Some(record) = guard.get_mut(&execution_id) {
                     record.exit_code = status.code();
@@ -348,6 +350,11 @@ async fn monitor(
             Ok(None) if tokio::time::Instant::now() < deadline => {
                 if let Some(record) = runs.lock().await.get_mut(&execution_id) {
                     if record.process_exited && record.stdout_done && record.stderr_done {
+                        // cancel 可能已经把状态写成 Cancelled，并杀掉仍占着管道的派生进程。
+                        // 管道随后关闭时，不能把这次取消改写成 Completed/Failed。
+                        if record.state == ExecutionState::Cancelled {
+                            return;
+                        }
                         let output = sanitize_summary(&record.stdout);
                         let stderr = sanitize_diagnostic(&record.stderr);
                         let success = record.exit_code == Some(0);
@@ -399,15 +406,22 @@ async fn monitor(
                 tokio::time::sleep(POLL_INTERVAL).await;
             }
             Ok(None) => {
-                if let Some(mut child) = children.lock().await.remove(&execution_id) {
-                    if let Some(pid) = child.id() {
-                        crate::adapters::process::kill_group(pid);
-                    }
+                let stored_pid = pids.lock().await.remove(&execution_id);
+                let mut child = children.lock().await.remove(&execution_id);
+                // child.id() 在子进程已被 poll 到结束后返回 None。
+                // 回退到启动时保存的进程组 id，才能收掉仍活着的派生进程。
+                let group_pid = child.as_ref().and_then(|child| child.id()).or(stored_pid);
+                if let Some(pid) = group_pid {
+                    crate::adapters::process::kill_group(pid);
+                }
+                if let Some(child) = child.as_mut() {
                     let _ = child.kill().await;
                 }
-                pids.lock().await.remove(&execution_id);
                 let mut guard = runs.lock().await;
                 if let Some(record) = guard.get_mut(&execution_id) {
+                    if record.state == ExecutionState::Cancelled {
+                        return;
+                    }
                     record.state = ExecutionState::Failed;
                     let seq = record.events.last().map_or(1, |(seq, _)| seq + 1);
                     record.events.push((
@@ -492,25 +506,42 @@ impl AgentExecutor for DshHeadlessAdapter {
     }
 
     async fn cancel(&self, execution_id: ExecutionId) -> Result<(), ExecutorError> {
-        let mut guard = self.children.lock().await;
-        let child = guard
-            .get_mut(&execution_id)
-            .ok_or(ExecutorError::UnknownExecution { execution_id })?;
-        if let Some(pid) = child.id() {
+        let stored_pid = self.pids.lock().await.get(&execution_id).copied();
+        let mut child = self.children.lock().await.remove(&execution_id);
+        let state = self
+            .runs
+            .lock()
+            .await
+            .get(&execution_id)
+            .map(|record| record.state);
+        let Some(state) = state else {
+            return Err(ExecutorError::UnknownExecution { execution_id });
+        };
+        // 已经终态：不要用保存的进程组 id 再发信号。组长被回收且组已空之后，
+        // 这个数字可能被复用。直接子进程句柄还在时，沿用原来的 kill。
+        let terminal = matches!(
+            state,
+            ExecutionState::Completed | ExecutionState::Failed | ExecutionState::Cancelled
+        );
+        if child.is_none() && terminal {
+            return Err(ExecutorError::UnknownExecution { execution_id });
+        }
+        let group_pid = child.as_ref().and_then(|child| child.id()).or(stored_pid);
+        if let Some(pid) = group_pid {
             crate::adapters::process::kill_group(pid);
         }
-        child
-            .kill()
-            .await
-            .map_err(|error| ExecutorError::ProcessFailed {
-                message: sanitize_diagnostic(&error.to_string()),
-            })?;
-        drop(guard);
+        if let Some(child) = child.as_mut() {
+            child
+                .kill()
+                .await
+                .map_err(|error| ExecutorError::ProcessFailed {
+                    message: sanitize_diagnostic(&error.to_string()),
+                })?;
+        }
         if let Some(record) = self.runs.lock().await.get_mut(&execution_id) {
             record.state = ExecutionState::Cancelled;
         }
         self.pids.lock().await.remove(&execution_id);
-        self.children.lock().await.remove(&execution_id);
         Ok(())
     }
 
@@ -637,6 +668,133 @@ mod tests {
             ExecutionState::Cancelled
         );
         let _ = std::fs::remove_file(path);
+    }
+
+    fn unix_process_running(pid: u32) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+                return false;
+            };
+            // /proc/<pid>/stat 的 comm 可能含空格，状态字符在最后一个 ')' 之后。
+            let Some(end) = stat.rfind(')') else {
+                return false;
+            };
+            let state = stat[end + 1..].trim_start().chars().next();
+            !matches!(state, Some('Z' | 'X') | None)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            // SAFETY: 信号 0 只做存在性检查。非 Linux 没有 /proc/<pid>/stat。
+            unsafe { libc::kill(pid as i32, 0) == 0 }
+        }
+    }
+
+    fn fake_dsh_exits_leaving_descendant(pidfile: &std::path::Path) -> std::path::PathBuf {
+        let pidfile = pidfile.display();
+        fake_dsh(&format!(
+            "#!/bin/sh
+read goal || true
+sleep 60 &
+echo $! > '{pidfile}'
+exit 0
+"
+        ))
+    }
+
+    async fn wait_for_pidfile(pidfile: &std::path::Path) -> u32 {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Ok(text) = std::fs::read_to_string(pidfile) {
+                    if let Ok(pid) = text.trim().parse::<u32>() {
+                        break pid;
+                    }
+                }
+                tokio::time::sleep(POLL_INTERVAL).await;
+            }
+        })
+        .await
+        .expect("descendant pid file")
+    }
+
+    async fn wait_until_child_handle_gone(adapter: &DshHeadlessAdapter, execution_id: ExecutionId) {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if !adapter.children.lock().await.contains_key(&execution_id) {
+                    break;
+                }
+                tokio::time::sleep(POLL_INTERVAL).await;
+            }
+        })
+        .await
+        .expect("direct child should be reaped while descendant holds the pipe");
+    }
+
+    async fn wait_until_descendant_stopped(pid: u32) {
+        let mut stopped = false;
+        for _ in 0..50 {
+            if !unix_process_running(pid) {
+                stopped = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            stopped,
+            "descendant {pid} survived after the process group should have been killed"
+        );
+    }
+
+    #[tokio::test]
+    async fn timeout_kills_descendant_after_direct_child_exits() {
+        let pidfile = std::env::temp_dir().join(format!("dsh-descendant-{}.pid", Uuid::new_v4()));
+        let path = fake_dsh_exits_leaving_descendant(&pidfile);
+        let adapter = DshHeadlessAdapter::with_executable(&path);
+        let mut request = crate::manager::tests_support::sample_request("dsh-timeout-descendant");
+        request.task.timeout_seconds = Some(1);
+        let handle = adapter.start(request).await.unwrap();
+        let descendant = wait_for_pidfile(&pidfile).await;
+        assert!(unix_process_running(descendant), "descendant should start");
+        wait_until_child_handle_gone(&adapter, handle.execution_id).await;
+
+        tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                let state = adapter.get_status(handle.execution_id).await.unwrap().state;
+                if state == ExecutionState::Failed {
+                    break;
+                }
+                tokio::time::sleep(POLL_INTERVAL).await;
+            }
+        })
+        .await
+        .expect("timeout should mark the execution failed");
+
+        wait_until_descendant_stopped(descendant).await;
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(pidfile);
+    }
+
+    #[tokio::test]
+    async fn cancel_kills_descendant_after_direct_child_exits() {
+        let pidfile =
+            std::env::temp_dir().join(format!("dsh-cancel-descendant-{}.pid", Uuid::new_v4()));
+        let path = fake_dsh_exits_leaving_descendant(&pidfile);
+        let adapter = DshHeadlessAdapter::with_executable(&path);
+        let mut request = crate::manager::tests_support::sample_request("dsh-cancel-descendant");
+        request.task.timeout_seconds = Some(30);
+        let handle = adapter.start(request).await.unwrap();
+        let descendant = wait_for_pidfile(&pidfile).await;
+        assert!(unix_process_running(descendant), "descendant should start");
+        wait_until_child_handle_gone(&adapter, handle.execution_id).await;
+
+        adapter.cancel(handle.execution_id).await.unwrap();
+        assert_eq!(
+            adapter.get_status(handle.execution_id).await.unwrap().state,
+            ExecutionState::Cancelled
+        );
+        wait_until_descendant_stopped(descendant).await;
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(pidfile);
     }
 
     #[tokio::test]
