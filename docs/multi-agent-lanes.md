@@ -62,7 +62,7 @@ CI 全绿，并且和仍在认领中的路径没有冲突，就可以合。云�
 
 | 代理 | 车道 | 分支 | 触及路径 | PR | 开始（Asia/Shanghai） |
 | --- | --- | --- | --- | --- | --- |
-| 小云巡查 | A | `patrol/atomic-executor-reservation` | `crates/yq-hub/src/manager.rs`、`crates/yq-hub/src/store.rs`、`crates/yq-hub/tests/capacity_claim_db.rs`、本文件、`docs/upgrade-ledger.md` | TBD | 2026-12-09 07:18 |
+| 小云巡查 | A | `patrol/atomic-executor-reservation` | `crates/yq-hub/src/manager.rs`、`crates/yq-hub/src/store.rs`、`crates/yq-hub/tests/capacity_claim_db.rs`、本文件、`docs/upgrade-ledger.md` | [#50](https://github.com/abc123669/yunqiagent/pull/50) | 2026-12-09 07:18 |
 | （空，待云栖点名） | B | — | — | — | — |
 
 分支或 PR 一旦出现，由占着这一行的代理把 `尚未推送` / `TBD` 改成实链。
