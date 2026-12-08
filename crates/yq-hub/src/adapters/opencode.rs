@@ -61,9 +61,35 @@ impl Default for RunRecord {
     }
 }
 
+/// 控制面 HTTP 客户端：健康检查、建会话、`prompt_async` 都是一次性短请求，
+/// 用总超时兜住卡死的服务端。
+fn control_http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(60))
+        .build()
+        .expect("reqwest control client")
+}
+
+/// 事件流 HTTP 客户端：`GET /event` 是长连接，**绝不能**设总超时。
+///
+/// reqwest 的 `timeout` 是「从连接开始算到响应体读完」的总截止（见
+/// `ClientBuilder::timeout` 文档），健康的长流也会在到点时被掐断——
+/// 与 `yq-llm::build_http_client` 的同一条纪律一致。只设连接截止；
+/// 真正卡死的流由 manager 的任务级看门狗（`ceiling`）收掉。
+fn stream_http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .build()
+        .expect("reqwest stream client")
+}
+
 pub struct OpenCodeAdapter {
     base_url: String,
+    /// 短请求（health / session / prompt_async）：带总超时。
     http: reqwest::Client,
+    /// 长连接事件流（`GET /event`）：只设连接截止，无总超时。
+    stream_http: reqwest::Client,
     runs: Arc<Mutex<HashMap<ExecutionId, RunRecord>>>,
     /// 活跃 SSE 流的关停句柄：tx drop → 流终止。
     streams: Arc<Mutex<HashMap<ExecutionId, tokio::sync::oneshot::Sender<()>>>>,
@@ -76,10 +102,8 @@ impl OpenCodeAdapter {
                 std::env::var("YQ_HUB_OPENCODE_URL")
                     .unwrap_or_else(|_| DEFAULT_BASE_URL.to_string())
             }),
-            http: reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(60))
-                .build()
-                .expect("reqwest client"),
+            http: control_http_client(),
+            stream_http: stream_http_client(),
             runs: Arc::new(Mutex::new(HashMap::new())),
             streams: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -187,7 +211,9 @@ impl OpenCodeAdapter {
 
     /// 后台 SSE 泵：GET /event → map_opencode_event → local seq 缓冲。
     async fn spawn_event_pump(&self, execution_id: ExecutionId, session_id: String) {
-        let http = self.http.clone();
+        // 长连接必须走无总超时的客户端：复用控制面客户端会在 60s 截止点
+        // 把仍在推进的事件流掐断（sse_read_failed → 任务被判失败）。
+        let http = self.stream_http.clone();
         let base_url = self.base_url.clone();
         let auth = self.credentials();
         let runs = Arc::clone(&self.runs);
@@ -655,6 +681,65 @@ mod tests {
             adapter.get_status(id).await.unwrap().state,
             ExecutionState::Running
         );
+    }
+
+    /// SSE 服务端：先回 200 + 一段事件，隔 `delay_ms` 再发第二段并关连接。
+    async fn serve_two_chunks(delay_ms: u64) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = socket.read(&mut buf).await;
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n")
+                .await
+                .unwrap();
+            socket.write_all(b"data: one\n\n").await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+            let _ = socket.write_all(b"data: two\n\n").await;
+            let _ = socket.shutdown().await;
+        });
+        (format!("http://{addr}/event"), handle)
+    }
+
+    /// 读到响应体结束；任一段读取报错即返回 Err。
+    async fn read_event_body(client: &reqwest::Client, url: &str) -> Result<String, ()> {
+        use futures_util::StreamExt;
+        let response = client.get(url).send().await.map_err(|_| ())?;
+        let mut stream = response.bytes_stream();
+        let mut body = String::new();
+        while let Some(chunk) = stream.next().await {
+            body.push_str(&String::from_utf8_lossy(&chunk.map_err(|_| ())?));
+        }
+        Ok(body)
+    }
+
+    #[tokio::test]
+    async fn sse_stream_is_not_cut_by_a_total_request_timeout() {
+        // 回归：SSE 泵曾复用带 60s 总超时的控制面客户端。reqwest 的 `timeout`
+        // 是「连接开始 → 响应体读完」的总截止，任何超过 60s 的 opencode 任务
+        // 都会在响应体读取阶段被掐断（`sse_read_failed` → 任务永久失败）。
+        // 这里用极短的总超时复现：控制面客户端读不完慢响应体，流客户端可以。
+        let (url, server) = serve_two_chunks(150).await;
+        let control = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_millis(50))
+            .build()
+            .unwrap();
+        assert!(
+            read_event_body(&control, &url).await.is_err(),
+            "控制面总超时应当掐断慢响应体"
+        );
+        server.await.unwrap();
+
+        let (url, server) = serve_two_chunks(150).await;
+        let body = read_event_body(&stream_http_client(), &url)
+            .await
+            .expect("事件流客户端不应有总超时");
+        assert!(body.contains("data: one"), "{body}");
+        assert!(body.contains("data: two"), "{body}");
+        server.await.unwrap();
     }
 
     // 真实 serve 联调路径（POST /session、SSE 字段锁定）标 ignore：

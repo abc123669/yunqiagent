@@ -36,6 +36,8 @@ pub fn sensitive_key(key: &str) -> bool {
     ) || key.ends_with("_api_key")
         || key.ends_with("_token")
         || key.ends_with("_secret")
+        || key.ends_with("_password")
+        || key.ends_with("_passwd")
 }
 
 /// 认证方案词：凭据在它后面那个词里。
@@ -235,6 +237,8 @@ fn sensitive_key_bytes(candidate: &[u8]) -> bool {
         || bytes_ends_with_normalized(candidate, "_api_key")
         || bytes_ends_with_normalized(candidate, "_token")
         || bytes_ends_with_normalized(candidate, "_secret")
+        || bytes_ends_with_normalized(candidate, "_password")
+        || bytes_ends_with_normalized(candidate, "_passwd")
 }
 
 /// 在一个空白分隔的词里定位敏感键赋值。
@@ -260,7 +264,18 @@ fn split_sensitive_assignment(word: &str) -> Option<(&str, &str)> {
                 Some((start, end)) => &bytes[start..end],
                 None => &[],
             };
-            let left_sensitive = sensitive_key_bytes(candidate);
+            let mut left_sensitive = sensitive_key_bytes(candidate);
+            // PR #11 把键收成紧邻分隔符的标识符后，点号或斜杠后面的裸 key
+            // （primary.key=value、/var/key=abc）也会命中敏感键 key，整个词
+            // 被换成 [REDACTED]。裸 key 只有在它本身就是这个键时才算凭据。
+            // password/token/secret 这类更具体的键不受影响。
+            if left_sensitive && bytes_eq_normalized(candidate, "key") {
+                if let Some((start, _)) = run {
+                    if start > 0 && matches!(bytes[start - 1], b'.' | b'/' | b'\\') {
+                        left_sensitive = false;
+                    }
+                }
+            }
             let scheme_sep = ch == b':'
                 && bytes.get(index + 1) == Some(&b'/')
                 && bytes.get(index + 2) == Some(&b'/');
@@ -681,6 +696,65 @@ mod tests {
         );
     }
 
+    #[test]
+    fn keeps_dotted_or_path_bare_key() {
+        // 回归：PR #11 把键改成紧邻分隔符的标识符后，点号或斜杠后的裸 key
+        // 被当成敏感键 key，整个词（包括同一段紧凑 JSON 里的其它字段）被抹掉。
+        for input in [
+            "primary.key=value",
+            "sort.key=ascending",
+            "foreign.key=users.id",
+            r#"{"primary.key":"id","message":"visible-context","status":200}"#,
+            "https://example.com/?primary.key=value",
+            "https://example.com/path/key=abc",
+            "/var/key=abc",
+            r"C:\temp\key=abc",
+        ] {
+            assert_eq!(redact_secrets(input), input, "{input}");
+        }
+    }
+
+    #[test]
+    fn still_redacts_bare_key_when_it_is_the_key() {
+        for (input, secret) in [
+            ("key=abcSECRET", "abcSECRET"),
+            (r#""key":"abcSECRET""#, "abcSECRET"),
+            (r#"{"a":1,"key":"abcSECRET"}"#, "abcSECRET"),
+            ("map[key:abcSECRET]", "abcSECRET"),
+            (
+                r#"{"model":"gpt","api_key":"sk-abcSECRET"}"#,
+                "sk-abcSECRET",
+            ),
+            ("db.password=hunter2SECRET", "hunter2SECRET"),
+            ("db.token=abcSECRET", "abcSECRET"),
+        ] {
+            let out = redact_secrets(input);
+            assert!(!out.contains(secret), "{input} -> {out}");
+            assert!(out.contains("[REDACTED]"), "{input} -> {out}");
+        }
+    }
+
+    #[test]
+    fn redacts_password_suffix_keys_and_cli_flags() {
+        // 回归：敏感键后缀只有 _api_key/_token/_secret，db_password、
+        // OPENCODE_SERVER_PASSWORD、命令行 --password 会把口令原文留在诊断里。
+        for (input, secret) in [
+            ("db_password=hunter2SECRET", "hunter2SECRET"),
+            ("DB_PASSWORD=hunter2SECRET", "hunter2SECRET"),
+            ("OPENCODE_SERVER_PASSWORD=hunter2SECRET", "hunter2SECRET"),
+            ("--password=hunter2SECRET", "hunter2SECRET"),
+            ("--password hunter2SECRET", "hunter2SECRET"),
+            ("--passwd=hunter2SECRET", "hunter2SECRET"),
+            ("mysql_passwd=hunter2SECRET", "hunter2SECRET"),
+        ] {
+            let out = redact_secrets(input);
+            assert!(!out.contains(secret), "{input} -> {out}");
+            assert!(out.contains("[REDACTED]"), "{input} -> {out}");
+        }
+        let json = redact_json_body(r#"{"db_password":"hunter2SECRET","ok":true}"#);
+        assert!(!json.contains("hunter2SECRET"), "{json}");
+        assert!(json.contains("[REDACTED]"), "{json}");
+    }
     #[test]
     fn preserves_line_breaks_and_indentation() {
         // 回归：逐词 `split_whitespace` 再 `join(" ")` 会把 agent 的多行输出压成
