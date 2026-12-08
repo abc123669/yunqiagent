@@ -241,7 +241,10 @@ pub fn decide_takeover(
 /// 活跃执行登记（cancel 路径按 task 找到 adapter+execution）。
 #[derive(Debug, Clone)]
 struct ActiveRun {
+    /// adapter.start 返回的句柄。取消和状态查询用它。
     execution_id: ExecutionId,
+    /// hub_executions.id。领取时单独生成，和 adapter 句柄不是同一个 UUID。
+    execution_row_id: Uuid,
     executor: String,
 }
 
@@ -488,7 +491,11 @@ impl Manager {
                 "cancel_failed: {}",
                 crate::adapters::sanitize_diagnostic(&error.to_string())
             );
-            if let Err(note_error) = self.store.set_execution_note(run.execution_id, &note).await {
+            if let Err(note_error) = self
+                .store
+                .set_execution_note(run.execution_row_id, &note)
+                .await
+            {
                 tracing::warn!("hub task {task_id} 取消失败备注写入失败: {note_error}");
             }
             return Ok(false);
@@ -1178,6 +1185,7 @@ async fn run_task(
         task_id,
         ActiveRun {
             execution_id,
+            execution_row_id,
             executor: executor.clone(),
         },
     );
@@ -3094,10 +3102,14 @@ mod tests {
         ]));
         let manager = Manager::with_adapters(store.clone(), fake.clone(), fake.clone());
         let task_id = seed_task(&store, TaskStatus::Running, None).await;
-        let execution_id = Uuid::new_v4();
+        // 领取写入的 hub_executions.id 和 adapter.start 返回的句柄是两个 UUID。
+        // 以前这里共用一个值，取消失败备注写错行时测试仍会通过。
+        let adapter_execution_id = Uuid::new_v4();
+        let execution_row_id = Uuid::new_v4();
+        assert_ne!(adapter_execution_id, execution_row_id);
         store
             .insert_execution(&NewExecution {
-                id: execution_id,
+                id: execution_row_id,
                 task_id,
                 executor: "codex-cli".into(),
                 state: states::RUNNING.into(),
@@ -3107,7 +3119,8 @@ mod tests {
         manager.active.lock().await.insert(
             task_id,
             ActiveRun {
-                execution_id,
+                execution_id: adapter_execution_id,
+                execution_row_id,
                 executor: "codex-cli".into(),
             },
         );
@@ -3132,7 +3145,7 @@ mod tests {
             .await
             .unwrap()
             .into_iter()
-            .find(|row| row.id == execution_id)
+            .find(|row| row.id == execution_row_id)
             .expect("执行行仍在");
         assert!(
             row.note.unwrap_or_default().contains("cancel_failed"),

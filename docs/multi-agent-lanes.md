@@ -58,11 +58,11 @@ CI 全绿，并且和仍在认领中的路径没有冲突，就可以合。云�
 
 ## 当前占用
 
-快照时间：2026-12-08 22:37 +08。开着的 PR：[#31](https://github.com/abc123669/yunqiagent/pull/31)（第一版可用二进制包）。
+快照时间：2026-12-09 01:16 +08。开着的 PR：无。[#31](https://github.com/abc123669/yunqiagent/pull/31) 已合入 `main`（`73c05a12`），二进制包路径的占用已释放。
 
 | 代理 | 车道 | 分支 | 触及路径 | PR | 开始（Asia/Shanghai） |
 | --- | --- | --- | --- | --- | --- |
-| 小云 · 云端 agent（第一版可用二进制包） | A | `cursor/first-usable-packs-123b` | 二进制包：`scripts/package-first-usable.sh`、`.github/workflows/release-packs.yml`、`packaging/PACK-README.md`、`packaging/RELEASE-NOTES.md`；`docs/first-usable.md` 与 `README.md` 只补下载地址和桌面范围；`.gitignore` 的 `/dist`；本表这一行。不改生产、不改 `.env`、不把 DIST-04 soak 标成已验收 | [#31](https://github.com/abc123669/yunqiagent/pull/31) | 2026-12-08 22:16 |
+| （空） | A | — | — | — | — |
 | （空，待云栖点名） | B | — | — | — | — |
 
 分支或 PR 一旦出现，由占着这一行的代理把 `尚未推送` / `TBD` 改成实链。
@@ -73,4 +73,4 @@ CI 全绿，并且和仍在认领中的路径没有冲突，就可以合。云�
 - SEC-05：[#25](https://github.com/abc123669/yunqiagent/pull/25) 已于 2026-12-08 21:15 +08 合入 `main`（`081ba1a`）。这是部分修复，不是一条占用。后续加深从这条 `main` 另开小片。
 - LIFE-01：[#28](https://github.com/abc123669/yunqiagent/pull/28) 已合入 `main`（`df99c05`）。部分修复，不是一条占用。真实 QQ 送达未验收。原先占着 life 路径的那一行已释放。
 - DIST-04 仍是部分修复。[#24](https://github.com/abc123669/yunqiagent/pull/24) 只让两条真库用例可在 CI 里跑。soak 未验收。
-- 第一版可用文档：[#29](https://github.com/abc123669/yunqiagent/pull/29) 已合入 `main`（`fa28cc1`）。占用行已释放。`docs/first-usable.md` 是朋友入口，不是验收。[#30](https://github.com/abc123669/yunqiagent/pull/30) 已合入 `main`（`79f605a`），只做这行释放。二进制包由上面的占用接着改下载地址。
+- 第一版可用文档：[#29](https://github.com/abc123669/yunqiagent/pull/29) 已合入 `main`（`fa28cc1`）。占用行已释放。`docs/first-usable.md` 是朋友入口，不是验收。[#30](https://github.com/abc123669/yunqiagent/pull/30) 已合入 `main`（`79f605a`），只做这行释放。二进制包 [#31](https://github.com/abc123669/yunqiagent/pull/31) 已合入，上面那一行占用已释放。
