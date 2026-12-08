@@ -2,9 +2,11 @@
 
 这是命令行和 Worker，不是安装器，也不是 2.0 正式版。解压后两个程序放在同一目录，要一起用、一起换。不要拿这个包去切换生产。
 
-工作区版本号是 `0.1.0`。这一包的标记是 `v0.1.0-first-usable`，用来和旧桌面安装包 `v0.2.18`、源码预发布 `v2.0.0-dev` 分开。DIST-04 的长时间 soak、跨机和断电都还没有验收。
+工作区版本号是 `0.1.0`。这一包的标记是 `__PACK_TAG__`，用来和旧桌面安装包 `v0.2.18`、源码预发布 `v2.0.0-dev` 分开。DIST-04 的长时间 soak、跨机和断电都还没有验收。
 
-发布页：<https://github.com/abc123669/yunqiagent/releases/tag/v0.1.0-first-usable>
+发布页：<https://github.com/abc123669/yunqiagent/releases/tag/__PACK_TAG__>
+
+上面的标签名和发布链接由打包脚本按 `--version` 或环境变量 `PACK_VERSION` 填入；缺省是 `v0.1.0-first-usable`。
 
 ## 里面有什么
 

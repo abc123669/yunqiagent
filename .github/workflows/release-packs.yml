@@ -2,7 +2,8 @@
 #
 # pull_request：Linux 与 Windows 各编一次 release，上传 Actions 产物，不发 Release。
 # 推送匹配 v*-first-usable 的标签：同样打包，再挂到该标签的 GitHub Release（预发布）。
-# workflow_dispatch：只打包上传产物，不发 Release。
+#   只有 event_name == push 且 ref 是标签才会发 Release。
+# workflow_dispatch：只打包上传产物。即便对着标签点 Run workflow，也不发 Release。
 #
 # 预发布不会取代 v0.2.18 的 Latest。本工作流不跑 soak，也不改生产。
 
@@ -81,7 +82,7 @@ jobs:
   publish:
     name: 发布到 GitHub Release
     needs: pack
-    if: github.ref_type == 'tag'
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-24.04
     permissions:
       contents: write

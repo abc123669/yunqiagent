@@ -138,7 +138,21 @@ cp "$cli" "$worker" "$stage/"
 chmod 755 "$stage/yunqiagent$exe" "$stage/yunqiagent-worker$exe" || true
 cp "$ROOT/LICENSE-MIT" "$ROOT/LICENSE-APACHE" "$stage/"
 cp "$ROOT/docs/first-usable.md" "$stage/docs/first-usable.md"
-cp "$ROOT/packaging/PACK-README.md" "$stage/PACK-README.md"
+pack_tag="v${VERSION}"
+PACK_TAG="$pack_tag" SRC="$ROOT/packaging/PACK-README.md" DST="$stage/PACK-README.md" "$PY" - <<'PY'
+import os
+from pathlib import Path
+
+src = Path(os.environ["SRC"]).read_text(encoding="utf-8")
+tag = os.environ["PACK_TAG"]
+if "__PACK_TAG__" not in src:
+    raise SystemExit("packaging/PACK-README.md 缺少 __PACK_TAG__ 占位符")
+text = src.replace("__PACK_TAG__", tag)
+if "__PACK_TAG__" in text:
+    raise SystemExit("PACK-README 仍有未替换的 __PACK_TAG__")
+with open(os.environ["DST"], "w", encoding="utf-8", newline="\n") as handle:
+    handle.write(text if text.endswith("\n") else text + "\n")
+PY
 
 cargo_version=$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$ROOT/Cargo.toml" | head -n 1)
 git_sha=$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo unknown)

@@ -35,7 +35,7 @@
 
 工作区版本仍是 `0.1.0`。标签上的 `first-usable` 只表示这一包，不是 2.0 Release，也不会把 DIST-04 标成已验收。它是预发布，不会取代 [v0.2.18](https://github.com/abc123669/yunqiagent/releases/tag/v0.2.18) 在 GitHub 上的 Latest。
 
-要自己重打：在仓库根目录运行 [`scripts/package-first-usable.sh`](../scripts/package-first-usable.sh) `--build`。推送匹配 `v*-first-usable` 的标签后，[`.github/workflows/release-packs.yml`](../.github/workflows/release-packs.yml) 会在 Linux 与 Windows runner 上各打一包，并挂到该标签的 Release。Actions 里也可以手动跑 `workflow_dispatch`（只上传产物，不发 Release）。不要 force-push `main`。
+要自己重打：在仓库根目录运行 [`scripts/package-first-usable.sh`](../scripts/package-first-usable.sh) `--build`。包内 `PACK-README.md` 的标签和发布链接由 `PACK_VERSION` 填入。只有 `git push` 匹配 `v*-first-usable` 的标签时，[`.github/workflows/release-packs.yml`](../.github/workflows/release-packs.yml) 才会发 GitHub Release。Actions 里手动 `workflow_dispatch` 只上传产物，即使点在某个标签上也不发 Release。不要 force-push `main`。
 
 发布步骤：
 
