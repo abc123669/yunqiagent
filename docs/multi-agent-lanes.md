@@ -62,13 +62,14 @@ CI 全绿，并且和仍在认领中的路径没有冲突，就可以合。云�
 
 | 代理 | 车道 | 分支 | 触及路径 | PR | 开始（Asia/Shanghai） |
 | --- | --- | --- | --- | --- | --- |
-| 小云（巡查） | A | `patrol/route-reserve-in-flight-claims` | `crates/yq-hub/src/{manager,routing,store}.rs`、`crates/yq-hub/tests/capacity_claim_db.rs` | [#48](https://github.com/abc123669/yunqiagent/pull/48) | 2026-12-09 06:35 |
+| （空，待认领） | A | — | — | — | — |
 | （空，待云栖点名） | B | — | — | — | — |
 
 分支或 PR 一旦出现，由占着这一行的代理把 `尚未推送` / `TBD` 改成实链。
 
 备注：
 
+- 2026-12-09 06:35 起的 Lane A 占用（`patrol/route-reserve-in-flight-claims`，路由按执行器预留在途领取 + 容量全满时留在队列）已随 [#48](https://github.com/abc123669/yunqiagent/pull/48) 合入 `main`（`0e61fb6`），占用行已释放。仍不是按执行器的原子预留。
 - SEC-04：[#27](https://github.com/abc123669/yunqiagent/pull/27) 已合入 `main`（`74b3079`）。上一行占用已释放，不再占着检查点 / 工具证据 / 控制台脱敏路径。[#32](https://github.com/abc123669/yunqiagent/pull/32) 已合入 `main`（`01bc95d`）：检查点参数预览先脱敏再截断，TUI 错误事件同样脱敏。仍是部分修复，不是一条占用。
 - SEC-05：[#25](https://github.com/abc123669/yunqiagent/pull/25) 已于 2026-12-08 21:15 +08 合入 `main`（`081ba1a`）。这是部分修复，不是一条占用。后续加深从这条 `main` 另开小片。
 - LIFE-01：[#28](https://github.com/abc123669/yunqiagent/pull/28) 已合入 `main`（`df99c05`）。部分修复，不是一条占用。真实 QQ 送达未验收。原先占着 life 路径的那一行已释放。
