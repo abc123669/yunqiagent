@@ -200,42 +200,53 @@ fn sensitive_key_bytes(candidate: &[u8]) -> bool {
 
 /// 在一个空白分隔的词里定位敏感键赋值。
 ///
-/// 从左到右扫描冒号和等号，返回第一处左侧经 trim_token_punct 后属于敏感键的切分。
+/// 从左到右扫描冒号和等号，返回第一处左侧标识符串属于敏感键的切分。
 /// :// 只在左侧不是敏感键时当作 URL 方案跳过，因此 password://hunter2 仍按
 /// 冒号键值脱敏，而 https://example.com 不会被当成键。
 ///
-/// 扫描时记住两端包裹字符之内、当前分隔符之前的最后一个标识符位置，
-/// 每个分隔符只做常数次键名比较，避免对不断变长的前缀反复规范化。
+/// 键取的是**紧邻分隔符的那一段标识符**，不是整段前缀。紧凑 JSON 与
+/// 结构化转储里敏感键常常不是词里的第一个键
+/// （`{"model":"gpt","api_key":"…"}`、`map[api_key:…]`、
+/// `headers={"x-api-key":"…"}`），把整段前缀当键名会永远对不上。
+/// 每遇到一个分隔符只比较一次定长标识符串，扫描保持线性。
 fn split_sensitive_assignment(word: &str) -> Option<(&str, &str)> {
     let bytes = word.as_bytes();
-    let mut lead = 0;
-    while lead < bytes.len() && !is_ident_byte(bytes[lead]) {
-        lead += 1;
-    }
-
-    let mut last_ident_end: Option<usize> = None;
+    let mut run: Option<(usize, usize)> = None;
+    let mut prev_ident = false;
     let mut index = 0;
     while index < bytes.len() {
         let ch = bytes[index];
         if ch == b':' || ch == b'=' {
-            let candidate = match last_ident_end {
-                Some(end) if end > lead => &bytes[lead..end],
-                _ => &[],
+            let candidate: &[u8] = match run {
+                Some((start, end)) => &bytes[start..end],
+                None => &[],
             };
             let left_sensitive = sensitive_key_bytes(candidate);
             let scheme_sep = ch == b':'
                 && bytes.get(index + 1) == Some(&b'/')
                 && bytes.get(index + 2) == Some(&b'/');
             if scheme_sep && !left_sensitive {
+                // URL 方案不是键值，跳过 :// 并重新开始一个新的标识符串。
                 index += 3;
+                run = None;
+                prev_ident = false;
                 continue;
             }
             if left_sensitive {
-                return Some((&word[..index], &word[index + 1..]));
+                let (start, end) = run.unwrap_or((index, index));
+                return Some((&word[start..end], &word[index + 1..]));
             }
-        }
-        if is_ident_byte(ch) {
-            last_ident_end = Some(index + 1);
+            // 键名之后、分隔符之前可能还有收尾的引号/括号，
+            // 例如 `{"api_key":`，它们不清掉已扫到的标识符串。
+            prev_ident = false;
+        } else if is_ident_byte(ch) {
+            run = Some(match run {
+                Some((start, _)) if prev_ident => (start, index + 1),
+                _ => (index, index + 1),
+            });
+            prev_ident = true;
+        } else {
+            prev_ident = false;
         }
         index += 1;
     }
@@ -570,6 +581,44 @@ mod tests {
             redact_secrets("see https://example.com/path"),
             "see https://example.com/path"
         );
+    }
+
+    #[test]
+    fn redacts_sensitive_key_after_other_keys_in_one_word() {
+        // 回归：键取的是整个前缀（从词首第一个标识符算起）时，只有敏感键是
+        // 词里第一个键才认得出。紧凑 JSON 与结构化转储里敏感键常常排在后面，
+        // 这时凭据会原样留在事件表和诊断里。
+        for (input, secret) in [
+            (r#"{"a":1,"password":"hunter2"}"#, "hunter2"),
+            (
+                r#"{"model":"gpt","api_key":"sk-abc123SECRET","n":2}"#,
+                "sk-abc123SECRET",
+            ),
+            (r#"{"a":{"api_key":"sk-nestedSECRET"}}"#, "sk-nestedSECRET"),
+            ("map[api_key:hunter2]", "hunter2"),
+            (r#"headers={"x-api-key":"abc=defSECRET"}"#, "defSECRET"),
+            ("GET /v1?token=abcSECRET HTTP/1.1", "abcSECRET"),
+        ] {
+            let out = redact_secrets(input);
+            assert!(!out.contains(secret), "{input} -> {out}");
+            assert!(out.contains("[REDACTED]"), "{input} -> {out}");
+        }
+
+        // 不误伤：URL、路径、时间戳、主机端口、普通缩写里冒号/等号左侧的
+        // 标识符串都不是敏感键。
+        for input in [
+            "https://example.com/path?page=2 retrying",
+            "https://example.com/@user/profile",
+            "GET /v1/items?page=2&limit=10",
+            "2026-12-08T04:05:37Z started",
+            "time 12:30:45 done",
+            "http://localhost:8080/health",
+            "file.rs:42 failed",
+            "token_count=5",
+            "api_key_id=7",
+        ] {
+            assert_eq!(redact_secrets(input), input);
+        }
     }
 
     #[test]
