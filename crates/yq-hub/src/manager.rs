@@ -648,19 +648,31 @@ impl HubRuntime {
         //
         // 显式指定执行器的任务不受这道闸门约束（路由本来就跳过并发策略，
         // 尊重用户的显式选择），照旧无条件领取。
-        let mut free_auto = self.auto_capacity().await?;
+        // 先领取显式指定执行器的任务。它们不受并发闸门约束，但领取会写入
+        // starting 行；若和 auto 任务同一轮交错领取，auto 的路由可能看到
+        // 这个 starting 行占满并发，从而把本该排队等待的 auto 任务判成
+        // no_executor 永久失败。先落显式领取，再按领取后的容量决定 auto。
         let mut claimed = Vec::new();
-        for task in queued {
-            let auto = crate::routing::is_auto_selection(&task.executor);
-            if auto && free_auto == Some(0) {
+        for task in &queued {
+            if crate::routing::is_auto_selection(&task.executor) {
                 continue;
             }
             if self.drive_unstarted_task(task.id).await? {
                 claimed.push(task.id);
-                if auto {
-                    if let Some(slots) = free_auto.as_mut() {
-                        *slots = slots.saturating_sub(1);
-                    }
+            }
+        }
+        let mut free_auto = self.auto_capacity().await?;
+        for task in &queued {
+            if !crate::routing::is_auto_selection(&task.executor) {
+                continue;
+            }
+            if free_auto == Some(0) {
+                continue;
+            }
+            if self.drive_unstarted_task(task.id).await? {
+                claimed.push(task.id);
+                if let Some(slots) = free_auto.as_mut() {
+                    *slots = slots.saturating_sub(1);
                 }
             }
         }
@@ -690,15 +702,22 @@ impl HubRuntime {
             .list_executions_in_states(states::ROUTING_ACTIVE)
             .await?;
         let mut used: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+        let mut unassigned_auto = 0usize;
         for execution in &active {
-            *used.entry(execution.executor.as_str()).or_default() += 1;
+            if crate::routing::is_auto_selection(&execution.executor) {
+                // 领取时执行行还写着 auto，路由回填真实执行器之前，
+                // 这一位已经被占住，但不能记到某个具体执行器名下。
+                unassigned_auto += 1;
+            } else {
+                *used.entry(execution.executor.as_str()).or_default() += 1;
+            }
         }
         let mut free = 0usize;
         for row in usable {
             let limit = self.policy.concurrency_for(&row.kind);
             free += limit.saturating_sub(used.get(row.name.as_str()).copied().unwrap_or(0));
         }
-        Ok(Some(free))
+        Ok(Some(free.saturating_sub(unassigned_auto)))
     }
 
     async fn supervise(&self, task_id: Uuid, execution_row_id: Uuid) -> Result<(), StoreError> {
@@ -2457,5 +2476,46 @@ mod tests {
         assert_eq!(claimed, vec![queued], "空位出现后应领取该任务");
         assert_eq!(wait_terminal(&store, queued).await, TaskStatus::Succeeded);
         assert_eq!(fake.start_counter.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn explicit_claim_in_same_poll_does_not_fail_queued_auto_task() {
+        let store = Arc::new(InMemoryStore::new());
+        register_async(&store, "codex-cli", "cli").await;
+        let fake = Arc::new(FakeExecutor::new(vec![ExecutorEvent::Completed {
+            exit_code: 0,
+            summary: "done".into(),
+        }]));
+        let manager = Manager::with_adapters(store.clone(), fake.clone(), fake.clone());
+        let ws = temp_workspace();
+        let explicit = manager
+            .enqueue_task(submit_request("explicit first", &ws, "codex-cli"))
+            .await
+            .unwrap();
+        let auto = manager
+            .enqueue_task(submit_request("auto second", &ws, AUTO_EXECUTOR))
+            .await
+            .unwrap();
+
+        let claimed = manager.poll_unstarted_queued().await.unwrap();
+        assert!(
+            claimed.contains(&explicit),
+            "显式任务应被领取，实得 {claimed:?}"
+        );
+        assert!(
+            !claimed.contains(&auto),
+            "唯一并发位已被同轮显式任务占用，auto 应留在队列，实得 {claimed:?}"
+        );
+        assert_eq!(
+            store.task_status(auto).await.unwrap(),
+            Some(TaskStatus::Queued)
+        );
+        assert_eq!(wait_terminal(&store, explicit).await, TaskStatus::Succeeded);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            store.task_status(auto).await.unwrap(),
+            Some(TaskStatus::Queued),
+            "auto 任务不能被判成 no_executor 永久失败"
+        );
     }
 }
