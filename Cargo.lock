@@ -4384,7 +4384,6 @@ dependencies = [
 name = "yq-core"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "async-trait",
  "chrono",
  "serde",
@@ -4483,7 +4482,6 @@ dependencies = [
 name = "yq-llm"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "futures-util",
  "reqwest",
  "serde",
@@ -4542,7 +4540,6 @@ dependencies = [
  "serde",
  "serde_json",
  "subtle",
- "thiserror 2.0.21",
  "tokio",
  "tokio-tungstenite",
  "tracing",
@@ -4553,14 +4550,12 @@ dependencies = [
 name = "yq-plugin"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
  "toml",
  "tracing",
- "uuid",
  "wasmtime",
  "wasmtime-wasi",
 ]
@@ -4572,11 +4567,9 @@ dependencies = [
  "anyhow",
  "serde",
  "serde_json",
- "thiserror 2.0.21",
  "tokio",
  "tracing",
  "uuid",
- "yq-core",
  "yq-onebot",
 ]
 
@@ -4612,9 +4605,7 @@ dependencies = [
  "crossterm",
  "ratatui",
  "tokio",
- "tracing",
  "unicode-width 0.2.0",
- "yq-core",
 ]
 
 [[package]]

@@ -27,9 +27,7 @@ serde      = { workspace = true }
 serde_json = { workspace = true }
 toml       = { workspace = true }
 thiserror  = { workspace = true }
-anyhow     = { workspace = true }
 tracing    = { workspace = true }
-uuid       = { workspace = true }
 
 # WASM 轨可选依赖
 wasmtime      = { version = "27", optional = true }
