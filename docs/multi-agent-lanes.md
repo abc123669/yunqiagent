@@ -62,7 +62,7 @@ CI 全绿，并且和仍在认领中的路径没有冲突，就可以合。云�
 
 | 代理 | 车道 | 分支 | 触及路径 | PR | 开始（Asia/Shanghai） |
 | --- | --- | --- | --- | --- | --- |
-| 小云 · 云端 agent（第一版可用二进制包） | A | `cursor/first-usable-packs-123b` | 二进制包：`scripts/package-first-usable.sh`、`.github/workflows/release-packs.yml`、`packaging/PACK-README.md`、`packaging/RELEASE-NOTES.md`；`docs/first-usable.md` 与 `README.md` 只补下载地址和桌面范围；`.gitignore` 的 `/dist`；本表这一行。不改生产、不改 `.env`、不把 DIST-04 soak 标成已验收 | TBD | 2026-12-08 22:16 |
+| 小云 · 云端 agent（第一版可用二进制包） | A | `cursor/first-usable-packs-123b` | 二进制包：`scripts/package-first-usable.sh`、`.github/workflows/release-packs.yml`、`packaging/PACK-README.md`、`packaging/RELEASE-NOTES.md`；`docs/first-usable.md` 与 `README.md` 只补下载地址和桌面范围；`.gitignore` 的 `/dist`；本表这一行。不改生产、不改 `.env`、不把 DIST-04 soak 标成已验收 | [#31](https://github.com/abc123669/yunqiagent/pull/31) | 2026-12-08 22:16 |
 | （空，待云栖点名） | B | — | — | — | — |
 
 分支或 PR 一旦出现，由占着这一行的代理把 `尚未推送` / `TBD` 改成实链。
