@@ -1703,12 +1703,8 @@ fn resolve_workspace(path: &Path, relative: &str) -> Result<(PathBuf, PathBuf)> 
         bail!("task workdir must remain relative to its workspace")
     }
     // 根与 confine_path 使用同一套规范化，避免和调用方各自 canonicalize 对不上。
-    let root = yq_distributed::confine_path(path, Path::new("")).with_context(|| {
-        format!(
-            "configured workspace does not exist ({})",
-            path.display()
-        )
-    })?;
+    let root = yq_distributed::confine_path(path, Path::new(""))
+        .with_context(|| format!("configured workspace does not exist ({})", path.display()))?;
     let confined = yq_distributed::confine_path(&root, rel).with_context(|| {
         format!("task workdir must remain relative to its workspace ({relative})")
     })?;
