@@ -303,4 +303,10 @@ async fn release_unstarted_claim_only_deletes_starting_rows() {
         "running 行不回收"
     );
     assert!(store.task_has_execution(task_id).await.unwrap());
+
+    // 同库其它用例假定从「空位可用」开始：把这条 running 行落终态再退出。
+    store
+        .update_execution(running_execution, "settled", None, None, None, None, false)
+        .await
+        .unwrap();
 }
