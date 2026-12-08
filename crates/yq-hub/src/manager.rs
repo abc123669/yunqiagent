@@ -615,17 +615,46 @@ impl HubRuntime {
     fn launch_claim_and_supervise(&self, task_id: Uuid) {
         let runtime = self.clone();
         tokio::spawn(async move {
-            let execution_id = Uuid::new_v4();
-            match runtime
-                .store
-                .claim_unstarted_queued(task_id, execution_id)
-                .await
-            {
+            match runtime.claim_when_auto_capacity(task_id).await {
                 Ok(Some(execution_row_id)) => runtime.launch_supervise(task_id, execution_row_id),
                 Ok(None) => {}
                 Err(error) => tracing::warn!("hub task {task_id} 领取失败: {error}"),
             }
         });
+    }
+
+    /// 进程内提交路径的领取：auto 任务在并发位全满时**留在队列里等**，
+    /// 而不是先领取再被路由判成 `no_executor` 永久失败。
+    ///
+    /// `poll_unstarted_queued` 早就按领取前的容量快照设了闸门；`spawn_task`
+    /// 走的这条协程没有，满载提交时路由的硬过滤会看到「并发已满」，把本该
+    /// 等一个空位的任务落成终态。这里复用同一份快照口径：只有 `Some(0)`
+    /// （有可派发执行器但这一刻全满）才等；`None`（注册表为空或没有专用
+    /// 适配器）不拦——那不是容量问题，交给路由如实报 `no_executor`。
+    ///
+    /// 等待期间任务仍是 `queued`、没有执行行，也不占任何并发位；被取消或
+    /// 被别的消费者领走时 `get_task` / `claim_unstarted_queued` 会返回
+    /// `None`，循环自然退出。
+    async fn claim_when_auto_capacity(&self, task_id: Uuid) -> Result<Option<Uuid>, StoreError> {
+        loop {
+            let Some(task) = self.store.get_task(task_id).await? else {
+                return Ok(None);
+            };
+            if task.status != TaskStatus::Queued {
+                return Ok(None);
+            }
+            if crate::routing::is_auto_selection(&task.executor)
+                && self.auto_capacity().await? == Some(0)
+            {
+                tokio::time::sleep(QUEUED_CONSUMER_POLL).await;
+                continue;
+            }
+            let execution_id = Uuid::new_v4();
+            return self
+                .store
+                .claim_unstarted_queued(task_id, execution_id)
+                .await;
+        }
     }
 
     fn launch_supervise(&self, task_id: Uuid, execution_row_id: Uuid) {
@@ -2958,6 +2987,77 @@ mod tests {
             Some(TaskStatus::Queued),
             "auto 任务不能被判成 no_executor 永久失败"
         );
+    }
+
+    /// 回归：`spawn_task`（进程内提交）在并发位全满时也必须留在队列里等，
+    /// 不能先领取再被路由判成 `no_executor` 永久失败。默认 cli 并发上限是 1。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn spawn_task_waits_for_a_free_slot_instead_of_failing_no_executor() {
+        let store = Arc::new(InMemoryStore::new());
+        register_async(&store, "codex-cli", "cli").await;
+        let occupant = seed_task(&store, TaskStatus::Running, None).await;
+        let occupant_execution = Uuid::new_v4();
+        store
+            .insert_execution(&NewExecution {
+                id: occupant_execution,
+                task_id: occupant,
+                executor: "codex-cli".into(),
+                state: states::RUNNING.into(),
+            })
+            .await
+            .unwrap();
+
+        let fake = Arc::new(FakeExecutor::new(vec![ExecutorEvent::Completed {
+            exit_code: 0,
+            summary: "done".into(),
+        }]));
+        let manager = Manager::with_adapters(store.clone(), fake.clone(), fake.clone());
+        let task_id = manager
+            .spawn_task(submit_request(
+                "wait for the only slot",
+                &temp_workspace(),
+                AUTO_EXECUTOR,
+            ))
+            .await
+            .unwrap();
+
+        // 提交路径仍立即返回；领取协程在等空位，任务留在 queued 且没有执行行。
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(
+            store.task_status(task_id).await.unwrap(),
+            Some(TaskStatus::Queued),
+            "满载时不能把 auto 任务领走"
+        );
+        let events = store.events_after(task_id, 0, 100).await.unwrap();
+        assert!(
+            events.iter().all(|event| event.kind != "no_executor"),
+            "满载不是「没有执行器」，不能落 no_executor 事件：{events:?}"
+        );
+        assert_eq!(fake.start_counter.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            store.task_status(occupant).await.unwrap(),
+            Some(TaskStatus::Running)
+        );
+
+        // 空位释放后，等待中的任务应被领取并真正跑完。
+        store
+            .update_execution(
+                occupant_execution,
+                states::SUCCEEDED,
+                None,
+                None,
+                Some(0),
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            wait_terminal(&store, task_id).await,
+            TaskStatus::Succeeded,
+            "空位出现后任务必须真正跑起来，而不是留成 queued"
+        );
+        assert_eq!(fake.start_counter.load(Ordering::SeqCst), 1);
     }
 
     /// 回归：事件写库失败不能被 `warn` 一句吞掉，要留在队列里按序补写。
