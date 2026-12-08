@@ -480,15 +480,17 @@ impl Manager {
                 "adapter cancel {task_id} failed: {}",
                 crate::adapters::redact_secrets(&error.to_string())
             );
-            let seq = self.store.last_event_seq(task_id).await? + 1;
-            self.store
-                .append_event(
-                    task_id,
-                    seq,
-                    "cancel_failed",
-                    json!({"error": crate::adapters::sanitize_diagnostic(&error.to_string())}),
-                )
-                .await?;
+            // 只写执行行备注，不写 `hub_task_events`。事件 seq 由监督协程
+            // 单写者推进；这里若用 `last_event_seq + 1` 抢号，监督协程下一
+            // 条事件会撞上 `(task_id, seq)` 主键，被 `ON CONFLICT DO
+            // NOTHING` 静默丢弃（丢掉的可能正是输出或 final）。
+            let note = format!(
+                "cancel_failed: {}",
+                crate::adapters::sanitize_diagnostic(&error.to_string())
+            );
+            if let Err(note_error) = self.store.set_execution_note(run.execution_id, &note).await {
+                tracing::warn!("hub task {task_id} 取消失败备注写入失败: {note_error}");
+            }
             return Ok(false);
         }
         // cancel 与完成可能交错。适配器若保住了已有的成功/失败，这里再看一次，
@@ -1592,6 +1594,8 @@ mod tests {
         scripted: Vec<ExecutorEvent>,
         pid: u32,
         start_counter: AtomicU32,
+        /// 模拟 adapter 不支持取消（opencode 的已核实协议就是这样）。
+        cancel_fails: bool,
     }
 
     impl FakeExecutor {
@@ -1601,6 +1605,14 @@ mod tests {
                 scripted: events,
                 pid: 4242,
                 start_counter: AtomicU32::new(0),
+                cancel_fails: false,
+            }
+        }
+
+        fn new_with_cancel_failure(events: Vec<ExecutorEvent>) -> Self {
+            Self {
+                cancel_fails: true,
+                ..Self::new(events)
             }
         }
     }
@@ -1654,6 +1666,11 @@ mod tests {
             })
         }
         async fn cancel(&self, _execution_id: ExecutionId) -> Result<(), ExecutorError> {
+            if self.cancel_fails {
+                return Err(ExecutorError::Unsupported {
+                    message: "cancel not supported by fake".into(),
+                });
+            }
             let mut inner = self.inner.lock().await;
             if !matches!(
                 inner.state,
@@ -3058,6 +3075,77 @@ mod tests {
             "空位出现后任务必须真正跑起来，而不是留成 queued"
         );
         assert_eq!(fake.start_counter.load(Ordering::SeqCst), 1);
+    }
+
+    /// 回归：取消失败不能借用 `hub_task_events` 的序号。
+    ///
+    /// 事件 seq 由监督协程单写者推进；`cancel_task` 以前用
+    /// `last_event_seq + 1` 追加 `cancel_failed`，监督协程的下一条事件就会
+    /// 撞上同一个 `(task_id, seq)` 主键，被 `ON CONFLICT DO NOTHING`
+    /// 静默丢弃（可能正是输出或 final）。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancel_failure_does_not_steal_the_next_event_seq() {
+        let store = Arc::new(InMemoryStore::new());
+        let fake = Arc::new(FakeExecutor::new_with_cancel_failure(vec![
+            ExecutorEvent::Completed {
+                exit_code: 0,
+                summary: "never runs".into(),
+            },
+        ]));
+        let manager = Manager::with_adapters(store.clone(), fake.clone(), fake.clone());
+        let task_id = seed_task(&store, TaskStatus::Running, None).await;
+        let execution_id = Uuid::new_v4();
+        store
+            .insert_execution(&NewExecution {
+                id: execution_id,
+                task_id,
+                executor: "codex-cli".into(),
+                state: states::RUNNING.into(),
+            })
+            .await
+            .unwrap();
+        manager.active.lock().await.insert(
+            task_id,
+            ActiveRun {
+                execution_id,
+                executor: "codex-cli".into(),
+            },
+        );
+        store
+            .append_event(task_id, 1, "started", json!({}))
+            .await
+            .unwrap();
+
+        assert!(!manager.cancel_task(task_id).await.unwrap());
+        assert_eq!(
+            store.last_event_seq(task_id).await.unwrap(),
+            1,
+            "取消失败不能占用下一条事件序号"
+        );
+        let events = store.events_after(task_id, 0, 10).await.unwrap();
+        assert!(
+            events.iter().all(|event| event.kind != "cancel_failed"),
+            "取消失败不是执行事件：{events:?}"
+        );
+        let row = store
+            .list_executions_in_states(&[states::RUNNING])
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|row| row.id == execution_id)
+            .expect("执行行仍在");
+        assert!(
+            row.note.unwrap_or_default().contains("cancel_failed"),
+            "取消失败要留在执行行备注里"
+        );
+
+        // 监督协程的下一条事件必须真的落库，而不是被主键冲突静默吞掉。
+        store
+            .append_event(task_id, 2, "text_delta", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(store.last_event_seq(task_id).await.unwrap(), 2);
+        assert_eq!(store.events_after(task_id, 0, 10).await.unwrap().len(), 2);
     }
 
     /// 回归：事件写库失败不能被 `warn` 一句吞掉，要留在队列里按序补写。

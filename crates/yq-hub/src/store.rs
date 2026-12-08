@@ -241,6 +241,13 @@ pub trait HubStore: Send + Sync {
         kind: &str,
         data: Value,
     ) -> Result<(), StoreError>;
+    /// 只写执行行备注，不动状态机与其它列。
+    ///
+    /// 「取消失败」这类旁注不能走 `hub_task_events`：那张表的 seq 由监督
+    /// 协程单写者推进，第二个写者用 `last_event_seq + 1` 抢号，会让监督
+    /// 协程的下一条事件撞上 `(task_id, seq)` 主键，被
+    /// `ON CONFLICT DO NOTHING` **静默丢弃**。
+    async fn set_execution_note(&self, id: Uuid, note: &str) -> Result<(), StoreError>;
     async fn events_after(
         &self,
         task_id: Uuid,
@@ -466,6 +473,18 @@ impl HubStore for PgStore {
         .bind(data)
         .execute(&self.pool)
         .await?;
+        Ok(())
+    }
+
+    async fn set_execution_note(&self, id: Uuid, note: &str) -> Result<(), StoreError> {
+        let affected = sqlx::query("UPDATE hub_executions SET note = $2 WHERE id = $1")
+            .bind(id)
+            .bind(note)
+            .execute(&self.pool)
+            .await?;
+        if affected.rows_affected() == 0 {
+            return Err(StoreError::ExecutionNotFound(id));
+        }
         Ok(())
     }
 
@@ -1054,6 +1073,16 @@ impl HubStore for InMemoryStore {
             data,
             at: Utc::now(),
         });
+        Ok(())
+    }
+
+    async fn set_execution_note(&self, id: Uuid, note: &str) -> Result<(), StoreError> {
+        let mut state = self.state.lock().expect("store lock");
+        let row = state
+            .executions
+            .get_mut(&id)
+            .ok_or(StoreError::ExecutionNotFound(id))?;
+        row.note = Some(note.to_string());
         Ok(())
     }
 
