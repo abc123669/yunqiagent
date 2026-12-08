@@ -80,10 +80,11 @@ pub fn redact_secrets(input: &str) -> String {
             continue;
         }
 
-        let (key, value) = word
-            .split_once('=')
-            .or_else(|| word.split_once(':'))
-            .unwrap_or(("", ""));
+        // 同一个词里可能同时有冒号和等号：api_key:abc=def、紧凑 JSON
+        // {"api_key":"abc=def"}。若总是先按等号切，键会变成 api_key:abc，
+        // 敏感键判断失败，等号后面的凭据原文留下。改为从左到右找第一个
+        // 左侧是敏感键的冒号或等号，并跳过 URL 方案里的 ://。
+        let (key, value) = split_sensitive_assignment(word).unwrap_or(("", ""));
         // 键可能带引号或包裹字符：`{"api_key": "…"}` 的键是 `"api_key"`。
         if !key.is_empty() && sensitive_key(trim_token_punct(key)) {
             output.push("[REDACTED]".to_string());
@@ -137,6 +138,108 @@ pub fn redact_secrets(input: &str) -> String {
         index += 1;
     }
     output.join(" ")
+}
+
+/// 标识符字节：与 trim_token_punct 保留的字符一致。
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
+fn normalized_byte(b: u8) -> u8 {
+    let b = b.to_ascii_lowercase();
+    if b == b'-' { b'_' } else { b }
+}
+
+fn bytes_eq_normalized(candidate: &[u8], expected: &str) -> bool {
+    let expected = expected.as_bytes();
+    candidate.len() == expected.len()
+        && candidate
+            .iter()
+            .zip(expected)
+            .all(|(a, b)| normalized_byte(*a) == normalized_byte(*b))
+}
+
+fn bytes_ends_with_normalized(candidate: &[u8], suffix: &str) -> bool {
+    let suffix = suffix.as_bytes();
+    candidate.len() >= suffix.len()
+        && candidate[candidate.len() - suffix.len()..]
+            .iter()
+            .zip(suffix)
+            .all(|(a, b)| normalized_byte(*a) == normalized_byte(*b))
+}
+
+/// 与 sensitive_key 相同的判断，但不为候选键分配新字符串。
+/// 候选已经是去掉两端包裹字符之后的字节。
+fn sensitive_key_bytes(candidate: &[u8]) -> bool {
+    if candidate.is_empty() {
+        return false;
+    }
+    const EXACT: &[&str] = &[
+        "key",
+        "api_key",
+        "apikey",
+        "authorization",
+        "auth",
+        "access_token",
+        "refresh_token",
+        "auth_token",
+        "token",
+        "password",
+        "passwd",
+        "secret",
+        "client_secret",
+        "credential",
+        "credentials",
+        "x_api_key",
+    ];
+    EXACT.iter().any(|key| bytes_eq_normalized(candidate, key))
+        || bytes_ends_with_normalized(candidate, "_api_key")
+        || bytes_ends_with_normalized(candidate, "_token")
+        || bytes_ends_with_normalized(candidate, "_secret")
+}
+
+/// 在一个空白分隔的词里定位敏感键赋值。
+///
+/// 从左到右扫描冒号和等号，返回第一处左侧经 trim_token_punct 后属于敏感键的切分。
+/// :// 只在左侧不是敏感键时当作 URL 方案跳过，因此 password://hunter2 仍按
+/// 冒号键值脱敏，而 https://example.com 不会被当成键。
+///
+/// 扫描时记住两端包裹字符之内、当前分隔符之前的最后一个标识符位置，
+/// 每个分隔符只做常数次键名比较，避免对不断变长的前缀反复规范化。
+fn split_sensitive_assignment(word: &str) -> Option<(&str, &str)> {
+    let bytes = word.as_bytes();
+    let mut lead = 0;
+    while lead < bytes.len() && !is_ident_byte(bytes[lead]) {
+        lead += 1;
+    }
+
+    let mut last_ident_end: Option<usize> = None;
+    let mut index = 0;
+    while index < bytes.len() {
+        let ch = bytes[index];
+        if ch == b':' || ch == b'=' {
+            let candidate = match last_ident_end {
+                Some(end) if end > lead => &bytes[lead..end],
+                _ => &[],
+            };
+            let left_sensitive = sensitive_key_bytes(candidate);
+            let scheme_sep = ch == b':'
+                && bytes.get(index + 1) == Some(&b'/')
+                && bytes.get(index + 2) == Some(&b'/');
+            if scheme_sep && !left_sensitive {
+                index += 3;
+                continue;
+            }
+            if left_sensitive {
+                return Some((&word[..index], &word[index + 1..]));
+            }
+        }
+        if is_ident_byte(ch) {
+            last_ident_end = Some(index + 1);
+        }
+        index += 1;
+    }
+    None
 }
 
 /// 脱敏 URL 里内嵌的凭据：
@@ -441,5 +544,52 @@ mod tests {
         let json = redact_json_body(r#"{"key":"SUPERSECRETVALUE"}"#);
         assert!(!json.contains("SUPERSECRETVALUE"), "{json}");
         assert_eq!(redact_secrets("sort key ascending"), "sort key ascending");
+    }
+
+    #[test]
+    fn redacts_colon_assignment_when_value_contains_equals() {
+        // 回归：先按等号切词时，api_key:BASE64= 的键被切成 api_key:BASE64，
+        // 敏感键对不上，base64 填充或值里的等号会把凭据原文留在诊断里。
+        // 紧凑 JSON（serde_json::to_string 无空格）走纯文本脱敏时同样中招。
+        for (input, secret) in [
+            ("api_key:abc=defSECRET", "defSECRET"),
+            ("password:foo=barSECRET", "barSECRET"),
+            ("token:abc=defSECRET", "defSECRET"),
+            ("secret:foo=barSECRET", "barSECRET"),
+            ("X-Api-Key:abc=defSECRET", "defSECRET"),
+            (r#"{"api_key":"abc=defSECRET"}"#, "defSECRET"),
+            (r#"{"password":"foo=barSECRET"}"#, "barSECRET"),
+            ("password:cGFzc3dvcmQ=", "cGFzc3dvcmQ="),
+        ] {
+            let out = redact_secrets(input);
+            assert!(!out.contains(secret), "{input} -> {out}");
+            assert!(out.contains("[REDACTED]"), "{input} -> {out}");
+        }
+        // URL 方案的 :// 不是键值分隔符。
+        assert_eq!(
+            redact_secrets("see https://example.com/path"),
+            "see https://example.com/path"
+        );
+    }
+
+    #[test]
+    fn redacts_sensitive_key_before_double_slash_value() {
+        // 回归：把所有 :// 都跳过时，password://hunter2 的冒号被当成 URL 方案，
+        // 而 URL 凭据分支也不处理这种没有 userinfo 的写法，凭据原文留下。
+        // 左侧已经是敏感键时，:// 里的冒号仍是键值分隔符。
+        for (input, secret) in [
+            ("password://hunter2", "hunter2"),
+            ("api_key://abcSECRET", "abcSECRET"),
+            ("token://abcSECRET", "abcSECRET"),
+            ("secret://xyzSECRET", "xyzSECRET"),
+        ] {
+            let out = redact_secrets(input);
+            assert!(!out.contains(secret), "{input} -> {out}");
+            assert!(out.contains("[REDACTED]"), "{input} -> {out}");
+        }
+        assert_eq!(
+            redact_secrets("see https://example.com/path"),
+            "see https://example.com/path"
+        );
     }
 }
