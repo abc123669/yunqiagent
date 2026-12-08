@@ -55,8 +55,24 @@ mod tests {
     use tokio::process::Command;
 
     fn alive(pid: u32) -> bool {
-        // SAFETY: 信号 0 只做存在性检查，不投递任何信号。
-        unsafe { libc::kill(pid as i32, 0) == 0 }
+        // kill(pid, 0) 对僵尸进程也成功。容器里 PID 1 若不回收孤儿，
+        // 组杀已经生效但孙进程仍是僵尸，回归测试会误报还在跑。
+        #[cfg(target_os = "linux")]
+        {
+            let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+                return false;
+            };
+            let Some(end) = stat.rfind(')') else {
+                return false;
+            };
+            let state = stat[end + 1..].trim_start().chars().next();
+            !matches!(state, Some('Z' | 'X') | None)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            // SAFETY: 信号 0 只做存在性检查，不投递任何信号。
+            unsafe { libc::kill(pid as i32, 0) == 0 }
+        }
     }
 
     /// 回归：取消时杀的是整个进程组，agent 派生出来的孙进程不能留下。
