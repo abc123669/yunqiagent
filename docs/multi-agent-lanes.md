@@ -58,7 +58,7 @@ CI 全绿，并且和仍在认领中的路径没有冲突，就可以合。云�
 
 ## 当前占用
 
-快照时间：2026-12-09 06:03 +08。开着的 PR：[#45](https://github.com/abc123669/yunqiagent/pull/45)（`dist-04/hub-lib-db-tests`，只改 `.github/workflows/db-tests.yml` 与 `docs/soak-acceptance.md`）。[#31](https://github.com/abc123669/yunqiagent/pull/31) 已合入 `main`（`73c05a12`），二进制包路径的占用已释放。
+快照时间：2026-12-09 06:03 +08。[#45](https://github.com/abc123669/yunqiagent/pull/45)（`dist-04/hub-lib-db-tests`，把 yq-hub 三条库内真库用例接进 CI）已合入 `main`（`ee56364`）。这只是回归覆盖，不是 soak，DIST-04 仍是部分修复。[#31](https://github.com/abc123669/yunqiagent/pull/31) 已合入 `main`（`73c05a12`），二进制包路径的占用已释放。
 
 | 代理 | 车道 | 分支 | 触及路径 | PR | 开始（Asia/Shanghai） |
 | --- | --- | --- | --- | --- | --- |
