@@ -70,7 +70,7 @@ jobs:
       # 每条用例一个新库：CREATE DATABASE 不能在事务里，所以单独一步
       - name: 建立一次性数据库
         run: |
-          for db in yq_upgrade_011 yq_provider_failover yq_hub_terminal; do
+          for db in yq_upgrade_011 yq_provider_failover yq_hub_terminal yq_master_steer; do
             psql -h 127.0.0.1 -U postgres -d postgres -c "CREATE DATABASE $db;"
           done
 
@@ -91,3 +91,9 @@ jobs:
         env:
           YQ_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/yq_hub_terminal
         run: cargo test --locked -p yq-hub --test terminal_state_db -- --ignored --nocapture --test-threads=1
+
+      # steer 指令的投递窗口：回执未到时不能在窗口内重复投递，超时失败关闭
+      - name: steer_commands_db（steer 重投窗口与失败关闭）
+        env:
+          YQ_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/yq_master_steer
+        run: cargo test --locked -p yq-master --test steer_commands_db -- --ignored --nocapture --test-threads=1
