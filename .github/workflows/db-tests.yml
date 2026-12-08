@@ -1,0 +1,87 @@
+# ═══════════════════════════════════════════════════════════════
+#  PostgreSQL 真库用例 —— 把长期 ignored 的祖宗级用例接进 CI
+#
+#  为什么单独一个 workflow：
+#    这两条用例改过断言（DIST-04 的租约围栏和 replay_capable 默认值），
+#    但本地没有带 pgvector 的一次性库，所以从 2026-12-08 起一直是
+#    `#[ignore]`，docs/rd-status.md 明确写着"未执行、不能记作通过"。
+#    没有真实库的情况下，它们等于不存在；把库放进 CI 之后，每一次 push
+#    和 PR 都会真的跑一遍，不再依赖人手。
+#
+#  为什么用 pgvector/pgvector:pg17：
+#    迁移 001 就 `CREATE EXTENSION IF NOT EXISTS vector`，普通 postgres
+#    镜像会在第一条迁移直接失败。这个镜像自带扩展。
+#
+#  为什么每条用例一个库：
+#    用例自己跑 `run_migrations`，且假定库里没有别的夹具。共用库会让
+#    前一条留下的 world/goal/worker 记录影响后一条，失败原因变得不可读。
+# ═══════════════════════════════════════════════════════════════
+
+name: DB tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  postgres:
+    name: PostgreSQL 真库用例
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 30
+
+    env:
+      PGPASSWORD: postgres
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Rust 工具链
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: 依赖缓存
+        uses: Swatinem/rust-cache@v2
+
+      - name: 确认 pgvector 可用
+        run: |
+          psql -h 127.0.0.1 -U postgres -d postgres -c "CREATE EXTENSION IF NOT EXISTS vector;"
+          psql -h 127.0.0.1 -U postgres -d postgres -c "SELECT extversion FROM pg_extension WHERE extname='vector';"
+
+      # 每条用例一个新库：CREATE DATABASE 不能在事务里，所以单独一步
+      - name: 建立一次性数据库
+        run: |
+          for db in yq_upgrade_011 yq_provider_failover; do
+            psql -h 127.0.0.1 -U postgres -d postgres -c "CREATE DATABASE $db;"
+          done
+
+      # 011 → 022 升级，且旧协议遗留预约必须保持 replay_capable=false（不被当成可重放）
+      - name: upgrade_db（迁移 011→022 与旧预约不围栏）
+        env:
+          YQ_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/yq_upgrade_011
+        run: cargo test --locked -p yq-db --test upgrade_db -- --ignored --nocapture
+
+      # DIST-04 的租约围栏与未证明重放：断言依赖真实事务路径
+      - name: provider_failover_db（租约过期与未证明重放）
+        env:
+          YQ_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/yq_provider_failover
+        run: cargo test --locked -p yq-master --test provider_failover_db -- --ignored --nocapture --test-threads=1
