@@ -209,6 +209,28 @@ pub struct NewExecution {
     pub state: String,
 }
 
+/// 活跃但仍是 `auto` 的执行行，是否只是尚未预留的领取。
+///
+/// 新路径在启动适配器之前，会在容量锁内把 `starting` 行写成具体执行器。
+/// 旧监督协程曾忽略 `set_execution_executor` 的失败并继续启动，所以升级后
+/// 仍可能留下「已经在跑、执行行却还是 auto」的行。那种行不能跳过：跳过
+/// 会让新预留占上它实际占用的执行器。
+///
+/// 只有同时满足下面三条，才把它当成尚未预留的领取，不摊到每个候选上：
+/// 执行行仍是 `starting`、任务仍是 `queued`、任务上的执行器也仍是 auto。
+/// 其余活跃 auto 行按最坏情况计入每一个候选。
+fn auto_execution_is_pending_reservation(
+    execution_state: &str,
+    execution_pid: Option<i32>,
+    task_status: Option<TaskStatus>,
+    task_executor: Option<&str>,
+) -> bool {
+    execution_state == crate::manager::states::STARTING
+        && execution_pid.is_none()
+        && task_status == Some(TaskStatus::Queued)
+        && task_executor.is_some_and(crate::routing::is_auto_selection)
+}
+
 /// 按执行器预留一条尚未启动的 `starting` 领取行的结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExecutorReservation {
@@ -955,25 +977,41 @@ impl HubStore for PgStore {
             tx.commit().await?;
             return Ok(ExecutorReservation::Reserved(executor));
         }
-        let active: Vec<String> =
-            sqlx::query_scalar("SELECT executor FROM hub_executions WHERE state = ANY($1)")
-                .bind(
-                    crate::manager::states::ROUTING_ACTIVE
-                        .iter()
-                        .map(|state| state.to_string())
-                        .collect::<Vec<String>>(),
-                )
-                .fetch_all(&mut *tx)
-                .await?;
+        let active: Vec<(String, String, Option<i32>, String, String)> = sqlx::query_as(
+            r#"
+            SELECT e.executor, e.state, e.pid, t.status, t.executor
+            FROM hub_executions e
+            JOIN hub_tasks t ON t.id = e.task_id
+            WHERE e.state = ANY($1)
+            "#,
+        )
+        .bind(
+            crate::manager::states::ROUTING_ACTIVE
+                .iter()
+                .map(|state| state.to_string())
+                .collect::<Vec<String>>(),
+        )
+        .fetch_all(&mut *tx)
+        .await?;
         let mut used: HashMap<String, usize> = HashMap::new();
-        for name in active {
-            if crate::routing::is_auto_selection(&name) {
+        let mut legacy_unassigned = 0usize;
+        for (name, execution_state, pid, task_status, task_executor) in active {
+            if !crate::routing::is_auto_selection(&name) {
+                *used.entry(name).or_default() += 1;
                 continue;
             }
-            *used.entry(name).or_default() += 1;
+            if auto_execution_is_pending_reservation(
+                &execution_state,
+                pid,
+                TaskStatus::parse(&task_status),
+                Some(task_executor.as_str()),
+            ) {
+                continue;
+            }
+            legacy_unassigned += 1;
         }
         for (candidate, limit) in candidates {
-            let count = used.get(candidate).copied().unwrap_or(0);
+            let count = used.get(candidate).copied().unwrap_or(0) + legacy_unassigned;
             if count < *limit {
                 let affected = sqlx::query(
                     "UPDATE hub_executions SET executor = $2 WHERE id = $1 AND state = $3",
@@ -1645,17 +1683,31 @@ impl HubStore for InMemoryStore {
             return Ok(ExecutorReservation::Reserved(row.executor.clone()));
         }
         let mut used: HashMap<String, usize> = HashMap::new();
+        let mut legacy_unassigned = 0usize;
         for execution in state.executions.values() {
             let active = crate::manager::states::ROUTING_ACTIVE
                 .iter()
                 .any(|item| execution.state == *item);
-            if !active || crate::routing::is_auto_selection(&execution.executor) {
+            if !active {
                 continue;
             }
-            *used.entry(execution.executor.clone()).or_default() += 1;
+            if !crate::routing::is_auto_selection(&execution.executor) {
+                *used.entry(execution.executor.clone()).or_default() += 1;
+                continue;
+            }
+            let task = state.tasks.get(&execution.task_id);
+            if auto_execution_is_pending_reservation(
+                &execution.state,
+                execution.pid,
+                task.map(|task| task.status),
+                task.map(|task| task.executor.as_str()),
+            ) {
+                continue;
+            }
+            legacy_unassigned += 1;
         }
         for (candidate, limit) in candidates {
-            let count = used.get(candidate).copied().unwrap_or(0);
+            let count = used.get(candidate).copied().unwrap_or(0) + legacy_unassigned;
             if count < *limit {
                 let row = state
                     .executions

@@ -3373,6 +3373,76 @@ mod tests {
         );
     }
 
+    /// 回归：旧版本留下的「已经在跑、执行行仍是 auto」要按最坏情况占住每个候选。
+    ///
+    /// 它不是尚未预留的领取。跳过它时，codex-cli 上限 1 仍会被新领取占上。
+    #[tokio::test]
+    async fn legacy_running_auto_row_blocks_every_candidate() {
+        let store = Arc::new(InMemoryStore::new());
+        let legacy_task = Uuid::new_v4();
+        store
+            .insert_task(&NewTask {
+                id: legacy_task,
+                goal: "legacy running auto".into(),
+                workspace: temp_workspace(),
+                executor: AUTO_EXECUTOR.into(),
+                model: None,
+                source: "hub".into(),
+                payload: json!({}),
+                idempotency_key: Some(format!("legacy-{legacy_task}")),
+            })
+            .await
+            .unwrap();
+        store
+            .set_task_status(legacy_task, TaskStatus::Running, None, None)
+            .await
+            .unwrap();
+        store
+            .insert_execution(&NewExecution {
+                id: Uuid::new_v4(),
+                task_id: legacy_task,
+                executor: AUTO_EXECUTOR.into(),
+                state: states::RUNNING.into(),
+            })
+            .await
+            .unwrap();
+
+        let pending_task = Uuid::new_v4();
+        let pending_execution = Uuid::new_v4();
+        store
+            .insert_task(&NewTask {
+                id: pending_task,
+                goal: "pending auto claim".into(),
+                workspace: temp_workspace(),
+                executor: AUTO_EXECUTOR.into(),
+                model: None,
+                source: "hub".into(),
+                payload: json!({}),
+                idempotency_key: Some(format!("pending-{pending_task}")),
+            })
+            .await
+            .unwrap();
+        store
+            .insert_execution(&NewExecution {
+                id: pending_execution,
+                task_id: pending_task,
+                executor: AUTO_EXECUTOR.into(),
+                state: states::STARTING.into(),
+            })
+            .await
+            .unwrap();
+
+        let candidates = vec![("codex-cli".to_string(), 1), ("opencode".to_string(), 1)];
+        assert_eq!(
+            store
+                .reserve_executor_for_starting_claim(pending_execution, &candidates)
+                .await
+                .unwrap(),
+            ExecutorReservation::Saturated,
+            "已在跑的旧 auto 行占住每个候选时，新领取不能再预留"
+        );
+    }
+
     /// 回归：具体执行器都已满时，已领取的任务留在队列，不落 `no_executor`。
     #[tokio::test]
     async fn saturated_routing_returns_the_claim_to_the_queue() {
