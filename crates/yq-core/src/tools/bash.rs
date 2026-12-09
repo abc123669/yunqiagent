@@ -255,28 +255,6 @@ mod tests {
         assert_eq!(MAX_TIMEOUT_SECS, 600);
     }
 
-    /// `kill(pid, 0)` 对僵尸进程也成功。容器里 PID 1 若不回收孤儿，
-    /// 组杀已经生效但孙进程仍是僵尸，回归测试会误报还在跑。
-    #[cfg(unix)]
-    fn alive(pid: u32) -> bool {
-        #[cfg(target_os = "linux")]
-        {
-            let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
-                return false;
-            };
-            let Some(end) = stat.rfind(')') else {
-                return false;
-            };
-            let state = stat[end + 1..].trim_start().chars().next();
-            !matches!(state, Some('Z' | 'X') | None)
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            // SAFETY: 信号 0 只做存在性检查，不投递任何信号。
-            unsafe { libc::kill(pid as i32, 0) == 0 }
-        }
-    }
-
     /// 回归：超时后不能只收 bash，命令派生的后代也要一起收掉。
     ///
     /// 此前 `kill_on_drop` 只杀直接子进程：`cargo test` / `sleep` 这类命令
@@ -303,7 +281,7 @@ mod tests {
             .expect("numeric pid");
         let mut gone = false;
         for _ in 0..100 {
-            if !alive(descendant) {
+            if !crate::proc::alive(descendant) {
                 gone = true;
                 break;
             }
