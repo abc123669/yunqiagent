@@ -129,6 +129,13 @@ jobs:
           YQ_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/yq_hub_wait_cli
         run: cargo test --locked -p yq-cli --bin yunqiagent -- --ignored --exact hub_integration_tests::wait_submit_polls_for_a_free_slot_and_returns_on_cancel --nocapture --test-threads=1
 
+      # hub 子命令入口统一跑迁移：在「刚建好、没跑过迁移」的空库上，
+      # executors / tasks / events / cancel 必须先迁移再查询，而不是抛 SQL 错
+      - name: hub_read_commands_migrate_a_fresh_database（新库先迁移）
+        env:
+          YQ_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/yq_hub_boot
+        run: cargo test --locked -p yq-cli --bin yunqiagent -- --ignored --exact hub_integration_tests::hub_read_commands_migrate_a_fresh_database --nocapture --test-threads=1
+
       # 路由决策读的是 hub_executors / hub_executions / hub_tasks 的真库快照
       - name: decide_executor_reads_real_store_snapshots（路由读真库快照）
         env:
