@@ -12,6 +12,7 @@ pub mod error;
 pub mod message;
 pub mod ops;
 pub mod persona;
+mod proc;
 pub mod prompt;
 pub mod text;
 pub mod tools;
