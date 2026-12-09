@@ -1048,6 +1048,33 @@ fn hub_submit_request(
     }
 }
 
+/// `hub submit` 的 workspace 收进 `[hub].interactive_workspace`（纯函数，可单测）。
+///
+/// 边界关闭（`None`）时原样返回，操作员显式指定的目录不受影响——与从前一致。
+/// 打开时 workspace 必须是边界内**已存在**的目录，结果改写成规范化绝对路径，
+/// 越界或不存在直接报错，不让适配器在边界外启动。
+fn confine_submit_workspace(
+    mut request: yq_hub::SubmitRequest,
+    boundary: Option<&yq_core::tools::WorkspaceBoundary>,
+) -> Result<yq_hub::SubmitRequest> {
+    let Some(boundary) = boundary else {
+        return Ok(request);
+    };
+    let confined = yq_core::tools::unattended_workspace(
+        boundary.root(),
+        std::path::Path::new(request.workspace.trim()),
+    )
+    .map_err(|error| {
+        anyhow::anyhow!(
+            "hub submit 的 workspace（{}）越出 [hub].interactive_workspace（{}）：{error}",
+            request.workspace,
+            boundary.root().display()
+        )
+    })?;
+    request.workspace = confined.to_string_lossy().into_owned();
+    Ok(request)
+}
+
 /// hub_executors.capabilities JSON → 中文一行摘要（true 项才列出）。
 fn hub_capabilities_summary(caps: &serde_json::Value) -> String {
     const LABELS: &[(&str, &str)] = &[
@@ -1104,9 +1131,12 @@ async fn cmd_hub(action: HubAction) -> Result<()> {
             if goal.trim().is_empty() {
                 anyhow::bail!("任务目标不能为空");
             }
+            let request = hub_submit_request(goal, executor, workspace, model, idempotency_key);
+            // `[hub].interactive_workspace` 非空时，workspace 也收进这条边界。
+            let boundary = interactive_boundary(&AppConfig::load())?;
             cmd_hub_submit(
                 &pool,
-                hub_submit_request(goal, executor, workspace, model, idempotency_key),
+                confine_submit_workspace(request, boundary.as_ref())?,
                 wait,
                 json,
             )
@@ -1442,6 +1472,43 @@ pub(crate) fn hub_default_workspace(cfg: &AppConfig) -> String {
     }
 }
 
+/// 默认交互入口的可选硬边界：`[hub].interactive_workspace`。
+///
+/// 空串 = 关闭（默认）：REPL / TUI / 桌面 / 授权私聊 仍按进程的 OS 帐号
+/// 读写，`hub submit` 的 workspace 也不受限——与从前完全一致。
+///
+/// 非空 = 打开：这些入口的 read / write / edit 与 bash 的 cwd 收进该目录，
+/// `hub submit` 的 workspace 必须落在里面。配置了却不可用（不存在、不是
+/// 目录、是文件系统根）时**直接报错**，不静默退回无边界。
+pub(crate) fn interactive_boundary(
+    cfg: &AppConfig,
+) -> Result<Option<yq_core::tools::WorkspaceBoundary>> {
+    let raw = cfg.hub.interactive_workspace.trim();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    yq_core::tools::WorkspaceBoundary::open(std::path::Path::new(raw))
+        .map(Some)
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "[hub].interactive_workspace 不可用（{raw}）：{error}\n\
+                 需要已存在、且不是文件系统根的目录；留空即关闭这条边界。"
+            )
+        })
+}
+
+/// 边界打开时说一句：让操作员知道工具只能在这棵目录里动作。
+///
+/// 走 stderr —— 桌面 stdio 的 stdout 是 NDJSON，不能混入横幅。
+pub(crate) fn announce_workspace_boundary(agent: &Agent) {
+    if let Some(boundary) = agent.workspace_boundary() {
+        eprintln!(
+            "[workspace] 交互边界已开启：{}（read / write / edit 与 bash 的 cwd 只在这棵目录内）",
+            boundary.root().display()
+        );
+    }
+}
+
 /// `DelegateRequest` → `SubmitRequest`（纯函数，可单测）。
 ///
 /// context 拼进 goal 摘要（Hub 只有 goal 一列携带指令）；
@@ -1528,7 +1595,9 @@ fn build_agent(
     let cfg = AppConfig::load();
     // 启动即校验：密钥缺失/为空时给出可操作的报错，而不是等到第一次对话才失败
     cfg.validate()?;
-    let agent = build_agent_from(cfg.llm, prefix, memories, pool, None, None)?;
+    // `[hub].interactive_workspace` 非空时才收边；空串保持操作员全权。
+    let boundary = interactive_boundary(&cfg)?;
+    let agent = build_agent_from(cfg.llm, prefix, memories, pool, None, None, boundary)?;
 
     // P0 持久化检查点：设置 `YQ_CHECKPOINT_DIR` 即启用。
     // 每次工具调用完成后 fsync 一条记录，进程崩溃后可恢复「已完成的操作 / 阶段 / 用量」。
@@ -1571,6 +1640,7 @@ fn build_agent_from(
     pool: Option<sqlx::PgPool>,
     delegator: Option<yq_core::tools::delegate::DelegateFn>,
     shared: Option<crate::shared::SharedResources>,
+    boundary: Option<yq_core::tools::WorkspaceBoundary>,
 ) -> Result<Agent> {
     Ok(Agent::new(
         llm_config,
@@ -1580,6 +1650,7 @@ fn build_agent_from(
         pool,
         delegator,
         shared,
+        boundary,
     )?)
 }
 
@@ -1779,6 +1850,10 @@ struct SessionStore {
     /// `None` = 不采集（`[usage].enabled=false`），Agent 行为完全不变。
     /// 用 `with_usage_wire` 装配，不动 `new` 的签名（既有测试零改动）。
     usage_wire: Option<(sqlx::PgPool, String)>,
+    /// `[hub].interactive_workspace` 打开的边界，只作用于受信私聊会话。
+    /// `None` = 关闭（默认），授权私聊与从前一样按 OS 帐号全权。
+    /// 用 `with_interactive_boundary` 装配，`new` 的签名不变。
+    interactive_boundary: Option<yq_core::tools::WorkspaceBoundary>,
 }
 
 impl SessionStore {
@@ -1813,6 +1888,7 @@ impl SessionStore {
             shared,
             delegator,
             usage_wire: None,
+            interactive_boundary: None,
         }
     }
 
@@ -1831,6 +1907,16 @@ impl SessionStore {
         self
     }
 
+    /// `[hub].interactive_workspace` 打开时，把授权私聊的 Agent 收进该目录。
+    /// 传 `None` = 关闭，行为与从前一致。
+    fn with_interactive_boundary(
+        mut self,
+        boundary: Option<yq_core::tools::WorkspaceBoundary>,
+    ) -> Self {
+        self.interactive_boundary = boundary;
+        self
+    }
+
     /// 取（或按会话键新建）该会话的 Agent 实例（R18 核心）。
     fn agent_for(&mut self, key: &str) -> Result<Arc<Agent>> {
         if let Some(a) = self.agents.get(key).cloned() {
@@ -1840,6 +1926,13 @@ impl SessionStore {
             return Ok(a);
         }
         let trusted = self.trusted_private_session.as_deref() == Some(key);
+        // 授权私聊是操作员本人入口，和 REPL / TUI 一样受同一条可选边界；
+        // 非受信会话本来就只有 memory / todo，没有文件系统工具。
+        let boundary = if trusted {
+            self.interactive_boundary.clone()
+        } else {
+            None
+        };
         let mut agent = build_agent_from(
             self.llm_config.clone(),
             if trusted {
@@ -1854,6 +1947,7 @@ impl SessionStore {
             // 进程级共享资源（LLM 连接池 + 备份队列）——
             // 重资源全进程一份，但 Agent 的 journal/todo/usage 仍按会话独立。
             Some((*self.shared).clone()),
+            boundary,
         )?;
         if !trusted {
             agent.restrict_remote_tools();
@@ -2227,6 +2321,8 @@ async fn cmd_tui(debug_cache_prefix: bool) -> Result<()> {
     cfg.validate()?;
     // cfg.llm 即将被 Agent 拿走（部分移动），先取采集开关（含 env 覆盖）
     let usage_on = cfg.usage_enabled();
+    // `[hub].interactive_workspace` 非空时，TUI 与 REPL 一样收进该目录。
+    let boundary = interactive_boundary(&cfg)?;
     let pool = pool().await?;
     let memories = Memories::new(pool.clone());
     let agent = Agent::new(
@@ -2242,7 +2338,9 @@ async fn cmd_tui(debug_cache_prefix: bool) -> Result<()> {
         None,
         // TUI 是单会话路径：不共享，自建（与从前完全一致）。
         None,
+        boundary,
     )?;
+    announce_workspace_boundary(&agent);
     let memories_repo = memories.clone();
     let session_id = Uuid::new_v4();
     // P4 采集：scope 用本次 TUI 会话的 UUID（与 sessions 归档同一 id）。
@@ -2493,6 +2591,7 @@ async fn cmd_repl(session: Option<String>, debug_cache_prefix: bool) -> Result<(
     // 记忆仓储先建好再构造 Agent —— memory 工具需要它
     // pool 已有（供 Memories 用），顺带交给 Agent 做审计落库
     let agent = build_agent(prefix.clone(), memories.clone(), Some(pool.clone()))?;
+    announce_workspace_boundary(&agent);
 
     let session_id = match session {
         Some(s) => Uuid::parse_str(&s).context("session 参数不是合法 UUID")?,
@@ -2778,7 +2877,9 @@ async fn cmd_serve(
         pool.clone(),
         MAX_TRACKED_SESSIONS,
         delegator,
-    );
+    )
+    // `[hub].interactive_workspace` 非空时，授权私聊也收进这条边界。
+    .with_interactive_boundary(interactive_boundary(&app_cfg)?);
     let trusted_gateway = mode_str == "forward"
         && (endpoint.starts_with("wss://")
             || endpoint.strip_prefix("ws://").is_some_and(|rest| {
@@ -3262,9 +3363,12 @@ async fn cmd_serve_official(probe: bool) -> Result<()> {
         MAX_TRACKED_SESSIONS,
         delegator,
     );
-    store = store.with_trusted_private_session(
-        configured_openid("YQ_TRUSTED_OFFICIAL_OPENID").map(|id| format!("qqc2c:{id}")),
-    );
+    store = store
+        .with_trusted_private_session(
+            configured_openid("YQ_TRUSTED_OFFICIAL_OPENID").map(|id| format!("qqc2c:{id}")),
+        )
+        // `[hub].interactive_workspace` 非空时，官方通道的授权私聊同样收边。
+        .with_interactive_boundary(interactive_boundary(&app_cfg)?);
     // P4 采集：与 serve 路径同一开关（scope 前缀区分官方通道）
     if app_cfg.usage_enabled() {
         store = store.with_usage_wire(pool.clone(), "serve-official".to_string());
@@ -4995,6 +5099,148 @@ mod hub_cli_tests {
         assert!(req.idempotency_key.is_none());
         assert_eq!(req.source, "cli");
         assert!(req.timeout_seconds.is_none());
+    }
+
+    /// 离线 SessionStore：惰性池 + 本地前缀，不联网。
+    fn offline_session_store() -> SessionStore {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://u:p@127.0.0.1:1/yq_test")
+            .expect("惰性池");
+        SessionStore::new(
+            yq_llm::LlmConfig {
+                base_url: "http://127.0.0.1:9/v1".to_string(),
+                api_key: "test-key".to_string(),
+                model: "test-model".to_string(),
+                ..yq_llm::LlmConfig::default()
+            },
+            build_static_prefix(),
+            Memories::new(pool.clone()),
+            pool,
+            4,
+            None,
+        )
+    }
+
+    fn interactive_cfg(raw: &str) -> AppConfig {
+        let mut cfg = AppConfig::default();
+        cfg.hub.interactive_workspace = raw.to_string();
+        cfg
+    }
+
+    #[test]
+    fn interactive_boundary_stays_off_when_unset() {
+        // 空串（含纯空白）= 关闭，默认交互入口与从前完全一致。
+        assert!(
+            interactive_boundary(&interactive_cfg(""))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            interactive_boundary(&interactive_cfg("   "))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn interactive_boundary_rejects_filesystem_root_and_missing_dir() {
+        // 配置了却不可用时必须报错，不能静默退回无边界。
+        assert!(interactive_boundary(&interactive_cfg("/")).is_err());
+        let missing =
+            std::env::temp_dir().join(format!("yq-interactive-missing-{}", std::process::id()));
+        assert!(!missing.exists());
+        assert!(interactive_boundary(&interactive_cfg(missing.to_str().unwrap())).is_err());
+    }
+
+    #[test]
+    fn interactive_boundary_opens_existing_directory() {
+        let root = std::env::temp_dir().join(format!("yq-interactive-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let boundary = interactive_boundary(&interactive_cfg(root.to_str().unwrap()))
+            .expect("已存在目录应能收边")
+            .expect("配置非空应返回边界");
+        assert_eq!(
+            boundary.root(),
+            std::fs::canonicalize(&root).unwrap(),
+            "边界根应是规范化后的真实目录"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn submit_workspace_is_untouched_without_boundary() {
+        let request = hub_submit_request("g".into(), "codex-cli".into(), None, None, None);
+        let kept = confine_submit_workspace(request, None).unwrap();
+        assert_eq!(kept.workspace, ".", "边界关闭时原样透传");
+    }
+
+    #[test]
+    fn submit_workspace_is_confined_when_boundary_is_on() {
+        let root = std::env::temp_dir().join(format!("yq-hub-ws-{}", std::process::id()));
+        let inside = root.join("proj");
+        std::fs::create_dir_all(&inside).unwrap();
+        let boundary = yq_core::tools::WorkspaceBoundary::open(&root).unwrap();
+
+        let ok = confine_submit_workspace(
+            hub_submit_request(
+                "g".into(),
+                "codex-cli".into(),
+                Some(inside.to_str().unwrap().into()),
+                None,
+                None,
+            ),
+            Some(&boundary),
+        )
+        .expect("边界内目录应通过");
+        assert_eq!(
+            ok.workspace,
+            std::fs::canonicalize(&inside).unwrap().to_string_lossy()
+        );
+
+        // 越界（含 `..` 与绝对路径）直接拒绝，不让适配器在边界外启动。
+        for escape in [
+            root.join("..")
+                .join("outside")
+                .to_str()
+                .unwrap()
+                .to_string(),
+            "/etc".to_string(),
+        ] {
+            let rejected = confine_submit_workspace(
+                hub_submit_request(
+                    "g".into(),
+                    "codex-cli".into(),
+                    Some(escape.clone()),
+                    None,
+                    None,
+                ),
+                Some(&boundary),
+            );
+            assert!(rejected.is_err(), "workspace {escape} 应被拒绝");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn trusted_private_session_carries_the_interactive_boundary() {
+        // 授权私聊是操作员本人入口：配置了边界就要真的进 read/write/edit/bash。
+        let root = std::env::temp_dir().join(format!("yq-trusted-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let boundary = yq_core::tools::WorkspaceBoundary::open(&root).unwrap();
+        let mut store = offline_session_store()
+            .with_trusted_private_session(Some("qqc2c:owner".into()))
+            .with_interactive_boundary(Some(boundary));
+        let trusted = store.agent_for("qqc2c:owner").expect("受信会话构造");
+        assert!(
+            trusted.workspace_boundary().is_some(),
+            "受信私聊应拿到底层边界"
+        );
+        let remote = store.agent_for("group:999").expect("非受信会话构造");
+        assert!(
+            remote.workspace_boundary().is_none(),
+            "非受信会话本来就没有文件系统工具"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]
