@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
+use thiserror::Error;
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
@@ -263,6 +264,28 @@ pub struct Manager {
     policy: RoutePolicy,
 }
 
+/// 工作台恢复动作被拒绝的原因。
+///
+/// 这些是**操作员动作**的拒绝，不是任务终态：原任务一行都不改，
+/// 所以不需要扩状态机（`failed → queued` 这类反向转移会破坏终态纪律）。
+#[derive(Debug, Error)]
+pub enum RetryRejected {
+    #[error("任务不存在: {0}")]
+    NotFound(Uuid),
+    #[error("任务 {task_id} 当前状态 {status}，不能重试：{hint}")]
+    NotRetryable {
+        task_id: Uuid,
+        status: &'static str,
+        hint: &'static str,
+    },
+    #[error(
+        "任务 {task_id} 还有未收尾的执行行（{state}），重试会让同一份工作区同时跑两个 agent；先确认那个进程已退出"
+    )]
+    LiveExecution { task_id: Uuid, state: String },
+    #[error(transparent)]
+    Store(#[from] StoreError),
+}
+
 impl Manager {
     pub fn new(store: Arc<dyn HubStore>) -> Self {
         Self {
@@ -319,6 +342,81 @@ impl Manager {
 
     pub fn store(&self) -> &Arc<dyn HubStore> {
         &self.store
+    }
+
+    /// 工作台恢复动作：把一条已落终态的任务**复制**成新的 `queued` 任务。
+    ///
+    /// 纪律（HUB-01）：
+    ///   · 原任务一行都不改 —— 失败原因、事件、执行行全部留作证据；
+    ///   · 只允许 `failed` / `cancelled` / `needs_review`；`succeeded` 与在途
+    ///     状态直接拒绝（在途要先 `hub cancel`）；
+    ///   · 还有 `starting` / `running` 执行行的任务拒绝重试 —— 否则同一份
+    ///     工作区会同时跑两个 agent；
+    ///   · 新任务默认只入队、不启动（等常驻消费者或 `--wait` 领取）；
+    ///   · 新任务 `payload.retry_of` 指回原任务，`idempotency_key` 清空，
+    ///     避免重试命中旧行；
+    ///   · `running` / `orphaned` / `recovered_unknown` 仍然不自动重放：
+    ///     这条命令只作用于已经落终态的任务。
+    pub async fn retry_terminal_task(
+        &self,
+        task_id: Uuid,
+        workspace_override: Option<String>,
+    ) -> Result<Uuid, RetryRejected> {
+        let task = self
+            .store
+            .get_task(task_id)
+            .await?
+            .ok_or(RetryRejected::NotFound(task_id))?;
+        match task.status {
+            TaskStatus::Failed | TaskStatus::Cancelled | TaskStatus::NeedsReview => {}
+            TaskStatus::Succeeded => {
+                return Err(RetryRejected::NotRetryable {
+                    task_id,
+                    status: task.status.as_str(),
+                    hint: "已经成功，没有可重试的失败",
+                });
+            }
+            other => {
+                return Err(RetryRejected::NotRetryable {
+                    task_id,
+                    status: other.as_str(),
+                    hint: "仍在进行中；先 `hub cancel` 并确认执行行已收尾，再重试",
+                });
+            }
+        }
+        let unfinished = self
+            .store
+            .list_executions_in_states(states::UNFINISHED)
+            .await?;
+        if let Some(row) = unfinished.iter().find(|row| row.task_id == task_id) {
+            return Err(RetryRejected::LiveExecution {
+                task_id,
+                state: row.state.clone(),
+            });
+        }
+        let new_id = Uuid::new_v4();
+        let payload = json!({
+            "timeout_seconds": task.payload.get("timeout_seconds").and_then(Value::as_u64),
+            "model": task.model.clone(),
+            "retry_of": task_id,
+        });
+        let new_task = NewTask {
+            id: new_id,
+            goal: task.goal.clone(),
+            workspace: workspace_override.unwrap_or_else(|| task.workspace.clone()),
+            executor: task.executor.clone(),
+            model: task.model.clone(),
+            source: if task.source.is_empty() {
+                "hub".into()
+            } else {
+                task.source.clone()
+            },
+            payload,
+            idempotency_key: None,
+        };
+        match self.store.insert_task(&new_task).await? {
+            SubmitResult::Created(id) | SubmitResult::Existing(id) => Ok(id),
+        }
     }
 
     /// 只把任务插入 `queued`。不领取、不 `tokio::spawn`、不调用适配器。
@@ -1842,6 +1940,148 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         panic!("执行协程未收敛到终态");
+    }
+
+    /// 插一条 queued 任务，返回 id（重试用例的起点）。
+    async fn queued_task(store: &Arc<InMemoryStore>, tag: &str) -> Uuid {
+        let id = Uuid::new_v4();
+        store
+            .insert_task(&NewTask {
+                id,
+                goal: format!("retry-{tag}"),
+                workspace: "/tmp/ws-retry".into(),
+                executor: "codex-cli".into(),
+                model: Some("m-1".into()),
+                source: "cli".into(),
+                payload: json!({"timeout_seconds": 30}),
+                idempotency_key: Some(format!("idem-{tag}")),
+            })
+            .await
+            .unwrap();
+        id
+    }
+
+    #[tokio::test]
+    async fn retry_terminal_task_copies_failed_task_without_touching_the_original() {
+        let store = Arc::new(InMemoryStore::new());
+        let manager = fake_manager(store.clone(), vec![]);
+        let old = queued_task(&store, "failed").await;
+        store
+            .set_task_status(old, TaskStatus::Failed, None, Some("boom".into()))
+            .await
+            .unwrap();
+
+        let new_id = manager.retry_terminal_task(old, None).await.unwrap();
+        assert_ne!(new_id, old, "重试必须是一条新任务，不能改原行");
+        let new_task = store.get_task(new_id).await.unwrap().unwrap();
+        assert_eq!(new_task.status, TaskStatus::Queued);
+        assert_eq!(new_task.goal, "retry-failed");
+        assert_eq!(new_task.workspace, "/tmp/ws-retry");
+        assert_eq!(new_task.executor, "codex-cli");
+        assert_eq!(new_task.model.as_deref(), Some("m-1"));
+        assert_eq!(
+            new_task.payload.get("retry_of").and_then(Value::as_str),
+            Some(old.to_string().as_str())
+        );
+        assert_eq!(
+            new_task
+                .payload
+                .get("timeout_seconds")
+                .and_then(Value::as_u64),
+            Some(30)
+        );
+        assert!(
+            new_task.idempotency_key.is_none(),
+            "重试必须清空幂等键，否则会命中旧行、返回值还是旧 task id"
+        );
+        // 原任务一行都不改：失败原因、幂等键、终态都还在。
+        let old_after = store.get_task(old).await.unwrap().unwrap();
+        assert_eq!(old_after.status, TaskStatus::Failed);
+        assert_eq!(old_after.error.as_deref(), Some("boom"));
+        assert_eq!(old_after.idempotency_key.as_deref(), Some("idem-failed"));
+        // 新任务是 queued 且没有执行行：等常驻消费者领取，不会自己跑起来。
+        assert!(!store.task_has_execution(new_id).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn retry_terminal_task_honours_workspace_override() {
+        let store = Arc::new(InMemoryStore::new());
+        let manager = fake_manager(store.clone(), vec![]);
+        let old = queued_task(&store, "ws").await;
+        store
+            .set_task_status(old, TaskStatus::Failed, None, None)
+            .await
+            .unwrap();
+        let new_id = manager
+            .retry_terminal_task(old, Some("/tmp/ws-confined".into()))
+            .await
+            .unwrap();
+        let new_task = store.get_task(new_id).await.unwrap().unwrap();
+        assert_eq!(new_task.workspace, "/tmp/ws-confined");
+    }
+
+    #[tokio::test]
+    async fn retry_terminal_task_rejects_in_flight_and_succeeded_tasks() {
+        let store = Arc::new(InMemoryStore::new());
+        let manager = fake_manager(store.clone(), vec![]);
+
+        let succeeded = queued_task(&store, "ok").await;
+        store
+            .set_task_status(succeeded, TaskStatus::Running, None, None)
+            .await
+            .unwrap();
+        store
+            .set_task_status(succeeded, TaskStatus::Succeeded, None, None)
+            .await
+            .unwrap();
+        match manager.retry_terminal_task(succeeded, None).await {
+            Err(RetryRejected::NotRetryable { status, .. }) => assert_eq!(status, "succeeded"),
+            other => panic!("已成功的任务必须拒绝重试，实际 {other:?}"),
+        }
+
+        let queued = queued_task(&store, "queued").await;
+        match manager.retry_terminal_task(queued, None).await {
+            Err(RetryRejected::NotRetryable { status, .. }) => assert_eq!(status, "queued"),
+            other => panic!("在途任务必须拒绝重试，实际 {other:?}"),
+        }
+
+        match manager.retry_terminal_task(Uuid::new_v4(), None).await {
+            Err(RetryRejected::NotFound(_)) => {}
+            other => panic!("不存在的任务必须报 NotFound，实际 {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_terminal_task_refuses_when_a_live_execution_row_is_left() {
+        let store = Arc::new(InMemoryStore::new());
+        let manager = fake_manager(store.clone(), vec![]);
+        let old = queued_task(&store, "live").await;
+        store
+            .set_task_status(old, TaskStatus::Failed, None, Some("cancel failed".into()))
+            .await
+            .unwrap();
+        // 取消失败的残留：任务已落 failed，但执行行仍停在 running。
+        store
+            .insert_execution(&NewExecution {
+                id: Uuid::new_v4(),
+                task_id: old,
+                executor: "codex-cli".into(),
+                state: states::RUNNING.into(),
+            })
+            .await
+            .unwrap();
+        match manager.retry_terminal_task(old, None).await {
+            Err(RetryRejected::LiveExecution { state, .. }) => assert_eq!(state, "running"),
+            other => panic!("仍有未收尾执行行时必须拒绝重试，实际 {other:?}"),
+        }
+        assert!(
+            store
+                .list_tasks_in_status(TaskStatus::Queued)
+                .await
+                .unwrap()
+                .is_empty(),
+            "被拒绝的重试不能留下任何新任务"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

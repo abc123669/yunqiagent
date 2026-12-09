@@ -38,7 +38,7 @@
 | SEC-05 | P1 | 部分修复 | 共享 `confine_path`：边界开启时 read/write/edit 拒绝越出工作区的路径（含 `..`、绝对路径、符号链接），bash 的 cwd 钉在工作区根。Life Loop 与 companion_delegate 把工作目录收进 `[hub].default_workspace`，Hub 启动前拒绝非规范化目录；Worker 任务目录和验收文件走同一 helper。默认交互注册表（REPL / TUI / 桌面 / 授权私聊 / `hub submit`）默认仍无边界；可在 `[hub].interactive_workspace` 显式打开同一条边界（见下节），留空即与从前一致。shell 命令文本、独立执行身份、进程树隔离、统一结构授权和危险操作审批都未做，不能记为验收通过 |
 | LIFE-01 | P1 | 部分修复 | 官方分享路径把占坑和送达拆开（迁移 023）。同一候选只有一条通知。发送还没开始的过期占坑可以接手；已经进入 attempting，或后续分片失败，都失败关闭，不标 sent，也不整段重发。`logged` 只记意图，不计 `shares_sent`。没有线上渠道验收，也没有 soak |
 | DIST-04 | P1 | 部分修复 | 软件控制已接入，真实断电浸泡未做，不能记为验收通过。协议升到 v3，注册时双方都拒绝非 v3 对端。Master 拒绝续租时发 RevokeLease。连接还在时，未应答续租要满 60 秒才围栏，并且不超过授予的 `lease_expires_at`。断线后停在 `lease_expires_at` 加 15 秒宽限，即使没有 RevokeLease。回执是 LeaseFenced。迁移 022 的 replay_capable 默认 false，当前适配器都是 unproven，确认重放不会把它们重新排队。没有执行证据的 v2 未授权预约仍可自动重领 |
-| HUB-01 | P2 | 第一步 | 默认 `hub submit` 只把任务入队为 queued，不自行启动。serve / `Hub::boot` 的常驻消费者只领取还没有 execution 行的 queued 任务。running、orphaned、recovered_unknown 不自动重放。`--wait` 只做本机验证。工作台的只读一侧（`hub tasks`）2026-12-09 已补全：列全部九种任务状态，并显示失败原因/备注（共享脱敏、单行、按字符截断）；恢复动作与动态能力发现仍未做。本步不把 DIST-04、soak 或跨机断电记为验收通过 |
+| HUB-01 | P2 | 第一步 | 默认 `hub submit` 只把任务入队为 queued，不自行启动。serve / `Hub::boot` 的常驻消费者只领取还没有 execution 行的 queued 任务。running、orphaned、recovered_unknown 不自动重放。`--wait` 只做本机验证。工作台的只读一侧（`hub tasks`）2026-12-09 已补全：列全部九种任务状态，并显示失败原因/备注（共享脱敏、单行、按字符截断）；`hub retry` 2026-12-09 补上第一个恢复动作：把 `failed` / `cancelled` / `needs_review` 复制成新的 `queued` 任务，`payload.retry_of` 记来源，原任务一行不改；动态能力发现仍未做。本步不把 DIST-04、soak 或跨机断电记为验收通过 |
 | CTX-01 | P2 | 待办 | 已有静态前缀、预算、部分 Provider 备用链。按任务动态工具、缓存命中可观测、成本模型路由和上下文溢出主动压缩尚未统一 |
 | CKP-01 | P2 | 待办 | 本地 JSONL 检查点适用于审计和人工恢复。缺少安全自动重放和完整变更对账。/stop 回滚与工具退出窗口仍需压力测试 |
 | COG-01 | P2 | 第一阶段 | 世界事实和目标已持久化，自动 Observe→Learn、Attention、Experience Learning 和 Life Loop 消费尚未实施 |
@@ -244,7 +244,7 @@ PR #1 的开发起点是 `9e600af77e9f316674c4871907585626b6e44e40`，只作为�
 
 2026-12-09 补了工作台的只读一侧。`hub tasks` 原先手写六种状态，把 `awaiting_approval`、`recovering`、`needs_review` 这三种恰好在崩溃接管后最需要人看一眼的任务静默漏掉；原因是状态清单散落在 CLI 里，状态机新增取值时没有任何东西会红。现在 `TaskStatus::ALL` 是唯一清单，`hub tasks` 遍历它，另加一列「说明」：有失败原因就显示原因（例如 `hub restart takeover: orphaned`），没有就退回目标前缀，统一过一遍 `yq-redact`、压成单行、按字符截断。`hub tasks --json` 仍是整行结构，不截断。
 
-这仍然只是看：没有重试、没有重驱动、没有把 `orphaned` / `recovered_unknown` 拉回队列的动作，也没有动态能力发现（执行器实时容量与可用性快照）。它不改变 DIST-04：当前适配器仍是 unproven，不自动重放未证明的执行，真实断电、soak 和跨机掉电仍未验收。
+2026-12-09 补了第一个恢复动作：`hub retry --task-id <id>` 把一条已落终态的任务复制成新的 `queued` 任务——原行一行不改（失败原因、事件、执行行都留作证据），新任务 `payload.retry_of` 记来源、清空幂等键、默认只入队不启动。只允许 `failed` / `cancelled` / `needs_review`：`succeeded` 和在途状态直接拒绝；还有 `starting` / `running` 执行行时也拒绝（否则同一份工作区会同时跑两个 agent）。它不自动重放 `orphaned` / `recovered_unknown`，也没有重驱动（把接管留下的行拉回队列）与动态能力发现（执行器实时容量与可用性快照）。它不改变 DIST-04：当前适配器仍是 unproven，不自动重放未证明的执行，真实断电、soak 和跨机掉电仍未验收。
 
 ### wasmtime 27 → 51（WASI preview1）升级（2026-12-09）
 

@@ -38,9 +38,9 @@ use std::sync::Arc;
 use sqlx::PgPool;
 
 pub use manager::{
-    AUTO_EXECUTOR, Manager, NO_EXECUTOR_MARKER, ProcessLiveness, RouteDecision, SubmitRequest,
-    SystemLiveness, TakeoverDecision, TakeoverReport, decide_executor, decide_takeover,
-    event_to_row, submit_request,
+    AUTO_EXECUTOR, Manager, NO_EXECUTOR_MARKER, ProcessLiveness, RetryRejected, RouteDecision,
+    SubmitRequest, SystemLiveness, TakeoverDecision, TakeoverReport, decide_executor,
+    decide_takeover, event_to_row, submit_request,
 };
 pub use routing::{
     NoExecutorAvailable, NoopClassifier, OutcomeStats, RouteClassifier, RouteMode, RouteOutcome,

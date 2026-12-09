@@ -406,6 +406,15 @@ enum HubAction {
         #[arg(long)]
         task_id: String,
     },
+
+    /// 重试一个已失败/取消/待复核的任务：复制成新的 queued 任务（不改原行）
+    Retry {
+        #[arg(long)]
+        task_id: String,
+        /// 输出机器可读 JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[tokio::main]
@@ -1061,19 +1070,30 @@ fn confine_submit_workspace(
     let Some(boundary) = boundary else {
         return Ok(request);
     };
+    request.workspace = confine_workspace(boundary, &request.workspace, "hub submit 的 workspace")?;
+    Ok(request)
+}
+
+/// 把 `workspace` 收进 `[hub].interactive_workspace` 边界（纯函数，可单测）。
+///
+/// `hub submit` 与 `hub retry` 共用同一份检查：边界关闭时调用方根本不调用它，
+/// 打开时越界或目录不存在都直接报错，不悄悄退回无边界。
+fn confine_workspace(
+    boundary: &yq_core::tools::WorkspaceBoundary,
+    workspace: &str,
+    what: &str,
+) -> Result<String> {
     let confined = yq_core::tools::unattended_workspace(
         boundary.root(),
-        std::path::Path::new(request.workspace.trim()),
+        std::path::Path::new(workspace.trim()),
     )
     .map_err(|error| {
         anyhow::anyhow!(
-            "hub submit 的 workspace（{}）越出 [hub].interactive_workspace（{}）：{error}",
-            request.workspace,
+            "{what}（{workspace}）越出 [hub].interactive_workspace（{}）：{error}",
             boundary.root().display()
         )
     })?;
-    request.workspace = confined.to_string_lossy().into_owned();
-    Ok(request)
+    Ok(confined.to_string_lossy().into_owned())
 }
 
 /// hub_executors.capabilities JSON → 中文一行摘要（true 项才列出）。
@@ -1150,6 +1170,7 @@ async fn cmd_hub(action: HubAction) -> Result<()> {
             limit,
         } => cmd_hub_events(&pool, &task_id, after, limit).await,
         HubAction::Cancel { task_id } => cmd_hub_cancel(&pool, &task_id).await,
+        HubAction::Retry { task_id, json } => cmd_hub_retry(&pool, &task_id, json).await,
     }
 }
 
@@ -1438,6 +1459,55 @@ async fn cmd_hub_cancel(pool: &sqlx::PgPool, task_id: &str) -> Result<()> {
             format!("任务 {task_id} 不在本机执行登记中，或已是终态（未找到/已完成）")
         }
     );
+    Ok(())
+}
+
+/// `hub retry`：把一条已落终态的任务复制成新的 queued 任务（工作台恢复动作）。
+///
+/// 原任务一行都不改（失败原因与事件留作证据）；新任务默认只入队，
+/// 由 serve 的常驻消费者或 `hub submit --wait` 领取。
+async fn cmd_hub_retry(pool: &sqlx::PgPool, task_id: &str, json_output: bool) -> Result<()> {
+    let task_id = Uuid::parse_str(task_id).context("--task-id 必须是 UUID")?;
+    let hub = yq_hub::Hub::new(pool.clone());
+    yq_db::run_migrations(pool)
+        .await
+        .context("hub 需要 008_agent_hub 迁移表")?;
+    // SEC-05：重试同样收 `[hub].interactive_workspace`。原任务可能是在边界
+    // 变更之前提交的，这里不重查就等于留了一条绕过口。
+    let boundary = interactive_boundary(&AppConfig::load())?;
+    let workspace = match hub.store.get_task(task_id).await.context("任务查询失败")? {
+        None => anyhow::bail!("任务 {task_id} 不存在"),
+        Some(task) => match boundary.as_ref() {
+            None => None,
+            Some(boundary) => Some(confine_workspace(
+                boundary,
+                &task.workspace,
+                "hub retry 的 workspace",
+            )?),
+        },
+    };
+    let new_id = hub
+        .manager
+        .retry_terminal_task(task_id, workspace)
+        .await
+        .map_err(|error| anyhow::anyhow!(error))?;
+    if json_output {
+        println!(
+            "{}",
+            serde_json::json!({
+                "task_id": new_id,
+                "retry_of": task_id,
+                "status": "queued",
+                "started": false,
+            })
+        );
+    } else {
+        println!("重试任务: {task_id} → {new_id}");
+        println!(
+            "状态: queued（只入队，未启动；serve 的 Hub 消费者或 `hub submit --wait` 会领取）"
+        );
+        println!("原任务保持原样：失败原因与事件都还在，`hub events --task-id {task_id}` 可复盘。");
+    }
     Ok(())
 }
 
@@ -5510,14 +5580,16 @@ mod hub_integration_tests {
     }
 
     /// 等到某个 goal 的任务出现（提交是异步落库的，测试里只等一小会）。
+    ///
+    /// 必须遍历全部状态：空位一出现，`--wait` 那条任务可能在几毫秒内就被领走、
+    /// 甚至直接失败（CI 上没有 `codex` 可执行文件），只查 `queued` 会漏掉它。
     async fn task_id_with_goal(store: &yq_hub::store::PgStore, goal: &str) -> Uuid {
         for _ in 0..200 {
-            let rows = store
-                .list_tasks_in_status(yq_hub::TaskStatus::Queued)
-                .await
-                .unwrap();
-            if let Some(row) = rows.into_iter().find(|row| row.goal == goal) {
-                return row.id;
+            for status in yq_hub::TaskStatus::ALL {
+                let rows = store.list_tasks_in_status(status).await.unwrap();
+                if let Some(row) = rows.into_iter().find(|row| row.goal == goal) {
+                    return row.id;
+                }
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
