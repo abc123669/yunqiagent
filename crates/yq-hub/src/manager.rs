@@ -712,6 +712,50 @@ impl Manager {
         }
         Ok(report)
     }
+
+    /// 执行器的容量/可用性快照（`hub capacity` 的数据源，HUB-01 的只读一侧）。
+    ///
+    /// 口径与领取事务里的 `CapacityLimits` 一致：活跃执行行按执行器名
+    /// 归位；已领取但还没回填执行器的 `auto` 行不摊到具体执行器上，而是作为
+    /// 第二个返回值单独给出 —— 它们是「已经花掉、还没落地」的并发位。
+    ///
+    /// 只读：不动状态机、不写执行行、不占锁。
+    pub async fn capacity_snapshot(&self) -> Result<(Vec<ExecutorCapacity>, usize), StoreError> {
+        let executors = self.store.list_executors().await?;
+        let active = self.store.list_executions_in_states(&["starting", "running"]).await?;
+        let mut used: HashMap<String, usize> = HashMap::new();
+        let mut unassigned = 0usize;
+        for row in &active {
+            if crate::routing::is_auto_selection(&row.executor) {
+                unassigned += 1;
+            } else {
+                *used.entry(row.executor.clone()).or_default() += 1;
+            }
+        }
+        let snapshot = executors
+            .into_iter()
+            .map(|row| {
+                let routable = row.enabled && self.policy.is_supported(&row.name);
+                // 不在白名单的执行器不参与自动派发：没有上限，也就没有「可用」。
+                let limit = if routable {
+                    Some(self.policy.concurrency_for(&row.kind))
+                } else {
+                    None
+                };
+                let active = used.get(&row.name).copied().unwrap_or(0);
+                ExecutorCapacity {
+                    name: row.name,
+                    kind: row.kind,
+                    enabled: row.enabled,
+                    routable,
+                    limit,
+                    active,
+                    free: limit.map(|limit| limit.saturating_sub(active)),
+                }
+            })
+            .collect();
+        Ok((snapshot, unassigned))
+    }
 }
 
 /// PostgreSQL 便捷组装（lead 接线用；连接复用 yq-db::connect）。
@@ -887,50 +931,6 @@ impl HubRuntime {
                 .map(|row| (row.name.clone(), self.policy.concurrency_for(&row.kind)))
                 .collect(),
         })
-    }
-
-    /// 执行器的容量/可用性快照（`hub capacity` 的数据源，HUB-01 的只读一侧）。
-    ///
-    /// 口径与 [`Self::capacity_limits`] 和领取事务一致：活跃执行行按执行器名
-    /// 归位；已领取但还没回填执行器的 `auto` 行不摊到具体执行器上，而是作为
-    /// 第二个返回值单独给出 —— 它们是「已经花掉、还没落地」的并发位。
-    ///
-    /// 只读：不动状态机、不写执行行、不占锁。
-    pub async fn capacity_snapshot(&self) -> Result<(Vec<ExecutorCapacity>, usize), StoreError> {
-        let executors = self.store.list_executors().await?;
-        let active = self.store.list_executions_in_states(&["starting", "running"]).await?;
-        let mut used: HashMap<String, usize> = HashMap::new();
-        let mut unassigned = 0usize;
-        for row in &active {
-            if crate::routing::is_auto_selection(&row.executor) {
-                unassigned += 1;
-            } else {
-                *used.entry(row.executor.clone()).or_default() += 1;
-            }
-        }
-        let snapshot = executors
-            .into_iter()
-            .map(|row| {
-                let routable = row.enabled && self.policy.is_supported(&row.name);
-                // 不在白名单的执行器不参与自动派发：没有上限，也就没有「可用」。
-                let limit = if routable {
-                    Some(self.policy.concurrency_for(&row.kind))
-                } else {
-                    None
-                };
-                let active = used.get(&row.name).copied().unwrap_or(0);
-                ExecutorCapacity {
-                    name: row.name,
-                    kind: row.kind,
-                    enabled: row.enabled,
-                    routable,
-                    limit,
-                    active,
-                    free: limit.map(|limit| limit.saturating_sub(active)),
-                }
-            })
-            .collect();
-        Ok((snapshot, unassigned))
     }
 
     async fn supervise(&self, task_id: Uuid, execution_row_id: Uuid) -> Result<(), StoreError> {
