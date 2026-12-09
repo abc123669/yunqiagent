@@ -248,7 +248,21 @@ PR #1 的开发起点是 `9e600af77e9f316674c4871907585626b6e44e40`，只作为�
 
 2026-12-09 补了第一个恢复动作：`hub retry --task-id <id>` 把一条已落终态的任务复制成新的 `queued` 任务——原行一行不改（失败原因、事件、执行行都留作证据），新任务 `payload.retry_of` 记来源、清空幂等键、默认只入队不启动。只允许 `failed` / `cancelled` / `needs_review`：`succeeded` 和在途状态直接拒绝；还有 `starting` / `running` 执行行时也拒绝（否则同一份工作区会同时跑两个 agent）。它不自动重放 `orphaned` / `recovered_unknown`，也没有重驱动（把接管留下的行拉回队列）与动态能力发现（执行器实时容量与可用性快照）。它不改变 DIST-04：当前适配器仍是 unproven，不自动重放未证明的执行，真实断电、soak 和跨机掉电仍未验收。
 
-## SEC-05 工作区路径边界（部分修复）
+### wasmtime 27 → 51（WASI preview1）升级（2026-12-09）
+
+`yq-plugin` 的 WASM 轨从 `wasmtime` / `wasmtime-wasi` 27.0.0 升到 51.0.1。清单里写的是 52，但 crates.io 上 52 只有 `52.0.0-rc.1`，最新稳定线是 51.0.1，所以落在 51，不跟 rc。这一步一次做完，没有退成 27→中间→52 的分批：实际破坏面只有 WASI preview1 的构造与链接 API，运行模型没变。
+
+API 变化与影响面（逐条）：
+- 宿主上下文：`WasiCtx` + 自定义 `WasiView`（`ctx()`/`table()`）不再存在，换成 `wasmtime_wasi::p1::WasiP1Ctx`；`WasiCtxBuilder::build()` 改为 `build_p1()`。Store 的数据类型直接就是 `WasiP1Ctx`，不再需要 `ResourceTable`。
+- 链接：`wasmtime_wasi::add_to_linker_sync(&mut linker)` 挪到 `wasmtime_wasi::p1::add_to_linker_sync(&mut linker, |ctx| ctx)`。
+- 权限与管道：`DirPerms` / `FilePerms` 两个枚举合并成一个 `FsPerms`（`preopened_dir` 由 4 参变 3 参，`FsPerms::ReadWrite` 等价于原来的 READ|MUTATE + READ|WRITE）；`pipe::MemoryOutputPipe` / `MemoryInputPipe` 挪到 `wasmtime_wasi::p2::pipe`。
+- 运行模型没变：仍是一次调用一个实例、`Linker::instantiate` 后调 `_start`、stdin 写请求、stdout 读响应。默认 feature 关闭，所以**不开 `wasm` 的构建、产物和运行时行为零变化**；开 `wasm` 的构建只是依赖版本变了。
+
+顺带修掉一个真伤：旧实现取回 stdout 的那段代码恒返回空 `Vec`（注释写着「取回 stdout 内容」，实际没有读），任何插件都不可能解析成功；现在从 `MemoryOutputPipe::contents()` 真读。新增运行时用例 `wasm::tests::wasi_command_round_trips_json_over_stdio`（手写 WAT 编成模块，走 fd_write 把 JSON 写到 stdout），这是 `--features wasm` 唯一的运行时护栏，并已接进 `ci.yml` 的独立一步（主 workspace 测试不编译该 feature）。
+
+验证：`cargo test --workspace` 全绿；`cargo test -p yq-plugin --features wasm` 28 passed（含新用例）；`cargo clippy -p yq-plugin --features wasm --all-targets -- -D warnings` 与 `cargo fmt --check` 干净。这不改变 DIST-04 / soak 的结论。
+
+# SEC-05 工作区路径边界（部分修复）
 
 本机 read / write / edit / bash 以及 Hub 拉起的外部 agent，原先都按进程的 OS 帐号活动。备份只是事后副本，不是沙箱。台账要求的受限执行身份、子进程树隔离、统一结构授权和危险操作审批，这一轮都没有做，所以 SEC-05 仍是部分修复，不是验收通过。
 
