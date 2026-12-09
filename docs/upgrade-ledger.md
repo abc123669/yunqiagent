@@ -240,6 +240,8 @@ PR #1 的开发起点是 `9e600af77e9f316674c4871907585626b6e44e40`，只作为�
 
 这一步没有任务工作台，也没有动态能力发现。
 
+2026-12-09 把 `hub submit --wait` 的满载语义定下来：并发位已满时不再立刻返回 `queued`，而是在 CLI 里轮询等空位，直到领到任务、任务被取消或进入其它终态；等待不写终态、不写执行行，Ctrl-C 只退出等待。首次满载在 stderr 提示一次。行为变更写进 [first-usable.md](first-usable.md)。回归护栏是 `yq-cli` 的真库用例 `hub_integration_tests::wait_submit_polls_for_a_free_slot_and_returns_on_cancel`（占满并发位 → 不返回也不写执行行；取消 → 收口为 cancelled；让位 → 真的领到），已接进 `db-tests.yml` 的一次性库，和存储层的 `capacity_claim_db::blocked_claim_succeeds_after_a_slot_frees` 一起覆盖。`--wait` 仍只是本机验证用途。
+
 2026-12-09 补了工作台的只读一侧。`hub tasks` 原先手写六种状态，把 `awaiting_approval`、`recovering`、`needs_review` 这三种恰好在崩溃接管后最需要人看一眼的任务静默漏掉；原因是状态清单散落在 CLI 里，状态机新增取值时没有任何东西会红。现在 `TaskStatus::ALL` 是唯一清单，`hub tasks` 遍历它，另加一列「说明」：有失败原因就显示原因（例如 `hub restart takeover: orphaned`），没有就退回目标前缀，统一过一遍 `yq-redact`、压成单行、按字符截断。`hub tasks --json` 仍是整行结构，不截断。
 
 2026-12-09 补了第一个恢复动作：`hub retry --task-id <id>` 把一条已落终态的任务复制成新的 `queued` 任务——原行一行不改（失败原因、事件、执行行都留作证据），新任务 `payload.retry_of` 记来源、清空幂等键、默认只入队不启动。只允许 `failed` / `cancelled` / `needs_review`：`succeeded` 和在途状态直接拒绝；还有 `starting` / `running` 执行行时也拒绝（否则同一份工作区会同时跑两个 agent）。它不自动重放 `orphaned` / `recovered_unknown`，也没有重驱动（把接管留下的行拉回队列）与动态能力发现（执行器实时容量与可用性快照）。它不改变 DIST-04：当前适配器仍是 unproven，不自动重放未证明的执行，真实断电、soak 和跨机掉电仍未验收。
