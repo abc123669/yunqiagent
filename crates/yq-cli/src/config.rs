@@ -101,6 +101,15 @@ pub struct HubConfig {
     /// 陪伴会话没有显式工作目录概念，取此静态缺省；可扩展为按会话覆盖。
     #[serde(default)]
     pub default_workspace: String,
+    /// 默认交互入口（REPL / TUI / 桌面 stdio / 授权私聊，以及
+    /// `hub submit` 提交的工作目录）的可选硬边界。**默认空 = 关闭**，
+    /// 与从前完全一致：这些入口仍按进程的 OS 帐号全权读写。
+    ///
+    /// 非空时，上述入口的 read / write / edit 与 bash 的 cwd 都收进这个
+    /// 目录，`hub submit` 的 workspace 也必须落在里面。目录必须是已存在、
+    /// 且不是文件系统根的目录，否则启动直接失败，不会静默退回无边界。
+    #[serde(default)]
+    pub interactive_workspace: String,
 }
 
 impl Default for HubConfig {
@@ -108,6 +117,7 @@ impl Default for HubConfig {
         Self {
             enabled: false,
             default_workspace: String::new(),
+            interactive_workspace: String::new(),
         }
     }
 }
@@ -491,6 +501,30 @@ timeout_secs = 120
         ))
         .expect("[hub].default_workspace 应能解析");
         assert_eq!(with_ws.hub.default_workspace, "/srv/yunqi");
+    }
+
+    #[test]
+    fn hub_interactive_workspace_parses_and_defaults_empty() {
+        // 缺省空串 = 默认交互入口不受边界（与从前一致）；显式配置应能解析。
+        let base = r#"
+[database]
+url = "postgres://u:p@127.0.0.1:5432/db"
+
+[llm]
+base_url = "http://127.0.0.1:3000/v1"
+api_key = "k"
+model = "m"
+temperature = 0.7
+max_tokens = 16384
+timeout_secs = 120
+"#;
+        let cfg: AppConfig = toml::from_str(base).expect("无 [hub] 段应能解析");
+        assert!(cfg.hub.interactive_workspace.is_empty());
+        let with_ws: AppConfig = toml::from_str(&format!(
+            "{base}\n[hub]\ninteractive_workspace = \"/srv/yunqi/tui\"\n"
+        ))
+        .expect("[hub].interactive_workspace 应能解析");
+        assert_eq!(with_ws.hub.interactive_workspace, "/srv/yunqi/tui");
     }
 
     #[test]

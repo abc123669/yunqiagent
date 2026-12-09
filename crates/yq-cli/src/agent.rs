@@ -457,26 +457,13 @@ impl Agent {
     /// 传 `None` 时自建（REPL / TUI / Desktop 等单会话路径）。
     /// 注意：**配置（模型）仍按实例独立** —— `/model` 只改本会话，
     /// 共享的只是重的那部分（连接池、备份 worker）。
+    ///
+    /// **`boundary`**：`Some` 时 read / write / edit 与 bash 的 cwd 收进该目录
+    /// （越界在碰磁盘前拒绝，快照同样拒绝）。`None` = 操作员全权，与从前一致。
+    /// REPL / TUI / 桌面 / 授权私聊在 `[hub].interactive_workspace` 非空时传
+    /// `Some`，留空时传 `None`。
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        llm_config: LlmConfig,
-        prefix: Arc<StaticPrefix>,
-        memories: yq_memory::Memories,
-        config: AgentConfig,
-        pool: Option<sqlx::PgPool>,
-        delegator: Option<yq_core::tools::delegate::DelegateFn>,
-        shared: Option<crate::shared::SharedResources>,
-    ) -> Result<Self> {
-        Self::new_with_workspace_boundary(
-            llm_config, prefix, memories, config, pool, delegator, shared, None,
-        )
-    }
-
-    /// 与 [`Self::new`] 相同，但文件系统工具和 bash 的 cwd 收进 `boundary`。
-    ///
-    /// 交互操作员（REPL / TUI / 桌面 / 授权私聊）继续走 [`Self::new`]，不传边界。
-    #[allow(clippy::too_many_arguments)]
-    pub fn new_with_workspace_boundary(
         llm_config: LlmConfig,
         prefix: Arc<StaticPrefix>,
         memories: yq_memory::Memories,
@@ -553,6 +540,14 @@ impl Agent {
             checkpoint: Arc::new(std::sync::Mutex::new(None)),
             usage_recorder: std::sync::Mutex::new(None),
         })
+    }
+
+    /// 当前会话的工作区边界；`None` = 操作员全权（默认）。
+    ///
+    /// 只读诊断口径：`[hub].interactive_workspace` 打开后，REPL / TUI /
+    /// 桌面 / 授权私聊的 Agent 会带上这条边界。
+    pub fn workspace_boundary(&self) -> Option<&yq_core::tools::WorkspaceBoundary> {
+        self.tools.workspace_boundary()
     }
 
     pub fn restrict_remote_tools(&mut self) {
@@ -3161,6 +3156,8 @@ mod tests {
             Some(pool),
             None,
             None,
+            // 默认交互注册表无边界：这一条断言的是「不传边界」的旧行为。
+            None,
         )
         .expect("agent construction");
         let tool = agent
@@ -3190,7 +3187,7 @@ mod tests {
         let outside = scratch.join("secret.txt");
         std::fs::write(&outside, "keep").unwrap();
         let boundary = yq_core::tools::WorkspaceBoundary::open(&root).unwrap();
-        let agent = Agent::new_with_workspace_boundary(
+        let agent = Agent::new(
             LlmConfig {
                 api_key: "test-only".into(),
                 ..LlmConfig::default()
