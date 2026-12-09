@@ -1307,14 +1307,10 @@ async fn cmd_hub_tasks(pool: &sqlx::PgPool, limit: usize, json_output: bool) -> 
     let hub = yq_hub::Hub::new(pool.clone());
     let store = hub.store.as_ref();
     let mut all = Vec::new();
-    for status in [
-        yq_hub::TaskStatus::Queued,
-        yq_hub::TaskStatus::Running,
-        yq_hub::TaskStatus::Verifying,
-        yq_hub::TaskStatus::Succeeded,
-        yq_hub::TaskStatus::Failed,
-        yq_hub::TaskStatus::Cancelled,
-    ] {
+    // 遍历全部状态。这里原先手写六种，把 awaiting_approval / recovering /
+    // needs_review 这三种「正需要人工看一眼」的任务静默漏掉了 —— 工作台
+    // 恰恰在崩溃接管之后要先看见它们。
+    for status in yq_hub::TaskStatus::ALL {
         all.extend(store.list_tasks_in_status(status).await?);
     }
     all.sort_by(|a, b| b.created_at.cmp(&a.created_at));
@@ -1324,23 +1320,42 @@ async fn cmd_hub_tasks(pool: &sqlx::PgPool, limit: usize, json_output: bool) -> 
         return Ok(());
     }
     println!(
-        "{:<38} {:<12} {:<12} {}",
-        "任务 ID", "状态", "执行器", "目标"
+        "{:<36} {:<17} {:<11} {:<15} {}",
+        "任务 ID", "状态", "执行器", "更新(UTC)", "说明"
     );
-    println!("{}", "-".repeat(96));
+    println!("{}", "-".repeat(118));
     for task in &all {
         println!(
-            "{:<38} {:<12} {:<12} {}",
+            "{:<36} {:<17} {:<11} {:<15} {}",
             task.id,
             task.status.as_str(),
             task.executor,
-            task.goal.chars().take(60).collect::<String>()
+            task.updated_at.format("%m-%d %H:%M:%S"),
+            hub_task_note(task.error.as_deref(), task.goal.as_str())
         );
     }
     if all.is_empty() {
         println!("（暂无任务）");
     }
     Ok(())
+}
+
+/// `hub tasks` 的「说明」列：有失败原因/备注就显示它，否则退回目标前缀。
+///
+/// 错误文本来自适配器与控制台，可能夹带凭据；落表前虽已脱敏，这里再过一遍
+/// `yq-redact`，避免旧行或内存库里的原文直接打到终端。单行化后再截断，
+/// 截断按字符数而不是字节，中文不会切坏。
+fn hub_task_note(error: Option<&str>, goal: &str) -> String {
+    let raw = match error {
+        Some(error) if !error.trim().is_empty() => error,
+        _ => goal,
+    };
+    let single_line = yq_redact::redact_secrets(raw).replace(['\r', '\n'], " ");
+    let mut out: String = single_line.chars().take(60).collect();
+    if single_line.chars().count() > 60 {
+        out.push('…');
+    }
+    out
 }
 
 /// `hub events`：JSONL 输出（seq 游标，时间序）。
@@ -4391,6 +4406,29 @@ fn parse_interval(s: &str) -> Option<std::time::Duration> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hub_task_note_falls_back_to_goal_and_truncates_by_chars() {
+        let long_goal = "跑一轮回归".repeat(20);
+        let note = hub_task_note(None, &long_goal);
+        assert!(note.ends_with('…'));
+        assert_eq!(note.chars().count(), 61);
+        assert!(note.starts_with("跑一轮回归"));
+
+        assert_eq!(hub_task_note(Some("   "), "短目标"), "短目标");
+    }
+
+    #[test]
+    fn hub_task_note_prefers_error_and_redacts_secrets() {
+        let note = hub_task_note(
+            Some("executor failed\napi_key: abc123\nretry later"),
+            "不该出现的目标",
+        );
+        assert!(!note.contains("abc123"), "凭据不能被打印: {note}");
+        assert!(!note.contains('\n'), "说明必须是单行: {note}");
+        assert!(note.starts_with("executor failed"));
+        assert!(note.contains("retry later"));
+    }
 
     #[test]
     fn parse_interval_minutes() {

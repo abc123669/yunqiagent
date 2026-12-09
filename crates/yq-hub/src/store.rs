@@ -66,6 +66,21 @@ impl TaskStatus {
         }
     }
 
+    /// 全部状态。工作台（`hub tasks`）必须遍历这一份，而不是手写子集：
+    /// 手写子集会把新增状态，以及恰好需要人工处理的三态
+    /// （`awaiting_approval` / `recovering` / `needs_review`）静默漏掉。
+    pub const ALL: [Self; 9] = [
+        Self::Queued,
+        Self::Running,
+        Self::Verifying,
+        Self::AwaitingApproval,
+        Self::Recovering,
+        Self::NeedsReview,
+        Self::Succeeded,
+        Self::Failed,
+        Self::Cancelled,
+    ];
+
     pub fn is_terminal(self) -> bool {
         matches!(self, Self::Succeeded | Self::Failed | Self::Cancelled)
     }
@@ -1732,19 +1747,8 @@ mod tests {
     /// 拒绝合法转移（或放行非法转移），而 InMemoryStore 的用例看不出来。
     #[test]
     fn predecessors_match_state_machine() {
-        const ALL: [TaskStatus; 9] = [
-            TaskStatus::Queued,
-            TaskStatus::Running,
-            TaskStatus::Verifying,
-            TaskStatus::AwaitingApproval,
-            TaskStatus::Recovering,
-            TaskStatus::NeedsReview,
-            TaskStatus::Succeeded,
-            TaskStatus::Failed,
-            TaskStatus::Cancelled,
-        ];
-        for next in ALL {
-            for prev in ALL {
+        for next in TaskStatus::ALL {
+            for prev in TaskStatus::ALL {
                 let expected = prev.can_transition_to(next);
                 let listed = next.predecessors().contains(&prev);
                 assert_eq!(
@@ -1752,6 +1756,42 @@ mod tests {
                     "predecessors({next:?}) 与 can_transition_to({prev:?}, _) 不一致"
                 );
             }
+        }
+    }
+
+    /// `ALL` 是工作台与状态机的唯一清单：它必须覆盖每一个状态、
+    /// 与 `as_str`/`parse` 一一对应，且没有重复项。
+    ///
+    /// 新增状态时这份清单不会自己变长，但这条用例会红，逼着作者把它登记进来
+    /// —— 否则 `hub tasks` 会再漏掉一整个状态。
+    #[test]
+    fn all_statuses_cover_the_state_machine() {
+        let listed: Vec<&str> = TaskStatus::ALL.iter().map(|s| s.as_str()).collect();
+        let mut unique = listed.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), listed.len(), "ALL 里有重复状态: {listed:?}");
+        assert_eq!(
+            unique,
+            vec![
+                "awaiting_approval",
+                "cancelled",
+                "failed",
+                "needs_review",
+                "queued",
+                "recovering",
+                "running",
+                "succeeded",
+                "verifying"
+            ],
+            "ALL 与状态机取值不一致"
+        );
+        for status in TaskStatus::ALL {
+            assert_eq!(
+                TaskStatus::parse(status.as_str()),
+                Some(status),
+                "{status:?} 的 as_str/parse 不能往返"
+            );
         }
     }
 
