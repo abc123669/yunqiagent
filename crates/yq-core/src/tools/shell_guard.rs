@@ -13,6 +13,9 @@
 //!
 //! * 带变量展开、命令替换或通配符的路径无法静态求值，一律按越界拒绝
 //!   （宁可挡住一条合法命令，也不放一条算不准的）。
+//! * 短选项后面贴着的值（`-C/etc`）会剥掉选项字母再检查；但只有根目录的
+//!   `-C/` 探测不到——`awk -F/` / `cut -d/` 把 `/` 当字段分隔符，误拒这些
+//!   日常命令的代价更大。
 //! * 通过 `eval`、脚本文件内容、`sh -c` 里再拼字符串等方式构造的路径不在
 //!   这条检查的范围，独立执行身份和挂载命名空间也仍未实现。因此台账里
 //!   SEC-05 只能算「部分修复」。
@@ -178,7 +181,32 @@ fn check_word(root: &Path, word: &Word) -> Result<(), ShellPathEscape> {
             return check_literal(root, value, word.dynamic);
         }
     }
+    // `-C/etc`、`-I/usr/include`、`-Wl,-rpath,/usr/lib`：值直接贴在短选项后面。
+    // 整词以 `-` 开头，按相对路径解析会落到工作区内，等于把绝对路径放行，
+    // 所以先把选项字母剥掉，再单独检查值。
+    if text.starts_with('-') && !text.starts_with("--") {
+        check_short_option_values(root, word)?;
+    }
     check_literal(root, text, word.dynamic)
+}
+
+/// 检查贴在短选项后面的值。
+///
+/// 值可能用逗号再分组（`-Wl,-rpath,/usr/lib`），逐个看。单独的 `/` 不当路径：
+/// `awk -F/`、`cut -d/`、`sort -t/` 都把 `/` 当字段分隔符，误拒会把日常命令
+/// 挡在门外；代价是 `-C/` 这种只给根目录的写法探测不到。
+fn check_short_option_values(root: &Path, word: &Word) -> Result<(), ShellPathEscape> {
+    for fragment in word.text.split(',') {
+        let value = match fragment.strip_prefix('-') {
+            Some(rest) => rest.trim_start_matches(|c: char| c.is_ascii_alphanumeric()),
+            None => fragment,
+        };
+        if value.is_empty() || value == "/" {
+            continue;
+        }
+        check_literal(root, value, word.dynamic)?;
+    }
+    Ok(())
 }
 
 fn check_literal(root: &Path, raw: &str, dynamic: bool) -> Result<(), ShellPathEscape> {
@@ -861,5 +889,48 @@ mod tests {
         assert!(escape.token.contains("/etc/passwd"), "{escape}");
         let escape = denied(&root, "sh <<'EOF'\ncd /tmp\nEOF");
         assert!(escape.token.contains("/tmp"), "{escape}");
+    }
+
+    /// 贴在短选项后面的绝对路径同样要检查。
+    ///
+    /// `tar -C/etc -cf out.tar passwd`、`gcc -I/usr/include`、`curl -o/tmp/x`
+    /// 里的 `/etc`、`/usr/include`、`/tmp/x` 都是路径，但整词以 `-` 开头，
+    /// 早前被当成「工作区内的相对路径」直接放行 —— 边界打开时照样能读写外面。
+    #[test]
+    fn attached_short_option_paths_are_checked() {
+        let (_dir, root) = root();
+        assert!(
+            denied(&root, "tar -C/etc -cf out.tar passwd")
+                .token
+                .contains("/etc"),
+            "{}",
+            denied(&root, "tar -C/etc -cf out.tar passwd")
+        );
+        assert!(
+            denied(&root, "gcc -I/usr/include -c main.c")
+                .token
+                .contains("/usr/include")
+        );
+        assert!(
+            denied(&root, "curl -o/tmp/out https://example.com")
+                .token
+                .contains("/tmp/out")
+        );
+        assert!(
+            denied(&root, "cc -Wl,-rpath,/usr/lib -o app main.c")
+                .token
+                .contains("/usr/lib")
+        );
+        assert!(
+            denied(&root, "tar -C../outside -cf out.tar .")
+                .token
+                .contains("../outside")
+        );
+        // 相对值仍在工作区内，照常放行。
+        allowed(&root, "tar -Csub -cf out.tar .");
+        allowed(&root, "gcc -Iinclude -c main.c");
+        // `/` 作字段分隔符很常见，不能被当成越界路径。
+        allowed(&root, "awk -F/ '{print $2}' /dev/stdin");
+        allowed(&root, "cut -d/ -f1 names.txt");
     }
 }
