@@ -30,5 +30,9 @@ thiserror  = { workspace = true }
 tracing    = { workspace = true }
 
 # WASM 轨可选依赖
-wasmtime      = { version = "27", optional = true }
-wasmtime-wasi = { version = "27", optional = true }
+wasmtime      = { version = "51", optional = true }
+wasmtime-wasi = { version = "51", optional = true }
+
+[dev-dependencies]
+# 只为 `--features wasm` 的运行时用例把手写的 WAT 编成模块（不引入新运行时依赖）。
+wat = "1"
