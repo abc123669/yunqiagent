@@ -16,6 +16,9 @@
 //! * 通过 `eval`、脚本文件内容、`sh -c` 里再拼字符串等方式构造的路径不在
 //!   这条检查的范围，独立执行身份和挂载命名空间也仍未实现。因此台账里
 //!   SEC-05 只能算「部分修复」。
+//! * heredoc 正文默认按数据跳过（`cat > s.sh <<'EOF'` 是写文件，不是执行）。
+//!   但同一逻辑行把正文交给解释器时（`bash <<EOF`、`cat <<EOF \| sh`、
+//!   `python3 <<EOF`、`eval` / `source`），正文就是命令文本，照常逐词检查。
 //!
 //! 关闭边界（交互操作员默认）时这个模块不参与，行为与从前一致。
 
@@ -54,6 +57,16 @@ const ALLOWED_DEVICE_PATHS: &[&str] = &[
 /// 会直接绕开工作区边界的命令：各自带独立执行身份或命名空间。
 const FORBIDDEN_COMMANDS: &[&str] = &[
     "sudo", "su", "doas", "pkexec", "nsenter", "chroot", "setpriv", "runuser",
+];
+
+/// 会把 heredoc 正文当**代码**执行而不是当数据的命令。
+///
+/// 出现在 heredoc 所在逻辑行任何一段的命令位置时，正文照常逐词检查：
+/// `bash <<EOF` 和 `cat <<EOF | sh` 都是把正文直接喂给解释器，跳过正文
+/// 等于给 `bash <<EOF\ncat /etc/passwd\nEOF` 开后门。
+const HEREDOC_EXECUTORS: &[&str] = &[
+    "bash", "sh", "zsh", "dash", "ksh", "fish", "ash", "busybox", "python", "python3", "perl",
+    "ruby", "node", "nodejs", "php", "lua", "source", "eval", "exec",
 ];
 
 #[derive(Debug, PartialEq, Eq)]
@@ -280,69 +293,120 @@ fn canonicalize_existing_prefix(path: &Path) -> PathBuf {
     }
 }
 
+/// 当前逻辑行的状态：下一词是不是命令位置、正文是否交给了解释器。
+struct LineState {
+    segment_start: bool,
+    runs_heredoc: bool,
+}
+
+/// 一个等待读取正文的 heredoc 分隔符。
+struct Heredoc {
+    delim: String,
+    strip_tabs: bool,
+}
+
+/// 把命令文本切成「词 / 操作符」，并跳过 heredoc 正文。
+///
+/// heredoc 正文是数据，不是命令：`cat > s.sh <<'EOF'` 里写 `/usr/bin/env`
+/// 不会被执行（除非后面再 `bash s.sh`，那属于脚本内容，本来就不在检查范围）。
+/// 因此正文按 `<<` / `<<-` 的分隔符整段跳过，只检查真正的命令行。
 fn tokenize(command: &str) -> Result<Vec<Token>, ShellPathEscape> {
+    let chars: Vec<char> = command.chars().collect();
     let mut tokens = Vec::new();
     let mut word = String::new();
     let mut dynamic = false;
     let mut in_word = false;
-    let mut chars = command.chars().peekable();
-    while let Some(ch) = chars.next() {
+    // 已读到 `<<` / `<<-`，下一个词是分隔符。
+    let mut expect_delim: Option<bool> = None;
+    // 这一逻辑行里的 heredoc；正文按出现顺序排在换行之后。
+    let mut pending: Vec<Heredoc> = Vec::new();
+    // 当前逻辑行的解析状态（命令位置 / 正文是否交给解释器）。
+    let mut line = LineState {
+        segment_start: true,
+        runs_heredoc: false,
+    };
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
         match ch {
             '\'' => {
                 in_word = true;
+                i += 1;
                 loop {
-                    match chars.next() {
-                        Some('\'') => break,
-                        Some(c) => word.push(c),
-                        None => return Err(unterminated("'")),
+                    if i >= chars.len() {
+                        return Err(unterminated("'"));
                     }
+                    if chars[i] == '\'' {
+                        i += 1;
+                        break;
+                    }
+                    word.push(chars[i]);
+                    i += 1;
                 }
             }
             '"' => {
                 in_word = true;
+                i += 1;
                 loop {
-                    match chars.next() {
-                        Some('"') => break,
-                        Some('\\') => match chars.peek().copied() {
+                    if i >= chars.len() {
+                        return Err(unterminated("\""));
+                    }
+                    match chars[i] {
+                        '"' => {
+                            i += 1;
+                            break;
+                        }
+                        '\\' => match chars.get(i + 1).copied() {
                             Some(c @ ('$' | '`' | '"' | '\\')) => {
                                 word.push(c);
-                                chars.next();
+                                i += 2;
                             }
-                            _ => word.push('\\'),
+                            _ => {
+                                word.push('\\');
+                                i += 1;
+                            }
                         },
-                        Some('$' | '`') => {
+                        '$' | '`' => {
                             dynamic = true;
-                            word.push('$');
+                            word.push(chars[i]);
+                            i += 1;
                         }
-                        Some(c) => word.push(c),
-                        None => return Err(unterminated("\"")),
+                        c => {
+                            word.push(c);
+                            i += 1;
+                        }
                     }
                 }
             }
             '\\' => {
                 in_word = true;
-                match chars.next() {
-                    Some(c) => word.push(c),
+                i += 1;
+                match chars.get(i).copied() {
+                    Some(c) => {
+                        word.push(c);
+                        i += 1;
+                    }
                     None => word.push('\\'),
                 }
             }
             '#' if !in_word => {
-                for c in chars.by_ref() {
-                    if c == '\n' {
-                        break;
-                    }
+                while i < chars.len() && chars[i] != '\n' {
+                    i += 1;
                 }
             }
             '$' => {
                 in_word = true;
                 dynamic = true;
                 word.push('$');
-                if chars.peek() == Some(&'(') {
+                i += 1;
+                if chars.get(i) == Some(&'(') {
                     word.push('(');
-                    chars.next();
+                    i += 1;
                     let mut depth = 1usize;
-                    for c in chars.by_ref() {
+                    while i < chars.len() {
+                        let c = chars[i];
                         word.push(c);
+                        i += 1;
                         match c {
                             '(' => depth += 1,
                             ')' => {
@@ -360,8 +424,11 @@ fn tokenize(command: &str) -> Result<Vec<Token>, ShellPathEscape> {
                 in_word = true;
                 dynamic = true;
                 word.push('`');
-                for c in chars.by_ref() {
+                i += 1;
+                while i < chars.len() {
+                    let c = chars[i];
                     word.push(c);
+                    i += 1;
                     if c == '`' {
                         break;
                     }
@@ -371,26 +438,45 @@ fn tokenize(command: &str) -> Result<Vec<Token>, ShellPathEscape> {
                 in_word = true;
                 dynamic = true;
                 word.push(ch);
+                i += 1;
             }
             c if c.is_whitespace() => {
-                if in_word {
-                    tokens.push(Token::Word(Word {
-                        text: std::mem::take(&mut word),
-                        dynamic: std::mem::take(&mut dynamic),
-                    }));
-                    in_word = false;
+                flush_word(
+                    &mut tokens,
+                    &mut word,
+                    &mut dynamic,
+                    &mut in_word,
+                    &mut expect_delim,
+                    &mut pending,
+                    &mut line,
+                );
+                i += 1;
+                if c == '\n' {
+                    if !pending.is_empty() {
+                        if line.runs_heredoc {
+                            // 正文是命令文本：不跳过，继续逐词检查。
+                            pending.clear();
+                        } else {
+                            i = skip_heredoc_bodies(&chars, i, &mut pending)?;
+                        }
+                    }
+                    line.runs_heredoc = false;
+                    line.segment_start = true;
                 }
             }
             '&' | '|' | ';' | '(' | ')' | '<' | '>' => {
-                if in_word {
-                    tokens.push(Token::Word(Word {
-                        text: std::mem::take(&mut word),
-                        dynamic: std::mem::take(&mut dynamic),
-                    }));
-                    in_word = false;
-                }
+                flush_word(
+                    &mut tokens,
+                    &mut word,
+                    &mut dynamic,
+                    &mut in_word,
+                    &mut expect_delim,
+                    &mut pending,
+                    &mut line,
+                );
+                let next = chars.get(i + 1).copied();
                 let doubled = matches!(
-                    (ch, chars.peek().copied()),
+                    (ch, next),
                     ('&', Some('&'))
                         | ('|', Some('|'))
                         | ('>', Some('>'))
@@ -399,24 +485,130 @@ fn tokenize(command: &str) -> Result<Vec<Token>, ShellPathEscape> {
                         | ('>', Some('|'))
                         | (';', Some(';'))
                 );
-                if doubled {
-                    chars.next();
+                // `<<` 是 heredoc；`<<<` 是 here-string，没有正文，不算 heredoc。
+                if ch == '<' && next == Some('<') && chars.get(i + 2) != Some(&'<') {
+                    let strip_tabs = chars.get(i + 2) == Some(&'-');
+                    expect_delim = Some(strip_tabs);
+                    i += if strip_tabs { 3 } else { 2 };
+                } else {
+                    i += if doubled { 2 } else { 1 };
                 }
+                // 管道、逻辑连接、分号、子 shell 之后是一段新命令；
+                // 重定向（`<`、`>`、`>>`、`&>`、`<<`）不改变命令位置。
+                line.segment_start = match (ch, next) {
+                    ('|', _) | (';', _) | ('(', _) | (')', _) => true,
+                    ('&', Some('>')) => false,
+                    ('&', _) => true,
+                    _ => false,
+                };
                 tokens.push(Token::Op);
             }
             c => {
                 in_word = true;
                 word.push(c);
+                i += 1;
             }
         }
     }
-    if in_word {
-        tokens.push(Token::Word(Word {
-            text: word,
-            dynamic,
-        }));
+    flush_word(
+        &mut tokens,
+        &mut word,
+        &mut dynamic,
+        &mut in_word,
+        &mut expect_delim,
+        &mut pending,
+        &mut line,
+    );
+    // 只有 `<<` 没有正文：bash 会报错，这里不猜正文在哪。
+    if let Some(heredoc) = pending.first() {
+        return Err(unterminated_heredoc(&heredoc.delim));
     }
     Ok(tokens)
+}
+
+/// 结束当前词；如果这个词是 `<<` 的分隔符，登记 heredoc。
+fn flush_word(
+    tokens: &mut Vec<Token>,
+    word: &mut String,
+    dynamic: &mut bool,
+    in_word: &mut bool,
+    expect_delim: &mut Option<bool>,
+    pending: &mut Vec<Heredoc>,
+    line: &mut LineState,
+) {
+    if !*in_word {
+        return;
+    }
+    let text = std::mem::take(word);
+    if let Some(strip_tabs) = expect_delim.take() {
+        // 分隔符（引号已去掉）不是命令，命令位置留给后面的词。
+        pending.push(Heredoc {
+            delim: text.clone(),
+            strip_tabs,
+        });
+    } else if line.segment_start {
+        if is_heredoc_executor(&text) {
+            line.runs_heredoc = true;
+        }
+        line.segment_start = false;
+    }
+    tokens.push(Token::Word(Word {
+        text,
+        dynamic: std::mem::take(dynamic),
+    }));
+    *in_word = false;
+}
+
+/// 跳过这一逻辑行登记的全部 heredoc 正文，返回正文之后的扫描位置。
+///
+/// 正文按出现顺序排在换行后：`cat <<A <<B` 先读到 A 的正文，再读到 B 的。
+/// 未闭合时拒绝执行，而不是把后面的命令当成正文或正文当成命令。
+fn skip_heredoc_bodies(
+    chars: &[char],
+    mut i: usize,
+    pending: &mut Vec<Heredoc>,
+) -> Result<usize, ShellPathEscape> {
+    for heredoc in pending.drain(..) {
+        loop {
+            let line_start = i;
+            let mut line_end = i;
+            while line_end < chars.len() && chars[line_end] != '\n' {
+                line_end += 1;
+            }
+            let line: String = chars[line_start..line_end].iter().collect();
+            let line = line.trim_end_matches('\r');
+            let matched = if heredoc.strip_tabs {
+                line.trim_start_matches('\t') == heredoc.delim
+            } else {
+                line == heredoc.delim
+            };
+            i = if line_end < chars.len() {
+                line_end + 1
+            } else {
+                line_end
+            };
+            if matched {
+                break;
+            }
+            if line_end >= chars.len() {
+                return Err(unterminated_heredoc(&heredoc.delim));
+            }
+        }
+    }
+    Ok(i)
+}
+
+/// 命令名（取路径最后一段）是否属于会把 heredoc 正文当代码执行的解释器。
+fn is_heredoc_executor(name: &str) -> bool {
+    let name = name.rsplit('/').next().unwrap_or(name);
+    HEREDOC_EXECUTORS.contains(&name)
+}
+
+fn unterminated_heredoc(delim: &str) -> ShellPathEscape {
+    ShellPathEscape {
+        token: delim.to_string(),
+        reason: format!("heredoc 分隔符 {delim:?} 没有闭合，无法确认命令文本"),
+    }
 }
 
 fn unterminated(quote: &str) -> ShellPathEscape {
@@ -621,5 +813,53 @@ mod tests {
         let (_dir, root) = root();
         assert!(check_command_paths(&root, "echo 'oops").is_err());
         assert!(check_command_paths(&root, "echo \"oops").is_err());
+    }
+
+    /// heredoc 正文是数据，不是命令行。
+    ///
+    /// 此前 `cat > deploy.sh <<'EOF'` 的正文被当作命令文本逐词检查：
+    /// 只要脚本里出现 `/usr/bin/env`、`cd /tmp`，这条「写文件」命令就会被
+    /// 拒绝执行 —— 工作区边界变成了「不准用 heredoc 写脚本」。
+    #[test]
+    fn heredoc_bodies_are_data_not_command_text() {
+        let (_dir, root) = root();
+        allowed(
+            &root,
+            "cat > deploy.sh <<'EOF'\n#!/usr/bin/env bash\ncd /tmp\nEOF",
+        );
+        allowed(&root, "cat > notes.md <<EOF\nsee /var/log/syslog\nEOF");
+        // `<<-` 允许用制表符缩进分隔符。
+        allowed(&root, "cat > x.sh <<-EOF\n\tcd /etc\n\tEOF");
+        // 同一行多个 heredoc：正文按出现顺序各取一段。
+        allowed(&root, "cat <<A <<B\n/tmp\nA\n/etc\nB");
+        // 正文结束之后的命令仍然逐词检查。
+        let escape = denied(&root, "cat <<EOF\n/tmp\nEOF\ncat /etc/passwd");
+        assert!(escape.token.contains("/etc/passwd"), "{escape}");
+        // 重定向目标在正文之前就被检查。
+        let escape = denied(&root, "cat <<EOF > /tmp/out\nx\nEOF");
+        assert!(escape.token.contains("/tmp/out"), "{escape}");
+        // here-string 没有正文，`<<<` 不能把后面的命令吃掉。
+        let escape = denied(&root, "grep x <<< y && cat /etc/passwd");
+        assert!(escape.token.contains("/etc/passwd"), "{escape}");
+        // 没闭合的 heredoc 不猜：正文到底从哪开始、到哪结束都不确定。
+        assert!(check_command_paths(&root, "cat <<EOF\nx").is_err());
+        assert!(check_command_paths(&root, "cat <<EOF\nx\n").is_err());
+    }
+
+    /// 正文交给解释器时，它就是命令文本，不能按数据跳过。
+    ///
+    /// `bash <<EOF` / `cat <<EOF | sh` 等于把 heredoc 本体当脚本执行；
+    /// 如果这里也跳过正文，边界就多了一条一句话就能走的后门。
+    #[test]
+    fn heredoc_fed_to_an_interpreter_is_still_command_text() {
+        let (_dir, root) = root();
+        let escape = denied(&root, "bash <<EOF\ncat /etc/passwd\nEOF");
+        assert!(escape.token.contains("/etc/passwd"), "{escape}");
+        let escape = denied(&root, "cat <<EOF | sh\ncat /etc/passwd\nEOF");
+        assert!(escape.token.contains("/etc/passwd"), "{escape}");
+        let escape = denied(&root, "python3 - <<EOF\nopen('/etc/passwd')\nEOF");
+        assert!(escape.token.contains("/etc/passwd"), "{escape}");
+        let escape = denied(&root, "sh <<'EOF'\ncd /tmp\nEOF");
+        assert!(escape.token.contains("/tmp"), "{escape}");
     }
 }
