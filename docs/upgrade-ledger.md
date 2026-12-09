@@ -244,6 +244,8 @@ PR #1 的开发起点是 `9e600af77e9f316674c4871907585626b6e44e40`，只作为�
 
 2026-12-09 补了工作台的只读一侧。`hub tasks` 原先手写六种状态，把 `awaiting_approval`、`recovering`、`needs_review` 这三种恰好在崩溃接管后最需要人看一眼的任务静默漏掉；原因是状态清单散落在 CLI 里，状态机新增取值时没有任何东西会红。现在 `TaskStatus::ALL` 是唯一清单，`hub tasks` 遍历它，另加一列「说明」：有失败原因就显示原因（例如 `hub restart takeover: orphaned`），没有就退回目标前缀，统一过一遍 `yq-redact`、压成单行、按字符截断。`hub tasks --json` 仍是整行结构，不截断。
 
+2026-12-09 补了 HUB-01 的「动态能力发现」只读一侧：`hub capacity` 打印每个已登记执行器的类型、启用位、是否在路由白名单、并发上限、当前活跃（`starting` + `running` 执行行）与还能领几个，另外单列「未回填执行器的 auto 领取」——那是已经花掉、还没落到具体执行器的并发位。数据来自新增的 `Manager::capacity_snapshot()`，口径与领取事务里的 `CapacityLimits` 一致；它只读，不改状态、不占锁，也不参与派发决策（派发仍只认 `claim_unstarted_queued_within_capacity`）。上限来自路由策略常量，因为 `hub_executors` 没有并发列。`--json` 输出 `{executors, unassigned_auto_claims}`。单测 `capacity_snapshot_reports_limits_active_and_unassigned_claims` 覆盖上限/活跃/可用/不可路由执行器与未回填领取计数。这仍不是「能力发现」的全部：能力摘要与探测时间还没进这张表，工作台也还没有重驱动。
+
 2026-12-09 补了第一个恢复动作：`hub retry --task-id <id>` 把一条已落终态的任务复制成新的 `queued` 任务——原行一行不改（失败原因、事件、执行行都留作证据），新任务 `payload.retry_of` 记来源、清空幂等键、默认只入队不启动。只允许 `failed` / `cancelled` / `needs_review`：`succeeded` 和在途状态直接拒绝；还有 `starting` / `running` 执行行时也拒绝（否则同一份工作区会同时跑两个 agent）。它不自动重放 `orphaned` / `recovered_unknown`，也没有重驱动（把接管留下的行拉回队列）与动态能力发现（执行器实时容量与可用性快照）。它不改变 DIST-04：当前适配器仍是 unproven，不自动重放未证明的执行，真实断电、soak 和跨机掉电仍未验收。
 
 ### wasmtime 27 → 51（WASI preview1）升级（2026-12-09）
