@@ -5570,7 +5570,14 @@ mod hub_integration_tests {
         // 空库：一条表都没有，四个只读/操作子命令都必须先迁移，而不是抛 SQL 错。
         let run = async {
             cmd_hub_on(&fresh, HubAction::Executors { json: true }).await?;
-            cmd_hub_on(&fresh, HubAction::Tasks { limit: 10, json: true }).await?;
+            cmd_hub_on(
+                &fresh,
+                HubAction::Tasks {
+                    limit: 10,
+                    json: true,
+                },
+            )
+            .await?;
             cmd_hub_on(
                 &fresh,
                 HubAction::Events {
