@@ -14,6 +14,7 @@ pub mod distributed_task;
 pub mod edit;
 pub mod memory;
 pub mod read;
+pub mod shell_guard;
 pub mod todo;
 pub mod write;
 
@@ -596,6 +597,44 @@ mod boundary_tests {
             .await
             .unwrap();
         assert_eq!(std::fs::read_to_string(&free).unwrap(), "open");
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn bounded_bash_rejects_literal_paths_outside_the_workspace() {
+        let scratch = Scratch::new();
+        let root = scratch.path().join("ws");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(scratch.path().join("outside.txt"), "secret").unwrap();
+        let bound = boundary(&root);
+        let tool = bash::BashTool::with_boundary(Some(bound));
+
+        // 绝对路径、`..` 逃逸、重定向到外面、`cd` 无参数：一律在执行前拒绝。
+        for command in [
+            "cat /etc/passwd",
+            "cat ../outside.txt",
+            "echo x > ../outside.txt",
+            "cd",
+        ] {
+            let denied = tool
+                .execute(json!({ "command": command }))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(denied, ToolError::PathOutOfBounds(_)),
+                "{command} 应被命令文本边界拒绝，实际 {denied:?}"
+            );
+        }
+        // 工作区内的相对路径照常执行。
+        let out = tool
+            .execute(json!({"command": "echo inside > note.txt && cat note.txt"}))
+            .await
+            .unwrap();
+        assert!(out.contains("inside"), "{out}");
+        assert_eq!(
+            std::fs::read_to_string(root.join("note.txt")).unwrap(),
+            "inside\n"
+        );
     }
 
     #[tokio::test]
