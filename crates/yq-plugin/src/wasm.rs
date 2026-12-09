@@ -19,7 +19,9 @@
 use std::path::PathBuf;
 
 use wasmtime::{Engine, Linker, Module, Store};
-use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiView};
+use wasmtime_wasi::p1::{self, WasiP1Ctx};
+use wasmtime_wasi::p2::pipe::{MemoryInputPipe, MemoryOutputPipe};
+use wasmtime_wasi::{FsPerms, WasiCtxBuilder};
 
 use crate::capability::CapabilitySet;
 use crate::manifest::PluginManifest;
@@ -40,21 +42,6 @@ pub enum WasmError {
     /// 超时
     #[error("WASM 调用超时（{0} 秒）")]
     Timeout(u64),
-}
-
-/// 宿主状态：持有 WASI 上下文。
-struct HostState {
-    wasi: WasiCtx,
-    table: wasmtime::component::ResourceTable,
-}
-
-impl WasiView for HostState {
-    fn ctx(&mut self) -> &mut WasiCtx {
-        &mut self.wasi
-    }
-    fn table(&mut self) -> &mut wasmtime::component::ResourceTable {
-        &mut self.table
-    }
 }
 
 /// WASM 插件实例（每次调用新建，避免状态泄漏）。
@@ -126,29 +113,21 @@ impl WasmPlugin {
             .map_err(|e| WasmError::Call(format!("请求序列化失败: {}", e)))?;
 
         let fut = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, WasmError> {
-            // 构造 WASI 上下文：仅预开放声明的目录
+            // 构造 WASI（preview1）上下文：仅预开放声明的目录，读写权限成对授予。
+            // v51 的 preopen 只收一个 `FsPerms`，不再分 DirPerms / FilePerms。
+            let stdout = MemoryOutputPipe::new(1 << 20);
             let mut builder = WasiCtxBuilder::new();
             builder.inherit_stderr();
-            builder.stdout(wasmtime_wasi::pipe::MemoryOutputPipe::new(1 << 20));
+            builder.stdout(stdout.clone());
             for dir in &allowed {
-                let _ = builder.preopened_dir(
-                    dir,
-                    dir.to_string_lossy().to_string(),
-                    wasmtime_wasi::DirPerms::READ | wasmtime_wasi::DirPerms::MUTATE,
-                    wasmtime_wasi::FilePerms::READ | wasmtime_wasi::FilePerms::WRITE,
-                );
+                let _ = builder.preopened_dir(dir, dir.to_string_lossy(), FsPerms::ReadWrite);
             }
-            builder.stdin(wasmtime_wasi::pipe::MemoryInputPipe::new(payload));
+            builder.stdin(MemoryInputPipe::new(payload));
 
-            let wasi = builder.build();
-            let state = HostState {
-                wasi,
-                table: wasmtime::component::ResourceTable::new(),
-            };
-
-            let mut store = Store::new(&engine, state);
-            let mut linker: Linker<HostState> = Linker::new(&engine);
-            wasmtime_wasi::add_to_linker_sync(&mut linker)
+            let wasi: WasiP1Ctx = builder.build_p1();
+            let mut store = Store::new(&engine, wasi);
+            let mut linker: Linker<WasiP1Ctx> = Linker::new(&engine);
+            p1::add_to_linker_sync(&mut linker, |ctx| ctx)
                 .map_err(|e| WasmError::Instantiate(format!("WASI 链接失败: {}", e)))?;
 
             let instance = linker
@@ -164,15 +143,9 @@ impl WasmPlugin {
                 .call(&mut store, ())
                 .map_err(|e| WasmError::Call(format!("插件执行失败: {}", e)))?;
 
-            // 取回 stdout 内容
-            let pipe = store
-                .data()
-                .wasi
-                .stdout()
-                .cloned()
-                .ok_or_else(|| WasmError::Call("无法读取插件 stdout".to_string()))?;
-
-            Ok(Vec::new())
+            // 取回 stdout 内容。旧实现这里恒返回空 Vec（任何一个插件都不可能
+            // 解析成功）；MemoryOutputPipe 是 Arc 缓冲，实例跑完后仍可读出。
+            Ok(stdout.contents().to_vec())
         });
 
         match tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), fut).await {
@@ -189,6 +162,55 @@ impl WasmPlugin {
 mod tests {
     use super::*;
     use crate::manifest::PermissionDecl;
+
+    /// 真跑一个 WASI command 模块：从 stdin 收请求、把 JSON 响应写到 stdout。
+    ///
+    /// 这是 `--features wasm` 唯一的运行时护栏（默认关闭，主 workspace 测试
+    /// 不覆盖）。它同时守住旧实现的一个硬伤：取回 stdout 的那段代码恒返回
+    /// 空 Vec，任何插件都不可能被解析成功。
+    #[tokio::test]
+    async fn wasi_command_round_trips_json_over_stdio() {
+        let json = r#"{"jsonrpc":"2.0","id":7,"result":{"echo":true}}"#;
+        let dir = std::env::temp_dir().join(format!("yq-wasm-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wat = format!(
+            r#"(module
+  (import "wasi_snapshot_preview1" "fd_write"
+    (func $fd_write (param i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 16) {json:?})
+  (func (export "_start")
+    (i32.store (i32.const 8) (i32.const 16))
+    (i32.store (i32.const 12) (i32.const {len}))
+    (drop (call $fd_write (i32.const 1) (i32.const 8) (i32.const 1) (i32.const 0)))))
+"#,
+            len = json.len()
+        );
+        let wasm_path = dir.join("plugin.wasm");
+        std::fs::write(&wasm_path, wat::parse_str(&wat).unwrap()).unwrap();
+
+        let manifest = PluginManifest {
+            name: "wasi_echo".to_string(),
+            version: "1.0.0".to_string(),
+            author: String::new(),
+            license: String::new(),
+            description: String::new(),
+            kind: "wasm".to_string(),
+            command: None,
+            wasm_path: Some("plugin.wasm".to_string()),
+            permissions: PermissionDecl {
+                file_paths: vec![],
+                network_domains: vec![],
+                commands: vec![],
+            },
+            tools: vec![],
+        };
+        let plugin = WasmPlugin::from_manifest(&manifest, &dir).unwrap();
+        let response = plugin.call(RpcRequest::describe(7), 10).await.unwrap();
+        assert_eq!(response.id, 7);
+        assert_eq!(response.result, Some(serde_json::json!({"echo": true})));
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     #[test]
     fn allowed_dirs_come_from_manifest_permissions() {

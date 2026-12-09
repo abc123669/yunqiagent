@@ -62,3 +62,8 @@ jobs:
 
       - name: 单元测试
         run: cargo test --locked --workspace
+
+      # WASM 轨由 `wasm` feature 控制、默认关闭，主 workspace 测试不编译它。
+      # wasmtime 升级这类改动如果没有这一步，CI 不会碰、也就永远没人验证。
+      - name: WASM 轨（可选 feature）编译与运行时用例
+        run: cargo test --locked -p yq-plugin --features wasm
