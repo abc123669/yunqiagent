@@ -260,7 +260,7 @@ API 变化与影响面（逐条）：
 
 验证：`cargo test --workspace` 全绿；`cargo test -p yq-plugin --features wasm` 28 passed（含新用例）；`cargo clippy -p yq-plugin --features wasm --all-targets -- -D warnings` 与 `cargo fmt --check` 干净。这不改变 DIST-04 / soak 的结论。
 
-# SEC-05 工作区路径边界（部分修复）
+## SEC-05 工作区路径边界（部分修复）
 
 本机 read / write / edit / bash 以及 Hub 拉起的外部 agent，原先都按进程的 OS 帐号活动。备份只是事后副本，不是沙箱。台账要求的受限执行身份、子进程树隔离、统一结构授权和危险操作审批，这一轮都没有做，所以 SEC-05 仍是部分修复，不是验收通过。
 
