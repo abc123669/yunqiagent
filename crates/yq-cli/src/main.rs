@@ -1265,15 +1265,15 @@ async fn cmd_hub_capacity(pool: &sqlx::PgPool, json_output: bool) -> Result<()> 
         return Ok(());
     }
     println!(
-        "{:<14} {:<7} {:<6} {:<7} {:<6} {:<6} {}",
-        "名称", "类型", "启用", "可路由", "上限", "活跃", "可用"
+        "{:<14} {:<7} {:<6} {:<7} {:<6} {:<6} {:<6} {:<12} {:<21} {}",
+        "名称", "类型", "启用", "可路由", "上限", "活跃", "可用", "版本", "探测(UTC)", "路径"
     );
-    println!("{}", "-".repeat(60));
+    println!("{}", "-".repeat(118));
     for row in &rows {
         let limit = row.limit.map_or_else(|| "-".to_string(), |v| v.to_string());
         let free = row.free.map_or_else(|| "-".to_string(), |v| v.to_string());
         println!(
-            "{:<14} {:<7} {:<6} {:<7} {:<6} {:<6} {}",
+            "{:<14} {:<7} {:<6} {:<7} {:<6} {:<6} {:<6} {:<12} {:<21} {}",
             row.name,
             row.kind,
             if row.enabled { "是" } else { "否" },
@@ -1281,6 +1281,9 @@ async fn cmd_hub_capacity(pool: &sqlx::PgPool, json_output: bool) -> Result<()> 
             limit,
             row.active,
             free,
+            row.version,
+            row.registered_at.format("%Y-%m-%d %H:%M:%S"),
+            row.path,
         );
     }
     if rows.is_empty() {
@@ -1290,6 +1293,9 @@ async fn cmd_hub_capacity(pool: &sqlx::PgPool, json_output: bool) -> Result<()> 
     println!("未回填执行器的 auto 领取: {unassigned}（已占的并发位，尚未落到具体执行器）");
     println!(
         "上限来自路由策略常量（hub_executors 没有并发列）；只统计 starting / running 执行行。"
+    );
+    println!(
+        "版本 / 探测(UTC) / 路径 是 `hub scan` 时的快照，注册表不会自己失效：探测时间过旧或路径已失效时，可用位要按过时信息看待。"
     );
     Ok(())
 }

@@ -279,6 +279,15 @@ pub struct ExecutorCapacity {
     pub active: usize,
     /// 还能领几个；不可路由时 `None`。
     pub free: Option<usize>,
+    /// 探测到的可执行文件路径（`hub scan` 时的快照）。
+    pub path: String,
+    /// 探测到的版本字符串（`hub scan` 时的快照）。
+    pub version: String,
+    /// 注册表行最后一次被 `hub scan` 更新的时间（UTC）。
+    ///
+    /// 它是「这份能力/路径/版本是什么时候探测的」的证据：二进制被删、
+    /// 升级或改名后，注册表不会自己失效，只有这个时间能提示快照已经过时。
+    pub registered_at: chrono::DateTime<chrono::Utc>,
 }
 
 /// 工作台恢复动作被拒绝的原因。
@@ -720,6 +729,10 @@ impl Manager {
     /// 第二个返回值单独给出 —— 它们是「已经花掉、还没落地」的并发位。
     ///
     /// 只读：不动状态机、不写执行行、不占锁。
+    ///
+    /// 每行同时带上 `path` / `version` / `registered_at` —— 注册表是
+    /// `hub scan` 时的快照，二进制被删、升级或改名后它不会自己失效，只有
+    /// 探测时间能让操作员判断「可用位」是不是基于过时信息。
     pub async fn capacity_snapshot(&self) -> Result<(Vec<ExecutorCapacity>, usize), StoreError> {
         let executors = self.store.list_executors().await?;
         let active = self
@@ -754,6 +767,9 @@ impl Manager {
                     limit,
                     active,
                     free: limit.map(|limit| limit.saturating_sub(active)),
+                    path: row.path,
+                    version: row.version,
+                    registered_at: row.updated_at,
                 }
             })
             .collect();
@@ -4143,6 +4159,8 @@ mod tests {
         assert_eq!(codex.active, 1);
         assert_eq!(codex.free, Some(0));
         assert!(codex.routable);
+        assert_eq!(codex.path, "/usr/bin/true");
+        assert_eq!(codex.version, "test");
         let opencode = rows.iter().find(|row| row.name == "opencode").unwrap();
         assert_eq!(opencode.limit, Some(2));
         assert_eq!(opencode.active, 0);
