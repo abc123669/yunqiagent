@@ -344,8 +344,15 @@ enum HubAction {
         json: bool,
     },
 
-    /// 列出已登记执行器（不触发扫描）
+    /// 列出已登记执行器（不触发扫描；实时占用看 `hub capacity`）
     Executors {
+        /// 输出机器可读 JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// 执行器的并发上限与实时占用（只读快照，不改任何状态）
+    Capacity {
         /// 输出机器可读 JSON
         #[arg(long)]
         json: bool,
@@ -1144,6 +1151,7 @@ async fn cmd_hub_on(pool: &sqlx::PgPool, action: HubAction) -> Result<()> {
     match action {
         HubAction::Scan { json } => cmd_hub_scan(pool, json).await,
         HubAction::Executors { json } => cmd_hub_executors(pool, json).await,
+        HubAction::Capacity { json } => cmd_hub_capacity(pool, json).await,
         HubAction::Submit {
             goal,
             goal_stdin,
@@ -1234,6 +1242,53 @@ async fn cmd_hub_executors(pool: &sqlx::PgPool, json_output: bool) -> Result<()>
             row.name, row.version, row.enabled, row.path
         );
     }
+    Ok(())
+}
+
+/// `hub capacity`：执行器的并发上限与实时占用（只读快照）。
+///
+/// 数据源是 [`yq_hub::Manager::capacity_snapshot`]：`hub_executors` 的注册行 +
+/// 路由策略的并发上限 + 当前 `starting` / `running` 执行行。它不改任何状态，
+/// 也不参与领取决策（真正派发仍走 `claim_unstarted_queued_within_capacity`
+/// 那个事务）。
+async fn cmd_hub_capacity(pool: &sqlx::PgPool, json_output: bool) -> Result<()> {
+    let hub = yq_hub::Hub::new(pool.clone());
+    let (rows, unassigned) = hub.manager.capacity_snapshot().await?;
+    if json_output {
+        println!(
+            "{}",
+            serde_json::json!({
+                "executors": rows,
+                "unassigned_auto_claims": unassigned,
+            })
+        );
+        return Ok(());
+    }
+    println!(
+        "{:<14} {:<7} {:<6} {:<7} {:<6} {:<6} {}",
+        "名称", "类型", "启用", "可路由", "上限", "活跃", "可用"
+    );
+    println!("{}", "-".repeat(60));
+    for row in &rows {
+        let limit = row.limit.map_or_else(|| "-".to_string(), |v| v.to_string());
+        let free = row.free.map_or_else(|| "-".to_string(), |v| v.to_string());
+        println!(
+            "{:<14} {:<7} {:<6} {:<7} {:<6} {:<6} {}",
+            row.name,
+            row.kind,
+            if row.enabled { "是" } else { "否" },
+            if row.routable { "是" } else { "否" },
+            limit,
+            row.active,
+            free,
+        );
+    }
+    if rows.is_empty() {
+        println!("（注册表为空：先跑 `hub scan`；探测不到不会注册）");
+    }
+    println!();
+    println!("未回填执行器的 auto 领取: {unassigned}（已占的并发位，尚未落到具体执行器）");
+    println!("上限来自路由策略常量（hub_executors 没有并发列）；只统计 starting / running 执行行。");
     Ok(())
 }
 
