@@ -5684,16 +5684,14 @@ mod hub_integration_tests {
     }
 
     /// 等到某个 goal 的任务出现（提交是异步落库的，测试里只等一小会）。
-    ///
-    /// 必须遍历全部状态：空位一出现，`--wait` 那条任务可能在几毫秒内就被领走、
-    /// 甚至直接失败（CI 上没有 `codex` 可执行文件），只查 `queued` 会漏掉它。
     async fn task_id_with_goal(store: &yq_hub::store::PgStore, goal: &str) -> Uuid {
         for _ in 0..200 {
-            for status in yq_hub::TaskStatus::ALL {
-                let rows = store.list_tasks_in_status(status).await.unwrap();
-                if let Some(row) = rows.into_iter().find(|row| row.goal == goal) {
-                    return row.id;
-                }
+            let rows = store
+                .list_tasks_in_status(yq_hub::TaskStatus::Queued)
+                .await
+                .unwrap();
+            if let Some(row) = rows.into_iter().find(|row| row.goal == goal) {
+                return row.id;
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
