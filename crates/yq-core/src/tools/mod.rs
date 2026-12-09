@@ -615,6 +615,9 @@ mod boundary_tests {
             "cat ../outside.txt",
             "echo x > ../outside.txt",
             "cd",
+            // `sh -c` 的脚本参数也是命令文本，不能靠一层引号绕过去。
+            "bash -c 'cat /etc/passwd'",
+            "FOO=1 bash -c 'cat ../outside.txt'",
         ] {
             let denied = tool
                 .execute(json!({ "command": command }))
@@ -631,6 +634,16 @@ mod boundary_tests {
             .await
             .unwrap();
         assert!(out.contains("inside"), "{out}");
+        // 交给 `-c` 的脚本只要还在工作区内，照常执行。
+        let out = tool
+            .execute(json!({"command": "bash -c 'echo nested > note2.txt'"}))
+            .await
+            .unwrap();
+        assert!(out.is_empty() || !out.contains("error"), "{out}");
+        assert_eq!(
+            std::fs::read_to_string(root.join("note2.txt")).unwrap(),
+            "nested\n"
+        );
         assert_eq!(
             std::fs::read_to_string(root.join("note.txt")).unwrap(),
             "inside\n"

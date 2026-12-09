@@ -16,8 +16,11 @@
 //! * 短选项后面贴着的值（`-C/etc`）会剥掉选项字母再检查；但只有根目录的
 //!   `-C/` 探测不到——`awk -F/` / `cut -d/` 把 `/` 当字段分隔符，误拒这些
 //!   日常命令的代价更大。
-//! * 通过 `eval`、脚本文件内容、`sh -c` 里再拼字符串等方式构造的路径不在
-//!   这条检查的范围，独立执行身份和挂载命名空间也仍未实现。因此台账里
+//! * 脚本**文件**的内容不在检查范围：`bash deploy.sh` 只看 `deploy.sh` 这个
+//!   路径本身。运行时才拼出来的字符串（`eval "$cmd"`、变量展开后的路径）同样
+//!   算不出来。能静态看见的 `sh -c '…'` / `eval '…'` 脚本参数会递归检查
+//!   （见 [`check_embedded_script`]），最多 [`MAX_SCRIPT_DEPTH`] 层。
+//! * 独立执行身份、Windows 侧进程树和挂载命名空间都仍未实现。因此台账里
 //!   SEC-05 只能算「部分修复」。
 //! * heredoc 正文默认按数据跳过（`cat > s.sh <<'EOF'` 是写文件，不是执行）。
 //!   但同一逻辑行把正文交给解释器时（`bash <<EOF`、`cat <<EOF \| sh`、
@@ -72,6 +75,18 @@ const HEREDOC_EXECUTORS: &[&str] = &[
     "ruby", "node", "nodejs", "php", "lua", "source", "eval", "exec",
 ];
 
+/// 会把自己收到的脚本参数当命令执行的 shell（`sh -c '…'`）。
+///
+/// 脚本参数是命令文本，不是普通参数：不递归检查，`bash -c 'cat /etc/passwd'`
+/// 就能把整层检查绕过去。
+const SCRIPT_SHELLS: &[&str] = &["bash", "sh", "zsh", "dash", "ksh", "ash", "fish"];
+
+/// 解释器脚本参数的递归检查深度上限。
+///
+/// `bash -c "bash -c '…'"` 每层都是一段新的命令文本；给个上限，超过就拒绝，
+/// 而不是顺着字符串无限递归。
+const MAX_SCRIPT_DEPTH: usize = 4;
+
 #[derive(Debug, PartialEq, Eq)]
 struct Word {
     text: String,
@@ -89,6 +104,11 @@ enum Token {
 ///
 /// `root` 必须是已规范化的真实目录（[`yq_distributed::WorkspaceBoundary::root`]）。
 pub fn check_command_paths(root: &Path, command: &str) -> Result<(), ShellPathEscape> {
+    check_command_text(root, command, 0)
+}
+
+/// 检查一段命令文本；`depth` 是已经展开的解释器脚本层数。
+fn check_command_text(root: &Path, command: &str, depth: usize) -> Result<(), ShellPathEscape> {
     let tokens = tokenize(command)?;
     // 一条简单命令的词边界：操作符之间。`cd` 的「无参数 / `-`」要看段内结构。
     // 先看段（命令本身是否会换身份 / 离开工作区），再看段里每个词的字面路径，
@@ -97,51 +117,76 @@ pub fn check_command_paths(root: &Path, command: &str) -> Result<(), ShellPathEs
     for token in &tokens {
         match token {
             Token::Op => {
-                check_one_segment(root, &segment)?;
+                check_one_segment(root, &segment, depth)?;
                 segment.clear();
             }
             Token::Word(word) => segment.push(word),
         }
     }
-    check_one_segment(root, &segment)?;
+    check_one_segment(root, &segment, depth)?;
     Ok(())
 }
 
-fn check_one_segment(root: &Path, segment: &[&Word]) -> Result<(), ShellPathEscape> {
+fn check_one_segment(root: &Path, segment: &[&Word], depth: usize) -> Result<(), ShellPathEscape> {
     check_segment(segment)?;
     for word in segment {
         check_word(root, word)?;
     }
+    check_embedded_script(root, segment, depth)?;
     Ok(())
 }
 
+/// 一段简单命令：命令名、命令词本身、以及它后面的参数。
+///
+/// 命令位置前面可以有 `NAME=value` 赋值（`FOO=1 sudo …`、`NO_COLOR=1 bash -c …`），
+/// 它们不改变真正被执行的命令，所以先跳过，否则赋值前缀就能把这一段的
+/// 命令检查整段躲掉。
+struct Invocation<'a> {
+    name: String,
+    word: &'a Word,
+    args: Vec<&'a Word>,
+}
+
+fn invocation<'a>(segment: &[&'a Word]) -> Option<Invocation<'a>> {
+    let (start, command) = segment
+        .iter()
+        .enumerate()
+        .find(|(_, word)| assignment_head(&word.text).is_none())?;
+    Some(Invocation {
+        name: command
+            .text
+            .rsplit('/')
+            .next()
+            .unwrap_or(command.text.as_str())
+            .to_string(),
+        word: command,
+        args: segment[start + 1..].to_vec(),
+    })
+}
+
 fn check_segment(segment: &[&Word]) -> Result<(), ShellPathEscape> {
-    let Some(command) = segment.first() else {
+    let Some(command) = invocation(segment) else {
         return Ok(());
     };
-    let name = command
-        .text
-        .rsplit('/')
-        .next()
-        .unwrap_or(command.text.as_str());
+    let name = command.name.as_str();
     if FORBIDDEN_COMMANDS.contains(&name) {
         return Err(ShellPathEscape {
-            token: command.text.clone(),
+            token: command.word.text.clone(),
             reason: "命令会以其它身份或命名空间绕开工作区边界".into(),
         });
     }
     if matches!(name, "cd" | "pushd" | "popd") {
         // 无参数回 HOME、`-` 回 OLDPWD，两者都在工作区外。
-        match segment.get(1) {
+        match command.args.first() {
             None => {
                 return Err(ShellPathEscape {
-                    token: command.text.clone(),
+                    token: command.word.text.clone(),
                     reason: "不带参数会回到 HOME，工作区外".into(),
                 });
             }
             Some(arg) if arg.text == "-" => {
                 return Err(ShellPathEscape {
-                    token: format!("{} -", command.text),
+                    token: format!("{} -", command.word.text),
                     reason: "`-` 会回到上一个目录，工作区外".into(),
                 });
             }
@@ -157,6 +202,98 @@ fn check_segment(segment: &[&Word]) -> Result<(), ShellPathEscape> {
     Ok(())
 }
 
+/// 递归检查 `sh -c '…'` / `eval '…'` 里的脚本参数。
+///
+/// 这些参数是命令文本：`bash -c 'cat /etc/passwd'` 里带 `/` 的那个词在原来的
+/// 逐词检查里只是一段普通文本，被当成工作区内的相对路径放过去了。脚本文件
+/// 内容仍不在范围（`bash deploy.sh` 不递归）。
+fn check_embedded_script(
+    root: &Path,
+    segment: &[&Word],
+    depth: usize,
+) -> Result<(), ShellPathEscape> {
+    let Some(command) = invocation(segment) else {
+        return Ok(());
+    };
+    let Some(script) = embedded_script(&command.name, &command.args) else {
+        return Ok(());
+    };
+    if depth >= MAX_SCRIPT_DEPTH {
+        return Err(ShellPathEscape {
+            token: command.word.text.clone(),
+            reason: format!("解释器脚本嵌套超过 {MAX_SCRIPT_DEPTH} 层，无法确认内容"),
+        });
+    }
+    check_command_text(root, &script, depth + 1)
+}
+
+/// 取出会被当作命令执行的脚本参数。
+///
+/// 只有解释器的 `-c`（脚本作为参数）和 `eval`（参数拼接后执行）算；
+/// `bash deploy.sh` 的脚本文件内容不在范围。
+fn embedded_script(name: &str, args: &[&Word]) -> Option<String> {
+    if name == "eval" {
+        let script = args
+            .iter()
+            .map(|word| word.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        return (!script.trim().is_empty()).then_some(script);
+    }
+    let (shell, rest) = if name == "busybox" {
+        // `busybox sh -c '…'`：第一个词是 applet。
+        let applet = args.first()?;
+        (
+            applet
+                .text
+                .rsplit('/')
+                .next()
+                .unwrap_or(&applet.text)
+                .to_string(),
+            &args[1..],
+        )
+    } else {
+        (name.to_string(), args)
+    };
+    if !SCRIPT_SHELLS.contains(&shell.as_str()) {
+        return None;
+    }
+    let mut index = 0usize;
+    while let Some(word) = rest.get(index) {
+        let text = word.text.as_str();
+        let Some(flags) = text.strip_prefix('-') else {
+            // 第一个非选项词是脚本文件或命令参数，不是 `-c` 的脚本。
+            return None;
+        };
+        if flags.is_empty() || flags == "-" {
+            // `-` 是「从 stdin 读」，正文不在这段文本里。
+            return None;
+        }
+        // `-o pipefail` / `+o xtrace` 后面那个词是选项参数，不是文件。
+        if matches!(flags, "o" | "O") {
+            index += 2;
+            continue;
+        }
+        if flags.chars().all(|c| c.is_ascii_alphabetic()) && flags.contains('c') {
+            return rest.get(index + 1).map(|word| word.text.clone());
+        }
+        index += 1;
+    }
+    None
+}
+
+/// 词是不是 `NAME=value` 形式的赋值前缀（命令位置之前允许出现）。
+fn assignment_head(text: &str) -> Option<&str> {
+    let (head, value) = text.split_once('=')?;
+    let valid = !head.is_empty()
+        && head
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && head.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    valid.then_some(value)
+}
+
 fn check_word(root: &Path, word: &Word) -> Result<(), ShellPathEscape> {
     let text = word.text.as_str();
     if text.is_empty() {
@@ -170,14 +307,11 @@ fn check_word(root: &Path, word: &Word) -> Result<(), ShellPathEscape> {
         return Ok(());
     }
     // `NAME=value` / `--flag=value`：只看等号右边。
+    if let Some(value) = assignment_head(text) {
+        return check_literal(root, value, word.dynamic);
+    }
     if let Some((head, value)) = text.split_once('=') {
-        let assignment = (head
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-            && head.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
-            || head.starts_with('-');
-        if assignment {
+        if head.starts_with('-') {
             return check_literal(root, value, word.dynamic);
         }
     }
@@ -932,5 +1066,110 @@ mod tests {
         // `/` 作字段分隔符很常见，不能被当成越界路径。
         allowed(&root, "awk -F/ '{print $2}' /dev/stdin");
         allowed(&root, "cut -d/ -f1 names.txt");
+    }
+
+    /// `sh -c '…'` 的脚本参数是命令文本，不是普通参数。
+    ///
+    /// 此前整段脚本只是一个词，里面的 `/etc/passwd` 被当成工作区内的相对路径
+    /// `root/cat /etc/passwd` 放行 —— 一行 `bash -c 'cat /etc/passwd'` 就把
+    /// 整层命令文本检查绕过去了。
+    #[test]
+    fn shell_script_arguments_are_checked_recursively() {
+        let (_dir, root) = root();
+        assert!(
+            denied(&root, "bash -c 'cat /etc/passwd'")
+                .token
+                .contains("/etc/passwd")
+        );
+        assert!(
+            denied(&root, "sh -c 'cd /tmp && ls'")
+                .token
+                .contains("/tmp")
+        );
+        // 绝对路径调用 shell：命令词本身就越界，执行前就拒绝。
+        assert!(check_command_paths(&root, "/bin/sh -c 'ls'").is_err());
+        assert!(
+            denied(&root, "bash -c 'echo x > /tmp/out'")
+                .token
+                .contains("/tmp/out")
+        );
+        // 选项可以连写，`-c` 不一定排在最前面。
+        assert!(
+            denied(&root, "bash -ec 'cat /etc/hostname'")
+                .token
+                .contains("/etc/hostname")
+        );
+        // `-o pipefail` 的取值不是脚本，脚本在后面。
+        assert!(
+            denied(&root, "bash -o pipefail -c 'cat /etc/passwd'")
+                .token
+                .contains("/etc/passwd")
+        );
+        // busybox 的 applet 也是 shell。
+        assert!(
+            denied(&root, "busybox sh -c 'cat /etc/passwd'")
+                .token
+                .contains("/etc/passwd")
+        );
+        // `eval` 的参数拼接后执行。
+        assert!(
+            denied(&root, "eval 'cat /etc/passwd'")
+                .token
+                .contains("/etc/passwd")
+        );
+        // 嵌套也在范围里。
+        assert!(
+            denied(&root, "bash -c \"sh -c 'cat /etc/passwd'\"")
+                .token
+                .contains("/etc/passwd")
+        );
+        // 赋值前缀不能把命令位置躲掉。
+        assert!(
+            denied(&root, "NO_COLOR=1 bash -c 'cat /etc/passwd'")
+                .token
+                .contains("/etc/passwd")
+        );
+        // 工作区内的脚本参数照常放行。
+        allowed(&root, "bash -c 'cargo test --workspace --locked'");
+        allowed(&root, "sh -c 'echo ok > out.txt'");
+        allowed(&root, "bash -c 'cat README.md'");
+        allowed(&root, "bash -o pipefail -c 'ls -la'");
+        // 脚本**文件**的内容不在范围：只检查文件路径本身。
+        allowed(&root, "bash deploy.sh");
+        allowed(&root, "sh scripts/check.sh");
+    }
+
+    /// 赋值前缀不能让换身份的命令整段躲过检查。
+    #[test]
+    fn assignment_prefix_does_not_hide_the_command() {
+        let (_dir, root) = root();
+        assert!(denied(&root, "FOO=1 sudo ls").reason.contains("身份"));
+        assert!(
+            denied(&root, "FOO=1 nsenter -t 1 -m ls")
+                .reason
+                .contains("身份")
+        );
+        allowed(&root, "FOO=1 ls");
+    }
+
+    /// 嵌套层数有上限：超过就拒绝，而不是顺着字符串无限递归。
+    ///
+    /// 真实命令文本里每多一层都要再转义一层引号，这里直接给递归函数一个
+    /// 已到上限的深度，避免用字符串拼出一段自己都读不清的嵌套。
+    #[test]
+    fn nested_shell_scripts_are_bounded() {
+        let (_dir, root) = root();
+        let script = "bash -c 'cat /etc/passwd'";
+        let escape = check_command_text(&root, script, MAX_SCRIPT_DEPTH).unwrap_err();
+        assert!(escape.reason.contains("嵌套"), "{escape}");
+        // 上限以内照常逐层检查：同一段文本在 MAX-1 深度仍能看见越界路径。
+        let escape = check_command_text(&root, script, MAX_SCRIPT_DEPTH - 1).unwrap_err();
+        assert!(escape.token.contains("/etc/passwd"), "{escape}");
+        // 嵌套一层在真实入口也查得出来。
+        assert!(
+            denied(&root, "bash -c \"sh -c 'cat /etc/passwd'\"")
+                .token
+                .contains("/etc/passwd")
+        );
     }
 }
