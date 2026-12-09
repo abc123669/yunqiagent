@@ -22,6 +22,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use serde::Serialize;
 use serde_json::{Value, json};
 use thiserror::Error;
 use tokio::sync::Mutex;
@@ -262,6 +263,22 @@ pub struct Manager {
     classifier: Arc<dyn RouteClassifier>,
     /// 路由策略（权重/并发上限/窗口；默认值保守，可注入调参）。
     policy: RoutePolicy,
+}
+
+/// 一个执行器的容量/可用性快照（`hub capacity` 的行）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ExecutorCapacity {
+    pub name: String,
+    pub kind: String,
+    pub enabled: bool,
+    /// 是否在路由白名单内（不在白名单 = 不参与自动派发）。
+    pub routable: bool,
+    /// 并发上限；不可路由时 `None`。
+    pub limit: Option<usize>,
+    /// 正在占位的执行行数（`starting` + `running`）。
+    pub active: usize,
+    /// 还能领几个；不可路由时 `None`。
+    pub free: Option<usize>,
 }
 
 /// 工作台恢复动作被拒绝的原因。
@@ -694,6 +711,53 @@ impl Manager {
             }
         }
         Ok(report)
+    }
+
+    /// 执行器的容量/可用性快照（`hub capacity` 的数据源，HUB-01 的只读一侧）。
+    ///
+    /// 口径与领取事务里的 `CapacityLimits` 一致：活跃执行行按执行器名
+    /// 归位；已领取但还没回填执行器的 `auto` 行不摊到具体执行器上，而是作为
+    /// 第二个返回值单独给出 —— 它们是「已经花掉、还没落地」的并发位。
+    ///
+    /// 只读：不动状态机、不写执行行、不占锁。
+    pub async fn capacity_snapshot(&self) -> Result<(Vec<ExecutorCapacity>, usize), StoreError> {
+        let executors = self.store.list_executors().await?;
+        let active = self
+            .store
+            .list_executions_in_states(&["starting", "running"])
+            .await?;
+        let mut used: HashMap<String, usize> = HashMap::new();
+        let mut unassigned = 0usize;
+        for row in &active {
+            if crate::routing::is_auto_selection(&row.executor) {
+                unassigned += 1;
+            } else {
+                *used.entry(row.executor.clone()).or_default() += 1;
+            }
+        }
+        let snapshot = executors
+            .into_iter()
+            .map(|row| {
+                let routable = row.enabled && self.policy.is_supported(&row.name);
+                // 不在白名单的执行器不参与自动派发：没有上限，也就没有「可用」。
+                let limit = if routable {
+                    Some(self.policy.concurrency_for(&row.kind))
+                } else {
+                    None
+                };
+                let active = used.get(&row.name).copied().unwrap_or(0);
+                ExecutorCapacity {
+                    name: row.name,
+                    kind: row.kind,
+                    enabled: row.enabled,
+                    routable,
+                    limit,
+                    active,
+                    free: limit.map(|limit| limit.saturating_sub(active)),
+                }
+            })
+            .collect();
+        Ok((snapshot, unassigned))
     }
 }
 
@@ -1776,7 +1840,7 @@ pub mod tests_support {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::{InMemoryStore, NewExecution};
+    use crate::store::{ExecutorRow, InMemoryStore, NewExecution};
     use std::sync::atomic::{AtomicU32, Ordering};
     use yq_distributed::TaskSnapshot;
     use yq_distributed::executor::{ExecutionHandle, ExecutionStatus, ExecutorError};
@@ -4028,5 +4092,66 @@ mod tests {
             vec!["text_delta".to_string(), "completed".to_string()]
         );
         assert_eq!(cursor, 2);
+    }
+
+    #[tokio::test]
+    async fn capacity_snapshot_reports_limits_active_and_unassigned_claims() {
+        let store = Arc::new(InMemoryStore::new());
+        for (name, kind, enabled) in [
+            ("codex-cli", "cli", true),
+            ("opencode", "http", true),
+            ("hermes", "cli", false),
+        ] {
+            store
+                .upsert_executor(&ExecutorRow {
+                    name: name.into(),
+                    kind: kind.into(),
+                    path: "/usr/bin/true".into(),
+                    version: "test".into(),
+                    enabled,
+                    capabilities: json!({}),
+                    updated_at: chrono::Utc::now(),
+                })
+                .await
+                .unwrap();
+        }
+        // 一条已经占住 codex 唯一并发位的 starting 行
+        store
+            .insert_execution(&NewExecution {
+                id: Uuid::new_v4(),
+                task_id: Uuid::new_v4(),
+                executor: "codex-cli".into(),
+                state: "starting".into(),
+            })
+            .await
+            .unwrap();
+        // 一条已领取但还没回填执行器的 auto 行：算「已花掉」的并发位
+        store
+            .insert_execution(&NewExecution {
+                id: Uuid::new_v4(),
+                task_id: Uuid::new_v4(),
+                executor: "auto".into(),
+                state: "starting".into(),
+            })
+            .await
+            .unwrap();
+
+        let manager = Manager::new(store.clone());
+        let (rows, unassigned) = manager.capacity_snapshot().await.unwrap();
+        let codex = rows.iter().find(|row| row.name == "codex-cli").unwrap();
+        assert_eq!(codex.limit, Some(1));
+        assert_eq!(codex.active, 1);
+        assert_eq!(codex.free, Some(0));
+        assert!(codex.routable);
+        let opencode = rows.iter().find(|row| row.name == "opencode").unwrap();
+        assert_eq!(opencode.limit, Some(2));
+        assert_eq!(opencode.active, 0);
+        assert_eq!(opencode.free, Some(2));
+        let disabled = rows.iter().find(|row| row.name == "hermes").unwrap();
+        assert!(!disabled.enabled);
+        assert!(!disabled.routable);
+        assert_eq!(disabled.limit, None);
+        assert_eq!(disabled.free, None);
+        assert_eq!(unassigned, 1);
     }
 }

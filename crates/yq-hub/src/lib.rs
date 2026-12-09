@@ -37,6 +37,7 @@ use std::sync::Arc;
 
 use sqlx::PgPool;
 
+pub use manager::ExecutorCapacity;
 pub use manager::{
     AUTO_EXECUTOR, Manager, NO_EXECUTOR_MARKER, ProcessLiveness, RetryRejected, RouteDecision,
     SubmitRequest, SystemLiveness, TakeoverDecision, TakeoverReport, decide_executor,
