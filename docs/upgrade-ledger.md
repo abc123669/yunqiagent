@@ -286,7 +286,7 @@ API 变化与影响面（逐条）：
 
 - bash 命令文本仍可写出绝对路径或 `cd` 离开工作区。cwd 不是操作系统沙箱。
 - 没有单独的执行身份。进程仍是服务帐号。
-- Hub 的进程组回收是另一条线，本轮没有把它接到这道路径边界上，也没有覆盖 Worker 以外的进程树。
+- Hub 的进程组回收曾是另一条线，没有接到这道路径边界上。2026-12-09 起 bash 工具与备份命令在 Unix 上也按独立进程组启动、超时整组回收（PR #63、#64）；Windows 侧、Worker 以外的进程树仍未覆盖。
 - 没有统一的结构授权，危险操作仍然不审批、直接执行后备份。
 - 检查发生在打开文件之前，不是对后续系统调用的强制隔离，替换目录的竞态不在本轮范围内。
 - 直接往 `hub_tasks` 写入一条 `source=life` 且工作目录已是任意规范化绝对路径的记录，Hub 只验证它仍是这个真实目录，不再次对照 `[hub].default_workspace`。允许根在 Life 和 companion_delegate 的提交点生效。
@@ -305,7 +305,7 @@ API 变化与影响面（逐条）：
 - `hub submit` 在提交前把 workspace 收进这条边界（`confine_submit_workspace`）：必须是边界内已存在的目录，结果改写成规范化绝对路径；越界或不存在直接拒绝，不让适配器在边界外启动。
 - `Agent::workspace_boundary()` 是只读诊断口径，用于核对某个会话到底有没有边界。
 
-仍然没有覆盖，不能记成 SEC-05 验收通过：边界只约束 read / write / edit 与 bash 的 cwd，shell 命令文本里的绝对路径、`cd` 和 `sudo` 仍能出去；没有单独执行身份、进程树隔离、统一结构授权和危险操作审批；检查发生在打开文件之前，不是内核级隔离，替换目录的竞态不在范围内；直接往 `hub_tasks` 写一条 `source=cli` 的记录绕过 `hub submit` 的检查时，Hub 侧不会重复对照这条边界。
+仍然没有覆盖，不能记成 SEC-05 验收通过：边界只约束 read / write / edit 与 bash 的 cwd，shell 命令文本里的绝对路径、`cd` 和 `sudo` 仍能出去；没有单独执行身份、统一结构授权和危险操作审批；进程树隔离只在 Unix 侧（bash 工具、备份命令、Hub 适配器启动路径）有进程组回收，Windows 侧没有；检查发生在打开文件之前，不是内核级隔离，替换目录的竞态不在范围内；直接往 `hub_tasks` 写一条 `source=cli` 的记录绕过 `hub submit` 的检查时，Hub 侧不会重复对照这条边界。
 
 怎么核对：`cargo test --locked -p yq-cli --bin yunqiagent interactive`、`cargo test --locked -p yq-cli --bin yunqiagent submit_workspace`、`cargo test --locked -p yq-cli --bin yunqiagent trusted_private_session_carries_the_interactive_boundary`、`cargo test --locked -p yq-cli --bin yunqiagent hub_interactive_workspace_parses_and_defaults_empty`。
 
