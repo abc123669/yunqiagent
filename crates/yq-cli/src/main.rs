@@ -1142,8 +1142,8 @@ async fn cmd_hub_on(pool: &sqlx::PgPool, action: HubAction) -> Result<()> {
         .await
         .context("hub 需要 008_agent_hub 迁移表")?;
     match action {
-        HubAction::Scan { json } => cmd_hub_scan(&pool, json).await,
-        HubAction::Executors { json } => cmd_hub_executors(&pool, json).await,
+        HubAction::Scan { json } => cmd_hub_scan(pool, json).await,
+        HubAction::Executors { json } => cmd_hub_executors(pool, json).await,
         HubAction::Submit {
             goal,
             goal_stdin,
@@ -1169,21 +1169,21 @@ async fn cmd_hub_on(pool: &sqlx::PgPool, action: HubAction) -> Result<()> {
             // `[hub].interactive_workspace` 非空时，workspace 也收进这条边界。
             let boundary = interactive_boundary(&AppConfig::load())?;
             cmd_hub_submit(
-                &pool,
+                pool,
                 confine_submit_workspace(request, boundary.as_ref())?,
                 wait,
                 json,
             )
             .await
         }
-        HubAction::Tasks { limit, json } => cmd_hub_tasks(&pool, limit, json).await,
+        HubAction::Tasks { limit, json } => cmd_hub_tasks(pool, limit, json).await,
         HubAction::Events {
             task_id,
             after,
             limit,
-        } => cmd_hub_events(&pool, &task_id, after, limit).await,
-        HubAction::Cancel { task_id } => cmd_hub_cancel(&pool, &task_id).await,
-        HubAction::Retry { task_id, json } => cmd_hub_retry(&pool, &task_id, json).await,
+        } => cmd_hub_events(pool, &task_id, after, limit).await,
+        HubAction::Cancel { task_id } => cmd_hub_cancel(pool, &task_id).await,
+        HubAction::Retry { task_id, json } => cmd_hub_retry(pool, &task_id, json).await,
     }
 }
 
