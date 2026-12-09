@@ -1837,7 +1837,7 @@ pub mod tests_support {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::{InMemoryStore, NewExecution};
+    use crate::store::{ExecutorRow, InMemoryStore, NewExecution};
     use std::sync::atomic::{AtomicU32, Ordering};
     use yq_distributed::TaskSnapshot;
     use yq_distributed::executor::{ExecutionHandle, ExecutionStatus, ExecutorError};
