@@ -11,7 +11,9 @@ use super::{Tool, ToolDefinition, WorkspaceBoundary};
 use crate::error::ToolError;
 
 /// bash 工具。`boundary == None` 时继承进程当前目录（交互操作员默认）。
-/// 有边界时子进程的 cwd 钉在工作区根；命令文本本身仍不是沙箱。
+/// 有边界时子进程的 cwd 钉在工作区根，命令文本里能静态看见的字面路径也必须
+/// 落在工作区内（[`super::shell_guard`]）。它不是沙箱：变量 / 通配展开、
+/// 脚本内容、独立执行身份仍在范围外。
 #[derive(Debug, Clone, Default)]
 pub struct BashTool {
     boundary: Option<WorkspaceBoundary>,
@@ -106,6 +108,11 @@ impl Tool for BashTool {
                     root.display()
                 )));
             }
+            // SEC-05 命令文本边界：字面路径必须在工作区内。它不是沙箱
+            // （变量展开、脚本内容、独立执行身份都不在范围内），见
+            // `shell_guard` 模块头的诚实边界。
+            super::shell_guard::check_command_paths(root, command)
+                .map_err(|escape| ToolError::PathOutOfBounds(escape.to_string()))?;
             command_builder.current_dir(root);
         }
         let mut child = command_builder.spawn().map_err(ToolError::Io)?;
