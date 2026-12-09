@@ -55,6 +55,13 @@ pub mod states {
     pub const UNKNOWN: &str = "unknown";
     /// 接管扫描的“未完成”状态集。
     pub const UNFINISHED: &[&str] = &[STARTING, RUNNING];
+    /// 「进程可能还在跑」的状态集（`hub retry` 的存活检查口径）。
+    ///
+    /// 比 [`UNFINISHED`] 多一个 [`RECOVERED_UNKNOWN`]：那是接管扫描发现
+    /// **pid 仍存活、Hub 无法重新附着**时留下的行，任务本身已被诚实标成
+    /// `failed`。只看 `UNFINISHED` 会把它当死任务，重试就再起一个 agent，
+    /// 同一份工作区可能同时跑两个。
+    pub const LIVE_PROCESS: &[&str] = &[STARTING, RUNNING, RECOVERED_UNKNOWN];
     /// 路由「近期活跃」统计的并发口径 = 未完成 + 已落终态但协程尚未收尾的
     /// 最近窗口行。**诚实说明**：`hub_executions` 每任务一行、终态行不删除，
     /// 把终态计入活跃会让执行器永久「并发已满」（分数永远失真）。故
@@ -305,7 +312,7 @@ pub enum RetryRejected {
         hint: &'static str,
     },
     #[error(
-        "任务 {task_id} 还有未收尾的执行行（{state}），重试会让同一份工作区同时跑两个 agent；先确认那个进程已退出"
+        "任务 {task_id} 还有未收尾的执行行（{state}），重试会让同一份工作区同时跑两个 agent；先确认那个进程已退出（`recovered_unknown` 表示 pid 仍存活、只是 Hub 无法重新附着）"
     )]
     LiveExecution { task_id: Uuid, state: String },
     #[error(transparent)]
@@ -376,8 +383,9 @@ impl Manager {
     ///   · 原任务一行都不改 —— 失败原因、事件、执行行全部留作证据；
     ///   · 只允许 `failed` / `cancelled` / `needs_review`；`succeeded` 与在途
     ///     状态直接拒绝（在途要先 `hub cancel`）；
-    ///   · 还有 `starting` / `running` 执行行的任务拒绝重试 —— 否则同一份
-    ///     工作区会同时跑两个 agent；
+    ///   · 还有 `starting` / `running` / `recovered_unknown` 执行行的任务拒绝
+    ///     重试 —— 否则同一份工作区会同时跑两个 agent。`recovered_unknown`
+    ///     意味着 pid 仍存活、只是 Hub 无法重新附着，绝不能当死任务重试；
     ///   · 新任务默认只入队、不启动（等常驻消费者或 `--wait` 领取）；
     ///   · 新任务 `payload.retry_of` 指回原任务，`idempotency_key` 清空，
     ///     避免重试命中旧行；
@@ -412,7 +420,7 @@ impl Manager {
         }
         let unfinished = self
             .store
-            .list_executions_in_states(states::UNFINISHED)
+            .list_executions_in_states(states::LIVE_PROCESS)
             .await?;
         if let Some(row) = unfinished.iter().find(|row| row.task_id == task_id) {
             return Err(RetryRejected::LiveExecution {
@@ -2153,6 +2161,48 @@ mod tests {
         match manager.retry_terminal_task(old, None).await {
             Err(RetryRejected::LiveExecution { state, .. }) => assert_eq!(state, "running"),
             other => panic!("仍有未收尾执行行时必须拒绝重试，实际 {other:?}"),
+        }
+        assert!(
+            store
+                .list_tasks_in_status(TaskStatus::Queued)
+                .await
+                .unwrap()
+                .is_empty(),
+            "被拒绝的重试不能留下任何新任务"
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_terminal_task_refuses_when_the_process_may_still_be_alive() {
+        let store = Arc::new(InMemoryStore::new());
+        let manager = fake_manager(store.clone(), vec![]);
+        let old = queued_task(&store, "unknown").await;
+        // 接管扫描的真实产物：pid 仍存活、Hub 无法重新附着，任务被诚实标 failed，
+        // 执行行停在 recovered_unknown。
+        store
+            .set_task_status(
+                old,
+                TaskStatus::Failed,
+                None,
+                Some("hub restart takeover: recovered_unknown".into()),
+            )
+            .await
+            .unwrap();
+        store
+            .insert_execution(&NewExecution {
+                id: Uuid::new_v4(),
+                task_id: old,
+                executor: "codex-cli".into(),
+                state: states::RECOVERED_UNKNOWN.into(),
+            })
+            .await
+            .unwrap();
+
+        match manager.retry_terminal_task(old, None).await {
+            Err(RetryRejected::LiveExecution { state, .. }) => {
+                assert_eq!(state, states::RECOVERED_UNKNOWN)
+            }
+            other => panic!("recovered_unknown 不能被当成死任务重试，实际 {other:?}"),
         }
         assert!(
             store
