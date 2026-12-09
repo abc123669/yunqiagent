@@ -131,7 +131,10 @@ impl Tool for BashTool {
                 let _ = child.kill().await;
                 // 有限等待回收，避免留僵尸；收不掉也不能卡住这次工具调用。
                 let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
-                return Err(ToolError::Other(format!("命令执行超时（{} 秒）", timeout_secs)));
+                return Err(ToolError::Other(format!(
+                    "命令执行超时（{} 秒）",
+                    timeout_secs
+                )));
             }
         };
         let status = status.map_err(ToolError::Io)?;
