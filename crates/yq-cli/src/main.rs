@@ -1128,6 +1128,19 @@ fn hub_capabilities_summary(caps: &serde_json::Value) -> String {
 
 async fn cmd_hub(action: HubAction) -> Result<()> {
     let pool = pool().await?;
+    cmd_hub_on(&pool, action).await
+}
+
+/// `hub` 子命令的共用入口：先跑一次迁移（幂等），再分派。
+///
+/// 以前只有 `scan` / `submit` / `retry` 各自跑迁移，`executors` / `tasks` /
+/// `events` / `cancel` 不跑 —— 在还没建过表的新库上，这四个子命令会直接抛
+/// SQL「relation "hub_tasks" does not exist」，而不是给出人能读懂的提示。
+/// 迁移文件嵌在二进制里、重复执行无副作用，所以统一提到入口跑一次。
+async fn cmd_hub_on(pool: &sqlx::PgPool, action: HubAction) -> Result<()> {
+    yq_db::run_migrations(pool)
+        .await
+        .context("hub 需要 008_agent_hub 迁移表")?;
     match action {
         HubAction::Scan { json } => cmd_hub_scan(&pool, json).await,
         HubAction::Executors { json } => cmd_hub_executors(&pool, json).await,
@@ -1177,9 +1190,6 @@ async fn cmd_hub(action: HubAction) -> Result<()> {
 /// `hub scan`：PATH 探测 + upsert 入库 + 中文表格输出。
 async fn cmd_hub_scan(pool: &sqlx::PgPool, json_output: bool) -> Result<()> {
     let hub = yq_hub::Hub::new(pool.clone());
-    yq_db::run_migrations(pool)
-        .await
-        .context("hub 需要 008_agent_hub 迁移表")?;
     let found = yq_hub::registry::scan_executors(hub.store.as_ref())
         .await
         .context("执行器扫描失败")?;
@@ -1253,9 +1263,6 @@ async fn cmd_hub_submit(
     json_output: bool,
 ) -> Result<()> {
     let hub = yq_hub::Hub::new(pool.clone());
-    yq_db::run_migrations(pool)
-        .await
-        .context("hub 需要 008_agent_hub 迁移表")?;
     let start = std::time::Instant::now();
     let task_id = submit_hub_request(&hub.manager, request, wait)
         .await
@@ -1469,9 +1476,6 @@ async fn cmd_hub_cancel(pool: &sqlx::PgPool, task_id: &str) -> Result<()> {
 async fn cmd_hub_retry(pool: &sqlx::PgPool, task_id: &str, json_output: bool) -> Result<()> {
     let task_id = Uuid::parse_str(task_id).context("--task-id 必须是 UUID")?;
     let hub = yq_hub::Hub::new(pool.clone());
-    yq_db::run_migrations(pool)
-        .await
-        .context("hub 需要 008_agent_hub 迁移表")?;
     // SEC-05：重试同样收 `[hub].interactive_workspace`。原任务可能是在边界
     // 变更之前提交的，这里不重查就等于留了一条绕过口。
     let boundary = interactive_boundary(&AppConfig::load())?;
@@ -5501,6 +5505,99 @@ mod hub_integration_tests {
                 .connect_lazy(&url)
                 .expect("惰性池构造不应失败"),
         )
+    }
+
+    /// 把连接串里的库名换成 `name`（纯函数，供「新建一次性库」用）。
+    ///
+    /// 处理 `postgres://user:pass@host:port/db?params`：库名换成 name，
+    /// 连接参数与凭据原样保留。解析失败直接 panic —— 这是测试专用。
+    fn database_url_with_name(url: &str, name: &str) -> String {
+        let (scheme, rest) = url
+            .split_once("://")
+            .unwrap_or_else(|| panic!("不是合法的连接串: {url}"));
+        let (authority_and_db, query) = match rest.split_once('?') {
+            Some((head, query)) => (head, format!("?{query}")),
+            None => (rest, String::new()),
+        };
+        let (authority, _db) = authority_and_db
+            .rsplit_once('/')
+            .unwrap_or_else(|| panic!("连接串里没有库名: {url}"));
+        format!("{scheme}://{authority}/{name}{query}")
+    }
+
+    #[test]
+    fn database_url_with_name_keeps_credentials_and_query() {
+        assert_eq!(
+            database_url_with_name(
+                "postgres://u:p@127.0.0.1:5432/yq_test?sslmode=disable",
+                "fresh"
+            ),
+            "postgres://u:p@127.0.0.1:5432/fresh?sslmode=disable"
+        );
+        assert_eq!(
+            database_url_with_name("postgres://127.0.0.1/yq_test", "fresh"),
+            "postgres://127.0.0.1/fresh"
+        );
+    }
+
+    /// 新库上 `hub executors` / `tasks` / `events` / `cancel` 必须先迁移再查询。
+    ///
+    /// 这条用例在一个**刚建好、没跑过任何迁移**的空库上走 `cmd_hub_on`：
+    /// 以前这四个子命令不跑迁移，会直接抛 SQL「relation ... does not exist」，
+    /// 而不是给出人能读懂的提示。现在入口统一跑一次迁移。
+    #[tokio::test]
+    #[ignore = "requires YQ_TEST_DATABASE_URL pointing at a disposable PostgreSQL database"]
+    async fn hub_read_commands_migrate_a_fresh_database() {
+        let base = std::env::var("YQ_TEST_DATABASE_URL").expect("set YQ_TEST_DATABASE_URL");
+        let admin_url = database_url_with_name(&base, "postgres");
+        let admin = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&admin_url)
+            .await
+            .expect("连接维护库失败（用例需要 CREATE DATABASE 权限）");
+        let name = format!("yq_hub_fresh_{}", Uuid::new_v4().simple());
+        sqlx::query(&format!("CREATE DATABASE \"{name}\""))
+            .execute(&admin)
+            .await
+            .expect("建一次性库失败");
+        let fresh_url = database_url_with_name(&base, &name);
+        let fresh = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&fresh_url)
+            .await
+            .expect("连接一次性库失败");
+
+        // 空库：一条表都没有，四个只读/操作子命令都必须先迁移，而不是抛 SQL 错。
+        let run = async {
+            cmd_hub_on(&fresh, HubAction::Executors { json: true }).await?;
+            cmd_hub_on(&fresh, HubAction::Tasks { limit: 10, json: true }).await?;
+            cmd_hub_on(
+                &fresh,
+                HubAction::Events {
+                    task_id: Uuid::new_v4().to_string(),
+                    after: 0,
+                    limit: 10,
+                },
+            )
+            .await?;
+            cmd_hub_on(
+                &fresh,
+                HubAction::Cancel {
+                    task_id: Uuid::new_v4().to_string(),
+                },
+            )
+            .await?;
+            Ok::<(), anyhow::Error>(())
+        };
+        if let Err(error) = run.await {
+            panic!("新库上 hub 子命令必须先迁移再查询: {error:#}");
+        }
+
+        fresh.close().await;
+        sqlx::query(&format!("DROP DATABASE \"{name}\" WITH (FORCE)"))
+            .execute(&admin)
+            .await
+            .ok();
     }
 
     /// 真库闭环：scan → submit（断言 <100ms 立即返回）→ tasks → events → cancel。

@@ -244,6 +244,8 @@ PR #1 的开发起点是 `9e600af77e9f316674c4871907585626b6e44e40`，只作为�
 
 2026-12-09 补了工作台的只读一侧。`hub tasks` 原先手写六种状态，把 `awaiting_approval`、`recovering`、`needs_review` 这三种恰好在崩溃接管后最需要人看一眼的任务静默漏掉；原因是状态清单散落在 CLI 里，状态机新增取值时没有任何东西会红。现在 `TaskStatus::ALL` 是唯一清单，`hub tasks` 遍历它，另加一列「说明」：有失败原因就显示原因（例如 `hub restart takeover: orphaned`），没有就退回目标前缀，统一过一遍 `yq-redact`、压成单行、按字符截断。`hub tasks --json` 仍是整行结构，不截断。
 
+2026-12-09 修掉工作台的一个开门就绊人的毛病：`hub executors` / `tasks` / `events` / `cancel` 以前都不跑迁移，只有 `scan` / `submit` / `retry` 跑。在一个刚建好、还没建表的新库上，这四个子命令会直接抛 SQL「relation "hub_tasks" does not exist」，而不是一句话说清。现在 `cmd_hub` 入口统一跑一次迁移（文件嵌在二进制里、幂等），再把动作分派给 `cmd_hub_on`。回归护栏是真库用例 `hub_integration_tests::hub_read_commands_migrate_a_fresh_database`：在用例里新建一个空库，走入口跑四个子命令，必须全部成功；已接进 `db-tests.yml`。
+
 2026-12-09 补了第一个恢复动作：`hub retry --task-id <id>` 把一条已落终态的任务复制成新的 `queued` 任务——原行一行不改（失败原因、事件、执行行都留作证据），新任务 `payload.retry_of` 记来源、清空幂等键、默认只入队不启动。只允许 `failed` / `cancelled` / `needs_review`：`succeeded` 和在途状态直接拒绝；还有 `starting` / `running` 执行行时也拒绝（否则同一份工作区会同时跑两个 agent）。它不自动重放 `orphaned` / `recovered_unknown`，也没有重驱动（把接管留下的行拉回队列）与动态能力发现（执行器实时容量与可用性快照）。它不改变 DIST-04：当前适配器仍是 unproven，不自动重放未证明的执行，真实断电、soak 和跨机掉电仍未验收。
 
 ## SEC-05 工作区路径边界（部分修复）
