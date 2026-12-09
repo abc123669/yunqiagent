@@ -372,6 +372,7 @@ enum HubAction {
         #[arg(long)]
         idempotency_key: Option<String>,
         /// 本机验证：领取这一条尚未开始的 queued 任务并等待终态。
+        /// 满载时轮询等空位，直到领到为止、任务被取消或进入其它终态。
         /// 默认关闭。不扫描其它任务，也不重放 running / orphaned / recovered_unknown。
         #[arg(long)]
         wait: bool,
@@ -1279,6 +1280,8 @@ async fn cmd_hub_submit(
         println!("提交耗时: {elapsed_ms} ms（已入队；--wait 只领取这一条尚未开始的任务）");
     }
     // --wait：轮询到终态（仅用于本机验证；serve 内提交不需要）。
+    // 满载时这里会一直等空位，直到领取成功、任务被取消、或任务进入其它终态。
+    let mut waiting_notice_shown = false;
     loop {
         let status = hub
             .store
@@ -1317,10 +1320,19 @@ async fn cmd_hub_submit(
                         .await
                         .context("执行记录查询失败")?
                 {
-                    hub.manager
+                    let claimed = hub
+                        .manager
                         .drive_unstarted_task(task_id)
                         .await
                         .context("任务领取失败")?;
+                    // 满载不是错误：任务留在队列里，这里继续等空位。
+                    // 只提示一次，避免 200ms 一行把终端刷满。
+                    if !claimed && !json_output && !waiting_notice_shown {
+                        waiting_notice_shown = true;
+                        eprintln!(
+                            "并发位已满，正在等待空位：任务留在队列里，Ctrl-C 只退出等待，不会启动执行"
+                        );
+                    }
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(200)).await
             }
@@ -5495,5 +5507,177 @@ mod hub_integration_tests {
         // 幂等：同 key 二次提交返回既有 id。
         let again = hub.manager.spawn_task(request).await.unwrap();
         assert_eq!(again, task_id);
+    }
+
+    /// 等到某个 goal 的任务出现（提交是异步落库的，测试里只等一小会）。
+    async fn task_id_with_goal(store: &yq_hub::store::PgStore, goal: &str) -> Uuid {
+        for _ in 0..200 {
+            let rows = store
+                .list_tasks_in_status(yq_hub::TaskStatus::Queued)
+                .await
+                .unwrap();
+            if let Some(row) = rows.into_iter().find(|row| row.goal == goal) {
+                return row.id;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("看不到刚提交的任务：{goal}");
+    }
+
+    /// `hub submit --wait` 的满载语义（真库）：并发位被占满时不报错、不写终态，
+    /// 一直轮询等空位；任务被取消就从等待里返回；空位出现后能真的领到。
+    ///
+    /// 这条用例覆盖的是 CLI 的等待循环，而不只是存储层的容量闸门
+    /// （后者已有 `capacity_claim_db::blocked_claim_succeeds_after_a_slot_frees`）。
+    #[tokio::test]
+    #[ignore = "requires YQ_TEST_DATABASE_URL pointing at a disposable PostgreSQL database"]
+    async fn wait_submit_polls_for_a_free_slot_and_returns_on_cancel() {
+        use yq_hub::store::{
+            CapacityLimits, ExecutorRow, HubStore, NewTask, PgStore, SubmitResult,
+        };
+
+        let pool = test_pool().expect("set YQ_TEST_DATABASE_URL");
+        yq_db::run_migrations(&pool).await.unwrap();
+        let store = PgStore::new(pool.clone());
+
+        // 只留 codex-cli 一个可派发执行器：CLI 并发上限是 1。
+        store
+            .upsert_executor(&ExecutorRow {
+                name: "codex-cli".into(),
+                kind: "cli".into(),
+                path: "/usr/bin/true".into(),
+                version: "test".into(),
+                enabled: true,
+                capabilities: serde_json::json!({}),
+                updated_at: chrono::Utc::now(),
+            })
+            .await
+            .unwrap();
+        let limits = CapacityLimits {
+            executors: vec![("codex-cli".into(), 1)],
+        };
+
+        // 占住唯一的并发位：一条 auto 任务领取后停在 starting，尚未回填执行器。
+        let occupant = NewTask {
+            id: Uuid::new_v4(),
+            goal: format!("wait-capacity-db occupant {}", Uuid::new_v4()),
+            workspace: std::env::temp_dir().to_string_lossy().into_owned(),
+            executor: "auto".into(),
+            model: None,
+            source: "hub".into(),
+            payload: serde_json::json!({"timeout_seconds": 60}),
+            idempotency_key: None,
+        };
+        let occupant_id = match store.insert_task(&occupant).await.unwrap() {
+            SubmitResult::Created(id) => id,
+            SubmitResult::Existing(_) => panic!("新任务不应命中幂等键"),
+        };
+        assert!(
+            store
+                .claim_unstarted_queued_within_capacity(occupant_id, Uuid::new_v4(), &limits)
+                .await
+                .unwrap()
+                .is_some(),
+            "占位任务必须能领到唯一的并发位"
+        );
+
+        // 满载下提交并 --wait：它必须留在队列里等，而不是立刻返回 queued。
+        let goal = format!("wait-capacity-db blocked {}", Uuid::new_v4());
+        let workspace = std::env::temp_dir().to_string_lossy().into_owned();
+        let mut waiter = tokio::spawn({
+            let pool = pool.clone();
+            let goal = goal.clone();
+            let workspace = workspace.clone();
+            async move {
+                cmd_hub_submit(
+                    &pool,
+                    hub_submit_request(goal, "auto".into(), Some(workspace), None, None),
+                    true,
+                    true,
+                )
+                .await
+            }
+        });
+        let blocked_id = task_id_with_goal(&store, &goal).await;
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(1200), &mut waiter)
+                .await
+                .is_err(),
+            "满载时 --wait 不能直接返回"
+        );
+        assert_eq!(
+            store.task_status(blocked_id).await.unwrap(),
+            Some(yq_hub::TaskStatus::Queued),
+            "满载等待期间任务必须留在队列"
+        );
+        assert!(
+            !store.task_has_execution(blocked_id).await.unwrap(),
+            "满载等待期间不能写执行行"
+        );
+
+        // 取消：等待循环必须立刻收口，最终状态是 cancelled。
+        let hub = yq_hub::Hub::new(pool.clone());
+        assert!(hub.manager.cancel_task(blocked_id).await.unwrap());
+        tokio::time::timeout(std::time::Duration::from_secs(10), waiter)
+            .await
+            .expect("任务取消后 --wait 必须返回")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            store.task_status(blocked_id).await.unwrap(),
+            Some(yq_hub::TaskStatus::Cancelled)
+        );
+
+        // 让位：把占位执行行落到终态，空位出现。
+        for row in store
+            .list_executions_in_states(&["starting", "running"])
+            .await
+            .unwrap()
+        {
+            store
+                .update_execution(
+                    row.id,
+                    "settled",
+                    None,
+                    None,
+                    None,
+                    Some("test frees the slot".into()),
+                    false,
+                )
+                .await
+                .unwrap();
+        }
+
+        // 空位出现后，同一条 --wait 路径必须真的领到任务（离开 queued）。
+        let free_goal = format!("wait-capacity-db free {}", Uuid::new_v4());
+        let mut second = tokio::spawn({
+            let pool = pool.clone();
+            let goal = free_goal.clone();
+            let workspace = workspace.clone();
+            async move {
+                cmd_hub_submit(
+                    &pool,
+                    hub_submit_request(goal, "auto".into(), Some(workspace), None, None),
+                    true,
+                    true,
+                )
+                .await
+            }
+        });
+        let free_id = task_id_with_goal(&store, &free_goal).await;
+        let mut claimed = false;
+        for _ in 0..200 {
+            if store.task_has_execution(free_id).await.unwrap()
+                || store.task_status(free_id).await.unwrap() != Some(yq_hub::TaskStatus::Queued)
+            {
+                claimed = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(claimed, "空位出现后 --wait 必须领到任务，而不是继续原地等");
+        // 收尾：取消并给 --wait 一点时间收口（这一条可能已经自己终态）。
+        let _ = hub.manager.cancel_task(free_id).await;
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(20), &mut second).await;
     }
 }

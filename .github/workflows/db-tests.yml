@@ -76,7 +76,7 @@ jobs:
       - name: 建立一次性数据库
         run: |
           for db in yq_upgrade_011 yq_provider_failover yq_hub_terminal yq_master_steer yq_hub_capacity \
-                    yq_hub_store yq_hub_boot yq_hub_routing; do
+                    yq_hub_store yq_hub_boot yq_hub_routing yq_hub_wait_cli; do
             psql -h 127.0.0.1 -U postgres -d postgres -c "CREATE DATABASE $db;"
           done
 
@@ -121,6 +121,13 @@ jobs:
         env:
           YQ_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/yq_hub_boot
         run: cargo test --locked -p yq-hub --lib -- --ignored --exact tests::hub_boot_against_real_database --nocapture --test-threads=1
+
+      # `hub submit --wait` 的满载语义：占满并发位时不写终态、一直等空位，
+      # 取消即收口，空位出现后真的领到（CLI 等待循环，不只是存储层闸门）
+      - name: wait_submit_polls_for_a_free_slot（--wait 满载等空位）
+        env:
+          YQ_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/yq_hub_wait_cli
+        run: cargo test --locked -p yq-cli --bin yunqiagent -- --ignored --exact hub_integration_tests::wait_submit_polls_for_a_free_slot_and_returns_on_cancel --nocapture --test-threads=1
 
       # 路由决策读的是 hub_executors / hub_executions / hub_tasks 的真库快照
       - name: decide_executor_reads_real_store_snapshots（路由读真库快照）
