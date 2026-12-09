@@ -47,3 +47,28 @@ pub(crate) fn kill_group(pid: u32) {
         let _ = pid;
     }
 }
+
+/// 进程是否还活着。
+///
+/// `kill(pid, 0)` 对僵尸进程也成功。容器里 PID 1 若不回收孤儿，
+/// 组杀已经生效但孙进程仍是僵尸，回归测试会误报「还在跑」，
+/// 因此 Linux 上把 `Z` / `X` 状态算作已退出。
+#[cfg(all(test, unix))]
+pub(crate) fn alive(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return false;
+        };
+        let Some(end) = stat.rfind(')') else {
+            return false;
+        };
+        let state = stat[end + 1..].trim_start().chars().next();
+        !matches!(state, Some('Z' | 'X') | None)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // SAFETY: 信号 0 只做存在性检查，不投递任何信号。
+        unsafe { libc::kill(pid as i32, 0) == 0 }
+    }
+}

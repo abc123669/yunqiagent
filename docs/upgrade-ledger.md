@@ -35,7 +35,7 @@
 | MEM-01 | P1 | 修复，需真库验收 | 工具从有限范围寻找唯一条目、先查后写导致并发重复和覆盖修改。按作用域和 kind 串行精确去重，唯一匹配在数据库查找，更新和删除携带快照条件 |
 | MEM-02 | P1 | 部分修复 | 无相关性条目依然进入 Prompt，且模型写入无来源。召回需要全文、词元或向量命中。模型写入标记 agent_tool 与待核实。没有自动语义冲突合并或事实验证 |
 | DIST-03 | P1 | 部分修复 | Worker 执行错误有时占住并行槽，验证 timeout 只包等待进程且可能卡在输出管道。增加退出通知并限制整个验证调用。跨平台杀进程树、续租确认、验证取消仍未验收 |
-| SEC-05 | P1 | 部分修复 | 共享 `confine_path`：边界开启时 read/write/edit 拒绝越出工作区的路径（含 `..`、绝对路径、符号链接），bash 的 cwd 钉在工作区根。Life Loop 与 companion_delegate 把工作目录收进 `[hub].default_workspace`，Hub 启动前拒绝非规范化目录；Worker 任务目录和验收文件走同一 helper。默认交互注册表（REPL / TUI / 桌面 / 授权私聊 / `hub submit`）默认仍无边界；可在 `[hub].interactive_workspace` 显式打开同一条边界（见下节），留空即与从前一致。bash 工具 2026-12-09 起在 Unix 上按独立进程组启动，超时先整组 `SIGKILL` 再回收直接子进程（此前 `kill_on_drop` 只收直接子进程，`cargo test` 这类命令的后代会在工具报超时后继续写工作区）；Windows 侧仍是只收直接子进程。shell 命令文本、独立执行身份、Windows 进程树、统一结构授权和危险操作审批都未做，不能记为验收通过 |
+| SEC-05 | P1 | 部分修复 | 共享 `confine_path`：边界开启时 read/write/edit 拒绝越出工作区的路径（含 `..`、绝对路径、符号链接），bash 的 cwd 钉在工作区根。Life Loop 与 companion_delegate 把工作目录收进 `[hub].default_workspace`，Hub 启动前拒绝非规范化目录；Worker 任务目录和验收文件走同一 helper。默认交互注册表（REPL / TUI / 桌面 / 授权私聊 / `hub submit`）默认仍无边界；可在 `[hub].interactive_workspace` 显式打开同一条边界（见下节），留空即与从前一致。bash 工具与备份命令（`tar | zstd` 管道）2026-12-09 起在 Unix 上按独立进程组启动，超时先整组 `SIGKILL` 再回收直接子进程（此前 `kill_on_drop` 只收直接子进程，`cargo test` 或压缩进程会在工具报超时后继续写工作区）；Windows 侧仍是只收直接子进程。shell 命令文本、独立执行身份、Windows 进程树、统一结构授权和危险操作审批都未做，不能记为验收通过 |
 | LIFE-01 | P1 | 部分修复 | 官方分享路径把占坑和送达拆开（迁移 023）。同一候选只有一条通知。发送还没开始的过期占坑可以接手；已经进入 attempting，或后续分片失败，都失败关闭，不标 sent，也不整段重发。`logged` 只记意图，不计 `shares_sent`。没有线上渠道验收，也没有 soak |
 | DIST-04 | P1 | 部分修复 | 软件控制已接入，真实断电浸泡未做，不能记为验收通过。协议升到 v3，注册时双方都拒绝非 v3 对端。Master 拒绝续租时发 RevokeLease。连接还在时，未应答续租要满 60 秒才围栏，并且不超过授予的 `lease_expires_at`。断线后停在 `lease_expires_at` 加 15 秒宽限，即使没有 RevokeLease。回执是 LeaseFenced。迁移 022 的 replay_capable 默认 false，当前适配器都是 unproven，确认重放不会把它们重新排队。没有执行证据的 v2 未授权预约仍可自动重领 |
 | HUB-01 | P2 | 第一步 | 默认 `hub submit` 只把任务入队为 queued，不自行启动。serve / `Hub::boot` 的常驻消费者只领取还没有 execution 行的 queued 任务。running、orphaned、recovered_unknown 不自动重放。`--wait` 只做本机验证。工作台的只读一侧（`hub tasks`）2026-12-09 已补全：列全部九种任务状态，并显示失败原因/备注（共享脱敏、单行、按字符截断）；`hub retry` 2026-12-09 补上第一个恢复动作：把 `failed` / `cancelled` / `needs_review` 复制成新的 `queued` 任务，`payload.retry_of` 记来源，原任务一行不改（同轮补上存活检查口径 `states::LIVE_PROCESS`：`starting` / `running` / `recovered_unknown` 一律拒绝，`recovered_unknown` 是 pid 仍存活、只是 Hub 无法接管）；`hub capacity` 2026-12-09 补上动态能力发现的只读一侧（类型 / 启用 / 可路由 / 并发上限 / 活跃 / 可用 / 版本 / 探测时间 / 路径，另列未回填执行器的 auto 领取）；`hub retry --process-dead-confirmed` 2026-12-09 补上重驱动：`recovered_unknown`（pid 仍存活、Hub 无法接管）必须由操作员确认进程已退出才放行，放行前仍实测 pid，`starting` / `running` 不被解锁。本步不把 DIST-04、soak 或跨机断电记为验收通过 |
@@ -286,7 +286,7 @@ API 变化与影响面（逐条）：
 
 - bash 命令文本仍可写出绝对路径或 `cd` 离开工作区。cwd 不是操作系统沙箱。
 - 没有单独的执行身份。进程仍是服务帐号。
-- Hub 的进程组回收是另一条线，本轮没有把它接到这道路径边界上，也没有覆盖 Worker 以外的进程树。
+- Hub 的进程组回收曾是另一条线，没有接到这道路径边界上。2026-12-09 起 bash 工具与备份命令在 Unix 上也按独立进程组启动、超时整组回收（PR #63、#64）；Windows 侧、Worker 以外的进程树仍未覆盖。
 - 没有统一的结构授权，危险操作仍然不审批、直接执行后备份。
 - 检查发生在打开文件之前，不是对后续系统调用的强制隔离，替换目录的竞态不在本轮范围内。
 - 直接往 `hub_tasks` 写入一条 `source=life` 且工作目录已是任意规范化绝对路径的记录，Hub 只验证它仍是这个真实目录，不再次对照 `[hub].default_workspace`。允许根在 Life 和 companion_delegate 的提交点生效。
@@ -305,7 +305,7 @@ API 变化与影响面（逐条）：
 - `hub submit` 在提交前把 workspace 收进这条边界（`confine_submit_workspace`）：必须是边界内已存在的目录，结果改写成规范化绝对路径；越界或不存在直接拒绝，不让适配器在边界外启动。
 - `Agent::workspace_boundary()` 是只读诊断口径，用于核对某个会话到底有没有边界。
 
-仍然没有覆盖，不能记成 SEC-05 验收通过：边界只约束 read / write / edit 与 bash 的 cwd，shell 命令文本里的绝对路径、`cd` 和 `sudo` 仍能出去；没有单独执行身份、进程树隔离、统一结构授权和危险操作审批；检查发生在打开文件之前，不是内核级隔离，替换目录的竞态不在范围内；直接往 `hub_tasks` 写一条 `source=cli` 的记录绕过 `hub submit` 的检查时，Hub 侧不会重复对照这条边界。
+仍然没有覆盖，不能记成 SEC-05 验收通过：边界只约束 read / write / edit 与 bash 的 cwd，shell 命令文本里的绝对路径、`cd` 和 `sudo` 仍能出去；没有单独执行身份、统一结构授权和危险操作审批；进程树隔离只在 Unix 侧（bash 工具、备份命令、Hub 适配器启动路径）有进程组回收，Windows 侧没有；检查发生在打开文件之前，不是内核级隔离，替换目录的竞态不在范围内；直接往 `hub_tasks` 写一条 `source=cli` 的记录绕过 `hub submit` 的检查时，Hub 侧不会重复对照这条边界。
 
 怎么核对：`cargo test --locked -p yq-cli --bin yunqiagent interactive`、`cargo test --locked -p yq-cli --bin yunqiagent submit_workspace`、`cargo test --locked -p yq-cli --bin yunqiagent trusted_private_session_carries_the_interactive_boundary`、`cargo test --locked -p yq-cli --bin yunqiagent hub_interactive_workspace_parses_and_defaults_empty`。
 
