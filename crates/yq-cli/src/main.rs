@@ -418,6 +418,11 @@ enum HubAction {
     Retry {
         #[arg(long)]
         task_id: String,
+        /// 操作员已确认原进程不再运行：允许重驱动 recovered_unknown 的任务
+        /// （接管扫描留下「pid 仍存活、Hub 无法重新附着」的行）。
+        /// 这个开关不会解锁 starting / running，且放行前仍会实测一次 pid
+        #[arg(long)]
+        process_dead_confirmed: bool,
         /// 输出机器可读 JSON
         #[arg(long)]
         json: bool,
@@ -1191,7 +1196,11 @@ async fn cmd_hub_on(pool: &sqlx::PgPool, action: HubAction) -> Result<()> {
             limit,
         } => cmd_hub_events(pool, &task_id, after, limit).await,
         HubAction::Cancel { task_id } => cmd_hub_cancel(pool, &task_id).await,
-        HubAction::Retry { task_id, json } => cmd_hub_retry(pool, &task_id, json).await,
+        HubAction::Retry {
+            task_id,
+            process_dead_confirmed,
+            json,
+        } => cmd_hub_retry(pool, &task_id, json, process_dead_confirmed).await,
     }
 }
 
@@ -1536,7 +1545,12 @@ async fn cmd_hub_cancel(pool: &sqlx::PgPool, task_id: &str) -> Result<()> {
 ///
 /// 原任务一行都不改（失败原因与事件留作证据）；新任务默认只入队，
 /// 由 serve 的常驻消费者或 `hub submit --wait` 领取。
-async fn cmd_hub_retry(pool: &sqlx::PgPool, task_id: &str, json_output: bool) -> Result<()> {
+async fn cmd_hub_retry(
+    pool: &sqlx::PgPool,
+    task_id: &str,
+    json_output: bool,
+    process_dead_confirmed: bool,
+) -> Result<()> {
     let task_id = Uuid::parse_str(task_id).context("--task-id 必须是 UUID")?;
     let hub = yq_hub::Hub::new(pool.clone());
     // SEC-05：重试同样收 `[hub].interactive_workspace`。原任务可能是在边界
@@ -1553,11 +1567,18 @@ async fn cmd_hub_retry(pool: &sqlx::PgPool, task_id: &str, json_output: bool) ->
             )?),
         },
     };
-    let new_id = hub
+    let outcome = hub
         .manager
-        .retry_terminal_task(task_id, workspace)
+        .retry_task_with(
+            task_id,
+            yq_hub::RetryOptions {
+                workspace,
+                process_dead_confirmed,
+            },
+        )
         .await
         .map_err(|error| anyhow::anyhow!(error))?;
+    let new_id = outcome.task_id;
     if json_output {
         println!(
             "{}",
@@ -1566,6 +1587,8 @@ async fn cmd_hub_retry(pool: &sqlx::PgPool, task_id: &str, json_output: bool) ->
                 "retry_of": task_id,
                 "status": "queued",
                 "started": false,
+                "process_dead_confirmed": process_dead_confirmed,
+                "replayed_recovered_unknown": outcome.replayed_recovered_unknown,
             })
         );
     } else {
@@ -1573,6 +1596,11 @@ async fn cmd_hub_retry(pool: &sqlx::PgPool, task_id: &str, json_output: bool) ->
         println!(
             "状态: queued（只入队，未启动；serve 的 Hub 消费者或 `hub submit --wait` 会领取）"
         );
+        if outcome.replayed_recovered_unknown {
+            println!(
+                "重驱动: 原任务的 recovered_unknown 执行行保留在库里作证据；新任务 payload 记 retry_confirmed_process_dead=true。"
+            );
+        }
         println!("原任务保持原样：失败原因与事件都还在，`hub events --task-id {task_id}` 可复盘。");
     }
     Ok(())

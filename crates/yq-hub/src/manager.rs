@@ -319,6 +319,28 @@ pub enum RetryRejected {
     Store(#[from] StoreError),
 }
 
+/// `hub retry` 的入参（工作台恢复动作）。
+#[derive(Debug, Clone, Default)]
+pub struct RetryOptions {
+    /// 覆盖新任务的工作区。SEC-05 的边界检查在 CLI 侧先做完再传进来。
+    pub workspace: Option<String>,
+    /// 操作员已确认 `recovered_unknown` 的进程不再运行（重驱动那一侧）。
+    ///
+    /// 只在执行行是 `recovered_unknown` 时有意义：那是接管扫描发现 pid
+    /// 仍存活、Hub 无法重新附着的行。确认之后仍然会在本机再探一次 pid，
+    /// 探到存活就拒绝 —— 操作员的确认不能覆盖实测。
+    pub process_dead_confirmed: bool,
+}
+
+/// `hub retry` 的结果。
+#[derive(Debug, Clone)]
+pub struct RetryOutcome {
+    /// 新任务的 id（`queued`，未启动）。
+    pub task_id: Uuid,
+    /// 这一条是不是「确认进程已死后重驱动 `recovered_unknown`」。
+    pub replayed_recovered_unknown: bool,
+}
+
 impl Manager {
     pub fn new(store: Arc<dyn HubStore>) -> Self {
         Self {
@@ -390,12 +412,35 @@ impl Manager {
     ///   · 新任务 `payload.retry_of` 指回原任务，`idempotency_key` 清空，
     ///     避免重试命中旧行；
     ///   · `running` / `orphaned` / `recovered_unknown` 仍然不自动重放：
-    ///     这条命令只作用于已经落终态的任务。
+    ///     这条命令只作用于已经落终态的任务。`recovered_unknown` 的唯一例外
+    ///     是 [`Self::retry_task_with`] 的「操作员已确认进程退出」开关。
     pub async fn retry_terminal_task(
         &self,
         task_id: Uuid,
         workspace_override: Option<String>,
     ) -> Result<Uuid, RetryRejected> {
+        let options = RetryOptions {
+            workspace: workspace_override,
+            process_dead_confirmed: false,
+        };
+        Ok(self.retry_task_with(task_id, options).await?.task_id)
+    }
+
+    /// [`Self::retry_terminal_task`] 的完整形态：带「进程已确认退出」开关。
+    ///
+    /// 唯一的额外能力是重驱动 `recovered_unknown`：接管扫描留下「pid 仍存活、
+    /// Hub 无法重新附着」的行，任务被诚实标成 `failed`，默认拒绝重试（否则
+    /// 同一工作区会同时跑两个 agent）。操作员确认那个进程确实不在了之后，
+    /// 带上 [`RetryOptions::process_dead_confirmed`] 才放行；放行前再实测一次
+    /// pid，`starting` / `running` 永远不会被这个开关解锁。
+    ///
+    /// 原任务仍然一行不改：`recovered_unknown` 执行行留在库里作证据，
+    /// 新任务的 `payload` 里记 `retry_confirmed_process_dead: true`。
+    pub async fn retry_task_with(
+        &self,
+        task_id: Uuid,
+        options: RetryOptions,
+    ) -> Result<RetryOutcome, RetryRejected> {
         let task = self
             .store
             .get_task(task_id)
@@ -418,26 +463,46 @@ impl Manager {
                 });
             }
         }
-        let unfinished = self
+        let mut replayed_recovered_unknown = false;
+        for row in self
             .store
             .list_executions_in_states(states::LIVE_PROCESS)
-            .await?;
-        if let Some(row) = unfinished.iter().find(|row| row.task_id == task_id) {
+            .await?
+            .iter()
+            .filter(|row| row.task_id == task_id)
+        {
+            if row.state == states::RECOVERED_UNKNOWN && options.process_dead_confirmed {
+                // 确认之后仍实测一次：本机还能探到那个 pid 就拒绝，
+                // 操作员的确认不能覆盖实测。
+                if let Some(pid) = row.pid.filter(|pid| *pid > 0) {
+                    if self.liveness.alive(pid as u32) {
+                        return Err(RetryRejected::LiveExecution {
+                            task_id,
+                            state: format!("{}（pid {pid} 仍存活，确认与实测矛盾）", row.state),
+                        });
+                    }
+                }
+                replayed_recovered_unknown = true;
+                continue;
+            }
             return Err(RetryRejected::LiveExecution {
                 task_id,
                 state: row.state.clone(),
             });
         }
         let new_id = Uuid::new_v4();
-        let payload = json!({
+        let mut payload = json!({
             "timeout_seconds": task.payload.get("timeout_seconds").and_then(Value::as_u64),
             "model": task.model.clone(),
             "retry_of": task_id,
         });
+        if replayed_recovered_unknown {
+            payload["retry_confirmed_process_dead"] = json!(true);
+        }
         let new_task = NewTask {
             id: new_id,
             goal: task.goal.clone(),
-            workspace: workspace_override.unwrap_or_else(|| task.workspace.clone()),
+            workspace: options.workspace.unwrap_or_else(|| task.workspace.clone()),
             executor: task.executor.clone(),
             model: task.model.clone(),
             source: if task.source.is_empty() {
@@ -448,9 +513,13 @@ impl Manager {
             payload,
             idempotency_key: None,
         };
-        match self.store.insert_task(&new_task).await? {
-            SubmitResult::Created(id) | SubmitResult::Existing(id) => Ok(id),
-        }
+        let new_id = match self.store.insert_task(&new_task).await? {
+            SubmitResult::Created(id) | SubmitResult::Existing(id) => id,
+        };
+        Ok(RetryOutcome {
+            task_id: new_id,
+            replayed_recovered_unknown,
+        })
     }
 
     /// 只把任务插入 `queued`。不领取、不 `tokio::spawn`、不调用适配器。
@@ -2212,6 +2281,180 @@ mod tests {
                 .is_empty(),
             "被拒绝的重试不能留下任何新任务"
         );
+    }
+
+    /// 往一条既有的执行行上补 pid（`InMemoryStore::update_execution` 的 COALESCE 语义）。
+    async fn set_row_pid(store: &Arc<InMemoryStore>, row_id: Uuid, pid: i32) {
+        store
+            .update_execution(
+                row_id,
+                "recovered_unknown",
+                Some(pid),
+                None,
+                None,
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn retry_task_with_replays_recovered_unknown_only_after_confirmation() {
+        let store = Arc::new(InMemoryStore::new());
+        // FakeLiveness 只把 4242 当活进程。
+        let manager = fake_manager(store.clone(), vec![]);
+        let old = queued_task(&store, "unknown-replay").await;
+        store
+            .set_task_status(
+                old,
+                TaskStatus::Failed,
+                None,
+                Some("hub restart takeover: recovered_unknown".into()),
+            )
+            .await
+            .unwrap();
+        let row_id = Uuid::new_v4();
+        store
+            .insert_execution(&NewExecution {
+                id: row_id,
+                task_id: old,
+                executor: "codex-cli".into(),
+                state: states::RECOVERED_UNKNOWN.into(),
+            })
+            .await
+            .unwrap();
+
+        // 没有确认：仍然拒绝。
+        match manager.retry_task_with(old, RetryOptions::default()).await {
+            Err(RetryRejected::LiveExecution { state, .. }) => {
+                assert_eq!(state, states::RECOVERED_UNKNOWN)
+            }
+            other => panic!("没确认就不能重驱动，实际 {other:?}"),
+        }
+
+        // 确认 + pid 不在：放行，且新任务记下确认来源。
+        let outcome = manager
+            .retry_task_with(
+                old,
+                RetryOptions {
+                    workspace: None,
+                    process_dead_confirmed: true,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(outcome.replayed_recovered_unknown);
+        assert_ne!(outcome.task_id, old);
+        let new_task = store.get_task(outcome.task_id).await.unwrap().unwrap();
+        assert_eq!(new_task.status, TaskStatus::Queued);
+        assert_eq!(
+            new_task.payload.get("retry_of").and_then(Value::as_str),
+            Some(old.to_string().as_str())
+        );
+        assert_eq!(
+            new_task
+                .payload
+                .get("retry_confirmed_process_dead")
+                .and_then(Value::as_bool),
+            Some(true)
+        );
+        // 原任务的执行行一行不改：重驱动的证据留在库里。
+        let old_rows = store
+            .list_executions_in_states(states::LIVE_PROCESS)
+            .await
+            .unwrap();
+        assert_eq!(old_rows.len(), 1);
+        assert_eq!(old_rows[0].task_id, old);
+        assert_eq!(old_rows[0].state, states::RECOVERED_UNKNOWN);
+        assert_eq!(
+            store.get_task(old).await.unwrap().unwrap().status,
+            TaskStatus::Failed
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_confirmation_never_unlocks_a_pid_that_is_still_alive() {
+        let store = Arc::new(InMemoryStore::new());
+        let manager = fake_manager(store.clone(), vec![]);
+        let old = queued_task(&store, "unknown-alive").await;
+        store
+            .set_task_status(old, TaskStatus::Failed, None, None)
+            .await
+            .unwrap();
+        let row_id = Uuid::new_v4();
+        store
+            .insert_execution(&NewExecution {
+                id: row_id,
+                task_id: old,
+                executor: "codex-cli".into(),
+                state: states::RECOVERED_UNKNOWN.into(),
+            })
+            .await
+            .unwrap();
+        set_row_pid(&store, row_id, 4242).await; // FakeLiveness：4242 存活
+
+        match manager
+            .retry_task_with(
+                old,
+                RetryOptions {
+                    workspace: None,
+                    process_dead_confirmed: true,
+                },
+            )
+            .await
+        {
+            Err(RetryRejected::LiveExecution { state, .. }) => {
+                assert!(
+                    state.contains("4242"),
+                    "要指出实测到仍存活的 pid，实际 {state}"
+                )
+            }
+            other => panic!("pid 实测存活时，确认也必须被拒绝，实际 {other:?}"),
+        }
+        assert!(
+            store
+                .list_tasks_in_status(TaskStatus::Queued)
+                .await
+                .unwrap()
+                .is_empty(),
+            "被拒绝的重驱动不能留下任何新任务"
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_confirmation_never_unlocks_starting_or_running_rows() {
+        let store = Arc::new(InMemoryStore::new());
+        let manager = fake_manager(store.clone(), vec![]);
+        for state in [states::STARTING, states::RUNNING] {
+            let old = queued_task(&store, state).await;
+            store
+                .set_task_status(old, TaskStatus::Failed, None, None)
+                .await
+                .unwrap();
+            store
+                .insert_execution(&NewExecution {
+                    id: Uuid::new_v4(),
+                    task_id: old,
+                    executor: "codex-cli".into(),
+                    state: state.into(),
+                })
+                .await
+                .unwrap();
+            match manager
+                .retry_task_with(
+                    old,
+                    RetryOptions {
+                        workspace: None,
+                        process_dead_confirmed: true,
+                    },
+                )
+                .await
+            {
+                Err(RetryRejected::LiveExecution { state: got, .. }) => assert_eq!(got, state),
+                other => panic!("{state} 不能被确认开关解锁，实际 {other:?}"),
+            }
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
