@@ -1288,7 +1288,9 @@ async fn cmd_hub_capacity(pool: &sqlx::PgPool, json_output: bool) -> Result<()> 
     }
     println!();
     println!("未回填执行器的 auto 领取: {unassigned}（已占的并发位，尚未落到具体执行器）");
-    println!("上限来自路由策略常量（hub_executors 没有并发列）；只统计 starting / running 执行行。");
+    println!(
+        "上限来自路由策略常量（hub_executors 没有并发列）；只统计 starting / running 执行行。"
+    );
     Ok(())
 }
 

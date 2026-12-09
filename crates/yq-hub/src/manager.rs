@@ -722,7 +722,10 @@ impl Manager {
     /// 只读：不动状态机、不写执行行、不占锁。
     pub async fn capacity_snapshot(&self) -> Result<(Vec<ExecutorCapacity>, usize), StoreError> {
         let executors = self.store.list_executors().await?;
-        let active = self.store.list_executions_in_states(&["starting", "running"]).await?;
+        let active = self
+            .store
+            .list_executions_in_states(&["starting", "running"])
+            .await?;
         let mut used: HashMap<String, usize> = HashMap::new();
         let mut unassigned = 0usize;
         for row in &active {
