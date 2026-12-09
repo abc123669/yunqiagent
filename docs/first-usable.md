@@ -145,12 +145,15 @@ postgres://yunqi:<你的口令>@127.0.0.1:5432/yunqiagent
 ```bash
 "$YQ" hub scan
 "$YQ" hub tasks
+"$YQ" hub capacity
 "$YQ" mem list --limit 5
 ```
 
 `hub scan` 会再确保 Hub 相关迁移已经加上，然后探测 PATH。探测的名字比 Worker 多两个：`opencode` 和 `dsh`。一个都没有时，打印「（探测全空：PATH 中没有 codex/claude/hermes/opencode）」。空表是成功的冒烟。
 
 `hub tasks` 在新库上应为空。`mem list` 同样可以为空。
+
+`hub capacity` 是只读诊断：每个已登记执行器一行，打印类型、启用位、是否在路由白名单、并发上限、当前活跃（`starting` + `running` 执行行）和还能领几个，另带 `hub scan` 时探测到的版本、探测时间和路径，末尾单列「未回填执行器的 auto 领取」。它不改状态、不参与派发；版本 / 探测时间 / 路径是快照，注册表不会自己失效，探测时间过旧时把可用位按过时信息看待。`--json` 输出同一份数据，供脚本消费。
 
 不要把 `hub submit --wait` 当成第一天的冒烟。默认 `hub submit` 只把任务写成 `queued` 并返回，不启动执行器。`--wait` 会真的领取这一条任务并等待外部程序。没有对应 CLI 时不必跑。
 
