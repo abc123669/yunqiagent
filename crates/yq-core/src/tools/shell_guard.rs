@@ -1883,6 +1883,22 @@ const EX_EMBEDDED_LANGUAGE_COMMANDS: &[&str] = &[
     "py", "python", "pyx", "lua", "perl", "ruby", "tcl", "mzscheme",
 ];
 
+/// ex 里会起外部程序的命令：程序与参数来自选项（`shell`、`makeprg`、`grepprg`）
+/// 或它们自己的实参，运行时才确定，静态看不见。`:make` 不给实参也一样跑
+/// `makeprg`，所以连空实参也拒绝。
+const EX_PROGRAM_LAUNCHERS: &[&str] = &[
+    "terminal",
+    "term",
+    "tabterm",
+    "tabterminal",
+    "make",
+    "lmake",
+    "grep",
+    "lgrep",
+    "grepadd",
+    "lgrepadd",
+];
+
 /// vim 里能起 shell、或者把字符串再当 ex 命令执行的函数。
 ///
 /// `:call system('cat /etc/passwd')`、`:s/a/\=system('…')/` 的参数都是
@@ -2006,6 +2022,17 @@ fn check_ex_command(root: &Path, line: &str, depth: usize) -> Result<(), ShellPa
                 return check_executed_value(root, "ex shell filter", script, depth);
             }
         }
+    }
+    // `:terminal` / `:make` / `:grep`：起外部程序，程序与参数来自选项或
+    // 运行时展开，静态看不见。`:make` 连实参都可以不给（直接跑 `makeprg`），
+    // 所以这一判断放在「空实参直接放行」之前。
+    if EX_PROGRAM_LAUNCHERS.contains(&name.as_str()) {
+        return Err(ShellPathEscape {
+            token: after.to_string(),
+            reason: format!(
+                "`:{name}` 会按选项（`shell` / `makeprg` / `grepprg`）起外部程序，程序和参数静态看不见"
+            ),
+        });
     }
     // `w!` / `e!`：`!` 只是「强制」，后面才是实参。
     let after = after.strip_prefix('!').unwrap_or(after).trim_start();
@@ -4187,6 +4214,45 @@ mod tests {
         ] {
             if let Err(error) = check_command_paths(&root, command) {
                 panic!("正常按键序列被误拒: {command} -> {error}");
+            }
+        }
+    }
+
+    /// `:terminal` / `:make` / `:grep` 起的外部程序来自选项（`shell`、
+    /// `makeprg`、`grepprg`）或运行时展开的实参，静态看不见，按动态内容拒绝；
+    /// `:make` 不给实参也一样会跑，所以空实参也拒。
+    #[test]
+    fn ex_program_launchers_are_rejected() {
+        let (_dir, root) = root();
+        for command in [
+            "vim -c 'make'",
+            "vim -c 'make test'",
+            "vim -c 'lmake'",
+            "vim -c 'grep foo'",
+            "vim -c 'lgrep foo src'",
+            "vim -c 'grepadd foo'",
+            "vim -c 'term'",
+            "vim -c 'terminal bash -c \"cat /etc/passwd > out.txt\"'",
+            "vim -c 'tabterm'",
+            "vim -c 'silent make'",
+        ] {
+            if let Err(error) = check_command_paths(&root, command) {
+                println!("DENIED as expected: {command} -> {}", error.reason);
+            } else {
+                panic!("起外部程序的 ex 命令应被拒绝: {command}");
+            }
+        }
+        for command in [
+            "vim -c 'set number'",
+            "vim -c 'ls'",
+            "vim -c 'marks'",
+            "vim -c 'makefile'",
+            "vim -c 'set makeprg=make'",
+            "vim -c 'echo \"hi\"'",
+            "vim -c 'g/foo/d'",
+        ] {
+            if let Err(error) = check_command_paths(&root, command) {
+                panic!("正常 ex 命令被误拒: {command} -> {error}");
             }
         }
     }
