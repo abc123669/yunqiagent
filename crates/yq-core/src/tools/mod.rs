@@ -639,6 +639,11 @@ mod boundary_tests {
             // 参数里再起的命令（find -exec / xargs）不改变脚本参数的语义。
             "find . -exec sh -c 'cat /etc/passwd' \\;",
             "echo notes.txt | xargs sh -c 'cat ../outside.txt'",
+            // 选项取值就是命令（tar / git / ssh）也不改变脚本参数的语义。
+            "tar --to-command='cat /etc/passwd' -xf pack.tar",
+            "git clone --upload-pack='bash -c \"cat ../outside.txt\"' https://example.com/r.git",
+            "ssh -o 'ProxyCommand=cat ../outside.txt' host",
+            "script -c 'cat /etc/passwd' out.log",
         ] {
             let denied = tool
                 .execute(json!({ "command": command }))
@@ -705,6 +710,14 @@ mod boundary_tests {
             .await
             .unwrap();
         assert!(out.contains("found"), "{out}");
+        // 选项取值只碰工作区内的路径：照常执行。
+        let out = tool
+            .execute(json!({
+                "command": "flock lock -c 'echo flock-ok > flock.txt' && cat flock.txt"
+            }))
+            .await
+            .unwrap();
+        assert!(out.contains("flock-ok"), "{out}");
     }
 
     #[tokio::test]
