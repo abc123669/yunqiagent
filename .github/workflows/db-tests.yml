@@ -13,6 +13,11 @@
 #  （store 语义、Hub::boot 组装、路由读真库快照），各自一个一次性库。
 #  它们仍不是 soak，也不改变 DIST-04 的验收结论。
 #
+#  2026-12-10 扩展：LIFE-01 的两条送达占坑用例（并发占坑只一个赢家、
+#  明确失败后重启接手不重发、log 不进配额）从 `#[ignore]` 接进 CI。
+#  它们验的是 life_notifications 占坑与候选状态的**真事务路径**，
+#  CI 通过只说明「真库用例通过」，不是真实 QQ / OneBot 渠道送达验收。
+#
 #  为什么用 pgvector/pgvector:pg17：
 #    迁移 001 就 `CREATE EXTENSION IF NOT EXISTS vector`，普通 postgres
 #    镜像会在第一条迁移直接失败。这个镜像自带扩展。
@@ -76,7 +81,8 @@ jobs:
       - name: 建立一次性数据库
         run: |
           for db in yq_upgrade_011 yq_provider_failover yq_hub_terminal yq_master_steer yq_hub_capacity \
-                    yq_hub_store yq_hub_boot yq_hub_routing yq_hub_wait_cli; do
+                    yq_hub_store yq_hub_boot yq_hub_routing yq_hub_wait_cli \
+                    yq_life_share_claim yq_life_notify_retry; do
             psql -h 127.0.0.1 -U postgres -d postgres -c "CREATE DATABASE $db;"
           done
 
@@ -135,6 +141,20 @@ jobs:
         env:
           YQ_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/yq_hub_boot
         run: cargo test --locked -p yq-cli --bin yunqiagent -- --ignored --exact hub_integration_tests::hub_read_commands_migrate_a_fresh_database --nocapture --test-threads=1
+
+      # LIFE-01 占坑：同一候选并发占坑只能一个赢家；新鲜占坑不重发；
+      # 过期占坑才允许接手；channel=log 记 logged 并单独计入第三态，不进 shares_sent
+      - name: share_claim_avoids_double_send_and_keeps_log_distinct（占坑真库语义）
+        env:
+          YQ_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/yq_life_share_claim
+        run: cargo test --locked -p yq-life --lib -- --ignored --exact tests::share_claim_avoids_double_send_and_keeps_log_distinct --nocapture --test-threads=1
+
+      # LIFE-01 失败重试：整段明确失败写 failed、候选 deferred，下一轮（重启后的
+      # 独立调用）恢复发送，成功后才进 sent 并只计一次配额，重启不重发
+      - name: notification_failure_retry_and_restart_claim_against_real_db（失败重试与重启接手）
+        env:
+          YQ_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/yq_life_notify_retry
+        run: cargo test --locked -p yq-life --lib -- --ignored --exact tests::notification_failure_retry_and_restart_claim_against_real_db --nocapture --test-threads=1
 
       # 路由决策读的是 hub_executors / hub_executions / hub_tasks 的真库快照
       - name: decide_executor_reads_real_store_snapshots（路由读真库快照）
