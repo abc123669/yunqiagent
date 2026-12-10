@@ -1933,8 +1933,9 @@ fn check_ex_commands(root: &Path, line: &str, depth: usize) -> Result<(), ShellP
 /// `:filter /pat/` 这些后面才是真命令的修饰命令，以及 `:r!cmd` / `:w !cmd`
 /// 这类 shell 过滤命令。嵌入式语言接口（`:python` / `:lua` …）和
 /// `system(` / `job_start(` / `execute(` 调用、`:s///\=` 表达式按动态内容
-/// 拒绝。`:normal` 的按键序列、`@` 寄存器、`:s///e` 的替换结果还看不见，
-/// 台账里写明。
+/// 拒绝。`:normal` 的按键序列里出现 `:` / `@` / `<…>`、以及 `:@a` 执行
+/// 寄存器，同样按动态内容拒绝（纯移动键放行）；`:s///e` 的替换结果、
+/// `:map` 绑定的命令还看不见，台账里写明。
 fn check_ex_command(root: &Path, line: &str, depth: usize) -> Result<(), ShellPathEscape> {
     let text = line.trim().trim_start_matches(':').trim_start();
     if text.is_empty() {
@@ -1957,6 +1958,14 @@ fn check_ex_command(root: &Path, line: &str, depth: usize) -> Result<(), ShellPa
     // 范围后面紧跟 `!` 是过滤命令（`:%!sort`），整段交给 shell。
     if let Some(script) = rest.strip_prefix('!') {
         return check_executed_value(root, "ex filter", script.trim_start(), depth);
+    }
+    // `:@a` / `:@@` 执行寄存器里的内容：那是一条运行时才存在的 ex 命令行，
+    // 静态看不见，按动态内容拒绝。
+    if rest.starts_with('@') {
+        return Err(ShellPathEscape {
+            token: rest.to_string(),
+            reason: "`:@` 执行寄存器内容，里面的命令静态看不见".into(),
+        });
     }
     let name_len = rest.chars().take_while(|c| c.is_ascii_alphabetic()).count();
     if name_len == 0 {
@@ -2001,6 +2010,20 @@ fn check_ex_command(root: &Path, line: &str, depth: usize) -> Result<(), ShellPa
     // `w!` / `e!`：`!` 只是「强制」，后面才是实参。
     let after = after.strip_prefix('!').unwrap_or(after).trim_start();
     if after.is_empty() {
+        return Ok(());
+    }
+    // `:normal` / `:norm` 的实参是按键序列：`:` 打开命令行、`@` 跑寄存器、
+    // `<…>` 按键码把控制字符带进来。这三条都能在运行时再执行一条 ex 命令
+    // 或 shell，静态看不见内容，按动态内容拒绝；`gg` / `3j` 这类纯按键照旧放行。
+    if matches!(name.as_str(), "normal" | "norm") {
+        if let Some(trigger) = after.chars().find(|c| matches!(c, ':' | '@' | '<')) {
+            return Err(ShellPathEscape {
+                token: after.to_string(),
+                reason: format!(
+                    "`:normal` 按键序列里的 `{trigger}` 会在运行时再执行命令，内容静态看不见"
+                ),
+            });
+        }
         return Ok(());
     }
     // 嵌入式语言接口（`:python` / `:py3` / `:lua` / `:perl` / `:ruby` / `:tcl` …）
@@ -4123,6 +4146,47 @@ mod tests {
         ] {
             if let Err(error) = check_command_paths(&root, command) {
                 panic!("正常 ex 命令被误拒: {command} -> {error}");
+            }
+        }
+    }
+
+    /// `:normal` 的按键序列能进命令行（`:`）、跑寄存器（`@`）、吃按键码
+    /// （`<C-R>`），`:@a` 直接执行寄存器内容——这些都是运行时才拼出来的
+    /// ex 命令，静态看不见，按动态内容拒绝；纯移动键照旧放行。
+    #[test]
+    fn ex_keystrokes_and_registers_are_rejected() {
+        let (_dir, root) = root();
+        for command in [
+            "vim -c 'normal! :!cat /etc/passwd'",
+            "vim -c 'normal :w /etc/cron.d/x'",
+            "vim -c 'normal! :e /etc/passwd'",
+            "vim -c 'normal! gg:!id'",
+            "vim -c 'normal! @a'",
+            "vim -c 'normal! <C-R>a'",
+            "vim -c 'normal! <Esc>:!id'",
+            "vim -c 'norm! :q'",
+            "vim -c 'silent normal! :!cat /etc/passwd'",
+            "vim -c 'g/foo/normal! :!cat /etc/passwd'",
+            "vim -c '@a'",
+            "vim -c '@@'",
+            "vim -c 'silent @a'",
+        ] {
+            if let Err(error) = check_command_paths(&root, command) {
+                println!("DENIED as expected: {command} -> {}", error.reason);
+            } else {
+                panic!("键盘序列 / 寄存器执行应被拒绝: {command}");
+            }
+        }
+        for command in [
+            "vim -c 'normal! gg'",
+            "vim -c 'normal! 3j'",
+            "vim -c 'normal! dd'",
+            "vim -c 'norm! G'",
+            "vim -c 'set number'",
+            "vim -c 's/foo/bar/'",
+        ] {
+            if let Err(error) = check_command_paths(&root, command) {
+                panic!("正常按键序列被误拒: {command} -> {error}");
             }
         }
     }
