@@ -25,6 +25,10 @@
 //! * heredoc 正文默认按数据跳过（`cat > s.sh <<'EOF'` 是写文件，不是执行）。
 //!   但同一逻辑行把正文交给解释器时（`bash <<EOF`、`cat <<EOF \| sh`、
 //!   `python3 <<EOF`、`eval` / `source`），正文就是命令文本，照常逐词检查。
+//! * 解释器从 stdin 读到的静态文本同样按命令文本检查：here-string
+//!   （`bash <<< 'cat /etc/passwd'`）和 `echo` / `printf` 管道喂入
+//!   （`echo 'cat /etc/passwd' | bash`）。接收方不是解释器、或者给了脚本文件
+//!   （`echo … | bash run.sh`）时，stdin 仍是数据。
 //!
 //! 关闭边界（交互操作员默认）时这个模块不参与，行为与从前一致。
 
@@ -92,12 +96,19 @@ struct Word {
     text: String,
     /// 含 `$` / 反引号 / 通配符：无法静态求值。
     dynamic: bool,
+    /// 是 `<<<` 的输入词：会被喂给同一段命令的 stdin。
+    here_string: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 enum Token {
     Word(Word),
-    Op,
+    /// 操作符。`pipe` 为真表示单个 `|`（管道的一侧）。
+    Op {
+        pipe: bool,
+    },
+    /// `<<<`：紧随其后的那个词是 here-string 输入。
+    HereString,
 }
 
 /// 检查命令文本里出现的字面路径是否都在 `root` 内。
@@ -109,30 +120,68 @@ pub fn check_command_paths(root: &Path, command: &str) -> Result<(), ShellPathEs
 
 /// 检查一段命令文本；`depth` 是已经展开的解释器脚本层数。
 fn check_command_text(root: &Path, command: &str, depth: usize) -> Result<(), ShellPathEscape> {
-    let tokens = tokenize(command)?;
+    let tokens = attach_here_strings(tokenize(command)?);
     // 一条简单命令的词边界：操作符之间。`cd` 的「无参数 / `-`」要看段内结构。
     // 先看段（命令本身是否会换身份 / 离开工作区），再看段里每个词的字面路径，
     // 这样 `sudo cat /etc/passwd` 报的是「换身份」而不是先撞上路径。
     let mut segment: Vec<&Word> = Vec::new();
+    // 紧挨着当前段前面的那一段，只在单个 `|` 之后保留：管道另一侧
+    // `echo` / `printf` 的字面参数会原样流进这一侧解释器的 stdin。
+    let mut piped_from: Option<Vec<&Word>> = None;
     for token in &tokens {
         match token {
-            Token::Op => {
-                check_one_segment(root, &segment, depth)?;
+            Token::Op { pipe } => {
+                check_one_segment(root, &segment, depth, piped_from.as_deref())?;
+                piped_from = if *pipe {
+                    Some(std::mem::take(&mut segment))
+                } else {
+                    None
+                };
                 segment.clear();
             }
+            Token::HereString => {}
             Token::Word(word) => segment.push(word),
         }
     }
-    check_one_segment(root, &segment, depth)?;
-    Ok(())
+    check_one_segment(root, &segment, depth, piped_from.as_deref())
 }
 
-fn check_one_segment(root: &Path, segment: &[&Word], depth: usize) -> Result<(), ShellPathEscape> {
+/// 把 `<<<` 和它后面那个词合成一个带 `here_string` 标记的词。
+///
+/// here-string 是重定向，不是命令边界：`bash <<< '…'` 里 `bash` 和词仍在
+/// 同一段，检查时才认得出「这段命令的 stdin 是这段静态文本」。
+fn attach_here_strings(tokens: Vec<Token>) -> Vec<Token> {
+    let mut out: Vec<Token> = Vec::with_capacity(tokens.len());
+    let mut pending = false;
+    for token in tokens {
+        match token {
+            Token::HereString => pending = true,
+            Token::Word(mut word) if pending => {
+                word.here_string = true;
+                pending = false;
+                out.push(Token::Word(word));
+            }
+            other => {
+                pending = false;
+                out.push(other);
+            }
+        }
+    }
+    out
+}
+
+fn check_one_segment(
+    root: &Path,
+    segment: &[&Word],
+    depth: usize,
+    piped_from: Option<&[&Word]>,
+) -> Result<(), ShellPathEscape> {
     check_segment(segment)?;
     for word in segment {
         check_word(root, word)?;
     }
     check_embedded_script(root, segment, depth)?;
+    check_stdin_script(root, segment, piped_from, depth)?;
     Ok(())
 }
 
@@ -280,6 +329,121 @@ fn embedded_script(name: &str, args: &[&Word]) -> Option<String> {
         index += 1;
     }
     None
+}
+
+/// 会把 stdin 当程序跑的解释器（没有脚本文件参数时）。
+///
+/// shell 之外的这些语言没有 `-c` 以外的「脚本参数」约定，`python3 <<< …` 和
+/// `echo … | python3` 都是把 stdin 当代码，同样要看一眼。
+const STDIN_INTERPRETERS: &[&str] = &[
+    "python", "python3", "perl", "ruby", "node", "nodejs", "php", "lua",
+];
+
+/// 检查解释器从 **stdin** 读到的静态命令文本。
+///
+/// 两种写法把命令文本藏在「看起来是数据」的词里：
+///
+/// * here-string：`bash <<< 'cat /etc/passwd'`，`<<<` 后面的词就是 stdin 内容；
+/// * 管道喂入：`echo 'cat /etc/passwd' | bash`，`echo` / `printf` 的字面参数
+///   原样流进右侧解释器的 stdin。
+///
+/// 只有**接收方确实是解释器、且没给脚本文件**时才递归检查；`grep x <<< y`、
+/// `cat <<< 说明` 这类照旧当数据放行。运行时才拼出来的内容（`bash <<< "$CMD"`）
+/// 仍然算不出来。
+fn check_stdin_script(
+    root: &Path,
+    segment: &[&Word],
+    piped_from: Option<&[&Word]>,
+    depth: usize,
+) -> Result<(), ShellPathEscape> {
+    let Some(command) = invocation(segment) else {
+        return Ok(());
+    };
+    // here-string 的词不是命令的参数，是喂给 stdin 的正文：判「有没有脚本文件」
+    // 时要先把它摘掉，否则 `bash <<< '…'` 会被当成 `bash <脚本参数>`。
+    let args: Vec<&Word> = command
+        .args
+        .iter()
+        .copied()
+        .filter(|word| !word.here_string)
+        .collect();
+    if !reads_stdin_program(&command.name, &args) {
+        return Ok(());
+    }
+    let mut scripts: Vec<String> = segment
+        .iter()
+        .filter(|word| word.here_string)
+        .map(|word| word.text.clone())
+        .collect();
+    if let Some(source) = piped_from {
+        if let Some(text) = piped_literals(source) {
+            scripts.push(text);
+        }
+    }
+    for script in scripts {
+        if depth >= MAX_SCRIPT_DEPTH {
+            return Err(ShellPathEscape {
+                token: command.word.text.clone(),
+                reason: format!("解释器脚本嵌套超过 {MAX_SCRIPT_DEPTH} 层，无法确认内容"),
+            });
+        }
+        check_command_text(root, &script, depth + 1)?;
+    }
+    Ok(())
+}
+
+/// 命令会不会把 stdin 当程序执行，且没给脚本文件。
+///
+/// `bash file.sh`、`bash -c '…'`、`python3 script.py` 的程序不在 stdin：
+/// 前两者分别由脚本文件和参数给出（`-c` 由 [`embedded_script`] 管），
+/// 所以这里返回 false，避免把普通参数当命令文本误判。
+fn reads_stdin_program(name: &str, args: &[&Word]) -> bool {
+    if name == "busybox" {
+        let Some(applet) = args.first() else {
+            return false;
+        };
+        let applet = applet.text.rsplit('/').next().unwrap_or(&applet.text);
+        return reads_stdin_program(applet, &args[1..]);
+    }
+    if !SCRIPT_SHELLS.contains(&name) && !STDIN_INTERPRETERS.contains(&name) {
+        return false;
+    }
+    let mut index = 0usize;
+    while let Some(word) = args.get(index) {
+        let Some(flags) = word.text.strip_prefix('-') else {
+            // 第一个非选项词是脚本文件，程序不在 stdin。
+            return false;
+        };
+        // `-o pipefail` / `+o xtrace` 后面那个词是选项参数。
+        if matches!(flags, "o" | "O") {
+            index += 2;
+            continue;
+        }
+        // `-c '…'`：程序在参数里，交给 `embedded_script`。
+        if flags.chars().all(|c| c.is_ascii_alphabetic()) && flags.contains('c') {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+/// 管道上一侧 `echo` / `printf` 的字面文本。
+///
+/// 只认这两个命令：它们的参数就是要写进 stdout 的内容。`cat file | sh` 的
+/// 内容是文件里的字节，静态看不见，不假装检查过。
+fn piped_literals(segment: &[&Word]) -> Option<String> {
+    let command = invocation(segment)?;
+    if !matches!(command.name.as_str(), "echo" | "printf") {
+        return None;
+    }
+    let text = command
+        .args
+        .iter()
+        .map(|word| word.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    (!text.trim().is_empty()).then_some(text)
 }
 
 /// 词是不是 `NAME=value` 形式的赋值前缀（命令位置之前允许出现）。
@@ -647,8 +811,16 @@ fn tokenize(command: &str) -> Result<Vec<Token>, ShellPathEscape> {
                         | ('>', Some('|'))
                         | (';', Some(';'))
                 );
-                // `<<` 是 heredoc；`<<<` 是 here-string，没有正文，不算 heredoc。
-                if ch == '<' && next == Some('<') && chars.get(i + 2) != Some(&'<') {
+                // `<<<` 是 here-string：没有正文，后面那个词就是喂给 stdin 的文本。
+                // 单独记一个 token，让检查侧知道「这段命令的 stdin 是它」。
+                if ch == '<' && next == Some('<') && chars.get(i + 2) == Some(&'<') {
+                    tokens.push(Token::HereString);
+                    i += 3;
+                    line.segment_start = false;
+                    continue;
+                }
+                // `<<` 是 heredoc，正文在换行之后。
+                if ch == '<' && next == Some('<') {
                     let strip_tabs = chars.get(i + 2) == Some(&'-');
                     expect_delim = Some(strip_tabs);
                     i += if strip_tabs { 3 } else { 2 };
@@ -663,7 +835,8 @@ fn tokenize(command: &str) -> Result<Vec<Token>, ShellPathEscape> {
                     ('&', _) => true,
                     _ => false,
                 };
-                tokens.push(Token::Op);
+                let pipe = ch == '|' && next != Some('|');
+                tokens.push(Token::Op { pipe });
             }
             c => {
                 in_word = true;
@@ -717,6 +890,7 @@ fn flush_word(
     tokens.push(Token::Word(Word {
         text,
         dynamic: std::mem::take(dynamic),
+        here_string: false,
     }));
     *in_word = false;
 }
@@ -1012,6 +1186,37 @@ mod tests {
     ///
     /// `bash <<EOF` / `cat <<EOF | sh` 等于把 heredoc 本体当脚本执行；
     /// 如果这里也跳过正文，边界就多了一条一句话就能走的后门。
+    #[test]
+    fn stdin_fed_interpreter_text_is_checked() {
+        let (_dir, root) = root();
+        // here-string：`<<<` 后面那个词就是喂给 bash 的脚本。
+        let escape = denied(&root, "bash <<< 'cat /etc/passwd'");
+        assert!(escape.token.contains("/etc/passwd"), "{escape}");
+        let escape = denied(&root, "sh <<< \"cd /tmp && ls\"");
+        assert!(escape.token.contains("/tmp"), "{escape}");
+        // 管道喂入：echo / printf 的字面参数原样流进右侧解释器的 stdin。
+        let escape = denied(&root, "echo 'cat /etc/passwd' | bash");
+        assert!(escape.token.contains("/etc/passwd"), "{escape}");
+        let escape = denied(&root, "printf '%s\\n' 'cd /tmp' | sh");
+        assert!(escape.token.contains("/tmp"), "{escape}");
+    }
+
+    #[test]
+    fn stdin_data_for_non_interpreters_is_still_data() {
+        let (_dir, root) = root();
+        // 接收方不是解释器：stdin 内容只是数据。
+        allowed(&root, "grep x <<< y");
+        allowed(&root, "cat <<< 'just some text'");
+        allowed(&root, "wc -l <<< 'a b c'");
+        allowed(&root, "echo hello | cat");
+        allowed(&root, "echo 'rd status' | tee out.txt");
+        // 右侧给了脚本文件时，程序来自文件而不是 stdin。
+        allowed(&root, "echo 'cat /etc/passwd' | bash run.sh");
+        // 工作区内的相对路径照常放行。
+        allowed(&root, "bash <<< 'ls src'");
+        allowed(&root, "echo 'cargo test 2>&1' | sh");
+    }
+
     #[test]
     fn heredoc_fed_to_an_interpreter_is_still_command_text() {
         let (_dir, root) = root();

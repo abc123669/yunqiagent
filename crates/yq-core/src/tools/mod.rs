@@ -618,6 +618,9 @@ mod boundary_tests {
             // `sh -c` 的脚本参数也是命令文本，不能靠一层引号绕过去。
             "bash -c 'cat /etc/passwd'",
             "FOO=1 bash -c 'cat ../outside.txt'",
+            // 从 stdin 喂给解释器的静态文本同样是命令文本。
+            "bash <<< 'cat /etc/passwd'",
+            "echo 'cat ../outside.txt' | bash",
         ] {
             let denied = tool
                 .execute(json!({ "command": command }))
@@ -647,6 +650,16 @@ mod boundary_tests {
         assert_eq!(
             std::fs::read_to_string(root.join("note.txt")).unwrap(),
             "inside\n"
+        );
+        // 从 stdin 喂进去的脚本只要还在工作区内，照常执行。
+        let out = tool
+            .execute(json!({"command": "echo 'echo piped > piped.txt' | bash"}))
+            .await
+            .unwrap();
+        assert!(out.is_empty() || !out.contains("error"), "{out}");
+        assert_eq!(
+            std::fs::read_to_string(root.join("piped.txt")).unwrap(),
+            "piped\n"
         );
     }
 
