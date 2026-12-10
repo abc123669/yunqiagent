@@ -1728,16 +1728,196 @@ fn check_interactive_commands(
         if vim && matches!(text, "-c" | "--cmd") {
             if let Some(next) = args.get(index + 1) {
                 check_shell_escape(root, &next.text, false, depth)?;
+                check_ex_commands(root, &next.text, depth)?;
             }
             index += 2;
             continue;
         }
+        // `--cmd='e /etc/passwd'` 是同一个选项的等号写法。
+        if vim && (text.starts_with("--cmd=") || text.starts_with("--command=")) {
+            let value = text.split_once('=').map(|(_, value)| value).unwrap_or("");
+            check_shell_escape(root, value, false, depth)?;
+            check_ex_commands(root, value, depth)?;
+            index += 1;
+            continue;
+        }
         if let Some(rest) = text.strip_prefix('+') {
             check_shell_escape(root, rest, pager, depth)?;
+            if vim {
+                check_ex_commands(root, rest, depth)?;
+            }
         }
         index += 1;
     }
     Ok(())
+}
+
+/// 实参是文件路径的 ex 命令（`vim -c '…'` / `vim +'…'`）。
+///
+/// 编辑器不执行自己的 `-c` 取值，而是把它当 ex 命令跑，而这些命令能直接读写
+/// 任意路径：`vim -c 'e /etc/passwd'` 把工作区外的文件读进缓冲区，`vim -c
+/// 'w /etc/cron.d/x'` 写出去，`vim -c 'source /etc/passwd'` 直接执行一份
+/// vimscript。整个取值在 [`interactive_command_word_indices`] 里是被跳过的
+/// （那段是程序不是路径），`e /etc/passwd` 里带 `/` 的那个词此前谁也没看。
+const EX_FILE_COMMANDS: &[&str] = &[
+    "e",
+    "edit",
+    "r",
+    "read",
+    "w",
+    "write",
+    "saveas",
+    "sav",
+    "sp",
+    "split",
+    "vsp",
+    "vsplit",
+    "tabe",
+    "tabedit",
+    "ped",
+    "pedit",
+    "cd",
+    "chdir",
+    "lcd",
+    "tcd",
+    "source",
+    "so",
+    "mksession",
+    "mks",
+    "mkspell",
+    "mkexrc",
+    "mkvimrc",
+    "mksyntax",
+    "wviminfo",
+    "rviminfo",
+];
+
+/// 按 ex 语法看一条命令行（可以用 `|` 串起多条）。
+fn check_ex_commands(root: &Path, line: &str, depth: usize) -> Result<(), ShellPathEscape> {
+    for part in line.split('|') {
+        check_ex_command(root, part, depth)?;
+    }
+    Ok(())
+}
+
+/// 一条 ex 命令：剥掉地址 / 范围，认命令名，再按命令看实参。
+///
+/// 只覆盖「实参就是文件路径」的命令和 `:execute`。`:g/pat/cmd` 这类把命令
+/// 藏在模式里的写法、`:normal` 的按键序列、`@` 寄存器都还看不见，台账里写明。
+fn check_ex_command(root: &Path, line: &str, depth: usize) -> Result<(), ShellPathEscape> {
+    let text = line.trim().trim_start_matches(':').trim_start();
+    if text.is_empty() {
+        return Ok(());
+    }
+    let chars: Vec<char> = text.chars().collect();
+    // 地址 / 范围：`%`、`.`、`$`、行号、`'` 标记、`,` / `;` 分隔和 `+` / `-` 偏移。
+    let mut index = 0usize;
+    while index < chars.len() {
+        match chars[index] {
+            '\'' => index += 2,
+            '0'..='9' | '.' | '$' | '%' | ',' | ';' | '+' | '-' | ' ' | '\t' => index += 1,
+            _ => break,
+        }
+    }
+    let rest: String = chars[index..].iter().collect();
+    let rest = rest.trim_start();
+    // 范围后面紧跟 `!` 是过滤命令（`:%!sort`），整段交给 shell。
+    if let Some(script) = rest.strip_prefix('!') {
+        return check_executed_value(root, "ex filter", script.trim_start(), depth);
+    }
+    let name_len = rest.chars().take_while(|c| c.is_ascii_alphabetic()).count();
+    if name_len == 0 {
+        return Ok(());
+    }
+    let name: String = rest
+        .chars()
+        .take(name_len)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    // `w!` / `e!`：`!` 只是「强制」，后面才是实参。
+    let after = rest[name_len..].trim_start();
+    let after = after.strip_prefix('!').unwrap_or(after).trim_start();
+    if after.is_empty() {
+        return Ok(());
+    }
+    if name == "execute" {
+        return check_execute_expression(root, after, depth);
+    }
+    if !EX_FILE_COMMANDS.contains(&name.as_str()) {
+        return Ok(());
+    }
+    // `:w >> file` 的 `>>` 是追加标记，不是路径。
+    let argument = after.trim_start_matches('>').trim_start();
+    let argument = argument.split_whitespace().next().unwrap_or("");
+    // `%` 是当前文件、`#` 是备用文件，都不是路径字面量。
+    if argument.is_empty() || matches!(argument, "%" | "#") {
+        return Ok(());
+    }
+    if matches!(name.as_str(), "cd" | "chdir" | "lcd" | "tcd") && argument == "-" {
+        return Err(ShellPathEscape {
+            token: format!("{name} -"),
+            reason: "`-` 会回到上一个目录，工作区外".into(),
+        });
+    }
+    check_literal(root, argument, false)
+}
+
+/// `:execute` 把字符串拼起来当 ex 命令执行。
+///
+/// 只认整段就是一个字符串字面量的写法（`'e /etc/passwd'`、`"e /etc/passwd"`）：
+/// 内容静态可见，按 ex 命令递归检查。含拼接、变量、函数调用的表达式静态看不见，
+/// 按动态内容拒绝。
+fn check_execute_expression(
+    root: &Path,
+    expression: &str,
+    depth: usize,
+) -> Result<(), ShellPathEscape> {
+    let Some(literal) = vim_string_literal(expression) else {
+        return Err(ShellPathEscape {
+            token: expression.to_string(),
+            reason: "`:execute` 的表达式含拼接或变量，内容静态看不见".into(),
+        });
+    };
+    if depth >= MAX_SCRIPT_DEPTH {
+        return Err(ShellPathEscape {
+            token: expression.to_string(),
+            reason: format!("命令嵌套超过 {MAX_SCRIPT_DEPTH} 层，无法确认内容"),
+        });
+    }
+    check_ex_commands(root, &literal, depth + 1)
+}
+
+/// 整段就是一个 vim 字符串字面量时取出内容（`''` / `\\` 转义都还原）。
+fn vim_string_literal(expression: &str) -> Option<String> {
+    let mut chars = expression.trim().chars();
+    let quote = chars.next()?;
+    if quote != '\'' && quote != '"' {
+        return None;
+    }
+    let body: Vec<char> = chars.collect();
+    let mut out = String::new();
+    let mut index = 0usize;
+    while index < body.len() {
+        let ch = body[index];
+        if ch == quote {
+            if quote == '\'' && body.get(index + 1) == Some(&'\'') {
+                out.push('\'');
+                index += 2;
+                continue;
+            }
+            // 字符串到此结束，后面只允许空白。
+            let tail: String = body[index + 1..].iter().collect();
+            return tail.trim().is_empty().then_some(out);
+        }
+        if quote == '"' && ch == '\\' {
+            out.push(*body.get(index + 1)?);
+            index += 2;
+            continue;
+        }
+        out.push(ch);
+        index += 1;
+    }
+    None
 }
 
 /// 这些词的通用路径检查要跳过（见 [`program_word_indices`]）。
@@ -3250,6 +3430,74 @@ mod tests {
         ] {
             if let Err(error) = check_command_paths(&root, command) {
                 panic!("正常命令被误拒: {command} -> {error}");
+            }
+        }
+    }
+    /// ex 命令的实参就是文件路径（`vim -c 'e /etc/passwd'`）。
+    ///
+    /// 这些取值整段是一个词、由编辑器当 ex 命令跑，原来在
+    /// [`interactive_command_word_indices`] 里被跳过，`e /etc/passwd` 里带
+    /// `/` 的那个词谁也没看。
+    #[test]
+    fn ex_commands_are_checked_for_file_arguments() {
+        let (_dir, root) = root();
+        for command in [
+            "vim -c 'e /etc/passwd'",
+            "vim -c ':e /etc/passwd'",
+            "vim -c 'edit /etc/passwd'",
+            "vim -c 'e! /etc/passwd'",
+            "vim -c 'w /etc/cron.d/patrol'",
+            "vim -c 'w! /etc/hosts'",
+            "vim -c 'w >> /tmp/out'",
+            "vim -c 'r /etc/passwd'",
+            "vim -c 'read ../outside.txt'",
+            "vim -c 'saveas /tmp/out'",
+            "vim -c 'sp /etc/passwd'",
+            "vim -c 'vsplit /etc/passwd'",
+            "vim -c 'tabedit /etc/passwd'",
+            "vim -c 'cd ..'",
+            "vim -c 'lcd /etc'",
+            "vim -c 'cd -'",
+            "vim -c 'source /etc/passwd'",
+            "vim -c 'so /etc/passwd'",
+            "vim --cmd 'e /etc/passwd'",
+            "vim --cmd='e /etc/passwd'",
+            "vim +'e /etc/passwd'",
+            "vim -c 'set nu | e /etc/passwd'",
+            "vim -c ':%!sh -c \"cat /etc/passwd\"'",
+            "vim -c \"execute 'e /etc/passwd'\"",
+            "vim -c 'execute \"e /etc/passwd\"'",
+            "vim -c 'execute $EX'",
+            "ex -c 'e /etc/passwd'",
+        ] {
+            if let Err(error) = check_command_paths(&root, command) {
+                println!("DENIED as expected: {command} -> {}", error.reason);
+            } else {
+                panic!("ex 命令里的文件路径应被检查: {command}");
+            }
+        }
+        for command in [
+            "vim -c 'w'",
+            "vim -c 'e %'",
+            "vim -c 'e notes.txt'",
+            "vim -c 'w notes.txt'",
+            "vim -c 'w! notes.txt'",
+            "vim -c 'r notes.txt'",
+            "vim -c 'cd sub'",
+            "vim -c 'set number'",
+            "vim -c 'normal! gg'",
+            "vim -c 'silent! w'",
+            "vim -c 'echo \"hi\"'",
+            "vim -c \"execute 'set number'\"",
+            "vim -c 'execute \"normal! gg\"'",
+            "vim -c ':%!sort'",
+            "vim -c 'set nu | w'",
+            "vim +'set nu'",
+            "vim +/error log.txt",
+            "less +F log.txt",
+        ] {
+            if let Err(error) = check_command_paths(&root, command) {
+                panic!("正常 ex 命令被误拒: {command} -> {error}");
             }
         }
     }
