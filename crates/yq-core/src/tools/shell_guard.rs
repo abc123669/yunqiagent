@@ -745,15 +745,22 @@ fn check_script_files(root: &Path, segment: &[&Word], depth: usize) -> Result<()
     let Some(command) = invocation(segment) else {
         return Ok(());
     };
-    let name = command.name.as_str();
-    if let Some(kind) = script_file_kind(name) {
+    // `busybox sh deploy.sh`：真正的解释器是第一个词（applet）。
+    let (name, args) = if command.name == "busybox" {
+        let Some(applet) = command.args.first() else {
+            return Ok(());
+        };
+        let applet = applet.text.rsplit('/').next().unwrap_or(&applet.text);
+        (applet.to_string(), &command.args[1..])
+    } else {
+        (command.name.clone(), command.args.as_slice())
+    };
+    if let Some(kind) = script_file_kind(&name) {
         // `bash -c '…'` / `python3 -c '…'` / `eval '…'` 的程序在参数里，不是文件。
-        if embedded_script(name, &command.args).is_some()
-            || inline_code(name, &command.args).is_some()
-        {
+        if embedded_script(&name, args).is_some() || inline_code(&name, args).is_some() {
             return Ok(());
         }
-        let Some(word) = script_file_word(name, &command.args) else {
+        let Some(word) = script_file_word(&name, args) else {
             return Ok(());
         };
         return check_script_file(root, word, Some(kind), depth);
@@ -3956,6 +3963,13 @@ mod tests {
 
         // 文件还不存在时保持原行为（同一条命令里刚生成的情况仍是缺口）。
         allowed(&root, "bash not-created-yet.sh");
+
+        // `busybox sh deploy.sh` 的 applet 也是解释器，按同样口径检查。
+        assert!(
+            denied(&root, "busybox sh deploy.sh")
+                .reason
+                .contains("脚本文件")
+        );
 
         // 运行时才拼出来的脚本路径算不出来，按动态内容拒绝。
         assert!(
