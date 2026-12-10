@@ -226,7 +226,13 @@ fn check_one_segment(
     piped_from: Option<&[&Word]>,
 ) -> Result<(), ShellPathEscape> {
     check_segment(segment)?;
-    for word in segment {
+    let sed_scripts = sed_script_word_indices(segment);
+    for (index, word) in segment.iter().enumerate() {
+        if sed_scripts.contains(&index) {
+            // sed 的脚本是程序，不是路径；里面的命令与文件由
+            // [`check_sed_scripts`] 单独看。
+            continue;
+        }
         check_word(root, word, depth)?;
     }
     check_git_config_values(root, segment, depth)?;
@@ -238,6 +244,7 @@ fn check_one_segment(
     check_positional_commands(root, segment, depth)?;
     check_env_split_string(root, segment, depth)?;
     check_git_subcommands(root, segment, depth)?;
+    check_sed_scripts(root, segment, depth)?;
     Ok(())
 }
 
@@ -1324,6 +1331,363 @@ fn check_git_subcommands(
             Ok(())
         }
     }
+}
+
+/// sed 脚本里的命令与文件参数。
+///
+/// sed 不执行自己的名字，但脚本里有两类写法会碰到工作区外：`e` 命令把后面的
+/// 文本交给 shell（`sed 'e cat /etc/passwd'`），`s///e` 把替换结果当命令跑；
+/// `r` / `R` / `w` / `W` 直接读写脚本里写的文件。脚本整段是一个词，原来只被
+/// 当成「带空格的一个相对路径」放行。
+///
+/// 脚本按 sed 的语法扫一遍：地址、`!`、命令字母、`s` / `y` 的分隔符与旗标。
+/// `s` 的替换文本和 `a` / `i` / `c` 的文本是数据，不往里看。
+fn check_sed_scripts(root: &Path, segment: &[&Word], depth: usize) -> Result<(), ShellPathEscape> {
+    let Some(command) = invocation(segment) else {
+        return Ok(());
+    };
+    if command.name != "sed" {
+        return Ok(());
+    }
+    for index in sed_script_indices(&command.args) {
+        let script = command.args[index];
+        if script.dynamic {
+            return Err(ShellPathEscape {
+                token: script.text.clone(),
+                reason: "sed 脚本含变量或通配展开，无法静态确认内容".into(),
+            });
+        }
+        for action in sed_actions(&script.text) {
+            match action {
+                SedAction::Run(text) => check_executed_value(root, "sed e", &text, depth)?,
+                SedAction::Dynamic(reason) => {
+                    return Err(ShellPathEscape {
+                        token: script.text.clone(),
+                        reason: reason.into(),
+                    });
+                }
+                SedAction::File(path) => check_literal(root, &path, false)?,
+            }
+        }
+    }
+    Ok(())
+}
+
+/// sed 脚本在 `segment` 里的下标。
+///
+/// 通用逐词检查会把脚本整段当成一个路径：`sed -n '/error/p' file` 里的
+/// `/error/p` 被当成「工作区外的绝对路径」误拒。脚本是程序，不是路径，跳过
+/// 这一遍，交给 [`check_sed_scripts`] 按 sed 语法看。
+fn sed_script_word_indices(segment: &[&Word]) -> Vec<usize> {
+    let Some(command) = invocation(segment) else {
+        return Vec::new();
+    };
+    if command.name != "sed" {
+        return Vec::new();
+    }
+    let Some(base) = segment
+        .iter()
+        .position(|word| std::ptr::eq(*word, command.word))
+    else {
+        return Vec::new();
+    };
+    sed_script_indices(&command.args)
+        .into_iter()
+        .map(|index| base + 1 + index)
+        .collect()
+}
+
+/// sed 脚本里会碰到工作区外的动作。
+enum SedAction {
+    /// `e <cmd>`：后面的文本交给 shell。
+    Run(String),
+    /// 要执行的命令来自模式空间或替换结果，静态看不见。
+    Dynamic(&'static str),
+    /// `r` / `R` / `w` / `W` 的文件参数。
+    File(String),
+}
+
+/// sed 脚本参数在 `args` 里的下标（`-e '…'`、`--expression=…`，或第一个非选项词）。
+///
+/// `-f file` 的脚本在文件里，不在这一段文本中，跳过。脚本词自己的
+/// `dynamic` 标记仍然有效——展开后的内容静态看不见，包括 `e` 命令。
+fn sed_script_indices(args: &[&Word]) -> Vec<usize> {
+    let mut scripts = Vec::new();
+    let mut has_script = false;
+    let mut index = 0usize;
+    while let Some(word) = args.get(index) {
+        let text = word.text.as_str();
+        if text == "--" {
+            if !has_script && args.get(index + 1).is_some() {
+                scripts.push(index + 1);
+            }
+            break;
+        }
+        if matches!(text, "-e" | "--expression") {
+            if args.get(index + 1).is_some() {
+                scripts.push(index + 1);
+                has_script = true;
+            }
+            index += 2;
+            continue;
+        }
+        if matches!(text, "-f" | "--file" | "-l" | "--line-length") {
+            // 脚本来自文件（`-f`），或 `-l` 的取值不是脚本。
+            has_script = has_script || matches!(text, "-f" | "--file");
+            index += 2;
+            continue;
+        }
+        if text.starts_with("--expression=") {
+            scripts.push(index);
+            has_script = true;
+            index += 1;
+            continue;
+        }
+        if text.starts_with("--file=") || text.starts_with("--line-length=") {
+            has_script = has_script || text.starts_with("--file=");
+            index += 1;
+            continue;
+        }
+        // `-e'…'` 贴写形式。
+        if text.strip_prefix("-e").is_some_and(|rest| !rest.is_empty()) {
+            scripts.push(index);
+            has_script = true;
+            index += 1;
+            continue;
+        }
+        if text.starts_with('-') && text.len() > 1 {
+            // `-n` / `-E` / `-r` / `-s` / `-u` / `-z` / `-i[suffix]` 都不带脚本。
+            index += 1;
+            continue;
+        }
+        if !has_script {
+            scripts.push(index);
+            has_script = true;
+        }
+        index += 1;
+    }
+    scripts
+}
+
+/// 扫一遍 sed 脚本，列出会执行命令或读写文件的动作。
+fn sed_actions(script: &str) -> Vec<SedAction> {
+    let chars: Vec<char> = script.chars().collect();
+    let mut actions = Vec::new();
+    let mut index = 0usize;
+    while index < chars.len() {
+        // 命令之间的分隔：空白、`;`、换行。
+        while index < chars.len() && matches!(chars[index], ' ' | '\t' | ';' | '\n' | '\r') {
+            index += 1;
+        }
+        if index >= chars.len() {
+            break;
+        }
+        if chars[index] == '#' {
+            while index < chars.len() && chars[index] != '\n' {
+                index += 1;
+            }
+            continue;
+        }
+        // 地址最多两个，逗号分隔；`1~3`、`addr+2` 的步长一起吃掉。
+        let mut addresses = 0usize;
+        while addresses < 2 {
+            let Some(next) = sed_address(&chars, index) else {
+                break;
+            };
+            index = next;
+            addresses += 1;
+            if index < chars.len() && matches!(chars[index], '~' | '+') {
+                index += 1;
+                while index < chars.len() && chars[index].is_ascii_digit() {
+                    index += 1;
+                }
+            }
+            let mut probe = index;
+            while probe < chars.len() && matches!(chars[probe], ' ' | '\t') {
+                probe += 1;
+            }
+            if addresses == 1 && probe < chars.len() && chars[probe] == ',' {
+                index = probe + 1;
+                while index < chars.len() && matches!(chars[index], ' ' | '\t') {
+                    index += 1;
+                }
+                continue;
+            }
+            break;
+        }
+        while index < chars.len() && matches!(chars[index], ' ' | '\t') {
+            index += 1;
+        }
+        if index < chars.len() && chars[index] == '!' {
+            index += 1;
+            while index < chars.len() && matches!(chars[index], ' ' | '\t') {
+                index += 1;
+            }
+        }
+        let Some(&command) = chars.get(index) else {
+            break;
+        };
+        index += 1;
+        match command {
+            's' => {
+                let Some(&delim) = chars.get(index) else {
+                    break;
+                };
+                let Some(after) = sed_skip_delimited(&chars, index) else {
+                    break;
+                };
+                let Some(after) = sed_skip_body(&chars, after, delim) else {
+                    break;
+                };
+                index = after;
+                let mut flags = String::new();
+                while index < chars.len() && chars[index].is_ascii_alphabetic() {
+                    flags.push(chars[index]);
+                    index += 1;
+                    if flags.ends_with('w') {
+                        // `s///w file`：旗标后面到行尾是文件名。
+                        let start = index;
+                        while index < chars.len() && chars[index] != '\n' {
+                            index += 1;
+                        }
+                        let path = chars[start..index].iter().collect::<String>();
+                        let path = path.trim().to_string();
+                        if !path.is_empty() {
+                            actions.push(SedAction::File(path));
+                        }
+                        break;
+                    }
+                }
+                if flags.contains('e') {
+                    actions.push(SedAction::Dynamic(
+                        "s///e 会把替换结果当命令执行，内容静态看不见",
+                    ));
+                }
+            }
+            'y' => {
+                let Some(&delim) = chars.get(index) else {
+                    break;
+                };
+                let Some(after) = sed_skip_delimited(&chars, index) else {
+                    break;
+                };
+                let Some(after) = sed_skip_body(&chars, after, delim) else {
+                    break;
+                };
+                index = after;
+            }
+            'e' => {
+                let start = index;
+                while index < chars.len() && chars[index] != '\n' {
+                    index += 1;
+                }
+                let text = chars[start..index].iter().collect::<String>();
+                let text = text.trim().to_string();
+                if text.is_empty() {
+                    actions.push(SedAction::Dynamic(
+                        "不带参数的 e 命令把模式空间当命令执行，内容静态看不见",
+                    ));
+                } else {
+                    actions.push(SedAction::Run(text));
+                }
+            }
+            'r' | 'R' | 'w' | 'W' => {
+                let start = index;
+                while index < chars.len() && chars[index] != '\n' {
+                    index += 1;
+                }
+                let path = chars[start..index].iter().collect::<String>();
+                let path = path.trim().to_string();
+                if !path.is_empty() {
+                    actions.push(SedAction::File(path));
+                }
+            }
+            'a' | 'i' | 'c' => {
+                // 文本参数是数据；`c\` 可以用反斜杠续行。
+                while index < chars.len() {
+                    if chars[index] == '\\' && chars.get(index + 1) == Some(&'\n') {
+                        index += 2;
+                        continue;
+                    }
+                    if chars[index] == '\n' {
+                        break;
+                    }
+                    index += 1;
+                }
+            }
+            ':' | 'b' | 't' | 'T' => {
+                // 标签或跳转目标，到行尾为止。
+                while index < chars.len() && chars[index] != '\n' {
+                    index += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    actions
+}
+
+/// 跳过 sed 的一个地址；不是地址就返回 `None`。
+fn sed_address(chars: &[char], index: usize) -> Option<usize> {
+    match *chars.get(index)? {
+        '/' => sed_skip_delimited(chars, index),
+        '\\' => {
+            // `\%regexp%`：反斜杠后面的字符是分隔符。
+            let delim = *chars.get(index + 1)?;
+            let mut cursor = index + 2;
+            while cursor < chars.len() {
+                if chars[cursor] == '\\' && chars.get(cursor + 1) == Some(&delim) {
+                    cursor += 2;
+                    continue;
+                }
+                if chars[cursor] == delim {
+                    return Some(cursor + 1);
+                }
+                cursor += 1;
+            }
+            None
+        }
+        '$' => Some(index + 1),
+        digit if digit.is_ascii_digit() => {
+            let mut cursor = index;
+            while cursor < chars.len() && chars[cursor].is_ascii_digit() {
+                cursor += 1;
+            }
+            Some(cursor)
+        }
+        _ => None,
+    }
+}
+
+/// 从 `index` 开始，跳过一段到 `delim` 为止的正文（闭分隔符之后返回）。
+///
+/// `s` 的替换文本和 `y` 的第二段紧跟在前一个闭分隔符后面，没有新的开分隔符。
+fn sed_skip_body(chars: &[char], index: usize, delim: char) -> Option<usize> {
+    let mut cursor = index;
+    while cursor < chars.len() {
+        match chars[cursor] {
+            '\\' => cursor += 2,
+            ch if ch == delim => return Some(cursor + 1),
+            '\n' if delim != '\n' => return None,
+            _ => cursor += 1,
+        }
+    }
+    None
+}
+
+/// 从 `index`（指向开分隔符）跳到闭分隔符之后；没闭合就返回 `None`。
+fn sed_skip_delimited(chars: &[char], index: usize) -> Option<usize> {
+    let delim = *chars.get(index)?;
+    let mut cursor = index + 1;
+    while cursor < chars.len() {
+        match chars[cursor] {
+            '\\' => cursor += 2,
+            ch if ch == delim => return Some(cursor + 1),
+            '\n' if delim != '\n' => return None,
+            _ => cursor += 1,
+        }
+    }
+    None
 }
 
 /// 位置参数就是命令（`flock` / `watch` / `strace` / `ltrace` / `valgrind`）。
@@ -2666,6 +3030,54 @@ mod tests {
             "git filter-branch --tree-filter='cargo fmt' HEAD",
             "git -c core.pager=cat log",
             "git status --short",
+        ] {
+            if let Err(error) = check_command_paths(&root, command) {
+                panic!("正常命令被误拒: {command} -> {error}");
+            }
+        }
+    }
+
+    /// sed 脚本里的命令与文件参数（`e` / `s///e` / `r` / `w`）。
+    ///
+    /// `sed 'e cat /etc/passwd'` 整段是一个词，原来只被当成「带空格的一个
+    /// 相对路径」放行；脚本里的 `e` 命令由 sed 交给 shell 执行。`r` / `w`
+    /// 同理，文件名写在脚本里，不经过逐词检查。
+    #[test]
+    fn sed_program_commands_and_files_are_checked() {
+        let (_dir, root) = root();
+        for command in [
+            "sed 'e cat /etc/passwd'",
+            "sed -n '1e cat /etc/passwd'",
+            "sed -e 'e cat /etc/passwd' file.txt",
+            "sed '$e cat ../outside.txt'",
+            "sed -n '/start/,/end/ e cat /etc/passwd'",
+            "sed 's/x/y/e'",
+            "sed 's/x/y/ge' file.txt",
+            "sed -n 'r /etc/passwd'",
+            "sed -n 'R /etc/passwd'",
+            "sed 'w /tmp/out'",
+            "sed 'W /tmp/out'",
+            "sed -i 's/a/b/w /tmp/out' notes.txt",
+            "sed \"$EXPR\" file.txt",
+        ] {
+            if let Err(error) = check_command_paths(&root, command) {
+                println!("DENIED as expected: {command} -> {}", error.reason);
+            } else {
+                panic!("sed 脚本里的命令或文件应被检查: {command}");
+            }
+        }
+        for command in [
+            "sed -n '1,5p' file.txt",
+            "sed 's/foo/bar/g' file.txt",
+            "sed -i 's/a/b/' notes.txt",
+            "sed -n '/error/p' log.txt",
+            "sed -e 's/x/y/' -e 'p' file.txt",
+            "sed 's|/usr/local|/opt|g' file.txt",
+            "sed 'y/abc/xyz/' file.txt",
+            "sed 'w out.txt' file.txt",
+            "sed -n 'r notes.txt'",
+            "sed -n '2!p' file.txt",
+            "sed '1~3d' file.txt",
         ] {
             if let Err(error) = check_command_paths(&root, command) {
                 panic!("正常命令被误拒: {command} -> {error}");
