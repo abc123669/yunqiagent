@@ -1944,6 +1944,52 @@ const EX_PROGRAM_LAUNCHERS: &[&str] = &[
     "lgrepadd",
 ];
 
+/// ex 里设置选项的命令：`:set` / `:setlocal` / `:setglobal` 与它们的缩写。
+///
+/// 取值不总是数据：`statusline` / `tabline` / `titlestring` / `rulerformat`
+/// 里的 `%{…}` 在每次重绘时求值（`set statusline=%{readfile('/etc/passwd')}`
+/// 就把工作区外的文件读进状态行），`makeprg` / `grepprg` / `shell` 决定后面
+/// `:!`、`:make`、`:grep` 到底跑什么。`:set` 以前不在任何表里，认完命令名
+/// 就整段返回，这些取值一个字都没被看过。
+const EX_SET_COMMANDS: &[&str] = &["set", "se", "setl", "setlocal", "setg", "setglobal"];
+
+/// `:set` 里取值是 vimscript 表达式、每次重绘都会求值的选项。
+///
+/// `%{…}` 的内容在渲染状态行 / 标签行 / 标题 / 标尺时执行，能做任意 I/O；
+/// 表达式里的路径可能是运行时拼出来的（`%{readfile($HOME.'/x')}`），静态
+/// 算不出来，所以整段按动态内容拒绝。不带 `%{` 的普通取值（`%f\ %l`、
+/// `%=%c`）照旧放行。
+const EX_EXPRESSION_OPTIONS: &[&str] = &[
+    "statusline",
+    "stl",
+    "tabline",
+    "tal",
+    "titlestring",
+    "iconstring",
+    "rulerformat",
+    "ruf",
+];
+
+/// `:set` 里取值是一条会被执行的命令的选项。
+///
+/// `:set` 本身不执行它们，但 `makeprg` 被 `:make` 用、`grepprg` 被 `:grep`
+/// 用、`shell` 被 `:!` 与 `:terminal` 用。取值里的字面路径按工作区检查，
+/// 与表达式命令、延迟执行正文同一个口径。
+const EX_COMMAND_OPTIONS: &[&str] = &[
+    "makeprg",
+    "mps",
+    "grepprg",
+    "gp",
+    "shell",
+    "sh",
+    "keywordprg",
+    "kp",
+    "equalprg",
+    "ep",
+    "formatprg",
+    "fp",
+];
+
 /// ex 里实参是 vimscript 表达式的命令。
 ///
 /// `:call` / `:let` / `:if` / `:echo` 的实参交给 vim 的表达式求值器，那里能做
@@ -2136,6 +2182,9 @@ fn check_ex_command(root: &Path, line: &str, depth: usize) -> Result<(), ShellPa
     // 这些命令以前整段被放过。表达式算不出来，里面写死的字面路径按词边界取出
     // 再走同一条越界检查。
     if EX_EXPRESSION_COMMANDS.contains(&name.as_str()) {
+        // `:let &statusline = '%{…}'` 与 `:set statusline=%{…}` 是同一件事的
+        // 两种写法，只是这里的赋值写成 `&opt`。
+        check_ex_option_expression_assignment(after)?;
         return check_program_text(root, after);
     }
     // `:autocmd` / `:command` / `:map`：正文留给以后执行，定义本身不做事，所以
@@ -2144,6 +2193,12 @@ fn check_ex_command(root: &Path, line: &str, depth: usize) -> Result<(), ShellPa
     // 候选取词检查；运行时才拼出来的内容仍然算不出来。
     if EX_DEFERRED_EXECUTION_COMMANDS.contains(&name.as_str()) {
         return check_program_text(root, after);
+    }
+    // `:set` / `:setlocal` / `:setglobal`：取值里能塞进一段表达式（`%{…}`，每次
+    // 重绘都会跑）或一条外部命令（`makeprg` / `grepprg` / `shell`），以前整段
+    // 被放过。
+    if EX_SET_COMMANDS.contains(&name.as_str()) {
+        return check_ex_set_options(root, after);
     }
     // ex 的修饰命令：`:silent!` / `:noautocmd` / `:vertical` / `:filter /pat/`
     // 自己不做事，后面整段才是真正的命令。`silent` 不在文件命令表里，原来
@@ -2227,6 +2282,91 @@ fn check_ex_command(root: &Path, line: &str, depth: usize) -> Result<(), ShellPa
         });
     }
     check_literal(root, argument, false)
+}
+
+/// `:set` 的实参：空白分隔的选项列表，`\ ` 是转义的空格。
+///
+/// 返回值已经去掉转义用的反斜杠：`makeprg=cat\ /etc/passwd` 变成一个整体，
+/// 交给路径检查时不会再被空格切开。
+fn split_ex_set_items(args: &str) -> Vec<String> {
+    let mut items = Vec::new();
+    let mut current = String::new();
+    let mut escaped = false;
+    for ch in args.chars() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            c if c.is_whitespace() => {
+                if !current.is_empty() {
+                    items.push(std::mem::take(&mut current));
+                }
+            }
+            c => current.push(c),
+        }
+    }
+    if escaped {
+        current.push('\\');
+    }
+    if !current.is_empty() {
+        items.push(current);
+    }
+    items
+}
+
+/// 拆 `opt=value` / `opt:value`，以及 `opt+=value` / `opt-=` / `opt^=` 三种追加写法。
+///
+/// 没有赋值符号的项（`set number`、`set nowrap`）返回 `None`。
+fn split_ex_option_assignment(item: &str) -> Option<(&str, &str)> {
+    let position = item.find(['=', ':'])?;
+    let (head, tail) = item.split_at(position);
+    let name = head.trim_end_matches(['+', '-', '^']).trim();
+    let value = tail.trim_start_matches(['=', ':', '+', '-', '^']);
+    (!name.is_empty()).then_some((name, value))
+}
+
+/// `:let &statusline = '%{…}'`：设置表达式选项的另一种写法。
+///
+/// `:set` 一侧在 [`check_ex_set_options`] 里查；`:let` / `:const` 用 `&opt`
+/// 赋值同样能把 `%{…}` 塞进去，重绘时执行，内容静态算不出来。
+fn check_ex_option_expression_assignment(args: &str) -> Result<(), ShellPathEscape> {
+    if !args.contains("%{") {
+        return Ok(());
+    }
+    let lower = args.to_ascii_lowercase();
+    for option in EX_EXPRESSION_OPTIONS {
+        if lower.contains(&format!("&{option}")) {
+            return Err(ShellPathEscape {
+                token: args.to_string(),
+                reason: format!("`&{option}` 里的 `%{{…}}` 会在重绘时执行，内容静态看不见"),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// `:set` 的取值检查：表达式选项里的 `%{…}` 按动态内容拒绝，命令类选项的
+/// 取值按命令文本里的字面路径检查。
+fn check_ex_set_options(root: &Path, args: &str) -> Result<(), ShellPathEscape> {
+    for item in split_ex_set_items(args) {
+        let Some((raw_name, value)) = split_ex_option_assignment(&item) else {
+            continue;
+        };
+        let name = raw_name.to_ascii_lowercase();
+        if EX_EXPRESSION_OPTIONS.contains(&name.as_str()) && value.contains("%{") {
+            return Err(ShellPathEscape {
+                token: item,
+                reason: format!("`:set {name}=%{{…}}` 的表达式在重绘时执行，内容静态看不见"),
+            });
+        }
+        if EX_COMMAND_OPTIONS.contains(&name.as_str()) && !value.trim().is_empty() {
+            check_program_text(root, value)?;
+        }
+    }
+    Ok(())
 }
 
 /// `:g/pat/cmd` / `:v/pat/cmd`：模式后面那条命令会对每个匹配行执行一次。
@@ -4432,6 +4572,61 @@ mod tests {
         ] {
             if let Err(error) = check_command_paths(&root, command) {
                 panic!("正常定义被误拒: {command} -> {error}");
+            }
+        }
+    }
+    /// `:set` 的取值不总是数据：`statusline` / `tabline` / `titlestring` /
+    /// `rulerformat` 里的 `%{…}` 在每次重绘时求值，`makeprg` / `grepprg` /
+    /// `shell` 这类选项决定后面 `:!`、`:make`、`:grep` 跑什么。`:set` 以前不在
+    /// 任何表里，整段被放过，`vim -c "set statusline=%{readfile('/etc/passwd')}"`
+    /// 就能把工作区外的文件读进状态行。
+    #[test]
+    fn ex_set_option_values_are_checked() {
+        let (_dir, root) = root();
+        for command in [
+            "vim -c \"set statusline=%{readfile('/etc/passwd')}\"",
+            "vim -c \"set stl=%{readfile('/etc/passwd')}\"",
+            "vim -c \"set tabline=%{readfile('/etc/passwd')}\"",
+            "vim -c \"set tal=%{readfile('/etc/passwd')}\"",
+            "vim -c \"set titlestring=%{readfile('/etc/passwd')}\"",
+            "vim -c \"set rulerformat=%{readfile('/etc/passwd')}\"",
+            "vim -c \"set ruf=%{readfile('/etc/passwd')}\"",
+            "vim -c \"set statusline+=%{readfile('/etc/passwd')}\"",
+            "vim -c \"setlocal statusline=%{readfile('/etc/passwd')}\"",
+            "vim -c \"setglobal statusline=%{readfile('/etc/passwd')}\"",
+            "vim -c \"silent set statusline=%{readfile('/etc/passwd')}\"",
+            "vim -c \"set makeprg=/usr/bin/cat\"",
+            "vim -c \"set grepprg=grep\\ -rn\\ /etc\"",
+            "vim -c \"let &stl = '%{readfile($HOME.\"/x\")}'\"",
+            "vim -c \"let &statusline = '%{readfile($HOME.\"/x\")}'\"",
+            "vim -c \"const &tabline = '%{readfile($HOME.\"/x\")}'\"",
+        ] {
+            if let Err(error) = check_command_paths(&root, command) {
+                println!("DENIED as expected: {command} -> {}", error.reason);
+            } else {
+                panic!("`:set` 的可执行取值应被检查: {command}");
+            }
+        }
+        for command in [
+            "vim -c 'set number'",
+            "vim -c 'set nowrap'",
+            "vim -c 'set tabstop=4'",
+            "vim -c 'setlocal expandtab'",
+            "vim -c 'set all'",
+            "vim -c 'set number?'",
+            "vim -c 'set number | set nowrap'",
+            "vim -c 'set makeprg=make'",
+            "vim -c 'set grepprg=grep\\ -n'",
+            "vim -c 'set keywordprg=man'",
+            "vim -c 'set statusline=%f\\ %l'",
+            "vim -c 'set statusline='",
+            "vim -c 'set colorcolumn=80'",
+            "vim -c 'set listchars=tab:>-,trail:-'",
+            "vim -c \"let &stl = '%f'\"",
+            "vim -c 'let &number = 1'",
+        ] {
+            if let Err(error) = check_command_paths(&root, command) {
+                panic!("正常 `:set` 被误拒: {command} -> {error}");
             }
         }
     }
