@@ -2062,6 +2062,7 @@ fn check_ex_commands(root: &Path, line: &str, depth: usize) -> Result<(), ShellP
 /// `:map` 的正文、`:terminal` / `:make` / `:grep` 与 vimscript 表达式各有
 /// 分支。仍看不见的是 `:vim9` 缩写、`:set` 的选项取值（`statusline=%{…}`）、
 /// 正文里运行时才拼出来的命令，以及用户自定义命令定义的内容，台账里写明。
+/// `:put ={expr}` 的表达式同样取出字面路径检查。
 /// 注意 vim 的 `:s` 没有「把替换结果当命令跑」的标志位（`e` 只是「找不到
 /// 不报错」），那是 `sed` 的 `s///e`，两者不要混。
 fn check_ex_command(root: &Path, line: &str, depth: usize) -> Result<(), ShellPathEscape> {
@@ -2186,6 +2187,16 @@ fn check_ex_command(root: &Path, line: &str, depth: usize) -> Result<(), ShellPa
         // 两种写法，只是这里的赋值写成 `&opt`。
         check_ex_option_expression_assignment(after)?;
         return check_program_text(root, after);
+    }
+    // `:put ={expr}`：`=` 后面是 vimscript 表达式，求值结果插进缓冲区，能做
+    // 任意 I/O（`put =readfile('/etc/passwd')` 把工作区外的文件贴进来）。
+    // 表达式算不出来，里面写死的字面路径走同一条越界检查；`:put a` / `:put!`
+    // 取的仍是寄存器，照旧放行。
+    if matches!(name.as_str(), "put" | "pu") {
+        if let Some(expression) = after.strip_prefix('=') {
+            return check_program_text(root, expression.trim_start());
+        }
+        return Ok(());
     }
     // `:autocmd` / `:command` / `:map`：正文留给以后执行，定义本身不做事，所以
     // 以前整段被放过。`au VimEnter * !cat /etc/passwd` 启动时就执行，
@@ -4627,6 +4638,40 @@ mod tests {
         ] {
             if let Err(error) = check_command_paths(&root, command) {
                 panic!("正常 `:set` 被误拒: {command} -> {error}");
+            }
+        }
+    }
+
+    /// `:put ={expr}`：等号后面的实参是 vimscript 表达式，求值结果插进缓冲区。
+    /// 它和 `:call` / `:echo` 一样能做任意 I/O，但 `put` 不在文件命令表里，
+    /// 以前认完命令名整段返回，`vim -c "put =readfile('/etc/passwd')"` 就把
+    /// 工作区外的文件贴进了缓冲区。
+    #[test]
+    fn ex_put_expression_checks_literal_paths() {
+        let (_dir, root) = root();
+        for command in [
+            "vim -c \"put =readfile('/etc/passwd')\"",
+            "vim -c \"put = readfile('/etc/passwd')\"",
+            "vim -c \"pu =readfile('/etc/shadow')\"",
+            "vim -c \"pu = writefile(['x'], '/etc/cron.d/patrol')\"",
+            "vim -c \"put =readfile('~/secret')\"",
+            "vim -c \"silent put =readfile('/etc/passwd')\"",
+        ] {
+            if let Err(error) = check_command_paths(&root, command) {
+                println!("DENIED as expected: {command} -> {}", error.reason);
+            } else {
+                panic!("`:put =` 表达式里的字面路径应被检查: {command}");
+            }
+        }
+        for command in [
+            "vim -c 'put'",
+            "vim -c 'put a'",
+            "vim -c 'put =\"hi\"'",
+            "vim -c 'put =readfile(\"notes.txt\")'",
+            "vim -c 'put! a'",
+        ] {
+            if let Err(error) = check_command_paths(&root, command) {
+                panic!("正常 `:put` 被误拒: {command} -> {error}");
             }
         }
     }
