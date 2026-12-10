@@ -25,6 +25,9 @@
 //! * heredoc 正文默认按数据跳过（`cat > s.sh <<'EOF'` 是写文件，不是执行）。
 //!   但同一逻辑行把正文交给解释器时（`bash <<EOF`、`cat <<EOF \| sh`、
 //!   `python3 <<EOF`、`eval` / `source`），正文就是命令文本，照常逐词检查。
+//! * 透明包装命令（`env` / `command` / `exec` / `nohup` / `nice` / `time` /
+//!   `setsid` / `stdbuf` / `ionice` / `builtin`）不改变「真正执行的是谁」：
+//!   `env bash -c '…'` 按 bash 检查，`env sudo …` 照样算换身份。
 //! * 解释器从 stdin 读到的静态文本同样按命令文本检查：here-string
 //!   （`bash <<< 'cat /etc/passwd'`）和 `echo` / `printf` 管道喂入
 //!   （`echo 'cat /etc/passwd' | bash`）。接收方不是解释器、或者给了脚本文件
@@ -197,20 +200,101 @@ struct Invocation<'a> {
 }
 
 fn invocation<'a>(segment: &[&'a Word]) -> Option<Invocation<'a>> {
-    let (start, command) = segment
-        .iter()
-        .enumerate()
-        .find(|(_, word)| assignment_head(&word.text).is_none())?;
+    let mut index = first_command_index(segment)?;
+    // 透明包装命令（`env` / `command` / `exec` / `nohup` / `nice` / `time`…）
+    // 后面那句才是真正被执行的命令：`env bash -c '…'` 不能把 bash 藏起来，
+    // `env sudo …` 也不能因为前面多了一个 env 就绕过换身份检查。
+    let mut hops = 0usize;
+    while hops < MAX_WRAPPER_DEPTH {
+        let name = base_name(&segment[index].text);
+        let Some(offset) = wrapper_inner_offset(name, &segment[index + 1..]) else {
+            break;
+        };
+        let after = index + 1 + offset;
+        let Some(next) = first_command_index(&segment[after..]) else {
+            // 包装命令后面没有命令名（`env`、`exec 3>&1` 之类），就此收手。
+            break;
+        };
+        index = after + next;
+        hops += 1;
+    }
+    let command = segment[index];
     Some(Invocation {
-        name: command
-            .text
-            .rsplit('/')
-            .next()
-            .unwrap_or(command.text.as_str())
-            .to_string(),
+        name: base_name(&command.text).to_string(),
         word: command,
-        args: segment[start + 1..].to_vec(),
+        args: segment[index + 1..].to_vec(),
     })
+}
+
+/// 段内第一条真正的命令：跳过 `NAME=value` 赋值前缀。
+fn first_command_index(segment: &[&Word]) -> Option<usize> {
+    segment
+        .iter()
+        .position(|word| assignment_head(&word.text).is_none())
+}
+
+fn base_name(text: &str) -> &str {
+    text.rsplit('/').next().unwrap_or(text)
+}
+
+/// 包装命令最多剥几层（`env nice -n 5 bash -c '…'` 是两层）。
+const MAX_WRAPPER_DEPTH: usize = 8;
+
+/// 包装命令后面那条真命令的起点；不是包装命令就返回 `None`。
+///
+/// 只认「参数原样传给下一条命令」的那几个。`xargs`、`sh -c` 这类会改造参数的
+/// 不算：前者把 stdin 的行拼成参数，后者由 [`embedded_script`] 单独处理。
+fn wrapper_inner_offset(name: &str, args: &[&Word]) -> Option<usize> {
+    match name {
+        "env" => {
+            let mut index = 0usize;
+            while let Some(word) = args.get(index) {
+                let text = word.text.as_str();
+                if assignment_head(text).is_some() {
+                    index += 1;
+                    continue;
+                }
+                if text == "--" {
+                    return Some(index + 1);
+                }
+                if text.starts_with('-') && text.len() > 1 {
+                    index += if matches!(text, "-u" | "--unset" | "-C" | "--chdir") {
+                        2
+                    } else {
+                        1
+                    };
+                    continue;
+                }
+                break;
+            }
+            Some(index)
+        }
+        // `command -v cargo`、`exec -a name cmd`、`nice -n 5 cmd`、`stdbuf -o0 cmd`：
+        // 前面的选项和它们的取值先跳过。
+        "command" | "exec" | "nohup" | "nice" | "ionice" | "setsid" | "stdbuf" | "time"
+        | "builtin" => Some(skip_leading_options(
+            args,
+            &["-a", "-n", "-o", "-e", "-i", "-c", "-p", "-u"],
+        )),
+        _ => None,
+    }
+}
+
+/// 跳过前导选项，返回第一个非选项词的偏移。`value_taking` 里的选项还带走一个词。
+fn skip_leading_options(args: &[&Word], value_taking: &[&str]) -> usize {
+    let mut index = 0usize;
+    while let Some(word) = args.get(index) {
+        let text = word.text.as_str();
+        if text == "--" {
+            return index + 1;
+        }
+        if text.starts_with('-') && text.len() > 1 {
+            index += if value_taking.contains(&text) { 2 } else { 1 };
+            continue;
+        }
+        break;
+    }
+    index
 }
 
 fn check_segment(segment: &[&Word]) -> Result<(), ShellPathEscape> {
@@ -1186,6 +1270,27 @@ mod tests {
     ///
     /// `bash <<EOF` / `cat <<EOF | sh` 等于把 heredoc 本体当脚本执行；
     /// 如果这里也跳过正文，边界就多了一条一句话就能走的后门。
+    #[test]
+    fn transparent_wrappers_do_not_hide_the_real_command() {
+        let (_dir, root) = root();
+        // `env` / `nohup` / `time` 只是包装，真正执行的是后面那句。
+        let escape = denied(&root, "env bash -c 'cat /etc/passwd'");
+        assert!(escape.token.contains("/etc/passwd"), "{escape}");
+        let escape = denied(&root, "nohup bash <<< 'cat /etc/passwd'");
+        assert!(escape.token.contains("/etc/passwd"), "{escape}");
+        let escape = denied(&root, "time bash -c 'cd /tmp && ls'");
+        assert!(escape.token.contains("/tmp"), "{escape}");
+        // 换身份命令藏在包装后面一样要拦住。
+        let escape = denied(&root, "env FOO=1 sudo ls");
+        assert!(escape.reason.contains("身份"), "{escape}");
+        // 包装后面的正常命令照旧放行。
+        allowed(&root, "env FOO=1 cargo test");
+        allowed(&root, "nice -n 5 cargo build");
+        allowed(&root, "nohup ./run.sh > out.log 2>&1");
+        allowed(&root, "command -v cargo");
+        allowed(&root, "env -u HOME ls");
+    }
+
     #[test]
     fn stdin_fed_interpreter_text_is_checked() {
         let (_dir, root) = root();

@@ -621,6 +621,9 @@ mod boundary_tests {
             // 从 stdin 喂给解释器的静态文本同样是命令文本。
             "bash <<< 'cat /etc/passwd'",
             "echo 'cat ../outside.txt' | bash",
+            // 透明包装命令不改变真正执行的是谁。
+            "env bash -c 'cat /etc/passwd'",
+            "nohup bash -c 'cat ../outside.txt'",
         ] {
             let denied = tool
                 .execute(json!({ "command": command }))
