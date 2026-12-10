@@ -332,6 +332,6 @@ API 变化与影响面（逐条）：
 - `attempting` 超过等待后失败关闭，不带「补发」标记再发。不确定的消息可能没送到，这一轮选择不自动重发。
 - 官方 API 超时仍可能发生在服务端已经收下之后。这种错误没有单独的平台回执，整段明确失败的重试沿用原来的有限次数。
 - 不要把还不会写 `outcome` 的旧二进制和这一版同时对着同一个库跑。旧进程看到通知行仍会把它当成 sent。
-- 真库用例 `share_claim_avoids_double_send_and_keeps_log_distinct` 与原有的失败重试用例仍是 `ignored`，要 `YQ_TEST_DATABASE_URL` 指向一次性库才跑。默认 `cargo test` 覆盖的是占坑判定、分片错误和「分片失败不再重试」这些不连库的路径。
+- 真库用例 `share_claim_avoids_double_send_and_keeps_log_distinct` 与 `notification_failure_retry_and_restart_claim_against_real_db` 在树里仍是 `#[ignore]`（本地默认 `cargo test` 不连库），但 2026-12-10 起已接进 `.github/workflows/db-tests.yml`：两条各用一个一次性库（`yq_life_share_claim`、`yq_life_notify_retry`），每次 push / PR 都真跑一遍，验收的是 `life_notifications` 占坑与候选状态在真实事务路径上的行为。CI 绿只代表真库用例通过，**不是**真实 QQ / OneBot 渠道送达验收，也不替代 soak。
 
 本工作区用 Rust 1.100.1 跑过 `cargo fmt --all -- --check`、`cargo clippy --locked -p yq-db -p yq-life -p yq-cli --all-targets -- -D warnings`，以及这三个 crate 的默认测试：yq-db 19 通过，yq-life 114 通过 / 8 忽略，yq-cli 276 通过 / 2 忽略。忽略的真库占坑用例没有跑，这里没有带 pgvector 的 PostgreSQL。
