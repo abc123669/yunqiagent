@@ -1790,6 +1790,58 @@ fn check_interactive_commands(
 /// 'w /etc/cron.d/x'` 写出去，`vim -c 'source /etc/passwd'` 直接执行一份
 /// vimscript。整个取值在 [`interactive_command_word_indices`] 里是被跳过的
 /// （那段是程序不是路径），`e /etc/passwd` 里带 `/` 的那个词此前谁也没看。
+/// ex 的修饰命令：自己不做事，后面整段才是真正的命令。
+///
+/// `:silent! e /etc/passwd`、`:keepalt w /etc/hosts`、`:vertical split …`
+/// 原来按命令名逐个比对时，`silent` 不在文件命令表里就直接返回，后面的
+/// `e /etc/passwd` 谁也没看。列表里同时收了 vim 允许的常用缩写（`:sil`、
+/// `:verb`、`:vert`、`:noa` …），只收不会和别的 ex 命令撞车的那些：
+/// `:ver` 是 `:version`、`:con` 是 `:continue`、`:hi` 是 `:highlight`，
+/// 所以都不在里面。`:filter` 另走一条，模式后面才是命令。
+const EX_COMMAND_MODIFIERS: &[&str] = &[
+    "silent",
+    "sil",
+    "unsilent",
+    "uns",
+    "verbose",
+    "verb",
+    "noautocmd",
+    "noa",
+    "keepalt",
+    "keepa",
+    "keepjumps",
+    "keepj",
+    "keeppatterns",
+    "keepp",
+    "lockmarks",
+    "lockm",
+    "sandbox",
+    "san",
+    "confirm",
+    "conf",
+    "browse",
+    "bro",
+    "hide",
+    "hid",
+    "vertical",
+    "vert",
+    "aboveleft",
+    "abo",
+    "belowright",
+    "bel",
+    "leftabove",
+    "lefta",
+    "rightbelow",
+    "rightb",
+    "topleft",
+    "topl",
+    "botright",
+    "bo",
+    "tab",
+    "legacy",
+    "leg",
+];
+
 const EX_FILE_COMMANDS: &[&str] = &[
     "e",
     "edit",
@@ -1833,8 +1885,10 @@ fn check_ex_commands(root: &Path, line: &str, depth: usize) -> Result<(), ShellP
 
 /// 一条 ex 命令：剥掉地址 / 范围，认命令名，再按命令看实参。
 ///
-/// 只覆盖「实参就是文件路径」的命令和 `:execute`。`:g/pat/cmd` 这类把命令
-/// 藏在模式里的写法、`:normal` 的按键序列、`@` 寄存器都还看不见，台账里写明。
+/// 覆盖「实参就是文件路径」的命令、`:execute` 的字面量、`:g/pat/cmd`、
+/// `:windo` / `:bufdo` 这类多缓冲区命令，以及 `:silent!` / `:vertical` /
+/// `:filter /pat/` 这些后面才是真命令的修饰命令。`:normal` 的按键序列、
+/// `@` 寄存器、`:s///e` 的替换结果还看不见，台账里写明。
 fn check_ex_command(root: &Path, line: &str, depth: usize) -> Result<(), ShellPathEscape> {
     let text = line.trim().trim_start_matches(':').trim_start();
     if text.is_empty() {
@@ -1873,6 +1927,54 @@ fn check_ex_command(root: &Path, line: &str, depth: usize) -> Result<(), ShellPa
     }
     if name == "execute" {
         return check_execute_expression(root, after, depth);
+    }
+    // ex 的修饰命令：`:silent!` / `:noautocmd` / `:vertical` / `:filter /pat/`
+    // 自己不做事，后面整段才是真正的命令。`silent` 不在文件命令表里，原来
+    // 认完命令名就直接放过了，`vim -c 'silent e /etc/passwd'` 因此能整段绕过
+    // 检查（`e /etc/passwd` 一个字都没被看过）。
+    // `:vim9cmd` 的名字里有数字，上面「只取字母」会把它截成 `vim`
+    // （`:vim` 本身是 `:vimgrep` 的缩写，不能当成修饰命令）。
+    if name == "vim" {
+        if let Some(rest) = after.strip_prefix("9cmd") {
+            if depth >= MAX_SCRIPT_DEPTH {
+                return Err(ShellPathEscape {
+                    token: rest.to_string(),
+                    reason: format!("命令嵌套超过 {MAX_SCRIPT_DEPTH} 层，无法确认内容"),
+                });
+            }
+            return check_ex_commands(root, rest.trim_start(), depth + 1);
+        }
+    }
+    if EX_COMMAND_MODIFIERS.contains(&name.as_str()) {
+        if depth >= MAX_SCRIPT_DEPTH {
+            return Err(ShellPathEscape {
+                token: name.clone(),
+                reason: format!("命令嵌套超过 {MAX_SCRIPT_DEPTH} 层，无法确认内容"),
+            });
+        }
+        // `:verbose 2 …` 的计数不是命令。
+        let rest = if name == "verbose" || name == "verb" {
+            after.trim_start_matches(|c: char| c.is_ascii_digit() || c.is_whitespace())
+        } else {
+            after
+        };
+        return check_ex_commands(root, rest, depth + 1);
+    }
+    // `:filter /pat/ cmd`：先是一个模式，模式后面才是命令。
+    if name == "filter" || name == "filt" {
+        if depth >= MAX_SCRIPT_DEPTH {
+            return Err(ShellPathEscape {
+                token: name.clone(),
+                reason: format!("命令嵌套超过 {MAX_SCRIPT_DEPTH} 层，无法确认内容"),
+            });
+        }
+        let Some(tail) = ex_filter_tail(after) else {
+            return Err(ShellPathEscape {
+                token: after.to_string(),
+                reason: "`:filter` 的模式没有闭合，后面的命令静态看不见".into(),
+            });
+        };
+        return check_ex_commands(root, tail, depth + 1);
     }
     // `:g/pat/cmd` / `:v/pat/cmd`：命令藏在模式后面，按分隔符取出再检查。
     if matches!(name.as_str(), "global" | "g" | "vglobal" | "v") {
@@ -1947,6 +2049,30 @@ fn check_global_command(root: &Path, rest: &str, depth: usize) -> Result<(), She
         index += 1;
     }
     Ok(())
+}
+
+/// `:filter /pat/ cmd` 里模式后面那条命令（分隔符可以是任意非字母数字字符）。
+fn ex_filter_tail(rest: &str) -> Option<&str> {
+    let mut chars = rest.char_indices();
+    let (_, delim) = chars.next()?;
+    if delim.is_alphanumeric() || delim.is_whitespace() || delim == '\\' {
+        return None;
+    }
+    let mut escaped = false;
+    for (offset, ch) in chars {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == delim {
+            return Some(&rest[offset + ch.len_utf8()..]);
+        }
+    }
+    None
 }
 
 /// `:execute` 把字符串拼起来当 ex 命令执行。
@@ -3753,6 +3879,73 @@ mod tests {
         ] {
             if let Err(error) = check_command_paths(&root, command) {
                 panic!("正常全局命令被误拒: {command} -> {error}");
+            }
+        }
+    }
+
+    /// ex 的修饰命令（`:silent` / `:noautocmd` / `:vertical` / `:filter /pat/` …
+    /// 后面整段才是真命令）。这些名字不在文件命令表里，原来整段被放过。
+    #[test]
+    fn ex_command_modifiers_are_checked() {
+        let (_dir, root) = root();
+        for command in [
+            "vim -c 'silent e /etc/passwd'",
+            "vim -c 'silent! w /etc/hosts'",
+            "vim -c 'unsilent e /etc/passwd'",
+            "vim -c 'noautocmd source /etc/passwd'",
+            "vim -c 'keepalt w /etc/cron.d/x'",
+            "vim -c 'keepjumps e /etc/passwd'",
+            "vim -c 'keeppatterns w /etc/hosts'",
+            "vim -c 'lockmarks source /etc/passwd'",
+            "vim -c 'sandbox e /etc/passwd'",
+            "vim -c 'confirm w /etc/hosts'",
+            "vim -c 'browse e /etc/passwd'",
+            "vim -c 'hide edit /etc/passwd'",
+            "vim -c 'vertical w /etc/hosts'",
+            "vim -c 'aboveleft e /etc/passwd'",
+            "vim -c 'belowright w /etc/hosts'",
+            "vim -c 'leftabove e /etc/passwd'",
+            "vim -c 'rightbelow w /etc/hosts'",
+            "vim -c 'topleft e /etc/passwd'",
+            "vim -c 'botright w /etc/hosts'",
+            "vim -c 'tab e /etc/passwd'",
+            "vim -c 'legacy source /etc/passwd'",
+            "vim -c 'vim9cmd w /etc/hosts'",
+            "vim -c 'filter /foo/ e /etc/passwd'",
+            "vim -c 'silent! noautocmd keepalt w /etc/hosts'",
+            "vim -c 'sil e /etc/passwd'",
+            "vim -c 'verb e /etc/passwd'",
+            "vim -c 'vert w /etc/hosts'",
+            "vim -c 'noa source /etc/passwd'",
+            "vim -c 'filt /foo/ e /etc/passwd'",
+            "vim -c 'tab e /etc/passwd' | less",
+            "vim +'silent! e /etc/passwd'",
+        ] {
+            if let Err(error) = check_command_paths(&root, command) {
+                println!("DENIED as expected: {command} -> {}", error.reason);
+            } else {
+                panic!("修饰命令后面的文件路径应被检查: {command}");
+            }
+        }
+        for command in [
+            "vim -c 'silent! w'",
+            "vim -c 'silent w notes.txt'",
+            "vim -c 'noautocmd set number'",
+            "vim -c 'keepalt e notes.txt'",
+            "vim -c 'verbose set number'",
+            "vim -c 'verbose 2 set number'",
+            "vim -c 'vertical set number'",
+            "vim -c 'tab set number'",
+            "vim -c 'filter /foo/ d'",
+            "vim -c 'silent! set nu | w'",
+            "vim -c 'topleft split notes.txt'",
+            "vim -c 'vert set number'",
+            "vim -c 'verb 3 set number'",
+            "vim -c 'sil e notes.txt'",
+            "vim -c 'filter /foo/ set number'",
+        ] {
+            if let Err(error) = check_command_paths(&root, command) {
+                panic!("正常修饰命令被误拒: {command} -> {error}");
             }
         }
     }
