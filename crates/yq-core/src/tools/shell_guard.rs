@@ -1843,6 +1843,23 @@ fn check_ex_command(root: &Path, line: &str, depth: usize) -> Result<(), ShellPa
     if name == "execute" {
         return check_execute_expression(root, after, depth);
     }
+    // `:g/pat/cmd` / `:v/pat/cmd`：命令藏在模式后面，按分隔符取出再检查。
+    if matches!(name.as_str(), "global" | "g" | "vglobal" | "v") {
+        return check_global_command(root, after, depth);
+    }
+    // `:windo` / `:bufdo` / `:tabdo` / `:argdo` 等：后面整段就是一条 ex 命令。
+    if matches!(
+        name.as_str(),
+        "windo" | "bufdo" | "tabdo" | "argdo" | "cdo" | "ldo" | "cfdo" | "lfdo"
+    ) {
+        if depth >= MAX_SCRIPT_DEPTH {
+            return Err(ShellPathEscape {
+                token: name.clone(),
+                reason: format!("命令嵌套超过 {MAX_SCRIPT_DEPTH} 层，无法确认内容"),
+            });
+        }
+        return check_ex_commands(root, after, depth + 1);
+    }
     if !EX_FILE_COMMANDS.contains(&name.as_str()) {
         return Ok(());
     }
@@ -1860,6 +1877,45 @@ fn check_ex_command(root: &Path, line: &str, depth: usize) -> Result<(), ShellPa
         });
     }
     check_literal(root, argument, false)
+}
+
+/// `:g/pat/cmd` / `:v/pat/cmd`：模式后面那条命令会对每个匹配行执行一次。
+///
+/// 模式用任意非字母数字字符当分隔符（`g/pat/d`、`g#pat#d`），`\` 转义一个字符。
+/// 取出模式之后剩下的部分就是一条普通 ex 命令，交给 [`check_ex_commands`]。
+/// 命令行里带 `|` 的模式（`g/a\|b/e /etc/passwd`）在分段时已经看不见，台账里写明。
+fn check_global_command(root: &Path, rest: &str, depth: usize) -> Result<(), ShellPathEscape> {
+    let mut chars = rest.chars();
+    let Some(delim) = chars.next() else {
+        return Ok(());
+    };
+    if delim.is_alphanumeric() || delim.is_whitespace() || delim == '\\' {
+        return Ok(());
+    }
+    let body: Vec<char> = chars.collect();
+    let mut index = 0usize;
+    while index < body.len() {
+        if body[index] == '\\' {
+            index += 2;
+            continue;
+        }
+        if body[index] == delim {
+            let tail: String = body[index + 1..].iter().collect();
+            let tail = tail.trim();
+            if tail.is_empty() {
+                return Ok(());
+            }
+            if depth >= MAX_SCRIPT_DEPTH {
+                return Err(ShellPathEscape {
+                    token: rest.to_string(),
+                    reason: format!("命令嵌套超过 {MAX_SCRIPT_DEPTH} 层，无法确认内容"),
+                });
+            }
+            return check_ex_commands(root, tail, depth + 1);
+        }
+        index += 1;
+    }
+    Ok(())
 }
 
 /// `:execute` 把字符串拼起来当 ex 命令执行。
@@ -3498,6 +3554,49 @@ mod tests {
         ] {
             if let Err(error) = check_command_paths(&root, command) {
                 panic!("正常 ex 命令被误拒: {command} -> {error}");
+            }
+        }
+    }
+
+    /// `:g/pat/cmd` 与 `:windo` / `:bufdo` 这类「后面还是一条 ex 命令」的写法。
+    #[test]
+    fn global_and_do_commands_are_checked() {
+        let (_dir, root) = root();
+        for command in [
+            "vim -c 'g/foo/e /etc/passwd'",
+            "vim -c 'v/foo/e /etc/passwd'",
+            "vim -c 'global/foo/source /etc/passwd'",
+            "vim -c 'vglobal/foo/w /etc/hosts'",
+            "vim -c 'g#foo#e /etc/passwd'",
+            "vim -c ':g/foo/w! /etc/hosts'",
+            "vim -c 'g/foo/e /etc/passwd' -c 'w'",
+            "vim -c 'windo e /etc/passwd'",
+            "vim -c 'bufdo w /etc/hosts'",
+            "vim -c 'tabdo r /etc/passwd'",
+            "vim -c 'argdo source /etc/passwd'",
+            "vim -c 'cdo e /etc/passwd'",
+            "vim -c 'ldo w /etc/hosts'",
+        ] {
+            if let Err(error) = check_command_paths(&root, command) {
+                println!("DENIED as expected: {command} -> {}", error.reason);
+            } else {
+                panic!("全局命令 / 多缓冲区命令里的文件路径应被检查: {command}");
+            }
+        }
+        for command in [
+            "vim -c 'g/foo/d'",
+            "vim -c 'v/foo/s/a/b/'",
+            "vim -c 'g/foo/normal! gg'",
+            "vim -c 'g/pat/echo \"hi\"'",
+            "vim -c 'g/foo/w'",
+            "vim -c 'windo w'",
+            "vim -c 'bufdo set number'",
+            "vim -c 'tabdo e notes.txt'",
+            "vim -c 'argdo w notes.txt'",
+            "vim -c 'g/a\\|b/d'",
+        ] {
+            if let Err(error) = check_command_paths(&root, command) {
+                panic!("正常全局命令被误拒: {command} -> {error}");
             }
         }
     }
