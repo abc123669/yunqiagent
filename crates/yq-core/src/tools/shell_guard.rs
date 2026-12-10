@@ -28,6 +28,10 @@
 //! * 透明包装命令（`env` / `command` / `exec` / `nohup` / `nice` / `time` /
 //!   `setsid` / `stdbuf` / `ionice` / `builtin`）不改变「真正执行的是谁」：
 //!   `env bash -c '…'` 按 bash 检查，`env sudo …` 照样算换身份。
+//! * 非 shell 解释器的内联代码也检查字面路径：`python3 -c '…'`、`perl -e`、
+//!   `ruby -e`、`node -e` / `--eval`、`php -r`、`lua -e`，以及 `awk '…'` 的程序
+//!   参数。代码不按 shell 词法递归（`//` 在 Python 里是整除、在 JS 里是注释），
+//!   只取词边界上的 `/…`、`~/…`、`../…` 候选再走同一条越界检查。
 //! * 解释器从 stdin 读到的静态文本同样按命令文本检查：here-string
 //!   （`bash <<< 'cat /etc/passwd'`）和 `echo` / `printf` 管道喂入
 //!   （`echo 'cat /etc/passwd' | bash`）。接收方不是解释器、或者给了脚本文件
@@ -185,6 +189,7 @@ fn check_one_segment(
     }
     check_embedded_script(root, segment, depth)?;
     check_stdin_script(root, segment, piped_from, depth)?;
+    check_inline_code(root, segment)?;
     Ok(())
 }
 
@@ -510,6 +515,157 @@ fn reads_stdin_program(name: &str, args: &[&Word]) -> bool {
         index += 1;
     }
     true
+}
+
+/// 非 shell 解释器里会**直接执行**的内联代码参数。
+///
+/// `python3 -c 'open("/etc/passwd").read()'`、`perl -e`、`node -e`、`php -r`、
+/// `awk 'BEGIN{system("cat /etc/passwd")}'` 都把程序写在参数里：内容静态可见，
+/// 却不受 shell 词法约束。这里只取「哪个参数是代码」，不按 shell 语法递归
+/// （`//` 在 Python 里是整除、在 JS 里是注释，按路径解析会误伤）。
+const INLINE_CODE_FLAGS: &[(&str, &[&str])] = &[
+    ("python", &["c"]),
+    ("python3", &["c"]),
+    ("perl", &["e", "E"]),
+    ("ruby", &["e"]),
+    ("lua", &["e"]),
+    ("node", &["e", "p"]),
+    ("nodejs", &["e", "p"]),
+    ("php", &["r"]),
+];
+
+/// 程序取第一个非选项参数的解释器（`awk '…' file`）。
+const POSITIONAL_PROGRAM: &[&str] = &["awk", "gawk", "mawk", "nawk"];
+
+/// 检查非 shell 解释器内联代码里的字面路径。
+///
+/// 代码按「候选路径」扫描，而不是按 shell 词法：只有出现在词边界上的
+/// `/…`、`~/…`、`../…` 才算路径，取到分隔符为止再走同一条越界检查。
+/// 这样 `print(7//2)`、`console.log("a/b")` 不会被误判，而
+/// `open("/etc/passwd")`、`system("cat /etc/passwd")` 里的绝对路径仍会被拦住。
+fn check_inline_code(root: &Path, segment: &[&Word]) -> Result<(), ShellPathEscape> {
+    let Some(command) = invocation(segment) else {
+        return Ok(());
+    };
+    let Some(code) = inline_code(&command.name, &command.args) else {
+        return Ok(());
+    };
+    for candidate in path_candidates(&code) {
+        check_literal(root, &candidate, false)?;
+    }
+    Ok(())
+}
+
+/// 取出解释器内联代码那段文本；不是这类调用就返回 `None`。
+fn inline_code(name: &str, args: &[&Word]) -> Option<String> {
+    if name == "busybox" {
+        let applet = args.first()?;
+        let applet = applet.text.rsplit('/').next().unwrap_or(&applet.text);
+        return inline_code(applet, &args[1..]);
+    }
+    if POSITIONAL_PROGRAM.contains(&name) {
+        return positional_program(args);
+    }
+    let (_, code_flags) = INLINE_CODE_FLAGS.iter().find(|(known, _)| *known == name)?;
+    let mut index = 0usize;
+    while let Some(word) = args.get(index) {
+        let text = word.text.as_str();
+        if text == "--" || !text.starts_with('-') || text == "-" {
+            return None;
+        }
+        if let Some(value) = text
+            .strip_prefix("--eval=")
+            .or_else(|| text.strip_prefix("--print="))
+        {
+            return Some(value.to_string());
+        }
+        // `node --eval '…'` / `--print '…'`：长选项和取值分成两个词。
+        if matches!(text, "--eval" | "--print") {
+            return args.get(index + 1).map(|word| word.text.clone());
+        }
+        // `-c '…'`、`-uc '…'`、`-E '…'`：短选项可连写，代码字母在最后。
+        if let Some(flags) = text.strip_prefix('-') {
+            if let Some(last) = flags.chars().last() {
+                if code_flags
+                    .iter()
+                    .any(|flag| flag.chars().all(|c| c == last))
+                {
+                    return args.get(index + 1).map(|word| word.text.clone());
+                }
+            }
+        }
+        index += 1;
+    }
+    None
+}
+
+/// `awk '…'`：程序是第一个非选项参数；`-f prog.awk` 的程序在文件里，不在范围。
+fn positional_program(args: &[&Word]) -> Option<String> {
+    let mut index = 0usize;
+    while let Some(word) = args.get(index) {
+        let text = word.text.as_str();
+        if text == "--" {
+            return args.get(index + 1).map(|word| word.text.clone());
+        }
+        if text.starts_with('-') && text.len() > 1 {
+            // `-F,` / `-v k=v` 自带取值；`-f file` 表示程序来自文件。
+            if text.starts_with("-f") || text == "--file" {
+                return None;
+            }
+            if matches!(text, "-F" | "-v" | "--field-separator" | "--assign") {
+                index += 2;
+                continue;
+            }
+            index += 1;
+            continue;
+        }
+        return Some(text.to_string());
+    }
+    None
+}
+
+/// 内联代码里的候选路径：词边界上的 `/…`、`~/…`、`../…`。
+///
+/// `/` 后面紧跟 `/` 或 `*` 时当注释或整除跳过；单独的 `/` 不报（与短选项
+/// 那条口径一致，字段分隔符太常见）。候选取到分隔符为止——引号、空白、
+/// `;,()[]{}<>|&=+:` 都算边界。
+fn path_candidates(code: &str) -> Vec<String> {
+    const STOP: &[char] = &[
+        '"', '\'', '`', ' ', '\t', '\r', '\n', ';', ',', '(', ')', '[', ']', '{', '}', '<', '>',
+        '|', '&', '=', '+', ':', '*',
+    ];
+    let chars: Vec<char> = code.chars().collect();
+    let mut out = Vec::new();
+    let mut index = 0usize;
+    while index < chars.len() {
+        let ch = chars[index];
+        let at_boundary = index == 0
+            || !chars[index - 1].is_alphanumeric() && !matches!(chars[index - 1], '_' | '.' | '/');
+        let starts = match ch {
+            '/' => at_boundary,
+            '~' => at_boundary,
+            '.' => at_boundary && chars.get(index + 1) == Some(&'.'),
+            _ => false,
+        };
+        if !starts {
+            index += 1;
+            continue;
+        }
+        if ch == '/' && matches!(chars.get(index + 1), Some('/') | Some('*')) {
+            index += 1;
+            continue;
+        }
+        let mut end = index;
+        while end < chars.len() && !STOP.contains(&chars[end]) {
+            end += 1;
+        }
+        let candidate: String = chars[index..end].iter().collect();
+        if candidate != "/" && !candidate.is_empty() {
+            out.push(candidate);
+        }
+        index = end.max(index + 1);
+    }
+    out
 }
 
 /// 管道上一侧 `echo` / `printf` 的字面文本。
@@ -1481,5 +1637,52 @@ mod tests {
                 .token
                 .contains("/etc/passwd")
         );
+    }
+
+    #[test]
+    fn inline_interpreter_code_is_checked_for_literal_paths() {
+        let (_dir, root) = root();
+        // 内联代码里的绝对路径：程序写在参数里，静态可见，必须拦。
+        for command in [
+            r#"python3 -c 'open("/etc/passwd").read()'"#,
+            r#"python3 -c "import os; os.system('cat /etc/passwd')""#,
+            r#"python3 -uc 'print(open("/etc/passwd").read())'"#,
+            r#"python3 -c 'open("../outside.txt").read()'"#,
+            r#"perl -e 'print open("/etc/passwd")'"#,
+            r#"ruby -e 'puts File.read("/etc/passwd")'"#,
+            r#"node -e 'require("fs").readFileSync("/etc/passwd")'"#,
+            r#"node --eval 'require("fs").readFileSync("/etc/passwd")'"#,
+            r#"php -r 'echo file_get_contents("/etc/passwd");'"#,
+            r#"lua -e 'print(io.open("/etc/passwd"))'"#,
+            r#"awk 'BEGIN{system("cat /etc/passwd")}'"#,
+        ] {
+            if let Err(error) = check_command_paths(&root, command) {
+                println!("DENIED as expected: {command} -> {}", error.reason);
+            } else {
+                panic!("内联代码里的绝对路径应被拒绝: {command}");
+            }
+        }
+    }
+
+    #[test]
+    fn inline_interpreter_code_false_positives_are_allowed() {
+        let (_dir, root) = root();
+        for command in [
+            r#"python3 -c "print(7//2)""#,
+            r#"python3 -c "import sys; print(sys.version)""#,
+            r#"python3 -c "print(open('notes.txt').read())""#,
+            r#"python3 -m pytest -q"#,
+            r#"python3 script.py"#,
+            r#"node -e 'console.log("a/b")'"#,
+            r#"node -e 'console.log(process.cwd())'"#,
+            r#"awk -F/ '{print $1}'"#,
+            r#"awk -f prog.awk data.txt"#,
+            r#"perl -e 'print "hello\n"'"#,
+            r#"php -r 'echo 1+1;'"#,
+        ] {
+            if let Err(error) = check_command_paths(&root, command) {
+                panic!("正常命令被误拒: {command} -> {error}");
+            }
+        }
     }
 }

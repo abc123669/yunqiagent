@@ -624,6 +624,9 @@ mod boundary_tests {
             // 透明包装命令不改变真正执行的是谁。
             "env bash -c 'cat /etc/passwd'",
             "nohup bash -c 'cat ../outside.txt'",
+            // 非 shell 解释器的内联代码同样是静态可见的命令文本。
+            r#"python3 -c 'open("/etc/passwd").read()'"#,
+            r#"python3 -c 'open("../outside.txt").read()'"#,
         ] {
             let denied = tool
                 .execute(json!({ "command": command }))
@@ -663,6 +666,18 @@ mod boundary_tests {
         assert_eq!(
             std::fs::read_to_string(root.join("piped.txt")).unwrap(),
             "piped\n"
+        );
+        // 内联代码只碰工作区内的相对路径时照常执行。
+        let out = tool
+            .execute(json!({
+                "command": r#"python3 -c 'open("inline.txt","w").write("py")'"#
+            }))
+            .await
+            .unwrap();
+        assert!(out.is_empty() || !out.contains("error"), "{out}");
+        assert_eq!(
+            std::fs::read_to_string(root.join("inline.txt")).unwrap(),
+            "py"
         );
     }
 
