@@ -46,6 +46,11 @@
 //!   里的脚本参数原来只是一个普通词，被当成工作区内的相对路径就放过去了。
 //!   `xargs` 从 stdin 拼进来的**数据**仍然静态看不见（`cat list | xargs cat`），
 //!   但命令行里写死的部分照常检查。
+//! * 选项取值本身就是命令的也检查：`tar --to-command` / `--use-compress-program`
+//!   / `-I` / `--checkpoint-action=exec=…`、`git --upload-pack` / `--receive-pack`
+//!   / `--exec`、`sort --compress-program`、`rsync -e` / `--rsh` / `--rsync-path`、
+//!   `script -c`、`flock -c`、`ssh -o ProxyCommand=…` / `LocalCommand=…`。
+//!   这些程序不执行自己的命令名，取值就是它要跑的那条命令。
 //!
 //! 关闭边界（交互操作员默认）时这个模块不参与，行为与从前一致。
 
@@ -223,6 +228,7 @@ fn check_one_segment(
     check_stdin_script(root, segment, piped_from, depth)?;
     check_inline_code(root, segment)?;
     check_argument_commands(root, segment, depth)?;
+    check_option_commands(root, segment, depth)?;
     Ok(())
 }
 
@@ -877,12 +883,22 @@ fn check_command_value(
 ) -> Result<(), ShellPathEscape> {
     // `git -c alias.x='!…'`：`!` 是 git 的「走 shell」前缀，不是命令的一部分。
     let script = value.strip_prefix('!').unwrap_or(value);
+    check_executed_value(root, name, script, depth)
+}
+
+/// 把一段「会被执行的值」按命令文本再查一遍。
+fn check_executed_value(
+    root: &Path,
+    label: &str,
+    script: &str,
+    depth: usize,
+) -> Result<(), ShellPathEscape> {
     if script.trim().is_empty() {
         return Ok(());
     }
     if depth >= MAX_SCRIPT_DEPTH {
         return Err(ShellPathEscape {
-            token: name.to_string(),
+            token: label.to_string(),
             reason: format!("命令值嵌套超过 {MAX_SCRIPT_DEPTH} 层，无法确认内容"),
         });
     }
@@ -913,6 +929,31 @@ fn command_valued_git_config(key: &str) -> bool {
         || key.ends_with(".driver")
         || key.ends_with(".helper")
 }
+
+/// 取值是「一段会被执行的命令」的选项：(程序, 选项名)。
+///
+/// 这些程序不执行自己的命令名，而是把选项的取值当命令跑：`tar
+/// --to-command='cat /etc/passwd'` 会对每个成员执行它，`git clone
+/// --upload-pack=…` 会拿它当服务端程序。取值原来只是一个普通词，被按相对路径
+/// 解析成工作区里的一个文件名就放行了。
+const COMMAND_VALUED_OPTIONS: &[(&str, &[&str])] = &[
+    (
+        "tar",
+        &[
+            "--to-command",
+            "--use-compress-program",
+            "-I",
+            "--checkpoint-action",
+        ],
+    ),
+    ("git", &["--upload-pack", "--receive-pack", "--exec"]),
+    ("sort", &["--compress-program"]),
+    ("rsync", &["-e", "--rsh", "--rsync-path"]),
+    ("script", &["-c", "--command"]),
+    ("flock", &["-c", "--command"]),
+    // 只有 `ProxyCommand=` / `LocalCommand=` 的取值会被 ssh 拿去跑。
+    ("ssh", &["-o"]),
+];
 
 /// 检查 `git -c KEY=VALUE` 里会被执行的配置值（`git -c core.pager='…' log`）。
 ///
@@ -962,6 +1003,99 @@ fn check_git_config_values(
         }
     }
     Ok(())
+}
+
+/// 选项取值就是命令（`tar --to-command=…`、`git --upload-pack=…`）。
+///
+/// 这些取值静态可见，按同一套规则当命令文本检查；`ssh -o` 只认
+/// `ProxyCommand=` / `LocalCommand=`，`tar --checkpoint-action` 只认 `exec=`。
+fn check_option_commands(
+    root: &Path,
+    segment: &[&Word],
+    depth: usize,
+) -> Result<(), ShellPathEscape> {
+    let Some(command) = invocation(segment) else {
+        return Ok(());
+    };
+    let program = command.name.as_str();
+    let Some((_, options)) = COMMAND_VALUED_OPTIONS
+        .iter()
+        .find(|(name, _)| *name == program)
+    else {
+        return Ok(());
+    };
+    let args = command.args.as_slice();
+    let mut index = 0usize;
+    while let Some(word) = args.get(index) {
+        let text = word.text.as_str();
+        if text == "--" {
+            break;
+        }
+        let mut matched: Option<&str> = None;
+        let mut value: Option<&str> = None;
+        let mut consumed = 1usize;
+        for option in options.iter().copied() {
+            if text == option {
+                matched = Some(option);
+                value = args.get(index + 1).map(|next| next.text.as_str());
+                if value.is_some() {
+                    consumed = 2;
+                }
+                break;
+            }
+            if option.len() > 2 {
+                // 长选项只认 `--opt=value`。
+                if let Some(rest) = text
+                    .strip_prefix(option)
+                    .and_then(|rest| rest.strip_prefix('='))
+                {
+                    matched = Some(option);
+                    value = Some(rest);
+                    break;
+                }
+            } else if let Some(rest) = text.strip_prefix(option) {
+                // 短选项可以贴写：`rsync -essh …`、`tar -Izstd …`。
+                if !rest.is_empty() && !rest.starts_with('-') {
+                    matched = Some(option);
+                    value = Some(rest);
+                    break;
+                }
+            }
+        }
+        let (Some(option), Some(value)) = (matched, value) else {
+            index += consumed;
+            continue;
+        };
+        let script = match (program, option) {
+            // `ssh -o ProxyCommand='…'`：只有这两项是命令。
+            ("ssh", "-o") => match ssh_command_option(value) {
+                Some(script) => script,
+                None => {
+                    index += consumed;
+                    continue;
+                }
+            },
+            // `tar --checkpoint-action=exec='…'`。
+            ("tar", "--checkpoint-action") => match value.strip_prefix("exec=") {
+                Some(script) => script,
+                None => {
+                    index += consumed;
+                    continue;
+                }
+            },
+            _ => value,
+        };
+        check_executed_value(root, &format!("{program} {option}"), script, depth)?;
+        index += consumed;
+    }
+    Ok(())
+}
+
+/// `ssh -o` 的取值里会被 ssh 拿去执行的那两项。
+fn ssh_command_option(value: &str) -> Option<&str> {
+    let (key, script) = value.split_once('=')?;
+    let key = key.trim().to_ascii_lowercase();
+    matches!(key.as_str(), "proxycommand" | "localcommand").then_some(script)
 }
 
 fn check_word(root: &Path, word: &Word, depth: usize) -> Result<(), ShellPathEscape> {
@@ -2090,6 +2224,61 @@ mod tests {
             "xargs echo",
             "xargs -n1 echo",
             "echo notes.txt | xargs cat",
+        ] {
+            if let Err(error) = check_command_paths(&root, command) {
+                panic!("正常命令被误拒: {command} -> {error}");
+            }
+        }
+    }
+    /// 取值就是命令的选项（`tar --to-command`、`git --upload-pack`）也按命令文本检查。
+    #[test]
+    fn command_valued_options_are_checked() {
+        let (_dir, root) = root();
+        for command in [
+            "tar --to-command='cat /etc/passwd' -xf pack.tar",
+            "tar --to-command 'sh -c \"cat /etc/passwd\"' -xf pack.tar",
+            "tar -I 'cat /etc/passwd' -cf out.tar .",
+            "tar --use-compress-program='bash -c \"cat /etc/passwd\"' -cf out.tar .",
+            "tar --checkpoint-action='exec=cat /etc/passwd' -cf out.tar .",
+            "git clone --upload-pack='bash -c \"cat /etc/passwd\"' https://example.com/r.git",
+            "git push --receive-pack='sh -c \"cat /etc/passwd\"' origin main",
+            "git rebase --exec='cat /etc/passwd' HEAD~1",
+            "sort --compress-program='cat /etc/passwd' notes.txt",
+            "rsync -e 'bash -c \"cat /etc/passwd\"' a b",
+            "rsync -e'cat /etc/passwd' a b",
+            "rsync --rsh='cat /etc/passwd' a b",
+            "rsync --rsync-path='cat /etc/passwd' a b",
+            "script -c 'cat /etc/passwd' out.log",
+            "flock lock -c 'cat /etc/passwd'",
+            "ssh -o 'ProxyCommand=cat /etc/passwd' host",
+            "ssh -oProxyCommand='sh -c \"cat /etc/passwd\"' host",
+            "ssh -o 'LocalCommand=cat /etc/passwd' host",
+            "env flock lock -c 'cat /etc/passwd'",
+        ] {
+            if let Err(error) = check_command_paths(&root, command) {
+                println!("DENIED as expected: {command} -> {}", error.reason);
+            } else {
+                panic!("选项值里的命令应被检查: {command}");
+            }
+        }
+        // 取值只碰工作区内、或者本来就是普通参数：照常放行。
+        for command in [
+            "tar --to-command='cat notes.txt' -xf pack.tar",
+            "tar --to-command 'echo {}' -xf pack.tar",
+            "tar -I gzip -cf out.tar .",
+            "tar -Izstd -cf out.tar .",
+            "tar --checkpoint-action=echo=checkpointing -cf out.tar .",
+            "git clone --upload-pack=git-upload-pack https://example.com/r.git",
+            "git rebase --exec 'cargo test -p yq-core' HEAD~1",
+            "sort --compress-program=zstd notes.txt",
+            "rsync -e ssh -a src/ dst/",
+            "rsync -essh -a src/ dst/",
+            "rsync --rsh='ssh -p 2222' a b",
+            "script -c 'cargo test' out.log",
+            "flock lock -c 'cargo build'",
+            "ssh -o StrictHostKeyChecking=no host",
+            "ssh -o 'ProxyCommand=nc %h %p' host",
+            "ssh host",
         ] {
             if let Err(error) = check_command_paths(&root, command) {
                 panic!("正常命令被误拒: {command} -> {error}");
