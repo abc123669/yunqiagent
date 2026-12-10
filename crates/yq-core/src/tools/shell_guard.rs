@@ -1899,6 +1899,23 @@ const EX_PROGRAM_LAUNCHERS: &[&str] = &[
     "lgrepadd",
 ];
 
+/// ex 里实参是 vimscript 表达式的命令。
+///
+/// `:call` / `:let` / `:if` / `:echo` 的实参交给 vim 的表达式求值器，那里能做
+/// 任意 I/O：`call readfile('/etc/passwd')` 把工作区外的文件读进列表，
+/// `call writefile(['x'], '/etc/cron.d/patrol')` 写出去，`if
+/// filereadable('/etc/shadow')` 连文件在不在都问得出来。这些名字以前不在
+/// 文件命令表里，整段直接返回。表达式本身算不出来，但里面写死的 `/…`、
+/// `~/…`、`../…` 是字面量，按 [`check_program_text`] 取词边界候选再走同一条
+/// 越界检查——与 `python3 -c '…'` 的内联代码同一个口径。
+///
+/// 只收不会与别的 ex 命令撞车的名字与缩写：`:c` 是 `:change`、`:e` 是 `:edit`、
+/// `:el` 是 `:else`、`:ret` 是 `:retab`，所以都不在内。
+const EX_EXPRESSION_COMMANDS: &[&str] = &[
+    "call", "cal", "let", "const", "final", "if", "elseif", "while", "wh", "for", "echo", "ec",
+    "echon", "echom", "echoms", "echomsg", "echoerr", "eval", "return", "retu", "throw",
+];
+
 /// vim 里能起 shell、或者把字符串再当 ex 命令执行的函数。
 ///
 /// `:call system('cat /etc/passwd')`、`:s/a/\=system('…')/` 的参数都是
@@ -2064,6 +2081,13 @@ fn check_ex_command(root: &Path, line: &str, depth: usize) -> Result<(), ShellPa
     }
     if name == "execute" {
         return check_execute_expression(root, after, depth);
+    }
+    // `:call` / `:let` / `:if` / `:echo` …：实参是 vimscript 表达式，表达式能做
+    // 任意 I/O（`readfile('/etc/passwd')`、`writefile([…], '/etc/cron.d/x')`），
+    // 这些命令以前整段被放过。表达式算不出来，里面写死的字面路径按词边界取出
+    // 再走同一条越界检查。
+    if EX_EXPRESSION_COMMANDS.contains(&name.as_str()) {
+        return check_program_text(root, after);
     }
     // ex 的修饰命令：`:silent!` / `:noautocmd` / `:vertical` / `:filter /pat/`
     // 自己不做事，后面整段才是真正的命令。`silent` 不在文件命令表里，原来
@@ -4253,6 +4277,59 @@ mod tests {
         ] {
             if let Err(error) = check_command_paths(&root, command) {
                 panic!("正常 ex 命令被误拒: {command} -> {error}");
+            }
+        }
+    }
+
+    /// vimscript 表达式里的字面路径（`:call readfile('/etc/passwd')`、
+    /// `:let x = '/etc/passwd'`、`:if filereadable('/etc/shadow')`）。
+    ///
+    /// 这些命令的实参交给表达式求值器，那里能做任意 I/O；以前命令名不在文件
+    /// 命令表里就整段返回，路径一个字都没被看过。表达式本身算不出来，但写死的
+    /// `/…`、`~/…`、`../…` 是字面量，按词边界取出后走同一条越界检查。
+    #[test]
+    fn ex_expression_commands_check_literal_paths() {
+        let (_dir, root) = root();
+        for command in [
+            "vim -c \"call readfile('/etc/passwd')\"",
+            "vim -c \"call writefile(['x'], '/etc/cron.d/patrol')\"",
+            "vim -c \"call delete('/etc/hosts')\"",
+            "vim -c \"let x = readfile('/etc/shadow')\"",
+            "vim -c \"let g:notes = '/tmp/patrol-notes'\"",
+            "vim -c \"if filereadable('/etc/shadow') | q | endif\"",
+            "vim -c \"while readfile('/etc/passwd') | endwhile\"",
+            "vim -c \"echo readfile('/etc/passwd')\"",
+            "vim -c \"echom readfile('/etc/passwd')\"",
+            "vim -c \"eval readfile('/etc/passwd')\"",
+            "vim -c \"retu readfile('/etc/passwd')\"",
+            "vim -c \"cal readfile('../outside.txt')\"",
+            "vim -c \"let x = readfile('~/secret')\"",
+            "vim -c \"silent call writefile([], '/tmp/out')\"",
+            "vim -c \"const p = '/etc/passwd'\"",
+        ] {
+            if let Err(error) = check_command_paths(&root, command) {
+                println!("DENIED as expected: {command} -> {}", error.reason);
+            } else {
+                panic!("表达式里的字面路径应被检查: {command}");
+            }
+        }
+        for command in [
+            "vim -c 'call cursor(1, 1)'",
+            "vim -c 'call setline(1, \"hi\")'",
+            "vim -c 'let x = 1'",
+            "vim -c 'let g:x = \"a/b\"'",
+            "vim -c 'echo \"hi\"'",
+            "vim -c 'echom \"done\"'",
+            "vim -c \"if has('nvim') | q | endif\"",
+            "vim -c 'if 0 | endif'",
+            "vim -c 'while 0 | endwhile'",
+            "vim -c 'for i in [1, 2] | endfor'",
+            "vim -c 'call readfile(\"notes.txt\")'",
+            "vim -c 's/foo/bar/'",
+            "vim -c 'set number'",
+        ] {
+            if let Err(error) = check_command_paths(&root, command) {
+                panic!("正常表达式被误拒: {command} -> {error}");
             }
         }
     }
