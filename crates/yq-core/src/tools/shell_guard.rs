@@ -51,6 +51,8 @@
 //!   / `--exec`、`sort --compress-program`、`rsync -e` / `--rsh` / `--rsync-path`、
 //!   `script -c`、`flock -c`、`ssh -o ProxyCommand=…` / `LocalCommand=…`。
 //!   这些程序不执行自己的命令名，取值就是它要跑的那条命令。
+//! * 位置参数就是命令的也检查：`flock <file> cmd`、`watch '…'`（拼成一条字符串
+//!   交给 `sh -c`）、`strace` / `ltrace` / `valgrind` 后面那条命令。
 //!
 //! 关闭边界（交互操作员默认）时这个模块不参与，行为与从前一致。
 
@@ -229,6 +231,7 @@ fn check_one_segment(
     check_inline_code(root, segment)?;
     check_argument_commands(root, segment, depth)?;
     check_option_commands(root, segment, depth)?;
+    check_positional_commands(root, segment, depth)?;
     Ok(())
 }
 
@@ -955,6 +958,67 @@ const COMMAND_VALUED_OPTIONS: &[(&str, &[&str])] = &[
     ("ssh", &["-o"]),
 ];
 
+/// 「位置参数就是命令」的工具：它们不执行自己的命令名，而是跑后面那条命令。
+///
+/// `flock lock sh -c 'cat /etc/passwd'`、`strace sh -c '…'`、`watch '…'` 里真正
+/// 被执行的是参数，脚本参数在逐词检查中只是一个普通词，被解析成工作区内的相对
+/// 路径就放过去了。`watch` 把剩余参数拼成一条字符串交给 `sh -c`，其余工具是
+/// argv 直接执行。
+struct PositionalCommandTool {
+    /// `hub_executors` 之外的工具名，按 basename 比对。
+    name: &'static str,
+    /// 这些选项还带走一个词，命令之前要先跳过。
+    value_options: &'static [&'static str],
+    /// 命令前的位置参数个数（`flock <file> cmd` 是 1）。
+    leading_positionals: usize,
+    /// 剩余参数拼成一条字符串交给 shell（`watch`），而不是 argv 直接执行。
+    shell_joined: bool,
+}
+
+static POSITIONAL_COMMAND_TOOLS: &[PositionalCommandTool] = &[
+    PositionalCommandTool {
+        name: "flock",
+        value_options: &[
+            "-w",
+            "-E",
+            "--timeout",
+            "--conflict-exit-code",
+            "-c",
+            "--command",
+        ],
+        leading_positionals: 1,
+        shell_joined: false,
+    },
+    PositionalCommandTool {
+        name: "watch",
+        value_options: &["-n", "--interval", "-q", "--equexit"],
+        leading_positionals: 0,
+        shell_joined: true,
+    },
+    PositionalCommandTool {
+        name: "strace",
+        value_options: &[
+            "-o", "-e", "-p", "-s", "-u", "-E", "-a", "-b", "-I", "-P", "-S", "-X", "-O", "-A",
+        ],
+        leading_positionals: 0,
+        shell_joined: false,
+    },
+    PositionalCommandTool {
+        name: "ltrace",
+        value_options: &[
+            "-o", "-e", "-p", "-s", "-u", "-a", "-l", "-x", "-F", "-n", "-A", "-L", "-D",
+        ],
+        leading_positionals: 0,
+        shell_joined: false,
+    },
+    PositionalCommandTool {
+        name: "valgrind",
+        value_options: &[],
+        leading_positionals: 0,
+        shell_joined: false,
+    },
+];
+
 /// 检查 `git -c KEY=VALUE` 里会被执行的配置值（`git -c core.pager='…' log`）。
 ///
 /// 只认当前这条 `git` 命令自己的 `-c` / `--config`：写进仓库配置的下一次才会
@@ -1096,6 +1160,57 @@ fn ssh_command_option(value: &str) -> Option<&str> {
     let (key, script) = value.split_once('=')?;
     let key = key.trim().to_ascii_lowercase();
     matches!(key.as_str(), "proxycommand" | "localcommand").then_some(script)
+}
+
+/// 位置参数就是命令（`flock` / `watch` / `strace` / `ltrace` / `valgrind`）。
+///
+/// 取到真正的命令之后走同一套检查（换身份、逐词路径、`-c` 脚本递归、stdin
+/// 一侧），深度 +1 与脚本递归共用 [`MAX_SCRIPT_DEPTH`]。
+fn check_positional_commands(
+    root: &Path,
+    segment: &[&Word],
+    depth: usize,
+) -> Result<(), ShellPathEscape> {
+    let Some(command) = invocation(segment) else {
+        return Ok(());
+    };
+    let Some(tool) = POSITIONAL_COMMAND_TOOLS
+        .iter()
+        .find(|tool| tool.name == command.name.as_str())
+    else {
+        return Ok(());
+    };
+    let args = command.args.as_slice();
+    let mut index = skip_leading_options(args, tool.value_options);
+    let mut skipped = 0usize;
+    while skipped < tool.leading_positionals && index < args.len() {
+        let text = args[index].text.as_str();
+        if matches!(text, "-c" | "--command") {
+            // `flock <file> -c '…'`：这个取值由 [`check_option_commands`] 负责。
+            return Ok(());
+        }
+        index += 1;
+        skipped += 1;
+    }
+    let Some(rest) = args.get(index..).filter(|rest| !rest.is_empty()) else {
+        return Ok(());
+    };
+    if depth >= MAX_SCRIPT_DEPTH {
+        return Err(ShellPathEscape {
+            token: command.word.text.clone(),
+            reason: format!("命令嵌套超过 {MAX_SCRIPT_DEPTH} 层，无法确认内容"),
+        });
+    }
+    if tool.shell_joined {
+        // `watch 'cat /etc/passwd'`：watch 把剩余参数拼成一条字符串交给 sh。
+        let script = rest
+            .iter()
+            .map(|word| word.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        return check_executed_value(root, tool.name, &script, depth);
+    }
+    check_one_segment(root, rest, depth + 1, None)
 }
 
 fn check_word(root: &Path, word: &Word, depth: usize) -> Result<(), ShellPathEscape> {
@@ -2279,6 +2394,47 @@ mod tests {
             "ssh -o StrictHostKeyChecking=no host",
             "ssh -o 'ProxyCommand=nc %h %p' host",
             "ssh host",
+        ] {
+            if let Err(error) = check_command_paths(&root, command) {
+                panic!("正常命令被误拒: {command} -> {error}");
+            }
+        }
+    }
+    /// 位置参数就是命令的工具（`flock` / `watch` / `strace` / `ltrace` / `valgrind`）。
+    #[test]
+    fn positional_command_tools_are_checked() {
+        let (_dir, root) = root();
+        for command in [
+            "flock lock sh -c 'cat /etc/passwd'",
+            "flock -w 5 lock bash -c 'cat /etc/passwd'",
+            "flock -E 1 lock dash -c 'cat /etc/passwd'",
+            "watch 'cat /etc/passwd'",
+            "watch -n 1 sh -c 'cat /etc/passwd'",
+            "watch bash -c 'cat /etc/passwd'",
+            "strace sh -c 'cat /etc/passwd'",
+            "strace -f -o trace.log bash -c 'cat /etc/passwd'",
+            "ltrace sh -c 'cat /etc/passwd'",
+            "valgrind sh -c 'cat /etc/passwd'",
+            "valgrind --leak-check=full bash -c 'cat /etc/passwd'",
+        ] {
+            if let Err(error) = check_command_paths(&root, command) {
+                println!("DENIED as expected: {command} -> {}", error.reason);
+            } else {
+                panic!("位置参数里的命令应被检查: {command}");
+            }
+        }
+        // 位置参数里的命令只碰工作区内、或者本来就只是数据：照常放行。
+        for command in [
+            "flock lock cargo build",
+            "flock -w 5 lock cargo test --workspace",
+            "flock lock -c 'cargo build'",
+            "watch -n 1 'cargo test'",
+            "watch df -h",
+            "strace -f cargo test",
+            "strace -o trace.log ls -la",
+            "strace -e trace=openat cat notes.txt",
+            "ltrace ./target/debug/yq",
+            "valgrind --leak-check=full ./target/debug/yq",
         ] {
             if let Err(error) = check_command_paths(&root, command) {
                 panic!("正常命令被误拒: {command} -> {error}");

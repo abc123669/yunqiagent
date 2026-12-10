@@ -639,6 +639,13 @@ mod boundary_tests {
             // 参数里再起的命令（find -exec / xargs）不改变脚本参数的语义。
             "find . -exec sh -c 'cat /etc/passwd' \\;",
             "echo notes.txt | xargs sh -c 'cat ../outside.txt'",
+            // 选项取值就是命令（tar --to-command / git --upload-pack）。
+            "tar --to-command='cat /etc/passwd' -xf pack.tar",
+            "git clone --upload-pack='bash -c \"cat ../outside.txt\"' https://example.com/r.git",
+            // 位置参数就是命令（watch / strace / flock）。
+            "watch 'cat /etc/passwd'",
+            "strace sh -c 'cat ../outside.txt'",
+            "flock lock bash -c 'cat /etc/passwd'",
             // 选项取值就是命令（tar / git / ssh）也不改变脚本参数的语义。
             "tar --to-command='cat /etc/passwd' -xf pack.tar",
             "git clone --upload-pack='bash -c \"cat ../outside.txt\"' https://example.com/r.git",
@@ -710,6 +717,16 @@ mod boundary_tests {
             .await
             .unwrap();
         assert!(out.contains("found"), "{out}");
+        // 位置参数就是命令、但只碰工作区内的路径：照常执行。
+        let out = tool
+            .execute(json!({"command": "flock lock sh -c 'echo flocked > flock.txt'"}))
+            .await
+            .unwrap();
+        assert!(out.is_empty() || !out.contains("error"), "{out}");
+        assert_eq!(
+            std::fs::read_to_string(root.join("flock.txt")).unwrap(),
+            "flocked\n"
+        );
         // 选项取值只碰工作区内的路径：照常执行。
         let out = tool
             .execute(json!({
