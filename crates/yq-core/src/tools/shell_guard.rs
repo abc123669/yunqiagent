@@ -226,11 +226,11 @@ fn check_one_segment(
     piped_from: Option<&[&Word]>,
 ) -> Result<(), ShellPathEscape> {
     check_segment(segment)?;
-    let sed_scripts = sed_script_word_indices(segment);
+    let program_words = program_word_indices(segment);
     for (index, word) in segment.iter().enumerate() {
-        if sed_scripts.contains(&index) {
-            // sed 的脚本是程序，不是路径；里面的命令与文件由
-            // [`check_sed_scripts`] 单独看。
+        if program_words.contains(&index) {
+            // sed 的脚本、编辑器 / 翻页器的命令都是程序，不是路径；里面的
+            // 命令由 [`check_sed_scripts`] 与 [`check_interactive_commands`] 看。
             continue;
         }
         check_word(root, word, depth)?;
@@ -245,6 +245,7 @@ fn check_one_segment(
     check_env_split_string(root, segment, depth)?;
     check_git_subcommands(root, segment, depth)?;
     check_sed_scripts(root, segment, depth)?;
+    check_interactive_commands(root, segment, depth)?;
     Ok(())
 }
 
@@ -1373,6 +1374,16 @@ fn check_sed_scripts(root: &Path, segment: &[&Word], depth: usize) -> Result<(),
     Ok(())
 }
 
+/// 这段命令里「是程序不是路径」的词：sed 脚本，以及编辑器 / 翻页器的命令。
+///
+/// 这些词走通用逐词路径检查会误伤：`sed -n '/error/p'`、`less '+/error'`
+/// 里的 `/…` 看着像工作区外的绝对路径。它们由各自的检查函数负责。
+fn program_word_indices(segment: &[&Word]) -> Vec<usize> {
+    let mut indices = sed_script_word_indices(segment);
+    indices.extend(interactive_command_word_indices(segment));
+    indices
+}
+
 /// sed 脚本在 `segment` 里的下标。
 ///
 /// 通用逐词检查会把脚本整段当成一个路径：`sed -n '/error/p' file` 里的
@@ -1688,6 +1699,120 @@ fn sed_skip_delimited(chars: &[char], index: usize) -> Option<usize> {
         }
     }
     None
+}
+
+/// 编辑器 / 翻页器的 `+cmd`、`-c cmd` 里执行 shell 的转义。
+///
+/// `vim -c '!cat /etc/passwd'`、`less '+!cat /etc/passwd'` 整段是一个词，原来
+/// 只被当成「带空格的一个相对路径」放行；`!` 之后的内容由程序交给 shell。
+const VIM_EX_PROGRAMS: &[&str] = &["vim", "vi", "nvim", "view", "vimdiff", "gvim", "ex"];
+const PAGER_PROGRAMS: &[&str] = &["less", "more", "most"];
+
+fn check_interactive_commands(
+    root: &Path,
+    segment: &[&Word],
+    depth: usize,
+) -> Result<(), ShellPathEscape> {
+    let Some(command) = invocation(segment) else {
+        return Ok(());
+    };
+    let vim = VIM_EX_PROGRAMS.contains(&command.name.as_str());
+    let pager = PAGER_PROGRAMS.contains(&command.name.as_str());
+    if !vim && !pager {
+        return Ok(());
+    }
+    let args = command.args.as_slice();
+    let mut index = 0usize;
+    while let Some(word) = args.get(index) {
+        let text = word.text.as_str();
+        if vim && matches!(text, "-c" | "--cmd") {
+            if let Some(next) = args.get(index + 1) {
+                check_shell_escape(root, &next.text, false, depth)?;
+            }
+            index += 2;
+            continue;
+        }
+        if let Some(rest) = text.strip_prefix('+') {
+            check_shell_escape(root, rest, pager, depth)?;
+        }
+        index += 1;
+    }
+    Ok(())
+}
+
+/// 这些词的通用路径检查要跳过（见 [`program_word_indices`]）。
+fn interactive_command_word_indices(segment: &[&Word]) -> Vec<usize> {
+    let Some(command) = invocation(segment) else {
+        return Vec::new();
+    };
+    let vim = VIM_EX_PROGRAMS.contains(&command.name.as_str());
+    let pager = PAGER_PROGRAMS.contains(&command.name.as_str());
+    if !vim && !pager {
+        return Vec::new();
+    }
+    let Some(base) = segment
+        .iter()
+        .position(|word| std::ptr::eq(*word, command.word))
+    else {
+        return Vec::new();
+    };
+    let args = command.args.as_slice();
+    let mut indices = Vec::new();
+    let mut index = 0usize;
+    while let Some(word) = args.get(index) {
+        let text = word.text.as_str();
+        if vim && matches!(text, "-c" | "--cmd") {
+            if args.get(index + 1).is_some() {
+                indices.push(base + 1 + index + 1);
+            }
+            index += 2;
+            continue;
+        }
+        if text.starts_with('+') {
+            indices.push(base + 1 + index);
+        }
+        index += 1;
+    }
+    indices
+}
+
+/// `!`（和翻页器的 `|`）之后的内容交给 shell 执行。
+///
+/// 只认命令位置上的转义：开头、`:` 之后、空白或 `|` 之后。`normal!`、
+/// `echo "hi!"` 里的 `!` 是普通字符，不受影响。不带命令的 `!` 会重跑上一条
+/// shell 命令，内容静态看不见，按动态内容拒绝。
+fn check_shell_escape(
+    root: &Path,
+    text: &str,
+    pipes: bool,
+    depth: usize,
+) -> Result<(), ShellPathEscape> {
+    let text = text.trim().trim_start_matches(':').trim_start();
+    let mut at = None;
+    for (offset, ch) in text.char_indices() {
+        if ch != '!' && !(pipes && ch == '|') {
+            continue;
+        }
+        let after_boundary = text[..offset]
+            .chars()
+            .next_back()
+            .is_none_or(|previous| previous.is_whitespace() || previous == ':' || previous == '|');
+        if after_boundary {
+            at = Some(offset);
+            break;
+        }
+    }
+    let Some(at) = at else {
+        return Ok(());
+    };
+    let script = text[at + 1..].trim();
+    if script.is_empty() {
+        return Err(ShellPathEscape {
+            token: text.to_string(),
+            reason: "`!` 会重跑上一条 shell 命令，内容静态看不见".into(),
+        });
+    }
+    check_executed_value(root, "shell escape", script, depth)
 }
 
 /// 位置参数就是命令（`flock` / `watch` / `strace` / `ltrace` / `valgrind`）。
@@ -3078,6 +3203,50 @@ mod tests {
             "sed -n 'r notes.txt'",
             "sed -n '2!p' file.txt",
             "sed '1~3d' file.txt",
+        ] {
+            if let Err(error) = check_command_paths(&root, command) {
+                panic!("正常命令被误拒: {command} -> {error}");
+            }
+        }
+    }
+
+    /// 编辑器 / 翻页器的 `!` 转义（`vim -c '!cmd'`、`less '+!cmd'`）。
+    ///
+    /// 这些命令整段是一个词，`!` 之后的内容由程序交给 shell；原来只被当成
+    /// 「带空格的一个相对路径」放行。`+` 命令也不再走通用路径检查，
+    /// `less '+/error' log.txt` 这类常见写法不再被误当成绝对路径。
+    #[test]
+    fn interactive_shell_escapes_are_checked() {
+        let (_dir, root) = root();
+        for command in [
+            "vim -c '!cat /etc/passwd'",
+            "vim -c ':!cat /etc/passwd'",
+            "vim --cmd '!cat /etc/passwd'",
+            "vim +'!cat /etc/passwd'",
+            "vim -c 'r !cat /etc/passwd'",
+            "nvim -c '!cat ../outside.txt'",
+            "ex -c '!cat /etc/passwd'",
+            "less '+!cat /etc/passwd' README.md",
+            "less '+|cat /etc/passwd' README.md",
+            "more '+!cat /etc/passwd' README.md",
+            "vim -c '!' notes.txt",
+        ] {
+            if let Err(error) = check_command_paths(&root, command) {
+                println!("DENIED as expected: {command} -> {}", error.reason);
+            } else {
+                panic!("编辑器 / 翻页器里的 shell 转义应被检查: {command}");
+            }
+        }
+        for command in [
+            "vim -c 'set number' notes.txt",
+            "vim -c 'normal! gg' notes.txt",
+            "vim -c 'silent! w' notes.txt",
+            "vim +G README.md",
+            "vim +/error log.txt",
+            "less +F log.txt",
+            "less '+/error' log.txt",
+            "less README.md",
+            "more notes.txt",
         ] {
             if let Err(error) = check_command_paths(&root, command) {
                 panic!("正常命令被误拒: {command} -> {error}");
