@@ -169,7 +169,8 @@ pub fn check_command_paths(root: &Path, command: &str) -> Result<(), ShellPathEs
 
 /// 检查一段命令文本；`depth` 是已经展开的解释器脚本层数。
 fn check_command_text(root: &Path, command: &str, depth: usize) -> Result<(), ShellPathEscape> {
-    let tokens = attach_here_strings(tokenize(command)?);
+    let mut bodies: Vec<ProgramBody> = Vec::new();
+    let tokens = attach_here_strings(tokenize(command, &mut bodies)?);
     // 一条简单命令的词边界：操作符之间。`cd` 的「无参数 / `-`」要看段内结构。
     // 先看段（命令本身是否会换身份 / 离开工作区），再看段里每个词的字面路径，
     // 这样 `sudo cat /etc/passwd` 报的是「换身份」而不是先撞上路径。
@@ -192,7 +193,15 @@ fn check_command_text(root: &Path, command: &str, depth: usize) -> Result<(), Sh
             Token::Word(word) => segment.push(word),
         }
     }
-    check_one_segment(root, &segment, depth, piped_from.as_deref())
+    check_one_segment(root, &segment, depth, piped_from.as_deref())?;
+    // 交给非 shell 解释器的 heredoc 正文本身就是程序：按候选路径扫一遍。
+    for body in &bodies {
+        check_program_text(root, &body.text).map_err(|error| ShellPathEscape {
+            token: error.token,
+            reason: format!("{} 的 heredoc 正文：{}", body.program, error.reason),
+        })?;
+    }
+    Ok(())
 }
 
 /// 把 `<<<` 和它后面那个词合成一个带 `here_string` 标记的词。
@@ -611,6 +620,24 @@ const STDIN_INTERPRETERS: &[&str] = &[
     "python", "python3", "perl", "ruby", "node", "nodejs", "php", "lua",
 ];
 
+/// 这个解释器读到的程序是 **shell 语法**吗。
+///
+/// shell 自己的词法（`;`、`|`、引号、重定向）可以直接当命令文本再切一遍；
+/// python / perl / node 这类语言的语法不是 shell，按 shell 词法切只会把
+/// `open("/etc/passwd")` 整段当成「一个带空格的相对路径」放过去，所以它们
+/// 走 [`check_program_text`] 的候选路径扫描。
+fn executes_shell_syntax(name: &str) -> bool {
+    SCRIPT_SHELLS.contains(&name) || matches!(name, "source" | "eval" | "exec" | "busybox")
+}
+
+/// 检查一段**非 shell 语言**的程序文本里的字面路径。
+fn check_program_text(root: &Path, code: &str) -> Result<(), ShellPathEscape> {
+    for candidate in path_candidates(code) {
+        check_literal(root, &candidate, false)?;
+    }
+    Ok(())
+}
+
 /// 检查解释器从 **stdin** 读到的静态命令文本。
 ///
 /// 两种写法把命令文本藏在「看起来是数据」的词里：
@@ -652,6 +679,7 @@ fn check_stdin_script(
             scripts.push(text);
         }
     }
+    let shell_syntax = executes_shell_syntax(&command.name);
     for script in scripts {
         if depth >= MAX_SCRIPT_DEPTH {
             return Err(ShellPathEscape {
@@ -659,7 +687,13 @@ fn check_stdin_script(
                 reason: format!("解释器脚本嵌套超过 {MAX_SCRIPT_DEPTH} 层，无法确认内容"),
             });
         }
-        check_command_text(root, &script, depth + 1)?;
+        if shell_syntax {
+            check_command_text(root, &script, depth + 1)?;
+        } else {
+            // `echo 'open("/etc/passwd")' | python3`：程序是 Python 语法，
+            // 按 shell 词法切会把整段当成一个相对路径放过去。
+            check_program_text(root, &script)?;
+        }
     }
     Ok(())
 }
@@ -733,10 +767,7 @@ fn check_inline_code(root: &Path, segment: &[&Word]) -> Result<(), ShellPathEsca
     let Some(code) = inline_code(&command.name, &command.args) else {
         return Ok(());
     };
-    for candidate in path_candidates(&code) {
-        check_literal(root, &candidate, false)?;
-    }
-    Ok(())
+    check_program_text(root, &code)
 }
 
 /// 取出解释器内联代码那段文本；不是这类调用就返回 `None`。
@@ -2272,6 +2303,20 @@ fn canonicalize_existing_prefix(path: &Path) -> PathBuf {
 struct LineState {
     segment_start: bool,
     runs_heredoc: bool,
+    /// 这一行命令位置上的**非 shell** 解释器（`python3 <<'EOF'`）。
+    ///
+    /// 正文不是 shell 语法，不能按 shell 词法切，但要按候选路径扫一遍。
+    heredoc_program: Option<String>,
+}
+
+/// heredoc 正文交给**非 shell** 解释器时的收集口。
+///
+/// `python3 <<'EOF'` 的正文是 Python 程序，不是 shell 命令：按 shell 词法切
+/// 会把 `open("/etc/passwd")` 当成一个「带空格的相对路径」放行。这里把正文
+/// 原样带出来，交给 [`check_program_text`] 按候选路径扫描。
+struct ProgramBody {
+    program: String,
+    text: String,
 }
 
 /// 一个等待读取正文的 heredoc 分隔符。
@@ -2285,7 +2330,7 @@ struct Heredoc {
 /// heredoc 正文是数据，不是命令：`cat > s.sh <<'EOF'` 里写 `/usr/bin/env`
 /// 不会被执行（除非后面再 `bash s.sh`，那属于脚本内容，本来就不在检查范围）。
 /// 因此正文按 `<<` / `<<-` 的分隔符整段跳过，只检查真正的命令行。
-fn tokenize(command: &str) -> Result<Vec<Token>, ShellPathEscape> {
+fn tokenize(command: &str, bodies: &mut Vec<ProgramBody>) -> Result<Vec<Token>, ShellPathEscape> {
     let chars: Vec<char> = command.chars().collect();
     let mut tokens = Vec::new();
     let mut word = String::new();
@@ -2299,6 +2344,7 @@ fn tokenize(command: &str) -> Result<Vec<Token>, ShellPathEscape> {
     let mut line = LineState {
         segment_start: true,
         runs_heredoc: false,
+        heredoc_program: None,
     };
     let mut i = 0usize;
     while i < chars.len() {
@@ -2428,14 +2474,27 @@ fn tokenize(command: &str) -> Result<Vec<Token>, ShellPathEscape> {
                 i += 1;
                 if c == '\n' {
                     if !pending.is_empty() {
-                        if line.runs_heredoc {
-                            // 正文是命令文本：不跳过，继续逐词检查。
-                            pending.clear();
-                        } else {
-                            i = skip_heredoc_bodies(&chars, i, &mut pending)?;
+                        match (line.runs_heredoc, line.heredoc_program.as_deref()) {
+                            // 正文是 shell 命令文本：不跳过，继续逐词检查。
+                            (true, None) => pending.clear(),
+                            // 正文是非 shell 语言的程序：这里先带出来，稍后按
+                            // 候选路径扫（shell 词法切不动 `open("/etc/passwd")`）。
+                            (true, Some(program)) => {
+                                let program = program.to_string();
+                                i = collect_program_bodies(
+                                    &chars,
+                                    i,
+                                    &mut pending,
+                                    &program,
+                                    bodies,
+                                )?;
+                            }
+                            // 正文是数据。
+                            (false, _) => i = skip_heredoc_bodies(&chars, i, &mut pending)?,
                         }
                     }
                     line.runs_heredoc = false;
+                    line.heredoc_program = None;
                     line.segment_start = true;
                 }
             }
@@ -2533,6 +2592,10 @@ fn flush_word(
     } else if line.segment_start {
         if is_heredoc_executor(&text) {
             line.runs_heredoc = true;
+            let name = text.rsplit('/').next().unwrap_or(&text);
+            if !executes_shell_syntax(name) {
+                line.heredoc_program.get_or_insert_with(|| name.to_string());
+            }
         }
         line.segment_start = false;
     }
@@ -2579,6 +2642,52 @@ fn skip_heredoc_bodies(
                 return Err(unterminated_heredoc(&heredoc.delim));
             }
         }
+    }
+    Ok(i)
+}
+
+/// 和 [`skip_heredoc_bodies`] 一样读正文，但把正文交给非 shell 解释器的
+/// 部分原样收集起来：那里的路径按语言自己的语法认，不按 shell 词法。
+fn collect_program_bodies(
+    chars: &[char],
+    mut i: usize,
+    pending: &mut Vec<Heredoc>,
+    program: &str,
+    bodies: &mut Vec<ProgramBody>,
+) -> Result<usize, ShellPathEscape> {
+    for heredoc in pending.drain(..) {
+        let mut text = String::new();
+        loop {
+            let line_start = i;
+            let mut line_end = i;
+            while line_end < chars.len() && chars[line_end] != '\n' {
+                line_end += 1;
+            }
+            let line: String = chars[line_start..line_end].iter().collect();
+            let line = line.trim_end_matches('\r');
+            let matched = if heredoc.strip_tabs {
+                line.trim_start_matches('\t') == heredoc.delim
+            } else {
+                line == heredoc.delim
+            };
+            i = if line_end < chars.len() {
+                line_end + 1
+            } else {
+                line_end
+            };
+            if matched {
+                break;
+            }
+            if line_end >= chars.len() {
+                return Err(unterminated_heredoc(&heredoc.delim));
+            }
+            text.push_str(line);
+            text.push('\n');
+        }
+        bodies.push(ProgramBody {
+            program: program.to_string(),
+            text,
+        });
     }
     Ok(i)
 }
@@ -2898,6 +3007,53 @@ mod tests {
         assert!(escape.token.contains("/etc/passwd"), "{escape}");
         let escape = denied(&root, "sh <<'EOF'\ncd /tmp\nEOF");
         assert!(escape.token.contains("/tmp"), "{escape}");
+    }
+
+    /// 非 shell 解释器的 heredoc 正文按语言语法看路径，不按 shell 词法。
+    ///
+    /// `python3 <<'EOF'` 的正文是 Python 程序。早前它和 shell 一样丢进 shell
+    /// 词法里切：`os.system('cat /etc/passwd')` 只是一个「带空格的相对路径」，
+    /// 解析成工作区内的文件名就放行了，边界打开时照样能读外面。
+    #[test]
+    fn interpreter_heredoc_bodies_are_checked_as_programs() {
+        let (_dir, root) = root();
+        for command in [
+            "python3 <<'EOF'\nimport os\nos.system('cat /etc/passwd')\nEOF",
+            "python3 - <<'EOF'\nopen('/etc/passwd').read()\nEOF",
+            "perl <<'EOF'\nprint `cat /etc/passwd`;\nEOF",
+            "node <<'EOF'\nrequire('fs').readFileSync('/etc/shadow')\nEOF",
+            "cat <<'EOF' | python3\nopen('/etc/passwd')\nEOF",
+            "echo 'open(\"/etc/passwd\")' | python3",
+            "python3 <<< 'open(\"/etc/passwd\")'",
+        ] {
+            if let Err(error) = check_command_paths(&root, command) {
+                assert!(
+                    error.token.contains("/etc") || error.token.contains("/shadow"),
+                    "{command} -> {error}"
+                );
+            } else {
+                panic!("非 shell 解释器的程序里的绝对路径应被拒绝: {command}");
+            }
+        }
+    }
+
+    /// 同一条规则不能把数据、注释之外的真代码误伤。
+    #[test]
+    fn interpreter_heredoc_bodies_keep_plain_code_allowed() {
+        let (_dir, root) = root();
+        for command in [
+            "python3 <<'EOF'\nprint(sum(range(3)))\nEOF",
+            "python3 <<'EOF'\nprint(7 // 2)\nEOF",
+            "python3 <<'EOF'\nopen('data/in.txt').read()\nEOF",
+            "node <<'EOF'\nconsole.log('a/b')\nEOF",
+            "cat > notes.txt <<'EOF'\n/usr/bin/env 写在文件里是数据\nEOF",
+            "bash <<'EOF'\necho hi\nEOF",
+            "echo 'print(1)' | python3",
+            "python3 -c 'print(1)'",
+        ] {
+            check_command_paths(&root, command)
+                .unwrap_or_else(|error| panic!("正常写法被误拒: {command} -> {error}"));
+        }
     }
 
     /// 贴在短选项后面的绝对路径同样要检查。
