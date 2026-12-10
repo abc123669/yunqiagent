@@ -1875,6 +1875,49 @@ const EX_FILE_COMMANDS: &[&str] = &[
     "rviminfo",
 ];
 
+/// 会把一段代码交给嵌入式解释器的 ex 命令（`:python` / `:py3` / `:lua` …）。
+///
+/// 这些接口执行的代码不在命令文本里，按动态内容拒绝。名字里的数字会被
+/// 「只取字母」截掉（`:py3` 认成 `py`），所以列表里是命令名本身。
+const EX_EMBEDDED_LANGUAGE_COMMANDS: &[&str] = &[
+    "py", "python", "pyx", "lua", "perl", "ruby", "tcl", "mzscheme",
+];
+
+/// vim 里能起 shell、或者把字符串再当 ex 命令执行的函数。
+///
+/// `:call system('cat /etc/passwd')`、`:s/a/\=system('…')/` 的参数都是
+/// 运行时拼出来的，静态看不见。宁可挡住 `:s/system(/foo/` 这种把函数名
+/// 当普通文本替换的写法，也不放一条算不准的命令过去。
+const EX_SHELL_FUNCTIONS: &[&str] = &[
+    "system(",
+    "systemlist(",
+    "job_start(",
+    "jobstart(",
+    "term_start(",
+    "termstart(",
+    "execute(",
+];
+
+/// ex 行里的表达式陷阱：`\=` 替换表达式与 [`EX_SHELL_FUNCTIONS`] 调用。
+fn check_ex_expression_traps(text: &str) -> Result<(), ShellPathEscape> {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("\\=") {
+        return Err(ShellPathEscape {
+            token: text.to_string(),
+            reason: "替换表达式 `\\=` 会执行 vimscript，内容静态看不见".into(),
+        });
+    }
+    for needle in EX_SHELL_FUNCTIONS {
+        if lower.contains(needle) {
+            return Err(ShellPathEscape {
+                token: text.to_string(),
+                reason: format!("`{needle}` 会在运行时起进程，参数静态看不见"),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// 按 ex 语法看一条命令行（可以用 `|` 串起多条）。
 fn check_ex_commands(root: &Path, line: &str, depth: usize) -> Result<(), ShellPathEscape> {
     for part in line.split('|') {
@@ -1886,14 +1929,19 @@ fn check_ex_commands(root: &Path, line: &str, depth: usize) -> Result<(), ShellP
 /// 一条 ex 命令：剥掉地址 / 范围，认命令名，再按命令看实参。
 ///
 /// 覆盖「实参就是文件路径」的命令、`:execute` 的字面量、`:g/pat/cmd`、
-/// `:windo` / `:bufdo` 这类多缓冲区命令，以及 `:silent!` / `:vertical` /
-/// `:filter /pat/` 这些后面才是真命令的修饰命令。`:normal` 的按键序列、
-/// `@` 寄存器、`:s///e` 的替换结果还看不见，台账里写明。
+/// `:windo` / `:bufdo` 这类多缓冲区命令、`:silent!` / `:vertical` /
+/// `:filter /pat/` 这些后面才是真命令的修饰命令，以及 `:r!cmd` / `:w !cmd`
+/// 这类 shell 过滤命令。嵌入式语言接口（`:python` / `:lua` …）和
+/// `system(` / `job_start(` / `execute(` 调用、`:s///\=` 表达式按动态内容
+/// 拒绝。`:normal` 的按键序列、`@` 寄存器、`:s///e` 的替换结果还看不见，
+/// 台账里写明。
 fn check_ex_command(root: &Path, line: &str, depth: usize) -> Result<(), ShellPathEscape> {
     let text = line.trim().trim_start_matches(':').trim_start();
     if text.is_empty() {
         return Ok(());
     }
+    // 能执行 shell / 再执行一条 ex 命令的 vimscript 调用，静态看不见参数。
+    check_ex_expression_traps(text)?;
     let chars: Vec<char> = text.chars().collect();
     // 地址 / 范围：`%`、`.`、`$`、行号、`'` 标记、`,` / `;` 分隔和 `+` / `-` 偏移。
     let mut index = 0usize;
@@ -1919,11 +1967,50 @@ fn check_ex_command(root: &Path, line: &str, depth: usize) -> Result<(), ShellPa
         .take(name_len)
         .collect::<String>()
         .to_ascii_lowercase();
+    let remainder = &rest[name_len..];
+    let after = remainder.trim_start();
+    // `:r[ead] !{cmd}` / `:w[rite] !{cmd}`：`!` 后面是一条 shell 命令，
+    // 把命令输出读进缓冲区、或把缓冲区写进命令的标准输入，不是路径。
+    // `:read` 没有强制标记，`!` 紧跟命令名（`:r!cmd`）也是这个意思，所以
+    // 只看有没有 `!`；`:write` 那边空白后的 `!` 才算，`:w!file` 仍是强制写。
+    // 空白后的 `!` 本来会被 check_shell_escape 兜住，紧贴命令名的写法不会。
+    if matches!(name.as_str(), "r" | "read" | "w" | "write") {
+        let spaced = remainder.len() > after.len();
+        let immediate = matches!(name.as_str(), "r" | "read");
+        if let Some(script) = after.strip_prefix('!').filter(|_| spaced || immediate) {
+            let script = script.trim_start();
+            if script.is_empty() {
+                if immediate {
+                    return Err(ShellPathEscape {
+                        token: format!("{name}!"),
+                        reason: "`!` 后面没有命令，内容静态看不见".into(),
+                    });
+                }
+                // `:w!` 是强制写，没有实参。
+            } else {
+                if depth >= MAX_SCRIPT_DEPTH {
+                    return Err(ShellPathEscape {
+                        token: script.to_string(),
+                        reason: format!("命令嵌套超过 {MAX_SCRIPT_DEPTH} 层，无法确认内容"),
+                    });
+                }
+                return check_executed_value(root, "ex shell filter", script, depth);
+            }
+        }
+    }
     // `w!` / `e!`：`!` 只是「强制」，后面才是实参。
-    let after = rest[name_len..].trim_start();
     let after = after.strip_prefix('!').unwrap_or(after).trim_start();
     if after.is_empty() {
         return Ok(());
+    }
+    // 嵌入式语言接口（`:python` / `:py3` / `:lua` / `:perl` / `:ruby` / `:tcl` …）
+    // 要执行的是一段代码，静态看不见里面的路径和命令，按动态内容拒绝。
+    // `:py3` / `:python3` 的数字会被上面的「只取字母」切掉，所以只认命令名本身。
+    if EX_EMBEDDED_LANGUAGE_COMMANDS.contains(&name.as_str()) {
+        return Err(ShellPathEscape {
+            token: name.clone(),
+            reason: "嵌入式语言接口（`:python` / `:lua` / `:perl` …）的代码静态看不见".into(),
+        });
     }
     if name == "execute" {
         return check_execute_expression(root, after, depth);
@@ -3946,6 +4033,96 @@ mod tests {
         ] {
             if let Err(error) = check_command_paths(&root, command) {
                 panic!("正常修饰命令被误拒: {command} -> {error}");
+            }
+        }
+    }
+
+    /// `:r !cmd` / `:w !cmd`：空白加 `!` 是把缓冲区交给一条 shell 命令，
+    /// 不是 `:w!` 的强制标记。
+    #[test]
+    fn ex_shell_filter_commands_are_checked() {
+        let (_dir, root) = root();
+        for command in [
+            "vim -c 'r !cat /etc/passwd'",
+            "vim -c 'read !cat /etc/passwd'",
+            "vim -c 'w !cat /etc/passwd'",
+            "vim -c 'write !sh -c \"cat /etc/passwd\"'",
+            "vim -c '1,5w !cat /etc/passwd'",
+            "vim -c '%r !cat /etc/passwd'",
+            "vim -c 'r !cat /etc/passwd | w /etc/hosts'",
+            "vim -c 'silent r !cat /etc/passwd'",
+            "vim +'r !cat /etc/passwd'",
+            "vim -c 'r!cat /etc/passwd'",
+        ] {
+            if let Err(error) = check_command_paths(&root, command) {
+                println!("DENIED as expected: {command} -> {}", error.reason);
+            } else {
+                panic!("shell 过滤命令应被检查: {command}");
+            }
+        }
+        for command in [
+            "vim -c 'w'",
+            "vim -c 'w!'",
+            "vim -c 'w! notes.txt'",
+            "vim -c 'w notes.txt'",
+            "vim -c 'r notes.txt'",
+            "vim -c 'r! notes.txt'",
+            "vim -c 'w !sort'",
+            "vim -c 'r !sort'",
+            "vim -c '1,5w !sort'",
+            "vim -c 'e! notes.txt'",
+        ] {
+            if let Err(error) = check_command_paths(&root, command) {
+                panic!("正常写法被误拒: {command} -> {error}");
+            }
+        }
+    }
+
+    /// `:py` / `:lua` 这类嵌入式语言接口，以及 `system(` / `\=` 这类运行时
+    /// 才拼出参数的 vimscript 调用，都按动态内容拒绝。
+    #[test]
+    fn ex_embedded_language_and_expression_traps_are_rejected() {
+        let (_dir, root) = root();
+        for command in [
+            "vim -c 'py3 print(open(\"/etc/passwd\").read())'",
+            "vim -c 'python import os; os.system(\"cat /etc/passwd\")'",
+            "vim -c 'pyx print(1)'",
+            "vim -c 'lua print(io.open(\"/etc/passwd\"))'",
+            "vim -c 'perl system(\"cat /etc/passwd\")'",
+            "vim -c 'ruby system(\"cat /etc/passwd\")'",
+            "vim -c 'tcl exec cat /etc/passwd'",
+            "vim -c 'call system(\"cat /etc/passwd\")'",
+            "vim -c 'call systemlist(\"cat /etc/passwd\")'",
+            "vim -c 'call job_start([\"cat\",\"/etc/passwd\"])'",
+            "vim -c 'call term_start([\"cat\",\"/etc/passwd\"])'",
+            "vim -c 'call execute(\"e /etc/passwd\")'",
+            "vim -c 'echo system(\"cat /etc/passwd\")'",
+            "vim -c 's/a/\\=system(\"cat /etc/passwd\")/'",
+            "vim -c 'g/foo/call system(\"cat /etc/passwd\")'",
+            "vim -c 'silent py3 print(1)'",
+        ] {
+            if let Err(error) = check_command_paths(&root, command) {
+                println!("DENIED as expected: {command} -> {}", error.reason);
+            } else {
+                panic!("嵌入式语言 / 表达式执行应被拒绝: {command}");
+            }
+        }
+        for command in [
+            "vim -c 'set number'",
+            "vim -c 's/foo/bar/'",
+            "vim -c 's/foo/bar/g'",
+            "vim -c 'echo \"hi\"'",
+            "vim -c 'let x = 1'",
+            "vim -c 'normal! gg'",
+            "vim -c 'g/foo/d'",
+            "vim -c 'w!'",
+            "vim -c 'r notes.txt'",
+            "vim -c 'w notes.txt'",
+            "vim -c 'call setline(1, \"hi\")'",
+            "vim -c 'execute \"set number\"'",
+        ] {
+            if let Err(error) = check_command_paths(&root, command) {
+                panic!("正常 ex 命令被误拒: {command} -> {error}");
             }
         }
     }
