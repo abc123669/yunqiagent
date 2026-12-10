@@ -1883,6 +1883,51 @@ const EX_EMBEDDED_LANGUAGE_COMMANDS: &[&str] = &[
     "py", "python", "pyx", "lua", "perl", "ruby", "tcl", "mzscheme",
 ];
 
+/// ex 里「把一段文本留给以后执行」的命令：`:autocmd` 注册的代码在事件触发时
+/// 跑，`:command` 定义的自定义命令在调用时跑，`:map` / `:noremap` 的右侧在按键
+/// 时跑。定义本身不做 I/O，正文却是一条完整的 ex / shell 命令：
+/// `vim -c 'au VimEnter * !cat /etc/passwd'` 启动时就会执行，`:command! X e
+/// /etc/passwd` 再把 `:X` 交给它。正文里的字面路径在这里取出来检查；运行时才
+/// 拼出来的内容（`map x :!$CMD<CR>`）仍然算不出来。
+const EX_DEFERRED_EXECUTION_COMMANDS: &[&str] = &[
+    // `:autocmd`（`:au` 是唯一缩写，`:aut` / `:autoc` / `:autocm` 也一样）。
+    "au",
+    "aut",
+    "autoc",
+    "autocm",
+    "autocmd",
+    // `:command`（`:com`；`:comclear` / `:comc` 是另一条命令，不在内）。
+    "com",
+    "command",
+    // `:map` 一族与 `:abbreviate` 一族：右侧是按键序列或展开文本。
+    "map",
+    "nmap",
+    "vmap",
+    "xmap",
+    "smap",
+    "omap",
+    "imap",
+    "cmap",
+    "lmap",
+    "tmap",
+    "noremap",
+    "nnoremap",
+    "vnoremap",
+    "xnoremap",
+    "snoremap",
+    "onoremap",
+    "inoremap",
+    "cnoremap",
+    "lnoremap",
+    "tnoremap",
+    "ab",
+    "iab",
+    "cab",
+    "abbreviate",
+    "iabbrev",
+    "cabbrev",
+];
+
 /// ex 里会起外部程序的命令：程序与参数来自选项（`shell`、`makeprg`、`grepprg`）
 /// 或它们自己的实参，运行时才确定，静态看不见。`:make` 不给实参也一样跑
 /// `makeprg`，所以连空实参也拒绝。
@@ -2087,6 +2132,13 @@ fn check_ex_command(root: &Path, line: &str, depth: usize) -> Result<(), ShellPa
     // 这些命令以前整段被放过。表达式算不出来，里面写死的字面路径按词边界取出
     // 再走同一条越界检查。
     if EX_EXPRESSION_COMMANDS.contains(&name.as_str()) {
+        return check_program_text(root, after);
+    }
+    // `:autocmd` / `:command` / `:map`：正文留给以后执行，定义本身不做事，所以
+    // 以前整段被放过。`au VimEnter * !cat /etc/passwd` 启动时就执行，
+    // `command! X e /etc/passwd` 再把 `:X` 交给它。正文里的字面路径按同一套
+    // 候选取词检查；运行时才拼出来的内容仍然算不出来。
+    if EX_DEFERRED_EXECUTION_COMMANDS.contains(&name.as_str()) {
         return check_program_text(root, after);
     }
     // ex 的修饰命令：`:silent!` / `:noautocmd` / `:vertical` / `:filter /pat/`
@@ -4330,6 +4382,52 @@ mod tests {
         ] {
             if let Err(error) = check_command_paths(&root, command) {
                 panic!("正常表达式被误拒: {command} -> {error}");
+            }
+        }
+    }
+    /// `:autocmd` / `:command` / `:map` 的正文留给以后执行（事件触发、自定义
+    /// 命令调用、按键），定义本身不做 I/O，以前整段放行。正文里的字面路径与
+    /// 表达式命令同一个口径；运行时拼出来的内容仍算不出来。
+    #[test]
+    fn ex_deferred_execution_bodies_check_literal_paths() {
+        let (_dir, root) = root();
+        for command in [
+            "vim -c 'au VimEnter * !cat /etc/passwd'",
+            "vim -c 'autocmd BufWritePost * e /etc/passwd'",
+            "vim -c 'autocmd BufRead * call writefile([], \"/etc/cron.d/p\")'",
+            "vim -c 'au VimEnter * source /etc/passwd'",
+            "vim -c 'silent au VimEnter * e /etc/passwd'",
+            "vim -c 'command! X e /etc/passwd'",
+            "vim -c 'com! X w /tmp/out'",
+            "vim -c 'command! -nargs=0 X r /etc/passwd'",
+            "vim -c 'map x :w /etc/cron.d/p<CR>'",
+            "vim -c 'nnoremap <F5> :!cat /etc/passwd<CR>'",
+            "vim -c 'inoremap <C-K> <Esc>:e /etc/passwd<CR>'",
+            "vim -c 'cabbrev foo e /etc/passwd'",
+            "vim -c 'noremap x :r /etc/passwd<CR>'",
+        ] {
+            if let Err(error) = check_command_paths(&root, command) {
+                println!("DENIED as expected: {command} -> {}", error.reason);
+            } else {
+                panic!("留给以后执行的正文里的字面路径应被检查: {command}");
+            }
+        }
+        for command in [
+            "vim -c 'au VimEnter * echo \"hi\"'",
+            "vim -c 'autocmd BufWritePost * echo \"saved\"'",
+            "vim -c 'command! X set number'",
+            "vim -c 'com! X echo \"hi\"'",
+            "vim -c 'map x dd'",
+            "vim -c 'nnoremap <F5> :w<CR>'",
+            "vim -c 'nnoremap <F5> :w notes.txt<CR>'",
+            "vim -c 'inoremap jk <Esc>'",
+            "vim -c 'ab teh the'",
+            "vim -c 'cabbrev W w'",
+            "vim -c 'set number'",
+            "vim -c 'echo \"hi\"'",
+        ] {
+            if let Err(error) = check_command_paths(&root, command) {
+                panic!("正常定义被误拒: {command} -> {error}");
             }
         }
     }
