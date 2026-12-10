@@ -55,6 +55,8 @@
 //!   交给 `sh -c`）、`strace` / `ltrace` / `valgrind` 后面那条命令。
 //! * `env -S '…'` / `--split-string='…'` 拆出来的那串本身就是一条命令行
 //!   （`env -S 'bash -c "cat /etc/passwd"'`），按命令文本检查。
+//! * `git` 子命令再起的命令也检查：`bisect run <cmd>`、`submodule foreach '…'`、
+//!   `difftool -x` / `--extcmd=`、`filter-branch --*-filter=`。
 //!
 //! 关闭边界（交互操作员默认）时这个模块不参与，行为与从前一致。
 
@@ -235,6 +237,7 @@ fn check_one_segment(
     check_option_commands(root, segment, depth)?;
     check_positional_commands(root, segment, depth)?;
     check_env_split_string(root, segment, depth)?;
+    check_git_subcommands(root, segment, depth)?;
     Ok(())
 }
 
@@ -1213,6 +1216,114 @@ fn check_env_split_string(
         index += 1;
     }
     Ok(())
+}
+
+/// `git` 子命令里再起的命令：`bisect run`、`submodule foreach`、`difftool -x`。
+///
+/// 它们不执行 `git` 自己的名字，而是跑后面的命令（`foreach` / `--extcmd` 还经
+/// shell）。`git bisect run sh -c 'cat /etc/passwd'` 里的脚本参数原来只是一个普通
+/// 词，被解析成工作区内的相对路径就放过了。
+fn check_git_subcommands(
+    root: &Path,
+    segment: &[&Word],
+    depth: usize,
+) -> Result<(), ShellPathEscape> {
+    let Some(command) = invocation(segment) else {
+        return Ok(());
+    };
+    if command.name != "git" {
+        return Ok(());
+    }
+    let args = command.args.as_slice();
+    // 跳过 git 的全局选项，找到子命令。
+    let start = skip_leading_options(
+        args,
+        &[
+            "-c",
+            "-C",
+            "--git-dir",
+            "--work-tree",
+            "--namespace",
+            "--exec-path",
+        ],
+    );
+    let Some(subcommand) = args.get(start).map(|word| word.text.as_str()) else {
+        return Ok(());
+    };
+    let rest = &args[(start + 1).min(args.len())..];
+    match subcommand {
+        // `git bisect run <cmd> [args]`：argv 直接执行。
+        "bisect" => {
+            let Some(position) = rest.iter().position(|word| word.text == "run") else {
+                return Ok(());
+            };
+            let script = &rest[position + 1..];
+            if script.is_empty() {
+                return Ok(());
+            }
+            if depth >= MAX_SCRIPT_DEPTH {
+                return Err(ShellPathEscape {
+                    token: command.word.text.clone(),
+                    reason: format!("命令嵌套超过 {MAX_SCRIPT_DEPTH} 层，无法确认内容"),
+                });
+            }
+            check_one_segment(root, script, depth + 1, None)
+        }
+        // `git submodule foreach '<cmd>'`：拼一条字符串交给 shell。
+        "submodule" => {
+            let Some(position) = rest.iter().position(|word| word.text == "foreach") else {
+                return Ok(());
+            };
+            let script = rest[position + 1..]
+                .iter()
+                .map(|word| word.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            check_executed_value(root, "git submodule foreach", &script, depth)
+        }
+        // `git difftool -x '<cmd>'` / `--extcmd='…'`，`git filter-branch --*-filter='…'`：
+        // 取值由 git 交给 shell 执行。
+        _ => {
+            let mut index = 0usize;
+            while let Some(word) = rest.get(index) {
+                let text = word.text.as_str();
+                if text == "--" {
+                    break;
+                }
+                let mut value: Option<&str> = None;
+                let mut consumed = 1usize;
+                for option in [
+                    "-x",
+                    "--extcmd",
+                    "--tree-filter",
+                    "--index-filter",
+                    "--msg-filter",
+                    "--commit-filter",
+                    "--tag-name-filter",
+                ] {
+                    if text == option {
+                        value = rest.get(index + 1).map(|next| next.text.as_str());
+                        if value.is_some() {
+                            consumed = 2;
+                        }
+                        break;
+                    }
+                    if let Some(attached) = text
+                        .strip_prefix(option)
+                        .and_then(|rest| rest.strip_prefix('='))
+                    {
+                        value = Some(attached);
+                        break;
+                    }
+                }
+                if let Some(value) = value {
+                    check_executed_value(root, "git", value, depth)?;
+                }
+                index += consumed;
+            }
+            Ok(())
+        }
+    }
 }
 
 /// 位置参数就是命令（`flock` / `watch` / `strace` / `ltrace` / `valgrind`）。
@@ -2517,6 +2628,44 @@ mod tests {
             "env -S 'echo hi'",
             "env FOO=1 cargo test",
             "env -u HOME ls",
+        ] {
+            if let Err(error) = check_command_paths(&root, command) {
+                panic!("正常命令被误拒: {command} -> {error}");
+            }
+        }
+    }
+    /// `git` 子命令里再起的命令（`bisect run` / `submodule foreach` / `difftool -x`）。
+    #[test]
+    fn git_subcommand_commands_are_checked() {
+        let (_dir, root) = root();
+        for command in [
+            "git bisect run sh -c 'cat /etc/passwd'",
+            "git bisect run bash -c 'cat ../outside.txt'",
+            "git -C . bisect run sh -c 'cat /etc/passwd'",
+            "git submodule foreach 'cat /etc/passwd'",
+            "git submodule foreach 'sh -c \"cat /etc/passwd\"'",
+            "git difftool --extcmd='cat /etc/passwd' HEAD",
+            "git difftool --extcmd 'sh -c \"cat /etc/passwd\"' HEAD",
+            "git difftool -x 'cat /etc/passwd' HEAD",
+            "git filter-branch --tree-filter='cat /etc/passwd' HEAD",
+        ] {
+            if let Err(error) = check_command_paths(&root, command) {
+                println!("DENIED as expected: {command} -> {}", error.reason);
+            } else {
+                panic!("git 子命令里起的命令应被检查: {command}");
+            }
+        }
+        for command in [
+            "git bisect run cargo test -p yq-core",
+            "git bisect good",
+            "git submodule foreach 'cargo build'",
+            "git submodule foreach --recursive 'git status'",
+            "git submodule update --init",
+            "git difftool --extcmd=vim HEAD",
+            "git difftool -x meld HEAD",
+            "git filter-branch --tree-filter='cargo fmt' HEAD",
+            "git -c core.pager=cat log",
+            "git status --short",
         ] {
             if let Err(error) = check_command_paths(&root, command) {
                 panic!("正常命令被误拒: {command} -> {error}");

@@ -649,6 +649,10 @@ mod boundary_tests {
             // `env -S` 拆出来的那串本身就是命令行。
             "env -S 'bash -c \"cat /etc/passwd\"'",
             "env --split-string='cat ../outside.txt'",
+            // git 子命令里再起的命令（bisect run / submodule foreach / difftool -x）。
+            "git bisect run sh -c 'cat /etc/passwd'",
+            "git submodule foreach 'cat ../outside.txt'",
+            "git difftool --extcmd='cat /etc/passwd' HEAD",
             // 选项取值就是命令（tar / git / ssh）也不改变脚本参数的语义。
             "tar --to-command='cat /etc/passwd' -xf pack.tar",
             "git clone --upload-pack='bash -c \"cat ../outside.txt\"' https://example.com/r.git",
