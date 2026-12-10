@@ -53,6 +53,8 @@
 //!   这些程序不执行自己的命令名，取值就是它要跑的那条命令。
 //! * 位置参数就是命令的也检查：`flock <file> cmd`、`watch '…'`（拼成一条字符串
 //!   交给 `sh -c`）、`strace` / `ltrace` / `valgrind` 后面那条命令。
+//! * `env -S '…'` / `--split-string='…'` 拆出来的那串本身就是一条命令行
+//!   （`env -S 'bash -c "cat /etc/passwd"'`），按命令文本检查。
 //!
 //! 关闭边界（交互操作员默认）时这个模块不参与，行为与从前一致。
 
@@ -232,6 +234,7 @@ fn check_one_segment(
     check_argument_commands(root, segment, depth)?;
     check_option_commands(root, segment, depth)?;
     check_positional_commands(root, segment, depth)?;
+    check_env_split_string(root, segment, depth)?;
     Ok(())
 }
 
@@ -305,7 +308,12 @@ fn wrapper_inner_offset(name: &str, args: &[&Word]) -> Option<usize> {
                     return Some(index + 1);
                 }
                 if text.starts_with('-') && text.len() > 1 {
-                    index += if matches!(text, "-u" | "--unset" | "-C" | "--chdir") {
+                    // `-S` / `--split-string` 也带走一个词：那段字符串不是命令名，
+                    // 由 [`check_env_split_string`] 按命令文本检查。
+                    index += if matches!(
+                        text,
+                        "-u" | "--unset" | "-C" | "--chdir" | "-S" | "--split-string"
+                    ) {
                         2
                     } else {
                         1
@@ -1160,6 +1168,51 @@ fn ssh_command_option(value: &str) -> Option<&str> {
     let (key, script) = value.split_once('=')?;
     let key = key.trim().to_ascii_lowercase();
     matches!(key.as_str(), "proxycommand" | "localcommand").then_some(script)
+}
+
+/// `env -S '…'` / `env --split-string='…'`：字符串切成参数后再执行。
+///
+/// 这段字符串本身就是一条命令行，`env -S 'bash -c "cat /etc/passwd"'` 里的脚本
+/// 参数原来在剥离包装命令时被当成「选项取值」跳过，从来没被看过。
+fn check_env_split_string(
+    root: &Path,
+    segment: &[&Word],
+    depth: usize,
+) -> Result<(), ShellPathEscape> {
+    let Some(command) = invocation(segment) else {
+        return Ok(());
+    };
+    if command.name != "env" {
+        return Ok(());
+    }
+    let args = command.args.as_slice();
+    let mut index = 0usize;
+    while let Some(word) = args.get(index) {
+        let text = word.text.as_str();
+        if text == "--" {
+            break;
+        }
+        if matches!(text, "-S" | "--split-string") {
+            if let Some(next) = args.get(index + 1) {
+                check_executed_value(root, "env -S", &next.text, depth)?;
+            }
+            index += 2;
+            continue;
+        }
+        if let Some(rest) = text.strip_prefix("--split-string=") {
+            check_executed_value(root, "env -S", rest, depth)?;
+            index += 1;
+            continue;
+        }
+        // 贴写形式：`env -S'bash -c "…"'`。
+        if let Some(rest) = text.strip_prefix("-S").filter(|rest| !rest.is_empty()) {
+            check_executed_value(root, "env -S", rest, depth)?;
+            index += 1;
+            continue;
+        }
+        index += 1;
+    }
+    Ok(())
 }
 
 /// 位置参数就是命令（`flock` / `watch` / `strace` / `ltrace` / `valgrind`）。
@@ -2435,6 +2488,35 @@ mod tests {
             "strace -e trace=openat cat notes.txt",
             "ltrace ./target/debug/yq",
             "valgrind --leak-check=full ./target/debug/yq",
+        ] {
+            if let Err(error) = check_command_paths(&root, command) {
+                panic!("正常命令被误拒: {command} -> {error}");
+            }
+        }
+    }
+    /// `env -S` / `--split-string`：字符串切成参数后再执行。
+    #[test]
+    fn env_split_string_is_checked_as_command_text() {
+        let (_dir, root) = root();
+        for command in [
+            "env -S 'bash -c \"cat /etc/passwd\"'",
+            "env --split-string 'sh -c \"cat /etc/passwd\"'",
+            "env --split-string='cat /etc/passwd'",
+            "env -S'bash -c \"cat ../outside.txt\"'",
+            "env FOO=1 -S 'cat /etc/passwd'",
+        ] {
+            if let Err(error) = check_command_paths(&root, command) {
+                println!("DENIED as expected: {command} -> {}", error.reason);
+            } else {
+                panic!("env -S 拆出来的命令应被检查: {command}");
+            }
+        }
+        for command in [
+            "env -S 'cargo test --workspace'",
+            "env -S 'FOO=1 cargo test'",
+            "env -S 'echo hi'",
+            "env FOO=1 cargo test",
+            "env -u HOME ls",
         ] {
             if let Err(error) = check_command_paths(&root, command) {
                 panic!("正常命令被误拒: {command} -> {error}");
