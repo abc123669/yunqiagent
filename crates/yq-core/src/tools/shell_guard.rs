@@ -2012,8 +2012,12 @@ fn check_ex_commands(root: &Path, line: &str, depth: usize) -> Result<(), ShellP
 /// 这类 shell 过滤命令。嵌入式语言接口（`:python` / `:lua` …）和
 /// `system(` / `job_start(` / `execute(` 调用、`:s///\=` 表达式按动态内容
 /// 拒绝。`:normal` 的按键序列里出现 `:` / `@` / `<…>`、以及 `:@a` 执行
-/// 寄存器，同样按动态内容拒绝（纯移动键放行）；`:s///e` 的替换结果、
-/// `:map` 绑定的命令还看不见，台账里写明。
+/// 寄存器，同样按动态内容拒绝（纯移动键放行）。`:autocmd` / `:command` /
+/// `:map` 的正文、`:terminal` / `:make` / `:grep` 与 vimscript 表达式各有
+/// 分支。仍看不见的是 `:vim9` 缩写、`:set` 的选项取值（`statusline=%{…}`）、
+/// 正文里运行时才拼出来的命令，以及用户自定义命令定义的内容，台账里写明。
+/// 注意 vim 的 `:s` 没有「把替换结果当命令跑」的标志位（`e` 只是「找不到
+/// 不报错」），那是 `sed` 的 `s///e`，两者不要混。
 fn check_ex_command(root: &Path, line: &str, depth: usize) -> Result<(), ShellPathEscape> {
     let text = line.trim().trim_start_matches(':').trim_start();
     if text.is_empty() {
