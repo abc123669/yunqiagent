@@ -16,9 +16,12 @@
 //! * 短选项后面贴着的值（`-C/etc`）会剥掉选项字母再检查；但只有根目录的
 //!   `-C/` 探测不到——`awk -F/` / `cut -d/` 把 `/` 当字段分隔符，误拒这些
 //!   日常命令的代价更大。
-//! * 脚本**文件**的内容不在检查范围：`bash deploy.sh` 只看 `deploy.sh` 这个
-//!   路径本身。运行时才拼出来的字符串（`eval "$cmd"`、变量展开后的路径）同样
-//!   算不出来。能静态看见的 `sh -c '…'` / `eval '…'` 脚本参数会递归检查
+//! * 脚本**文件**的内容只在文件已经存在时检查：`bash deploy.sh`、
+//!   `python3 run.py` 与直接执行的 `./run.sh`（shebang 决定语法）都会读一遍
+//!   内容，最多 [`MAX_SCRIPT_FILE_BYTES`]；文件还不存在（同一条命令里刚
+//!   `cat > s.sh` 生成）时仍只看路径。运行时才拼出来的字符串（`eval "$cmd"`、
+//!   变量展开后的路径）同样算不出来。能静态看见的 `sh -c '…'` / `eval '…'`
+//!   脚本参数会递归检查
 //!   （见 [`check_embedded_script`]），最多 [`MAX_SCRIPT_DEPTH`] 层。
 //! * 独立执行身份、Windows 侧进程树和挂载命名空间都仍未实现。因此台账里
 //!   SEC-05 只能算「部分修复」。
@@ -247,6 +250,7 @@ fn check_one_segment(
     check_git_config_values(root, segment, depth)?;
     check_embedded_script(root, segment, depth)?;
     check_stdin_script(root, segment, piped_from, depth)?;
+    check_script_files(root, segment, depth)?;
     check_inline_code(root, segment)?;
     check_argument_commands(root, segment, depth)?;
     check_option_commands(root, segment, depth)?;
@@ -461,7 +465,7 @@ fn check_segment(segment: &[&Word]) -> Result<(), ShellPathEscape> {
 ///
 /// 这些参数是命令文本：`bash -c 'cat /etc/passwd'` 里带 `/` 的那个词在原来的
 /// 逐词检查里只是一段普通文本，被当成工作区内的相对路径放过去了。脚本文件
-/// 内容仍不在范围（`bash deploy.sh` 不递归）。
+/// 内容由 [`check_script_files`] 单独查（文件存在时读一遍）。
 fn check_embedded_script(
     root: &Path,
     segment: &[&Word],
@@ -485,7 +489,7 @@ fn check_embedded_script(
 /// 取出会被当作命令执行的脚本参数。
 ///
 /// 只有解释器的 `-c`（脚本作为参数）和 `eval`（参数拼接后执行）算；
-/// `bash deploy.sh` 的脚本文件内容不在范围。
+/// `bash deploy.sh` 的脚本文件内容不在这里处理，见 [`check_script_files`]。
 fn embedded_script(name: &str, args: &[&Word]) -> Option<String> {
     if name == "eval" {
         let script = args
@@ -636,6 +640,230 @@ fn check_program_text(root: &Path, code: &str) -> Result<(), ShellPathEscape> {
         check_literal(root, &candidate, false)?;
     }
     Ok(())
+}
+
+/// 会把「读到的文件」当脚本执行的解释器，以及脚本该按哪种语法检查。
+///
+/// `bash deploy.sh` 只看 `deploy.sh` 这个路径本身，文件里写什么原来没人看：
+/// 工作区里放一份 `cat /etc/passwd`，再让解释器执行它，边界就被绕过去了。
+/// 文件**已经存在**时按这里的语法再查一遍；文件还不存在（例如同一条命令
+/// 前面才 `cat > s.sh` 生成）时保持原行为，仍然记为未覆盖的缺口。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScriptFileKind {
+    /// shell 语法：按命令文本递归检查。
+    Shell,
+    /// 其它解释器：按候选路径扫描。
+    Program,
+}
+
+const SCRIPT_FILE_INTERPRETERS: &[(&str, ScriptFileKind)] = &[
+    ("bash", ScriptFileKind::Shell),
+    ("sh", ScriptFileKind::Shell),
+    ("zsh", ScriptFileKind::Shell),
+    ("dash", ScriptFileKind::Shell),
+    ("ksh", ScriptFileKind::Shell),
+    ("ash", ScriptFileKind::Shell),
+    ("fish", ScriptFileKind::Shell),
+    ("source", ScriptFileKind::Shell),
+    (".", ScriptFileKind::Shell),
+    ("python", ScriptFileKind::Program),
+    ("python3", ScriptFileKind::Program),
+    ("perl", ScriptFileKind::Program),
+    ("ruby", ScriptFileKind::Program),
+    ("node", ScriptFileKind::Program),
+    ("nodejs", ScriptFileKind::Program),
+    ("lua", ScriptFileKind::Program),
+];
+
+/// 脚本文件内容的检查上限。超过就拒绝，而不是扫一段截断的文本。
+const MAX_SCRIPT_FILE_BYTES: u64 = 256 * 1024;
+
+fn script_file_kind(name: &str) -> Option<ScriptFileKind> {
+    SCRIPT_FILE_INTERPRETERS
+        .iter()
+        .find(|(known, _)| *known == name)
+        .map(|(_, kind)| *kind)
+}
+
+/// 解释器选项里还带走一个词的：那个词不是脚本文件。
+fn script_option_takes_value(name: &str, text: &str) -> bool {
+    match name {
+        "bash" | "sh" | "zsh" | "dash" | "ksh" | "ash" | "fish" => {
+            matches!(text, "-o" | "+o" | "-O" | "+O" | "--rcfile" | "--init-file")
+        }
+        "python" | "python3" => matches!(text, "-W" | "-X" | "-Q" | "-m"),
+        "perl" => matches!(text, "-I" | "-M" | "-m"),
+        "ruby" => matches!(text, "-I" | "-r" | "-C" | "-E"),
+        "node" | "nodejs" => matches!(
+            text,
+            "-r" | "--require" | "--loader" | "--import" | "--experimental-loader"
+        ),
+        "lua" => matches!(text, "-l"),
+        _ => false,
+    }
+}
+
+/// 第一个非选项词就是脚本文件。
+fn script_file_word<'a>(name: &str, args: &[&'a Word]) -> Option<&'a Word> {
+    let mut index = 0usize;
+    while let Some(word) = args.get(index) {
+        let text = word.text.as_str();
+        if text == "--" {
+            // 选项到此结束，下一个词才是脚本文件。
+            index += 1;
+            continue;
+        }
+        if text == "-" {
+            // 从 stdin 读，正文不在这段文本里。
+            return None;
+        }
+        if text.starts_with('-') && text.len() > 1 {
+            index += if script_option_takes_value(name, text) {
+                2
+            } else {
+                1
+            };
+            continue;
+        }
+        return Some(word);
+    }
+    None
+}
+
+/// 解释器会执行的脚本文件：文件存在时按内容再检查一遍。
+///
+/// 两种入口都算：
+///
+/// * 显式交给解释器：`bash deploy.sh`、`sh scripts/check.sh`、`python3 run.py`；
+/// * 直接执行工作区里的 `./run.sh`：shebang 决定用哪种语法查，没有 shebang
+///   的可执行文件（编译产物）不读内容。
+///
+/// 只处理已经存在的普通文件：文件不存在、不是普通文件、内容不是 UTF-8 时
+/// 都返回 `Ok`（保持原来的「只看路径」行为）。这样同一条命令里刚生成的脚本
+/// 不会被误拒，但也仍然是一处缺口，台账里照实写。
+fn check_script_files(root: &Path, segment: &[&Word], depth: usize) -> Result<(), ShellPathEscape> {
+    let Some(command) = invocation(segment) else {
+        return Ok(());
+    };
+    let name = command.name.as_str();
+    if let Some(kind) = script_file_kind(name) {
+        // `bash -c '…'` / `python3 -c '…'` / `eval '…'` 的程序在参数里，不是文件。
+        if embedded_script(name, &command.args).is_some()
+            || inline_code(name, &command.args).is_some()
+        {
+            return Ok(());
+        }
+        let Some(word) = script_file_word(name, &command.args) else {
+            return Ok(());
+        };
+        return check_script_file(root, word, Some(kind), depth);
+    }
+    // 直接执行工作区里的脚本：`./run.sh`、`../x.sh`。只认显式的相对路径——
+    // 重定向目标（`echo x > out.txt`）在词法上也是一个单独的段，按「命令」
+    // 去读内容会把它当成脚本误判；走 PATH 的命令名本来也不在工作区里。
+    let word = command.word;
+    if !(word.text.starts_with("./") || word.text.starts_with("../")) {
+        return Ok(());
+    }
+    check_script_file(root, word, None, depth)
+}
+
+/// 按 shebang 判断直接执行的脚本该用哪种语法检查。
+fn shebang_kind(first_line: &str) -> Option<ScriptFileKind> {
+    let rest = first_line.strip_prefix("#!")?.trim();
+    let interpreter = rest.split_whitespace().last()?;
+    let interpreter = interpreter.rsplit('/').next().unwrap_or(interpreter);
+    script_file_kind(interpreter)
+}
+
+fn check_script_file(
+    root: &Path,
+    word: &Word,
+    kind: Option<ScriptFileKind>,
+    depth: usize,
+) -> Result<(), ShellPathEscape> {
+    let raw = word.text.trim();
+    if raw.is_empty() {
+        return Ok(());
+    }
+    if word.dynamic {
+        return Err(ShellPathEscape {
+            token: raw.to_string(),
+            reason: "脚本文件路径含变量或通配展开，无法静态确认内容".into(),
+        });
+    }
+    let resolved = resolve(root, raw)?;
+    let canonical = canonicalize_existing_prefix(&resolved);
+    if !canonical.starts_with(root) {
+        return Err(ShellPathEscape {
+            token: raw.to_string(),
+            reason: format!("脚本文件解析为 {}", canonical.display()),
+        });
+    }
+    let Ok(metadata) = std::fs::metadata(&canonical) else {
+        return Ok(());
+    };
+    if !metadata.is_file() {
+        return Ok(());
+    }
+    // 直接执行的入口要先确认它确实是脚本：没有执行位，或者没有 shebang 的
+    // 文件（编译出来的二进制）不读内容。
+    #[cfg(unix)]
+    if kind.is_none() {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o111 == 0 {
+            return Ok(());
+        }
+    }
+    if metadata.len() > MAX_SCRIPT_FILE_BYTES {
+        return Err(ShellPathEscape {
+            token: raw.to_string(),
+            reason: format!(
+                "脚本文件超过 {} KiB，无法静态检查内容",
+                MAX_SCRIPT_FILE_BYTES / 1024
+            ),
+        });
+    }
+    let Ok(bytes) = std::fs::read(&canonical) else {
+        return Ok(());
+    };
+    let Ok(text) = String::from_utf8(bytes) else {
+        // 不是 UTF-8 的脚本按二进制处理，不猜内容。
+        return Ok(());
+    };
+    let (first_line, rest) = text.split_once('\n').unwrap_or((text.as_str(), ""));
+    let kind = match kind {
+        Some(kind) => kind,
+        // `./run.sh`：shebang 决定语法；认不出来就放行（不是脚本）。
+        None => match shebang_kind(first_line) {
+            Some(kind) => kind,
+            None => return Ok(()),
+        },
+    };
+    // shebang 行本身是解释器路径，不是脚本要访问的路径；没有 shebang 的脚本
+    // 第一行就是代码，不能跳过。
+    let body = if first_line.starts_with("#!") {
+        rest
+    } else {
+        text.as_str()
+    };
+    if body.trim().is_empty() {
+        return Ok(());
+    }
+    if depth >= MAX_SCRIPT_DEPTH {
+        return Err(ShellPathEscape {
+            token: raw.to_string(),
+            reason: format!("解释器脚本嵌套超过 {MAX_SCRIPT_DEPTH} 层，无法确认内容"),
+        });
+    }
+    let checked = match kind {
+        ScriptFileKind::Shell => check_command_text(root, body, depth + 1),
+        ScriptFileKind::Program => check_program_text(root, body),
+    };
+    checked.map_err(|error| ShellPathEscape {
+        token: raw.to_string(),
+        reason: format!("脚本文件 {raw} 的内容：{}", error.reason),
+    })
 }
 
 /// 检查解释器从 **stdin** 读到的静态命令文本。
@@ -2822,7 +3050,7 @@ struct Heredoc {
 /// 把命令文本切成「词 / 操作符」，并跳过 heredoc 正文。
 ///
 /// heredoc 正文是数据，不是命令：`cat > s.sh <<'EOF'` 里写 `/usr/bin/env`
-/// 不会被执行（除非后面再 `bash s.sh`，那属于脚本内容，本来就不在检查范围）。
+/// 不会被执行（除非后面再 `bash s.sh`，那时文件已存在，由 [`check_script_files`] 读内容）。
 /// 因此正文按 `<<` / `<<-` 的分隔符整段跳过，只检查真正的命令行。
 fn tokenize(command: &str, bodies: &mut Vec<ProgramBody>) -> Result<Vec<Token>, ShellPathEscape> {
     let chars: Vec<char> = command.chars().collect();
@@ -3659,9 +3887,82 @@ mod tests {
         allowed(&root, "sh -c 'echo ok > out.txt'");
         allowed(&root, "bash -c 'cat README.md'");
         allowed(&root, "bash -o pipefail -c 'ls -la'");
-        // 脚本**文件**的内容不在范围：只检查文件路径本身。
+        // 脚本文件不存在时只看路径本身（同一条命令里刚生成的情况仍是缺口）。
         allowed(&root, "bash deploy.sh");
         allowed(&root, "sh scripts/check.sh");
+    }
+
+    /// 脚本文件已经存在时，内容也要按工作区检查。
+    ///
+    /// `bash deploy.sh` 以前只看 `deploy.sh` 这个路径：工作区里放一份
+    /// `cat /etc/passwd`，再让解释器执行它，边界就整段被绕过去了。
+    #[test]
+    fn existing_script_file_contents_are_checked() {
+        let (_dir, root) = root();
+        std::fs::create_dir_all(root.join("scripts")).unwrap();
+
+        std::fs::write(root.join("deploy.sh"), "cat /etc/passwd\n").unwrap();
+        let escape = denied(&root, "bash deploy.sh");
+        assert!(escape.reason.contains("脚本文件"), "{escape}");
+
+        // 选项后面的词才是脚本文件，前面的选项不影响定位。
+        std::fs::write(root.join("scripts/check.sh"), "ls -la /tmp\n").unwrap();
+        assert!(
+            denied(&root, "sh -o pipefail -x scripts/check.sh")
+                .reason
+                .contains("脚本文件")
+        );
+
+        // shebang 行是解释器路径，不是脚本要访问的路径。
+        std::fs::write(
+            root.join("safe.sh"),
+            "#!/usr/bin/env bash\ncargo test --workspace --locked\n",
+        )
+        .unwrap();
+        allowed(&root, "bash safe.sh");
+        // 没有越界的普通脚本照常放行。
+        std::fs::write(root.join("notes.sh"), "echo hi > out.txt\n").unwrap();
+        allowed(&root, "sh notes.sh");
+
+        // 非 shell 解释器同样按内容检查。
+        std::fs::write(root.join("evil.py"), "print(open('/etc/passwd').read())\n").unwrap();
+        assert!(denied(&root, "python3 evil.py").reason.contains("脚本文件"));
+        std::fs::write(root.join("ok.py"), "print('hi')\n").unwrap();
+        allowed(&root, "python3 -B ok.py");
+
+        // `-c` 的程序在参数里，不按脚本文件重复检查。
+        allowed(&root, "bash -c 'echo ok'");
+        allowed(&root, "python3 -c 'print(1 / 2)'");
+
+        // 直接执行的可执行脚本同样按 shebang 检查内容。
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let evil = root.join("run.sh");
+            std::fs::write(&evil, "#!/bin/sh\ncat /etc/passwd\n").unwrap();
+            std::fs::set_permissions(&evil, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(denied(&root, "./run.sh").reason.contains("脚本文件"));
+
+            let safe = root.join("build.sh");
+            std::fs::write(&safe, "#!/usr/bin/env bash\nls -la\n").unwrap();
+            std::fs::set_permissions(&safe, std::fs::Permissions::from_mode(0o755)).unwrap();
+            allowed(&root, "./build.sh");
+
+            // 没有执行位的普通文件不是脚本，不读内容。
+            let plain = root.join("notes.txt");
+            std::fs::write(&plain, "cat /etc/passwd\n").unwrap();
+            allowed(&root, "./notes.txt");
+        }
+
+        // 文件还不存在时保持原行为（同一条命令里刚生成的情况仍是缺口）。
+        allowed(&root, "bash not-created-yet.sh");
+
+        // 运行时才拼出来的脚本路径算不出来，按动态内容拒绝。
+        assert!(
+            denied(&root, "bash \"$SCRIPT\"")
+                .reason
+                .contains("脚本文件")
+        );
     }
 
     /// 赋值前缀不能让换身份的命令整段躲过检查。
