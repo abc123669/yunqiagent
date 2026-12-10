@@ -37,6 +37,12 @@
 //!   （`bash <<< 'cat /etc/passwd'`）和 `echo` / `printf` 管道喂入
 //!   （`echo 'cat /etc/passwd' | bash`）。接收方不是解释器、或者给了脚本文件
 //!   （`echo … | bash run.sh`）时，stdin 仍是数据。
+//! * 会被程序当命令执行的赋值 / 配置值也算命令文本：`GIT_SSH_COMMAND=…`、
+//!   `GIT_PAGER=…`、`PAGER`、`EDITOR` / `VISUAL`、`GIT_EXTERNAL_DIFF`、
+//!   `LESSOPEN`，以及 `git -c core.pager=…` / `core.sshCommand` / `diff.external`
+//!   这类配置项。它们原来只被当成一个「带空格的字面路径」放过。
+//!   `xargs` 把 stdin 的行拼成参数，但那些行要么已经按字面检查过、要么静态
+//!   看不见，不算可静态收的旁路。
 //!
 //! 关闭边界（交互操作员默认）时这个模块不参与，行为与从前一致。
 
@@ -98,6 +104,27 @@ const SCRIPT_SHELLS: &[&str] = &["bash", "sh", "zsh", "dash", "ksh", "ash", "fis
 /// `bash -c "bash -c '…'"` 每层都是一段新的命令文本；给个上限，超过就拒绝，
 /// 而不是顺着字符串无限递归。
 const MAX_SCRIPT_DEPTH: usize = 4;
+
+/// 值是「一段会被执行的命令」的环境变量。
+///
+/// 这些变量由程序读出来交给 shell（git 的 pager / ssh / editor、less 的
+/// LESSOPEN 预处理器……）。写在命令前面时整段是 `NAME=value` 一个词，原来的
+/// 逐词检查只把 value 当字面路径看：`GIT_SSH_COMMAND='cat /etc/passwd'` 被解析成
+/// 工作区里的相对路径就放行了。它们的内容静态可见，按命令文本再查一遍。
+const COMMAND_VALUED_ENV: &[&str] = &[
+    "GIT_SSH_COMMAND",
+    "GIT_EXTERNAL_DIFF",
+    "GIT_PAGER",
+    "GIT_EDITOR",
+    "GIT_SEQUENCE_EDITOR",
+    "PAGER",
+    "MANPAGER",
+    "EDITOR",
+    "VISUAL",
+    "LESSOPEN",
+    "LESSCLOSE",
+    "BROWSER",
+];
 
 #[derive(Debug, PartialEq, Eq)]
 struct Word {
@@ -186,8 +213,9 @@ fn check_one_segment(
 ) -> Result<(), ShellPathEscape> {
     check_segment(segment)?;
     for word in segment {
-        check_word(root, word)?;
+        check_word(root, word, depth)?;
     }
+    check_git_config_values(root, segment, depth)?;
     check_embedded_script(root, segment, depth)?;
     check_stdin_script(root, segment, piped_from, depth)?;
     check_inline_code(root, segment)?;
@@ -744,8 +772,8 @@ fn piped_literals(segment: &[&Word]) -> Option<String> {
     (!text.trim().is_empty()).then_some(text)
 }
 
-/// 词是不是 `NAME=value` 形式的赋值前缀（命令位置之前允许出现）。
-fn assignment_head(text: &str) -> Option<&str> {
+/// 词是不是 `NAME=value` 形式的赋值前缀，返回 (名字, 值)。
+fn assignment_pair(text: &str) -> Option<(&str, &str)> {
     let (head, value) = text.split_once('=')?;
     let valid = !head.is_empty()
         && head
@@ -753,10 +781,111 @@ fn assignment_head(text: &str) -> Option<&str> {
             .next()
             .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
         && head.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-    valid.then_some(value)
+    valid.then_some((head, value))
 }
 
-fn check_word(root: &Path, word: &Word) -> Result<(), ShellPathEscape> {
+/// 只取值那一半：判断「这个位置是不是命令」时只关心等号右边。
+fn assignment_head(text: &str) -> Option<&str> {
+    assignment_pair(text).map(|(_, value)| value)
+}
+
+/// 把一段「会被执行的赋值 / 配置值」按命令文本再查一遍。
+fn check_command_value(
+    root: &Path,
+    name: &str,
+    value: &str,
+    depth: usize,
+) -> Result<(), ShellPathEscape> {
+    // `git -c alias.x='!…'`：`!` 是 git 的「走 shell」前缀，不是命令的一部分。
+    let script = value.strip_prefix('!').unwrap_or(value);
+    if script.trim().is_empty() {
+        return Ok(());
+    }
+    if depth >= MAX_SCRIPT_DEPTH {
+        return Err(ShellPathEscape {
+            token: name.to_string(),
+            reason: format!("命令值嵌套超过 {MAX_SCRIPT_DEPTH} 层，无法确认内容"),
+        });
+    }
+    check_command_text(root, script, depth + 1)
+}
+
+/// `git -c KEY=VALUE` 里由 git 自己执行的配置项。
+///
+/// `core.pager` / `core.sshCommand` / `diff.external` 之类会被 git 交给 shell 执行。
+/// 普通配置（`user.name`、`color.ui`）仍是数据，不在这里查；`alias.x='!cmd'`
+/// 由调用方按 `!` 前缀单独判，不带 `!` 的 alias 只是 git 自己的参数。
+fn command_valued_git_config(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    matches!(
+        key.as_str(),
+        "core.pager"
+            | "core.sshcommand"
+            | "core.editor"
+            | "core.fsmonitor"
+            | "diff.external"
+            | "interactive.difffilter"
+            | "sequence.editor"
+    ) || key.starts_with("pager.")
+        || key.ends_with(".command")
+        || key.ends_with(".clean")
+        || key.ends_with(".smudge")
+        || key.ends_with(".process")
+        || key.ends_with(".driver")
+        || key.ends_with(".helper")
+}
+
+/// 检查 `git -c KEY=VALUE` 里会被执行的配置值（`git -c core.pager='…' log`）。
+///
+/// 只认当前这条 `git` 命令自己的 `-c` / `--config`：写进仓库配置的下一次才会
+/// 生效，不在这一次执行的路径上。
+fn check_git_config_values(
+    root: &Path,
+    segment: &[&Word],
+    depth: usize,
+) -> Result<(), ShellPathEscape> {
+    let Some(command) = invocation(segment) else {
+        return Ok(());
+    };
+    if command.name != "git" {
+        return Ok(());
+    }
+    let mut index = 0usize;
+    while let Some(word) = command.args.get(index) {
+        let text = word.text.as_str();
+        if text == "--" {
+            break;
+        }
+        let pair = if matches!(text, "-c" | "--config") {
+            let Some(next) = command.args.get(index + 1) else {
+                break;
+            };
+            index += 2;
+            next.text.as_str()
+        } else if let Some(rest) = text.strip_prefix("--config=") {
+            index += 1;
+            rest
+        } else if let Some(rest) = text.strip_prefix("-c") {
+            // `-c key=value` 也可以贴着写。
+            index += 1;
+            rest
+        } else {
+            index += 1;
+            continue;
+        };
+        let Some((key, value)) = pair.split_once('=') else {
+            continue;
+        };
+        // `alias.x='!cmd'` 是唯一会让 git 走 shell 的 alias 形式。
+        let shell_alias = key.to_ascii_lowercase().starts_with("alias.") && value.starts_with('!');
+        if shell_alias || command_valued_git_config(key) {
+            check_command_value(root, key, value, depth)?;
+        }
+    }
+    Ok(())
+}
+
+fn check_word(root: &Path, word: &Word, depth: usize) -> Result<(), ShellPathEscape> {
     let text = word.text.as_str();
     if text.is_empty() {
         return Ok(());
@@ -769,7 +898,12 @@ fn check_word(root: &Path, word: &Word) -> Result<(), ShellPathEscape> {
         return Ok(());
     }
     // `NAME=value` / `--flag=value`：只看等号右边。
-    if let Some(value) = assignment_head(text) {
+    if let Some((name, value)) = assignment_pair(text) {
+        // 值会被程序当命令执行的变量（`GIT_SSH_COMMAND=…`、`PAGER=…`）整段都是
+        // 命令文本，不能按「一个带空格的字面路径」放过。
+        if COMMAND_VALUED_ENV.contains(&name) {
+            return check_command_value(root, name, value, depth);
+        }
         return check_literal(root, value, word.dynamic);
     }
     if let Some((head, value)) = text.split_once('=') {
@@ -1774,6 +1908,75 @@ mod tests {
             "taskset -c 0 cargo test",
             "chrt -f 1 ls -la",
             "timeout 5 bash -c 'echo inside > note.txt'",
+        ] {
+            if let Err(error) = check_command_paths(&root, command) {
+                panic!("正常命令被误拒: {command} -> {error}");
+            }
+        }
+    }
+
+    /// 赋值给会被执行的变量的值，整段按命令文本检查。
+    #[test]
+    fn command_valued_assignments_are_checked_as_command_text() {
+        let (_dir, root) = root();
+        for command in [
+            "GIT_SSH_COMMAND='cat /etc/passwd' git fetch",
+            "GIT_PAGER='cat /etc/passwd' git log",
+            "GIT_EXTERNAL_DIFF='sh -c \"cat /etc/passwd\"' git diff",
+            "GIT_EDITOR='vim /etc/passwd' git commit",
+            "PAGER='less /etc/passwd' git log",
+            "EDITOR='vi /etc/passwd' git commit",
+            "LESSOPEN='|/bin/sh -c \"cat /etc/passwd\"' less README.md",
+            "env GIT_PAGER='cat /etc/passwd' git log",
+        ] {
+            if let Err(error) = check_command_paths(&root, command) {
+                println!("DENIED as expected: {command} -> {}", error.reason);
+            } else {
+                panic!("命令值里的绝对路径应被拒绝: {command}");
+            }
+        }
+        // 值里只有工作区内的相对路径、或根本不含路径：照常放行。
+        for command in [
+            "GIT_PAGER=cat git log",
+            "PAGER='less -FRX' git log",
+            "EDITOR=vim git commit",
+            "GIT_SSH_COMMAND='ssh -p 22' git fetch",
+            "GIT_PAGER='sh -c \"cat notes.txt\"' git log",
+            "NO_COLOR=1 bash -c 'ls -la'",
+            "env FOO=1 cargo test",
+        ] {
+            if let Err(error) = check_command_paths(&root, command) {
+                panic!("正常命令被误拒: {command} -> {error}");
+            }
+        }
+    }
+
+    /// `git -c` 里由 git 交给 shell 执行的配置值。
+    #[test]
+    fn git_config_values_that_git_executes_are_checked() {
+        let (_dir, root) = root();
+        for command in [
+            "git -c core.pager='cat /etc/passwd' log",
+            "git -c core.sshCommand='cat /etc/passwd' fetch",
+            "git --config core.pager='cat /etc/passwd' log",
+            "git --config=core.pager='cat /etc/passwd' log",
+            "git -cdiff.external='sh -c \"cat /etc/passwd\"' show HEAD",
+            "git -c alias.p='!cat /etc/passwd' p",
+            "git -c credential.helper='!cat /etc/passwd' fetch",
+        ] {
+            if let Err(error) = check_command_paths(&root, command) {
+                println!("DENIED as expected: {command} -> {}", error.reason);
+            } else {
+                panic!("git 会执行的配置值应被检查: {command}");
+            }
+        }
+        // 数据类配置、工作区内的值：照常放行。
+        for command in [
+            "git -c core.pager=cat log",
+            "git -c user.name=me -c user.email=me@example.com commit -m ok",
+            "git -c alias.lg=log log",
+            "git -c core.pager='cat notes.txt' log",
+            "git -c http.proxy= log",
         ] {
             if let Err(error) = check_command_paths(&root, command) {
                 panic!("正常命令被误拒: {command} -> {error}");

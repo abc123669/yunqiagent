@@ -630,6 +630,12 @@ mod boundary_tests {
             // 外壳命令（timeout / taskset / chrt）不改变里面那条真命令。
             "timeout 5 bash -c 'cat /etc/passwd'",
             "taskset -c 0 bash -c 'cat ../outside.txt'",
+            // 赋值给「会被执行的变量」的值也是命令文本。
+            "GIT_SSH_COMMAND='cat /etc/passwd' git fetch",
+            "GIT_PAGER='cat ../outside.txt' git log",
+            // `git -c` 里 git 会交给 shell 执行的配置项。
+            "git -c core.pager='cat /etc/passwd' log",
+            "git -c alias.p='!cat ../outside.txt' p",
         ] {
             let denied = tool
                 .execute(json!({ "command": command }))
@@ -682,6 +688,12 @@ mod boundary_tests {
             std::fs::read_to_string(root.join("inline.txt")).unwrap(),
             "py"
         );
+        // 赋值给「会被执行的变量」但值只是普通命令：照常执行。
+        let out = tool
+            .execute(json!({"command": "GIT_PAGER=cat echo env-ok"}))
+            .await
+            .unwrap();
+        assert!(out.contains("env-ok"), "{out}");
     }
 
     #[tokio::test]
