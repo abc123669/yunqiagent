@@ -627,6 +627,9 @@ mod boundary_tests {
             // 非 shell 解释器的内联代码同样是静态可见的命令文本。
             r#"python3 -c 'open("/etc/passwd").read()'"#,
             r#"python3 -c 'open("../outside.txt").read()'"#,
+            // 外壳命令（timeout / taskset / chrt）不改变里面那条真命令。
+            "timeout 5 bash -c 'cat /etc/passwd'",
+            "taskset -c 0 bash -c 'cat ../outside.txt'",
         ] {
             let denied = tool
                 .execute(json!({ "command": command }))

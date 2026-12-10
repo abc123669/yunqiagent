@@ -26,7 +26,8 @@
 //!   但同一逻辑行把正文交给解释器时（`bash <<EOF`、`cat <<EOF \| sh`、
 //!   `python3 <<EOF`、`eval` / `source`），正文就是命令文本，照常逐词检查。
 //! * 透明包装命令（`env` / `command` / `exec` / `nohup` / `nice` / `time` /
-//!   `setsid` / `stdbuf` / `ionice` / `builtin`）不改变「真正执行的是谁」：
+//!   `setsid` / `stdbuf` / `ionice` / `builtin`，以及带时长/CPU 亲和性参数的
+//!   `timeout` / `taskset` / `chrt`）不改变「真正执行的是谁」：
 //!   `env bash -c '…'` 按 bash 检查，`env sudo …` 照样算换身份。
 //! * 非 shell 解释器的内联代码也检查字面路径：`python3 -c '…'`、`perl -e`、
 //!   `ruby -e`、`node -e` / `--eval`、`php -r`、`lua -e`，以及 `awk '…'` 的程序
@@ -277,12 +278,59 @@ fn wrapper_inner_offset(name: &str, args: &[&Word]) -> Option<usize> {
         // `command -v cargo`、`exec -a name cmd`、`nice -n 5 cmd`、`stdbuf -o0 cmd`：
         // 前面的选项和它们的取值先跳过。
         "command" | "exec" | "nohup" | "nice" | "ionice" | "setsid" | "stdbuf" | "time"
-        | "builtin" => Some(skip_leading_options(
+        | "builtin" | "taskset" => Some(skip_leading_options(
             args,
-            &["-a", "-n", "-o", "-e", "-i", "-c", "-p", "-u"],
+            &["-a", "-n", "-o", "-e", "-i", "-c", "-p", "-u", "--cpu-list"],
         )),
+        // `timeout [选项] DURATION 命令`：选项和时长之后才是真命令。
+        "timeout" => Some(timeout_inner_offset(args)),
+        // `chrt [选项] [优先级] 命令`：优先级是可选的位置参数。
+        "chrt" => Some(chrt_inner_offset(args)),
         _ => None,
     }
+}
+
+/// `timeout [选项] DURATION 命令` 里真命令的偏移。
+///
+/// `timeout 5 bash -c '…'` 是常见写法：时长不是命令，跳过它之后再按 bash 检查，
+/// 否则一整段脚本参数只会被当成一个普通词放过。
+fn timeout_inner_offset(args: &[&Word]) -> usize {
+    let mut index = 0usize;
+    while let Some(word) = args.get(index) {
+        let text = word.text.as_str();
+        if text == "--" {
+            index += 1;
+            break;
+        }
+        if !text.starts_with('-') || text == "-" {
+            break;
+        }
+        // `-s KILL` / `-k 1s` / `--signal=KILL`：取值算进选项。
+        index += if matches!(text, "-s" | "-k" | "--signal" | "--kill-after") {
+            2
+        } else {
+            1
+        };
+    }
+    // 下一个词是 DURATION（`5`、`1.5s`），命令在它后面。
+    if args.get(index).is_some() {
+        index + 1
+    } else {
+        index
+    }
+}
+
+/// `chrt [选项] [优先级] 命令` 里真命令的偏移。
+fn chrt_inner_offset(args: &[&Word]) -> usize {
+    let mut index = skip_leading_options(args, &["-T", "-D", "-P", "-R", "-O"]);
+    // 可选的优先级数字（`chrt -f 1 bash -c '…'`）。
+    if args
+        .get(index)
+        .is_some_and(|word| word.text.parse::<i64>().is_ok())
+    {
+        index += 1;
+    }
+    index
 }
 
 /// 跳过前导选项，返回第一个非选项词的偏移。`value_taking` 里的选项还带走一个词。
@@ -582,6 +630,16 @@ fn inline_code(name: &str, args: &[&Word]) -> Option<String> {
         // `node --eval '…'` / `--print '…'`：长选项和取值分成两个词。
         if matches!(text, "--eval" | "--print") {
             return args.get(index + 1).map(|word| word.text.clone());
+        }
+        // 带取值的选项：`python3 -W ignore -c '…'`、`perl -Mstrict -e '…'`、
+        // `ruby -rjson -e '…'`（`php -r` 的 `r` 是代码字母，不在此列）。
+        let value_taking = matches!(
+            text,
+            "-W" | "-X" | "-Q" | "-M" | "-m" | "--require" | "--import"
+        ) || (text == "-r" && name != "php");
+        if value_taking {
+            index += 2;
+            continue;
         }
         // `-c '…'`、`-uc '…'`、`-E '…'`：短选项可连写，代码字母在最后。
         if let Some(flags) = text.strip_prefix('-') {
@@ -1653,6 +1711,9 @@ mod tests {
             r#"node -e 'require("fs").readFileSync("/etc/passwd")'"#,
             r#"node --eval 'require("fs").readFileSync("/etc/passwd")'"#,
             r#"php -r 'echo file_get_contents("/etc/passwd");'"#,
+            r#"python3 -W ignore -c 'print(open("/etc/passwd").read())'"#,
+            r#"perl -Mstrict -e 'print open("/etc/passwd")'"#,
+            r#"ruby -rjson -e 'puts File.read("/etc/passwd")'"#,
             r#"lua -e 'print(io.open("/etc/passwd"))'"#,
             r#"awk 'BEGIN{system("cat /etc/passwd")}'"#,
         ] {
@@ -1672,6 +1733,7 @@ mod tests {
             r#"python3 -c "import sys; print(sys.version)""#,
             r#"python3 -c "print(open('notes.txt').read())""#,
             r#"python3 -m pytest -q"#,
+            r#"python3 -I -c 'print(1+1)'"#,
             r#"python3 script.py"#,
             r#"node -e 'console.log("a/b")'"#,
             r#"node -e 'console.log(process.cwd())'"#,
@@ -1679,6 +1741,39 @@ mod tests {
             r#"awk -f prog.awk data.txt"#,
             r#"perl -e 'print "hello\n"'"#,
             r#"php -r 'echo 1+1;'"#,
+        ] {
+            if let Err(error) = check_command_paths(&root, command) {
+                panic!("正常命令被误拒: {command} -> {error}");
+            }
+        }
+    }
+
+    #[test]
+    fn timeout_and_affinity_wrappers_do_not_hide_the_real_command() {
+        let (_dir, root) = root();
+        // 外壳命令把脚本藏在自己的参数后面：不剥就会把整段脚本当普通词放行。
+        for command in [
+            "timeout 5 bash -c 'cat /etc/passwd'",
+            "timeout -s KILL 5 sh -c 'cat /etc/passwd'",
+            "timeout -k 1s --foreground 30 python3 -c 'open(\"/etc/passwd\").read()'",
+            "timeout 5 sudo ls",
+            "taskset -c 0 bash -c 'cat /etc/passwd'",
+            "chrt -f 1 bash -c 'cat /etc/passwd'",
+        ] {
+            if let Err(error) = check_command_paths(&root, command) {
+                println!("DENIED as expected: {command} -> {}", error.reason);
+            } else {
+                panic!("外壳命令藏住的内层命令应被检查: {command}");
+            }
+        }
+        // 外壳命令后面没有真命令、或内层命令完全在工作区内：照常放行。
+        for command in [
+            "timeout 5",
+            "timeout 30 cargo test --workspace",
+            "timeout -s KILL 5 cargo build",
+            "taskset -c 0 cargo test",
+            "chrt -f 1 ls -la",
+            "timeout 5 bash -c 'echo inside > note.txt'",
         ] {
             if let Err(error) = check_command_paths(&root, command) {
                 panic!("正常命令被误拒: {command} -> {error}");
