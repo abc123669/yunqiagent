@@ -636,6 +636,9 @@ mod boundary_tests {
             // `git -c` 里 git 会交给 shell 执行的配置项。
             "git -c core.pager='cat /etc/passwd' log",
             "git -c alias.p='!cat ../outside.txt' p",
+            // 参数里再起的命令（find -exec / xargs）不改变脚本参数的语义。
+            "find . -exec sh -c 'cat /etc/passwd' \\;",
+            "echo notes.txt | xargs sh -c 'cat ../outside.txt'",
         ] {
             let denied = tool
                 .execute(json!({ "command": command }))
@@ -694,6 +697,14 @@ mod boundary_tests {
             .await
             .unwrap();
         assert!(out.contains("env-ok"), "{out}");
+        // 参数里起的命令只碰工作区内的路径：照常执行。
+        let out = tool
+            .execute(json!({
+                "command": "find . -maxdepth 1 -name 'note.txt' -exec echo found {} \\;"
+            }))
+            .await
+            .unwrap();
+        assert!(out.contains("found"), "{out}");
     }
 
     #[tokio::test]

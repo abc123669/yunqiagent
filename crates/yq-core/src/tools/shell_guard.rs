@@ -41,8 +41,11 @@
 //!   `GIT_PAGER=…`、`PAGER`、`EDITOR` / `VISUAL`、`GIT_EXTERNAL_DIFF`、
 //!   `LESSOPEN`，以及 `git -c core.pager=…` / `core.sshCommand` / `diff.external`
 //!   这类配置项。它们原来只被当成一个「带空格的字面路径」放过。
-//!   `xargs` 把 stdin 的行拼成参数，但那些行要么已经按字面检查过、要么静态
-//!   看不见，不算可静态收的旁路。
+//! * 参数里再起的命令同样按命令文本检查：`find -exec` / `-execdir` / `-ok` /
+//!   `-okdir` 的子命令、`xargs` 后面的命令。`find . -exec sh -c 'cat /etc/passwd' \;`
+//!   里的脚本参数原来只是一个普通词，被当成工作区内的相对路径就放过去了。
+//!   `xargs` 从 stdin 拼进来的**数据**仍然静态看不见（`cat list | xargs cat`），
+//!   但命令行里写死的部分照常检查。
 //!
 //! 关闭边界（交互操作员默认）时这个模块不参与，行为与从前一致。
 
@@ -219,6 +222,7 @@ fn check_one_segment(
     check_embedded_script(root, segment, depth)?;
     check_stdin_script(root, segment, piped_from, depth)?;
     check_inline_code(root, segment)?;
+    check_argument_commands(root, segment, depth)?;
     Ok(())
 }
 
@@ -494,6 +498,81 @@ fn embedded_script(name: &str, args: &[&Word]) -> Option<String> {
         index += 1;
     }
     None
+}
+
+/// 参数里再起的命令：`find -exec` / `-execdir` / `-ok` / `-okdir`，以及 `xargs`。
+///
+/// 它们不执行自己的命令名，而是把后面的词当命令去跑：`find . -exec sh -c '…' \;`
+/// 里带 `/` 的脚本参数在逐词检查中只是一个普通词，被解析成工作区内的相对路径
+/// 就放过去了。这里把那段子命令当成一段新的命令文本，走同一套检查
+/// （换身份、逐词路径、`-c` 脚本递归、stdin 一侧都在内）。
+fn check_argument_commands(
+    root: &Path,
+    segment: &[&Word],
+    depth: usize,
+) -> Result<(), ShellPathEscape> {
+    let Some(command) = invocation(segment) else {
+        return Ok(());
+    };
+    if depth >= MAX_SCRIPT_DEPTH {
+        // 已经在 4 层脚本里面，再套一层参数命令就拒绝，不顺着字符串无限递归。
+        if matches!(command.name.as_str(), "find" | "xargs") {
+            return Err(ShellPathEscape {
+                token: command.word.text.clone(),
+                reason: format!("命令嵌套超过 {MAX_SCRIPT_DEPTH} 层，无法确认内容"),
+            });
+        }
+        return Ok(());
+    }
+    let args = command.args.as_slice();
+    match command.name.as_str() {
+        "find" => {
+            let mut index = 0usize;
+            while let Some(word) = args.get(index) {
+                if matches!(word.text.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir") {
+                    let rest = &args[index + 1..];
+                    // 子命令到 `;`（写成 `\;` 时是一个词）或 `+` 结束。
+                    let end = rest
+                        .iter()
+                        .position(|word| matches!(word.text.as_str(), ";" | "+"))
+                        .unwrap_or(rest.len());
+                    check_one_segment(root, &rest[..end], depth + 1, None)?;
+                    index += 1 + end + 1;
+                    continue;
+                }
+                index += 1;
+            }
+        }
+        "xargs" => {
+            // `xargs [选项] 命令 …`：选项和它们的取值之后才是要跑的命令。
+            let start = skip_leading_options(
+                args,
+                &[
+                    "-a",
+                    "-d",
+                    "-E",
+                    "-I",
+                    "-L",
+                    "-n",
+                    "-P",
+                    "-s",
+                    "--arg-file",
+                    "--delimiter",
+                    "--eof",
+                    "--replace",
+                    "--max-lines",
+                    "--max-args",
+                    "--max-procs",
+                    "--max-chars",
+                ],
+            );
+            if start < args.len() {
+                check_one_segment(root, &args[start..], depth + 1, None)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 /// 会把 stdin 当程序跑的解释器（没有脚本文件参数时）。
@@ -1977,6 +2056,40 @@ mod tests {
             "git -c alias.lg=log log",
             "git -c core.pager='cat notes.txt' log",
             "git -c http.proxy= log",
+        ] {
+            if let Err(error) = check_command_paths(&root, command) {
+                panic!("正常命令被误拒: {command} -> {error}");
+            }
+        }
+    }
+
+    /// 参数里再起的命令（`find -exec`、`xargs`）也按命令文本检查。
+    #[test]
+    fn commands_started_from_arguments_are_checked() {
+        let (_dir, root) = root();
+        for command in [
+            "find . -exec sh -c 'cat /etc/passwd' \\;",
+            "find . -name '*.txt' -exec bash -c 'cat ../outside.txt' {} \\;",
+            "find . -execdir sh -c 'cat /etc/passwd' {} +",
+            "xargs sh -c 'cat /etc/passwd'",
+            "echo notes.txt | xargs -I{} sh -c 'cat /etc/passwd'",
+            "xargs -n1 bash -c 'cat /etc/passwd'",
+        ] {
+            if let Err(error) = check_command_paths(&root, command) {
+                println!("DENIED as expected: {command} -> {}", error.reason);
+            } else {
+                panic!("参数里起的命令应被检查: {command}");
+            }
+        }
+        // 参数里起的命令只碰工作区内、或者参数本来就是数据：照常放行。
+        for command in [
+            "find . -name '*.rs' -exec grep -l pattern {} \\;",
+            "find . -exec echo 'cat /etc/passwd' \\;",
+            "find . -maxdepth 2 -type f",
+            "find . -exec sh -c 'cat README.md' \\;",
+            "xargs echo",
+            "xargs -n1 echo",
+            "echo notes.txt | xargs cat",
         ] {
             if let Err(error) = check_command_paths(&root, command) {
                 panic!("正常命令被误拒: {command} -> {error}");
