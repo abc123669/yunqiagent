@@ -16,10 +16,13 @@
 //! * 短选项后面贴着的值（`-C/etc`）会剥掉选项字母再检查；但只有根目录的
 //!   `-C/` 探测不到——`awk -F/` / `cut -d/` 把 `/` 当字段分隔符，误拒这些
 //!   日常命令的代价更大。
-//! * 脚本**文件**的内容只在文件已经存在时检查：`bash deploy.sh`、
-//!   `python3 run.py` 与直接执行的 `./run.sh`（shebang 决定语法）都会读一遍
-//!   内容，最多 [`MAX_SCRIPT_FILE_BYTES`]；文件还不存在（同一条命令里刚
-//!   `cat > s.sh` 生成）时仍只看路径。运行时才拼出来的字符串（`eval "$cmd"`、
+//! * 脚本**文件**的内容在文件已经存在时读一遍再查：`bash deploy.sh`、
+//!   `python3 run.py` 与直接执行的 `./run.sh`（shebang 决定语法），最多
+//!   [`MAX_SCRIPT_FILE_BYTES`]。文件还不存在时：解释器拿到的脚本文件、以及
+//!   `./x.sh` / `./gen.py` 这类名字认得出的脚本直接拒绝——同一条命令里刚
+//!   `printf … > s.sh` 生成再执行正是这样绕过边界的，检查时内容看不见；
+//!   `./target/debug/yq` 这种还没 build 的编译产物照原样放行。
+//!   运行时才拼出来的字符串（`eval "$cmd"`、
 //!   变量展开后的路径）同样算不出来。能静态看见的 `sh -c '…'` / `eval '…'`
 //!   脚本参数会递归检查
 //!   （见 [`check_embedded_script`]），最多 [`MAX_SCRIPT_DEPTH`] 层。
@@ -713,6 +716,11 @@ fn script_file_word<'a>(name: &str, args: &[&'a Word]) -> Option<&'a Word> {
     let mut index = 0usize;
     while let Some(word) = args.get(index) {
         let text = word.text.as_str();
+        if word.here_string {
+            // `<<<` 那个词是喂给 stdin 的输入，不是脚本文件。
+            index += 1;
+            continue;
+        }
         if text == "--" {
             // 选项到此结束，下一个词才是脚本文件。
             index += 1;
@@ -743,9 +751,9 @@ fn script_file_word<'a>(name: &str, args: &[&'a Word]) -> Option<&'a Word> {
 /// * 直接执行工作区里的 `./run.sh`：shebang 决定用哪种语法查，没有 shebang
 ///   的可执行文件（编译产物）不读内容。
 ///
-/// 只处理已经存在的普通文件：文件不存在、不是普通文件、内容不是 UTF-8 时
-/// 都返回 `Ok`（保持原来的「只看路径」行为）。这样同一条命令里刚生成的脚本
-/// 不会被误拒，但也仍然是一处缺口，台账里照实写。
+/// 只处理静态可见的普通文件：文件还不存在、不是普通文件、内容不是 UTF-8 时
+/// 各有各的处理。文件还不存在一律拒绝（同一条命令里刚 `printf … > s.sh` 生成
+/// 再执行是最省事的绕过写法），不是普通文件与读失败保持原来的「只看路径」。
 fn check_script_files(root: &Path, segment: &[&Word], depth: usize) -> Result<(), ShellPathEscape> {
     let Some(command) = invocation(segment) else {
         return Ok(());
@@ -780,6 +788,34 @@ fn check_script_files(root: &Path, segment: &[&Word], depth: usize) -> Result<()
     check_script_file(root, word, None, depth)
 }
 
+/// 名字本身就像脚本：`./deploy.sh`、`./gen.py`。用于「文件还不存在」时
+/// 区分「脚本被同一条命令刚写出来」与「编译产物还没 build」。
+fn looks_like_script_path(raw: &str) -> bool {
+    let name = raw.rsplit('/').next().unwrap_or(raw);
+    let Some((_, extension)) = name.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        extension.to_ascii_lowercase().as_str(),
+        "sh" | "bash"
+            | "zsh"
+            | "ksh"
+            | "dash"
+            | "ash"
+            | "fish"
+            | "py"
+            | "pl"
+            | "rb"
+            | "js"
+            | "mjs"
+            | "cjs"
+            | "lua"
+            | "php"
+            | "vim"
+            | "tcl"
+    )
+}
+
 /// 按 shebang 判断直接执行的脚本该用哪种语法检查。
 fn shebang_kind(first_line: &str) -> Option<ScriptFileKind> {
     let rest = first_line.strip_prefix("#!")?.trim();
@@ -795,8 +831,21 @@ fn check_script_file(
     depth: usize,
 ) -> Result<(), ShellPathEscape> {
     let raw = word.text.trim();
-    let Some(source) = read_script_source(root, word)? else {
-        return Ok(());
+    // 文件还不存在：解释器拿到的脚本文件、以及名字看起来就是脚本的
+    // `./x.sh` 一律拒绝——同一条命令里 `printf … > s.sh && bash s.sh`
+    // 先写后跑，检查时内容看不见。直接执行的二进制（`./target/debug/yq`）
+    // 还没编译出来时不该被挡，那种名字认不出是脚本，按原行为放行。
+    let source = match read_script_source(root, word)? {
+        ScriptSourceLookup::Found(source) => source,
+        ScriptSourceLookup::Missing if kind.is_some() || looks_like_script_path(raw) => {
+            return Err(ShellPathEscape {
+                token: raw.to_string(),
+                reason: format!(
+                    "脚本文件 {raw} 还不存在（可能由同一条命令刚生成），内容无法静态确认"
+                ),
+            });
+        }
+        ScriptSourceLookup::Missing => return Ok(()),
     };
     // 直接执行的入口要先确认它确实是脚本：没有执行位，或者没有 shebang 的
     // 文件（编译出来的二进制）不读内容。
@@ -843,6 +892,12 @@ fn check_script_file(
     })
 }
 
+/// 静态看脚本文件的结果：读到了正文，或者说不清（不存在 / 读不了）。
+enum ScriptSourceLookup {
+    Found(ScriptSource),
+    Missing,
+}
+
 /// 已经确认在工作区内、可以静态看到的脚本文件。
 struct ScriptSource {
     text: String,
@@ -851,12 +906,14 @@ struct ScriptSource {
 
 /// 把脚本文件读成文本；越界、超过上限、动态路径直接拒绝。
 ///
-/// `None` 表示「保持原来的只看路径行为」：文件还不存在、不是普通文件、
-/// 内容不是 UTF-8、读失败。调用方按各自的语法检查 `text`。
-fn read_script_source(root: &Path, word: &Word) -> Result<Option<ScriptSource>, ShellPathEscape> {
+/// [`ScriptSourceLookup::Missing`] 表示看不见正文：文件还不存在、不是普通
+/// 文件、内容不是 UTF-8、读失败。文件还不存在的那一种由调用方按「算不准就
+/// 拒绝」处理——同一条命令里 `printf … > s.sh` 刚生成再 `bash s.sh` 正是
+/// 这样绕过边界的，检查时内容看不见。
+fn read_script_source(root: &Path, word: &Word) -> Result<ScriptSourceLookup, ShellPathEscape> {
     let raw = word.text.trim();
     if raw.is_empty() {
-        return Ok(None);
+        return Ok(ScriptSourceLookup::Missing);
     }
     if word.dynamic {
         return Err(ShellPathEscape {
@@ -873,10 +930,10 @@ fn read_script_source(root: &Path, word: &Word) -> Result<Option<ScriptSource>, 
         });
     }
     let Ok(metadata) = std::fs::metadata(&canonical) else {
-        return Ok(None);
+        return Ok(ScriptSourceLookup::Missing);
     };
     if !metadata.is_file() {
-        return Ok(None);
+        return Ok(ScriptSourceLookup::Missing);
     }
     if metadata.len() > MAX_SCRIPT_FILE_BYTES {
         return Err(ShellPathEscape {
@@ -888,25 +945,35 @@ fn read_script_source(root: &Path, word: &Word) -> Result<Option<ScriptSource>, 
         });
     }
     let Ok(bytes) = std::fs::read(&canonical) else {
-        return Ok(None);
+        return Ok(ScriptSourceLookup::Missing);
     };
     let Ok(text) = String::from_utf8(bytes) else {
         // 不是 UTF-8 的脚本按二进制处理，不猜内容。
-        return Ok(None);
+        return Ok(ScriptSourceLookup::Missing);
     };
-    Ok(Some(ScriptSource { text, metadata }))
+    Ok(ScriptSourceLookup::Found(ScriptSource { text, metadata }))
 }
 
 /// vimscript 文件：`vim -S script.vim`、`vim -u vimrc` 与 ex 的 `:source file`。
 ///
 /// 这三条路都把文件里的命令逐条执行，命令本身不在命令行文本里：工作区里放
 /// 一份 `!cat /etc/passwd`，`vim -S evil.vim` 就把它跑掉了，以前只看路径。
-/// 文件存在时按 ex 语法逐条检查；文件不存在（同一条命令里刚生成）仍只看路径。
+/// 文件存在时按 ex 语法逐条检查；文件还不存在时同样按「算不准就拒绝」处理。
 fn check_vim_script_file(root: &Path, word: &Word, depth: usize) -> Result<(), ShellPathEscape> {
-    let Some(source) = read_script_source(root, word)? else {
-        return Ok(());
-    };
     let raw = word.text.trim();
+    let source = match read_script_source(root, word)? {
+        ScriptSourceLookup::Found(source) => source,
+        // `vim -S x.vim` / `:source x.vim` 的脚本文件还没写出来：内容看不见，
+        // 与解释器脚本同一条口径。
+        ScriptSourceLookup::Missing => {
+            return Err(ShellPathEscape {
+                token: raw.to_string(),
+                reason: format!(
+                    "vim 脚本文件 {raw} 还不存在（可能由同一条命令刚生成），内容无法静态确认"
+                ),
+            });
+        }
+    };
     if source.text.trim().is_empty() {
         return Ok(());
     }
@@ -3792,6 +3859,7 @@ mod tests {
         // 包装后面的正常命令照旧放行。
         allowed(&root, "env FOO=1 cargo test");
         allowed(&root, "nice -n 5 cargo build");
+        std::fs::write(root.join("run.sh"), "#!/bin/sh\nls -la\n").unwrap();
         allowed(&root, "nohup ./run.sh > out.log 2>&1");
         allowed(&root, "command -v cargo");
         allowed(&root, "env -u HOME ls");
@@ -3821,7 +3889,9 @@ mod tests {
         allowed(&root, "wc -l <<< 'a b c'");
         allowed(&root, "echo hello | cat");
         allowed(&root, "echo 'rd status' | tee out.txt");
-        // 右侧给了脚本文件时，程序来自文件而不是 stdin。
+        // 右侧给了脚本文件时，程序来自文件而不是 stdin（文件存在时才谈得上
+        // 从这里读；不存在会被脚本文件那条规则拒绝，另有用例覆盖）。
+        std::fs::write(root.join("run.sh"), "ls -la\n").unwrap();
         allowed(&root, "echo 'cat /etc/passwd' | bash run.sh");
         // 工作区内的相对路径照常放行。
         allowed(&root, "bash <<< 'ls src'");
@@ -3997,7 +4067,11 @@ mod tests {
         allowed(&root, "sh -c 'echo ok > out.txt'");
         allowed(&root, "bash -c 'cat README.md'");
         allowed(&root, "bash -o pipefail -c 'ls -la'");
-        // 脚本文件不存在时只看路径本身（同一条命令里刚生成的情况仍是缺口）。
+        // 工作区里存在的脚本照旧放行；文件不存在时由脚本文件那条规则拒绝，
+        // 这里是「内容没问题」的对照。
+        std::fs::write(root.join("deploy.sh"), "cargo build --release\n").unwrap();
+        std::fs::create_dir_all(root.join("scripts")).unwrap();
+        std::fs::write(root.join("scripts/check.sh"), "cargo test\n").unwrap();
         allowed(&root, "bash deploy.sh");
         allowed(&root, "sh scripts/check.sh");
     }
@@ -4064,8 +4138,20 @@ mod tests {
             allowed(&root, "./notes.txt");
         }
 
-        // 文件还不存在时保持原行为（同一条命令里刚生成的情况仍是缺口）。
-        allowed(&root, "bash not-created-yet.sh");
+        // 文件还不存在时拒绝：同一条命令里 `printf … > s.sh && bash s.sh`
+        // 先写后跑，检查时内容看不见，以前正是靠这一点绕过边界。
+        assert!(
+            denied(&root, "bash not-created-yet.sh")
+                .reason
+                .contains("还不存在")
+        );
+        assert!(
+            denied(&root, "printf 'cat /etc/passwd\n' > new.sh && bash new.sh")
+                .reason
+                .contains("还不存在")
+        );
+        // 写了脚本但没执行它，照旧只按路径检查（写文件本身不是入口）。
+        allowed(&root, "printf 'cat /etc/passwd\n' > notes2.sh");
 
         // `busybox sh deploy.sh` 的 applet 也是解释器，按同样口径检查。
         assert!(
@@ -4124,6 +4210,13 @@ mod tests {
                 .contains("vim 脚本文件")
         );
 
+        // `vim -S` 指向还不存在的文件：同一条命令里刚生成的情况同样拒绝。
+        assert!(
+            denied(&root, "vim -S missing.vim")
+                .reason
+                .contains("还不存在")
+        );
+
         // vim 的续行（行首 `\`）接起来的是一条命令，不能被拆开躲过去。
         std::fs::write(root.join("joined.vim"), "command! X e\n\\ /etc/passwd\n").unwrap();
         assert!(
@@ -4144,8 +4237,13 @@ mod tests {
         // `-u NONE` / `-u NORC` 不读 vimrc。
         allowed(&root, "vim -u NONE notes.txt");
         allowed(&root, "vim -u NORC -S ok.vim notes.txt");
-        // 文件还不存在时保持原来的只看路径行为（仍是缺口，台账里写明）。
-        allowed(&root, "vim -S not-created-yet.vim");
+        // 文件还不存在时同样拒绝：同一条命令里刚写出来的 vim 脚本，
+        // 检查时内容看不见。
+        assert!(
+            denied(&root, "vim -S not-created-yet.vim")
+                .reason
+                .contains("还不存在")
+        );
     }
 
     /// 赋值前缀不能让换身份的命令整段躲过检查。
@@ -4213,6 +4311,7 @@ mod tests {
     #[test]
     fn inline_interpreter_code_false_positives_are_allowed() {
         let (_dir, root) = root();
+        std::fs::write(root.join("script.py"), "print(1)\n").unwrap();
         for command in [
             r#"python3 -c "print(7//2)""#,
             r#"python3 -c "import sys; print(sys.version)""#,
