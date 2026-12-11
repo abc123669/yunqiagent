@@ -696,7 +696,8 @@ fn check_program_text(root: &Path, code: &str) -> Result<(), ShellPathEscape> {
 /// `bash deploy.sh` 只看 `deploy.sh` 这个路径本身，文件里写什么原来没人看：
 /// 工作区里放一份 `cat /etc/passwd`，再让解释器执行它，边界就被绕过去了。
 /// 文件**已经存在**时按这里的语法再查一遍；文件还不存在（例如同一条命令
-/// 前面才 `cat > s.sh` 生成）时保持原行为，仍然记为未覆盖的缺口。
+/// 前面才 `cat > s.sh` 生成）时**直接拒绝**——内容静态看不见，就按「算不准
+/// 就拒绝」处理，见 [`check_script_file`] 的 `ScriptSourceLookup::Missing` 分支。
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ScriptFileKind {
     /// shell 语法：按命令文本递归检查。
