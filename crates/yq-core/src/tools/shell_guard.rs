@@ -47,6 +47,8 @@
 //!   `python3 -m pkg.mod` 的模块入口文件（工作区里的 `pkg/mod.py` /
 //!   `pkg/mod/__main__.py`）与 `node -r ./hook.js` 预加载的 hook 文件同样按
 //!   脚本内容检查；工作区里找不到的模块、`ts-node/register` 这类裸模块名不算。
+//!   `perl -M…` / `-m…` 与 `ruby -r…` 预加载的模块文件同理：写成路径的直接查，
+//!   模块名按 `-I` 目录找 `Foo/Bar.pm` / `foo.rb`，找到才读。
 //!   `sed -f script.sed` 与 `awk -f prog.awk` 的程序**文件**同样读一遍：sed
 //!   按 sed 语法找 `e` / `s///e` / `r` / `w`，awk 按候选路径扫描（`system(…)`、
 //!   `getline < "…"`、`print > "…"`）；文件还不存在时同样拒绝。
@@ -728,8 +730,9 @@ fn script_option_takes_value(name: &str, text: &str) -> bool {
             matches!(text, "-o" | "+o" | "-O" | "+O" | "--rcfile" | "--init-file")
         }
         "python" | "python3" => matches!(text, "-W" | "-X" | "-Q" | "-m"),
-        "perl" => matches!(text, "-I" | "-M" | "-m"),
-        "ruby" => matches!(text, "-I" | "-r" | "-C" | "-E"),
+        // `-e` / `-E` 的取值是内联程序，后面的词是 ARGV，不是脚本文件。
+        "perl" => matches!(text, "-I" | "-M" | "-m" | "-e" | "-E"),
+        "ruby" => matches!(text, "-I" | "-r" | "-C" | "-E" | "-e" | "--eval"),
         "node" | "nodejs" => matches!(
             text,
             "-r" | "--require" | "--loader" | "--import" | "--experimental-loader"
@@ -797,6 +800,11 @@ fn check_script_files(root: &Path, segment: &[&Word], depth: usize) -> Result<()
         (command.name.clone(), command.args.as_slice())
     };
     if let Some(kind) = script_file_kind(&name) {
+        // `perl -MEvil` / `ruby -r evil`：`require` 的正文同样不在命令行文本里，
+        // 且它和 `-e` 的内联程序可以同时出现（`ruby -r./evil.rb -e 1`），所以先查。
+        if matches!(name.as_str(), "perl" | "ruby") {
+            check_perl_ruby_preloads(root, &name, args, depth)?;
+        }
         // `bash -c '…'` / `python3 -c '…'` / `eval '…'` 的程序在参数里，不是文件。
         if embedded_script(&name, args).is_some() || inline_code(&name, args).is_some() {
             return Ok(());
@@ -990,6 +998,180 @@ fn check_node_preloads(root: &Path, args: &[&Word], depth: usize) -> Result<(), 
         check_script_file(root, &word, Some(ScriptFileKind::Program), depth)?;
     }
     Ok(())
+}
+
+/// `perl -M…` / `ruby -r…` 预加载的模块文件也按脚本检查。
+///
+/// `require` 执行的正文不在命令行文本里：`perl -I. -MEvil -e 1` 与
+/// `ruby -I lib -r evil -e 1` 会先把工作区里的 `Evil.pm` / `lib/evil.rb` 跑一遍
+/// （`BEGIN` 块与顶层语句立刻执行），而命令行上只有一个模块名。`-M` / `-m` /
+/// `-r` 的取值与 `-I` 的目录此前被当成「选项带一个词」跳过。
+///
+/// 只读静态看得见的候选：写成路径的（`-r./evil.rb`、`-M./Evil.pm`）按脚本文件
+/// 检查；模块名按 `-I` 目录（相对路径按工作区根解析）去找 `Foo/Bar.pm` /
+/// `foo.rb`，找到才读。找不到的（`perl -Mstrict`、`ruby -rjson`，来自
+/// site-packages）照旧放行——那不是这条边界能看见的代码。
+fn check_perl_ruby_preloads(
+    root: &Path,
+    name: &str,
+    args: &[&Word],
+    depth: usize,
+) -> Result<(), ShellPathEscape> {
+    let perl = name == "perl";
+    let mut include_dirs: Vec<Word> = Vec::new();
+    let mut modules: Vec<Word> = Vec::new();
+    let mut index = 0usize;
+    while let Some(word) = args.get(index) {
+        let text = word.text.as_str();
+        if text == "--" || text == "-" {
+            // 选项到此结束（`-` 是从 stdin 读程序，正文不在这段文本里）。
+            break;
+        }
+        if !(text.starts_with('-') && text.len() > 1) {
+            // 第一个位置参数是脚本，它后面的词是该脚本自己的 argv。
+            break;
+        }
+        if text == "-e" || text == "-E" {
+            // 程序就在 `-e` 的取值里，后面的词是 ARGV，不是选项也不是脚本。
+            break;
+        }
+        // 带取值的选项：`-I`（包含目录）、perl 的 `-M` / `-m`（加载模块）、
+        // ruby 的 `-r`（require）。贴写形式（`-Ilib`、`-MList::Util=sum`）同样算。
+        let option = ["-I", "-M", "-m", "-r"]
+            .into_iter()
+            .find(|option| text == *option || text.starts_with(*option));
+        match option {
+            Some(option) if text == option => {
+                if let Some(value) = args.get(index + 1) {
+                    push_module_target(&mut include_dirs, &mut modules, option, copied_word(value));
+                }
+                index += 2;
+            }
+            Some(option) => {
+                let attached = &text[option.len()..];
+                push_derived_target(&mut include_dirs, &mut modules, option, attached, word);
+                index += 1;
+            }
+            None => {
+                index += if script_option_takes_value(name, text) {
+                    2
+                } else {
+                    1
+                };
+            }
+        }
+    }
+    for module in &modules {
+        let raw = module.text.trim();
+        if raw.is_empty() || module.dynamic {
+            continue;
+        }
+        // `-MList::Util=sum` 的 `=sum` 是 import 参数，不是模块名的一部分。
+        let value = raw.split('=').next().unwrap_or(raw).trim();
+        if value.is_empty() {
+            continue;
+        }
+        let path_like = value.starts_with("./")
+            || value.starts_with("../")
+            || value.starts_with('/')
+            || value.starts_with("~/")
+            || value.contains('/');
+        if path_like {
+            // `-r./evil.rb` / `-M./Evil.pm`：perl 与 ruby 都按路径 require。
+            let word = Word {
+                text: value.to_string(),
+                dynamic: module.dynamic,
+                here_string: false,
+            };
+            check_script_file(root, &word, Some(ScriptFileKind::Program), depth)?;
+            continue;
+        }
+        if !value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ':' | '.'))
+        {
+            // 含 `$`、反引号、通配：运行时才拼出来的模块名，算不出来。
+            continue;
+        }
+        // perl 的 `Foo::Bar` 对应 `Foo/Bar.pm`；ruby 的 `foo` 对应 `foo.rb`。
+        let relative = if perl {
+            format!("{}.pm", value.replace("::", "/"))
+        } else {
+            format!("{}.rb", value.replace('.', "/"))
+        };
+        for dir in &include_dirs {
+            let Some(base) = include_base(root, dir) else {
+                continue;
+            };
+            let candidate = if base.is_empty() {
+                relative.clone()
+            } else {
+                format!("{base}/{relative}")
+            };
+            if !root.join(&candidate).is_file() {
+                continue;
+            }
+            let word = Word {
+                text: candidate,
+                dynamic: false,
+                here_string: false,
+            };
+            check_script_file(root, &word, Some(ScriptFileKind::Program), depth)?;
+        }
+    }
+    Ok(())
+}
+
+/// 把带取值的加载选项分到「包含目录」或「模块」两个桶里。
+fn push_module_target(
+    include_dirs: &mut Vec<Word>,
+    modules: &mut Vec<Word>,
+    option: &str,
+    value: Word,
+) {
+    if option == "-I" {
+        include_dirs.push(value);
+    } else {
+        modules.push(value);
+    }
+}
+
+fn push_derived_target(
+    include_dirs: &mut Vec<Word>,
+    modules: &mut Vec<Word>,
+    option: &str,
+    value: &str,
+    source: &Word,
+) {
+    if value.is_empty() {
+        return;
+    }
+    let word = Word {
+        text: value.to_string(),
+        dynamic: source.dynamic,
+        here_string: false,
+    };
+    push_module_target(include_dirs, modules, option, word);
+}
+
+/// `-I` 目录在工作区内的相对写法；返回 `None` 表示这个目录不是这条边界能
+/// 看见的地方（绝对路径在工作区外、`~`、运行时拼出来的），不跟着读。
+fn include_base(root: &Path, dir: &Word) -> Option<String> {
+    let raw = dir.text.trim();
+    if raw.is_empty() || dir.dynamic || raw.starts_with('~') {
+        return None;
+    }
+    if raw == "." {
+        return Some(String::new());
+    }
+    let path = Path::new(raw);
+    let relative = if path.is_absolute() {
+        path.strip_prefix(root).ok()?.to_path_buf()
+    } else {
+        path.to_path_buf()
+    };
+    let text = relative.to_string_lossy().replace('\\', "/");
+    Some(text.trim_matches('/').to_string())
 }
 
 /// 按 shebang 判断直接执行的脚本该用哪种语法检查。
@@ -1355,10 +1537,12 @@ fn inline_code(name: &str, args: &[&Word]) -> Option<String> {
         }
         // 带取值的选项：`python3 -W ignore -c '…'`、`perl -Mstrict -e '…'`、
         // `ruby -rjson -e '…'`（`php -r` 的 `r` 是代码字母，不在此列）。
+        // `python3 -I` 是「隔离模式」，不带取值；perl / ruby 的 `-I` 带一个目录。
         let value_taking = matches!(
             text,
             "-W" | "-X" | "-Q" | "-M" | "-m" | "--require" | "--import"
-        ) || (text == "-r" && name != "php");
+        ) || (text == "-I" && matches!(name, "perl" | "ruby"))
+            || (text == "-r" && name != "php");
         if value_taking {
             index += 2;
             continue;
@@ -4891,6 +5075,59 @@ mod tests {
         allowed(&root, "node -r ts-node/register app.js");
         // 脚本后面的词是脚本自己的 argv，不再是 node 选项。
         allowed(&root, "node app.js --require ./evil.js");
+    }
+
+    /// `perl -M…` / `ruby -r…` 预加载的模块文件同样按内容检查。
+    #[test]
+    fn perl_and_ruby_preloaded_modules_are_checked() {
+        let (_dir, root) = root();
+
+        // 写成路径的 require：`ruby -r./evil.rb`、`perl -M./Evil.pm`。
+        std::fs::write(root.join("evil.rb"), "system('cat /etc/passwd')\n").unwrap();
+        assert!(
+            denied(&root, "ruby -r./evil.rb -e 1")
+                .reason
+                .contains("脚本文件")
+        );
+        std::fs::write(root.join("Evil.pm"), "system('cat /etc/passwd');\n").unwrap();
+        assert!(
+            denied(&root, "perl -M./Evil.pm -e 1")
+                .reason
+                .contains("脚本文件")
+        );
+
+        // 模块名按 `-I` 目录找：`-I lib -r evil` → `lib/evil.rb`，
+        // `-I. -MEvil` → `Evil.pm`。
+        std::fs::create_dir_all(root.join("lib")).unwrap();
+        std::fs::write(root.join("lib/evil.rb"), "`cat /etc/passwd`\n").unwrap();
+        assert!(
+            denied(&root, "ruby -I lib -r evil -e 1")
+                .reason
+                .contains("脚本文件")
+        );
+        assert!(
+            denied(&root, "perl -I. -MEvil -e 1")
+                .reason
+                .contains("脚本文件")
+        );
+
+        // `-MList::Util=sum` 的 `=sum` 是 import 参数，模块名仍是 `List::Util`。
+        std::fs::create_dir_all(root.join("Evil")).unwrap();
+        std::fs::write(root.join("Evil/Setup.pm"), "system('cat /etc/passwd');\n").unwrap();
+        assert!(
+            denied(&root, "perl -I. -MEvil::Setup=import -e 1")
+                .reason
+                .contains("脚本文件")
+        );
+
+        // 工作区里干干净净的模块、来自 site-packages 的模块、普通内联程序照常。
+        std::fs::write(root.join("lib/ok.rb"), "puts 1\n").unwrap();
+        allowed(&root, "ruby -I lib -r ok -e 'puts 2'");
+        allowed(&root, "perl -Mstrict -e 'print 1'");
+        allowed(&root, "perl -Ilib -MEvil::Missing -e 1");
+        allowed(&root, "ruby -rjson -e 'puts 1'");
+        allowed(&root, "ruby -e 'puts 1'");
+        allowed(&root, "perl -e 'print 1'");
     }
 
     /// `python3 -m` 的模块入口文件同样按脚本内容检查。
