@@ -37,7 +37,7 @@ SEC-05 静态旁路清理转到补齐能力上限，这份文档就是那次转�
 
 | 缺口 | 代码位置 | 影响 |
 |---|---|---|
-| REPL 每进程从空历史开始，不读回上次对话 | `crates/yq-cli/src/main.rs:2810`（`let mut history = Vec::new()`） | 关掉终端再打开，「上次聊到哪」就断了；只剩记忆条目，没有对话上下文 |
+| ~~REPL 每进程从空历史开始，不读回上次对话~~（2026-12-11 已补：`repl --session <uuid>` 用与桌面桥逐字相同的查询回读最近 40 条，见 `crates/yq-cli/src/main.rs` 的 `load_session_history`） | `crates/yq-cli/src/main.rs`（`cmd_repl`） | 剩「默认续上一场」：现在必须显式给 `--session`，没有 `--continue` / 自动挑最近会话 |
 | 桌面桥反而会回读 | `crates/yq-cli/src/desktop.rs:127`（`FROM sessions ... LIMIT 40`） | 两条入口的连续性不一致：桌面能接着聊，CLI 不能 |
 | 没有会话归档闭环 | `crates/yq-memory/src/lib.rs:7` 定义了 `session_summary`，但没有代码在会话结束时自动写 | 长会话的结论只能靠模型当场决定要不要 `memory add`，容易漏 |
 | 记忆注入只有字符预算，没有「本轮最相关」的二次筛选 | `crates/yq-core/src/tools/memory.rs:357`（`build_memory_block`） | 记忆变多后，前几条占满预算，后面的相关条目被挤掉 |
@@ -91,7 +91,7 @@ SEC-05 静态旁路清理转到补齐能力上限，这份文档就是那次转�
 ## 推进顺序（后续每轮取一项，一个 PR）
 
 1. **时间感知**：把「现在」注入动态区（不动固定区字节），让相对时间可换算。
-2. **REPL 跨会话续聊**：与桌面桥对齐，按会话 ID 回读最近若干条。
+2. ~~**REPL 跨会话续聊**：与桌面桥对齐，按会话 ID 回读最近若干条。~~ 已完成（2026-12-11，`--session` 路径）。
 3. **会话归档**：会话结束/`/new` 时写 `session_summary`，下一轮自动带上。
 4. **persona 读写入口**：`yq persona show|set`，并支持会话内热加载。
 5. **定时提醒**：`remind` 语义 + 到点投递到当前入口。
