@@ -766,9 +766,9 @@ fn print_cache_prefix(prefix: &StaticPrefix) {
 /// 建立连接池（配置来自 ~/.yunqiagent/config.toml，回退环境变量）。
 pub(crate) async fn pool() -> Result<sqlx::PgPool> {
     let cfg = AppConfig::load();
-    let pool = yq_db::connect(&cfg.database.url)
-        .await
-        .context("无法连接数据库，请检查 DATABASE_URL 或 ~/.yunqiagent/config.toml 的 [database].url")?;
+    let pool = yq_db::connect(&cfg.database.url).await.context(
+        "无法连接数据库，请检查 DATABASE_URL 或 ~/.yunqiagent/config.toml 的 [database].url",
+    )?;
     Ok(pool)
 }
 
