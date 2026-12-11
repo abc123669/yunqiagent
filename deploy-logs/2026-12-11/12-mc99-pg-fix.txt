@@ -1,0 +1,10 @@
+===== mc99 分布式 PG 修复 2026-12-11 22:14:37 =====
+根因: 宿主 /home/yunqi/yunqiagent-work/pgdata 属主为 1000:1000，容器内 postgres uid=999 → Permission denied
+镜像: docker.m.daocloud.io/pgvector/pgvector:pg16 (mc99 为 x86_64，pg16 可用)
+修复: sudo chown -R 999:999 /home/yunqi/yunqiagent-work/pgdata; sudo docker restart yunqiagent-pg
+验证: pg_isready=accepting; _sqlx_migrations max=11; public 表=48; master 日志不再有 Permission denied
+
+===== 但暴露协议错配 =====
+树莓派 worker 升级 v2.0 后协议 version=3；mc99 master(core-011-1122) 要求 protocol 1
+日志: 'Worker connection ended: Master service error: worker protocol version 3 is unsupported; Master requires 1'
+结论: 需升级 mc99 分布式 master + worker 到 v2.0（三端对齐，Windows 需交叉编译 exe）
