@@ -711,6 +711,9 @@ const SCRIPT_FILE_INTERPRETERS: &[(&str, ScriptFileKind)] = &[
     ("node", ScriptFileKind::Program),
     ("nodejs", ScriptFileKind::Program),
     ("lua", ScriptFileKind::Program),
+    ("tclsh", ScriptFileKind::Program),
+    ("wish", ScriptFileKind::Program),
+    ("expect", ScriptFileKind::Program),
 ];
 
 /// 脚本文件内容的检查上限。超过就拒绝，而不是扫一段截断的文本。
@@ -822,6 +825,16 @@ fn check_script_files(root: &Path, segment: &[&Word], depth: usize) -> Result<()
         // `node -r ./hook.js`：启动前先执行的 hook 文件同样不在命令行文本里。
         if matches!(name.as_str(), "node" | "nodejs") {
             check_node_preloads(root, args, depth)?;
+        }
+        // `expect -f script.exp` / `--file=script.exp`：exp 脚本是这个选项的
+        // 取值，expect 没有「位置参数就是脚本」的写法。
+        if name == "expect" {
+            if let Some(word) = expect_script_word(args) {
+                return check_script_file(root, &word, Some(ScriptFileKind::Program), depth);
+            }
+            // 没有 `-f`：expect 的位置参数不是脚本（`expect -c '…'` 已经在上面
+            // 按内联代码查过了），不再往下按「第一个非选项词是脚本」找。
+            return Ok(());
         }
         let Some(word) = script_file_word(&name, args) else {
             return Ok(());
@@ -1174,6 +1187,47 @@ fn include_base(root: &Path, dir: &Word) -> Option<String> {
     Some(text.trim_matches('/').to_string())
 }
 
+/// `expect -f script.exp` / `--file=script.exp` 指到的 exp 脚本。
+///
+/// exp 脚本里 `spawn` / `exec` 起的是真实进程：工作区里放一份
+/// `spawn cat /etc/passwd`，`expect -f evil.exp` 就把边界绕过去了，而
+/// 命令行文本里只有一个相对路径。
+fn expect_script_word(args: &[&Word]) -> Option<Word> {
+    let mut index = 0usize;
+    while let Some(word) = args.get(index) {
+        let text = word.text.as_str();
+        if text == "--" {
+            break;
+        }
+        if matches!(text, "-f" | "--file") {
+            return args.get(index + 1).map(|word| copied_word(word));
+        }
+        if let Some(value) = text.strip_prefix("--file=") {
+            if value.is_empty() {
+                return None;
+            }
+            return Some(Word {
+                text: value.to_string(),
+                dynamic: word.dynamic,
+                here_string: false,
+            });
+        }
+        if text.starts_with('-') && text.len() > 1 {
+            // `-c '…'` 是内联命令（由 [`check_inline_code`] 看），其余带取值的
+            // 短选项先跳过，别把它的值当成脚本。
+            index += if matches!(text, "-c" | "-d" | "-D") {
+                2
+            } else {
+                1
+            };
+            continue;
+        }
+        // expect 没有位置参数形式的脚本。
+        break;
+    }
+    None
+}
+
 /// 按 shebang 判断直接执行的脚本该用哪种语法检查。
 fn shebang_kind(first_line: &str) -> Option<ScriptFileKind> {
     let rest = first_line.strip_prefix("#!")?.trim();
@@ -1487,6 +1541,7 @@ const INLINE_CODE_FLAGS: &[(&str, &[&str])] = &[
     ("node", &["e", "p"]),
     ("nodejs", &["e", "p"]),
     ("php", &["r"]),
+    ("expect", &["c"]),
 ];
 
 /// 程序取第一个非选项参数的解释器（`awk '…' file`）。
@@ -5128,6 +5183,39 @@ mod tests {
         allowed(&root, "ruby -rjson -e 'puts 1'");
         allowed(&root, "ruby -e 'puts 1'");
         allowed(&root, "perl -e 'print 1'");
+    }
+
+    /// `tclsh` / `wish` / `expect` 的脚本文件同样按内容检查。
+    #[test]
+    fn tcl_and_expect_script_files_are_checked() {
+        let (_dir, root) = root();
+
+        // tclsh 的位置参数就是脚本：`exec` 起的是真实进程。
+        std::fs::write(root.join("evil.tcl"), "exec cat /etc/passwd\n").unwrap();
+        assert!(denied(&root, "tclsh evil.tcl").reason.contains("脚本文件"));
+        // expect 走 `-f`（连写与 `--file=` 都算），位置参数不是脚本。
+        std::fs::write(root.join("evil.exp"), "spawn cat /etc/passwd\n").unwrap();
+        assert!(
+            denied(&root, "expect -f evil.exp")
+                .reason
+                .contains("脚本文件")
+        );
+        assert!(
+            denied(&root, "expect --file=evil.exp")
+                .reason
+                .contains("脚本文件")
+        );
+        // `expect -c '…'` 的内联命令按候选路径检查。
+        let escape = denied(&root, "expect -c 'spawn cat /etc/passwd'");
+        assert!(escape.token.contains("/etc/passwd"), "{escape}");
+
+        // 普通脚本与没有脚本文件的调用照常放行。
+        std::fs::write(root.join("ok.tcl"), "puts {hi}\n").unwrap();
+        allowed(&root, "tclsh ok.tcl");
+        std::fs::write(root.join("ok.exp"), "set timeout 1\nspawn ssh host\n").unwrap();
+        allowed(&root, "expect -f ok.exp");
+        allowed(&root, "expect -c 'set timeout 1'");
+        allowed(&root, "tclsh");
     }
 
     /// `python3 -m` 的模块入口文件同样按脚本内容检查。
