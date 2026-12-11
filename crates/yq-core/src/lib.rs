@@ -21,7 +21,10 @@ pub use error::{CoreError, ToolError};
 pub use message::{Message, Role, ToolCall, ToolResult};
 pub use ops::{BackupConfig, BackupQueue, DangerOp, OpType};
 pub use persona::Persona;
-pub use prompt::{BuiltContext, ContextBuilder, STATIC_RULES, SYSTEM_PROMPT, StaticPrefix};
+pub use prompt::{
+    BuiltContext, ContextBuilder, STATIC_RULES, SYSTEM_PROMPT, StaticPrefix, current_time_notice,
+    time_notice,
+};
 pub use text::{truncate, truncate_ellipsis, truncate_with_marker};
 pub use tools::{
     Tool, ToolDefinition, ToolRegistry, WorkspaceBoundary, confine_path, unattended_workspace,
