@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 打第一版可用二进制包。
 #
-# 包里只有本仓库能编出来的两个程序、两份许可证、docs/first-usable.md
+# 包里只有本仓库能编出来的两个程序、两份许可证、docs/first-usable.md、docs/quickstart.md、两个 quickstart 脚本
 # 和中文 PACK-README。没有图形桌面，也不读取 .env。
 # 不调用 release-cutover.sh，不改 systemd，不碰生产。
 #
@@ -101,6 +101,9 @@ for required in \
   LICENSE-MIT \
   LICENSE-APACHE \
   docs/first-usable.md \
+  docs/quickstart.md \
+  scripts/quickstart.sh \
+  scripts/quickstart.ps1 \
   packaging/PACK-README.md
 do
   if [[ ! -f "$required" ]]; then
@@ -132,12 +135,16 @@ grep -q 'yunqiagent-worker' <<<"$worker_help"
 name="yunqiagent-${VERSION}-${os_slug}-x86_64"
 stage="$ROOT/dist/$name"
 rm -rf "$stage"
-mkdir -p "$stage/docs"
+mkdir -p "$stage/docs" "$stage/scripts"
 
 cp "$cli" "$worker" "$stage/"
 chmod 755 "$stage/yunqiagent$exe" "$stage/yunqiagent-worker$exe" || true
 cp "$ROOT/LICENSE-MIT" "$ROOT/LICENSE-APACHE" "$stage/"
 cp "$ROOT/docs/first-usable.md" "$stage/docs/first-usable.md"
+cp "$ROOT/docs/quickstart.md" "$stage/docs/quickstart.md"
+cp "$ROOT/scripts/quickstart.sh" "$stage/scripts/quickstart.sh"
+cp "$ROOT/scripts/quickstart.ps1" "$stage/scripts/quickstart.ps1"
+chmod 755 "$stage/scripts/quickstart.sh" || true
 pack_tag="v${VERSION}"
 PACK_TAG="$pack_tag" SRC="$ROOT/packaging/PACK-README.md" DST="$stage/PACK-README.md" "$PY" - <<'PY'
 import os
@@ -258,6 +265,9 @@ required = [
     "BUILD.txt",
     "SHA256SUMS",
     "docs/first-usable.md",
+    "docs/quickstart.md",
+    "scripts/quickstart.sh",
+    "scripts/quickstart.ps1",
 ]
 missing = [rel for rel in required if not os.path.isfile(member(rel))]
 if missing:

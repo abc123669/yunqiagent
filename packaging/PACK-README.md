@@ -13,7 +13,9 @@
 - `yunqiagent`（Windows 上是 `yunqiagent.exe`）：主程序。迁移、配置、Hub、Master 都在这里。Master 是子命令 `master`，不是第三个文件。
 - `yunqiagent-worker`：本机执行器。连上 Master 之后跑任务。必须和主程序来自同一次发布。
 - `LICENSE-MIT`、`LICENSE-APACHE`：双许可。
-- `docs/first-usable.md`：配置、数据库和冒烟。先读这一页。
+- `docs/quickstart.md`：**最快上手**——三条命令开始对话。想马上聊，读这一页。
+- `scripts/quickstart.sh`（Linux）、`scripts/quickstart.ps1`（Windows）：一条命令起库、迁移、进 REPL。
+- `docs/first-usable.md`：迁移、Hub、Worker、Master 与冒烟的完整口径。
 - `BUILD.txt`：版本、编译目标和提交号。
 
 ## 怎么跑
@@ -32,6 +34,18 @@ Windows 在该目录打开 PowerShell：
 .\yunqiagent.exe --help
 .\yunqiagent-worker.exe --help
 ```
+
+最快到「能对话」：装 Docker，然后在解压目录
+
+```bash
+bash scripts/quickstart.sh        # Linux
+```
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\quickstart.ps1   # Windows
+```
+
+它会起一个只监听 `127.0.0.1` 的 pgvector 容器、问你模型地址 / 模型名 / 令牌、跑迁移，然后进 REPL。细节和没有 Docker 时的走法见 `docs/quickstart.md`。
 
 配置在家目录的 `.yunqiagent/config.toml`。Windows 上请先设置 `HOME`，指向你要放配置的用户目录。没有 `HOME` 时，主程序会把配置写到当前目录的 `.yunqiagent`，Worker 还会看 `USERPROFILE`，两边可能不是同一个地方。
 

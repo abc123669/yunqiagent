@@ -768,7 +768,7 @@ pub(crate) async fn pool() -> Result<sqlx::PgPool> {
     let cfg = AppConfig::load();
     let pool = yq_db::connect(&cfg.database.url)
         .await
-        .context("无法连接数据库，请检查 ~/.yunqiagent/config.toml 的 [database].url")?;
+        .context("无法连接数据库，请检查 DATABASE_URL 或 ~/.yunqiagent/config.toml 的 [database].url")?;
     Ok(pool)
 }
 

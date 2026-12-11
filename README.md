@@ -184,7 +184,7 @@ YunqiAgent 的本体专注于认知、记忆、规划、决策与陪伴，将复
 
 ## 从源码跑起来
 
-桌面和 TUI 不是这条线的前提。第一版可用的命令行与 Worker 包在预发布 [v0.1.0-first-usable](https://github.com/abc123669/yunqiagent/releases/tag/v0.1.0-first-usable)（Linux x86_64 的 tar.gz、Windows x86_64 的 zip）。也可以按 [docs/first-usable.md](docs/first-usable.md) 从源码编译 `yunqiagent` 和 `yunqiagent-worker`。本仓库没有单独的 Linux 图形桌面；Windows 图形客户端不在这个包里，已有该客户端时走 `desktop-stdio`。这不是 2.0 正式版。
+桌面和 TUI 不是这条线的前提。第一版可用的命令行与 Worker 包在预发布 [v0.1.0-first-usable](https://github.com/abc123669/yunqiagent/releases/tag/v0.1.0-first-usable)（Linux x86_64 的 tar.gz、Windows x86_64 的 zip）。想尽快聊上：解压发布包后跑 `bash scripts/quickstart.sh`（Windows 是 `scripts\quickstart.ps1`），它起库、迁移、问你要模型 API，然后进 REPL——见 [docs/quickstart.md](docs/quickstart.md)。也可以按 [docs/first-usable.md](docs/first-usable.md) 从源码编译 `yunqiagent` 和 `yunqiagent-worker`。本仓库没有单独的 Linux 图形桌面；Windows 图形客户端不在这个包里，已有该客户端时走 `desktop-stdio`。这不是 2.0 正式版。
 
 ## 🤝 Contributing
 

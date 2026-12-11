@@ -15,11 +15,14 @@ on:
     paths:
       - ".github/workflows/release-packs.yml"
       - "scripts/package-first-usable.sh"
+      - "scripts/quickstart.sh"
+      - "scripts/quickstart.ps1"
       - "packaging/**"
       - "crates/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - "docs/first-usable.md"
+      - "docs/quickstart.md"
       - "README.md"
   push:
     tags:
