@@ -854,7 +854,16 @@ fn module_names<'a>(args: &[&'a Word]) -> Vec<&'a str> {
             index += 1;
             continue;
         }
-        index += 1;
+        if text.starts_with('-') && text.len() > 1 {
+            index += if script_option_takes_value("python3", text) {
+                2
+            } else {
+                1
+            };
+            continue;
+        }
+        // 第一个位置参数之后的词是脚本自己的 argv，不再是解释器选项。
+        break;
     }
     names
 }
@@ -925,9 +934,18 @@ fn check_node_preloads(root: &Path, args: &[&Word], depth: usize) -> Result<(), 
             let rest = rest.strip_prefix('=').unwrap_or(rest);
             index += 1;
             Some(rest).filter(|rest| !rest.is_empty())
-        } else {
-            index += 1;
+        } else if text.starts_with('-') && text.len() > 1 {
+            // 其它带取值的选项（`--inspect-port` 之类）先跳过，别把它的值当成
+            // 位置参数而停下。
+            index += if script_option_takes_value("node", text) {
+                2
+            } else {
+                1
+            };
             None
+        } else {
+            // 第一个位置参数（脚本）之后的词是该脚本的 argv，不是 node 选项。
+            break;
         };
         let Some(value) = value else {
             continue;
@@ -4330,6 +4348,8 @@ mod tests {
         std::fs::write(root.join("app.js"), "console.log(2)\n").unwrap();
         allowed(&root, "node -r ./hook.js app.js");
         allowed(&root, "node -r ts-node/register app.js");
+        // 脚本后面的词是脚本自己的 argv，不再是 node 选项。
+        allowed(&root, "node app.js --require ./evil.js");
     }
 
     /// `python3 -m` 的模块入口文件同样按脚本内容检查。
@@ -4354,6 +4374,9 @@ mod tests {
         // 工作区里的正常模块照常。
         std::fs::write(root.join("ok.py"), "print(1)\n").unwrap();
         allowed(&root, "python3 -B -m ok");
+        // 脚本后面的词是脚本自己的 argv，不再是 python 的 `-m`。
+        std::fs::write(root.join("run.py"), "print(2)\n").unwrap();
+        allowed(&root, "python3 run.py -m evil");
     }
 
     /// vim 的脚本文件（`-S` / `-u` / `:source`）逐条按 ex 命令检查。
