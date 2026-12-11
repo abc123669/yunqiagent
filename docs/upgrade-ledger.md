@@ -335,3 +335,24 @@ API 变化与影响面（逐条）：
 - 真库用例 `share_claim_avoids_double_send_and_keeps_log_distinct` 与 `notification_failure_retry_and_restart_claim_against_real_db` 在树里仍是 `#[ignore]`（本地默认 `cargo test` 不连库），但 2026-12-10 起已接进 `.github/workflows/db-tests.yml`：两条各用一个一次性库（`yq_life_share_claim`、`yq_life_notify_retry`），每次 push / PR 都真跑一遍，验收的是 `life_notifications` 占坑与候选状态在真实事务路径上的行为。CI 绿只代表真库用例通过，**不是**真实 QQ / OneBot 渠道送达验收，也不替代 soak。
 
 本工作区用 Rust 1.100.1 跑过 `cargo fmt --all -- --check`、`cargo clippy --locked -p yq-db -p yq-life -p yq-cli --all-targets -- -D warnings`，以及这三个 crate 的默认测试：yq-db 19 通过，yq-life 114 通过 / 8 忽略，yq-cli 276 通过 / 2 忽略。忽略的真库占坑用例没有跑，这里没有带 pgvector 的 PostgreSQL。
+
+## 2026-12-11 真机部署实测（只记事实，不改任何验收结论）
+
+基线：main `812c670` 源码 → 一台长期在跑的机器（库已在 v11）。日志在
+`deploy-logs/2026-12-11/`（`ops/deploy-log-20261211` 分支），步骤整理成 [deploy-runbook.md](deploy-runbook.md)。
+
+确认到的事实：
+
+- 构建：rustc 1.90.0、`CARGO_BUILD_JOBS=1`、release，成功；首轮 45m50s，刷新 mtime 后 22m43s。
+- 迁移：v11 → v23，23 条全部 success。
+- 服务：official / kenkin / worker 重启后 active，official 连上 QQ 网关、模型就绪。
+- Hub：`hub submit --wait` 派发真实任务，执行器 codex-cli 产出文件，任务 `succeeded` / exit 0，`cat` 内容核对一致。
+
+对应的三个坑与修法（已写进 runbook，代码侧也已补）：
+
+- `rsync -a` 保留 mtime → cargo 复用旧 rlib，报 `E0432` / `E0425`。仓库新增 `scripts/rebuild-after-sync.sh`（刷新自研 crate 入口 mtime 后再编译），同步时用 `rsync -a --checksum` 也可以避免。
+- `hub submit --wait` 在本进程起执行器，不继承 serve 的 systemd drop-in 环境 → codex 报 `Missing environment variable: YUNQIAGENT_PROVIDER_KEY`。CLI 现在会在提交前就在 stderr 提示，并给出 `systemctl show … -p Environment` 的取法。
+- PostgreSQL 数据目录属主 1000:1000（容器内 postgres 为 999）→ `global/pg_filenode.map: Permission denied`，分布式链路整体不可用。属机器侧问题，修复步骤写在 runbook 第七节；修好之前本机 hub 任务不受影响。
+
+这不改变以下结论：DIST-04 仍无跨物理机与真实断电 soak；SEC-04 仍无线上入口验收；
+LIFE-01 仍没有平台侧送达回执（网关连上只说明「能发」）；Windows 包仍只有静态检查。
