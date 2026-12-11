@@ -37,6 +37,8 @@ pub enum TransportError {
         "worker Master endpoint must bind to a Tailscale address, not a public or wildcard interface"
     )]
     NonTailnetBind,
+    #[error("local-only Master mode requires a loopback address")]
+    NonLoopbackBind,
     #[error("WebSocket transport error: {0}")]
     WebSocket(#[from] tokio_tungstenite::tungstenite::Error),
     #[error("network I/O error: {0}")]
@@ -72,10 +74,26 @@ pub fn validate_tailnet_bind(address: SocketAddr) -> Result<(), TransportError> 
 
 pub async fn serve_tailnet(store: MasterStore, address: SocketAddr) -> Result<(), TransportError> {
     validate_tailnet_bind(address)?;
+    serve_bound(store, address, false).await
+}
+
+pub async fn serve_local(store: MasterStore, address: SocketAddr) -> Result<(), TransportError> {
+    if !address.ip().is_loopback() {
+        return Err(TransportError::NonLoopbackBind);
+    }
+    serve_bound(store, address, true).await
+}
+
+async fn serve_bound(
+    store: MasterStore,
+    address: SocketAddr,
+    local_only: bool,
+) -> Result<(), TransportError> {
     let listener = TcpListener::bind(address).await?;
     tracing::info!(
-        "YunqiAgent Master Worker endpoint listening on Tailnet address {}",
-        address
+        "YunqiAgent Master Worker endpoint listening on {} (local_only={})",
+        address,
+        local_only
     );
     let store = Arc::new(store);
     // Background lease reclamation: periodically requeue or move to
@@ -103,8 +121,13 @@ pub async fn serve_tailnet(store: MasterStore, address: SocketAddr) -> Result<()
     }
     loop {
         let (stream, peer) = listener.accept().await?;
-        if !is_tailnet_ip(peer.ip()) {
-            tracing::warn!("rejected connection outside Tailnet address range");
+        let peer_allowed = if local_only {
+            peer.ip().is_loopback()
+        } else {
+            is_tailnet_ip(peer.ip())
+        };
+        if !peer_allowed {
+            tracing::warn!("rejected connection outside configured Worker address range");
             drop(stream);
             continue;
         }
@@ -149,13 +172,20 @@ async fn handle_worker(stream: TcpStream, store: MasterStore) -> Result<(), Tran
         Ok(id) if id == registration.worker_id => id,
         _ => return reject(&mut socket, "authentication_failed").await,
     };
-    let acknowledged = store.register_worker(worker_id, &registration).await?;
+    let acknowledged = match store.register_worker(worker_id, &registration).await {
+        Ok(sequence) => sequence,
+        Err(MasterError::ProtocolVersion { .. }) => {
+            return reject(&mut socket, "unsupported_protocol_version").await;
+        }
+        Err(error) => return Err(error.into()),
+    };
     send(
         &mut socket,
         &MasterMessage::Registered {
             worker_id,
             heartbeat_interval_seconds: 10,
             acknowledged_event_seq: acknowledged,
+            protocol_version: yq_distributed::PROTOCOL_VERSION,
         },
     )
     .await?;
@@ -274,50 +304,6 @@ async fn handle_worker(stream: TcpStream, store: MasterStore) -> Result<(), Tran
                                 },
                             )
                             .await?;
-                            // 成功完成（exit 0）先落地为 verifying，好让下面的
-                            // pending_verifications 立即把 VerifyTask 下发下去。
-                            for event in &events {
-                                if event.kind
-                                    == yq_distributed::TaskEventKind::AgentProcessCompleted
-                                    && event
-                                        .data
-                                        .get("exit_code")
-                                        .and_then(serde_json::Value::as_i64)
-                                        .unwrap_or(1)
-                                        == 0
-                                {
-                                    if let Some(attempt_id) = event.attempt_id {
-                                        let snapshot: yq_distributed::TaskSnapshot =
-                                            serde_json::from_value(
-                                                event
-                                                    .data
-                                                    .get("snapshot")
-                                                    .cloned()
-                                                    .unwrap_or(serde_json::Value::Null),
-                                            )
-                                            .unwrap_or_default();
-                                        if let Err(error) = store
-                                            .record_agent_completion(
-                                                worker_id,
-                                                event.task_id,
-                                                attempt_id,
-                                                event.lease_epoch,
-                                                0,
-                                                &snapshot,
-                                            )
-                                            .await
-                                        {
-                                            tracing::warn!(
-                                                "record_agent_completion skipped for task {}: {}",
-                                                event.task_id,
-                                                safe_transport_error(&TransportError::Master(
-                                                    error
-                                                ))
-                                            );
-                                        }
-                                    }
-                                }
-                            }
                             for pending in store.pending_verifications(worker_id).await? {
                                 send(
                                     &mut socket,
@@ -332,33 +318,24 @@ async fn handle_worker(stream: TcpStream, store: MasterStore) -> Result<(), Tran
                                 .await?;
                             }
                             for event in &events {
-                                if matches!(
-                                    event.kind,
-                                    yq_distributed::TaskEventKind::VerificationCompleted
-                                        | yq_distributed::TaskEventKind::ExecutionRejected
-                                        | yq_distributed::TaskEventKind::ExecutionCancelled
-                                ) || (event.kind
-                                    == yq_distributed::TaskEventKind::AgentProcessCompleted
-                                    && event
-                                        .data
-                                        .get("exit_code")
-                                        .and_then(serde_json::Value::as_i64)
-                                        .unwrap_or(1)
-                                        != 0)
+                                if event.worker_seq <= through_seq
+                                    && matches!(
+                                        event.kind,
+                                        yq_distributed::TaskEventKind::VerificationCompleted
+                                            | yq_distributed::TaskEventKind::ExecutionRejected
+                                            | yq_distributed::TaskEventKind::ExecutionCancelled
+                                            | yq_distributed::TaskEventKind::AgentProcessCompleted
+                                    )
                                 {
-                                    let succeeded = match store
-                                        .task_succeeded(worker_id, event.task_id, event.lease_epoch)
-                                        .await
-                                    {
-                                        Ok(succeeded) => succeeded,
-                                        Err(error) => {
-                                            tracing::warn!(
-                                                "task_succeeded rejected for task {}: {}",
-                                                event.task_id,
-                                                safe_transport_error(&TransportError::Master(error))
-                                            );
-                                            continue;
-                                        }
+                                    let Some(succeeded) = store
+                                        .task_terminal_outcome(
+                                            worker_id,
+                                            event.task_id,
+                                            event.lease_epoch,
+                                        )
+                                        .await?
+                                    else {
+                                        continue;
                                     };
                                     send(
                                         &mut socket,
@@ -377,36 +354,25 @@ async fn handle_worker(stream: TcpStream, store: MasterStore) -> Result<(), Tran
                             attempt_id,
                             lease_epoch,
                         } => {
-                            // 租约可能已被 Master 回收（重连/心跳时序），
-                            // 这属于正常竞态，绝不能因此断开整条 Worker 会话。
-                            if let Err(error) = store
+                            let response = match store
                                 .mark_started(worker_id, task_id, attempt_id, lease_epoch)
                                 .await
                             {
-                                tracing::warn!(
-                                    "mark_started rejected for task {}: {}",
-                                    task_id,
-                                    safe_transport_error(&TransportError::Master(error))
-                                );
-                            }
-                            // Accepting a task extends its lease so the
-                            // initial Agent startup is not racing the TTL.
-                            if let Err(error) = store
-                                .renew_lease(
-                                    worker_id,
+                                Ok(lease_expires_at) => MasterMessage::StartTask {
                                     task_id,
                                     attempt_id,
                                     lease_epoch,
-                                    Duration::from_secs(60),
-                                )
-                                .await
-                            {
-                                tracing::debug!(
-                                    "initial lease renewal rejected for task {}: {}",
+                                    lease_expires_at,
+                                },
+                                Err(MasterError::StaleLease) => MasterMessage::CancelTask {
                                     task_id,
-                                    safe_transport_error(&TransportError::Master(error))
-                                );
-                            }
+                                    attempt_id,
+                                    lease_epoch,
+                                    reason: "reservation expired or cancelled".into(),
+                                },
+                                Err(error) => return Err(error.into()),
+                            };
+                            send(&mut socket, &response).await?;
                         }
                         WorkerMessage::LeaseRenew {
                             task_id,
@@ -415,18 +381,25 @@ async fn handle_worker(stream: TcpStream, store: MasterStore) -> Result<(), Tran
                             lease_seconds,
                         } => {
                             let duration = Duration::from_secs(lease_seconds.max(5) as u64);
-                            if let Err(error) = store
+                            let result = store
                                 .renew_lease(worker_id, task_id, attempt_id, lease_epoch, duration)
-                                .await
-                            {
-                                // A rejected renewal is expected when the task
-                                // was already reclaimed; it must not tear down
-                                // the Worker session.
+                                .await;
+                            // StaleLease notifies the Worker to fence its
+                            // executor. A database error is not proof the
+                            // lease was lost, so the session stays up and no
+                            // revocation is sent.
+                            if let Err(error) = result.as_ref() {
                                 tracing::debug!(
-                                    "lease renewal rejected for task {}: {}",
-                                    task_id,
-                                    safe_transport_error(&TransportError::Master(error))
+                                    "lease renewal rejected for task {task_id}: {error}"
                                 );
+                            }
+                            if let Some(notice) = crate::renewal_control(
+                                task_id,
+                                attempt_id,
+                                lease_epoch,
+                                result.as_ref().copied(),
+                            ) {
+                                send(&mut socket, &notice).await?;
                             }
                         }
                         WorkerMessage::TaskCommandResult {
@@ -456,68 +429,10 @@ async fn handle_worker(stream: TcpStream, store: MasterStore) -> Result<(), Tran
                                 );
                             }
                         }
-                        WorkerMessage::TaskCompleted {
-                            task_id,
-                            attempt_id,
-                            lease_epoch,
-                            exit_code,
-                            snapshot,
-                        } => {
-                            if let Err(error) = store
-                                .record_agent_completion(
-                                    worker_id,
-                                    task_id,
-                                    attempt_id,
-                                    lease_epoch,
-                                    exit_code,
-                                    &snapshot,
-                                )
-                                .await
-                            {
-                                tracing::warn!(
-                                    "record_agent_completion rejected for task {}: {}",
-                                    task_id,
-                                    safe_transport_error(&TransportError::Master(error))
-                                );
-                                continue;
-                            }
-                            if exit_code == 0 {
-                                let spec = match store
-                                    .verification_spec(worker_id, task_id, lease_epoch)
-                                    .await
-                                {
-                                    Ok(spec) => spec,
-                                    Err(error) => {
-                                        tracing::warn!(
-                                            "verification_spec rejected for task {}: {}",
-                                            task_id,
-                                            safe_transport_error(&TransportError::Master(error))
-                                        );
-                                        continue;
-                                    }
-                                };
-                                send(
-                                    &mut socket,
-                                    &MasterMessage::VerifyTask {
-                                        task_id,
-                                        attempt_id,
-                                        lease_epoch,
-                                        workdir: snapshot.workdir.clone(),
-                                        spec,
-                                    },
-                                )
-                                .await?;
-                            } else {
-                                send(
-                                    &mut socket,
-                                    &MasterMessage::TaskFinalized {
-                                        task_id,
-                                        lease_epoch,
-                                        succeeded: false,
-                                    },
-                                )
-                                .await?;
-                            }
+                        WorkerMessage::TaskCompleted { .. } => {
+                            return Err(TransportError::Protocol(
+                                "protocol v2 requires a sequenced completion event".into(),
+                            ));
                         }
                         WorkerMessage::VerificationCompleted {
                             task_id,
@@ -626,6 +541,173 @@ fn safe_transport_error(error: &TransportError) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires YQ_TEST_DATABASE_URL pointing at a fresh disposable PostgreSQL database"]
+    async fn worker_start_grant_round_trip_against_real_db() {
+        use chrono::Utc;
+        use uuid::Uuid;
+        use yq_distributed::{
+            ExecutorCapabilities, ExecutorInfo, OperatingSystem, PROTOCOL_VERSION, TaskRequest,
+            WorkerHeartbeat, WorkerLoad, WorkerRegistration, WorkspaceInfo,
+        };
+
+        let test = async {
+            let url = std::env::var("YQ_TEST_DATABASE_URL").unwrap();
+            let pool = yq_db::connect(&url).await.unwrap();
+            yq_db::run_migrations(&pool).await.unwrap();
+            let store = MasterStore::new(pool.clone());
+            let worker_id = Uuid::new_v4();
+            let token = store
+                .provision_worker(worker_id, "loopback-test")
+                .await
+                .unwrap();
+            let task_id = Uuid::new_v4();
+            store
+                .enqueue(&TaskRequest {
+                    task_id,
+                    idempotency_key: task_id.to_string(),
+                    goal: "verify launch handshake".into(),
+                    depends_on: Vec::new(),
+                    dependency_context: Vec::new(),
+                    workspace_id: Some("test-workspace".into()),
+                    workdir: ".".into(),
+                    preferred_executor: Some("codex-cli".into()),
+                    preferred_provider: None,
+                    preferred_model: None,
+                    timeout_seconds: Some(10),
+                    verification: None,
+                    resume_snapshot: None,
+                    created_at: Utc::now(),
+                })
+                .await
+                .unwrap();
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                handle_worker(stream, store).await
+            });
+            let (mut client, _) = tokio_tungstenite::connect_async(format!("ws://{address}"))
+                .await
+                .unwrap();
+            let registration = WorkerRegistration {
+                protocol_version: PROTOCOL_VERSION,
+                worker_id,
+                display_name: "loopback-test".into(),
+                os: OperatingSystem::Windows,
+                architecture: "x86_64".into(),
+                hostname: "loopback-test".into(),
+                executors: vec![ExecutorInfo {
+                    executor_id: "codex-cli".into(),
+                    display_name: "test fixture".into(),
+                    version: "test".into(),
+                    executable: "test".into(),
+                    capabilities: ExecutorCapabilities {
+                        structured_output: false,
+                        session_resume: false,
+                        steer_running_session: false,
+                        pause: false,
+                        cancel: false,
+                        custom_model_provider: false,
+                        custom_api_base_url: false,
+                        non_interactive: true,
+                        worktree_isolation: false,
+                        approval_events: false,
+                        replay_capability: yq_distributed::ReplayCapability::Unproven,
+                    },
+                    supported_protocols: Vec::new(),
+                    available: true,
+                    availability_reason: None,
+                    local_auth_available: true,
+                }],
+                workspaces: vec![WorkspaceInfo {
+                    workspace_id: "test-workspace".into(),
+                    display_name: "Test workspace".into(),
+                    local_path: ".".into(),
+                    git_remote_fingerprint: None,
+                    available: true,
+                }],
+                labels: Vec::new(),
+            };
+            client
+                .send(Message::Text(
+                    serde_json::to_string(&WorkerMessage::Authenticate {
+                        token,
+                        registration,
+                    })
+                    .unwrap()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+            let frame = client.next().await.unwrap().unwrap().into_text().unwrap();
+            assert!(matches!(
+                serde_json::from_str(&frame).unwrap(),
+                MasterMessage::Registered { .. }
+            ));
+
+            client
+                .send(Message::Text(
+                    serde_json::to_string(&WorkerMessage::Heartbeat(WorkerHeartbeat {
+                        worker_id,
+                        sent_at: Utc::now(),
+                        active_task_ids: Vec::new(),
+                        last_acked_event_seq: 0,
+                        load: WorkerLoad {
+                            active_processes: 0,
+                            max_processes: 1,
+                        },
+                    }))
+                    .unwrap()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+            let frame = client.next().await.unwrap().unwrap().into_text().unwrap();
+            let MasterMessage::Task(offer) = serde_json::from_str(&frame).unwrap() else {
+                panic!("expected task reservation");
+            };
+            assert_eq!(offer.request.task_id, task_id);
+            let status: String =
+                sqlx::query_scalar("SELECT status FROM distributed_tasks WHERE task_id=$1")
+                    .bind(task_id)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(status, "assigned");
+
+            client
+                .send(Message::Text(
+                    serde_json::to_string(&WorkerMessage::TaskAccepted {
+                        task_id,
+                        attempt_id: offer.attempt_id,
+                        lease_epoch: offer.lease_epoch,
+                    })
+                    .unwrap()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+            let frame = client.next().await.unwrap().unwrap().into_text().unwrap();
+            assert!(
+                matches!(serde_json::from_str(&frame).unwrap(), MasterMessage::StartTask {
+                task_id: id, attempt_id, lease_epoch, ..
+            } if id == task_id && attempt_id == offer.attempt_id && lease_epoch == offer.lease_epoch)
+            );
+            let status: String =
+                sqlx::query_scalar("SELECT status FROM distributed_tasks WHERE task_id=$1")
+                    .bind(task_id)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(status, "running");
+            client.close(None).await.unwrap();
+            server.await.unwrap().unwrap();
+        };
+        timeout(Duration::from_secs(15), test).await.unwrap();
+    }
 
     #[test]
     fn only_tailnet_addresses_are_accepted_for_master_bind() {

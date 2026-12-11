@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 #[derive(Clone)]
 pub(crate) enum Reply {
     Drop,
+    DelayedDrop(std::time::Duration),
     Http {
         status: u16,
         content_type: &'static str,
@@ -18,6 +19,7 @@ pub(crate) enum Reply {
 pub(crate) struct ScriptedServer {
     base_url: String,
     hits: Arc<AtomicUsize>,
+    requests: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 impl ScriptedServer {
@@ -26,15 +28,21 @@ impl ScriptedServer {
         let port = listener.local_addr().expect("local addr").port();
         let hits = Arc::new(AtomicUsize::new(0));
         let observer = Arc::clone(&hits);
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorder = Arc::clone(&requests);
         std::thread::spawn(move || {
             for reply in replies {
                 let Ok((mut stream, _)) = listener.accept() else {
                     return;
                 };
                 observer.fetch_add(1, Ordering::SeqCst);
-                read_headers(&mut stream);
+                recorder.lock().unwrap().push(read_request(&mut stream));
                 match reply {
                     Reply::Drop => drop(stream),
+                    Reply::DelayedDrop(delay) => {
+                        std::thread::sleep(delay);
+                        drop(stream);
+                    }
                     Reply::Http {
                         status,
                         content_type,
@@ -46,6 +54,7 @@ impl ScriptedServer {
         Self {
             base_url: format!("http://127.0.0.1:{port}"),
             hits,
+            requests,
         }
     }
 
@@ -53,26 +62,42 @@ impl ScriptedServer {
         &self.base_url
     }
 
+    pub(crate) fn requests(&self) -> Vec<String> {
+        self.requests.lock().unwrap().clone()
+    }
+
     pub(crate) fn hits(&self) -> usize {
         self.hits.load(Ordering::SeqCst)
     }
 }
 
-fn read_headers(stream: &mut TcpStream) {
+fn read_request(stream: &mut TcpStream) -> String {
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
     let mut buf = [0u8; 4096];
     let mut seen = Vec::new();
-    loop {
-        match stream.read(&mut buf) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                seen.extend_from_slice(&buf[..n]);
-                if seen.windows(4).any(|w| w == b"\r\n\r\n") {
-                    break;
-                }
-            }
+    let end = loop {
+        if let Some(pos) = seen.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
         }
-    }
+        match stream.read(&mut buf) {
+            Ok(0) | Err(_) => return String::new(),
+            Ok(n) => seen.extend_from_slice(&buf[..n]),
+        }
+    };
+    let headers = String::from_utf8_lossy(&seen[..end]);
+    let length = headers
+        .lines()
+        .find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse::<usize>().ok())
+                .flatten()
+        })
+        .unwrap_or_default();
+    let first = end + 4;
+    let remaining = length.saturating_sub(seen.len() - first);
+    let _ = (&mut *stream).take(remaining as u64).read_to_end(&mut seen);
+    String::from_utf8_lossy(&seen[first..]).into_owned()
 }
 
 fn write_response(stream: &mut TcpStream, status: u16, content_type: &str, body: &str) {

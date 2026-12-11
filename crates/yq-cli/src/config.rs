@@ -87,17 +87,29 @@ impl QqOfficialConfig {
 ///
 /// 对应 config.toml 的 `[hub]` 段。**默认关闭**：`enabled=true` 时
 /// serve / serve-official 启动会执行 `Hub::boot`（重扫执行器 + 接管遗留
-/// running），失败只 warn，绝不拖垮主服务；同时 `delegate` 工具接真委派
+/// running，不重放 + 常驻消费者只领取未开始的 queued 任务），失败只 warn，
+/// 绝不拖垮主服务；同时 `delegate` 工具接真委派
 /// （提交即返回任务号，绝不等待完成）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HubConfig {
     /// 是否在 serve 启动时接线 Hub（默认 false）
     #[serde(default)]
     pub enabled: bool,
-    /// delegate 委派任务的缺省 workspace（空 = `"."` 当前目录）。
+    /// delegate 与 Life Loop 的缺省 workspace（空 = `"."` 当前目录）。
+    /// 这两条无人值守路径会把该目录收成工作区边界：不能指到它外面，
+    /// 也不能使用文件系统根。操作员自己的 `hub submit` 不走这条边界。
     /// 陪伴会话没有显式工作目录概念，取此静态缺省；可扩展为按会话覆盖。
     #[serde(default)]
     pub default_workspace: String,
+    /// 默认交互入口（REPL / TUI / 桌面 stdio / 授权私聊，以及
+    /// `hub submit` 提交的工作目录）的可选硬边界。**默认空 = 关闭**，
+    /// 与从前完全一致：这些入口仍按进程的 OS 帐号全权读写。
+    ///
+    /// 非空时，上述入口的 read / write / edit 与 bash 的 cwd 都收进这个
+    /// 目录，`hub submit` 的 workspace 也必须落在里面。目录必须是已存在、
+    /// 且不是文件系统根的目录，否则启动直接失败，不会静默退回无边界。
+    #[serde(default)]
+    pub interactive_workspace: String,
 }
 
 impl Default for HubConfig {
@@ -105,6 +117,7 @@ impl Default for HubConfig {
         Self {
             enabled: false,
             default_workspace: String::new(),
+            interactive_workspace: String::new(),
         }
     }
 }
@@ -488,6 +501,30 @@ timeout_secs = 120
         ))
         .expect("[hub].default_workspace 应能解析");
         assert_eq!(with_ws.hub.default_workspace, "/srv/yunqi");
+    }
+
+    #[test]
+    fn hub_interactive_workspace_parses_and_defaults_empty() {
+        // 缺省空串 = 默认交互入口不受边界（与从前一致）；显式配置应能解析。
+        let base = r#"
+[database]
+url = "postgres://u:p@127.0.0.1:5432/db"
+
+[llm]
+base_url = "http://127.0.0.1:3000/v1"
+api_key = "k"
+model = "m"
+temperature = 0.7
+max_tokens = 16384
+timeout_secs = 120
+"#;
+        let cfg: AppConfig = toml::from_str(base).expect("无 [hub] 段应能解析");
+        assert!(cfg.hub.interactive_workspace.is_empty());
+        let with_ws: AppConfig = toml::from_str(&format!(
+            "{base}\n[hub]\ninteractive_workspace = \"/srv/yunqi/tui\"\n"
+        ))
+        .expect("[hub].interactive_workspace 应能解析");
+        assert_eq!(with_ws.hub.interactive_workspace, "/srv/yunqi/tui");
     }
 
     #[test]

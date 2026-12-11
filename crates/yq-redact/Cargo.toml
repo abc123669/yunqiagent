@@ -1,0 +1,11 @@
+[package]
+name        = "yq-redact"
+description = "共享脱敏：把日志、事件与诊断里的凭据统一抹掉"
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+authors.workspace      = true
+
+[dependencies]
+serde_json = { workspace = true }

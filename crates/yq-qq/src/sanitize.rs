@@ -103,7 +103,7 @@ pub fn replacement(verdict: &SanitizeVerdict) -> Option<String> {
             Some("（模型这一轮没有产出有效内容，请再说一次或换个说法）".to_string())
         }
         SanitizeVerdict::MetaOutput { reason, .. } => Some(format!(
-            "（刚才说岔了——模型输出了无关的{}，已拦下。请再问一次，或者把问题说得更具体些。）",
+            "（本堂主刚才说岔了——模型输出了无关的{}，已拦下。请再问一次，或者把问题说得更具体些。）",
             reason
         )),
     }

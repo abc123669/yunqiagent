@@ -109,6 +109,22 @@ impl AuditRecord {
     }
 }
 
+/// 落库前脱敏，再按字符限长。
+///
+/// 顺序不能反：先截断会把凭据切成对不上规则的残片，残片仍会进 `op_audit`
+/// 和失败日志。调用方内存里的 [`AuditRecord`] 不改。
+fn redact_audit_record(rec: &AuditRecord) -> AuditRecord {
+    let redacted_target = yq_redact::redact_secrets(&rec.target);
+    AuditRecord {
+        op_type: rec.op_type.clone(),
+        target: trim_target(&redacted_target).to_string(),
+        outcome: rec.outcome.clone(),
+        error_summary: rec.error_summary.as_deref().map(yq_redact::redact_secrets),
+        backup_state: rec.backup_state.clone(),
+        backup_path: rec.backup_path.as_deref().map(yq_redact::redact_secrets),
+    }
+}
+
 /// 把长文本按字符数限长（按字符切，中文/emoji 安全）。
 fn trim_target(s: &str) -> &str {
     match s.char_indices().nth(TARGET_MAX_CHARS) {
@@ -125,8 +141,9 @@ fn trim_target(s: &str) -> &str {
 /// 调用前请注意：`op_audit` 的语义是「工具执行的凭据」，
 /// 而非危险操作的备份台账 —— `backup_path` 有值时，
 /// 对应的数据其实已经由 `stop::OpJournal` 在内存里持有。
-/// 这里只是**如实转写**该状态，便于运维在数据库里一眼看出
-/// 「哪些操作当时还留着可回滚的备份」，不构成回滚能力本身。
+/// 写入前会用 `yq-redact` 抹掉 target、error_summary 和 backup_path 里的凭据，
+/// 失败日志打的是同一份。备份是否可回滚仍以内存里的 `OpJournal` 为准，
+/// 这张表不构成回滚能力本身。
 pub async fn record_tool_call(pool: Option<&PgPool>, rec: AuditRecord) {
     // 无连接池（repl/tui 等降级路径）→ 只留日志，不落库。
     let Some(pool) = pool else {
@@ -138,19 +155,20 @@ pub async fn record_tool_call(pool: Option<&PgPool>, rec: AuditRecord) {
         return;
     };
 
-    // 限长放在写库前，避免超长 target 拖慢网络传输。
-    let target = trim_target(&rec.target).to_string();
+    // 脱敏后再限长，避免超长 target 拖慢网络传输，也避免残片落库。
+    let stored = redact_audit_record(&rec);
+    let target = stored.target.clone();
 
     let write = sqlx::query(
         "INSERT INTO op_audit (op_type, target, backup_path, backup_state, outcome, error_summary) \
          VALUES ($1, $2, $3, $4, $5, $6)",
     )
-    .bind(&rec.op_type)
-    .bind(&target)
-    .bind(rec.backup_path.as_deref())
-    .bind(rec.backup_state.as_deref())
-    .bind(&rec.outcome)
-    .bind(rec.error_summary.as_deref())
+    .bind(&stored.op_type)
+    .bind(&stored.target)
+    .bind(stored.backup_path.as_deref())
+    .bind(stored.backup_state.as_deref())
+    .bind(&stored.outcome)
+    .bind(stored.error_summary.as_deref())
     .execute(pool);
 
     match tokio::time::timeout(AUDIT_WRITE_TIMEOUT, write).await {
@@ -177,7 +195,7 @@ pub async fn record_tool_call(pool: Option<&PgPool>, rec: AuditRecord) {
                 "[AUDIT] 写入失败（已忽略，不影响工具执行）: op_type={} target={} 原因={}",
                 rec.op_type,
                 target,
-                e
+                yq_redact::redact_secrets(&e.to_string())
             );
         }
     }
@@ -294,6 +312,30 @@ mod tests {
     #[test]
     fn trim_target_leaves_short_text_untouched() {
         assert_eq!(trim_target("ls -la"), "ls -la");
+    }
+
+    #[test]
+    fn persisted_audit_redacts_secrets_and_keeps_ordinary_commands() {
+        let plain = AuditRecord::new("bash", "rm -rf /tmp/x", "ok");
+        assert_eq!(redact_audit_record(&plain).target, "rm -rf /tmp/x");
+
+        let secret = AuditRecord::new("bash", "curl https://user:pass@api.example.com/v1", "error")
+            .with_error("api_key=sk-abcdefghijklmnopqrstuvwx")
+            .with_backup(
+                "done",
+                Some("https://user:pass@files.example.com/backup".into()),
+            );
+        let stored = redact_audit_record(&secret);
+        assert!(!stored.target.contains("user:pass"), "{}", stored.target);
+        assert!(stored.target.contains("[REDACTED]"), "{}", stored.target);
+        let error = stored.error_summary.expect("error");
+        assert!(!error.contains("sk-abcdefghijklmnopqrstuvwx"), "{error}");
+        assert!(error.contains("[REDACTED]"), "{error}");
+        let path = stored.backup_path.expect("backup");
+        assert!(!path.contains("user:pass"), "{path}");
+        assert_eq!(stored.op_type, "bash");
+        assert_eq!(stored.outcome, "error");
+        assert_eq!(stored.backup_state.as_deref(), Some("done"));
     }
 
     #[test]

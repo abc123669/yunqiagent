@@ -508,119 +508,13 @@ fn embedded_error_as_status(value: &Value) -> Option<LlmError> {
     Some(LlmError::Status { status: 200, body })
 }
 
-fn sensitive_key(key: &str) -> bool {
-    let key = key.to_ascii_lowercase().replace('-', "_");
-    matches!(
-        key.as_str(),
-        "api_key"
-            | "apikey"
-            | "authorization"
-            | "access_token"
-            | "refresh_token"
-            | "auth_token"
-            | "token"
-            | "password"
-            | "secret"
-            | "client_secret"
-            | "credential"
-            | "credentials"
-    )
-}
-
+/// 脱敏统一走 `yq-redact`：与 hub / worker 共用一份实现，避免三处各自分叉。
 fn sanitize_diagnostic_text(input: &str) -> String {
-    let mut output = Vec::new();
-    let mut redact_next = false;
-    for word in input.split_whitespace() {
-        if redact_next {
-            output.push("[REDACTED]");
-            // Authorization headers commonly serialize as two tokens:
-            // `Authorization: Bearer <credential>`.
-            redact_next = word.eq_ignore_ascii_case("Bearer");
-            continue;
-        }
-        let (key, value) = word
-            .split_once('=')
-            .or_else(|| word.split_once(':'))
-            .unwrap_or(("", ""));
-        if sensitive_key(key) {
-            output.push("[REDACTED]");
-            redact_next = value.is_empty() && key.eq_ignore_ascii_case("authorization");
-            continue;
-        }
-        let lower = word.to_ascii_lowercase();
-        if lower == "bearer" {
-            output.push("[REDACTED]");
-            redact_next = true;
-        } else if ["sk-", "ghp_", "github_pat_", "xoxb-", "xoxp-", "AIza"]
-            .iter()
-            .any(|prefix| word.starts_with(prefix))
-        {
-            output.push("[REDACTED]");
-        } else if looks_like_bare_secret(word) {
-            // 2026-11-09 修正：此前只认固定前缀，裸 JWT / 长十六进制 / 长 base64url
-            // 令牌会原样进入诊断日志。这里按形态兜底。
-            output.push("[REDACTED]");
-        } else {
-            output.push(word);
-        }
-    }
-    output.join(" ")
-}
-
-/// 识别**没有**常见前缀、但形态像凭证的裸字符串。
-///
-/// 覆盖三类：JWT（`header.payload.signature`）、长十六进制串、长 base64url 串。
-/// 刻意保守：只匹配无空格、无 `.`/`/`/`=` 的纯 token 形态，避免误伤模型名、
-/// 路径或普通长单词。
-fn looks_like_bare_secret(word: &str) -> bool {
-    let is_b64url = |s: &str| {
-        !s.is_empty()
-            && s.chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-    };
-
-    // JWT：三段 base64url，各至少 8 字符。
-    let parts: Vec<&str> = word.split('.').collect();
-    if parts.len() == 3 && parts.iter().all(|p| p.len() >= 8 && is_b64url(p)) {
-        return true;
-    }
-
-    // 长十六进制（32+）：常见 API key / hash 形态。
-    if word.len() >= 32 && word.chars().all(|c| c.is_ascii_hexdigit()) {
-        return true;
-    }
-
-    // 长 base64url（40+）：无 `.`/`/`/`=` 的高熵串。
-    if word.len() >= 40 && is_b64url(word) {
-        return true;
-    }
-
-    false
+    yq_redact::redact_secrets(input)
 }
 
 fn sanitize_provider_body(body: &str) -> String {
-    if let Ok(mut value) = serde_json::from_str::<Value>(body) {
-        fn redact(value: &mut Value) {
-            match value {
-                Value::Object(fields) => {
-                    for (key, child) in fields.iter_mut() {
-                        if sensitive_key(key) {
-                            *child = Value::String("[REDACTED]".into());
-                        } else {
-                            redact(child);
-                        }
-                    }
-                }
-                Value::Array(items) => items.iter_mut().for_each(redact),
-                Value::String(text) => *text = sanitize_diagnostic_text(text),
-                _ => {}
-            }
-        }
-        redact(&mut value);
-        serde_json::to_string(&value).unwrap_or_else(|_| "[unparseable provider error]".into())
-    } else {
-        sanitize_diagnostic_text(body)
-    }
+    yq_redact::redact_json_body(body)
 }
 
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
@@ -1196,10 +1090,12 @@ fn build_http_client(config: &LlmConfig) -> Result<reqwest::Client, LlmError> {
         // healthy long stream even while tokens continue to arrive.
         .connect_timeout(config.timeout());
     if let Some(path) = &config.ca_bundle {
-        let pem = fs::read(path)
-            .map_err(|error| LlmError::Config(format!("无法读取 ca_bundle {}: {error}", path.display())))?;
-        let certificates = reqwest::Certificate::from_pem_bundle(&pem)
-            .map_err(|error| LlmError::Config(format!("ca_bundle 不是有效 PEM 证书集合: {error}")))?;
+        let pem = fs::read(path).map_err(|error| {
+            LlmError::Config(format!("无法读取 ca_bundle {}: {error}", path.display()))
+        })?;
+        let certificates = reqwest::Certificate::from_pem_bundle(&pem).map_err(|error| {
+            LlmError::Config(format!("ca_bundle 不是有效 PEM 证书集合: {error}"))
+        })?;
         if certificates.is_empty() {
             return Err(LlmError::Config(
                 "ca_bundle 不包含任何 PEM 证书".to_string(),
@@ -1231,10 +1127,7 @@ impl LlmClient {
     ///
     /// 若直接把整个 `LlmClient` 共享给所有会话，`/model` 就会变成**跨会话
     /// 全局**的 —— 那会破坏 R18「每个会话的模型切换互不串扰」的语义。
-    pub fn with_shared_http(
-        http: SharedHttpClient,
-        config: LlmConfig,
-    ) -> Result<Self, LlmError> {
+    pub fn with_shared_http(http: SharedHttpClient, config: LlmConfig) -> Result<Self, LlmError> {
         config.validate()?;
         Ok(Self {
             http: http.inner().clone(),
@@ -1462,7 +1355,7 @@ impl LlmClient {
                     tracing::warn!(
                         "模型 {} 调用失败（{}），降级到 {}（第 {}/{} 档）",
                         cfg.model,
-                        error,
+                        sanitize_diagnostic_text(&error.to_string()),
                         candidates[next].model,
                         next + 1,
                         total
@@ -1533,7 +1426,7 @@ impl LlmClient {
                     tracing::warn!(
                         "模型 {} 流式调用失败（{}），降级到 {}（第 {}/{} 档）",
                         cfg.model,
-                        error,
+                        sanitize_diagnostic_text(&error.to_string()),
                         candidates[next].model,
                         next + 1,
                         total
@@ -1553,7 +1446,7 @@ impl LlmClient {
                     tracing::warn!(
                         "模型 {} 返回非流式错误响应（{}），降级到 {}（第 {}/{} 档）",
                         cfg.model,
-                        err,
+                        sanitize_diagnostic_text(&err.to_string()),
                         candidates[next].model,
                         next + 1,
                         total
@@ -1684,7 +1577,7 @@ impl LlmClient {
                             "流式读取出错（模型 {}，已发送 {} 个分片）: {}",
                             model,
                             if sent_any { ">0" } else { "0" },
-                            e
+                            sanitize_diagnostic_text(&e.to_string())
                         );
                         stream_error = Some("provider stream transport failed".into());
                         stream_error_class = Some(ProviderFailureClass::NetworkFailure);
@@ -1730,7 +1623,6 @@ impl LlmClient {
                         let _ = tx
                             .send(TokenChunk {
                                 text: String::new(),
-                                reasoning: String::new(),
                                 is_final: true,
                                 error,
                                 error_class: class,
@@ -1764,27 +1656,31 @@ impl LlmClient {
                             if ev.usage.is_some() {
                                 stream_usage = ev.usage.clone();
                             }
-                            // 实时透传推理模型思维链增量与正文增量：只要任一非空就立刻发送分片，
-                            // 不等推理结束再出正文（保证首帧 <3s 与逐字思考）。
-                            let text_delta = ev.delta_text().filter(|s| !s.is_empty());
-                            let reasoning_delta = ev.delta_reasoning().filter(|s| !s.is_empty());
-                            if text_delta.is_some() || reasoning_delta.is_some() {
-                                sent_any = true;
-                                if tx
-                                    .send(TokenChunk {
-                                        text: text_delta.unwrap_or("").to_string(),
-                                        reasoning: reasoning_delta.unwrap_or("").to_string(),
-                                        is_final: false,
-                                        error: None,
-                                        error_class: None,
-                                        usage: None,
-                                        tool_calls: Vec::new(),
-                                        finish_reason: None,
-                                    })
-                                    .await
-                                    .is_err()
-                                {
-                                    return; // 接收端关闭
+                            if let Some(text) = ev.delta_text() {
+                                if !text.is_empty() {
+                                    sent_any = true;
+                                    if tx
+                                        .send(TokenChunk {
+                                            text: text.to_string(),
+                                            is_final: false,
+                                            error: None,
+                                            error_class: None,
+                                            usage: None,
+                                            tool_calls: Vec::new(),
+                                            finish_reason: None,
+                                        })
+                                        .await
+                                        .is_err()
+                                    {
+                                        return; // 接收端关闭
+                                    }
+                                }
+                            }
+                            // 推理模型可能只流 reasoning_content：只要出现过推理，
+                            // 就不能把「正文为空」当成失败终止（否则会误报）。
+                            if let Some(reasoning) = ev.delta_reasoning() {
+                                if !reasoning.is_empty() {
+                                    sent_any = true;
                                 }
                             }
                             // 原生工具调用增量：按 index 聚合，终止片统一下发。
@@ -1816,7 +1712,6 @@ impl LlmClient {
                                 let _ = tx
                                     .send(TokenChunk {
                                         text: String::new(),
-                                        reasoning: String::new(),
                                         is_final: true,
                                         error,
                                         error_class: class,
@@ -1875,7 +1770,6 @@ impl LlmClient {
             let _ = tx
                 .send(TokenChunk {
                     text: String::new(),
-                    reasoning: String::new(),
                     is_final: true,
                     error: stream_error,
                     error_class: stream_error_class,
@@ -1908,10 +1802,8 @@ impl LlmClient {
             if chunk.is_final {
                 break;
             }
-            if !chunk.text.is_empty() {
-                out.push_str(&chunk.text);
-                on_delta(&chunk.text);
-            }
+            out.push_str(&chunk.text);
+            on_delta(&chunk.text);
         }
         Ok(out)
     }
@@ -2756,6 +2648,7 @@ mod fallback_tests {
     pub(crate) struct MockHttpServer {
         pub(crate) base_url: String,
         requests: Arc<AtomicUsize>,
+        connections: Arc<AtomicUsize>,
         stop: Arc<AtomicBool>,
         worker: Option<std::thread::JoinHandle<()>>,
     }
@@ -2808,16 +2701,19 @@ mod fallback_tests {
             let content_type = content_type.to_string();
             let retry_after = retry_after.map(str::to_owned);
             let requests = Arc::new(AtomicUsize::new(0));
+            let connections = Arc::new(AtomicUsize::new(0));
             let stop = Arc::new(AtomicBool::new(false));
             let thread_requests = requests.clone();
+            let thread_connections = connections.clone();
             let thread_stop = stop.clone();
             let worker = std::thread::spawn(move || {
                 while !thread_stop.load(Ordering::Relaxed) {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
-                            thread_requests.fetch_add(1, Ordering::Relaxed);
+                            thread_connections.fetch_add(1, Ordering::Relaxed);
                             stream.set_read_timeout(Some(Duration::from_secs(1))).ok();
                             stream.set_write_timeout(Some(Duration::from_secs(1))).ok();
+                            stream.set_nodelay(true).ok();
                             let mut request = Vec::new();
                             let mut chunk = [0u8; 4096];
                             while !request.windows(4).any(|window| window == b"\r\n\r\n") {
@@ -2826,6 +2722,36 @@ mod fallback_tests {
                                     Ok(count) => request.extend_from_slice(&chunk[..count]),
                                 }
                             }
+                            let Some(end) =
+                                request.windows(4).position(|window| window == b"\r\n\r\n")
+                            else {
+                                // TCP connections abandoned before a complete HTTP request are not requests.
+                                continue;
+                            };
+                            let headers = String::from_utf8_lossy(&request[..end]);
+                            let content_length = headers
+                                .lines()
+                                .find_map(|line| {
+                                    let (key, value) = line.split_once(':')?;
+                                    if key.eq_ignore_ascii_case("content-length") {
+                                        value.trim().parse::<usize>().ok()
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or_default();
+                            let body_received = request.len() - (end + 4);
+                            let remaining = content_length.saturating_sub(body_received) as u64;
+                            if std::io::copy(
+                                &mut (&mut stream).take(remaining),
+                                &mut std::io::sink(),
+                            )
+                            .ok()
+                                != Some(remaining)
+                            {
+                                continue;
+                            }
+                            thread_requests.fetch_add(1, Ordering::Relaxed);
                             let mut response = format!(
                                 "HTTP/1.1 {status} mock\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n",
                                 body_len
@@ -2847,6 +2773,7 @@ mod fallback_tests {
                                     break;
                                 }
                             }
+                            let _ = stream.shutdown(std::net::Shutdown::Write);
                         }
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                             std::thread::sleep(Duration::from_millis(5));
@@ -2858,9 +2785,14 @@ mod fallback_tests {
             Self {
                 base_url: format!("http://{address}/v1"),
                 requests,
+                connections,
                 stop,
                 worker: Some(worker),
             }
+        }
+
+        fn connection_count(&self) -> usize {
+            self.connections.load(Ordering::Relaxed)
         }
 
         pub(crate) fn request_count(&self) -> usize {
@@ -3109,6 +3041,50 @@ mod fallback_tests {
         let safe = sanitize_diagnostic_text(&format!("key {hex} and {b64} done"));
         assert!(!safe.contains(hex), "长十六进制必须被脱敏: {safe}");
         assert!(!safe.contains(b64), "长 base64url 必须被脱敏: {safe}");
+    }
+
+    #[test]
+    fn diagnostics_redact_space_separated_and_json_quoted_values() {
+        // 回归：键与值之间隔一个空格时，此前只丢掉键，值原样进入诊断日志；
+        // 带引号的 JSON 键此前也不被识别。
+        for (input, secret) in [
+            ("password: hunter2", "hunter2"),
+            ("token: s3cr3tvalue", "s3cr3tvalue"),
+            ("x-api-key: abcdef123456", "abcdef123456"),
+            (r#"{"api_key": "abcd1234efgh"}"#, "abcd1234efgh"),
+            ("client_secret: plaintextsecret", "plaintextsecret"),
+            ("password hunter2", "hunter2"),
+        ] {
+            let safe = sanitize_diagnostic_text(input);
+            assert!(!safe.contains(secret), "{input} -> {safe}");
+            assert!(safe.contains("[REDACTED]"), "{input} -> {safe}");
+        }
+    }
+
+    #[test]
+    fn diagnostics_redact_basic_auth_and_url_credentials() {
+        // `Authorization: Basic <base64>` 的凭据在方案词后面，此前只认 Bearer。
+        let safe = sanitize_diagnostic_text("Authorization: Basic dXNlcjpwYXNz");
+        assert!(!safe.contains("dXNlcjpwYXNz"), "{safe}");
+
+        // URL userinfo 里的密码与令牌。
+        let safe = sanitize_diagnostic_text("curl https://user:pass@api.example.com/v1");
+        assert!(!safe.contains("pass"), "{safe}");
+        assert!(safe.contains("api.example.com"), "{safe}");
+
+        // 查询串里的敏感参数只脱敏值，其余参数保持原样。
+        let safe = sanitize_diagnostic_text("https://api.example.com/v1?api_key=abcd1234&page=2");
+        assert!(!safe.contains("abcd1234"), "{safe}");
+        assert!(safe.contains("page=2"), "{safe}");
+    }
+
+    #[test]
+    fn diagnostics_keep_words_after_inline_values() {
+        let safe = sanitize_diagnostic_text("api_key=sk-abcdefghijklmnopqrstuvwx done");
+        assert!(safe.ends_with("done"), "{safe}");
+        let safe = sanitize_diagnostic_text("https://example.com/path?page=2 retrying");
+        assert!(safe.contains("retrying"), "{safe}");
+        assert!(safe.contains("example.com/path?page=2"), "{safe}");
     }
 
     #[test]
@@ -3378,6 +3354,37 @@ mod fallback_tests {
     }
 
     #[tokio::test]
+    async fn aborted_tcp_connection_does_not_count_as_an_http_attempt() {
+        let server = MockHttpServer::start(
+            200,
+            "application/json",
+            r#"{"choices":[{"message":{"role":"assistant","content":"ok"}}]}"#,
+            None,
+        );
+        let address = server
+            .base_url
+            .strip_prefix("http://")
+            .unwrap()
+            .split('/')
+            .next()
+            .unwrap();
+        let abandoned = std::net::TcpStream::connect(address).unwrap();
+        abandoned.shutdown(std::net::Shutdown::Both).unwrap();
+        drop(abandoned);
+
+        let client = LlmClient::new(LlmConfig {
+            base_url: server.base_url.clone(),
+            api_key: "isolated-fixture".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let result = client.complete(test_request()).await.unwrap();
+        assert_eq!(result.first_text().as_deref(), Some("ok"));
+        assert_eq!(server.connection_count(), 2);
+        assert_eq!(server.request_count(), 1);
+    }
+
+    #[tokio::test]
     async fn pre_token_sse_quota_error_can_fallback_without_replaying_visible_text() {
         let primary = MockHttpServer::start(
             200,
@@ -3489,50 +3496,6 @@ data: [DONE]
         assert_eq!(tool_calls[0].id, "call_1");
         assert_eq!(tool_calls[0].function.name, "read");
         assert_eq!(tool_calls[0].function.arguments, "{\"path\":\"/tmp/x\"}");
-    }
-
-    #[tokio::test]
-    async fn streaming_reasoning_content_chunks_arrive_incrementally() {
-        let body = r#"data: {"choices":[{"delta":{"role":"assistant","content":""},"finish_reason":null}]}
-
-data: {"choices":[{"delta":{"reasoning_content":"先想"},"finish_reason":null}]}
-
-data: {"choices":[{"delta":{"reasoning_content":"一下"},"finish_reason":null}]}
-
-data: {"choices":[{"delta":{"content":"答案"},"finish_reason":null}]}
-
-data: {"choices":[{"delta":{},"finish_reason":"stop"}]}
-
-data: [DONE]
-
-"#;
-        let server = MockHttpServer::start(200, "text/event-stream", body, None);
-        let client = LlmClient::new(LlmConfig {
-            base_url: server.base_url.clone(),
-            api_key: "test-key".into(),
-            ..LlmConfig::default()
-        })
-        .unwrap();
-
-        let mut rx = client.complete_stream(test_request()).await.unwrap();
-        let mut events = Vec::new();
-        while let Some(chunk) = rx.recv().await {
-            if let Some(error) = chunk.error {
-                panic!("流式推理不应报错: {error}");
-            }
-            if chunk.is_final {
-                break;
-            }
-            events.push((chunk.reasoning, chunk.text));
-        }
-        assert_eq!(
-            events,
-            vec![
-                ("先想".to_string(), String::new()),
-                ("一下".to_string(), String::new()),
-                (String::new(), "答案".to_string()),
-            ]
-        );
     }
 
     #[tokio::test]
@@ -3982,6 +3945,7 @@ mod resilience_tests {
         drop(listener); // 端口释放 → 连接必然被拒
 
         let http = reqwest::Client::builder()
+            .no_proxy()
             .timeout(Duration::from_secs(2))
             .build()
             .expect("client");

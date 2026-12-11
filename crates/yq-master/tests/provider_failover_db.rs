@@ -83,7 +83,7 @@ async fn enqueue_and_lease(
         created_at: Utc::now(),
     };
     store.enqueue(&request).await.unwrap();
-    store
+    let lease = store
         .lease_next(
             worker_id,
             "codex-cli",
@@ -92,7 +92,17 @@ async fn enqueue_and_lease(
         )
         .await
         .unwrap()
-        .expect("test worker should receive the queued task")
+        .expect("test worker should receive the queued task");
+    store
+        .mark_started(
+            worker_id,
+            lease.request.task_id,
+            lease.attempt_id,
+            lease.lease_epoch,
+        )
+        .await
+        .unwrap();
+    lease
 }
 
 /// Exercise the real PostgreSQL transaction path against a disposable database:
@@ -161,6 +171,59 @@ async fn verified_provider_failover_and_safety_fences_use_database_state() {
             .map(|profile| profile.provider_id.as_str()),
         Some(primary_id.as_str())
     );
+    let task_id = quota_task.request.task_id;
+    // Expiry after grant cannot establish that the executor had no side effects.
+    sqlx::query(
+        "UPDATE distributed_tasks SET lease_expires_at=now()-interval '1 second' WHERE task_id=$1",
+    )
+    .bind(task_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(store.sweep_expired_leases().await.unwrap(), 1);
+    let status: String =
+        sqlx::query_scalar("SELECT status FROM distributed_tasks WHERE task_id=$1")
+            .bind(task_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(status, "recovering");
+    assert!(matches!(
+        store.reconcile_recovering_task(task_id, false).await,
+        Err(yq_master::MasterError::ReconciliationRequired)
+    ));
+    // Codex is not marked replay-capable. Confirmation must not requeue it.
+    assert!(matches!(
+        store.reconcile_recovering_task(task_id, true).await,
+        Err(yq_master::MasterError::ReplayNotProven)
+    ));
+    let still_recovering: String =
+        sqlx::query_scalar("SELECT status FROM distributed_tasks WHERE task_id=$1")
+            .bind(task_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(still_recovering, "recovering");
+    sqlx::query("UPDATE distributed_task_attempts SET replay_capable=true WHERE attempt_id=$1")
+        .bind(quota_task.attempt_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .reconcile_recovering_task(task_id, true)
+            .await
+            .unwrap(),
+        yq_master::RecoveryOutcome::Requeued
+    );
+    store.request_cancel(task_id).await.unwrap();
+    let quota_task = enqueue_and_lease(
+        &store,
+        worker_id,
+        &primary_id,
+        &format!("quota-active-{}", Uuid::new_v4()),
+    )
+    .await;
     let quota_events = [
         event(
             worker_id,
@@ -181,6 +244,20 @@ async fn verified_provider_failover_and_safety_fences_use_database_state() {
             json!({"exit_code":1,"error_class":"quota_exhausted","summary":"mock quota exhausted","snapshot":{}}),
         ),
     ];
+    assert_eq!(
+        store
+            .ingest_events(worker_id, &quota_events[1..])
+            .await
+            .unwrap(),
+        0
+    );
+    let before_gap_closed: String =
+        sqlx::query_scalar("SELECT status FROM distributed_tasks WHERE task_id=$1")
+            .bind(quota_task.request.task_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(before_gap_closed, "running");
     assert_eq!(
         store.ingest_events(worker_id, &quota_events).await.unwrap(),
         2
@@ -223,6 +300,31 @@ async fn verified_provider_failover_and_safety_fences_use_database_state() {
             .map(|profile| profile.provider_id.as_str()),
         Some(backup_id.as_str())
     );
+
+    assert!(
+        store
+            .request_cancel(backup_lease.request.task_id)
+            .await
+            .unwrap()
+    );
+    assert!(matches!(
+        store
+            .mark_started(
+                worker_id,
+                backup_lease.request.task_id,
+                backup_lease.attempt_id,
+                backup_lease.lease_epoch
+            )
+            .await,
+        Err(yq_master::MasterError::StaleLease)
+    ));
+    let status: String =
+        sqlx::query_scalar("SELECT status FROM distributed_tasks WHERE task_id=$1")
+            .bind(backup_lease.request.task_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(status, "cancelled");
 
     store
         .update_provider_health(&primary_id, "healthy", "reset isolated test fixture")
@@ -333,4 +435,90 @@ async fn verified_provider_failover_and_safety_fences_use_database_state() {
     );
 
     pool.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires YQ_TEST_DATABASE_URL pointing at a disposable PostgreSQL database"]
+async fn cancelled_verification_reconciles_late_receipt_without_success() {
+    let pool = yq_db::connect(&std::env::var("YQ_TEST_DATABASE_URL").unwrap())
+        .await
+        .unwrap();
+    yq_db::run_migrations(&pool).await.unwrap();
+    let store = MasterStore::new(pool.clone());
+    let worker = Uuid::new_v4();
+    store
+        .provision_worker(worker, "verification fixture")
+        .await
+        .unwrap();
+    let task = Uuid::new_v4();
+    let attempt = Uuid::new_v4();
+    sqlx::query("INSERT INTO distributed_tasks(task_id,idempotency_key,goal,requested_workdir,
+              status,attempt_count,assigned_worker_id,assigned_executor_id,lease_epoch,lease_expires_at,verification)
+        VALUES ($1,$2,'fixture','.','verifying',1,$3,'codex-cli',1,now()+interval '10 seconds',$4)")
+        .bind(task).bind(task.to_string()).bind(worker).bind(json!({"required_files":["proof.txt"]}))
+        .execute(&pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO distributed_task_attempts(attempt_id,task_id,attempt_number,worker_id,
+          executor_id,state,start_fenced) VALUES ($1,$2,1,$3,'codex-cli','verifying',true)",
+    )
+    .bind(attempt)
+    .bind(task)
+    .bind(worker)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(store.pending_verifications(worker).await.unwrap().len(), 1);
+    assert!(store.request_cancel(task).await.unwrap());
+    assert!(
+        store
+            .pending_verifications(worker)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    sqlx::query(
+        "UPDATE distributed_tasks SET lease_expires_at=now()-interval '1 second' WHERE task_id=$1",
+    )
+    .bind(task)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(store.sweep_expired_leases().await.unwrap(), 1);
+    assert_eq!(
+        store.get_task(task).await.unwrap().unwrap().status,
+        "recovering"
+    );
+    assert_eq!(store.pending_cancellations(worker).await.unwrap().len(), 1);
+    let proof = yq_distributed::VerificationResult {
+        present_files: vec!["proof.txt".into()],
+        checks: Vec::new(),
+        git_diff_check_passed: Some(true),
+        git_diff_output: None,
+        completed_at: Utc::now(),
+    };
+    assert!(
+        !store
+            .complete_verification(worker, task, attempt, 1, &proof)
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .complete_verification(worker, task, attempt, 1, &proof)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        store.get_task(task).await.unwrap().unwrap().status,
+        "cancelled"
+    );
+    let events = store.list_task_events(task, 20).await.unwrap();
+    let cancellation = events
+        .iter()
+        .find(|e| e.event_type == "TaskCancelled")
+        .unwrap();
+    assert_eq!(cancellation.data["correlation_id"], task.to_string());
+    assert_eq!(cancellation.data["trace_id"], attempt.to_string());
+    assert_eq!(cancellation.data["root_cause"], "verification_receipt");
+    assert!(!events.iter().any(|e| e.event_type == "TaskSucceeded"));
 }

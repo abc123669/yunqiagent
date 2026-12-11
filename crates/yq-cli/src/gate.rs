@@ -54,6 +54,10 @@ pub fn try_acquire_message_permit() -> Option<OwnedSemaphorePermit> {
     gate().clone().try_acquire_owned().ok()
 }
 
+pub fn foreground_busy() -> bool {
+    gate().available_permits() < MAX_CONCURRENT_MESSAGES
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -107,15 +111,10 @@ mod tests {
         let _guard = lock();
         let mut permits = Vec::new();
         for _ in 0..MAX_CONCURRENT_MESSAGES {
-            permits.push(
-                try_acquire_message_permit().expect("前 N 次应拿到许可"),
-            );
+            permits.push(try_acquire_message_permit().expect("前 N 次应拿到许可"));
         }
         // 拿满后：其它请求拿不到
-        assert!(
-            try_acquire_message_permit().is_none(),
-            "闸门满时必须拒绝"
-        );
+        assert!(try_acquire_message_permit().is_none(), "闸门满时必须拒绝");
         // drop 掉最后一个许可后必须能再拿到 —— 证明许可是随 drop 释放的
         drop(permits.pop());
         assert!(

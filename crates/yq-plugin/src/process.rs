@@ -260,13 +260,25 @@ mod tests {
     #[tokio::test]
     async fn end_to_end_stdio_rpc_with_real_process() {
         // 一个最简单的"插件"：读一行，原样回一个合法 JSON-RPC 响应
+        #[cfg(not(windows))]
         let script = r#"while IFS= read -r line; do id=$(echo "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p'); echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":\"pong\"}"; done"#;
-        let mut plugin = ProcessPlugin::spawn(
-            "echo_plugin",
-            &["bash".to_string(), "-c".to_string(), script.to_string()],
-        )
-        .await
-        .expect("应能启动");
+        #[cfg(not(windows))]
+        let command = ["bash", "-c", script];
+        #[cfg(windows)]
+        let command = [
+            "powershell.exe",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "while ($null -ne ($line = [Console]::ReadLine())) { \
+                $request = $line | ConvertFrom-Json; \
+                [Console]::WriteLine((@{jsonrpc='2.0';id=$request.id;result='pong'} | ConvertTo-Json -Compress)) \
+            }",
+        ];
+        let command = command.map(str::to_owned);
+        let mut plugin = ProcessPlugin::spawn("echo_plugin", &command)
+            .await
+            .expect("应能启动");
 
         let resp = plugin
             .call_tool("ping", serde_json::json!({}))

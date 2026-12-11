@@ -107,6 +107,8 @@ pub struct SearchHit {
     pub kind: String,
     /// 内容
     pub content: String,
+    #[serde(default)]
+    pub unverified: bool,
     /// 融合得分
     pub score: f64,
     /// 各路名次（None 表示该路未召回）
@@ -117,6 +119,16 @@ pub struct SearchHit {
     pub recency_rank: Option<usize>,
     /// 子串路名次（中文 bigram 重叠，第四路）
     pub substring_rank: Option<usize>,
+}
+
+impl SearchHit {
+    pub fn prompt_kind(&self) -> String {
+        if self.unverified {
+            format!("{} / 待核实", self.kind)
+        } else {
+            self.kind.clone()
+        }
+    }
 }
 
 /// 计算时间衰减因子：`0.5^(age_days / half_life)`。
@@ -378,10 +390,24 @@ pub fn substring_overlap_score(query_bigrams: &[String], candidate: &Candidate) 
 }
 
 /// 检索器：持有连接池。
+#[derive(sqlx::FromRow)]
+struct SearchRow {
+    id: i64,
+    kind: String,
+    content: String,
+    importance: f32,
+    created_at: DateTime<Utc>,
+    route: i32,
+    route_rank: i64,
+    unverified: bool,
+}
+
 #[derive(Clone)]
 pub struct Searcher {
     pool: PgPool,
     weights: RouteWeights,
+    scope: Option<String>,
+    embedding_model: Option<String>,
 }
 
 impl Searcher {
@@ -390,7 +416,19 @@ impl Searcher {
         Self {
             pool,
             weights: RouteWeights::default(),
+            scope: None,
+            embedding_model: None,
         }
+    }
+
+    pub(crate) fn with_scope(mut self, scope: Option<String>) -> Self {
+        self.scope = scope;
+        self
+    }
+
+    pub(crate) fn with_embedding_model(mut self, model: String) -> Self {
+        self.embedding_model = Some(model);
+        self
     }
 
     /// 设置四路权重。
@@ -410,36 +448,44 @@ impl Searcher {
         query: &str,
         query_vec: Option<&[f32]>,
         limit: i64,
-    ) -> Result<(Vec<Candidate>, Vec<(i64, i32, usize)>), MemoryError> {
+    ) -> Result<Vec<SearchRow>, MemoryError> {
         // 四路各自取 top-N，用 UNION ALL 合并成一次往返。
         // 每行带 route 标记（0=向量 1=全文 2=时间 3=子串窗口），Rust 侧分路排名。
         // 注意：SELECT 列表里不出现 numeric 表达式（结果集只取原始列），
         // 行号用窗口函数生成 int8 —— 规避 aarch64 pgvector 镜像的缺陷。
-        let rows = sqlx::query_as::<_, (i64, String, String, f32, DateTime<Utc>, i32, i64)>(
+        let rows = sqlx::query_as::<_, SearchRow>(
             r#"
             WITH vec AS (
-                SELECT id, kind, content, importance, created_at, 0 AS route,
-                       row_number() OVER (ORDER BY embedding <=> $2::vector) AS route_rank
+                SELECT id, kind, content, COALESCE(importance, 0.5) AS importance, created_at,
+                       COALESCE(meta->>'verification' = 'unverified', FALSE) AS unverified, 0 AS route,
+                       row_number() OVER (ORDER BY embedding <=> CAST($2::text AS vector)) AS route_rank
                 FROM memories
-                WHERE $2::vector IS NOT NULL AND embedding IS NOT NULL
+                WHERE CAST($2::text AS vector) IS NOT NULL AND embedding IS NOT NULL
                   AND (expires_at IS NULL OR expires_at > now())
-                ORDER BY embedding <=> $2::vector
+                  AND ($5::text IS NULL OR scope = $5)
+                  AND ($6::text IS NULL OR embedding_model=$6)
+                  AND (embedding <=> CAST($2::text AS vector)) <= 0.60
+                ORDER BY embedding <=> CAST($2::text AS vector)
                 LIMIT $3
             ),
             ft AS (
-                SELECT id, kind, content, importance, created_at, 1 AS route,
+                SELECT id, kind, content, COALESCE(importance, 0.5) AS importance, created_at,
+                       COALESCE(meta->>'verification' = 'unverified', FALSE) AS unverified, 1 AS route,
                        row_number() OVER (ORDER BY ts_rank(fts, plainto_tsquery('simple', $1)) DESC) AS route_rank
                 FROM memories
                 WHERE fts @@ plainto_tsquery('simple', $1)
                   AND (expires_at IS NULL OR expires_at > now())
+                  AND ($5::text IS NULL OR scope = $5)
                 ORDER BY ts_rank(fts, plainto_tsquery('simple', $1)) DESC
                 LIMIT $3
             ),
             rec AS (
-                SELECT id, kind, content, importance, created_at, 2 AS route,
+                SELECT id, kind, content, COALESCE(importance, 0.5) AS importance, created_at,
+                       COALESCE(meta->>'verification' = 'unverified', FALSE) AS unverified, 2 AS route,
                        row_number() OVER (ORDER BY created_at DESC, importance DESC) AS route_rank
                 FROM memories
-                WHERE expires_at IS NULL OR expires_at > now()
+                WHERE (expires_at IS NULL OR expires_at > now())
+                  AND ($5::text IS NULL OR scope = $5)
                 ORDER BY created_at DESC, importance DESC
                 LIMIT $3
             ),
@@ -447,14 +493,16 @@ impl Searcher {
                 -- 子串路窗口：id 倒序（分区表上 id 全局递增，等价于插入序）。
                 -- 不在 SQL 里按 bigram 过滤：参数个数不定，LIKE 拼接不可扩展，
                 -- 且无 pg_trgm 索引可用；拉窗口进 Rust 打分（见模块头上限说明）。
-                SELECT id, kind, content, importance, created_at, 3 AS route,
+                SELECT id, kind, content, COALESCE(importance, 0.5) AS importance, created_at,
+                       COALESCE(meta->>'verification' = 'unverified', FALSE) AS unverified, 3 AS route,
                        row_number() OVER (ORDER BY id DESC) AS route_rank
                 FROM memories
-                WHERE expires_at IS NULL OR expires_at > now()
+                WHERE (expires_at IS NULL OR expires_at > now())
+                  AND ($5::text IS NULL OR scope = $5)
                 ORDER BY id DESC
                 LIMIT $4
             )
-            SELECT id, kind, content, importance, created_at, route, route_rank
+            SELECT id, kind, content, importance, created_at, route, route_rank, unverified
             FROM (
                 SELECT * FROM vec
                 UNION ALL
@@ -467,34 +515,15 @@ impl Searcher {
             "#,
         )
         .bind(query)
-        .bind(query_vec.map(|v| {
-            // 以 pgvector 文本字面量形式绑定：[0.1,0.2,...]
-            format!(
-                "[{}]",
-                v.iter()
-                    .map(|x| x.to_string())
-                    .collect::<Vec<_>>()
-                    .join(",")
-            )
-        }))
+        .bind(query_vec.map(crate::embedding::vector_literal))
         .bind(limit)
         .bind(CJK_SUBSTRING_WINDOW)
+        .bind(self.scope.as_deref())
+        .bind(self.embedding_model.as_deref())
         .fetch_all(&self.pool)
         .await?;
 
-        let mut candidates = Vec::with_capacity(rows.len());
-        let mut ranks = Vec::with_capacity(rows.len());
-        for r in rows {
-            candidates.push(Candidate {
-                id: r.0,
-                kind: r.1,
-                content: r.2,
-                importance: r.3,
-                created_at: r.4,
-            });
-            ranks.push((r.0, r.5, r.6 as usize));
-        }
-        Ok((candidates, ranks))
+        Ok(rows)
     }
 
     /// 执行混合检索，返回 top-K。
@@ -504,13 +533,31 @@ impl Searcher {
         query_vec: Option<&[f32]>,
         top_k: usize,
     ) -> Result<Vec<SearchHit>, MemoryError> {
-        let (candidates, route_ranks) = self
+        let rows = self
             .fetch_candidates(query, query_vec, PER_ROUTE_LIMIT)
             .await?;
-
-        if candidates.is_empty() {
+        if rows.is_empty() {
             return Ok(Vec::new());
         }
+        let candidates: Vec<_> = rows
+            .iter()
+            .map(|row| Candidate {
+                id: row.id,
+                kind: row.kind.clone(),
+                content: row.content.clone(),
+                importance: row.importance,
+                created_at: row.created_at,
+            })
+            .collect();
+        let route_ranks: Vec<_> = rows
+            .iter()
+            .map(|row| (row.id, row.route, row.route_rank as usize))
+            .collect();
+        let unverified_ids: std::collections::BTreeSet<_> = rows
+            .iter()
+            .filter(|row| row.unverified)
+            .map(|row| row.id)
+            .collect();
 
         let now = Utc::now();
 
@@ -522,13 +569,15 @@ impl Searcher {
             .collect();
 
         // 时间路：time_decay × importance
+        let recency_ids: std::collections::BTreeSet<_> = route_ranks
+            .iter()
+            .filter(|(_, route, _)| *route == 2)
+            .map(|(id, _, _)| *id)
+            .collect();
+        let mut unranked_ids = recency_ids;
         let recency_candidates: Vec<Candidate> = candidates
             .iter()
-            .filter(|c| {
-                route_ranks
-                    .iter()
-                    .any(|(id, route, _)| *id == c.id && *route == 2)
-            })
+            .filter(|candidate| unranked_ids.remove(&candidate.id))
             .cloned()
             .collect();
         let recency_ranks = rank_by(&recency_candidates, |c| {
@@ -560,7 +609,7 @@ impl Searcher {
             Vec::new()
         };
 
-        let fused = rrf_fuse(
+        let mut fused = rrf_fuse(
             &vector_ranks,
             &fulltext_ranks,
             &recency_ranks,
@@ -568,18 +617,31 @@ impl Searcher {
             self.weights,
         );
 
+        for hit in &mut fused {
+            if unverified_ids.contains(&hit.id) {
+                hit.score *= 0.90;
+            }
+        }
+        fused.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.id.cmp(&b.id)));
+
         // 组装结果（带上内容）
         let by_id: std::collections::BTreeMap<i64, &Candidate> =
             candidates.iter().map(|c| (c.id, c)).collect();
 
         let hits = fused
             .into_iter()
+            .filter(|doc| {
+                doc.vector_rank.is_some()
+                    || doc.fulltext_rank.is_some()
+                    || doc.substring_rank.is_some()
+            })
             .take(top_k)
             .filter_map(|doc| {
                 by_id.get(&doc.id).map(|c| SearchHit {
                     id: doc.id,
                     kind: c.kind.clone(),
                     content: c.content.clone(),
+                    unverified: unverified_ids.contains(&doc.id),
                     score: doc.score,
                     vector_rank: doc.vector_rank,
                     fulltext_rank: doc.fulltext_rank,

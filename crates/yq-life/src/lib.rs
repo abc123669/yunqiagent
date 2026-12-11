@@ -45,13 +45,18 @@ use chrono::{DateTime, Datelike, Utc};
 use uuid::Uuid;
 use yq_llm::LlmClient;
 
+pub mod capabilities;
+pub mod cognition;
 pub mod config;
 pub mod explore;
 pub mod planner;
 pub mod scheduler;
 pub mod share;
+pub mod share_delivery;
 pub mod store;
 pub mod types;
+
+pub use share_delivery::shard_failure_error;
 
 #[cfg(test)]
 mod test_http;
@@ -100,8 +105,7 @@ pub type SubmitFn =
 /// 保守缺省（未接线）= `false`，delegate 一律降级为轻活动。
 pub type QueueProbe = Arc<dyn Fn() -> BoxFuture<'static, bool> + Send + Sync>;
 
-/// 分享出口：serve 接 QQ/Kenkin 用。`None` = 只入库（notification channel='log'），
-/// 不发送——测试与未接线环境的安全默认。
+/// 分享出口：serve 接 QQ/Kenkin 用。`None` = 只记 `logged`，不发送，也不把候选标成 sent。
 pub type NotifySink = Arc<dyn Fn(String) -> BoxFuture<'static, ()> + Send + Sync>;
 
 /// 可失败的通知出口。`Err` 表示本轮实际发送失败，调度器会做有限重试并把候选
@@ -141,6 +145,8 @@ pub enum LifeError {
     Store(#[from] StoreError),
     #[error("探索失败: {0}")]
     Explore(#[from] ExploreError),
+    #[error(transparent)]
+    Cognitive(#[from] cognition::CognitiveError),
 }
 
 /// 生效值合成（纯函数）：**用户硬设置（rhythm origin=user_set）优先于
@@ -247,9 +253,22 @@ pub fn urls_from_text(text: &str) -> Vec<String> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DeliveryDisposition {
-    Delivered { attempts: u32 },
+    Delivered {
+        attempts: u32,
+    },
+    /// 通知行已经是 delivered。只补记候选，不再调用出口。
     RecoveredClaim,
     Deferred,
+    /// 没有外发通道，只留下 logged。不计分享配额。
+    LoggedOnly,
+    /// 别的调用方正占着，或发送可能还在进行。
+    InFlight,
+    /// 发送已开始但没有确认，或分片只送出前半段。不标 sent，不重发。
+    Unconfirmed,
+    /// 本次调用在后续分片失败。`sent_shards` 是已经接受的片数。
+    Partial {
+        sent_shards: usize,
+    },
 }
 
 /// 有限重试一个已经离开门禁的分享文本。每次调用都使用 clone，避免把失败尝试
@@ -265,7 +284,13 @@ async fn deliver_with_retry(
     for attempt in 1..=attempts {
         match sink(text.clone()).await {
             Ok(()) => return Ok(attempt),
-            Err(error) => last_error = error,
+            Err(error) => {
+                last_error = error;
+                // 前缀分片已经出去之后，再试整段会把那些分片再发一遍。
+                if share_delivery::partial_shards_sent(&last_error).is_some() {
+                    return Err(last_error);
+                }
+            }
         }
         if attempt < attempts {
             let factor = 1u32 << (attempt - 1).min(8);
@@ -275,11 +300,11 @@ async fn deliver_with_retry(
     Err(format!("{last_error}（已尝试 {attempts} 次）"))
 }
 
-/// 把一条已通过分享门禁的候选送到第三态。通知行先于外部调用落库，承担跨重启
-/// claim；只有外部明确失败才删除 claim 并把候选推迟。这样：
-///   · 成功后被重启：claim 仍在，下轮只补记 `sent`，不重复发送；
-///   · 已知失败：claim 删除，有限重试耗尽后留 deferred，下一轮再试；
-///   · `notify_sink=None`：只写 log 渠道，不伪造外部发送。
+/// 把一条已通过分享门禁的候选往下送。
+///
+/// 通知行是占坑，不是送达。只有出口返回成功才把 outcome 写成 delivered，
+/// 并只在那时把候选标成 sent、增加一次配额。日志通道写 logged，候选收成
+/// `logged_only`，不占用分享配额。分片中途失败写成 partial，不再整段重发。
 async fn deliver_candidate(
     store: &LifeStore,
     candidate_id: i64,
@@ -287,36 +312,150 @@ async fn deliver_candidate(
     sink: Option<&NotifySinkResult>,
     day: chrono::NaiveDate,
 ) -> Result<DeliveryDisposition, StoreError> {
-    if store
-        .notification_for_candidate(candidate_id)
+    let owner = share_delivery::process_owner_boot();
+    let Some(sink) = sink else {
+        return finish_log_only(store, candidate_id, owner, day).await;
+    };
+    match store
+        .claim_share_delivery(candidate_id, "sink", owner)
         .await?
-        .is_some()
     {
-        store
-            .mark_candidate_delivered_once(candidate_id, day)
-            .await?;
-        return Ok(DeliveryDisposition::RecoveredClaim);
+        share_delivery::ShareClaim::Proceed { notification_id } => {
+            send_claimed(store, notification_id, candidate_id, text, sink, day, owner).await
+        }
+        share_delivery::ShareClaim::AlreadyDelivered => {
+            store
+                .mark_candidate_delivered_once(candidate_id, day)
+                .await?;
+            Ok(DeliveryDisposition::RecoveredClaim)
+        }
+        share_delivery::ShareClaim::Logged | share_delivery::ShareClaim::AlreadyLogged => {
+            store
+                .close_candidate_if_open(candidate_id, "logged_only")
+                .await?;
+            Ok(DeliveryDisposition::LoggedOnly)
+        }
+        share_delivery::ShareClaim::InFlight => Ok(DeliveryDisposition::InFlight),
+        share_delivery::ShareClaim::Unconfirmed { outcome } => {
+            hold_unconfirmed(store, candidate_id, outcome).await
+        }
     }
+}
 
-    let channel = if sink.is_some() { "sink" } else { "log" };
-    let claim = store.insert_notification(candidate_id, channel).await?;
-    let disposition = match sink {
-        Some(sink) => match deliver_with_retry(
-            sink,
-            text,
-            NOTIFY_MAX_ATTEMPTS,
-            std::time::Duration::from_millis(NOTIFY_BACKOFF_BASE_MS),
-        )
-        .await
-        {
-            Ok(attempts) => {
-                store
-                    .mark_candidate_delivered_once(candidate_id, day)
-                    .await?;
-                DeliveryDisposition::Delivered { attempts }
+async fn finish_log_only(
+    store: &LifeStore,
+    candidate_id: i64,
+    owner: i64,
+    day: chrono::NaiveDate,
+) -> Result<DeliveryDisposition, StoreError> {
+    match store.record_log_intent(candidate_id, owner).await? {
+        share_delivery::ShareClaim::Logged | share_delivery::ShareClaim::AlreadyLogged => {
+            store
+                .close_candidate_if_open(candidate_id, "logged_only")
+                .await?;
+            Ok(DeliveryDisposition::LoggedOnly)
+        }
+        share_delivery::ShareClaim::AlreadyDelivered => {
+            store
+                .mark_candidate_delivered_once(candidate_id, day)
+                .await?;
+            Ok(DeliveryDisposition::RecoveredClaim)
+        }
+        share_delivery::ShareClaim::Unconfirmed { outcome } => {
+            hold_unconfirmed(store, candidate_id, outcome).await
+        }
+        share_delivery::ShareClaim::InFlight | share_delivery::ShareClaim::Proceed { .. } => {
+            Ok(DeliveryDisposition::InFlight)
+        }
+    }
+}
+
+async fn hold_unconfirmed(
+    store: &LifeStore,
+    candidate_id: i64,
+    outcome: share_delivery::NotificationOutcome,
+) -> Result<DeliveryDisposition, StoreError> {
+    let reason = if outcome == share_delivery::NotificationOutcome::Partial {
+        "partial_shard"
+    } else {
+        "delivery_unconfirmed"
+    };
+    store.close_candidate_if_open(candidate_id, reason).await?;
+    if outcome == share_delivery::NotificationOutcome::Partial {
+        Ok(DeliveryDisposition::Partial { sent_shards: 0 })
+    } else {
+        Ok(DeliveryDisposition::Unconfirmed)
+    }
+}
+
+async fn send_claimed(
+    store: &LifeStore,
+    notification_id: i64,
+    candidate_id: i64,
+    text: String,
+    sink: &NotifySinkResult,
+    day: chrono::NaiveDate,
+    owner: i64,
+) -> Result<DeliveryDisposition, StoreError> {
+    if !store
+        .mark_notification_attempting(notification_id, owner)
+        .await?
+    {
+        return Ok(DeliveryDisposition::InFlight);
+    }
+    match deliver_with_retry(
+        sink,
+        text,
+        NOTIFY_MAX_ATTEMPTS,
+        std::time::Duration::from_millis(NOTIFY_BACKOFF_BASE_MS),
+    )
+    .await
+    {
+        Ok(attempts) => {
+            let recorded = store
+                .finish_notification(
+                    notification_id,
+                    owner,
+                    share_delivery::NotificationOutcome::Delivered,
+                    None,
+                )
+                .await?;
+            if !recorded {
+                tracing::warn!("life 分享出口已成功，但没能记下 delivered，候选不标 sent");
+                return Ok(DeliveryDisposition::Unconfirmed);
             }
-            Err(error) => {
-                store.delete_notification(claim).await?;
+            store
+                .mark_candidate_delivered_once(candidate_id, day)
+                .await?;
+            Ok(DeliveryDisposition::Delivered { attempts })
+        }
+        Err(error) => {
+            if let Some(sent_shards) = share_delivery::partial_shards_sent(&error) {
+                let recorded = store
+                    .finish_notification(
+                        notification_id,
+                        owner,
+                        share_delivery::NotificationOutcome::Partial,
+                        Some(&error),
+                    )
+                    .await?;
+                if recorded {
+                    store
+                        .close_candidate_if_open(candidate_id, "partial_shard")
+                        .await?;
+                }
+                tracing::warn!("life 分享分片未完整送达，已失败关闭，不会整段重发: {error}");
+                return Ok(DeliveryDisposition::Partial { sent_shards });
+            }
+            let recorded = store
+                .finish_notification(
+                    notification_id,
+                    owner,
+                    share_delivery::NotificationOutcome::Failed,
+                    Some(&error),
+                )
+                .await?;
+            if recorded {
                 store
                     .mark_candidate(
                         candidate_id,
@@ -326,18 +465,11 @@ async fn deliver_candidate(
                         None,
                     )
                     .await?;
-                tracing::warn!("life 通知发送失败，候选将于下轮重试: {error}");
-                DeliveryDisposition::Deferred
             }
-        },
-        None => {
-            store
-                .mark_candidate_delivered_once(candidate_id, day)
-                .await?;
-            DeliveryDisposition::Delivered { attempts: 0 }
+            tracing::warn!("life 通知发送失败，候选将于下轮重试: {error}");
+            Ok(DeliveryDisposition::Deferred)
         }
-    };
-    Ok(disposition)
+    }
 }
 
 /// 重试到期 candidate 与补记崩溃 claim。该函数不碰模型、不产生新活动，仅在当前
@@ -354,15 +486,14 @@ async fn retry_due_candidates(
 ) -> Result<(), StoreError> {
     let day = scheduler::local_day(now);
     for candidate in store.pending_candidates(20).await? {
-        if store
-            .notification_for_candidate(candidate.id)
-            .await?
-            .is_some()
-        {
-            store
-                .mark_candidate_delivered_once(candidate.id, day)
-                .await?;
-            continue;
+        if let Some(outcome) = store.notification_outcome(candidate.id).await? {
+            if outcome != share_delivery::NotificationOutcome::Failed {
+                // 已有占坑时不再跑门禁：门禁可能把还在发送的候选改成丢弃。
+                // 明确失败仍走下面的 defer 和门禁，通过后才重领。
+                deliver_candidate(store, candidate.id, candidate.draft_text.clone(), sink, day)
+                    .await?;
+                continue;
+            }
         }
         if candidate.defer_until.is_some_and(|until| until > now) {
             continue;
@@ -435,6 +566,7 @@ pub struct LifeLoop {
     submit: Option<SubmitFn>,
     queue_probe: Option<QueueProbe>,
     notify_sink: Option<NotifySinkResult>,
+    foreground_busy: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
 impl LifeLoop {
@@ -446,6 +578,7 @@ impl LifeLoop {
             submit: None,
             queue_probe: None,
             notify_sink: None,
+            foreground_busy: None,
         }
     }
 
@@ -514,6 +647,11 @@ impl LifeLoop {
         });
     }
 
+    pub fn with_foreground_busy(mut self, busy: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        self.foreground_busy = Some(Arc::new(busy));
+        self
+    }
+
     /// 启动 ticker 循环（serve 接线口）。`enabled=false` 直接不启动（零成本）。
     /// 间隔 = interval_minutes ± jitter_ratio，抖动种子 = 当日序 + 唤醒序号
     /// （scheduler::jittered_interval，确定性可测）；等价
@@ -530,6 +668,7 @@ impl LifeLoop {
             submit: self.submit.clone(),
             queue_probe: self.queue_probe.clone(),
             notify_sink: self.notify_sink.clone(),
+            foreground_busy: self.foreground_busy.clone(),
         };
         Some(tokio::spawn(async move {
             // 抖动间隔 + 每拍重算 → 用「先干活、再按抖动时长 sleep」循环实现，
@@ -537,16 +676,43 @@ impl LifeLoop {
             // 积压/慢轮不连发（对照 worker 教训）。
             let base = std::time::Duration::from_millis(inner.cfg.interval_minutes * 60_000);
             let mut seq: u32 = 0;
+            let mut poll = tokio::time::interval(std::time::Duration::from_secs(5));
+            poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 let now = chrono::Utc::now();
                 let day_seed = (now.year() as u64 * 512 + now.ordinal() as u64) as u32;
                 let wait =
                     scheduler::jittered_interval(day_seed, seq, base, inner.cfg.jitter_ratio);
-                tokio::time::sleep(wait).await;
-
+                let wake = tokio::time::sleep(wait);
+                tokio::pin!(wake);
+                loop {
+                    tokio::select! {
+                        biased;
+                        () = &mut wake => break,
+                        _ = poll.tick() => {
+                            if inner.foreground_busy.as_ref().is_some_and(|busy| busy()) { continue; }
+                            match inner.store.all_rhythm().await {
+                                Ok(rhythm) => {
+                                    let quiet = effective_quiet(&rhythm, &inner.cfg)
+                                        .is_some_and(|q| q.contains(scheduler::local_minute_of_day(Utc::now())));
+                                    if !quiet && effective_mode(&rhythm, &inner.cfg) == LifeMode::Full
+                                        && let Err(error) = cognition::run_one_with_foreground(inner.store.pool(), &inner.llm, inner.foreground_busy.as_deref()).await
+                                    {
+                                        tracing::warn!(%error, "background cognition poll failed");
+                                    }
+                                }
+                                Err(error) => tracing::warn!(%error, "could not read Life rhythm"),
+                            }
+                        }
+                    }
+                }
+                if inner.foreground_busy.as_ref().is_some_and(|busy| busy()) {
+                    seq = seq.wrapping_add(1);
+                    continue;
+                }
                 let planned = scheduler::floor_minute(chrono::Utc::now());
                 let wake_id = wake_id_for(planned);
-                match run_once_core(
+                match run_scheduled_wake(
                     &inner.store,
                     &inner.llm,
                     &inner.cfg,
@@ -657,6 +823,40 @@ struct LifeLoopInner {
     submit: Option<SubmitFn>,
     queue_probe: Option<QueueProbe>,
     notify_sink: Option<NotifySinkResult>,
+    foreground_busy: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_scheduled_wake(
+    store: &LifeStore,
+    llm: &Arc<LlmClient>,
+    cfg: &LifeConfig,
+    submit: Option<&SubmitFn>,
+    queue_probe: Option<&QueueProbe>,
+    notify_sink: Option<&NotifySinkResult>,
+    planned_at: DateTime<Utc>,
+    wake_id: Uuid,
+) -> Result<WakeReport, LifeError> {
+    if !cognition::claim_life_tick(store.pool(), wake_id).await? {
+        return Ok(WakeReport::short_circuit(
+            wake_id,
+            planned_at,
+            ActivityOutcome::Ok,
+        ));
+    }
+    let result = run_once_core(
+        store,
+        llm,
+        cfg,
+        submit,
+        queue_probe,
+        notify_sink,
+        planned_at,
+        wake_id,
+    )
+    .await;
+    cognition::settle_life_tick(store.pool(), wake_id, result.as_ref().ok()).await?;
+    result
 }
 
 /// 单轮主干（run_once 与 start 共用；拆成自由函数便于传回调引用）。
@@ -754,7 +954,13 @@ async fn run_once_core(
         now: planned_at,
         budget_line,
     };
-    let outcome_plan = planner::plan(llm, &ctx, cfg.planner_max_tokens).await;
+    let outcome_plan = planner::plan_with_notification(
+        llm,
+        &ctx,
+        cfg.planner_max_tokens,
+        notify_sink.is_some() && matches!(mode, LifeMode::Full | LifeMode::AlertsOnly),
+    )
+    .await;
     let tokens = outcome_plan.tokens_spent;
     store
         .record_model_usage(day, tokens, outcome_plan.estimated)
@@ -1322,6 +1528,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn partial_shard_failure_stops_without_another_attempt() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observer = Arc::clone(&calls);
+        let sink: NotifySinkResult = Arc::new(move |_text| {
+            observer.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Err(shard_failure_error(1, "second shard rejected")) })
+        });
+        let error = deliver_with_retry(
+            &sink,
+            "hello".into(),
+            NOTIFY_MAX_ATTEMPTS,
+            std::time::Duration::ZERO,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(share_delivery::partial_shards_sent(&error), Some(1));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "前缀已发出时不能把整段再试一次"
+        );
+    }
+
+    #[tokio::test]
     #[ignore = "requires YQ_TEST_DATABASE_URL pointing at a disposable PostgreSQL database"]
     async fn notification_failure_retry_and_restart_claim_against_real_db() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1366,12 +1598,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(first, DeliveryDisposition::Deferred);
-        assert!(
-            store
-                .notification_for_candidate(candidate)
-                .await
-                .unwrap()
-                .is_none()
+        assert_eq!(
+            store.notification_outcome(candidate).await.unwrap(),
+            Some(share_delivery::NotificationOutcome::Failed),
+            "明确失败要留下 failed，不能删掉占坑后让另一实例以为没人发过"
         );
 
         // 下一轮（重启后的独立调用）恢复；成功后才进入 sent/第三态并计配额一次。
@@ -1393,6 +1623,218 @@ mod tests {
             store.budget_for_day(day).await.unwrap().shares_sent,
             shares_before + 1,
             "本轮只能新增一次通知配额，不能依赖测试库初始状态"
+        );
+        store.pool().close().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires YQ_TEST_DATABASE_URL pointing at a disposable PostgreSQL database"]
+    async fn share_claim_avoids_double_send_and_keeps_log_distinct() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let _db_test_guard = serialize_real_db_test().await;
+        let url = std::env::var("YQ_TEST_DATABASE_URL").expect("set YQ_TEST_DATABASE_URL");
+        let pool = yq_db::connect(&url).await.expect("connect");
+        yq_db::run_migrations(&pool).await.expect("migrations");
+        let store = LifeStore::new(pool);
+        let day = chrono::NaiveDate::from_ymd_opt(2099, 1, 2).expect("valid fixture date");
+        let shares_before = store.budget_for_day(day).await.unwrap().shares_sent;
+
+        let concurrent = store
+            .insert_candidate(&NewShareCandidate {
+                activity_id: None,
+                novelty: Some(0.9),
+                relevance: Some(0.8),
+                draft_text: format!("concurrent-claim-{}", Uuid::new_v4()),
+            })
+            .await
+            .unwrap();
+        let (left, right) = tokio::join!(
+            store.claim_share_delivery(concurrent, "sink", 11),
+            store.claim_share_delivery(concurrent, "sink", 22),
+        );
+        let wins = [&left, &right]
+            .into_iter()
+            .filter(|claim| matches!(claim, Ok(share_delivery::ShareClaim::Proceed { .. })))
+            .count();
+        assert_eq!(
+            wins, 1,
+            "同一候选并发占坑只能有一个赢家: {left:?} {right:?}"
+        );
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observer = Arc::clone(&calls);
+        let sink: NotifySinkResult = Arc::new(move |_text| {
+            observer.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(()) })
+        });
+        let inflight = deliver_candidate(&store, concurrent, "busy".into(), Some(&sink), day)
+            .await
+            .unwrap();
+        assert_eq!(inflight, DeliveryDisposition::InFlight);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "新鲜占坑不能被另一主人再发"
+        );
+
+        let expired = store
+            .insert_candidate(&NewShareCandidate {
+                activity_id: None,
+                novelty: Some(0.9),
+                relevance: Some(0.8),
+                draft_text: format!("expired-claim-{}", Uuid::new_v4()),
+            })
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO life_notifications (candidate_id, channel, outcome, owner_boot, claimed_at) \
+             VALUES ($1, 'sink', 'claimed', 1, now() - make_interval(secs => 3600))",
+        )
+        .bind(expired)
+        .execute(store.pool())
+        .await
+        .unwrap();
+        let recovered = deliver_candidate(&store, expired, "taken-over".into(), Some(&sink), day)
+            .await
+            .unwrap();
+        assert_eq!(recovered, DeliveryDisposition::Delivered { attempts: 1 });
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "过期且尚未开始发送的占坑只补发一次"
+        );
+
+        let fresh = store
+            .insert_candidate(&NewShareCandidate {
+                activity_id: None,
+                novelty: Some(0.9),
+                relevance: Some(0.8),
+                draft_text: format!("fresh-foreign-{}", Uuid::new_v4()),
+            })
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO life_notifications (candidate_id, channel, outcome, owner_boot, claimed_at) \
+             VALUES ($1, 'sink', 'claimed', 1, now())",
+        )
+        .bind(fresh)
+        .execute(store.pool())
+        .await
+        .unwrap();
+        let blocked = deliver_candidate(&store, fresh, "nope".into(), Some(&sink), day)
+            .await
+            .unwrap();
+        assert_eq!(blocked, DeliveryDisposition::InFlight);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let uncertain = store
+            .insert_candidate(&NewShareCandidate {
+                activity_id: None,
+                novelty: Some(0.9),
+                relevance: Some(0.8),
+                draft_text: format!("attempting-{}", Uuid::new_v4()),
+            })
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO life_notifications (candidate_id, channel, outcome, owner_boot, claimed_at) \
+             VALUES ($1, 'sink', 'attempting', 1, now() - make_interval(secs => 3600))",
+        )
+        .bind(uncertain)
+        .execute(store.pool())
+        .await
+        .unwrap();
+        let held = deliver_candidate(&store, uncertain, "maybe-sent".into(), Some(&sink), day)
+            .await
+            .unwrap();
+        assert_eq!(held, DeliveryDisposition::Unconfirmed);
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "已开始的发送不能静默重发");
+        let uncertain_row: (String, Option<String>) = sqlx::query_as(
+            "SELECT status, discard_reason FROM life_share_candidates WHERE id = $1",
+        )
+        .bind(uncertain)
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(uncertain_row.0, "discarded");
+        assert_eq!(uncertain_row.1.as_deref(), Some("delivery_unconfirmed"));
+        assert_eq!(
+            store.notification_outcome(uncertain).await.unwrap(),
+            Some(share_delivery::NotificationOutcome::Attempting)
+        );
+
+        let logged = store
+            .insert_candidate(&NewShareCandidate {
+                activity_id: None,
+                novelty: Some(0.9),
+                relevance: Some(0.8),
+                draft_text: format!("log-only-{}", Uuid::new_v4()),
+            })
+            .await
+            .unwrap();
+        let log_result = deliver_candidate(&store, logged, "intent".into(), None, day)
+            .await
+            .unwrap();
+        assert_eq!(log_result, DeliveryDisposition::LoggedOnly);
+        let logged_row: (String, Option<String>) = sqlx::query_as(
+            "SELECT status, discard_reason FROM life_share_candidates WHERE id = $1",
+        )
+        .bind(logged)
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(logged_row.0, "discarded");
+        assert_eq!(logged_row.1.as_deref(), Some("logged_only"));
+        assert_eq!(
+            store.notification_outcome(logged).await.unwrap(),
+            Some(share_delivery::NotificationOutcome::Logged)
+        );
+
+        let partial_calls = Arc::new(AtomicUsize::new(0));
+        let partial_observer = Arc::clone(&partial_calls);
+        let partial_sink: NotifySinkResult = Arc::new(move |_text| {
+            partial_observer.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Err(shard_failure_error(2, "later shard down")) })
+        });
+        let partial = store
+            .insert_candidate(&NewShareCandidate {
+                activity_id: None,
+                novelty: Some(0.9),
+                relevance: Some(0.8),
+                draft_text: format!("partial-{}", Uuid::new_v4()),
+            })
+            .await
+            .unwrap();
+        let partial_first =
+            deliver_candidate(&store, partial, "long".into(), Some(&partial_sink), day)
+                .await
+                .unwrap();
+        assert_eq!(
+            partial_first,
+            DeliveryDisposition::Partial { sent_shards: 2 }
+        );
+        let partial_second =
+            deliver_candidate(&store, partial, "long".into(), Some(&partial_sink), day)
+                .await
+                .unwrap();
+        assert_eq!(
+            partial_second,
+            DeliveryDisposition::Partial { sent_shards: 0 }
+        );
+        assert_eq!(
+            partial_calls.load(Ordering::SeqCst),
+            1,
+            "分片失败后不能整段重发"
+        );
+        assert_eq!(
+            store.notification_outcome(partial).await.unwrap(),
+            Some(share_delivery::NotificationOutcome::Partial)
+        );
+
+        assert_eq!(
+            store.budget_for_day(day).await.unwrap().shares_sent,
+            shares_before + 1,
+            "只有确认送达的那一次计入配额，日志和失败关闭都不计"
         );
         store.pool().close().await;
     }

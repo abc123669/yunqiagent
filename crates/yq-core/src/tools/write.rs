@@ -3,11 +3,20 @@
 use async_trait::async_trait;
 use serde_json::Value;
 
-use super::{Tool, ToolDefinition};
+use super::{Tool, ToolDefinition, WorkspaceBoundary};
 use crate::error::ToolError;
 
-/// write 工具。
-pub struct WriteTool;
+/// write 工具。`boundary == None` 时不限制路径（交互操作员默认）。
+#[derive(Debug, Clone, Default)]
+pub struct WriteTool {
+    boundary: Option<WorkspaceBoundary>,
+}
+
+impl WriteTool {
+    pub fn with_boundary(boundary: Option<WorkspaceBoundary>) -> Self {
+        Self { boundary }
+    }
+}
 
 /// 参数 JSON Schema —— 编译期字面量，直接进固定区。
 const WRITE_INPUT_SCHEMA: &str = r#"{"type":"object","properties":{"path":{"type":"string","description":"要写入的文件路径"},"content":{"type":"string","description":"文件完整内容"}},"required":["path","content"]}"#;
@@ -28,8 +37,7 @@ impl Tool for WriteTool {
             .and_then(|v| v.as_str())
             .ok_or(ToolError::MissingArgument("path"))?;
 
-        // 展开开头的 `~`（模型很自然会写 ~/xxx，PathBuf 不认）
-        let path_buf = super::expand_tilde(raw_path);
+        let path_buf = super::resolve_tool_path(self.boundary.as_ref(), raw_path)?;
         let path = path_buf
             .to_str()
             .ok_or_else(|| ToolError::InvalidArguments("路径包含非 UTF-8 字符".to_string()))?;

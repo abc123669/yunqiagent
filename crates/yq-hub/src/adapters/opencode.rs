@@ -61,12 +61,59 @@ impl Default for RunRecord {
     }
 }
 
+/// 控制面 HTTP 客户端：健康检查、建会话、`prompt_async` 都是一次性短请求，
+/// 用总超时兜住卡死的服务端。
+fn control_http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(60))
+        .build()
+        .expect("reqwest control client")
+}
+
+/// 事件流 HTTP 客户端：`GET /event` 是长连接，**绝不能**设总超时。
+///
+/// reqwest 的 `timeout` 是「从连接开始算到响应体读完」的总截止（见
+/// `ClientBuilder::timeout` 文档），健康的长流也会在到点时被掐断——
+/// 与 `yq-llm::build_http_client` 的同一条纪律一致。只设连接截止；
+/// 真正卡死的流由 manager 的任务级看门狗（`ceiling`）收掉。
+fn stream_http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .build()
+        .expect("reqwest stream client")
+}
+
 pub struct OpenCodeAdapter {
     base_url: String,
+    /// 短请求（health / session / prompt_async）：带总超时。
     http: reqwest::Client,
+    /// 长连接事件流（`GET /event`）：只设连接截止，无总超时。
+    stream_http: reqwest::Client,
     runs: Arc<Mutex<HashMap<ExecutionId, RunRecord>>>,
     /// 活跃 SSE 流的关停句柄：tx drop → 流终止。
     streams: Arc<Mutex<HashMap<ExecutionId, tokio::sync::oneshot::Sender<()>>>>,
+}
+
+/// 取出缓冲区里所有完整行（按 `\n` 切分，行尾的 `\r` 去掉），不完整的残留
+/// 留在缓冲区里等下一个 chunk。
+///
+/// 旧写法每取一行就 `buffer.drain(..=position)`：一次 chunk 里带很多行、
+/// 或者缓冲区里积着长历史时，每次 drain 都要把后面所有字节往前挪一遍，
+/// 整体退化成 O(n²)。这里先只读地扫一遍切分点，最后统一 drain 一次，
+/// 每个字节只搬一次。
+fn take_complete_lines(buffer: &mut String) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut consumed = 0usize;
+    while let Some(offset) = buffer[consumed..].find('\n') {
+        let end = consumed + offset;
+        lines.push(buffer[consumed..end].trim_end_matches('\r').to_string());
+        consumed = end + 1;
+    }
+    if consumed > 0 {
+        buffer.drain(..consumed);
+    }
+    lines
 }
 
 impl OpenCodeAdapter {
@@ -76,10 +123,8 @@ impl OpenCodeAdapter {
                 std::env::var("YQ_HUB_OPENCODE_URL")
                     .unwrap_or_else(|_| DEFAULT_BASE_URL.to_string())
             }),
-            http: reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(60))
-                .build()
-                .expect("reqwest client"),
+            http: control_http_client(),
+            stream_http: stream_http_client(),
             runs: Arc::new(Mutex::new(HashMap::new())),
             streams: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -187,7 +232,9 @@ impl OpenCodeAdapter {
 
     /// 后台 SSE 泵：GET /event → map_opencode_event → local seq 缓冲。
     async fn spawn_event_pump(&self, execution_id: ExecutionId, session_id: String) {
-        let http = self.http.clone();
+        // 长连接必须走无总超时的客户端：复用控制面客户端会在 60s 截止点
+        // 把仍在推进的事件流掐断（sse_read_failed → 任务被判失败）。
+        let http = self.stream_http.clone();
         let base_url = self.base_url.clone();
         let auth = self.credentials();
         let runs = Arc::clone(&self.runs);
@@ -195,112 +242,123 @@ impl OpenCodeAdapter {
         let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
         streams.lock().await.insert(execution_id, shutdown_tx);
         tokio::spawn(async move {
-            let mut request = http.get(format!("{}/event", base_url));
-            if let Some((user, password)) = auth {
-                request = request.basic_auth(user, Some(password));
-            }
-            let response = match request.send().await {
-                Ok(response) => response,
-                Err(error) => {
+            'pump: {
+                let mut request = http.get(format!("{}/event", base_url));
+                if let Some((user, password)) = auth {
+                    request = request.basic_auth(user, Some(password));
+                }
+                // 建连阶段也要能被本地关停打断：事件流客户端没有总超时，
+                // 服务端若接受连接却一直不回响应头，泵会停在 send 上。
+                let response = tokio::select! {
+                    _ = &mut shutdown_rx => {
+                        break 'pump;
+                    }
+                    response = request.send() => response,
+                };
+                let response = match response {
+                    Ok(response) => response,
+                    Err(error) => {
+                        fail(
+                            &runs,
+                            execution_id,
+                            "sse_connect_failed",
+                            &error.to_string(),
+                        )
+                        .await;
+                        break 'pump;
+                    }
+                };
+                if !response.status().is_success() {
                     fail(
                         &runs,
                         execution_id,
-                        "sse_connect_failed",
-                        &error.to_string(),
+                        "sse_bad_status",
+                        &response.status().to_string(),
                     )
                     .await;
-                    return;
+                    break 'pump;
                 }
-            };
-            if !response.status().is_success() {
-                fail(
-                    &runs,
-                    execution_id,
-                    "sse_bad_status",
-                    &response.status().to_string(),
-                )
-                .await;
-                return;
-            }
-            // SSE：逐行 data: {...}（eventsource 语义的手动子集；
-            // TODO-实测：多行 data 拼接与心跳注释行的真实形态）。
-            let mut stream = response.bytes_stream();
-            let mut buffer = String::new();
-            loop {
-                tokio::select! {
-                    _ = &mut shutdown_rx => {
-                        // cancel：只关流；远端 session 无 kill 语义（诚实标注）。
-                        let mut guard = runs.lock().await;
-                        if let Some(record) = guard.get_mut(&execution_id) {
-                            if record.cancel_requested {
-                                record.state = ExecutionState::Cancelled;
-                            }
-                        }
-                        return;
-                    }
-                    chunk = stream.next() => {
-                        let Some(chunk) = chunk else {
-                            fail(&runs, execution_id, "sse_eof", "OpenCode SSE stream ended before a terminal event").await;
-                            break;
-                        };
-                        let bytes = match chunk {
-                            Ok(bytes) => bytes,
-                            Err(error) => {
-                                fail(&runs, execution_id, "sse_read_failed", &error.to_string()).await;
-                                break;
-                            }
-                        };
-                        buffer.push_str(&String::from_utf8_lossy(&bytes));
-                        while let Some(position) = buffer.find('\n') {
-                            let line = buffer[..position].trim_end_matches('\r').to_string();
-                            buffer.drain(..=position);
-                            let Some(payload) = line.strip_prefix("data:") else { continue };
-                            let payload = payload.trim();
-                            if payload.is_empty() || payload == "[DONE]" { continue; }
-                            let Ok(value) = serde_json::from_str::<Value>(payload) else {
-                                tracing::debug!("opencode SSE 非 JSON 行，跳过");
-                                continue;
-                            };
-                            let events = map_opencode_event(&value, &session_id);
-                            if events.is_empty() { continue; }
-                            let mut terminal = false;
-                            {
-                                let mut guard = runs.lock().await;
-                                let record = guard.entry(execution_id).or_default();
-                                record.last_output_at = Some(Utc::now());
-                                for event in events {
-                                    let is_terminal = matches!(
-                                        event,
-                                        ExecutorEvent::Completed { .. }
-                                            | ExecutorEvent::Failed { .. }
-                                    );
-                                    let seq = record.events.len() as u64 + 1;
-                                    match &event {
-                                        ExecutorEvent::Completed { exit_code, .. } => {
-                                            record.exit_code = Some(*exit_code);
-                                            record.state = if *exit_code == 0 {
-                                                ExecutionState::Completed
-                                            } else {
-                                                ExecutionState::Failed
-                                            };
-                                        }
-                                        ExecutorEvent::Failed { .. } => {
-                                            record.state = ExecutionState::Failed;
-                                        }
-                                        _ => record.state = ExecutionState::Running,
-                                    }
-                                    record.events.push((seq, event));
-                                    terminal |= is_terminal;
+                // SSE：逐行 data: {...}（eventsource 语义的手动子集；
+                // TODO-实测：多行 data 拼接与心跳注释行的真实形态）。
+                let mut stream = response.bytes_stream();
+                let mut buffer = String::new();
+                loop {
+                    tokio::select! {
+                        _ = &mut shutdown_rx => {
+                            // 只关本地流；远端 session 无 kill 语义（诚实标注）。
+                            // 不把状态改成 Cancelled：本地断流不能证明远端已停。
+                            let mut guard = runs.lock().await;
+                            if let Some(record) = guard.get_mut(&execution_id) {
+                                if record.cancel_requested {
+                                    record.state = ExecutionState::Cancelled;
                                 }
                             }
-                            if terminal {
-                                streams.lock().await.remove(&execution_id);
-                                return;
+                            break 'pump;
+                        }
+                        chunk = stream.next() => {
+                            let Some(chunk) = chunk else {
+                                fail(&runs, execution_id, "sse_eof", "OpenCode SSE stream ended before a terminal event").await;
+                                break;
+                            };
+                            let bytes = match chunk {
+                                Ok(bytes) => bytes,
+                                Err(error) => {
+                                    fail(&runs, execution_id, "sse_read_failed", &error.to_string()).await;
+                                    break;
+                                }
+                            };
+                            buffer.push_str(&String::from_utf8_lossy(&bytes));
+                            for line in take_complete_lines(&mut buffer) {
+                                let Some(payload) = line.strip_prefix("data:") else { continue };
+                                let payload = payload.trim();
+                                if payload.is_empty() || payload == "[DONE]" { continue; }
+                                let Ok(value) = serde_json::from_str::<Value>(payload) else {
+                                    tracing::debug!("opencode SSE 非 JSON 行，跳过");
+                                    continue;
+                                };
+                                let events = map_opencode_event(&value, &session_id);
+                                if events.is_empty() { continue; }
+                                let mut terminal = false;
+                                {
+                                    let mut guard = runs.lock().await;
+                                    let record = guard.entry(execution_id).or_default();
+                                    record.last_output_at = Some(Utc::now());
+                                    for event in events {
+                                        let is_terminal = matches!(
+                                            event,
+                                            ExecutorEvent::Completed { .. }
+                                                | ExecutorEvent::Failed { .. }
+                                        );
+                                        let seq = record.events.len() as u64 + 1;
+                                        match &event {
+                                            ExecutorEvent::Completed { exit_code, .. } => {
+                                                record.exit_code = Some(*exit_code);
+                                                record.state = if *exit_code == 0 {
+                                                    ExecutionState::Completed
+                                                } else {
+                                                    ExecutionState::Failed
+                                                };
+                                            }
+                                            ExecutorEvent::Failed { .. } => {
+                                                record.state = ExecutionState::Failed;
+                                            }
+                                            _ => record.state = ExecutionState::Running,
+                                        }
+                                        record.events.push((seq, event));
+                                        terminal |= is_terminal;
+                                    }
+                                }
+                                if terminal {
+                                    break 'pump;
+                                }
                             }
                         }
                     }
                 }
-            }
+            } // 'pump
+            // 泵无论因终态、EOF、读失败还是本地关停结束，都摘掉关停句柄，
+            // 避免 streams 里留下已经没人读的 sender。
+            streams.lock().await.remove(&execution_id);
         });
     }
 }
@@ -473,10 +531,19 @@ impl AgentExecutor for OpenCodeAdapter {
         // OpenCode serve 的已核实协议没有 per-session abort/kill 端点。
         // 关闭本地 SSE 不能证明远端停止，因此绝不能返回 Ok 或把状态写成
         // Cancelled；调用方会保留监督登记并写入 cancel_failed 事件。
-        let runs = self.runs.lock().await;
-        if !runs.contains_key(&execution_id) {
-            return Err(ExecutorError::UnknownExecution { execution_id });
+        //
+        // 本地泵仍要关掉。PR #13 去掉了事件流客户端的总超时，manager 的
+        // 任务级看门狗到点只会调用这里的 cancel。若不丢弃 streams 里的
+        // shutdown sender，泵会继续堵在 GET /event 的响应体上，每次卡住
+        // 的运行泄漏一条连接和一个 detached task。
+        {
+            let runs = self.runs.lock().await;
+            if !runs.contains_key(&execution_id) {
+                return Err(ExecutorError::UnknownExecution { execution_id });
+            }
         }
+        // 丢掉 sender → 泵的 shutdown_rx 完成 → 本地 HTTP 流被 drop。
+        self.streams.lock().await.remove(&execution_id);
         Err(ExecutorError::Unsupported {
             message: "当前 OpenCode serve 协议未提供可验证的 per-session abort；未伪造取消成功"
                 .into(),
@@ -550,6 +617,29 @@ impl crate::manager::HubExecutor for OpenCodeAdapter {
 
 #[cfg(test)]
 mod tests {
+
+    /// 回归：切行只搬一次字节，且不完整的尾行要留在缓冲区里等下一个 chunk。
+    #[test]
+    fn take_complete_lines_drains_once_and_keeps_partial_tail() {
+        let mut buffer = String::from("data: a\n\r\ndata: b\npartial");
+        let lines = take_complete_lines(&mut buffer);
+        assert_eq!(
+            lines,
+            vec!["data: a".to_string(), String::new(), "data: b".to_string()]
+        );
+        assert_eq!(buffer, "partial", "未闭合的尾行必须留在缓冲区");
+
+        // 一次 chunk 里几千行：只要结果完整、残留为空即可（旧实现这里会逐行搬移）。
+        let mut big = String::new();
+        for index in 0..5_000 {
+            big.push_str(&format!("data: {{\"n\":{index}}}\n"));
+        }
+        big.push_str("data: tail");
+        let lines = take_complete_lines(&mut big);
+        assert_eq!(lines.len(), 5_000);
+        assert_eq!(lines[4_999], "data: {\"n\":4999}");
+        assert_eq!(big, "data: tail");
+    }
     use super::*;
 
     fn event(payload: &str) -> Value {
@@ -654,6 +744,141 @@ mod tests {
         assert_eq!(
             adapter.get_status(id).await.unwrap().state,
             ExecutionState::Running
+        );
+    }
+
+    /// SSE 服务端：先回 200 + 一段事件，隔 `delay_ms` 再发第二段并关连接。
+    async fn serve_two_chunks(delay_ms: u64) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = socket.read(&mut buf).await;
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n")
+                .await
+                .unwrap();
+            socket.write_all(b"data: one\n\n").await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+            let _ = socket.write_all(b"data: two\n\n").await;
+            let _ = socket.shutdown().await;
+        });
+        (format!("http://{addr}/event"), handle)
+    }
+
+    /// 读到响应体结束；任一段读取报错即返回 Err。
+    async fn read_event_body(client: &reqwest::Client, url: &str) -> Result<String, ()> {
+        use futures_util::StreamExt;
+        let response = client.get(url).send().await.map_err(|_| ())?;
+        let mut stream = response.bytes_stream();
+        let mut body = String::new();
+        while let Some(chunk) = stream.next().await {
+            body.push_str(&String::from_utf8_lossy(&chunk.map_err(|_| ())?));
+        }
+        Ok(body)
+    }
+
+    #[tokio::test]
+    async fn sse_stream_is_not_cut_by_a_total_request_timeout() {
+        // 回归：SSE 泵曾复用带 60s 总超时的控制面客户端。reqwest 的 `timeout`
+        // 是「连接开始 → 响应体读完」的总截止，任何超过 60s 的 opencode 任务
+        // 都会在响应体读取阶段被掐断（`sse_read_failed` → 任务永久失败）。
+        // 这里用极短的总超时复现：控制面客户端读不完慢响应体，流客户端可以。
+        let (url, server) = serve_two_chunks(150).await;
+        let control = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_millis(50))
+            .build()
+            .unwrap();
+        assert!(
+            read_event_body(&control, &url).await.is_err(),
+            "控制面总超时应当掐断慢响应体"
+        );
+        server.await.unwrap();
+
+        let (url, server) = serve_two_chunks(150).await;
+        let body = read_event_body(&stream_http_client(), &url)
+            .await
+            .expect("事件流客户端不应有总超时");
+        assert!(body.contains("data: one"), "{body}");
+        assert!(body.contains("data: two"), "{body}");
+        server.await.unwrap();
+    }
+
+    /// 挂起的 SSE：回完响应头后不再发数据，直到客户端断开。
+    async fn serve_hanging_sse() -> (
+        String,
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::task::JoinHandle<bool>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let handle = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = socket.read(&mut buf).await;
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n")
+                .await
+                .unwrap();
+            let _ = ready_tx.send(());
+            loop {
+                match socket.read(&mut buf).await {
+                    Ok(0) | Err(_) => return true,
+                    Ok(_) => {}
+                }
+            }
+        });
+        (format!("http://{addr}"), ready_rx, handle)
+    }
+
+    #[tokio::test]
+    async fn cancel_closes_local_sse_pump_without_claiming_remote_stop() {
+        // 回归：PR #13 去掉事件流总超时后，看门狗调用 cancel 仍返回
+        // Unsupported，且不丢弃 streams 里的 shutdown sender。远端若一直
+        // 不发终态，本地泵会堵在响应体上，泄漏连接和 detached task。
+        let (base, ready, server) = serve_hanging_sse().await;
+        let adapter = OpenCodeAdapter::new(Some(base));
+        let id = Uuid::new_v4();
+        adapter.runs.lock().await.insert(
+            id,
+            RunRecord {
+                state: ExecutionState::Running,
+                session_id: Some("remote-session".into()),
+                ..Default::default()
+            },
+        );
+        adapter.spawn_event_pump(id, "remote-session".into()).await;
+        tokio::time::timeout(std::time::Duration::from_secs(2), ready)
+            .await
+            .expect("SSE 服务端应在超时前写出响应头")
+            .expect("ready");
+        assert!(
+            adapter.streams.lock().await.contains_key(&id),
+            "泵启动后应登记关停句柄"
+        );
+
+        assert!(matches!(
+            adapter.cancel(id).await,
+            Err(ExecutorError::Unsupported { .. })
+        ));
+        assert_eq!(
+            adapter.get_status(id).await.unwrap().state,
+            ExecutionState::Running,
+            "本地断流不能把状态写成 Cancelled"
+        );
+
+        let disconnected = tokio::time::timeout(std::time::Duration::from_secs(2), server)
+            .await
+            .expect("cancel 后本地 SSE 连接应被关掉")
+            .expect("server task");
+        assert!(disconnected, "服务端应看到客户端断开");
+        assert!(
+            !adapter.streams.lock().await.contains_key(&id),
+            "关停后不应留下 sender"
         );
     }
 

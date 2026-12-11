@@ -12,6 +12,7 @@
 //! 关键：`BackupQueue::enqueue()` **立即返回**，绝不阻塞调用方。
 
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::time::Duration;
 
 use chrono::Local;
@@ -393,36 +394,71 @@ async fn run_backup(task: &BackupTask, config: &BackupConfig) -> BackupOutcome {
         shell_quote(&artifact.to_string_lossy()),
     );
 
-    let fut = tokio::process::Command::new("bash")
-        .arg("-c")
-        .arg(&cmd)
-        .output();
-
-    match tokio::time::timeout(config.window, fut).await {
-        Ok(Ok(output)) if output.status.success() => BackupOutcome {
+    match run_backup_command(&cmd, config.window).await {
+        Ok(output) if output.status.success() => BackupOutcome {
             op_id,
             state: BackupState::Done,
             artifact: Some(artifact),
             error: None,
         },
-        Ok(Ok(output)) => BackupOutcome {
+        Ok(output) => BackupOutcome {
             op_id,
             state: BackupState::Failed,
             artifact: None,
             error: Some(String::from_utf8_lossy(&output.stderr).to_string()),
         },
-        Ok(Err(e)) => BackupOutcome {
+        Err(BackupCommandError::Io(e)) => BackupOutcome {
             op_id,
             state: BackupState::Failed,
             artifact: None,
             error: Some(format!("执行备份命令失败: {}", e)),
         },
-        Err(_) => BackupOutcome {
+        Err(BackupCommandError::Timeout) => BackupOutcome {
             op_id,
             state: BackupState::Failed,
             artifact: None,
             error: Some("备份超时（超出 6 小时窗口）".to_string()),
         },
+    }
+}
+
+/// 备份命令的失败分类：超时与启动 / IO 失败要给出不同回执。
+#[derive(Debug)]
+enum BackupCommandError {
+    Timeout,
+    Io(std::io::Error),
+}
+
+/// 跑一次备份 shell 命令（`tar | zstd` 管道）。
+///
+/// 与 bash 工具同一口径：独立进程组启动，超时先对整组 `SIGKILL`。
+/// 只杀 `bash` 时，管道里的 `tar` / `zstd` 会继续压缩、继续写归档文件，
+/// 备份队列却已经记成失败——留下一个还在吃 CPU 的孤儿。
+async fn run_backup_command(
+    cmd: &str,
+    window: Duration,
+) -> Result<std::process::Output, BackupCommandError> {
+    let mut command = tokio::process::Command::new("bash");
+    command
+        .arg("-c")
+        .arg(cmd)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    crate::proc::contain(&mut command);
+    let child = command.spawn().map_err(BackupCommandError::Io)?;
+    let process_group = child.id();
+    let mut output = Box::pin(child.wait_with_output());
+    match tokio::time::timeout(window, output.as_mut()).await {
+        Ok(result) => result.map_err(BackupCommandError::Io),
+        Err(_) => {
+            if let Some(pid) = process_group {
+                crate::proc::kill_group(pid);
+            }
+            // 等直接子进程回收，最多 5 秒；收不掉也不能卡住备份队列。
+            let _ = tokio::time::timeout(Duration::from_secs(5), output.as_mut()).await;
+            Err(BackupCommandError::Timeout)
+        }
     }
 }
 
@@ -591,5 +627,52 @@ mod audit_tests {
             audit_error_summary(true, "（执行被 /stop 中断）", true).as_deref(),
             Some("（执行被 /stop 中断）")
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod backup_command_tests {
+    use super::*;
+
+    /// 回归：备份超时不能只收 bash，管道里的 tar / zstd 也要一起收掉。
+    #[tokio::test]
+    async fn timeout_kills_backup_process_tree() {
+        let dir = std::env::temp_dir().join(format!("yq-backup-tree-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let pid_file = dir.join("descendant.pid");
+        let cmd = format!("sleep 300 & echo $! > '{}'; wait", pid_file.display());
+
+        let err = run_backup_command(&cmd, Duration::from_secs(1))
+            .await
+            .expect_err("command must time out");
+        assert!(matches!(err, BackupCommandError::Timeout), "got {err:?}");
+
+        let descendant: u32 = std::fs::read_to_string(&pid_file)
+            .expect("descendant pid file")
+            .trim()
+            .parse()
+            .expect("numeric pid");
+        let mut gone = false;
+        for _ in 0..100 {
+            if !crate::proc::alive(descendant) {
+                gone = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(gone, "descendant {descendant} survived the timeout");
+    }
+
+    /// 正常结束的备份命令要带回 stdout / stderr 与退出码。
+    #[tokio::test]
+    async fn successful_command_returns_output() {
+        let out = run_backup_command("printf hello; printf oops >&2", Duration::from_secs(30))
+            .await
+            .expect("command should run");
+        assert!(out.status.success());
+        assert_eq!(out.stdout, b"hello");
+        assert_eq!(out.stderr, b"oops");
     }
 }

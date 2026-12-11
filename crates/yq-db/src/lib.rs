@@ -276,6 +276,14 @@ mod tests {
     }
 
     #[test]
+    fn embedded_migrations_include_life_share_delivery() {
+        assert!(
+            MIGRATOR.iter().any(|migration| migration.version == 23),
+            "023 必须把分享占坑和送达结果分开"
+        );
+    }
+
+    #[test]
     fn embedded_migrations_include_partition_safety() {
         // 007 = DEFAULT 分区 + 预建月分区，少了它 12-01 起写入必炸
         assert!(MIGRATOR.iter().any(|migration| migration.version == 7));

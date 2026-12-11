@@ -6,13 +6,19 @@
 //!
 //! 解耦要点：本模块**只做协议收发**，不含任何 QQ 业务逻辑（路由/权限/格式在 yq-qq）。
 
-use std::net::SocketAddr;
+use std::{net::SocketAddr, time::Duration};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use futures_util::{SinkExt, StreamExt};
+use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
-use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tokio_tungstenite::tungstenite::{
+    Message as WsMessage,
+    handshake::server::{ErrorResponse, Request, Response},
+    http::{StatusCode, header},
+    protocol::WebSocketConfig,
+};
 
 use crate::protocol::{Action, ApiResponse, Event};
 
@@ -50,7 +56,7 @@ pub async fn connect(mode: Mode, endpoint: &str) -> Result<OneBotConnection> {
 ///
 /// 正向模式：`endpoint` 形如 `ws://127.0.0.1:3001`；
 ///          需要鉴权的服务端（如 Kenkin Chat）用 `token` 传令牌。
-/// 反向模式：`endpoint` 形如 `0.0.0.0:6700`（监听地址）；`token` 忽略。
+/// Reverse mode requires a Bearer token for a non-loopback listener.
 pub async fn connect_with_token(
     mode: Mode,
     endpoint: &str,
@@ -65,7 +71,7 @@ pub async fn connect_with_token(
             let token = token.clone();
             tokio::spawn(async move {
                 if let Err(e) = forward_loop(&url, token, event_tx, action_rx).await {
-                    tracing::error!("正向 WS 连接结束: {}", e);
+                    tracing::error!("正向 WS 连接结束: {}", console_text(&format!("{e:#}")));
                 }
             });
         }
@@ -73,9 +79,17 @@ pub async fn connect_with_token(
             let addr: SocketAddr = endpoint
                 .parse()
                 .with_context(|| format!("反向监听地址不合法: {}", endpoint))?;
+            let token = token.filter(|token| !token.is_empty());
+            ensure!(
+                addr.ip().is_loopback() || token.as_ref().is_some_and(|token| token.len() >= 32),
+                "non-loopback OneBot reverse listener requires a Bearer token of at least 32 bytes"
+            );
+            let listener = TcpListener::bind(addr)
+                .await
+                .with_context(|| format!("无法监听反向 WS 地址: {addr}"))?;
             tokio::spawn(async move {
-                if let Err(e) = reverse_loop(addr, event_tx, action_rx).await {
-                    tracing::error!("反向 WS 服务结束: {}", e);
+                if let Err(e) = reverse_loop(listener, token, event_tx, action_rx).await {
+                    tracing::error!("反向 WS 服务结束: {}", console_text(&format!("{e:#}")));
                 }
             });
         }
@@ -107,7 +121,7 @@ async fn forward_loop(
 
     let mut request = url
         .into_client_request()
-        .with_context(|| format!("构造 WS 请求失败: {}", url))?;
+        .with_context(|| format!("构造 WS 请求失败: {}", console_text(url)))?;
 
     if let Some(token) = bearer_token.as_deref() {
         if !token.trim().is_empty() {
@@ -124,8 +138,8 @@ async fn forward_loop(
 
     let (ws_stream, _) = tokio_tungstenite::connect_async(request)
         .await
-        .with_context(|| format!("无法连接正向 WS: {}", url))?;
-    tracing::info!("正向 WS 已连接: {}", url);
+        .with_context(|| format!("无法连接正向 WS: {}", console_text(url)))?;
+    tracing::info!("正向 WS 已连接: {}", console_text(url));
 
     let (mut write, mut read) = ws_stream.split();
 
@@ -158,66 +172,152 @@ async fn forward_loop(
     Ok(())
 }
 
-/// 反向服务循环。
+fn authorized(request: &Request, token: Option<&str>) -> bool {
+    let Some(token) = token else {
+        return true;
+    };
+    let presented = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|header| header.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "));
+    presented.is_some_and(|value| bool::from(value.as_bytes().ct_eq(token.as_bytes())))
+}
+
+/// Serve one authenticated adapter at a time. Closing either half releases
+/// the connection even when the action queue is empty.
 async fn reverse_loop(
-    addr: SocketAddr,
+    listener: TcpListener,
+    token: Option<String>,
     event_tx: mpsc::Sender<Event>,
     mut action_rx: ActionStream,
 ) -> Result<()> {
-    let listener = TcpListener::bind(addr)
-        .await
-        .with_context(|| format!("无法监听反向 WS 地址: {}", addr))?;
-    tracing::info!("反向 WS 服务已监听: {}", addr);
-
+    tracing::info!(address = %listener.local_addr()?, "反向 WS 服务已监听");
     loop {
         let (stream, peer) = listener.accept().await?;
-        let ws = tokio_tungstenite::accept_async(stream).await?;
-        tracing::info!("反向 WS 已接入: {}", peer);
+        // Tungstenite fixes the callback error type.
+        #[allow(clippy::result_large_err)]
+        let validate = |request: &Request, response: Response| {
+            if authorized(request, token.as_deref()) {
+                return Ok(response);
+            }
+            let mut denied = ErrorResponse::new(None);
+            *denied.status_mut() = StatusCode::UNAUTHORIZED;
+            Err(denied)
+        };
+        let config = WebSocketConfig {
+            max_message_size: Some(2 * 1024 * 1024),
+            max_frame_size: Some(2 * 1024 * 1024),
+            ..Default::default()
+        };
+        let handshake = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio_tungstenite::accept_hdr_async_with_config(stream, validate, Some(config)),
+        )
+        .await;
+        let Ok(Ok(mut socket)) = handshake else {
+            tracing::debug!(%peer, "OneBot reverse handshake rejected");
+            continue;
+        };
 
-        let (mut write, mut read) = ws.split();
-        let event_tx2 = event_tx.clone();
-        let peer2 = peer;
-
-        // 读循环（每个连接一个）
-        tokio::spawn(async move {
-            while let Some(msg) = read.next().await {
-                match msg {
-                    Ok(WsMessage::Text(text)) => {
-                        if let Ok(ev) = serde_json::from_str::<Event>(&text) {
-                            if event_tx2.send(ev).await.is_err() {
-                                break;
+        loop {
+            tokio::select! {
+                frame = socket.next() => match frame {
+                    Some(Ok(WsMessage::Text(text))) => {
+                        if let Ok(event) = serde_json::from_str::<Event>(&text) {
+                            if event_tx.send(event).await.is_err() {
+                                return Ok(());
                             }
                         }
                     }
-                    Ok(WsMessage::Close(_)) | Err(_) => break,
+                    Some(Ok(WsMessage::Ping(payload))) => {
+                        if socket.send(WsMessage::Pong(payload)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(WsMessage::Close(_)) | Err(_)) | None => break,
                     _ => {}
+                },
+                action = action_rx.recv() => {
+                    let Some(action) = action else { return Ok(()); };
+                    let text = serde_json::to_string(&action)?;
+                    if socket.send(WsMessage::Text(text)).await.is_err() {
+                        break;
+                    }
                 }
             }
-            tracing::info!("反向 WS 连接断开: {}", peer2);
-        });
-
-        // 写循环：本连接存活期间消费共享动作流
-        let send_res = send_actions(&mut write, &mut action_rx).await;
-        if let Err(e) = send_res {
-            tracing::warn!("反向 WS 发送循环结束: {}", e);
         }
     }
 }
 
-/// 从动作流取动作并发往 WS。
-async fn send_actions<S>(write: &mut S, action_rx: &mut ActionStream) -> Result<()>
-where
-    S: SinkExt<WsMessage> + Unpin,
-    S::Error: std::error::Error + Send + Sync + 'static,
-{
-    while let Some(action) = action_rx.recv().await {
-        let text = serde_json::to_string(&action)?;
-        write.send(WsMessage::Text(text)).await?;
-    }
-    Ok(())
+/// 控制台与错误链里的连接地址。URL 用户信息在这里抹掉，普通地址原样保留。
+fn console_text(text: &str) -> String {
+    yq_redact::redact_secrets(text)
 }
 
 /// 解析 OneBot 响应文本。
 pub fn parse_response(text: &str) -> Option<ApiResponse> {
     serde_json::from_str(text).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    #[tokio::test]
+    async fn reverse_rejects_unauthenticated_clients_and_accepts_reconnection() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let (events, mut receiver) = mpsc::channel(4);
+        let (_sender, actions) = mpsc::channel(4);
+        let token = "ephemeral-test-token";
+        let server = tokio::spawn(reverse_loop(listener, Some(token.into()), events, actions));
+
+        let attempt = tokio_tungstenite::connect_async(url.as_str()).await;
+        assert!(
+            matches!(attempt, Err(tokio_tungstenite::tungstenite::Error::Http(response))
+            if response.status() == StatusCode::UNAUTHORIZED)
+        );
+
+        for _ in 0..2 {
+            let mut request = url.as_str().into_client_request().unwrap();
+            request.headers_mut().insert(
+                header::AUTHORIZATION,
+                format!("Bearer {token}").parse().unwrap(),
+            );
+            let (mut client, _) = tokio::time::timeout(
+                Duration::from_secs(3),
+                tokio_tungstenite::connect_async(request),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let event =
+                serde_json::json!({"post_type":"message","user_id":7,"message_type":"private"});
+            client
+                .send(WsMessage::Text(event.to_string()))
+                .await
+                .unwrap();
+            let event = tokio::time::timeout(Duration::from_secs(3), receiver.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(event.user_id, Some(7));
+            client.close(None).await.unwrap();
+        }
+        server.abort();
+    }
+
+    #[test]
+    fn connection_log_redacts_url_userinfo() {
+        let out = console_text("无法连接正向 WS: https://user:pass@example.com/ws");
+        assert!(!out.contains("user:pass"), "{out}");
+        assert!(out.contains("example.com"), "{out}");
+        assert!(out.contains("[REDACTED]"), "{out}");
+        assert_eq!(
+            console_text("ws://127.0.0.1:8080/onebot"),
+            "ws://127.0.0.1:8080/onebot"
+        );
+    }
 }

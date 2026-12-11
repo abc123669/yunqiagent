@@ -48,8 +48,8 @@
 //! 这三样仍然是 `Agent` 的实例字段，隔离语义一字未改。
 
 use yq_core::ops::{BackupConfig, BackupQueue};
-use yq_llm::client::SharedHttpClient;
 use yq_llm::LlmConfig;
+use yq_llm::client::SharedHttpClient;
 
 /// 分布式库连接池的每池连接数上限（与改造前逐会话构造时一致）。
 const DISTRIBUTED_MAX_CONNECTIONS: u32 = 4;
@@ -85,7 +85,8 @@ impl SharedResources {
             Ok(http) => Some(http),
             Err(e) => {
                 tracing::warn!(
-                    "共享 LLM 连接池构造失败（退回每会话自建，配置错误将在建 Agent 时透出）: {e}"
+                    "共享 LLM 连接池构造失败（退回每会话自建，配置错误将在建 Agent 时透出）: {}",
+                    yq_redact::redact_secrets(&e.to_string())
                 );
                 None
             }
@@ -103,7 +104,10 @@ impl SharedResources {
                 {
                     Ok(pool) => Some(pool),
                     Err(error) => {
-                        tracing::warn!("分布式库连接串无效，distributed_task 回退本机库: {error}");
+                        tracing::warn!(
+                            "分布式库连接串无效，distributed_task 回退本机库: {}",
+                            yq_redact::redact_secrets(&error.to_string())
+                        );
                         None
                     }
                 }

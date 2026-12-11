@@ -131,9 +131,15 @@ pub fn map_codex_line(line: &str, state: &mut CodexStreamState) -> CodexLineOutc
                 .and_then(Value::as_str)
                 .or_else(|| value.pointer("/error/message").and_then(Value::as_str))
                 .unwrap_or("unknown error");
-            outcome.events.push(ExecutorEvent::Failed {
-                class: "model_or_tool_error".to_string(),
-                message: sanitize_diagnostic(message),
+            let safe = sanitize_diagnostic(message);
+            // 流里的 turn.failed / error 不等于子进程已经退出。
+            // 若这里发 ExecutorEvent::Failed，push_event 会把状态写成 Failed，
+            // 监督协程也会把这条事件当成终态并摘掉 active。客户端随后取消
+            // 就碰不到 adapter.cancel，CLI 继续跑。先记成 progress，等回收
+            // 子进程后再落 Failed。
+            state.stream_failure = Some(safe.clone());
+            outcome.events.push(ExecutorEvent::Progress {
+                summary: format!("codex reported failure before exit: {safe}"),
             });
         }
         // exec 非交互模式理论上不产出审批；出现即诚实透出（ApprovalRequired）。
@@ -157,6 +163,8 @@ pub fn map_codex_line(line: &str, state: &mut CodexStreamState) -> CodexLineOutc
 pub struct CodexStreamState {
     pub session_id: Option<String>,
     pub final_text: String,
+    /// 流里已经出现 turn.failed / error，但子进程可能还没退出。
+    pub stream_failure: Option<String>,
 }
 
 fn item_type(value: &Value) -> String {
@@ -217,6 +225,8 @@ struct RunRecord {
     /// executor-local 事件缓冲：(local_seq 1-based, event)
     events: Vec<(u64, ExecutorEvent)>,
     final_text: String,
+    /// 流里的失败说明。子进程回收前不把状态写成 Failed。
+    stream_failure: Option<String>,
 }
 
 impl Default for RunRecord {
@@ -228,6 +238,7 @@ impl Default for RunRecord {
             last_output_at: None,
             events: Vec::new(),
             final_text: String::new(),
+            stream_failure: None,
         }
     }
 }
@@ -312,6 +323,9 @@ impl CodexAdapter {
             // 上层已准备好的目录经 environment_profile 传入）。
             command.env("CODEX_HOME", profile);
         }
+        // 独立进程组：codex 派生的 shell / 编译 / 测试进程都归这一组，
+        // cancel 与超时才能连它们一起收掉（否则取消后仍在写工作区）。
+        crate::adapters::process::contain(&mut command);
         let mut child = command
             .spawn()
             .map_err(|error| ExecutorError::StartFailed {
@@ -447,10 +461,12 @@ async fn pump(
                     let mut st = CodexStreamState {
                         session_id: record.session_id.clone(),
                         final_text: std::mem::take(&mut record.final_text),
+                        stream_failure: record.stream_failure.clone(),
                     };
                     let outcome = map_codex_line(&line, &mut st);
                     record.session_id = st.session_id.clone().or(record.session_id.take());
                     record.final_text = st.final_text;
+                    record.stream_failure = st.stream_failure;
                     drop(guard);
                     let now = Utc::now();
                     for event in outcome.events {
@@ -470,18 +486,63 @@ async fn pump(
         }
     }
 
-    // 回收子进程，记退出码；cancel/timeout 语义优先。
-    // remove 与 wait 分离：锁只在 swap 瞬间持有，避免与 cancel 的 kill 争锁。
-    let mut child = {
-        let mut child_guard = children.lock().await;
-        child_guard.remove(&execution_id)
-    };
-    let exit_code = match child.as_mut() {
-        Some(child) => match child.wait().await {
-            Ok(status) => status.code(),
-            Err(_) => None,
-        },
-        None => None, // 已被 cancel kill 掉，退出码未知
+    // stdout 结束不等于子进程已经退出：Codex 可以先关掉自己的 stdout，进程还在跑。
+    // 以前这里先把 Child 从 children 拿走再 wait。拿走之后 cancel() 和超时都
+    // 找不到句柄，只能把状态写成 Cancelled，子进程继续跑。
+    // 句柄留在 children 里，用 try_wait 轮询，直到确认退出才摘掉。
+    // 这样 stdout 关闭之后的这段等待里，cancel 仍能杀掉进程组。
+    // 截止时间也继续生效：stdout 循环退出后不再 select deadline，挂住的子进程
+    // 不会因为管道已关就逃过超时。
+    let exit_code = loop {
+        enum ChildPoll {
+            Exited(Option<i32>),
+            Running,
+            Gone,
+            Failed,
+        }
+        let poll = {
+            let mut guard = children.lock().await;
+            if !guard.contains_key(&execution_id) {
+                ChildPoll::Gone
+            } else {
+                match guard
+                    .get_mut(&execution_id)
+                    .expect("checked contains")
+                    .try_wait()
+                {
+                    Ok(Some(status)) => {
+                        // 同一把锁里摘掉：reap 之后、摘掉之前 cancel 不能再拿到这个句柄。
+                        guard.remove(&execution_id);
+                        ChildPoll::Exited(status.code())
+                    }
+                    Ok(None) => ChildPoll::Running,
+                    Err(_) => {
+                        guard.remove(&execution_id);
+                        ChildPoll::Failed
+                    }
+                }
+            }
+        };
+        match poll {
+            ChildPoll::Exited(code) => break code,
+            // cancel 或超时路径已经拿走句柄并杀掉。
+            ChildPoll::Gone => break None,
+            ChildPoll::Failed => break None,
+            ChildPoll::Running => {
+                if timed_out {
+                    kill(&children, execution_id).await;
+                    break None;
+                }
+                tokio::select! {
+                    _ = &mut deadline => {
+                        timed_out = true;
+                        kill(&children, execution_id).await;
+                        break None;
+                    }
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
+                }
+            }
+        }
     };
     let stderr_bytes = stderr_task.await.unwrap_or_default();
     let stderr_tail = String::from_utf8_lossy(&stderr_bytes).to_string();
@@ -504,22 +565,37 @@ async fn pump(
             }
             _ => {
                 let code = exit_code.unwrap_or(1);
-                record.state = if code == 0 {
-                    ExecutionState::Completed
-                } else {
-                    ExecutionState::Failed
-                };
-                record.events.push((
-                    record.events.len() as u64 + 1,
-                    ExecutorEvent::Completed {
-                        exit_code: code,
-                        summary: if code == 0 {
-                            sanitize_diagnostic(&record.final_text)
-                        } else {
-                            format!("codex exited {code}: {}", sanitize_diagnostic(&stderr_tail))
+                if let Some(message) = record.stream_failure.clone() {
+                    // 流已经报过错。即使退出码是 0，也不能记成成功。
+                    record.state = ExecutionState::Failed;
+                    record.events.push((
+                        record.events.len() as u64 + 1,
+                        ExecutorEvent::Failed {
+                            class: "model_or_tool_error".into(),
+                            message,
                         },
-                    },
-                ));
+                    ));
+                } else {
+                    record.state = if code == 0 {
+                        ExecutionState::Completed
+                    } else {
+                        ExecutionState::Failed
+                    };
+                    record.events.push((
+                        record.events.len() as u64 + 1,
+                        ExecutorEvent::Completed {
+                            exit_code: code,
+                            summary: if code == 0 {
+                                sanitize_diagnostic(&record.final_text)
+                            } else {
+                                format!(
+                                    "codex exited {code}: {}",
+                                    sanitize_diagnostic(&stderr_tail)
+                                )
+                            },
+                        },
+                    ));
+                }
             }
         }
     }
@@ -549,6 +625,10 @@ async fn kill(children: &Arc<Mutex<HashMap<ExecutionId, Child>>>, execution_id: 
     // remove 保证 wait 回收只发生一次。
     let child = children.lock().await.remove(&execution_id);
     if let Some(mut child) = child {
+        // 先收整组（agent 派生的子孙），再收组长并回收，避免孙进程成为孤儿。
+        if let Some(pid) = child.id() {
+            crate::adapters::process::kill_group(pid);
+        }
         let _ = child.kill().await;
         let _ = child.wait().await;
     }
@@ -632,7 +712,14 @@ impl AgentExecutor for CodexAdapter {
             let record = runs
                 .get_mut(&execution_id)
                 .ok_or(ExecutorError::UnknownExecution { execution_id })?;
-            record.state = ExecutionState::Cancelled;
+            // 已经成功或失败的运行不能被取消改写成 Cancelled。
+            // 事件落库背压期间，监督协程和客户端取消都可能走到这里。
+            if !matches!(
+                record.state,
+                ExecutionState::Completed | ExecutionState::Failed
+            ) {
+                record.state = ExecutionState::Cancelled;
+            }
         }
         kill(&self.children, execution_id).await;
         Ok(())
@@ -809,7 +896,8 @@ mod tests {
         assert!(matches!(&done.events[..], [ExecutorEvent::Progress { .. }]));
         let failed = map_codex_line(r#"{"type":"error","message":"boom rate limit"}"#, &mut st);
         assert!(matches!(&failed.events[..],
-                [ExecutorEvent::Failed { class, .. }] if class == "model_or_tool_error"));
+                [ExecutorEvent::Progress { summary }] if summary.contains("boom rate limit")));
+        assert_eq!(st.stream_failure.as_deref(), Some("boom rate limit"));
         let unknown = map_codex_line(r#"{"type":"future_event","x":1}"#, &mut st);
         assert!(unknown.events.is_empty());
         assert_eq!(unknown.protocol_note, None);
@@ -867,5 +955,224 @@ mod tests {
             matches!(error, ExecutorError::RecoveryUnsupported { .. }),
             "{error:?}"
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod unix_cancel_tests {
+    use super::*;
+    use crate::manager::HubExecutor;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn fake_codex(contents: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!("codex-stream-fail-{}.sh", Uuid::new_v4()));
+        let mut file = std::fs::File::create(&path).unwrap();
+        std::io::Write::write_all(&mut file, contents.as_bytes()).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        permissions.set_mode(0o700);
+        std::fs::set_permissions(&path, permissions).unwrap();
+        path
+    }
+
+    fn unix_process_running(pid: u32) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+                return false;
+            };
+            let Some(end) = stat.rfind(')') else {
+                return false;
+            };
+            let state = stat[end + 1..].trim_start().chars().next();
+            !matches!(state, Some('Z' | 'X') | None)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            unsafe { libc::kill(pid as i32, 0) == 0 }
+        }
+    }
+
+    async fn start_retrying_busy(
+        adapter: &CodexAdapter,
+        request: ExecutionRequest,
+    ) -> ExecutionHandle {
+        // Linux 上刚写完的脚本偶发 ETXTBSY。写端已关闭时再试就能起来。
+        let mut last = None;
+        for attempt in 0..5u32 {
+            match adapter.start(request.clone()).await {
+                Ok(handle) => return handle,
+                Err(error) => {
+                    let text = error.to_string();
+                    if !text.contains("Text file busy") || attempt == 4 {
+                        panic!("fake codex failed to start: {error}");
+                    }
+                    last = Some(text);
+                    tokio::time::sleep(std::time::Duration::from_millis(
+                        20 * u64::from(attempt + 1),
+                    ))
+                    .await;
+                }
+            }
+        }
+        panic!("fake codex stayed busy: {last:?}");
+    }
+
+    async fn wait_for_progress(adapter: &CodexAdapter, execution_id: ExecutionId) {
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                let events = adapter
+                    .collect_events(execution_id, 0, 32)
+                    .await
+                    .unwrap_or_default();
+                if events.iter().any(|(_, event)| {
+                    matches!(event, ExecutorEvent::Progress { summary } if summary.contains("boom"))
+                }) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("应先看到 turn.failed 对应的 progress，而不是立刻终态");
+    }
+
+    /// 回归：Codex 在 stdout 里先报 turn.failed，子进程却还在跑。
+    /// 这时状态必须仍是 Running，客户端取消要能杀掉子进程。
+    #[tokio::test]
+    async fn streamed_turn_failed_stays_cancelable_until_child_exits() {
+        let path = fake_codex(
+            r#"#!/bin/sh
+printf '%s\n' '{"type":"turn.failed","message":"boom"}'
+sleep 30
+"#,
+        );
+        let adapter = CodexAdapter::with_executable(&path);
+        let mut request = crate::manager::tests_support::sample_request("codex-stream-fail-cancel");
+        request.task.timeout_seconds = Some(60);
+        let handle = start_retrying_busy(&adapter, request).await;
+        wait_for_progress(&adapter, handle.execution_id).await;
+
+        let status = adapter.get_status(handle.execution_id).await.unwrap();
+        assert_eq!(
+            status.state,
+            ExecutionState::Running,
+            "turn.failed 之后、子进程退出之前不能标成 Failed"
+        );
+        let pid = adapter
+            .pid_of(handle.execution_id)
+            .await
+            .expect("启动时应记下 pid");
+        assert!(unix_process_running(pid), "子进程应仍在运行");
+
+        adapter.cancel(handle.execution_id).await.unwrap();
+        assert_eq!(
+            adapter.get_status(handle.execution_id).await.unwrap().state,
+            ExecutionState::Cancelled
+        );
+
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                if !unix_process_running(pid) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("取消后子进程应退出");
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// 子进程在 turn.failed 之后以 0 退出时，终态仍是 Failed，不能当成成功。
+    #[tokio::test]
+    async fn streamed_turn_failed_is_failed_after_zero_exit() {
+        let path = fake_codex(
+            r#"#!/bin/sh
+printf '%s\n' '{"type":"turn.failed","message":"boom"}'
+exit 0
+"#,
+        );
+        let adapter = CodexAdapter::with_executable(&path);
+        let mut request = crate::manager::tests_support::sample_request("codex-stream-fail-exit");
+        request.task.timeout_seconds = Some(10);
+        let handle = start_retrying_busy(&adapter, request).await;
+
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                let state = adapter.get_status(handle.execution_id).await.unwrap().state;
+                if state == ExecutionState::Failed {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("子进程退出后应把流里的失败落成 Failed");
+
+        let events = adapter
+            .collect_events(handle.execution_id, 0, 32)
+            .await
+            .unwrap();
+        assert!(
+            events.iter().any(|(_, event)| matches!(
+                event,
+                ExecutorEvent::Failed { class, .. } if class == "model_or_tool_error"
+            )),
+            "回收子进程后应补上 Failed 事件: {events:?}"
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// 回归：stdout 已经关闭，子进程却还在跑。
+    /// 泵不能先摘掉 Child 再 wait，否则 cancel 找不到句柄，进程会留下。
+    #[tokio::test]
+    async fn cancel_kills_child_after_stdout_closes_while_process_runs() {
+        let path = fake_codex(
+            r#"#!/bin/sh
+printf '%s\n' '{"type":"turn.failed","message":"boom"}'
+exec 1>&-
+sleep 30
+"#,
+        );
+        let adapter = CodexAdapter::with_executable(&path);
+        let mut request =
+            crate::manager::tests_support::sample_request("codex-stdout-closed-cancel");
+        request.task.timeout_seconds = Some(60);
+        let handle = start_retrying_busy(&adapter, request).await;
+        wait_for_progress(&adapter, handle.execution_id).await;
+
+        // 给泵一点时间看到 stdout EOF，并进入「等子进程退出」的阶段。
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+        let pid = adapter
+            .pid_of(handle.execution_id)
+            .await
+            .expect("启动时应记下 pid");
+        assert!(unix_process_running(pid), "stdout 关闭后子进程应仍在运行");
+        assert_eq!(
+            adapter.get_status(handle.execution_id).await.unwrap().state,
+            ExecutionState::Running,
+            "子进程还在跑时不能提前落终态"
+        );
+
+        adapter.cancel(handle.execution_id).await.unwrap();
+        assert_eq!(
+            adapter.get_status(handle.execution_id).await.unwrap().state,
+            ExecutionState::Cancelled
+        );
+
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                if !unix_process_running(pid) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("stdout 已关闭时，取消仍应杀掉子进程");
+        let _ = std::fs::remove_file(path);
     }
 }

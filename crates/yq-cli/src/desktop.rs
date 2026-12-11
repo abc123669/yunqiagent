@@ -32,7 +32,7 @@ fn carries_cancel(read: std::io::Result<usize>, line: &str) -> bool {
 
 pub async fn run() -> Result<()> {
     if let Err(e) = request().await {
-        emit(json!({"type":"error", "message":format!("{e:#}")}));
+        emit(json!({"type":"error", "message": yq_redact::redact_secrets(&format!("{e:#}"))}));
     }
     Ok(())
 }
@@ -97,6 +97,8 @@ async fn request() -> Result<()> {
     let delegator = crate::delegator_for(&cfg, &pool);
     // cfg.llm 即将被 Agent 拿走（部分移动），先取采集开关（含 env 覆盖）
     let usage_on = cfg.usage_enabled();
+    // `[hub].interactive_workspace` 非空时，桌面通道与 REPL / TUI 同一条边界。
+    let boundary = crate::interactive_boundary(&cfg)?;
     let agent = crate::agent::Agent::new(
         cfg.llm,
         crate::build_static_prefix_for(hub_enabled),
@@ -110,7 +112,9 @@ async fn request() -> Result<()> {
         delegator,
         // Desktop 是单会话路径：不共享，自建（与从前完全一致）。
         None,
+        boundary,
     )?;
+    crate::announce_workspace_boundary(&agent);
     // P4 采集：scope 用本次请求的会话 UUID（与 sessions 归档同一 id）
     if usage_on {
         agent.set_usage_recorder(crate::usage_cli::make_companion_recorder(
@@ -139,8 +143,10 @@ async fn request() -> Result<()> {
         .collect();
     let injected = match memory_rows {
         Ok(rows) => {
-            let items: Vec<(String, String)> =
-                rows.into_iter().map(|m| (m.kind, m.content)).collect();
+            let items: Vec<(String, String)> = rows
+                .into_iter()
+                .map(|m| (m.prompt_kind(), m.content))
+                .collect();
             let (block, _) = yq_core::tools::memory::build_memory_block(
                 &items,
                 yq_core::tools::memory::INJECTION_CHAR_BUDGET,

@@ -18,7 +18,7 @@
 //!      「配置目录必须存在」的校验语义）；
 //!   2. 禁用执行器（`hub_executors.enabled = false`）；未被 scan 探测到的行
 //!      根本不存在，等价「离线」；
-//!   3. 无专用适配器（`manager::adapter_for` 只认 codex-cli / opencode / deepseek-harness，
+//!   3. 无专用适配器（`manager::adapter_for` 只认 codex-cli / opencode / deepseek-harness / antigravity，
 //!      其余会被**名不副实**地排除，见 [`adapter_supported`]）；
 //!   4. 并发已满（活跃 execution 数 ≥ 上限；上限取策略常量，因为
 //!      `hub_executors` **没有并发列**，见 [`RoutePolicy::concurrency_cli`]）。
@@ -420,7 +420,12 @@ pub const UNSCANNED_FALLBACK_EXECUTOR: &str = "codex-cli";
 /// `opencode` → HTTP adapter，`codex-cli` → CLI adapter；`claude-code` /
 /// `hermes` 目前没有本机 Hub 专用适配器，属于**名不副实**，第一期诚实排除
 ///（第二期补 adapter 后加入此表）。显式指定时 Manager 也会拒绝，不会 fallback。
-pub const DEFAULT_SUPPORTED_EXECUTORS: &[&str] = &["codex-cli", "opencode", "deepseek-harness"];
+pub const DEFAULT_SUPPORTED_EXECUTORS: &[&str] = &[
+    "codex-cli",
+    "opencode",
+    "deepseek-harness",
+    "antigravity",
+];
 
 pub fn adapter_supported(name: &str) -> bool {
     DEFAULT_SUPPORTED_EXECUTORS.contains(&name)
@@ -616,6 +621,27 @@ impl NoExecutorAvailable {
         }
         out
     }
+
+    /// 拒绝是否**只因为并发已满**（没有任何结构性原因）。
+    ///
+    /// 调用方（[`crate::manager`]）用它区分两种「没有执行器」：
+    ///   · 结构性不可用（未探测到 / 已禁用 / 无专用适配器 / 目录不受信）→
+    ///     如实落 `no_executor` 终态，重试也不会变；
+    ///   · 瞬时容量不足（另一 Hub 刚把并发位领走）→ 任务应留在队列等空位，
+    ///     不能永久失败。
+    ///
+    /// 「并发已满」的原因文本由 [`hard_rejection`] 统一用
+    /// [`SATURATION_PREFIX`] 开头，别处不会拼出同前缀。`notes` 不参与判定：
+    /// 全部候选被硬过滤时 [`route`] 会补一条「候选执行器 N 个全部被硬过滤
+    /// 排除」的通用说明；结构性原因（目录不受信、注册表为空）本身就会出现在
+    /// `reasons` 里或让 `reasons` 为空，不会与「全部并发已满」共存。
+    pub fn capacity_only(&self) -> bool {
+        !self.reasons.is_empty()
+            && self
+                .reasons
+                .iter()
+                .all(|item| item.reason.starts_with(SATURATION_PREFIX))
+    }
 }
 
 /// 路由结论。
@@ -667,6 +693,12 @@ fn capability_hit(caps: &Value, key: &str) -> bool {
     caps.get(key).and_then(Value::as_bool).unwrap_or(false)
 }
 
+/// 「并发已满」排除原因的固定前缀。
+///
+/// [`NoExecutorAvailable::capacity_only`] 靠它把瞬时容量不足和结构性不可用
+/// 分开；改文案时必须同步这里，避免判定失效。
+pub const SATURATION_PREFIX: &str = "并发已满";
+
 /// 硬过滤：返回排除原因（None = 通过）。顺序 = 理由顺序。
 ///
 /// 离线语义：未被 `scan_executors` 探测到的执行器根本不在 `hub_executors`
@@ -685,7 +717,7 @@ pub fn hard_rejection(candidate: &ExecutorSnapshot, policy: &RoutePolicy) -> Opt
     let limit = policy.concurrency_for(&candidate.kind);
     if candidate.active_runs >= limit {
         return Some(format!(
-            "并发已满（活跃 {}/上限 {limit}）",
+            "{SATURATION_PREFIX}（活跃 {}/上限 {limit}）",
             candidate.active_runs
         ));
     }
@@ -1254,6 +1286,54 @@ mod tests {
         assert!(hard_rejection(&snapshot("hermes", "cli"), &policy).is_some());
         assert!(hard_rejection(&codex(), &policy).is_none());
         assert!(hard_rejection(&opencode(), &policy).is_none());
+    }
+
+    #[test]
+    fn capacity_only_requires_saturation_to_be_the_only_reason() {
+        let policy = RoutePolicy::default();
+        let saturated =
+            hard_rejection(&busy(codex(), policy.concurrency_cli), &policy).expect("并发满应排除");
+        assert!(saturated.starts_with(SATURATION_PREFIX), "{saturated}");
+
+        let only = NoExecutorAvailable {
+            reasons: vec![ExcludedCandidate {
+                executor: "codex-cli".into(),
+                reason: saturated,
+            }],
+            notes: Vec::new(),
+        };
+        assert!(only.capacity_only(), "全部候选都只是并发满 → 瞬时容量");
+
+        let mixed = NoExecutorAvailable {
+            reasons: vec![
+                ExcludedCandidate {
+                    executor: "codex-cli".into(),
+                    reason: format!("{SATURATION_PREFIX}（活跃 1/上限 1）"),
+                },
+                ExcludedCandidate {
+                    executor: "opencode".into(),
+                    reason: "已禁用（hub_executors.enabled=false）".into(),
+                },
+            ],
+            notes: Vec::new(),
+        };
+        assert!(!mixed.capacity_only(), "还有结构性原因时不能只当成容量");
+
+        // 全部候选被硬过滤时 route() 会补一条通用说明，不能因此判成结构性原因。
+        let generic_note = NoExecutorAvailable {
+            reasons: vec![ExcludedCandidate {
+                executor: "codex-cli".into(),
+                reason: format!("{SATURATION_PREFIX}（活跃 1/上限 1）"),
+            }],
+            notes: vec!["候选执行器 1 个全部被硬过滤排除".into()],
+        };
+        assert!(generic_note.capacity_only());
+
+        let empty = NoExecutorAvailable {
+            reasons: Vec::new(),
+            notes: Vec::new(),
+        };
+        assert!(!empty.capacity_only(), "没有候选原因不是容量问题");
     }
 
     #[test]

@@ -12,7 +12,7 @@ use std::time::Duration;
 use serde_json::Value;
 use tokio::process::Command;
 
-use yq_distributed::ExecutorCapabilities;
+use yq_distributed::{ExecutorCapabilities, ReplayCapability};
 
 use crate::store::{ExecutorRow, HubStore, StoreError};
 
@@ -62,6 +62,12 @@ pub const KNOWN: &[KnownExecutor] = &[
         executable: "dsh",
         kind: "cli",
     },
+    KnownExecutor {
+        id: "antigravity",
+        display_name: "Antigravity CLI",
+        executable: "agy",
+        kind: "cli",
+    },
 ];
 
 /// 静态能力表。来源为官方文档/源码（调研已核实），逐条附注；
@@ -92,6 +98,7 @@ pub fn static_capabilities(executor_id: &str) -> ExecutorCapabilities {
             non_interactive: true,       // exec -（stdin prompt）
             worktree_isolation: true,    // exec --worktree / -w
             approval_events: false,      // 审批回传通道 P2 才接
+            replay_capability: ReplayCapability::Unproven,
         },
         "claude-code" => ExecutorCapabilities {
             structured_output: true, // --output-format stream-json
@@ -104,6 +111,7 @@ pub fn static_capabilities(executor_id: &str) -> ExecutorCapabilities {
             non_interactive: true,     // -p
             worktree_isolation: false,
             approval_events: false,
+            replay_capability: ReplayCapability::Unproven,
         },
         "opencode" => ExecutorCapabilities {
             structured_output: true,     // SSE 事件（字段 schema 未逐条承诺）
@@ -116,6 +124,7 @@ pub fn static_capabilities(executor_id: &str) -> ExecutorCapabilities {
             non_interactive: true, // headless serve
             worktree_isolation: false,
             approval_events: false,
+            replay_capability: ReplayCapability::Unproven,
         },
         "hermes" => ExecutorCapabilities {
             structured_output: true, // --format stream-json（worker 既有探测）
@@ -128,6 +137,7 @@ pub fn static_capabilities(executor_id: &str) -> ExecutorCapabilities {
             non_interactive: true, // -q
             worktree_isolation: false,
             approval_events: false,
+            replay_capability: ReplayCapability::Unproven,
         },
         "deepseek-harness" => ExecutorCapabilities {
             structured_output: false, // headless 当前输出为文本，不承诺结构化协议
@@ -140,6 +150,20 @@ pub fn static_capabilities(executor_id: &str) -> ExecutorCapabilities {
             non_interactive: true, // 官方 CLI headless 单次任务
             worktree_isolation: false,
             approval_events: false,
+            replay_capability: ReplayCapability::Unproven,
+        },
+        "antigravity" => ExecutorCapabilities {
+            structured_output: false, // 一次性 -p --output-format json 仅结束时返回单条 JSON，不承诺流式结构化事件
+            session_resume: false,    // 当前按一次性适配器接入，未实现会话续跑路径
+            steer_running_session: false,
+            pause: false,
+            cancel: true, // 通过独立进程组持有 agy 及其派生工具进程，可整组终止
+            custom_model_provider: false,
+            custom_api_base_url: false,
+            non_interactive: true, // 实测 agy -p <goal> --output-format json 支持非交互单次执行
+            worktree_isolation: false,
+            approval_events: false,
+            replay_capability: ReplayCapability::Unproven,
         },
         _ => ExecutorCapabilities {
             structured_output: false,
@@ -152,6 +176,7 @@ pub fn static_capabilities(executor_id: &str) -> ExecutorCapabilities {
             non_interactive: false,
             worktree_isolation: false,
             approval_events: false,
+            replay_capability: ReplayCapability::Unproven,
         },
     }
 }
@@ -224,6 +249,10 @@ pub fn parse_version(output: &str) -> Option<String> {
 pub async fn probe(spec: &KnownExecutor) -> Option<(PathBuf, String)> {
     let path = if spec.id == "deepseek-harness" {
         std::env::var_os(crate::adapters::dsh::EXECUTABLE_ENV)
+            .map(PathBuf::from)
+            .or_else(|| find_executable(spec.executable))?
+    } else if spec.id == "antigravity" {
+        std::env::var_os(crate::adapters::agy::EXECUTABLE_ENV)
             .map(PathBuf::from)
             .or_else(|| find_executable(spec.executable))?
     } else {
@@ -334,22 +363,38 @@ mod tests {
         assert!(codex.structured_output);
         assert!(codex.session_resume, "调研已确认 exec resume 官方存在");
         assert!(!codex.approval_events, "审批通道未接线前禁声明");
+        assert_eq!(codex.replay_capability, ReplayCapability::Unproven);
+        assert!(!yq_distributed::capabilities_allow_replay(
+            &capabilities_json("codex-cli")
+        ));
         let opencode = static_capabilities("opencode");
         assert!(
             !opencode.cancel,
             "OpenCode serve 无 kill 语义，诚实标 false"
         );
         assert!(opencode.steer_running_session);
+        let agy = static_capabilities("antigravity");
+        assert!(!agy.structured_output);
+        assert!(agy.cancel);
+        assert!(agy.non_interactive);
+        assert!(!agy.session_resume);
+        assert_eq!(agy.replay_capability, ReplayCapability::Unproven);
         for flag in [
             static_capabilities("mystery-agent"),
             static_capabilities(""),
         ] {
             let json = serde_json::to_value(flag).unwrap();
+            let object = json.as_object().unwrap();
+            assert_eq!(
+                object.get("replay_capability").and_then(Value::as_str),
+                Some("unproven"),
+                "未知 executor 不得声明可重放"
+            );
             assert!(
-                json.as_object()
-                    .unwrap()
-                    .values()
-                    .all(|v| v == &Value::Bool(false)),
+                object
+                    .iter()
+                    .filter(|(key, _)| *key != "replay_capability")
+                    .all(|(_, value)| value == &Value::Bool(false)),
                 "未知 executor 能力必须全 false"
             );
         }
@@ -378,10 +423,12 @@ mod tests {
                 "claude-code",
                 "hermes",
                 "opencode",
-                "deepseek-harness"
+                "deepseek-harness",
+                "antigravity"
             ]
         );
         assert!(is_known_executor("codex-cli"));
+        assert!(is_known_executor("antigravity"));
         assert!(!is_known_executor("cursor-agent"));
     }
 

@@ -47,8 +47,16 @@ pub enum MasterError {
     InvalidLeaseDuration,
     #[error("task dependencies contain a cycle involving tasks {0:?}")]
     DependencyCycle(Vec<TaskId>),
+    #[error(
+        "retry requires an operator's confirmation that the previous process and its side effects were reconciled"
+    )]
+    ReconciliationRequired,
     #[error("task is not in recovering state")]
     NotRecovering,
+    #[error(
+        "adapter is not explicitly marked replay-capable; operator confirmation cannot replay an unproven side-effecting attempt"
+    )]
+    ReplayNotProven,
 }
 
 /// Result of reconciling one `recovering` task back into the normal state
@@ -143,90 +151,150 @@ pub struct SteerDispatch {
     pub instruction: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ProcessLossAction {
-    RequeueSafeLinuxTask,
-    RequireReconciliation,
+/// A reservation can be reassigned only when this Master can prove that
+/// the Worker needed a grant, that the grant was never committed, and that
+/// no execution evidence was recorded. `start_fenced` is not a replay grant.
+fn can_requeue_unstarted(
+    start_fenced: bool,
+    status: &str,
+    attempt_count: i16,
+    max_attempts: i16,
+    has_execution_evidence: bool,
+) -> bool {
+    if has_execution_evidence {
+        return false;
+    }
+    start_fenced && status == "assigned" && attempt_count < max_attempts
 }
 
-fn process_loss_action(os: &str, tool_started: bool) -> ProcessLossAction {
-    if os == "linux" && !tool_started {
-        ProcessLossAction::RequeueSafeLinuxTask
+/// Operator confirmation requeues only an attempt whose adapter was explicitly
+/// marked replay-capable. Exhausting the attempt budget fails the task and
+/// does not replay it. An unproven adapter stays `recovering`.
+pub(crate) fn confirmed_replay_outcome(
+    operator_confirmed: bool,
+    replay_capable: bool,
+    attempt_count: i16,
+    max_attempts: i16,
+) -> Result<RecoveryOutcome, MasterError> {
+    if !operator_confirmed {
+        return Err(MasterError::ReconciliationRequired);
+    }
+    if attempt_count >= max_attempts {
+        return Ok(RecoveryOutcome::Failed);
+    }
+    if !replay_capable {
+        return Err(MasterError::ReplayNotProven);
+    }
+    Ok(RecoveryOutcome::Requeued)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FenceSettlement {
+    /// The operator already asked to cancel. The fence receipt is that stop.
+    SettleCancel,
+    /// No cancellation is pending. Keep the attempt for reconciliation.
+    Recover,
+    /// The attempt is already terminal or otherwise not ours to move.
+    RecordOnly,
+}
+
+pub(crate) fn lease_fence_settlement(status: &str, cancel_requested: bool) -> FenceSettlement {
+    if cancel_requested
+        && matches!(
+            status,
+            "assigned" | "running" | "awaiting_approval" | "verifying" | "recovering"
+        )
+    {
+        FenceSettlement::SettleCancel
+    } else if matches!(
+        status,
+        "assigned" | "running" | "awaiting_approval" | "verifying"
+    ) {
+        FenceSettlement::Recover
     } else {
-        ProcessLossAction::RequireReconciliation
+        FenceSettlement::RecordOnly
     }
 }
 
-/// Applies the process-loss policy to one task whose lease was lost, either
-/// because the Worker restarted or because the lease expired. Shared by
-/// `reconcile_missing_tasks` and `sweep_expired_leases` so both paths produce
-/// identical state transitions and audit events.
-#[allow(clippy::too_many_arguments)]
-async fn apply_lease_loss(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+pub(crate) fn renewal_control(
     task_id: TaskId,
     attempt_id: Uuid,
-    lease_epoch: i64,
-    attempt_count: i16,
-    max_attempts: i16,
-    goal: String,
-    workdir: String,
-    executor_id: Option<String>,
-    os: &str,
-    worker_id: WorkerId,
+    lease_epoch: u64,
+    result: Result<DateTime<Utc>, &MasterError>,
+) -> Option<yq_distributed::MasterMessage> {
+    use yq_distributed::MasterMessage;
+    match result {
+        Ok(lease_expires_at) => Some(MasterMessage::LeaseRenewed {
+            task_id,
+            attempt_id,
+            lease_epoch,
+            lease_expires_at,
+        }),
+        Err(MasterError::StaleLease) => Some(MasterMessage::RevokeLease {
+            task_id,
+            attempt_id,
+            lease_epoch,
+            reason: "lease is no longer held by this attempt".into(),
+        }),
+        Err(_) => None,
+    }
+}
+
+async fn apply_lease_loss(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    row: &sqlx::postgres::PgRow,
 ) -> Result<(), MasterError> {
-    let tool_started: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM distributed_task_events WHERE task_id=$1 AND attempt_id=$2 AND event_type='ToolCallStarted')",
+    let task_id: TaskId = row.try_get("task_id")?;
+    let attempt_id: Uuid = row.try_get("attempt_id")?;
+    let lease_epoch: i64 = row.try_get("lease_epoch")?;
+    let worker_id: WorkerId = row.try_get("assigned_worker_id")?;
+    let previous_status: &str = row.try_get("status")?;
+    let has_execution_evidence: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM distributed_task_events WHERE task_id=$1 AND attempt_id=$2 AND event_type = ANY($3))",
     )
     .bind(task_id)
     .bind(attempt_id)
+    .bind(
+        yq_distributed::EXECUTION_EVIDENCE_EVENTS
+            .iter()
+            .map(|kind| (*kind).to_string())
+            .collect::<Vec<_>>(),
+    )
     .fetch_one(&mut **tx)
     .await?;
-    let action = if attempt_count < max_attempts {
-        process_loss_action(os, tool_started)
+    let requeue = can_requeue_unstarted(
+        row.try_get("start_fenced")?,
+        previous_status,
+        row.try_get("attempt_count")?,
+        row.try_get("max_attempts")?,
+        has_execution_evidence,
+    );
+    let (summary, action) = if requeue {
+        let summary = "requeued an unstarted Worker reservation";
+        sqlx::query("UPDATE distributed_tasks SET status='queued',assigned_worker_id=NULL,assigned_executor_id=NULL,lease_expires_at=NULL,lease_epoch=lease_epoch+1,result_summary=$2,updated_at=now() WHERE task_id=$1")
+            .bind(task_id).bind(summary).execute(&mut **tx).await?;
+        (summary, "requeued_before_start_grant")
     } else {
-        ProcessLossAction::RequireReconciliation
+        let summary = "Worker lease lost; awaiting durable completion or operator reconciliation";
+        sqlx::query("UPDATE distributed_tasks SET status='recovering',lease_expires_at=NULL,result_summary=$2,updated_at=now() WHERE task_id=$1")
+            .bind(task_id).bind(summary).execute(&mut **tx).await?;
+        (summary, "requires_reconciliation")
     };
-    let (summary, event_action) = match action {
-        ProcessLossAction::RequeueSafeLinuxTask => {
-            let snapshot = json!({
-                "original_goal": goal,
-                "pending_steps": ["Worker process lost before any tool call; start a fresh isolated attempt."],
-                "workdir": workdir,
-                "executor_id": executor_id,
-                "last_error": "worker_process_lost_before_tool",
-                "captured_at": Utc::now()
-            });
-            sqlx::query("UPDATE distributed_tasks SET status='queued',assigned_worker_id=NULL,assigned_executor_id=NULL,lease_expires_at=NULL,lease_epoch=lease_epoch+1,snapshot=COALESCE(snapshot,'{}'::jsonb)||$2,result_summary='requeued after lease loss before any tool call',updated_at=now() WHERE task_id=$1")
-                .bind(task_id).bind(snapshot).execute(&mut **tx).await?;
-            (
-                "requeued after lease loss before any tool call",
-                "requeued_before_tool",
-            )
-        }
-        ProcessLossAction::RequireReconciliation => {
-            let summary = if tool_started {
-                "Worker process lost after a tool call; the operation outcome is unknown and requires reconciliation"
-            } else {
-                "Worker process lost on a platform without proven child-process cleanup; requires reconciliation"
-            };
-            sqlx::query("UPDATE distributed_tasks SET status='recovering',lease_expires_at=NULL,result_summary=$2,updated_at=now() WHERE task_id=$1")
-                .bind(task_id).bind(summary).execute(&mut **tx).await?;
-            (
-                summary,
-                if tool_started {
-                    "tool_outcome_unknown"
-                } else {
-                    "platform_child_state_unknown"
-                },
-            )
-        }
+    use yq_distributed::diagnostic::{OperationDiagnostic, Recovery};
+    let cause = if previous_status == "verifying" {
+        "verification_outcome_unknown"
+    } else {
+        "worker_process_lost"
     };
-    sqlx::query("UPDATE distributed_task_attempts SET state='interrupted',error_class='worker_process_lost',error_summary=$2,finished_at=now() WHERE attempt_id=$1")
-        .bind(attempt_id).bind(summary).execute(&mut **tx).await?;
+    sqlx::query("UPDATE distributed_task_attempts SET state='interrupted',error_class=$3,error_summary=$2,finished_at=now() WHERE attempt_id=$1")
+        .bind(attempt_id).bind(summary).bind(cause).execute(&mut **tx).await?;
     sqlx::query("INSERT INTO distributed_task_events (event_id,task_id,attempt_id,lease_epoch,occurred_at,event_type,data) VALUES ($1,$2,$3,$4,now(),'WorkerProcessLost',$5)")
         .bind(Uuid::new_v4()).bind(task_id).bind(attempt_id).bind(lease_epoch)
-        .bind(json!({"worker_id":worker_id,"tool_started":tool_started,"action":event_action}))
+        .bind(json!({"worker_id":worker_id,"action":action,"diagnostic":OperationDiagnostic{
+            error_code: "DISTRIBUTED_LEASE_LOST",category:"distributed",correlation_id:task_id,trace_id:attempt_id,
+            root_cause:Some(cause.into()),retryable:requeue,
+            recovery:if requeue { Recovery::RetryWithBudget } else { Recovery::Reconcile },user_message:summary,
+        }}))
         .execute(&mut **tx).await?;
     Ok(())
 }
@@ -661,16 +729,26 @@ impl MasterStore {
 
     pub async fn request_cancel(&self, task_id: TaskId) -> Result<bool, MasterError> {
         let mut tx = self.pool.begin().await?;
-        let queued = sqlx::query_scalar::<_, TaskId>("UPDATE distributed_tasks SET status='cancelled',cancel_requested_at=COALESCE(cancel_requested_at,now()),result_summary='cancelled while queued',updated_at=now(),completed_at=now() WHERE task_id=$1 AND status='queued' RETURNING task_id")
-            .bind(task_id).fetch_optional(&mut *tx).await?;
-        if let Some(task_id) = queued {
+        let stopped_before_start = sqlx::query_scalar::<_, TaskId>(
+            "UPDATE distributed_tasks t SET status='cancelled',cancel_requested_at=COALESCE(cancel_requested_at,now()), \
+               result_summary='cancelled before execution was authorized',updated_at=now(),completed_at=now() \
+             WHERE t.task_id=$1 AND (t.status='queued' OR (t.status='assigned' AND EXISTS ( \
+               SELECT 1 FROM distributed_task_attempts a WHERE a.task_id=t.task_id AND a.attempt_number=t.attempt_count \
+                 AND a.start_fenced AND a.state='assigned'))) RETURNING t.task_id",
+        ).bind(task_id).fetch_optional(&mut *tx).await?;
+        if let Some(task_id) = stopped_before_start {
+            sqlx::query("UPDATE distributed_task_attempts SET state='cancelled',finished_at=now() WHERE task_id=$1 AND state='assigned'")
+                .bind(task_id).execute(&mut *tx).await?;
             sqlx::query("INSERT INTO distributed_task_events (event_id,task_id,occurred_at,event_type,data) VALUES ($1,$2,now(),'TaskCancelled',$3)")
-                .bind(Uuid::new_v4()).bind(task_id).bind(json!({"reason":"cancelled while queued"})).execute(&mut *tx).await?;
+                .bind(Uuid::new_v4()).bind(task_id).bind(json!({"reason":"cancelled before execution was authorized"})).execute(&mut *tx).await?;
             fail_dependent_tasks(&mut tx, task_id).await?;
             tx.commit().await?;
             return Ok(true);
         }
-        let result=sqlx::query("UPDATE distributed_tasks SET cancel_requested_at=COALESCE(cancel_requested_at,now()),updated_at=now() WHERE task_id=$1 AND status IN ('assigned','running','awaiting_approval','verifying','recovering')")
+        let result=sqlx::query("UPDATE distributed_tasks SET cancel_requested_at=COALESCE(cancel_requested_at,now()),
+            lease_expires_at=CASE WHEN status='verifying' THEN COALESCE(lease_expires_at,now()+interval '30 seconds')
+                ELSE lease_expires_at END, updated_at=now()
+            WHERE task_id=$1 AND status IN ('assigned','running','awaiting_approval','verifying','recovering')")
             .bind(task_id).execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(result.rows_affected() == 1)
@@ -714,18 +792,52 @@ impl MasterStore {
         Ok(command_id)
     }
 
+    /// 一次投递之后，多久允许把同一条 steer 再发一遍。
+    ///
+    /// Worker 的心跳默认 10 秒。以前 `pending_steers` 用
+    /// `status IN ('pending','dispatched')` 挑指令、`dispatched_at` 只记第一次
+    /// 投递时间，于是只要 `TaskCommandResult` 还没到，**每个心跳**都会把同一条
+    /// steer 再发一遍 —— 指令落进运行中的会话就会执行多次。15 秒窗口让「回执
+    /// 真的丢了」仍然能补投，但最多每 15 秒一次。
+    const STEER_REDELIVERY_WINDOW_SECONDS: i64 = 15;
+
+    /// steer 投递的硬上限：超过这个时间还没回执就判定投递失败。
+    ///
+    /// 没有上限的话，回执永远丢失的命令会在任务存续期间每 15 秒重投一次，
+    /// 等于把一条指令重复执行到底。失败关闭（`status='failed'` +
+    /// `result.code='steer_delivery_timeout'`）比静默重复执行诚实：操作员在
+    /// `distributed_task_commands` 里能直接看到这条指令没送到。
+    const STEER_DELIVERY_DEADLINE_SECONDS: i64 = 5 * 60;
+
     pub async fn pending_steers(
         &self,
         worker_id: WorkerId,
     ) -> Result<Vec<SteerDispatch>, MasterError> {
-        let rows=sqlx::query("UPDATE distributed_task_commands c SET status='dispatched',dispatched_at=COALESCE(dispatched_at,now()) \
+        // 1) 先让超过投递上限的命令失败关闭，避免它们继续参与重投。
+        sqlx::query(
+            "UPDATE distributed_task_commands \
+             SET status='failed', result=jsonb_build_object('code','steer_delivery_timeout'), acknowledged_at=now() \
+             WHERE worker_id=$1 AND command_type='steer' AND status='dispatched' \
+               AND created_at < now() - make_interval(secs => $2)",
+        )
+        .bind(worker_id)
+        .bind(Self::STEER_DELIVERY_DEADLINE_SECONDS as f64)
+        .execute(&self.pool)
+        .await?;
+        // 2) 再挑可以投递的：待发的，或者已投递但超过重投窗口仍未回执的。
+        //    每次投递都把 dispatched_at 推到当前时刻，窗口从「上次投递」开始算。
+        let rows=sqlx::query("UPDATE distributed_task_commands c SET status='dispatched',dispatched_at=now() \
             FROM distributed_tasks t, distributed_task_attempts a \
             WHERE a.attempt_id=c.attempt_id AND a.task_id=t.task_id AND a.worker_id=c.worker_id \
-              AND c.worker_id=$1 AND c.status IN ('pending','dispatched') AND c.command_type='steer' \
+              AND c.worker_id=$1 AND c.command_type='steer' \
+              AND (c.status='pending' OR (c.status='dispatched' AND c.dispatched_at IS NOT NULL \
+                   AND c.dispatched_at < now() - make_interval(secs => $2))) \
               AND t.task_id=c.task_id AND t.assigned_worker_id=c.worker_id AND t.lease_epoch=c.lease_epoch AND t.status='running' \
               AND a.attempt_number=t.attempt_count \
             RETURNING c.command_id,c.task_id,c.attempt_id,c.lease_epoch,c.payload")
-            .bind(worker_id).fetch_all(&self.pool).await?;
+            .bind(worker_id)
+            .bind(Self::STEER_REDELIVERY_WINDOW_SECONDS as f64)
+            .fetch_all(&self.pool).await?;
         rows.into_iter()
             .map(|row| {
                 let payload: serde_json::Value = row.try_get("payload")?;
@@ -833,7 +945,7 @@ impl MasterStore {
         if authenticated_worker != registration.worker_id {
             return Err(MasterError::WorkerIdentityMismatch);
         }
-        if registration.protocol_version != PROTOCOL_VERSION {
+        if !yq_distributed::peer_speaks_current_protocol(registration.protocol_version) {
             return Err(MasterError::ProtocolVersion {
                 actual: registration.protocol_version,
                 required: PROTOCOL_VERSION,
@@ -927,20 +1039,16 @@ impl MasterStore {
         Ok(())
     }
 
-    /// Reconcile leases after a Worker process restart. Only Linux tasks with
-    /// no persisted ToolCallStarted event are safe to requeue automatically;
-    /// Windows child processes and tasks with possible side effects stay in
-    /// `recovering` for explicit reconciliation.
+    /// Reconcile assignments absent from the Worker's inventory. A durable
+    /// completion replay can still settle the same attempt in recovering state.
     pub async fn reconcile_missing_tasks(
         &self,
         worker_id: WorkerId,
         active_task_ids: &[TaskId],
     ) -> Result<usize, MasterError> {
         let mut tx = self.pool.begin().await?;
-        let os: String = sqlx::query_scalar("SELECT operating_system FROM distributed_workers WHERE worker_id=$1 AND status <> 'revoked'")
-            .bind(worker_id).fetch_optional(&mut *tx).await?.ok_or(MasterError::UnauthenticatedWorker)?;
         let rows = sqlx::query(
-            "SELECT t.task_id,t.lease_epoch,t.attempt_count,t.max_attempts,t.goal,t.requested_workdir,t.assigned_executor_id,a.attempt_id \
+            "SELECT t.task_id,t.lease_epoch,t.attempt_count,t.max_attempts,t.status,t.assigned_worker_id,a.attempt_id,a.start_fenced \
              FROM distributed_tasks t JOIN distributed_task_attempts a ON a.task_id=t.task_id AND a.attempt_number=t.attempt_count \
              WHERE t.assigned_worker_id=$1 AND t.status IN ('assigned','running','awaiting_approval') \
                AND NOT (t.task_id=ANY($2)) FOR UPDATE OF t",
@@ -949,100 +1057,47 @@ impl MasterStore {
         .bind(active_task_ids)
         .fetch_all(&mut *tx)
         .await?;
-        let mut reconciled = 0;
-        for row in rows {
-            let task_id: TaskId = row.try_get("task_id")?;
-            let attempt_id: Uuid = row.try_get("attempt_id")?;
-            let lease_epoch: i64 = row.try_get("lease_epoch")?;
-            let attempt_count: i16 = row.try_get("attempt_count")?;
-            let max_attempts: i16 = row.try_get("max_attempts")?;
-            let goal: String = row.try_get("goal")?;
-            let workdir: String = row.try_get("requested_workdir")?;
-            let executor_id: Option<String> = row.try_get("assigned_executor_id")?;
-            apply_lease_loss(
-                &mut tx,
-                task_id,
-                attempt_id,
-                lease_epoch,
-                attempt_count,
-                max_attempts,
-                goal,
-                workdir,
-                executor_id,
-                &os,
-                worker_id,
-            )
-            .await?;
-            reconciled += 1;
+        for row in &rows {
+            apply_lease_loss(&mut tx, row).await?;
         }
         tx.commit().await?;
-        Ok(reconciled)
+        Ok(rows.len())
     }
 
-    /// Periodically reclaims tasks whose lease expired while their Worker never
-    /// renewed it (dead or wedged process). This is the time-based complement to
-    /// `reconcile_missing_tasks`, which only runs on reconnect.
     pub async fn sweep_expired_leases(&self) -> Result<usize, MasterError> {
         let mut tx = self.pool.begin().await?;
         let rows = sqlx::query(
-            "SELECT t.task_id,t.lease_epoch,t.attempt_count,t.max_attempts,t.goal,t.requested_workdir,t.assigned_executor_id,a.attempt_id, \
-                w.operating_system AS os \
-             FROM distributed_tasks t \
-             JOIN distributed_task_attempts a ON a.task_id=t.task_id AND a.attempt_number=t.attempt_count \
-             JOIN distributed_workers w ON w.worker_id=t.assigned_worker_id \
-             WHERE t.status IN ('assigned','running') AND t.lease_expires_at IS NOT NULL AND t.lease_expires_at < now() \
+            "SELECT t.task_id,t.lease_epoch,t.attempt_count,t.max_attempts,t.status,t.assigned_worker_id,a.attempt_id,a.start_fenced \
+             FROM distributed_tasks t JOIN distributed_task_attempts a ON a.task_id=t.task_id AND a.attempt_number=t.attempt_count \
+             WHERE (t.status IN ('assigned','running','awaiting_approval')
+                    OR (t.status='verifying' AND t.cancel_requested_at IS NOT NULL))
+               AND t.lease_expires_at < now() \
              FOR UPDATE OF t SKIP LOCKED",
         )
         .fetch_all(&mut *tx)
         .await?;
-        let mut swept = 0;
-        for row in rows {
-            let task_id: TaskId = row.try_get("task_id")?;
-            let attempt_id: Uuid = row.try_get("attempt_id")?;
-            let lease_epoch: i64 = row.try_get("lease_epoch")?;
-            let attempt_count: i16 = row.try_get("attempt_count")?;
-            let max_attempts: i16 = row.try_get("max_attempts")?;
-            let goal: String = row.try_get("goal")?;
-            let workdir: String = row.try_get("requested_workdir")?;
-            let executor_id: Option<String> = row.try_get("assigned_executor_id")?;
-            let os: String = row.try_get("os")?;
-            let worker_id: WorkerId = sqlx::query_scalar(
-                "SELECT assigned_worker_id FROM distributed_tasks WHERE task_id=$1",
-            )
-            .bind(task_id)
-            .fetch_one(&mut *tx)
-            .await?;
-            apply_lease_loss(
-                &mut tx,
-                task_id,
-                attempt_id,
-                lease_epoch,
-                attempt_count,
-                max_attempts,
-                goal,
-                workdir,
-                executor_id,
-                &os,
-                worker_id,
-            )
-            .await?;
-            swept += 1;
+        for row in &rows {
+            apply_lease_loss(&mut tx, row).await?;
         }
         tx.commit().await?;
-        Ok(swept)
+        Ok(rows.len())
     }
 
-    /// Resolves one `recovering` task that has no path back into the normal
-    /// state machine. With attempt budget left it is safely requeued; once the
-    /// budget is exhausted it is marked failed. Either branch writes an audit
-    /// event so the decision is reviewable.
+    /// Resolves one `recovering` task. Requeue requires an explicit
+    /// replay-capable mark on the current attempt plus operator confirmation.
+    /// Confirmation alone leaves an unproven adapter in `recovering`. An
+    /// exhausted attempt budget is failed and is not a replay.
     pub async fn reconcile_recovering_task(
         &self,
         task_id: TaskId,
+        operator_confirmed: bool,
     ) -> Result<RecoveryOutcome, MasterError> {
         let mut tx = self.pool.begin().await?;
         let row = sqlx::query(
-            "SELECT attempt_count, max_attempts, goal FROM distributed_tasks WHERE task_id=$1 AND status='recovering' FOR UPDATE",
+            "SELECT t.attempt_count, t.max_attempts, t.goal, a.replay_capable \
+             FROM distributed_tasks t \
+             JOIN distributed_task_attempts a ON a.task_id=t.task_id AND a.attempt_number=t.attempt_count \
+             WHERE t.task_id=$1 AND t.status='recovering' FOR UPDATE OF t",
         )
         .bind(task_id)
         .fetch_optional(&mut *tx)
@@ -1053,16 +1108,25 @@ impl MasterStore {
         let attempt_count: i16 = row.try_get("attempt_count")?;
         let max_attempts: i16 = row.try_get("max_attempts")?;
         let goal: String = row.try_get("goal")?;
-        if attempt_count < max_attempts {
-            let summary = "reconciled from recovering: safe to requeue for another attempt";
-            sqlx::query("UPDATE distributed_tasks SET status='queued',assigned_worker_id=NULL,assigned_executor_id=NULL,lease_expires_at=NULL,lease_epoch=lease_epoch+1,result_summary=$2,updated_at=now(),completed_at=NULL WHERE task_id=$1")
-                .bind(task_id).bind(summary).execute(&mut *tx).await?;
-            sqlx::query("INSERT INTO distributed_task_events (event_id,task_id,occurred_at,event_type,data) VALUES ($1,$2,now(),'TaskQueued',$3)")
-                .bind(Uuid::new_v4()).bind(task_id)
-                .bind(json!({"reason":"recovering_reconciled","goal":goal}))
-                .execute(&mut *tx).await?;
-            tx.commit().await?;
-            return Ok(RecoveryOutcome::Requeued);
+        let replay_capable: bool = row.try_get("replay_capable")?;
+        match confirmed_replay_outcome(
+            operator_confirmed,
+            replay_capable,
+            attempt_count,
+            max_attempts,
+        )? {
+            RecoveryOutcome::Failed => {}
+            RecoveryOutcome::Requeued => {
+                let summary = "reconciled from recovering: adapter is explicitly replay-capable";
+                sqlx::query("UPDATE distributed_tasks SET status='queued',assigned_worker_id=NULL,assigned_executor_id=NULL,lease_expires_at=NULL,lease_epoch=lease_epoch+1,cancel_requested_at=NULL,result_summary=$2,updated_at=now(),completed_at=NULL WHERE task_id=$1")
+                    .bind(task_id).bind(summary).execute(&mut *tx).await?;
+                sqlx::query("INSERT INTO distributed_task_events (event_id,task_id,occurred_at,event_type,data) VALUES ($1,$2,now(),'TaskQueued',$3)")
+                    .bind(Uuid::new_v4()).bind(task_id)
+                    .bind(json!({"reason":"recovering_reconciled","replay_capable":true,"goal":goal}))
+                    .execute(&mut *tx).await?;
+                tx.commit().await?;
+                return Ok(RecoveryOutcome::Requeued);
+            }
         }
         let summary = "recovering task exhausted its attempt budget and was marked failed";
         sqlx::query("UPDATE distributed_tasks SET status='failed',result_summary=$2,updated_at=now(),completed_at=now() WHERE task_id=$1")
@@ -1210,7 +1274,7 @@ impl MasterStore {
         let mut tx = self.pool.begin().await?;
         let row = sqlx::query(
             "SELECT t.task_id, t.idempotency_key, t.goal, t.workspace_id, t.requested_workdir, t.preferred_executor, t.preferred_provider, t.preferred_model, t.created_at, t.timeout_seconds, t.verification, t.snapshot \
-             FROM distributed_tasks t WHERE t.status='queued' AND t.attempt_count < t.max_attempts \
+             FROM distributed_tasks t WHERE t.status='queued' AND t.attempt_count < t.max_attempts AND t.cancel_requested_at IS NULL \
                AND EXISTS (SELECT 1 FROM distributed_executors e JOIN distributed_workers w USING(worker_id) \
                            WHERE e.worker_id=$1 AND e.executor_id=$2 AND e.health_state='healthy' AND w.status='online' \
                              AND (e.local_auth_available OR t.preferred_provider IS NOT NULL OR EXISTS ( \
@@ -1281,8 +1345,16 @@ impl MasterStore {
         } else {
             None
         };
-        let local_auth_available:bool=sqlx::query_scalar("SELECT local_auth_available FROM distributed_executors WHERE worker_id=$1 AND executor_id=$2")
-            .bind(worker_id).bind(executor_id).fetch_one(&mut *tx).await?;
+        let executor_row = sqlx::query(
+            "SELECT local_auth_available, capabilities FROM distributed_executors WHERE worker_id=$1 AND executor_id=$2",
+        )
+        .bind(worker_id)
+        .bind(executor_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let local_auth_available: bool = executor_row.try_get("local_auth_available")?;
+        let capabilities: serde_json::Value = executor_row.try_get("capabilities")?;
+        let replay_capable = yq_distributed::capabilities_allow_replay(&capabilities);
         let provider = if let Some(provider_id) = preferred_provider.as_deref() {
             match load_verified_provider(&mut tx, provider_id, executor_id, worker_id, false).await
             {
@@ -1369,8 +1441,8 @@ impl MasterStore {
                 .fetch_one(&mut *tx)
                 .await?;
         sqlx::query(
-            "INSERT INTO distributed_task_attempts (attempt_id, task_id, attempt_number, worker_id, executor_id, provider_id, state) \
-             VALUES ($1,$2,$3,$4,$5,$6,'assigned')",
+            "INSERT INTO distributed_task_attempts (attempt_id, task_id, attempt_number, worker_id, executor_id, provider_id, state, start_fenced, replay_capable) \
+             VALUES ($1,$2,$3,$4,$5,$6,'assigned',true,$7)",
         )
         .bind(attempt_id)
         .bind(task_id)
@@ -1378,6 +1450,7 @@ impl MasterStore {
         .bind(worker_id)
         .bind(executor_id)
         .bind(&attempt_provider_id)
+        .bind(replay_capable)
         .execute(&mut *tx)
         .await?;
         let lease_expires_at: DateTime<Utc> =
@@ -1453,25 +1526,26 @@ impl MasterStore {
         task_id: TaskId,
         attempt_id: Uuid,
         lease_epoch: u64,
-    ) -> Result<(), MasterError> {
+    ) -> Result<DateTime<Utc>, MasterError> {
         let mut tx = self.pool.begin().await?;
-        let changed = sqlx::query(
-            "UPDATE distributed_tasks SET status='running', updated_at=now() \
-             WHERE task_id=$1 AND assigned_worker_id=$2 AND lease_epoch=$3 AND status='assigned' AND lease_expires_at > now()",
+        let expires = sqlx::query_scalar(
+            "UPDATE distributed_tasks t SET status='running', updated_at=now(), \
+                lease_expires_at=GREATEST(t.lease_expires_at, now()+interval '60 seconds') \
+             FROM distributed_task_attempts a \
+             WHERE t.task_id=$1 AND t.assigned_worker_id=$2 AND t.lease_epoch=$3 AND t.status='assigned' \
+               AND t.lease_expires_at > now() AND t.cancel_requested_at IS NULL \
+               AND a.task_id=t.task_id AND a.worker_id=$2 AND a.attempt_number=t.attempt_count \
+               AND a.attempt_id=$4 AND a.start_fenced AND a.state='assigned' \
+             RETURNING t.lease_expires_at",
         )
-        .bind(task_id).bind(worker_id).bind(lease_epoch as i64).execute(&mut *tx).await?;
-        if changed.rows_affected() == 0 {
-            return Err(MasterError::StaleLease);
-        }
-        let attempt = sqlx::query(
-            "UPDATE distributed_task_attempts SET state='running' WHERE attempt_id=$1 AND task_id=$2 AND worker_id=$3",
-        )
-        .bind(attempt_id).bind(task_id).bind(worker_id).execute(&mut *tx).await?;
-        if attempt.rows_affected() == 0 {
-            return Err(MasterError::StaleLease);
-        }
+        .bind(task_id).bind(worker_id).bind(lease_epoch as i64).bind(attempt_id)
+        .fetch_optional(&mut *tx).await?.ok_or(MasterError::StaleLease)?;
+        sqlx::query("UPDATE distributed_task_attempts SET state='running' WHERE attempt_id=$1")
+            .bind(attempt_id)
+            .execute(&mut *tx)
+            .await?;
         tx.commit().await?;
-        Ok(())
+        Ok(expires)
     }
 
     /// Agent exit zero moves a task to `verifying`, never directly to success.
@@ -1491,6 +1565,19 @@ impl MasterStore {
         validate_safe_value(&snapshot_json).map_err(|e| MasterError::InvalidTask(e.to_string()))?;
         let summary = snapshot.final_summary.as_deref().unwrap_or("");
         let mut tx = self.pool.begin().await?;
+        if finish_requested_cancellation(
+            &mut tx,
+            worker_id,
+            task_id,
+            attempt_id,
+            lease_epoch,
+            "execution_receipt",
+        )
+        .await?
+        {
+            tx.commit().await?;
+            return Ok(());
+        }
         let (status, result) = if exit_code == 0 {
             ("verifying", summary.to_string())
         } else {
@@ -1498,7 +1585,8 @@ impl MasterStore {
         };
         let changed = sqlx::query(
             "UPDATE distributed_tasks SET status=$4, snapshot=$5, result_summary=$6, exit_code=$7, updated_at=now(), \
-             completed_at=CASE WHEN $4='failed' THEN now() ELSE completed_at END \
+             completed_at=CASE WHEN $4='failed' THEN now() ELSE completed_at END, \
+             lease_expires_at=CASE WHEN $4='verifying' THEN GREATEST(lease_expires_at,now()+interval '30 seconds') ELSE NULL END \
              WHERE task_id=$1 AND assigned_worker_id=$2 AND lease_epoch=$3 AND status IN ('running','awaiting_approval','verifying')",
         )
         .bind(task_id).bind(worker_id).bind(lease_epoch as i64).bind(status).bind(&snapshot_json).bind(result).bind(exit_code).execute(&mut *tx).await?;
@@ -1546,7 +1634,7 @@ impl MasterStore {
         let rows = sqlx::query(
             "SELECT t.task_id, t.lease_epoch, a.attempt_id, t.verification, t.snapshot->>'workdir' AS workdir FROM distributed_tasks t \
              JOIN distributed_task_attempts a ON a.task_id=t.task_id AND a.worker_id=t.assigned_worker_id AND a.attempt_number=t.attempt_count \
-             WHERE t.assigned_worker_id=$1 AND t.status='verifying' AND a.state='verifying' \
+             WHERE t.assigned_worker_id=$1 AND t.status='verifying' AND a.state='verifying' AND t.cancel_requested_at IS NULL \
              ORDER BY a.started_at",
         )
         .bind(worker_id)
@@ -1578,6 +1666,24 @@ impl MasterStore {
         sqlx::query_scalar("SELECT status='succeeded' FROM distributed_tasks WHERE task_id=$1 AND assigned_worker_id=$2 AND lease_epoch=$3")
             .bind(task_id).bind(worker_id).bind(lease_epoch as i64).fetch_optional(&self.pool).await?
             .ok_or(MasterError::StaleLease)
+    }
+
+    pub(crate) async fn task_terminal_outcome(
+        &self,
+        worker_id: WorkerId,
+        task_id: TaskId,
+        lease_epoch: u64,
+    ) -> Result<Option<bool>, MasterError> {
+        Ok(sqlx::query_scalar(
+            "SELECT status='succeeded' FROM distributed_tasks
+             WHERE task_id=$1 AND assigned_worker_id=$2 AND lease_epoch=$3
+               AND status IN ('succeeded','failed','cancelled','needs_review')",
+        )
+        .bind(task_id)
+        .bind(worker_id)
+        .bind(lease_epoch as i64)
+        .fetch_optional(&self.pool)
+        .await?)
     }
 
     pub async fn fail_attempt(
@@ -1694,15 +1800,22 @@ impl MasterStore {
         .fetch_optional(&mut *tx)
         .await?
         .ok_or(MasterError::UnauthenticatedWorker)?;
-        let mut highest_received = cursor as u64;
+        // Bound gaps even for authenticated workers. The outbox normally sends
+        // a contiguous prefix, with a bounded number of unacknowledged events.
         for event in events {
             if event.worker_id != authenticated_worker {
                 return Err(MasterError::WorkerIdentityMismatch);
             }
-            if event.worker_seq == 0 {
+            if event.worker_seq == 0
+                || event.worker_seq > (cursor as u64).saturating_add(16_384)
+                || event.worker_seq > i64::MAX as u64
+            {
                 return Err(MasterError::InvalidEvent(
-                    "worker_seq must be positive".into(),
+                    "worker_seq is outside the replay window".into(),
                 ));
+            }
+            if event.worker_seq <= cursor as u64 {
+                continue;
             }
             if matches!(
                 event.kind,
@@ -1716,28 +1829,9 @@ impl MasterStore {
             event
                 .validate_safe_payload()
                 .map_err(|e| MasterError::InvalidEvent(e.to_string()))?;
-            let assigned: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM distributed_tasks WHERE task_id=$1 AND assigned_worker_id=$2 AND lease_epoch=$3)",
-            )
-            .bind(event.task_id)
-            .bind(authenticated_worker)
-            .bind(event.lease_epoch as i64)
-            .fetch_one(&mut *tx)
-            .await?;
-            if !assigned {
-                // 任务已被 Master 回收/取消：事件已过期。仍按 seq 记录、
-                // 但不应用，且绝不因此撕裂整条 Worker 会话（否则重放风暴
-                // 会无限踢连接）。
-                tracing::warn!(
-                    "dropping stale-lease event task={} seq={} kind={:?}",
-                    event.task_id,
-                    event.worker_seq,
-                    event.kind
-                );
-            }
             let data = json!({"protocol_version":event.protocol_version,"event_id":event.event_id,
                 "occurred_at":event.occurred_at,"kind":event.kind,"data":event.data});
-            let inserted = sqlx::query(
+            sqlx::query(
                 "INSERT INTO distributed_task_events (event_id, task_id, worker_id, executor_id, attempt_id, lease_epoch, worker_seq, occurred_at, event_type, data) \
                  VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT DO NOTHING",
             )
@@ -1753,51 +1847,65 @@ impl MasterStore {
             .bind(data)
             .execute(&mut *tx)
             .await?;
-            if inserted.rows_affected() == 1 && assigned {
-                // 用 SAVEPOINT 包裹单条事件的应用：apply 内部若触发 SQL 错误
-                // （如 provider health 的时间戳解析），只回滚这一条事件的应用，
-                // 绝不污染整个 ingest 事务（否则后续所有语句都会因
-                // "current transaction is aborted" 失败并撕裂会话）。
-                sqlx::query("SAVEPOINT ev_apply")
-                    .execute(&mut *tx)
-                    .await?;
-                match apply_worker_event(&mut tx, event, self.circuit_breaker).await {
-                    Ok(()) => {
-                        sqlx::query("RELEASE SAVEPOINT ev_apply")
-                            .execute(&mut *tx)
-                            .await?;
-                    }
-                    Err(error) => {
-                        sqlx::query("ROLLBACK TO SAVEPOINT ev_apply")
-                            .execute(&mut *tx)
-                            .await?;
-                        sqlx::query("RELEASE SAVEPOINT ev_apply")
-                            .execute(&mut *tx)
-                            .await?;
-                        tracing::warn!(
-                            "worker event {:?} for task {} could not be applied: {:?}",
-                            event.kind,
-                            event.task_id,
-                            error
-                        );
-                    }
-                }
-            }
-            highest_received = highest_received.max(event.worker_seq);
         }
-        if highest_received > cursor as u64 {
-            let first_missing: Option<i64> = sqlx::query_scalar(
-                "SELECT MIN(seq.n) FROM generate_series($1::bigint + 1, $2::bigint) AS seq(n) \
-                 LEFT JOIN distributed_task_events e ON e.worker_id=$3 AND e.worker_seq=seq.n WHERE e.worker_seq IS NULL",
+
+        let rows = sqlx::query(
+            "SELECT event_id, task_id, executor_id, attempt_id, lease_epoch, worker_seq, occurred_at, data \
+             FROM distributed_task_events WHERE worker_id=$1 AND worker_seq>$2 ORDER BY worker_seq",
+        )
+        .bind(authenticated_worker)
+        .bind(cursor)
+        .fetch_all(&mut *tx)
+        .await?;
+        let previous = cursor;
+        for row in rows {
+            let sequence: i64 = row.try_get("worker_seq")?;
+            if cursor.checked_add(1) != Some(sequence) {
+                break;
+            }
+            let recorded: serde_json::Value = row.try_get("data")?;
+            let event = TaskEvent {
+                protocol_version: PROTOCOL_VERSION,
+                event_id: row.try_get("event_id")?,
+                task_id: row.try_get("task_id")?,
+                worker_id: authenticated_worker,
+                executor_id: row.try_get("executor_id")?,
+                attempt_id: row.try_get("attempt_id")?,
+                lease_epoch: row.try_get::<i64, _>("lease_epoch")? as u64,
+                worker_seq: sequence as u64,
+                occurred_at: row.try_get("occurred_at")?,
+                kind: serde_json::from_value(recorded["kind"].clone())
+                    .map_err(|err| MasterError::InvalidEvent(err.to_string()))?,
+                data: recorded["data"].clone(),
+            };
+            let assigned: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM distributed_tasks t JOIN distributed_task_attempts a \
+                   ON a.task_id=t.task_id AND a.attempt_number=t.attempt_count \
+                 WHERE t.task_id=$1 AND t.assigned_worker_id=$2 AND t.lease_epoch=$3 \
+                   AND a.attempt_id=$4 AND a.worker_id=$2)",
             )
-            .bind(cursor)
-            .bind(highest_received as i64)
+            .bind(event.task_id)
             .bind(authenticated_worker)
+            .bind(event.lease_epoch as i64)
+            .bind(event.attempt_id)
             .fetch_one(&mut *tx)
             .await?;
-            cursor = first_missing
-                .map(|seq| seq - 1)
-                .unwrap_or(highest_received as i64);
+            if assigned {
+                use sqlx::Acquire;
+                let mut application = (&mut *tx).begin().await?;
+                match apply_worker_event(&mut application, &event, self.circuit_breaker).await {
+                    Ok(()) => application.commit().await?,
+                    Err(error @ (MasterError::StaleLease | MasterError::InvalidEvent(_))) => {
+                        application.rollback().await?;
+                        tracing::warn!(task_id=%event.task_id, sequence, kind=?event.kind, %error,
+                            "ignored inapplicable Worker event");
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            cursor = sequence;
+        }
+        if cursor != previous {
             sqlx::query("UPDATE distributed_workers SET last_event_seq=$2, last_seen_at=now() WHERE worker_id=$1")
                 .bind(authenticated_worker).bind(cursor).execute(&mut *tx).await?;
         }
@@ -1885,18 +1993,7 @@ async fn apply_worker_event(
         .attempt_id
         .ok_or_else(|| MasterError::InvalidEvent("task event missing attempt_id".into()))?;
     match event.kind {
-        yq_distributed::TaskEventKind::AgentStarted => {
-            let changed = sqlx::query(
-                "UPDATE distributed_tasks SET status='running', updated_at=now() \
-                 WHERE task_id=$1 AND assigned_worker_id=$2 AND lease_epoch=$3 AND status='assigned'",
-            )
-            .bind(event.task_id).bind(event.worker_id).bind(event.lease_epoch as i64).execute(&mut **tx).await?;
-            if changed.rows_affected() == 0 {
-                return Err(MasterError::StaleLease);
-            }
-            sqlx::query("UPDATE distributed_task_attempts SET state='running' WHERE attempt_id=$1 AND task_id=$2 AND worker_id=$3")
-                .bind(attempt_id).bind(event.task_id).bind(event.worker_id).execute(&mut **tx).await?;
-        }
+        yq_distributed::TaskEventKind::AgentStarted => {}
         yq_distributed::TaskEventKind::AgentProcessCompleted => {
             let exit_code = event
                 .data
@@ -1926,6 +2023,18 @@ async fn apply_worker_event(
                 .get("diagnostic")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("");
+            if finish_requested_cancellation(
+                tx,
+                event.worker_id,
+                event.task_id,
+                attempt_id,
+                event.lease_epoch,
+                "execution_receipt",
+            )
+            .await?
+            {
+                return Ok(());
+            }
             if exit_code != 0
                 && queue_safe_provider_fallback(
                     tx,
@@ -1955,8 +2064,9 @@ async fn apply_worker_event(
             };
             let changed = sqlx::query(
                 "UPDATE distributed_tasks SET status=$4, snapshot=$5, result_summary=$6, exit_code=$7, updated_at=now(), \
-                 completed_at=CASE WHEN $4='failed' THEN now() ELSE completed_at END \
-                 WHERE task_id=$1 AND assigned_worker_id=$2 AND lease_epoch=$3 AND status IN ('running','awaiting_approval')",
+                 completed_at=CASE WHEN $4='failed' THEN now() ELSE completed_at END, \
+             lease_expires_at=CASE WHEN $4='verifying' THEN GREATEST(lease_expires_at,now()+interval '30 seconds') ELSE NULL END \
+                 WHERE task_id=$1 AND assigned_worker_id=$2 AND lease_epoch=$3 AND status IN ('running','awaiting_approval','recovering')",
             )
             .bind(event.task_id).bind(event.worker_id).bind(event.lease_epoch as i64)
             .bind(status).bind(snapshot.clone()).bind(summary).bind(exit_code).execute(&mut **tx).await?;
@@ -2004,18 +2114,115 @@ async fn apply_worker_event(
                 .get("code")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("executor_error");
-            sqlx::query("UPDATE distributed_tasks SET status='failed', result_summary=$4, updated_at=now(), completed_at=now() \
-                         WHERE task_id=$1 AND assigned_worker_id=$2 AND lease_epoch=$3 AND status IN ('assigned','running')")
+            let changed = sqlx::query("UPDATE distributed_tasks SET status='failed', result_summary=$4, updated_at=now(), completed_at=now() \
+                         WHERE task_id=$1 AND assigned_worker_id=$2 AND lease_epoch=$3 AND status IN ('assigned','running','recovering')")
                 .bind(event.task_id).bind(event.worker_id).bind(event.lease_epoch as i64).bind(format!("executor rejected task ({})", safe_code(code)))
                 .execute(&mut **tx).await?;
+            if changed.rows_affected() == 0 {
+                return Err(MasterError::StaleLease);
+            }
             sqlx::query("UPDATE distributed_task_attempts SET state='failed', error_class=$2, finished_at=now() WHERE attempt_id=$1 AND task_id=$3 AND worker_id=$4")
                 .bind(attempt_id).bind(safe_code(code)).bind(event.task_id).bind(event.worker_id).execute(&mut **tx).await?;
             fail_dependent_tasks(tx, event.task_id).await?;
         }
+        yq_distributed::TaskEventKind::LeaseFenced => {
+            let state = sqlx::query(
+                "SELECT t.status, (t.cancel_requested_at IS NOT NULL) AS cancel_requested \
+                 FROM distributed_tasks t JOIN distributed_task_attempts a ON a.task_id=t.task_id AND a.attempt_number=t.attempt_count \
+                 WHERE t.task_id=$1 AND t.assigned_worker_id=$2 AND t.lease_epoch=$3 AND a.attempt_id=$4 \
+                 FOR UPDATE OF t",
+            )
+            .bind(event.task_id)
+            .bind(event.worker_id)
+            .bind(event.lease_epoch as i64)
+            .bind(attempt_id)
+            .fetch_optional(&mut **tx)
+            .await?;
+            let Some(state) = state else {
+                return Ok(());
+            };
+            let status: String = state.try_get("status")?;
+            let cancel_requested: bool = state.try_get("cancel_requested")?;
+            match lease_fence_settlement(&status, cancel_requested) {
+                FenceSettlement::SettleCancel
+                    if matches!(
+                        status.as_str(),
+                        "running" | "awaiting_approval" | "verifying" | "recovering"
+                    ) =>
+                {
+                    if finish_requested_cancellation(
+                        tx,
+                        event.worker_id,
+                        event.task_id,
+                        attempt_id,
+                        event.lease_epoch,
+                        "lease_fence_receipt",
+                    )
+                    .await?
+                    {
+                        return Ok(());
+                    }
+                }
+                FenceSettlement::SettleCancel => {
+                    let changed = sqlx::query(
+                        "UPDATE distributed_tasks SET status='cancelled', result_summary=$2, updated_at=now(), completed_at=now(), lease_expires_at=NULL \
+                         WHERE task_id=$1 AND status='assigned' AND cancel_requested_at IS NOT NULL",
+                    )
+                    .bind(event.task_id)
+                    .bind("cancel requested before the start grant; executor was fenced")
+                    .execute(&mut **tx)
+                    .await?;
+                    if changed.rows_affected() == 1 {
+                        sqlx::query("UPDATE distributed_task_attempts SET state='cancelled', finished_at=now() WHERE attempt_id=$1")
+                            .bind(attempt_id)
+                            .execute(&mut **tx)
+                            .await?;
+                        fail_dependent_tasks(tx, event.task_id).await?;
+                    }
+                    return Ok(());
+                }
+                FenceSettlement::Recover => {
+                    let row = sqlx::query(
+                        "SELECT t.task_id,t.lease_epoch,t.attempt_count,t.max_attempts,t.status,t.assigned_worker_id,a.attempt_id,a.start_fenced \
+                         FROM distributed_tasks t JOIN distributed_task_attempts a ON a.task_id=t.task_id AND a.attempt_number=t.attempt_count \
+                         WHERE t.task_id=$1 AND t.assigned_worker_id=$2 AND t.lease_epoch=$3 AND a.attempt_id=$4 \
+                           AND t.status IN ('assigned','running','awaiting_approval','verifying') \
+                         FOR UPDATE OF t",
+                    )
+                    .bind(event.task_id)
+                    .bind(event.worker_id)
+                    .bind(event.lease_epoch as i64)
+                    .bind(attempt_id)
+                    .fetch_optional(&mut **tx)
+                    .await?;
+                    if let Some(row) = row {
+                        // The fence event is already stored, so execution evidence
+                        // blocks the unstarted requeue path inside apply_lease_loss.
+                        apply_lease_loss(tx, &row).await?;
+                    }
+                }
+                FenceSettlement::RecordOnly => {}
+            }
+        }
         yq_distributed::TaskEventKind::ExecutionCancelled => {
-            sqlx::query("UPDATE distributed_tasks SET status='cancelled', updated_at=now(), completed_at=now() \
+            if finish_requested_cancellation(
+                tx,
+                event.worker_id,
+                event.task_id,
+                attempt_id,
+                event.lease_epoch,
+                "worker_cancellation_receipt",
+            )
+            .await?
+            {
+                return Ok(());
+            }
+            let changed = sqlx::query("UPDATE distributed_tasks SET status='cancelled', updated_at=now(), completed_at=now() \
                          WHERE task_id=$1 AND assigned_worker_id=$2 AND lease_epoch=$3 AND status IN ('assigned','running','awaiting_approval','verifying','recovering')")
                 .bind(event.task_id).bind(event.worker_id).bind(event.lease_epoch as i64).execute(&mut **tx).await?;
+            if changed.rows_affected() == 0 {
+                return Err(MasterError::StaleLease);
+            }
             sqlx::query("UPDATE distributed_task_attempts SET state='cancelled', finished_at=now() WHERE attempt_id=$1 AND task_id=$2 AND worker_id=$3")
                 .bind(attempt_id).bind(event.task_id).bind(event.worker_id).execute(&mut **tx).await?;
             fail_dependent_tasks(tx, event.task_id).await?;
@@ -2045,10 +2252,10 @@ async fn queue_safe_provider_fallback(
     if !yq_distributed::should_try_provider_failover(class) {
         return Ok(false);
     }
-    let row=sqlx::query("SELECT t.attempt_count,t.max_attempts,t.preferred_model,a.provider_id,a.executor_id FROM distributed_tasks t JOIN distributed_task_attempts a ON a.task_id=t.task_id WHERE t.task_id=$1 AND t.lease_epoch=$2 AND a.attempt_id=$3 FOR UPDATE OF t")
+    let row=sqlx::query("SELECT t.attempt_count,t.max_attempts,t.preferred_model,a.provider_id,a.executor_id FROM distributed_tasks t JOIN distributed_task_attempts a ON a.task_id=t.task_id WHERE t.task_id=$1 AND t.lease_epoch=$2 AND a.attempt_id=$3 AND t.status IN ('running','awaiting_approval') AND t.cancel_requested_at IS NULL FOR UPDATE OF t")
         .bind(event.task_id).bind(event.lease_epoch as i64).bind(attempt_id).fetch_optional(&mut **tx).await?;
     let Some(row) = row else {
-        return Err(MasterError::StaleLease);
+        return Ok(false);
     };
     let attempts: i16 = row.try_get("attempt_count")?;
     let max_attempts: i16 = row.try_get("max_attempts")?;
@@ -2116,17 +2323,27 @@ fn verification_failure_summary(
         reasons.push(format!("required file(s) missing (present: {missing})"));
     }
     if !checks_pass {
-        let failed = result.checks.iter().filter(|check| check.exit_code != 0).count();
+        let failed = result
+            .checks
+            .iter()
+            .filter(|check| check.exit_code != 0)
+            .count();
         reasons.push(format!("{failed} acceptance command(s) exited non-zero"));
     }
     if result.git_diff_check_passed != Some(true) {
         if let Some(output) = result.git_diff_output.as_ref() {
-            let detail = [output.unstaged.stdout_excerpt.trim(), output.staged.stdout_excerpt.trim()]
-                .into_iter()
-                .chain([output.unstaged.stderr_excerpt.trim(), output.staged.stderr_excerpt.trim()])
-                .filter(|line| !line.is_empty())
-                .collect::<Vec<_>>()
-                .join(" | ");
+            let detail = [
+                output.unstaged.stdout_excerpt.trim(),
+                output.staged.stdout_excerpt.trim(),
+            ]
+            .into_iter()
+            .chain([
+                output.unstaged.stderr_excerpt.trim(),
+                output.staged.stderr_excerpt.trim(),
+            ])
+            .filter(|line| !line.is_empty())
+            .collect::<Vec<_>>()
+            .join(" | ");
             if detail.is_empty() {
                 reasons.push("git diff --check failed with no captured output".to_string());
             } else {
@@ -2140,6 +2357,52 @@ fn verification_failure_summary(
     joined.chars().take(1500).collect()
 }
 
+/// Settles a pending stop only after a matching attempt's completion receipt.
+async fn finish_requested_cancellation(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    worker_id: WorkerId,
+    task_id: TaskId,
+    attempt_id: Uuid,
+    lease_epoch: u64,
+    receipt: &'static str,
+) -> Result<bool, MasterError> {
+    let requested: bool = sqlx::query_scalar(
+        "SELECT t.cancel_requested_at IS NOT NULL FROM distributed_tasks t
+         JOIN distributed_task_attempts a ON a.task_id=t.task_id AND a.attempt_number=t.attempt_count
+         WHERE t.task_id=$1 AND t.assigned_worker_id=$2 AND t.lease_epoch=$3
+           AND a.attempt_id=$4 AND a.worker_id=$2
+           AND t.status IN ('running','awaiting_approval','verifying','recovering')
+         FOR UPDATE OF t",
+    ).bind(task_id).bind(worker_id).bind(lease_epoch as i64).bind(attempt_id)
+        .fetch_optional(&mut **tx).await?.ok_or(MasterError::StaleLease)?;
+    if !requested {
+        return Ok(false);
+    }
+    use yq_distributed::diagnostic::{OperationDiagnostic, Recovery};
+    let summary =
+        "cancel requested before receipt was applied; execution may have produced effects";
+    sqlx::query(
+        "UPDATE distributed_tasks SET status='cancelled',result_summary=$2,updated_at=now(),
+        completed_at=now(),lease_expires_at=NULL WHERE task_id=$1",
+    )
+    .bind(task_id)
+    .bind(summary)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query("UPDATE distributed_task_attempts SET state='cancelled',finished_at=now() WHERE attempt_id=$1")
+        .bind(attempt_id).execute(&mut **tx).await?;
+    sqlx::query("INSERT INTO distributed_task_events (event_id,task_id,attempt_id,lease_epoch,occurred_at,event_type,data)
+         VALUES ($1,$2,$3,$4,now(),'TaskCancelled',$5)")
+        .bind(Uuid::new_v4()).bind(task_id).bind(attempt_id).bind(lease_epoch as i64)
+        .bind(json!(OperationDiagnostic {
+            error_code:"DISTRIBUTED_CANCELLED",category:"cancelled",correlation_id:task_id,trace_id:attempt_id,
+            root_cause:Some(receipt.into()),retryable:false,recovery:Recovery::Stop,user_message:summary,
+        }))
+        .execute(&mut **tx).await?;
+    fail_dependent_tasks(tx, task_id).await?;
+    Ok(true)
+}
+
 async fn verify_task_in_transaction(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     worker_id: WorkerId,
@@ -2149,12 +2412,30 @@ async fn verify_task_in_transaction(
     result: &yq_distributed::VerificationResult,
 ) -> Result<bool, MasterError> {
     let row = sqlx::query(
-        "SELECT verification FROM distributed_tasks WHERE task_id=$1 AND assigned_worker_id=$2 AND lease_epoch=$3 AND status='verifying' FOR UPDATE",
+        "SELECT t.verification FROM distributed_tasks t
+         JOIN distributed_task_attempts a ON a.task_id=t.task_id AND a.attempt_number=t.attempt_count
+         WHERE t.task_id=$1 AND t.assigned_worker_id=$2 AND t.lease_epoch=$3
+           AND a.attempt_id=$4 AND a.worker_id=$2
+           AND (t.status='verifying' OR (t.status='recovering' AND t.cancel_requested_at IS NOT NULL
+                                         AND a.error_class='verification_outcome_unknown'))
+         FOR UPDATE OF t",
     )
-    .bind(task_id).bind(worker_id).bind(lease_epoch as i64).fetch_optional(&mut **tx).await?;
+    .bind(task_id).bind(worker_id).bind(lease_epoch as i64).bind(attempt_id).fetch_optional(&mut **tx).await?;
     let Some(row) = row else {
         return Err(MasterError::StaleLease);
     };
+    if finish_requested_cancellation(
+        tx,
+        worker_id,
+        task_id,
+        attempt_id,
+        lease_epoch,
+        "verification_receipt",
+    )
+    .await?
+    {
+        return Ok(false);
+    }
     let spec: yq_distributed::VerificationSpec =
         serde_json::from_value(row.try_get("verification")?)
             .map_err(|e| MasterError::InvalidTask(e.to_string()))?;
@@ -2279,7 +2560,10 @@ async fn record_provider_failure_tx(
 ) -> Result<ProviderHealth, MasterError> {
     let Some(mut health) = load_provider_health_tx(tx, provider_id).await? else {
         // 非关键记账：provider 不存在时跳过，绝不阻断任务失败流程。
-        tracing::warn!("provider {} not found; skipping failure record", provider_id);
+        tracing::warn!(
+            "provider {} not found; skipping failure record",
+            provider_id
+        );
         return Ok(ProviderHealth::default());
     };
     record_provider_failure(&mut health, class, config, Utc::now());
@@ -2294,7 +2578,10 @@ async fn record_provider_success_tx(
     let Some(mut health) = load_provider_health_tx(tx, provider_id).await? else {
         // 非关键的 provider 健康记账：provider 不存在（如 hermes 任务被
         // 挂了幽灵 provider_id）时跳过，绝不阻断任务收尾。
-        tracing::warn!("provider {} not found; skipping success record", provider_id);
+        tracing::warn!(
+            "provider {} not found; skipping success record",
+            provider_id
+        );
         return Ok(ProviderHealth::default());
     };
     record_provider_success(&mut health, Utc::now());
@@ -2578,18 +2865,99 @@ mod tests {
     use super::*;
 
     #[test]
-    fn worker_process_loss_only_requeues_linux_tasks_without_tool_calls() {
+    fn worker_process_loss_only_requeues_an_ungranted_reservation_with_budget() {
+        assert!(can_requeue_unstarted(true, "assigned", 1, 2, false));
+        assert!(!can_requeue_unstarted(false, "assigned", 1, 2, false));
+        assert!(!can_requeue_unstarted(true, "assigned", 2, 2, false));
+        assert!(!can_requeue_unstarted(true, "running", 1, 2, false));
+        assert!(
+            !can_requeue_unstarted(true, "assigned", 1, 2, true),
+            "start_fenced must not replay an attempt that already emitted execution evidence"
+        );
+    }
+
+    #[test]
+    fn lease_fence_settles_a_pending_cancel_and_otherwise_recovers() {
+        use super::{FenceSettlement, lease_fence_settlement};
         assert_eq!(
-            process_loss_action("linux", false),
-            ProcessLossAction::RequeueSafeLinuxTask
+            lease_fence_settlement("running", true),
+            FenceSettlement::SettleCancel
         );
         assert_eq!(
-            process_loss_action("linux", true),
-            ProcessLossAction::RequireReconciliation
+            lease_fence_settlement("recovering", true),
+            FenceSettlement::SettleCancel
         );
         assert_eq!(
-            process_loss_action("windows", false),
-            ProcessLossAction::RequireReconciliation
+            lease_fence_settlement("verifying", true),
+            FenceSettlement::SettleCancel
+        );
+        assert_eq!(
+            lease_fence_settlement("running", false),
+            FenceSettlement::Recover
+        );
+        assert_eq!(
+            lease_fence_settlement("recovering", false),
+            FenceSettlement::RecordOnly
+        );
+        assert_eq!(
+            lease_fence_settlement("succeeded", true),
+            FenceSettlement::RecordOnly
+        );
+    }
+
+    #[test]
+    fn confirmed_replay_requires_an_explicit_capability_mark() {
+        assert!(matches!(
+            confirmed_replay_outcome(false, true, 1, 3),
+            Err(MasterError::ReconciliationRequired)
+        ));
+        assert!(matches!(
+            confirmed_replay_outcome(true, false, 1, 3),
+            Err(MasterError::ReplayNotProven)
+        ));
+        assert_eq!(
+            confirmed_replay_outcome(true, true, 1, 3).unwrap(),
+            RecoveryOutcome::Requeued
+        );
+        assert_eq!(
+            confirmed_replay_outcome(true, false, 3, 3).unwrap(),
+            RecoveryOutcome::Failed
+        );
+    }
+
+    #[test]
+    fn stale_renewal_notifies_revocation_without_dropping_other_errors() {
+        let task_id = Uuid::new_v4();
+        let attempt_id = Uuid::new_v4();
+        let expires = Utc::now();
+        let renewed = renewal_control(task_id, attempt_id, 8, Ok(expires)).unwrap();
+        match renewed {
+            yq_distributed::MasterMessage::LeaseRenewed {
+                lease_epoch,
+                lease_expires_at,
+                ..
+            } => {
+                assert_eq!(lease_epoch, 8);
+                assert_eq!(lease_expires_at, expires);
+            }
+            _ => panic!("expected LeaseRenewed"),
+        }
+        let revoked =
+            renewal_control(task_id, attempt_id, 8, Err(&MasterError::StaleLease)).unwrap();
+        match revoked {
+            yq_distributed::MasterMessage::RevokeLease { lease_epoch, .. } => {
+                assert_eq!(lease_epoch, 8);
+            }
+            _ => panic!("expected RevokeLease"),
+        }
+        assert!(
+            renewal_control(
+                task_id,
+                attempt_id,
+                8,
+                Err(&MasterError::InvalidLeaseDuration)
+            )
+            .is_none()
         );
     }
 

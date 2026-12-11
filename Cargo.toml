@@ -20,6 +20,7 @@ members = [
     "crates/yq-core",
     "crates/yq-tui",
     "crates/yq-distributed",
+    "crates/yq-redact",
     "crates/yq-master",
     "crates/yq-worker",
     "crates/yq-hub",
@@ -68,9 +69,8 @@ url        = "2.5"
 thiserror = "2"
 anyhow    = "1"
 
-# CLI / HTTP
+# CLI
 clap = { version = "4", features = ["derive", "env"] }
-axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 
 # 日志
 tracing            = "0.1"
@@ -94,8 +94,8 @@ yq-qq     = { path = "crates/yq-qq" }
 yq-qqofficial = { path = "crates/yq-qqofficial" }
 yq-heartbeat = { path = "crates/yq-heartbeat" }
 yq-distributed = { path = "crates/yq-distributed" }
+yq-redact      = { path = "crates/yq-redact" }
 yq-master = { path = "crates/yq-master" }
-yq-worker = { path = "crates/yq-worker" }
 yq-hub    = { path = "crates/yq-hub" }
 
 # ── 发布 / 性能 ──

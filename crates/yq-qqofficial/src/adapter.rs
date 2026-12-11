@@ -144,7 +144,8 @@ impl OfficialMessage {
     pub fn session_key(&self) -> String {
         match self.scene {
             Scene::Group => format!("qqgroup:{}", self.group_openid.clone().unwrap_or_default()),
-            Scene::C2c | Scene::Guild => format!("qqc2c:{}", self.user_openid),
+            Scene::C2c => format!("qqc2c:{}", self.user_openid),
+            Scene::Guild => format!("qqguild:{}", self.user_openid),
         }
     }
 
@@ -328,6 +329,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(c2c.session_key(), "qqc2c:U9");
+        let mut guild = c2c.clone();
+        guild.scene = Scene::Guild;
+        assert_eq!(guild.session_key(), "qqguild:U9");
     }
 
     #[test]

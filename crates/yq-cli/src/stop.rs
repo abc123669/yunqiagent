@@ -66,10 +66,12 @@ impl StopSignal {
     ///
     /// 若已中断则立即返回。
     pub async fn wait(&self) {
-        if self.is_stopped() {
-            return;
+        let notified = self.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if !self.is_stopped() {
+            notified.await;
         }
-        self.notify.notified().await;
     }
 }
 

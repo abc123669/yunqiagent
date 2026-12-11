@@ -9,6 +9,7 @@
 //!
 //! 阶段一提供：写入、按 kind/scope 过滤查询。检索（RRF 融合）见 `search` 模块。
 
+pub mod embedding;
 pub mod search;
 
 use chrono::{DateTime, Utc};
@@ -63,7 +64,7 @@ impl std::fmt::Display for MemoryKind {
 }
 
 /// 一条记忆记录（不含 embedding —— 阶段一不写向量）。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
 pub struct Memory {
     pub id: i64,
     pub kind: String,
@@ -72,6 +73,36 @@ pub struct Memory {
     pub importance: f32,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct MemoryRevision {
+    pub revision_id: i64,
+    pub content: String,
+    pub source: Option<String>,
+    pub verification: Option<String>,
+    pub superseded_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelEdit {
+    Updated,
+    PendingReview,
+    Stale,
+}
+
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct MemoryProposal {
+    pub proposal_id: i64,
+    pub memory_id: i64,
+    pub proposed_content: String,
+    pub proposed_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProposalResolution {
+    Accept,
+    Reject,
 }
 
 /// 记忆仓储统一错误。
@@ -88,12 +119,22 @@ pub enum MemoryError {
 #[derive(Clone)]
 pub struct Memories {
     pool: PgPool,
+    scope: Option<String>,
 }
 
 impl Memories {
     /// 使用给定连接池创建仓储。
     pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+        Self { pool, scope: None }
+    }
+
+    /// Bind all runtime operations to one trusted conversation identifier.
+    /// The unscoped constructor is reserved for local operator entry points.
+    pub fn for_conversation(&self, session_key: &str) -> Self {
+        Self {
+            pool: self.pool.clone(),
+            scope: Some(format!("conversation:{session_key}")),
+        }
     }
 
     /// 引用底层连接池。
@@ -111,9 +152,22 @@ impl Memories {
         if query.trim().is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
-        search::Searcher::new(self.pool.clone())
-            .search(query, None, limit)
-            .await
+        let mut searcher = search::Searcher::new(self.pool.clone()).with_scope(self.scope.clone());
+        let mut vector = None;
+        if let Some(provider) = embedding::EmbeddingClient::configured(self.scope.as_deref()) {
+            let input = [query.chars().take(1000).collect()];
+            match provider
+                .encode(&input, std::time::Duration::from_millis(650))
+                .await
+            {
+                Ok(mut vectors) => {
+                    searcher = searcher.with_embedding_model(provider.model_key().to_string());
+                    vector = vectors.pop();
+                }
+                Err(error) => tracing::debug!(%error, "using lexical memory retrieval"),
+            }
+        }
+        searcher.search(query, vector.as_deref(), limit).await
     }
 
     /// 写入一条记忆。
@@ -127,11 +181,11 @@ impl Memories {
         importance: f32,
     ) -> Result<i64, MemoryError> {
         let row: (i64,) = sqlx::query_as(
-            "INSERT INTO memories (kind, scope, content, importance) \
-             VALUES ($1, $2, $3, $4) RETURNING id",
+            "INSERT INTO memories (kind, scope, content, importance, meta) \
+             VALUES ($1, $2, $3, $4, jsonb_build_object('source','operator','verification','confirmed')) RETURNING id",
         )
         .bind(kind.as_str())
-        .bind(scope)
+        .bind(self.scope.as_deref().or(scope))
         .bind(content)
         .bind(importance)
         .fetch_one(&self.pool)
@@ -141,112 +195,256 @@ impl Memories {
         Ok(row.0)
     }
 
-    /// 按 id 更新记忆正文（供 `memory` 工具做 replace）。
-    ///
-    /// 返回受影响行数：0 表示 id 不存在。
-    pub async fn update_content(&self, id: i64, content: &str) -> Result<u64, MemoryError> {
-        let res = sqlx::query("UPDATE memories SET content = $1, updated_at = now() WHERE id = $2")
+    /// Deduplicate within a kind and scope, including concurrent tool calls.
+    pub async fn remember(
+        &self,
+        kind: MemoryKind,
+        content: &str,
+        importance: f32,
+    ) -> Result<(i64, bool), MemoryError> {
+        let mut tx = self.pool.begin().await?;
+        let scope = self.scope.as_deref().unwrap_or_default();
+        let lock_key = format!(
+            "yunqi-memory:{}:{scope}:{}:{content}",
+            scope.len(),
+            kind.as_str()
+        );
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(lock_key)
+            .execute(&mut *tx)
+            .await?;
+        let existing = sqlx::query_scalar(
+            "SELECT id FROM memories WHERE scope IS NOT DISTINCT FROM $1 AND kind = $2 \
+             AND content = $3 AND (expires_at IS NULL OR expires_at > now()) ORDER BY id LIMIT 1",
+        )
+        .bind(self.scope.as_deref())
+        .bind(kind.as_str())
+        .bind(content)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let result = if let Some(id) = existing {
+            (id, false)
+        } else {
+            let id = sqlx::query_scalar(
+                "INSERT INTO memories (scope, kind, content, importance, meta) \
+                 VALUES ($1, $2, $3, $4, jsonb_build_object('source', 'agent_tool', 'verification', 'unverified')) \
+                 RETURNING id",
+            )
+            .bind(self.scope.as_deref())
+            .bind(kind.as_str())
             .bind(content)
-            .bind(id)
-            .execute(&self.pool)
+            .bind(importance)
+            .fetch_one(&mut *tx)
             .await?;
-
-        tracing::debug!("更新记忆 id={} 影响 {} 行", id, res.rows_affected());
-        Ok(res.rows_affected())
+            (id, true)
+        };
+        tx.commit().await?;
+        Ok(result)
     }
 
-    /// 按 id 删除记忆（供 `memory` 工具做 remove）。
-    pub async fn delete(&self, id: i64) -> Result<u64, MemoryError> {
-        let res = sqlx::query("DELETE FROM memories WHERE id = $1")
-            .bind(id)
-            .execute(&self.pool)
-            .await?;
-
-        tracing::debug!("删除记忆 id={} 影响 {} 行", id, res.rows_affected());
-        Ok(res.rows_affected())
+    pub async fn update_content(&self, target: &Memory, content: &str) -> Result<u64, MemoryError> {
+        Ok(u64::from(
+            self.edit_as_model(target, content).await? == ModelEdit::Updated,
+        ))
     }
 
-    /// 按 kind 过滤列出记忆（按更新时间倒序）。
+    pub async fn edit_as_model(
+        &self,
+        target: &Memory,
+        content: &str,
+    ) -> Result<ModelEdit, MemoryError> {
+        let mut tx = self.pool.begin().await?;
+        let verification = sqlx::query_scalar::<_, bool>(
+            "SELECT COALESCE(meta->>'verification' = 'unverified', false) FROM memories
+             WHERE id=$1 AND created_at=$2 AND content=$3 AND COALESCE(updated_at, created_at)=$4
+               AND ($5::text IS NULL OR scope=$5) AND (expires_at IS NULL OR expires_at>now()) FOR UPDATE",
+        ).bind(target.id).bind(target.created_at).bind(&target.content).bind(target.updated_at)
+            .bind(&self.scope).fetch_optional(&mut *tx).await?;
+        let result = match verification {
+            None => ModelEdit::Stale,
+            Some(true) => {
+                sqlx::query(
+                    "UPDATE memories SET content=$1, embedding=NULL, updated_at=now()
+                     WHERE id=$2 AND created_at=$3",
+                )
+                .bind(content)
+                .bind(target.id)
+                .bind(target.created_at)
+                .execute(&mut *tx)
+                .await?;
+                ModelEdit::Updated
+            }
+            Some(false) if target.content == content => ModelEdit::Updated,
+            Some(false) => {
+                sqlx::query(
+                    "INSERT INTO memory_change_proposals
+                     (memory_id,memory_created_at,base_updated_at,proposed_content,content_digest)
+                     VALUES ($1,$2,$3,$4,sha256(convert_to($4,'UTF8'))) ON CONFLICT DO NOTHING",
+                )
+                .bind(target.id)
+                .bind(target.created_at)
+                .bind(target.updated_at)
+                .bind(content)
+                .execute(&mut *tx)
+                .await?;
+                ModelEdit::PendingReview
+            }
+        };
+        tx.commit().await?;
+        Ok(result)
+    }
+
+    /// Use only for a correction explicitly authorized by the operator.
+    pub async fn correct(
+        &self,
+        id: i64,
+        expected: &str,
+        content: &str,
+    ) -> Result<bool, MemoryError> {
+        let changed = sqlx::query(
+            "UPDATE memories SET content=$3, embedding=NULL, updated_at=now(),
+                 meta=COALESCE(meta,'{}'::jsonb)||jsonb_build_object('source','operator','verification','confirmed')
+             WHERE id=$1 AND content=$2 AND ($4::text IS NULL OR scope=$4)
+               AND (expires_at IS NULL OR expires_at>now())",
+        ).bind(id).bind(expected).bind(content).bind(&self.scope).execute(&self.pool).await?;
+        Ok(changed.rows_affected() == 1)
+    }
+
+    pub async fn history(&self, id: i64) -> Result<Vec<MemoryRevision>, MemoryError> {
+        Ok(sqlx::query_as(
+            "SELECT r.revision_id,r.content,r.meta->>'source' AS source,r.meta->>'verification' AS verification,r.superseded_at
+             FROM memory_revisions r JOIN memories m ON (m.id,m.created_at)=(r.memory_id,r.memory_created_at)
+             WHERE m.id=$1 AND ($2::text IS NULL OR m.scope=$2)
+               AND (m.expires_at IS NULL OR m.expires_at>now())
+             ORDER BY r.revision_id DESC LIMIT 12",
+        ).bind(id).bind(&self.scope).fetch_all(&self.pool).await?)
+    }
+
+    /// Resolves an operator-reviewed proposal. An acceptance is conditional on
+    /// the reviewed base revision and the same repository scope.
+    pub async fn resolve_proposal(
+        &self,
+        proposal: i64,
+        resolution: ProposalResolution,
+    ) -> Result<bool, MemoryError> {
+        let mut tx = self.pool.begin().await?;
+        let candidate = sqlx::query_as::<_, (i64, DateTime<Utc>, DateTime<Utc>, String)>(
+            "SELECT m.id,m.created_at,p.base_updated_at,p.proposed_content
+             FROM memory_change_proposals p JOIN memories m
+                 ON (m.id,m.created_at)=(p.memory_id,p.memory_created_at)
+             WHERE p.proposal_id=$1 AND p.resolution IS NULL AND ($2::text IS NULL OR m.scope=$2)
+               AND (m.expires_at IS NULL OR m.expires_at>now())
+               AND (NOT $3 OR COALESCE(m.updated_at,m.created_at)=p.base_updated_at)
+             FOR UPDATE OF m",
+        )
+        .bind(proposal)
+        .bind(&self.scope)
+        .bind(resolution == ProposalResolution::Accept)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((id, created_at, base, content)) = candidate else {
+            return Ok(false);
+        };
+        let changed = sqlx::query(
+            "UPDATE memory_change_proposals SET resolution=$2,resolved_at=now()
+             WHERE proposal_id=$1 AND resolution IS NULL",
+        )
+        .bind(proposal)
+        .bind(match resolution {
+            ProposalResolution::Accept => "accepted",
+            ProposalResolution::Reject => "rejected",
+        })
+        .execute(&mut *tx)
+        .await?;
+        if changed.rows_affected() != 1 {
+            return Ok(false);
+        }
+        if resolution == ProposalResolution::Accept {
+            let edit = sqlx::query(
+                "UPDATE memories SET content=$3,embedding=NULL,updated_at=now(),
+                     meta=COALESCE(meta,'{}'::jsonb)||jsonb_build_object('source','operator','verification','confirmed')
+                 WHERE id=$1 AND created_at=$2 AND COALESCE(updated_at,created_at)=$4",
+            ).bind(id).bind(created_at).bind(content).bind(base).execute(&mut *tx).await?;
+            if edit.rows_affected() != 1 {
+                return Ok(false);
+            }
+        }
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    pub async fn pending_proposals(&self) -> Result<Vec<MemoryProposal>, MemoryError> {
+        Ok(sqlx::query_as(
+            "SELECT p.proposal_id,p.memory_id,p.proposed_content,p.proposed_at
+             FROM memory_change_proposals p JOIN memories m ON (m.id,m.created_at)=(p.memory_id,p.memory_created_at)
+             WHERE p.resolution IS NULL AND COALESCE(m.updated_at,m.created_at)=p.base_updated_at
+               AND ($1::text IS NULL OR m.scope=$1) AND (m.expires_at IS NULL OR m.expires_at>now())
+             ORDER BY p.proposal_id DESC LIMIT 50",
+        ).bind(&self.scope).fetch_all(&self.pool).await?)
+    }
+
+    pub async fn delete(&self, target: &Memory) -> Result<u64, MemoryError> {
+        let result = sqlx::query(
+            "DELETE FROM memories WHERE id = $1 AND created_at = $2 AND content = $3 AND COALESCE(updated_at, created_at) = $4 \
+             AND ($5::text IS NULL OR scope = $5) AND (expires_at IS NULL OR expires_at > now()) AND meta->>'verification'='unverified'",
+        )
+        .bind(target.id)
+        .bind(target.created_at)
+        .bind(&target.content)
+        .bind(target.updated_at)
+        .bind(self.scope.as_deref())
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected())
+    }
+
     pub async fn list_by_kind(
         &self,
         kind: MemoryKind,
         limit: i64,
     ) -> Result<Vec<Memory>, MemoryError> {
-        let rows = sqlx::query_as::<
-            _,
-            (
-                i64,
-                String,
-                Option<String>,
-                String,
-                f32,
-                DateTime<Utc>,
-                DateTime<Utc>,
-            ),
-        >(
-            "SELECT id, kind, scope, content, importance, created_at, updated_at \
-             FROM memories WHERE kind = $1 ORDER BY updated_at DESC LIMIT $2",
-        )
-        .bind(kind.as_str())
-        .bind(limit)
-        .fetch_all(&self.pool)
-        .await?;
-
-        Ok(rows
-            .into_iter()
-            .map(|r| Memory {
-                id: r.0,
-                kind: r.1,
-                scope: r.2,
-                content: r.3,
-                importance: r.4,
-                created_at: r.5,
-                updated_at: r.6,
-            })
-            .collect())
+        self.select(Some(kind), None, limit).await
     }
 
-    /// 列出全部记忆（按更新时间倒序）。
     pub async fn list_all(&self, limit: i64) -> Result<Vec<Memory>, MemoryError> {
-        let rows = sqlx::query_as::<
-            _,
-            (
-                i64,
-                String,
-                Option<String>,
-                String,
-                f32,
-                DateTime<Utc>,
-                DateTime<Utc>,
-            ),
-        >(
-            "SELECT id, kind, scope, content, importance, created_at, updated_at \
-             FROM memories ORDER BY updated_at DESC LIMIT $1",
-        )
-        .bind(limit)
-        .fetch_all(&self.pool)
-        .await?;
-
-        Ok(rows
-            .into_iter()
-            .map(|r| Memory {
-                id: r.0,
-                kind: r.1,
-                scope: r.2,
-                content: r.3,
-                importance: r.4,
-                created_at: r.5,
-                updated_at: r.6,
-            })
-            .collect())
+        self.select(None, None, limit).await
     }
 
-    /// 统计记忆总条数（REPL 中展示用）。
+    /// Two matches suffice to distinguish an ambiguous edit from a unique one.
+    pub async fn find_matches(&self, needle: &str) -> Result<Vec<Memory>, MemoryError> {
+        self.select(None, Some(needle), 2).await
+    }
+
+    async fn select(
+        &self,
+        kind: Option<MemoryKind>,
+        needle: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<Memory>, MemoryError> {
+        Ok(sqlx::query_as(
+            "SELECT id, kind, scope, content, COALESCE(importance, 0.5) AS importance, created_at, \
+                    COALESCE(updated_at, created_at) AS updated_at \
+             FROM memories WHERE ($1::text IS NULL OR scope = $1) \
+               AND ($2::text IS NULL OR kind = $2) AND ($3::text IS NULL OR strpos(content, $3) > 0) \
+               AND (expires_at IS NULL OR expires_at > now()) ORDER BY updated_at DESC, id DESC LIMIT $4",
+        )
+        .bind(self.scope.as_deref())
+        .bind(kind.map(MemoryKind::as_str))
+        .bind(needle)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
     pub async fn count(&self) -> Result<i64, MemoryError> {
-        let row: (i64,) = sqlx::query_as("SELECT count(*) FROM memories")
-            .fetch_one(&self.pool)
-            .await?;
-        Ok(row.0)
+        let count = sqlx::query_scalar(
+            "SELECT count(*) FROM memories WHERE ($1::text IS NULL OR scope = $1) \
+             AND (expires_at IS NULL OR expires_at > now())",
+        )
+        .bind(self.scope.as_deref())
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(count)
     }
 
     /// 解析用户输入的 kind 字符串。

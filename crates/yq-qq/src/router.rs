@@ -66,7 +66,11 @@ impl Router {
     /// 由已通过触发判定的事件构造 `IncomingMessage`。
     pub fn build(event: &Event, kind: MessageKind) -> Option<IncomingMessage> {
         let self_id = event.self_id?;
-        let user_id = event.user_id?;
+        let user_id = event.user_id.filter(|id| *id > 0)?;
+        let group_id = match kind {
+            MessageKind::Group => Some(event.group_id.filter(|id| *id > 0)?),
+            MessageKind::Private => None,
+        };
         let raw = event.raw_message.as_deref().unwrap_or("");
 
         let text = match kind {
@@ -76,7 +80,7 @@ impl Router {
 
         Some(IncomingMessage {
             kind,
-            group_id: event.group_id,
+            group_id,
             user_id,
             self_id,
             text,

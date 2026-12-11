@@ -29,7 +29,7 @@ use serde_json::Value;
 
 use crate::message::Message;
 use crate::tools::{Tool, ToolDefinition, ToolError};
-use yq_memory::Memories;
+use yq_memory::{Memories, ModelEdit};
 
 /// 单条记忆的字符上限。
 ///
@@ -41,7 +41,7 @@ pub const MAX_ENTRY_CHARS: usize = 2000;
 ///
 /// 注意：`input_schema` 是 `&'static str` 字面量 —— 进固定区的内容
 /// **绝不**经 `serde_json::Value` 序列化（保字节稳定）。
-pub const MEMORY_SCHEMA: &str = r#"{"type":"object","properties":{"action":{"type":"string","enum":["add","replace","remove","list"],"description":"add=新增一条记忆；replace=改已有；remove=删；list=列出当前记忆"},"kind":{"type":"string","enum":["user","env","skill","session_summary"],"description":"记忆类别：user=用户身份偏好；env=环境与项目事实；skill=可复用流程；session_summary=会话归档"},"content":{"type":"string","description":"记忆正文（add/replace 必填）。写成陈述性事实，不要写成给自己的指令"},"old_text":{"type":"string","description":"replace/remove 用它定位目标：一段能唯一识别该条记忆的短文本"},"importance":{"type":"number","description":"重要度 0~1（可选，默认 0.5）。越高越优先注入后续对话"}},"required":["action"]}"#;
+pub const MEMORY_SCHEMA: &str = r#"{"type":"object","properties":{"action":{"type":"string","enum":["add","replace","remove","list","search","history"],"description":"add=新增一条记忆；replace=改已有；remove=删；list=预览；search=按 query 检索"},"kind":{"type":"string","enum":["user","env","skill","session_summary"],"description":"记忆类别：user=用户身份偏好；env=环境与项目事实；skill=可复用流程；session_summary=会话归档"},"content":{"type":"string","description":"记忆正文（add/replace 必填）。写成陈述性事实，不要写成给自己的指令"},"id":{"type":"integer","description":"history 的记忆 ID"},"query":{"type":"string","description":"search 的检索词"},"old_text":{"type":"string","description":"replace/remove 用它定位目标：一段能唯一识别该条记忆的短文本"},"importance":{"type":"number","description":"重要度 0~1（可选，默认 0.5）。越高越优先注入后续对话"}},"required":["action"]}"#;
 
 /// 记忆工具。
 pub struct MemoryTool {
@@ -79,8 +79,33 @@ impl Tool for MemoryTool {
             "replace" => self.replace(&args).await,
             "remove" => self.remove(&args).await,
             "list" => self.list().await,
+            "search" => self.search(&args).await,
+            "history" => {
+                let id = args
+                    .get("id")
+                    .and_then(Value::as_i64)
+                    .ok_or(ToolError::MissingArgument("id"))?;
+                let items = self
+                    .memories
+                    .history(id)
+                    .await
+                    .map_err(|e| ToolError::Other(format!("读取修订失败: {e}")))?;
+                let items = items
+                    .into_iter()
+                    .map(|revision| {
+                        (
+                            format!("历史修订 {}，已失效", revision.revision_id),
+                            revision.content,
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                if items.is_empty() {
+                    return Ok("当前作用域内没有可读取的历史修订。".into());
+                }
+                Ok(build_memory_block(&items, INJECTION_CHAR_BUDGET).0)
+            }
             other => Err(ToolError::InvalidArguments(format!(
-                "未知 action `{}`（应为 add / replace / remove / list）",
+                "未知 action `{}`（应为 add / replace / remove / list / search / history）",
                 other
             ))),
         }
@@ -122,34 +147,39 @@ impl MemoryTool {
             .unwrap_or(0.5)
             .clamp(0.0, 1.0) as f32;
 
-        let trimmed = content.trim();
-
-        // ── 去重：已有完全相同的记忆就不再写 ──
-        //
-        // 实测模型会重复调用（同一轮或相邻轮），导致库里出现内容一致的重复条目，
-        // 白白占用注入预算。这里先查一遍，命中则直接返回既有 id。
-        if let Ok(existing) = self.memories.list_all(500).await {
-            if let Some(hit) = existing.iter().find(|m| m.content.trim() == trimmed) {
-                return Ok(format!(
-                    "这条记忆已存在（id={}），未重复写入。\n{}",
-                    hit.id,
-                    self.status_line().await
-                ));
-            }
-        }
-
-        let id = self
+        let (id, created) = self
             .memories
-            .insert(kind_enum, None, trimmed, importance)
+            .remember(kind_enum, content.trim(), importance)
             .await
-            .map_err(|e| ToolError::Other(format!("写入记忆失败: {}", e)))?;
+            .map_err(|e| ToolError::Other(format!("写入记忆失败: {e}")))?;
 
-        Ok(format!(
-            "已记住（id={} kind={}）。\n{}",
-            id,
-            kind_enum.as_str(),
-            self.status_line().await
-        ))
+        Ok(if created {
+            format!("已保存待核实记忆（id={id} kind={kind_enum}）。")
+        } else {
+            format!("这条记忆已存在（id={id}）。")
+        })
+    }
+
+    async fn search(&self, args: &Value) -> Result<String, ToolError> {
+        let query = required_str(args, "query")?;
+        if query.trim().is_empty() || query.chars().count() > 500 {
+            return Err(ToolError::InvalidArguments(
+                "query 长度必须为 1 至 500 字符".to_string(),
+            ));
+        }
+        let hits = self
+            .memories
+            .retrieve(&query, 8)
+            .await
+            .map_err(|e| ToolError::Other(format!("检索记忆失败: {e}")))?;
+        if hits.is_empty() {
+            return Ok("没有找到相关记忆。".to_string());
+        }
+        let items = hits
+            .into_iter()
+            .map(|hit| (hit.prompt_kind(), hit.content))
+            .collect::<Vec<_>>();
+        Ok(build_memory_block(&items, INJECTION_CHAR_BUDGET).0)
     }
 
     /// 替换一条已有记忆（用短唯一子串定位）。
@@ -157,6 +187,9 @@ impl MemoryTool {
         let old_text = required_str(args, "old_text")?;
         let content = required_str(args, "content")?;
 
+        if content.trim().is_empty() {
+            return Err(ToolError::InvalidArguments("新内容不能为空".to_string()));
+        }
         let n = content.chars().count();
         if n > MAX_ENTRY_CHARS {
             return Err(ToolError::InvalidArguments(format!(
@@ -174,23 +207,20 @@ impl MemoryTool {
         let target = self.find_by_substring(&old_text).await?;
         let id = target.id;
 
-        let n = self
+        match self
             .memories
-            .update_content(id, content.trim())
+            .edit_as_model(&target, content.trim())
             .await
-            .map_err(|e| ToolError::Other(format!("更新失败: {}", e)))?;
-        if n == 0 {
-            return Err(ToolError::Other(format!(
-                "id={} 不存在（可能已被删除）",
-                id
-            )));
+            .map_err(|e| ToolError::Other(format!("更新失败: {e}")))?
+        {
+            ModelEdit::Updated => Ok(format!("已更新 id={id} 的待核实记忆。")),
+            ModelEdit::PendingReview => Ok(format!(
+                "已为 id={id} 保存待确认的冲突提议。当前事实仍然有效。"
+            )),
+            ModelEdit::Stale => Err(ToolError::Other(format!(
+                "id={id} 已发生变更，请重新查询。"
+            ))),
         }
-
-        Ok(format!(
-            "已更新 id={} 的记忆。\n{}",
-            id,
-            self.status_line().await
-        ))
     }
 
     /// 删除一条记忆（用短唯一子串定位）。
@@ -201,21 +231,17 @@ impl MemoryTool {
 
         let n = self
             .memories
-            .delete(id)
+            .delete(&target)
             .await
             .map_err(|e| ToolError::Other(format!("删除失败: {}", e)))?;
         if n == 0 {
             return Err(ToolError::Other(format!(
-                "id={} 不存在（可能已被删除）",
+                "id={} 不再匹配或需要用户确认后才能删除",
                 id
             )));
         }
 
-        Ok(format!(
-            "已删除 id={} 的记忆。\n{}",
-            id,
-            self.status_line().await
-        ))
+        Ok(format!("已删除 id={id} 的记忆。"))
     }
 
     /// 列出当前记忆（精简预览）。
@@ -246,7 +272,6 @@ impl MemoryTool {
                 }
             ));
         }
-        out.push_str(&self.status_line().await);
         Ok(out)
     }
 
@@ -259,43 +284,20 @@ impl MemoryTool {
             return Err(ToolError::InvalidArguments("old_text 不能为空".to_string()));
         }
 
-        let rows = self
+        let mut hits = self
             .memories
-            .list_all(200)
+            .find_matches(needle)
             .await
-            .map_err(|e| ToolError::Other(format!("查询失败: {}", e)))?;
-
-        let hits: Vec<&yq_memory::Memory> =
-            rows.iter().filter(|m| m.content.contains(needle)).collect();
+            .map_err(|e| ToolError::Other(format!("查询失败: {e}")))?;
 
         match hits.len() {
-            0 => Err(ToolError::Other(format!(
-                "没找到包含「{}」的记忆。用 action=list 看看现有记忆。",
-                needle
-            ))),
-            1 => Ok(hits[0].clone()),
-            n => {
-                let mut detail = String::new();
-                for m in hits.iter().take(5) {
-                    let preview: String = m.content.chars().take(40).collect();
-                    detail.push_str(&format!("  · id={} {}\n", m.id, preview));
-                }
-                Err(ToolError::Other(format!(
-                    "「{}」匹配到 {} 条，请给更精确的片段：\n{}",
-                    needle, n, detail
-                )))
-            }
-        }
-    }
-
-    /// 当前记忆状态（条数 + 总字符），让模型知道还剩多少预算。
-    async fn status_line(&self) -> String {
-        match self.memories.list_all(1000).await {
-            Ok(rows) => {
-                let total: usize = rows.iter().map(|m| m.content.chars().count()).sum();
-                format!("（当前 {} 条，共 {} 字符）", rows.len(), total)
-            }
-            Err(_) => String::new(),
+            0 => Err(ToolError::Other(
+                "没有匹配的记忆。可以用 action=search 检索。".to_string(),
+            )),
+            1 => Ok(hits.remove(0)),
+            _ => Err(ToolError::InvalidArguments(
+                "匹配到多条记忆，请提供更精确的片段。".to_string(),
+            )),
         }
     }
 }

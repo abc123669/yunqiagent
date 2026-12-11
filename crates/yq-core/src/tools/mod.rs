@@ -14,13 +14,43 @@ pub mod distributed_task;
 pub mod edit;
 pub mod memory;
 pub mod read;
+pub mod shell_guard;
 pub mod todo;
 pub mod write;
+
+use std::path::PathBuf;
 
 use async_trait::async_trait;
 use serde_json::Value;
 
 use crate::error::ToolError;
+
+pub use yq_distributed::{
+    ConfineError, WorkspaceBoundary, confine_path, pin_unattended_workdir, unattended_hub_source,
+    unattended_workspace,
+};
+
+/// 解析工具路径。没有边界时保持原行为（相对路径相对进程当前目录）。
+/// 有边界时相对路径相对工作区根，并且任何越界结果（含符号链接）都拒绝。
+pub(crate) fn resolve_tool_path(
+    boundary: Option<&WorkspaceBoundary>,
+    raw: &str,
+) -> Result<PathBuf, ToolError> {
+    if raw.contains('\0') {
+        return Err(ToolError::InvalidArguments("路径包含 NUL".into()));
+    }
+    let expanded = expand_tilde(raw);
+    let resolved = match boundary {
+        Some(boundary) => boundary
+            .confine(&expanded)
+            .map_err(|err| ToolError::PathOutOfBounds(err.to_string()))?,
+        None => expanded,
+    };
+    if resolved.to_str().is_none() {
+        return Err(ToolError::InvalidArguments("路径包含非 UTF-8 字符".into()));
+    }
+    Ok(resolved)
+}
 
 /// 展开路径开头的 `~` 为用户家目录。
 ///
@@ -44,7 +74,11 @@ pub fn expand_tilde(path: &str) -> std::path::PathBuf {
 
     let trimmed = path.trim();
     if trimmed == "~" || trimmed.starts_with("~/") {
-        if let Some(home) = std::env::var_os("HOME") {
+        let home = std::env::var_os("HOME").filter(|value| !value.is_empty());
+        #[cfg(windows)]
+        let home =
+            home.or_else(|| std::env::var_os("USERPROFILE").filter(|value| !value.is_empty()));
+        if let Some(home) = home {
             let rest = trimmed.trim_start_matches('~').trim_start_matches('/');
             let mut p = PathBuf::from(home);
             if !rest.is_empty() {
@@ -95,6 +129,8 @@ pub trait Tool: Send + Sync {
 /// 内部 `Vec` 的顺序即固定区中的定义顺序 —— **注册顺序写死，永不重排**。
 pub struct ToolRegistry {
     tools: Vec<Box<dyn Tool>>,
+    /// `None` 是交互操作员的默认：read/write/edit/bash 不收进某个目录。
+    boundary: Option<WorkspaceBoundary>,
 }
 
 impl ToolRegistry {
@@ -108,23 +144,31 @@ impl ToolRegistry {
     ///
     /// 顺序写死在函数体内，不接受任何参数调整。
     pub fn new_default() -> Self {
-        Self::new_default_with_delegator(None)
+        Self::new_default_with_delegator(None, None)
     }
 
     /// `new_default` 的实现体：五工具顺序写死，仅第 5 位 delegate 接受
     /// 可选委派器（None = 诚实占位态；Some = Unified Agent Hub 真提交态）。
-    fn new_default_with_delegator(delegator: Option<delegate::DelegateFn>) -> Self {
+    fn new_default_with_delegator(
+        delegator: Option<delegate::DelegateFn>,
+        boundary: Option<WorkspaceBoundary>,
+    ) -> Self {
         let tools: Vec<Box<dyn Tool>> = vec![
-            Box::new(read::ReadTool),
-            Box::new(write::WriteTool),
-            Box::new(edit::EditTool),
-            Box::new(bash::BashTool),
+            Box::new(read::ReadTool::with_boundary(boundary.clone())),
+            Box::new(write::WriteTool::with_boundary(boundary.clone())),
+            Box::new(edit::EditTool::with_boundary(boundary.clone())),
+            Box::new(bash::BashTool::with_boundary(boundary.clone())),
             match delegator {
                 Some(f) => Box::new(delegate::DelegateTool::with_delegator(f)),
                 None => Box::new(delegate::DelegateTool::new()),
             },
         ];
-        Self { tools }
+        Self { tools, boundary }
+    }
+
+    /// 当前注册表的工作区边界。默认交互注册表返回 `None`。
+    pub fn workspace_boundary(&self) -> Option<&WorkspaceBoundary> {
+        self.boundary.as_ref()
     }
 
     /// 注册全部工具（含 `memory` 与 `todo`）—— **顺序写死，永不重排**。
@@ -176,14 +220,38 @@ impl ToolRegistry {
         master: Option<yq_master::MasterStore>,
         delegator: Option<delegate::DelegateFn>,
     ) -> Self {
-        let mut reg = Self {
-            tools: Self::new_default_with_delegator(delegator).tools,
-        };
+        Self::with_memory_todo_master_and_boundary(memories, master, delegator, None)
+    }
+
+    /// 与 [`Self::with_memory_todo_and_master`] 同序，但 read/write/edit/bash
+    /// 收进 `boundary`。交互操作员入口不要走这里。
+    pub fn with_memory_todo_master_and_boundary(
+        memories: yq_memory::Memories,
+        master: Option<yq_master::MasterStore>,
+        delegator: Option<delegate::DelegateFn>,
+        boundary: Option<WorkspaceBoundary>,
+    ) -> Self {
+        let mut reg = Self::new_default_with_delegator(delegator, boundary);
         reg.tools.push(Box::new(memory::MemoryTool::new(memories)));
         reg.tools.push(Box::new(todo::TodoTool::new()));
         reg.tools
             .push(Box::new(distributed_task::DistributedTaskTool::new(master)));
         reg
+    }
+
+    pub fn retain(&mut self, allowed: &[&str]) {
+        self.tools
+            .retain(|tool| allowed.contains(&tool.definition().name));
+    }
+
+    /// Fixed prefix for remote chat that has no host execution authority.
+    pub fn render_for_remote_chat() -> String {
+        format!(
+            "[tool 0] name=memory\ndescription=检索和维护当前会话记忆。\ninput_schema={}\n\
+             [tool 1] name=todo\ndescription=维护当前会话的任务清单。\ninput_schema={}\n",
+            memory::MEMORY_SCHEMA,
+            todo::TODO_SCHEMA,
+        )
     }
 
     /// 工具定义列表，顺序即注册顺序。
@@ -262,14 +330,8 @@ impl ToolRegistry {
         // 只为取 definition()：回调本身在渲染路径绝不执行，桩实现安全。
         let stub: delegate::DelegateFn =
             std::sync::Arc::new(|_req| Box::pin(async { Ok(String::new()) }));
-        let base = Self {
-            tools: Self::new_default_with_delegator(if delegate_active {
-                Some(stub)
-            } else {
-                None
-            })
-            .tools,
-        };
+        let base =
+            Self::new_default_with_delegator(if delegate_active { Some(stub) } else { None }, None);
         let mut out = base.render_for_prefix();
 
         // 索引 5 = memory（与 with_memory() 的追加顺序一致）
@@ -334,6 +396,7 @@ mod registry_tests {
             .collect();
         assert_eq!(diffs.len(), 1, "只允许 delegate 描述一行不同: {diffs:?}");
         assert!(ph_lines[diffs[0]].starts_with("description="));
+        assert!(ToolRegistry::new_default().workspace_boundary().is_none());
     }
 }
 
@@ -343,7 +406,11 @@ mod tilde_tests {
 
     /// 取当前 HOME（测试环境必有）。
     fn home() -> std::path::PathBuf {
-        std::path::PathBuf::from(std::env::var("HOME").expect("测试环境应有 HOME"))
+        std::path::PathBuf::from(
+            std::env::var("HOME")
+                .or_else(|_| std::env::var("USERPROFILE"))
+                .expect("测试环境应有用户目录"),
+        )
     }
 
     #[test]
@@ -409,5 +476,299 @@ mod tilde_tests {
     #[test]
     fn trims_surrounding_whitespace() {
         assert_eq!(expand_tilde("  ~/x.txt  "), home().join("x.txt"));
+    }
+}
+
+#[cfg(test)]
+mod boundary_tests {
+    use super::*;
+    use crate::error::ToolError;
+    use serde_json::json;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct Scratch(std::path::PathBuf);
+
+    impl Scratch {
+        fn new() -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "yq-tool-boundary-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn boundary(root: &std::path::Path) -> WorkspaceBoundary {
+        WorkspaceBoundary::open(root).unwrap()
+    }
+
+    #[test]
+    fn default_registry_has_no_boundary() {
+        assert!(ToolRegistry::new_default().workspace_boundary().is_none());
+    }
+
+    #[tokio::test]
+    async fn bounded_read_write_edit_reject_paths_outside_the_workspace() {
+        let scratch = Scratch::new();
+        let root = scratch.path().join("ws");
+        let outside = scratch.path().join("outside.txt");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(&outside, "secret").unwrap();
+        std::fs::write(root.join("note.txt"), "alpha").unwrap();
+        let bound = boundary(&root);
+
+        let read = read::ReadTool::with_boundary(Some(bound.clone()));
+        let denied = read
+            .execute(json!({"path": outside.to_str().unwrap()}))
+            .await
+            .unwrap_err();
+        assert!(matches!(denied, ToolError::PathOutOfBounds(_)));
+        let escaped = read
+            .execute(json!({"path": "../outside.txt"}))
+            .await
+            .unwrap_err();
+        assert!(matches!(escaped, ToolError::PathOutOfBounds(_)));
+        let inside = read.execute(json!({"path": "note.txt"})).await.unwrap();
+        assert!(inside.contains("alpha"));
+
+        let write = write::WriteTool::with_boundary(Some(bound.clone()));
+        let outside_write = scratch.path().join("nope.txt");
+        let denied = write
+            .execute(json!({
+                "path": outside_write.to_str().unwrap(),
+                "content": "no"
+            }))
+            .await
+            .unwrap_err();
+        assert!(matches!(denied, ToolError::PathOutOfBounds(_)));
+        assert!(!outside_write.exists());
+        write
+            .execute(json!({"path": "made.txt", "content": "yes"}))
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join("made.txt")).unwrap(),
+            "yes"
+        );
+
+        let edit = edit::EditTool::with_boundary(Some(bound));
+        let denied = edit
+            .execute(json!({
+                "path": outside.to_str().unwrap(),
+                "old_string": "secret",
+                "new_string": "changed"
+            }))
+            .await
+            .unwrap_err();
+        assert!(matches!(denied, ToolError::PathOutOfBounds(_)));
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "secret");
+        edit.execute(json!({
+            "path": "note.txt",
+            "old_string": "alpha",
+            "new_string": "beta"
+        }))
+        .await
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join("note.txt")).unwrap(),
+            "beta"
+        );
+
+        // 默认工具没有边界，绝对路径仍可写到工作区外面。
+        let free = scratch.path().join("free.txt");
+        write::WriteTool::default()
+            .execute(json!({
+                "path": free.to_str().unwrap(),
+                "content": "open"
+            }))
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&free).unwrap(), "open");
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn bounded_bash_rejects_literal_paths_outside_the_workspace() {
+        let scratch = Scratch::new();
+        let root = scratch.path().join("ws");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(scratch.path().join("outside.txt"), "secret").unwrap();
+        let bound = boundary(&root);
+        let tool = bash::BashTool::with_boundary(Some(bound));
+
+        // 绝对路径、`..` 逃逸、重定向到外面、`cd` 无参数：一律在执行前拒绝。
+        for command in [
+            "cat /etc/passwd",
+            "cat ../outside.txt",
+            "echo x > ../outside.txt",
+            "cd",
+            // `sh -c` 的脚本参数也是命令文本，不能靠一层引号绕过去。
+            "bash -c 'cat /etc/passwd'",
+            "FOO=1 bash -c 'cat ../outside.txt'",
+            // 从 stdin 喂给解释器的静态文本同样是命令文本。
+            "bash <<< 'cat /etc/passwd'",
+            "echo 'cat ../outside.txt' | bash",
+            // 透明包装命令不改变真正执行的是谁。
+            "env bash -c 'cat /etc/passwd'",
+            "nohup bash -c 'cat ../outside.txt'",
+            // 非 shell 解释器的内联代码同样是静态可见的命令文本。
+            r#"python3 -c 'open("/etc/passwd").read()'"#,
+            r#"python3 -c 'open("../outside.txt").read()'"#,
+            // 外壳命令（timeout / taskset / chrt）不改变里面那条真命令。
+            "timeout 5 bash -c 'cat /etc/passwd'",
+            "taskset -c 0 bash -c 'cat ../outside.txt'",
+            // 赋值给「会被执行的变量」的值也是命令文本。
+            "GIT_SSH_COMMAND='cat /etc/passwd' git fetch",
+            "GIT_PAGER='cat ../outside.txt' git log",
+            // `git -c` 里 git 会交给 shell 执行的配置项。
+            "git -c core.pager='cat /etc/passwd' log",
+            "git -c alias.p='!cat ../outside.txt' p",
+            // 参数里再起的命令（find -exec / xargs）不改变脚本参数的语义。
+            "find . -exec sh -c 'cat /etc/passwd' \\;",
+            "echo notes.txt | xargs sh -c 'cat ../outside.txt'",
+            // 选项取值就是命令（tar --to-command / git --upload-pack）。
+            "tar --to-command='cat /etc/passwd' -xf pack.tar",
+            "git clone --upload-pack='bash -c \"cat ../outside.txt\"' https://example.com/r.git",
+            // 位置参数就是命令（watch / strace / flock）。
+            "watch 'cat /etc/passwd'",
+            "strace sh -c 'cat ../outside.txt'",
+            "flock lock bash -c 'cat /etc/passwd'",
+            // `env -S` 拆出来的那串本身就是命令行。
+            "env -S 'bash -c \"cat /etc/passwd\"'",
+            "env --split-string='cat ../outside.txt'",
+            // git 子命令里再起的命令（bisect run / submodule foreach / difftool -x）。
+            "git bisect run sh -c 'cat /etc/passwd'",
+            "git submodule foreach 'cat ../outside.txt'",
+            "git difftool --extcmd='cat /etc/passwd' HEAD",
+            // 选项取值就是命令（tar / git / ssh）也不改变脚本参数的语义。
+            "tar --to-command='cat /etc/passwd' -xf pack.tar",
+            "git clone --upload-pack='bash -c \"cat ../outside.txt\"' https://example.com/r.git",
+            "ssh -o 'ProxyCommand=cat ../outside.txt' host",
+            "script -c 'cat /etc/passwd' out.log",
+        ] {
+            let denied = tool
+                .execute(json!({ "command": command }))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(denied, ToolError::PathOutOfBounds(_)),
+                "{command} 应被命令文本边界拒绝，实际 {denied:?}"
+            );
+        }
+        // 工作区内的相对路径照常执行。
+        let out = tool
+            .execute(json!({"command": "echo inside > note.txt && cat note.txt"}))
+            .await
+            .unwrap();
+        assert!(out.contains("inside"), "{out}");
+        // 交给 `-c` 的脚本只要还在工作区内，照常执行。
+        let out = tool
+            .execute(json!({"command": "bash -c 'echo nested > note2.txt'"}))
+            .await
+            .unwrap();
+        assert!(out.is_empty() || !out.contains("error"), "{out}");
+        assert_eq!(
+            std::fs::read_to_string(root.join("note2.txt")).unwrap(),
+            "nested\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("note.txt")).unwrap(),
+            "inside\n"
+        );
+        // 从 stdin 喂进去的脚本只要还在工作区内，照常执行。
+        let out = tool
+            .execute(json!({"command": "echo 'echo piped > piped.txt' | bash"}))
+            .await
+            .unwrap();
+        assert!(out.is_empty() || !out.contains("error"), "{out}");
+        assert_eq!(
+            std::fs::read_to_string(root.join("piped.txt")).unwrap(),
+            "piped\n"
+        );
+        // 内联代码只碰工作区内的相对路径时照常执行。
+        let out = tool
+            .execute(json!({
+                "command": r#"python3 -c 'open("inline.txt","w").write("py")'"#
+            }))
+            .await
+            .unwrap();
+        assert!(out.is_empty() || !out.contains("error"), "{out}");
+        assert_eq!(
+            std::fs::read_to_string(root.join("inline.txt")).unwrap(),
+            "py"
+        );
+        // 赋值给「会被执行的变量」但值只是普通命令：照常执行。
+        let out = tool
+            .execute(json!({"command": "GIT_PAGER=cat echo env-ok"}))
+            .await
+            .unwrap();
+        assert!(out.contains("env-ok"), "{out}");
+        // 参数里起的命令只碰工作区内的路径：照常执行。
+        let out = tool
+            .execute(json!({
+                "command": "find . -maxdepth 1 -name 'note.txt' -exec echo found {} \\;"
+            }))
+            .await
+            .unwrap();
+        assert!(out.contains("found"), "{out}");
+        // 位置参数就是命令、但只碰工作区内的路径：照常执行。
+        let out = tool
+            .execute(json!({"command": "flock lock sh -c 'echo flocked > flock.txt'"}))
+            .await
+            .unwrap();
+        assert!(out.is_empty() || !out.contains("error"), "{out}");
+        assert_eq!(
+            std::fs::read_to_string(root.join("flock.txt")).unwrap(),
+            "flocked\n"
+        );
+        // `env -S` 拆出来的命令只碰工作区内的路径：照常执行。
+        let out = tool
+            .execute(json!({"command": "env -S 'sh -c \"echo split > split.txt\"'"}))
+            .await
+            .unwrap();
+        assert!(out.is_empty() || !out.contains("error"), "{out}");
+        assert_eq!(
+            std::fs::read_to_string(root.join("split.txt")).unwrap(),
+            "split\n"
+        );
+        // 选项取值只碰工作区内的路径：照常执行。
+        let out = tool
+            .execute(json!({
+                "command": "flock lock -c 'echo flock-ok > flock.txt' && cat flock.txt"
+            }))
+            .await
+            .unwrap();
+        assert!(out.contains("flock-ok"), "{out}");
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn bounded_bash_cwd_is_the_workspace_root() {
+        let scratch = Scratch::new();
+        let root = scratch.path().join("ws");
+        std::fs::create_dir(&root).unwrap();
+        let bound = boundary(&root);
+        let out = bash::BashTool::with_boundary(Some(bound))
+            .execute(json!({"command": "pwd -P"}))
+            .await
+            .unwrap();
+        let canonical = std::fs::canonicalize(&root).unwrap();
+        assert!(
+            out.contains(&canonical.display().to_string()),
+            "bash cwd should be the workspace, got {out}"
+        );
     }
 }

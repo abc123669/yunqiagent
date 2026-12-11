@@ -190,16 +190,16 @@ impl WorkerConfig {
         Ok(home_dir()?.join(".yunqiagent").join("worker.toml"))
     }
 
-    pub fn load(path: &Path) -> Result<Self> {
+    pub fn load(path: &Path, local_only: bool) -> Result<Self> {
         let text = fs::read_to_string(path)
             .with_context(|| format!("failed to read Worker config {}", path.display()))?;
         let config: Self = toml::from_str(&text).context("Worker config.toml is invalid")?;
-        config.validate()?;
+        config.validate(local_only)?;
         Ok(config)
     }
 
     pub fn write_new(path: &Path, config: &Self) -> Result<()> {
-        config.validate()?;
+        config.validate(false)?;
         if path.exists() {
             bail!("Worker config already exists: {}", path.display());
         }
@@ -221,7 +221,7 @@ impl WorkerConfig {
         Ok(())
     }
 
-    pub fn validate(&self) -> Result<()> {
+    pub fn validate(&self, local_only: bool) -> Result<()> {
         if self.worker_id.is_nil() {
             bail!("worker_id must be assigned by the Master");
         }
@@ -234,7 +234,11 @@ impl WorkerConfig {
         if self.max_parallel == 0 || self.max_parallel > 32 {
             bail!("max_parallel must be between 1 and 32");
         }
-        validate_master_url(&self.master_url)?;
+        if local_only {
+            validate_master_endpoint(&self.master_url, true)?;
+        } else {
+            validate_master_url(&self.master_url)?;
+        }
         self.verification.validate()?;
         if !self.credential_file.is_file() {
             bail!(
@@ -278,6 +282,10 @@ impl WorkerConfig {
 }
 
 pub fn validate_master_url(url: &str) -> Result<()> {
+    validate_master_endpoint(url, false)
+}
+
+fn validate_master_endpoint(url: &str, local_only: bool) -> Result<()> {
     let parsed = url::Url::parse(url).context("master_url is not a valid URL")?;
     if parsed.scheme() != "ws" {
         bail!("Worker currently accepts ws:// only on encrypted Tailnet addresses");
@@ -290,7 +298,10 @@ pub fn validate_master_url(url: &str) -> Result<()> {
             bail!("master_url must use an explicit Tailscale IP, not a public DNS name")
         }
     };
-    if !yq_distributed::is_tailnet_ip(ip) {
+    if local_only && !ip.is_loopback() {
+        bail!("local-only Worker mode requires a loopback Master IP");
+    }
+    if !local_only && !yq_distributed::is_tailnet_ip(ip) {
         bail!("master_url host is outside the Tailscale address range");
     }
     if parsed.port().is_none() {
@@ -344,6 +355,8 @@ mod tests {
     fn rejects_loopback_and_public_master_urls() {
         assert!(validate_master_url("ws://100.64.1.2:7428").is_ok());
         assert!(validate_master_url("ws://127.0.0.1:7428").is_err());
+        assert!(validate_master_endpoint("ws://127.0.0.1:7428", true).is_ok());
+        assert!(validate_master_endpoint("ws://100.64.1.2:7428", true).is_err());
         assert!(validate_master_url("ws://example.com:7428").is_err());
         assert!(validate_master_url("wss://100.64.1.2:7428").is_err());
     }

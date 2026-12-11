@@ -3,11 +3,20 @@
 use async_trait::async_trait;
 use serde_json::Value;
 
-use super::{Tool, ToolDefinition};
+use super::{Tool, ToolDefinition, WorkspaceBoundary};
 use crate::error::ToolError;
 
-/// read 工具。
-pub struct ReadTool;
+/// read 工具。`boundary == None` 时不限制路径（交互操作员默认）。
+#[derive(Debug, Clone, Default)]
+pub struct ReadTool {
+    boundary: Option<WorkspaceBoundary>,
+}
+
+impl ReadTool {
+    pub fn with_boundary(boundary: Option<WorkspaceBoundary>) -> Self {
+        Self { boundary }
+    }
+}
 
 const MAX_READ_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_READ_OUTPUT_BYTES: usize = 128 * 1024;
@@ -31,8 +40,7 @@ impl Tool for ReadTool {
             .and_then(|v| v.as_str())
             .ok_or(ToolError::MissingArgument("path"))?;
 
-        // 展开开头的 `~`（模型很自然会写 ~/xxx，PathBuf 不认）
-        let path_buf = super::expand_tilde(raw_path);
+        let path_buf = super::resolve_tool_path(self.boundary.as_ref(), raw_path)?;
         let path = path_buf
             .to_str()
             .ok_or_else(|| ToolError::InvalidArguments("路径包含非 UTF-8 字符".to_string()))?;

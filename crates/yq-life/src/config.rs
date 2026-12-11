@@ -11,7 +11,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 /// 默认唤醒间隔（分钟）。
-pub const DEFAULT_INTERVAL_MIN: u64 = 90;
+pub const DEFAULT_INTERVAL_MIN: u64 = 360;
 
 /// 默认间隔抖动比例（±20%）。
 pub const DEFAULT_JITTER_RATIO: f64 = 0.20;
@@ -276,7 +276,7 @@ mod tests {
     fn defaults_are_conservative() {
         let cfg = LifeConfig::default();
         assert!(!cfg.enabled, "任务书禁止事项：不默认开启");
-        assert_eq!(cfg.interval_minutes, 90);
+        assert_eq!(cfg.interval_minutes, 360);
         assert_eq!(cfg.caps.shares, 1);
         assert_eq!(cfg.caps.wakes, DEFAULT_CAP_WAKES);
         assert_eq!(cfg.mode, "full");

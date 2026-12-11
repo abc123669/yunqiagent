@@ -23,7 +23,9 @@ use yq_core::message::Message;
 use yq_core::prompt::StaticPrefix;
 use yq_core::tools::ToolRegistry;
 use yq_llm::client::LlmClient;
-use yq_llm::{LlmConfig, ToolProtocol, ToolSpec, assemble::build_chat_request, build_tools_array};
+use yq_llm::{
+    LlmConfig, ToolProtocol, ToolSpec, assemble::build_chat_request_with_context, build_tools_array,
+};
 
 /// Agent 运行配置。
 #[derive(Debug, Clone)]
@@ -168,15 +170,6 @@ pub struct RawToolCall {
 const MAX_MALFORMED_ROUNDS: usize = 3;
 const MAX_PARALLEL_READS: usize = 4;
 
-/// 流式输出增量事件（区分思维链与可见正文，供 HTTP SSE 等调用方实时消费）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StreamDelta<'a> {
-    /// 思维链增量（`delta.reasoning_content`）
-    Reasoning(&'a str),
-    /// 可见正文增量（已过滤工具调用标记）
-    Content(&'a str),
-}
-
 /// 单轮进度（用于实时汇报）。
 #[derive(Debug, Clone)]
 pub struct RoundProgress {
@@ -195,7 +188,8 @@ impl RoundProgress {
 
         if verbose {
             if let Some(r) = &self.reasoning {
-                let preview = truncate_chars(r.trim(), 200);
+                let redacted = yq_redact::redact_secrets(r.trim());
+                let preview = truncate_chars(redacted.trim(), 200);
                 if !preview.is_empty() {
                     lines.push(format!("💭 {}", preview));
                 }
@@ -217,7 +211,8 @@ impl RoundProgress {
 
         // 不加轮次前缀：进度消息本身就是简短的一段，
         // 加 [第 N 轮] 显得冗余（用户反馈）。
-        Some(lines.join("\n"))
+        // 进度会进控制台、QQ 和桌面通道，这里再过一遍，保留换行。
+        Some(yq_redact::redact_secrets(&lines.join("\n")))
     }
 }
 
@@ -413,6 +408,7 @@ impl TurnUsageAccumulator {
     }
 
     /// 回合结算 → 采集回调载荷。无任何数据时 None（不记空行）。
+    #[cfg(test)]
     pub fn to_companion_turn(&self, model: &str) -> Option<crate::usage_cli::CompanionTurnUsage> {
         self.to_companion_turn_with_provider(model, None)
     }
@@ -463,6 +459,11 @@ impl Agent {
     /// 传 `None` 时自建（REPL / TUI / Desktop 等单会话路径）。
     /// 注意：**配置（模型）仍按实例独立** —— `/model` 只改本会话，
     /// 共享的只是重的那部分（连接池、备份 worker）。
+    ///
+    /// **`boundary`**：`Some` 时 read / write / edit 与 bash 的 cwd 收进该目录
+    /// （越界在碰磁盘前拒绝，快照同样拒绝）。`None` = 操作员全权，与从前一致。
+    /// REPL / TUI / 桌面 / 授权私聊在 `[hub].interactive_workspace` 非空时传
+    /// `Some`，留空时传 `None`。
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         llm_config: LlmConfig,
@@ -472,6 +473,7 @@ impl Agent {
         pool: Option<sqlx::PgPool>,
         delegator: Option<yq_core::tools::delegate::DelegateFn>,
         shared: Option<crate::shared::SharedResources>,
+        boundary: Option<yq_core::tools::WorkspaceBoundary>,
     ) -> Result<Self> {
         let llm = match shared.as_ref().and_then(|shared| shared.llm_shared_http()) {
             Some(http) => LlmClient::with_shared_http(http, llm_config)?,
@@ -501,7 +503,10 @@ impl Agent {
                     {
                         Ok(pool) => Some(pool),
                         Err(error) => {
-                            tracing::warn!("分布式库连接串无效，distributed_task 回退本机库: {error}");
+                            tracing::warn!(
+                                "分布式库连接串无效，distributed_task 回退本机库: {}",
+                                yq_redact::redact_secrets(&error.to_string())
+                            );
                             None
                         }
                     }
@@ -512,7 +517,9 @@ impl Agent {
             .or(pool.as_ref())
             .map(|pool| yq_master::MasterStore::new(pool.clone()));
 
-        let tools = ToolRegistry::with_memory_todo_and_master(memories, master, delegator);
+        let tools = ToolRegistry::with_memory_todo_master_and_boundary(
+            memories, master, delegator, boundary,
+        );
         // 工具注册后固定，原生协议的 tools 数组构建一次即可
         let native_tools = build_tools_array(&tools.definitions());
         // 备份队列：共享时用共享的那份（同一个后台 worker、同一条通道），
@@ -535,6 +542,19 @@ impl Agent {
             checkpoint: Arc::new(std::sync::Mutex::new(None)),
             usage_recorder: std::sync::Mutex::new(None),
         })
+    }
+
+    /// 当前会话的工作区边界；`None` = 操作员全权（默认）。
+    ///
+    /// 只读诊断口径：`[hub].interactive_workspace` 打开后，REPL / TUI /
+    /// 桌面 / 授权私聊的 Agent 会带上这条边界。
+    pub fn workspace_boundary(&self) -> Option<&yq_core::tools::WorkspaceBoundary> {
+        self.tools.workspace_boundary()
+    }
+
+    pub fn restrict_remote_tools(&mut self) {
+        self.tools.retain(&["memory", "todo"]);
+        self.native_tools = build_tools_array(&self.tools.definitions());
     }
 
     /// 为本轮任务启用持久化检查点。
@@ -567,6 +587,38 @@ impl Agent {
         }
     }
 
+    /// 无边界时原样使用调用方给出的路径。有边界时先展开 `~` 再收进工作区，
+    /// 越界则在碰磁盘之前拒绝，避免快照去读工作区外面的文件。
+    fn confine_snapshot_path(&self, raw: &str) -> Result<std::path::PathBuf, String> {
+        let Some(boundary) = self.tools.workspace_boundary() else {
+            return Ok(std::path::PathBuf::from(raw));
+        };
+        let expanded = yq_core::tools::expand_tilde(raw);
+        boundary
+            .confine(&expanded)
+            .map_err(|error| format!("路径越出工作区，已拒绝: {error}"))
+    }
+
+    fn confine_bash_targets(
+        &self,
+        paths: Vec<std::path::PathBuf>,
+    ) -> Result<Vec<std::path::PathBuf>, String> {
+        let Some(boundary) = self.tools.workspace_boundary() else {
+            return Ok(paths);
+        };
+        let mut confined = Vec::with_capacity(paths.len());
+        for path in paths {
+            let expanded = yq_core::tools::expand_tilde(&path.to_string_lossy());
+            match boundary.confine(&expanded) {
+                Ok(path) => confined.push(path),
+                Err(error) => {
+                    return Err(format!("shell 目标越出工作区，命令未执行: {error}"));
+                }
+            }
+        }
+        Ok(confined)
+    }
+
     /// 危险操作执行前做快照备份。
     ///
     /// 返回 `Some(OpRecord)` 表示已备份、可回滚；
@@ -588,7 +640,10 @@ impl Agent {
                 let Some(p) = call.arguments.get("path").and_then(|v| v.as_str()) else {
                     return Ok(None);
                 };
-                let pb = std::path::PathBuf::from(p);
+                let pb = match self.confine_snapshot_path(p) {
+                    Ok(path) => path,
+                    Err(reason) => return Err(reason),
+                };
                 // 只备份**已存在**的文件（新建文件无需备份，回滚=删除）
                 if !pb.exists() {
                     return Ok(Some(crate::stop::OpRecord {
@@ -605,7 +660,10 @@ impl Agent {
                     return Ok(None);
                 };
                 // 只对含破坏性语义的命令备份
-                let paths = extract_bash_targets(cmd);
+                let paths = match self.confine_bash_targets(extract_bash_targets(cmd)) {
+                    Ok(paths) => paths,
+                    Err(reason) => return Err(reason),
+                };
                 if paths.is_empty() {
                     return if bash_requires_snapshot(cmd) {
                         Err("危险 shell 操作的目标无法安全识别或备份；命令未执行。请改用 write/edit 工具，或把操作拆成可核验的单目标命令。".into())
@@ -745,57 +803,11 @@ impl Agent {
         memories: &[String],
         user: &str,
         mut on_delta: F,
-        on_progress: H,
-        stop: crate::stop::StopSignal,
-    ) -> Result<AgentReply>
-    where
-        F: FnMut(&str),
-        H: FnMut(&RoundProgress),
-    {
-        self.respond_inner(
-            history,
-            memories,
-            user,
-            |ev| {
-                if let StreamDelta::Content(s) = ev {
-                    on_delta(s);
-                }
-            },
-            on_progress,
-            stop,
-        )
-        .await
-    }
-
-    /// 与 [`respond`] 同源，但流式回调同时实时下发思维链增量与正文增量。
-    pub async fn respond_stream<F, H>(
-        &self,
-        history: &[Message],
-        memories: &[String],
-        user: &str,
-        on_delta: F,
-        on_progress: H,
-        stop: crate::stop::StopSignal,
-    ) -> Result<AgentReply>
-    where
-        F: FnMut(StreamDelta<'_>),
-        H: FnMut(&RoundProgress),
-    {
-        self.respond_inner(history, memories, user, on_delta, on_progress, stop)
-            .await
-    }
-
-    async fn respond_inner<F, H>(
-        &self,
-        history: &[Message],
-        memories: &[String],
-        user: &str,
-        mut on_delta: F,
         mut on_progress: H,
         stop: crate::stop::StopSignal,
     ) -> Result<AgentReply>
     where
-        F: FnMut(StreamDelta<'_>),
+        F: FnMut(&str),
         H: FnMut(&RoundProgress),
     {
         // 滚动窗口：只保留最近 N 条历史
@@ -903,9 +915,14 @@ impl Agent {
                 Vec::new()
             };
 
-            let assembled = build_chat_request(
+            // 时间感知：每轮重算「现在（含星期与时区）」。
+            // 它只进**动态区尾部**（用户消息之前），固定区字节不变，前缀缓存照旧命中。
+            let time_context = yq_core::prompt::current_time_notice();
+
+            let assembled = build_chat_request_with_context(
                 &self.prefix,
                 memories,
+                Some(&time_context),
                 &working_history,
                 &user_prompt,
                 &llm_cfg,
@@ -932,11 +949,15 @@ impl Agent {
                             && self.config.tool_protocol == ToolProtocol::Auto
                             && is_downgradeable_stream_error(&err)
                         {
-                            tracing::warn!("流式原生协议请求失败（{}），降级为文本协议重试", err);
+                            tracing::warn!(
+                                "流式原生协议请求失败（{}），降级为文本协议重试",
+                                yq_redact::redact_secrets(&err.to_string())
+                            );
                             native_downgraded = true;
-                            let assembled = build_chat_request(
+                            let assembled = build_chat_request_with_context(
                                 &self.prefix,
                                 memories,
+                                Some(&time_context),
                                 &working_history,
                                 &user_prompt,
                                 &llm_cfg,
@@ -967,11 +988,15 @@ impl Agent {
                             && self.config.tool_protocol == ToolProtocol::Auto
                             && e.is_tool_protocol_compatibility_error()
                         {
-                            tracing::warn!("原生协议请求失败（{}），降级为文本协议重试", e);
+                            tracing::warn!(
+                                "原生协议请求失败（{}），降级为文本协议重试",
+                                yq_redact::redact_secrets(&e.to_string())
+                            );
                             native_downgraded = true;
-                            let assembled = build_chat_request(
+                            let assembled = build_chat_request_with_context(
                                 &self.prefix,
                                 memories,
+                                Some(&time_context),
                                 &working_history,
                                 &user_prompt,
                                 &llm_cfg,
@@ -1023,13 +1048,44 @@ impl Agent {
                 None => turn_usage.add_estimated_output(output_charge as i64),
             }
 
-            let text = resolve_round_text(&response);
+            let text = response.first_text().unwrap_or_default();
 
-            // 调试探针：落盘模型原始响应，便于诊断工具调用解析问题
+            // 推理模型兼容：思维链吃满 token 时 `content` 可能为空，
+            // 此时用思维链末尾兜底（避免"模型有输出却回空"）
+            let text = if text.trim().is_empty() {
+                if let Some(reasoning) = response.first_reasoning() {
+                    if !reasoning.trim().is_empty() {
+                        tracing::warn!("模型正文为空（推理模型 token 用尽？），降级使用思维链");
+                        let finish = response.finish_reason().unwrap_or_default();
+                        format!(
+                            "（模型思考过程未产出正式答复，finish_reason={}）\n{}",
+                            finish,
+                            tail_chars(&reasoning, 400)
+                        )
+                    } else {
+                        text
+                    }
+                } else {
+                    text
+                }
+            } else {
+                text
+            };
+
+            let text = if text.trim().is_empty() {
+                // 彻底空响应：明确告知，不静默
+                "（模型未返回任何内容，请重试或换模型）".to_string()
+            } else {
+                text
+            };
+
+            // 调试探针：落盘模型响应，便于诊断工具调用解析问题。
+            // 这是完整诊断副本，凭据先抹掉再写盘；排版保留，方便看工具块结构。
             if std::env::var("YQ_DEBUG_RAW").is_ok() {
                 let path = format!("/tmp/yq_raw_round{}.txt", iteration);
-                let _ = std::fs::write(&path, &text);
-                tracing::info!("原始响应已落盘: {} ({} 字节)", path, text.len());
+                let dumped = yq_redact::redact_secrets(&text);
+                let _ = std::fs::write(&path, &dumped);
+                tracing::info!("原始响应已落盘: {} ({} 字节)", path, dumped.len());
             }
 
             // ── 协议路由：原生 tool_calls 优先，其次文本协议块 ──
@@ -1469,7 +1525,7 @@ impl Agent {
         // 流式重放给调用方（保证 UI 呈现一致：真实流式与非流式共用同一回调路径）
         if !self.config.streaming {
             for ch in final_text.chars() {
-                on_delta(StreamDelta::Content(&ch.to_string()));
+                on_delta(&ch.to_string());
             }
         }
 
@@ -1483,7 +1539,7 @@ impl Agent {
     }
 
     /// Consume SSE while keeping cancellation responsive during both headers and token reads.
-    async fn desktop_stream<F: FnMut(StreamDelta<'_>)>(
+    async fn desktop_stream<F: FnMut(&str)>(
         &self,
         request: yq_llm::types::ChatRequest,
         stop: &crate::stop::StopSignal,
@@ -1491,12 +1547,10 @@ impl Agent {
         budget: &mut yq_llm::client::RequestBudget,
     ) -> Result<yq_llm::types::ChatResponse> {
         let mut text = String::new();
-        let mut reasoning = String::new();
         let mut usage: Option<yq_llm::types::Usage> = None;
         // 原生流式工具调用：终止片上由 yq-llm 聚合好，这里收集后回填到响应，
         // 否则 TUI（streaming:true + Auto）路径会静默丢弃工具调用。
         let mut tool_calls: Vec<yq_llm::types::ChatToolCall> = Vec::new();
-        let mut stream_finish_reason: Option<String> = None;
         let mut filter = crate::desktop::ToolTextFilter::default();
         let mut rx = tokio::select! {
             result = self.llm.complete_stream_with_budget(request, budget) => result?,
@@ -1523,52 +1577,32 @@ impl Agent {
             if !chunk.tool_calls.is_empty() {
                 tool_calls = chunk.tool_calls.clone();
             }
-            if chunk.finish_reason.is_some() {
-                stream_finish_reason = chunk.finish_reason.clone();
-            }
             if chunk.is_final {
                 break;
             }
-            if !chunk.reasoning.is_empty() {
-                reasoning.push_str(&chunk.reasoning);
-                on_delta(StreamDelta::Reasoning(&chunk.reasoning));
-            }
-            if !chunk.text.is_empty() {
-                text.push_str(&chunk.text);
-                let visible = filter.push(&chunk.text);
-                if !visible.is_empty() {
-                    on_delta(StreamDelta::Content(&visible));
-                }
+            text.push_str(&chunk.text);
+            let visible = filter.push(&chunk.text);
+            if !visible.is_empty() {
+                on_delta(&visible);
             }
         }
         let rest = filter.finish();
         if !rest.is_empty() {
-            on_delta(StreamDelta::Content(&rest));
+            on_delta(&rest);
         }
         if stop.is_stopped() && text.trim().is_empty() {
             text = "（已停止生成）".into();
         }
-        // 有工具调用时 finish_reason 用 tool_calls，让 Agent 循环走原生协议分支；
-        // 否则保留上游真实 finish_reason（如 length），便于截断检测与日志诊断。
-        let finish_reason = if !tool_calls.is_empty() {
+        // 有工具调用时 finish_reason 用 tool_calls，让 Agent 循环走原生协议分支。
+        let finish_reason = if tool_calls.is_empty() {
+            "stop"
+        } else {
             "tool_calls"
-        } else {
-            stream_finish_reason.as_deref().unwrap_or("stop")
         };
-        let reasoning_opt = (!reasoning.is_empty()).then_some(reasoning);
         let message = if tool_calls.is_empty() {
-            serde_json::json!({
-                "role": "assistant",
-                "content": text,
-                "reasoning_content": reasoning_opt
-            })
+            serde_json::json!({"role":"assistant","content":text})
         } else {
-            serde_json::json!({
-                "role": "assistant",
-                "content": text,
-                "reasoning_content": reasoning_opt,
-                "tool_calls": tool_calls
-            })
+            serde_json::json!({"role":"assistant","content":text,"tool_calls":tool_calls})
         };
         Ok(serde_json::from_value(serde_json::json!({
             "choices":[{"message":message,"finish_reason":finish_reason}],
@@ -1600,9 +1634,15 @@ impl Agent {
         use yq_core::ops::{AuditOutcome, AuditTool, audit_error_summary, audit_target};
 
         let tool = AuditTool::from_tool_name(&call.tool);
-        let target = audit_target(&call.tool, &call.arguments);
+        let target = audit_target(&call.tool, &redact_tool_arguments(&call.arguments));
         let outcome = AuditOutcome::from_is_error(is_error);
-        let error = audit_error_summary(is_error, content, was_interrupted);
+        // 错误摘要在限长之前脱敏。先截断会把凭据切成规则对不上的残片。
+        // target 的二次脱敏在 `op_audit` 写入边界，避免这里和库各写一套。
+        let error = audit_error_summary(
+            is_error,
+            &yq_redact::redact_secrets(content),
+            was_interrupted,
+        );
 
         let mut rec = yq_db::audit::AuditRecord::new(tool.as_str(), target, outcome.as_str());
         if let Some(e) = error {
@@ -1659,6 +1699,17 @@ impl Agent {
         preset: Option<ToolOutcome>,
         stop: &crate::stop::StopSignal,
     ) -> ExecOutcome {
+        if self.tools.get(&call.tool).is_none() {
+            return ExecOutcome {
+                result: ToolOutcome {
+                    content: "当前会话没有权限使用此工具。".to_string(),
+                    is_error: true,
+                },
+                snapshot: None,
+                interrupted: false,
+            };
+        }
+
         // ── 危险操作：执行前做快照备份（供 /stop 回滚）──
         //
         // 这里**只登记内存日志**（调用方负责 push），落库由审计统一负责。
@@ -2334,35 +2385,13 @@ fn render_tool_result(
     out.push_str("\n[/TOOL_RESULT]");
     out
 }
-/// 解析单轮响应中面向用户的正文文本。
-///
-/// 纪律：
-/// 1. 存在正文时原样返回；
-/// 2. 仅有原生 `tool_calls` 而正文为空时保持空串，不注入误导性兜底文案；
-/// 3. 推理模型仅产出 `reasoning_content` 而正文为空时，内部状态（`finish_reason` 等）
-///    只记入日志，**绝不**拼进面向用户的 `reply.text`，也**绝不**把思维链回灌进正文；
-/// 4. 既无正文也无思维链与工具调用时，给出明确的空响应提示。
-fn resolve_round_text(response: &yq_llm::types::ChatResponse) -> String {
-    let text = response.first_text().unwrap_or_default();
-    if !text.trim().is_empty() {
-        return text;
+/// 取字符串末尾 `n` 个字符（保留推理模型思考的收尾部分）。
+fn tail_chars(s: &str, n: usize) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() <= n {
+        return s.to_string();
     }
-    if !response.first_tool_calls().is_empty() {
-        return String::new();
-    }
-    if let Some(reasoning) = response.first_reasoning() {
-        if !reasoning.trim().is_empty() {
-            let finish = response.finish_reason().unwrap_or_default();
-            tracing::warn!(
-                finish_reason = %finish,
-                reasoning_chars = reasoning.chars().count(),
-                "模型正文为空（推理模型未产出正式答复），仅保留思维链于 reasoning 通道"
-            );
-            return "（模型本次未产出正式答复，请重试）".to_string();
-        }
-    }
-    // 彻底空响应：明确告知，不静默
-    "（模型未返回任何内容，请重试或换模型）".to_string()
+    chars[chars.len() - n..].iter().collect()
 }
 
 /// Conservative completion-token estimate for providers that omit `usage`.
@@ -2420,7 +2449,8 @@ pub fn summarize_args(args: &serde_json::Value) -> String {
     for key in ["path", "command", "goal", "query", "pattern"] {
         if let Some(v) = obj.get(key).and_then(|v| v.as_str()) {
             let limit = if key == "command" { 40 } else { 50 };
-            return truncate_chars(v, limit);
+            // 先脱敏再截断。命令前 40 字里经常就有 URL 凭据或 api_key。
+            return truncate_chars(&yq_redact::redact_secrets(v), limit);
         }
     }
 
@@ -2439,8 +2469,10 @@ fn truncate_chars(s: &str, max: usize) -> String {
 }
 
 /// 截断日志文本（保留换行的可见形式，便于诊断格式问题）。
+///
+/// 先对全文脱敏再截断：截断点若落在凭据中间，残片对不上规则，仍会进日志。
 fn truncate_for_log(s: &str, max: usize) -> String {
-    truncate_chars(s, max).replace('\n', "\\n")
+    truncate_chars(&yq_redact::redact_secrets(s), max).replace('\n', "\\n")
 }
 
 /// 把工具调用格式化成一条**简短通知**（发给用户的形态）。
@@ -3064,8 +3096,18 @@ fn trace_mark(is_error: bool, interrupted: bool) -> &'static str {
 /// 复用它是为了让 `[TOOL_TRACE]` 与 `op_audit.target` 描述同一件事，
 /// 两处证据永不打架；唯一额外处理是 bash 命令压到 40 字符
 /// （证据串要进历史，命令原文太长会浪费上下文）。
+/// 工具参数里的字符串先脱敏，再交给会截断的摘要函数。
+fn redact_tool_arguments(args: &serde_json::Value) -> serde_json::Value {
+    let safe = yq_redact::redact_json_body(&args.to_string());
+    serde_json::from_str(&safe).unwrap_or_else(|_| args.clone())
+}
+
 fn trace_arg_summary(tool: &str, args: &serde_json::Value) -> String {
-    let s = yq_core::ops::audit_target(tool, args);
+    // 参数先脱敏，再取命令/路径并限长。先截断会把凭据切成规则对不上的残片。
+    let s = yq_redact::redact_secrets(&yq_core::ops::audit_target(
+        tool,
+        &redact_tool_arguments(args),
+    ));
     if tool == "bash" {
         truncate_chars(&s, 40)
     } else {
@@ -3123,6 +3165,8 @@ mod tests {
             Some(pool),
             None,
             None,
+            // 默认交互注册表无边界：这一条断言的是「不传边界」的旧行为。
+            None,
         )
         .expect("agent construction");
         let tool = agent
@@ -3136,6 +3180,61 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains("Master 数据库操作失败"), "{message}");
         assert!(!message.contains("未配置"), "{message}");
+        assert!(agent.tools.workspace_boundary().is_none());
+    }
+
+    #[tokio::test]
+    async fn bounded_agent_does_not_snapshot_or_write_outside_its_workspace() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(50))
+            .connect_lazy("postgres://u:p@127.0.0.1:1/yq_test")
+            .expect("lazy pool");
+        let scratch =
+            std::env::temp_dir().join(format!("yq-agent-boundary-{}", std::process::id()));
+        let root = scratch.join("ws");
+        std::fs::create_dir_all(&root).unwrap();
+        let outside = scratch.join("secret.txt");
+        std::fs::write(&outside, "keep").unwrap();
+        let boundary = yq_core::tools::WorkspaceBoundary::open(&root).unwrap();
+        let agent = Agent::new(
+            LlmConfig {
+                api_key: "test-only".into(),
+                ..LlmConfig::default()
+            },
+            crate::build_static_prefix_for(true),
+            yq_memory::Memories::new(pool),
+            AgentConfig::default(),
+            None,
+            None,
+            None,
+            Some(boundary),
+        )
+        .expect("bounded agent");
+        let call = RawToolCall {
+            tool: "write".into(),
+            arguments: serde_json::json!({
+                "path": outside.to_str().unwrap(),
+                "content": "changed"
+            }),
+        };
+        let snapshot = agent.snapshot_before(&call).await;
+        assert!(snapshot.is_err(), "{snapshot:?}");
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep");
+        let outcome = agent.execute_tool(&call).await;
+        assert!(outcome.is_error, "{}", outcome.content);
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep");
+        let inside = agent
+            .execute_tool(&RawToolCall {
+                tool: "write".into(),
+                arguments: serde_json::json!({"path": "inside.txt", "content": "yes"}),
+            })
+            .await;
+        assert!(!inside.is_error, "{}", inside.content);
+        assert_eq!(
+            std::fs::read_to_string(root.join("inside.txt")).unwrap(),
+            "yes"
+        );
+        let _ = std::fs::remove_dir_all(&scratch);
     }
 
     #[test]
@@ -4187,6 +4286,50 @@ mod tests {
     }
 
     #[test]
+    fn tool_evidence_and_console_diagnostics_redact_secrets() {
+        let entry = trace_entry(
+            "bash",
+            &serde_json::json!({"command": "curl https://user:pass@api.example.com/v1"}),
+            false,
+            false,
+        );
+        assert!(!entry.contains("user:pass"), "{entry}");
+        assert!(entry.contains("[REDACTED]"), "{entry}");
+        assert!(entry.starts_with("bash("), "{entry}");
+        assert!(entry.contains("api.example.com"), "{entry}");
+
+        let summary =
+            summarize_args(&serde_json::json!({"command": "api_key=sk-abcdefghijklmnopqrstuvwx"}));
+        assert!(
+            !summary.contains("sk-abcdefghijklmnopqrstuvwx"),
+            "{summary}"
+        );
+        assert!(summary.contains("[REDACTED]"), "{summary}");
+        assert_eq!(
+            summarize_args(&serde_json::json!({"command": "cargo test"})),
+            "cargo test"
+        );
+
+        let logged = truncate_for_log(
+            "tool failed\napi_key=sk-abcdefghijklmnopqrstuvwx\nnext",
+            300,
+        );
+        assert!(!logged.contains("sk-abcdefghijklmnopqrstuvwx"), "{logged}");
+        assert!(logged.contains("\\n"), "{logged}");
+        assert!(logged.contains("next"), "{logged}");
+        assert!(logged.contains("[REDACTED]"), "{logged}");
+
+        let progress = RoundProgress {
+            reasoning: Some("see Authorization: Bearer abc123 then continue".into()),
+            tool_notes: vec!["🔧 bash（cargo test）".into()],
+        };
+        let rendered = progress.render(true).expect("progress");
+        assert!(!rendered.contains("abc123"), "{rendered}");
+        assert!(rendered.contains("cargo test"), "{rendered}");
+        assert!(rendered.contains('\n'), "{rendered}");
+    }
+
+    #[test]
     fn trace_arg_summary_per_tool_branches() {
         // bash → 命令，截 40 字符
         let long_cmd = "x".repeat(60);
@@ -4711,77 +4854,5 @@ mod tests {
         assert_eq!(ToolProtocol::parse(""), ToolProtocol::Auto);
         // 默认即 Auto
         assert_eq!(ToolProtocol::default(), ToolProtocol::Auto);
-    }
-
-    #[test]
-    fn resolve_round_text_never_leaks_finish_reason_or_reasoning_into_content() {
-        // 推理模型仅返回思维链、正文为空：不得包含 finish_reason，不得回灌思维链
-        let reasoning_only: yq_llm::types::ChatResponse = serde_json::from_value(serde_json::json!({
-            "choices": [{
-                "message": {
-                    "role": "assistant",
-                    "content": "",
-                    "reasoning_content": "Simple arithmetic: 17*23 = 391,"
-                },
-                "finish_reason": "length"
-            }]
-        }))
-        .unwrap();
-        let resolved = resolve_round_text(&reasoning_only);
-        assert!(
-            !resolved.contains("finish_reason"),
-            "reply.text 不得包含内部 finish_reason 字段，实际: {resolved:?}"
-        );
-        assert!(
-            !resolved.contains("Simple arithmetic"),
-            "reply.text 不得回灌思维链正文，实际: {resolved:?}"
-        );
-        assert!(!resolved.trim().is_empty(), "应保留干净的用户可见兜底提示");
-
-        // 正常正文：原样透传
-        let normal: yq_llm::types::ChatResponse = serde_json::from_value(serde_json::json!({
-            "choices": [{
-                "message": {
-                    "role": "assistant",
-                    "content": "在的，有什么需要帮忙？",
-                    "reasoning_content": "用户问在吗"
-                },
-                "finish_reason": "stop"
-            }]
-        }))
-        .unwrap();
-        assert_eq!(resolve_round_text(&normal), "在的，有什么需要帮忙？");
-
-        // 原生 tool_calls 且无正文：保持空串，不污染工具调用历史
-        let native_tool: yq_llm::types::ChatResponse = serde_json::from_value(serde_json::json!({
-            "choices": [{
-                "message": {
-                    "role": "assistant",
-                    "content": "",
-                    "reasoning_content": "先读文件",
-                    "tool_calls": [{
-                        "id": "call_1",
-                        "type": "function",
-                        "function": {"name": "read", "arguments": "{\"path\":\"/tmp/a\"}"}
-                    }]
-                },
-                "finish_reason": "tool_calls"
-            }]
-        }))
-        .unwrap();
-        assert_eq!(resolve_round_text(&native_tool), "");
-
-        // 彻底空响应（无正文、无思维链、无工具）：给出空响应兜底提示
-        let empty: yq_llm::types::ChatResponse = serde_json::from_value(serde_json::json!({
-            "choices": [{
-                "message": {"role": "assistant", "content": ""},
-                "finish_reason": "stop"
-            }]
-        }))
-        .unwrap();
-        assert_eq!(
-            resolve_round_text(&empty),
-            "（模型未返回任何内容，请重试或换模型）"
-        );
     }
 }

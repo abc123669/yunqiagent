@@ -37,19 +37,47 @@ pub struct AssembledRequest {
 /// 记忆注入块的标签（固定字符串，便于 provider 侧观察）。
 pub const MEMORY_BLOCK_HEADER: &str = "【相关记忆（自动注入，仅供你参考）】";
 
-/// 组装一次 chat 请求。
+/// 组装一次 chat 请求（无环境说明的旧签名）。
+///
+/// 等价于 `build_chat_request_with_context(.., None, ..)` —— 请求体与旧版逐字节相同，
+/// 因此这个重载不会改变任何既有入口的行为。
+pub fn build_chat_request(
+    prefix: &StaticPrefix,
+    memories: &[String],
+    history: &[Message],
+    user: &str,
+    config: &LlmConfig,
+    stream: bool,
+    tools: Vec<ToolSpec>,
+) -> AssembledRequest {
+    build_chat_request_with_context(prefix, memories, None, history, user, config, stream, tools)
+}
+
+/// 组装一次 chat 请求，并在动态区尾部带上一条环境说明（例如「现在几点」）。
 ///
 /// 参数：
 ///   · `prefix`  固定区前缀（**只读**，其 `text()` 原样成为 `messages[0]`）
 ///   · `memories` 本轮检索到的记忆（追加到动态区首部）
+///   · `context`  本轮环境说明（`None` / 空白 = 与旧行为逐字节相同）
 ///   · `history`  历史对话
 ///   · `user`     当前用户消息
 ///   · `config`   LLM 配置（模型 / 采样参数）
 ///   · `stream`   是否流式
 ///   · `tools`    原生协议的工具定义（空 = 走文本协议，请求不含 `tools` 字段）
-pub fn build_chat_request(
+///
+/// ## 环境说明为什么放在最末
+///
+/// 环境说明（时间、日期）每轮都在变。放在动态区**中间**会让
+/// system + 记忆 + 历史的公共前缀从那里断掉，历史越长越亏；
+/// 放在**最后一条用户消息之前**（没有用户消息就是末尾）时，
+/// 缓存只损失尾部几十字节。
+// 参数确实多（8 个），但每一项都是组装请求的直接输入；为绕开 lint 而拆结构体，
+// 只会让三个调用点各多一层包装，可读性反而更差。
+#[allow(clippy::too_many_arguments)]
+pub fn build_chat_request_with_context(
     prefix: &StaticPrefix,
     memories: &[String],
+    context: Option<&str>,
     history: &[Message],
     user: &str,
     config: &LlmConfig,
@@ -122,6 +150,16 @@ pub fn build_chat_request(
     // 注意：`user` 为**空**时跳过追加 —— agent 循环只在首轮注入原始任务
     // （任务已在 `history` 里），后续轮次不应重复追加，
     // 否则模型每轮都被末尾的重复任务"重置"，陷入反复重述计划的循环。
+    // ── 动态区：本轮环境说明（「现在」等） ──
+    //
+    // 只进动态区；`None` / 空白时一条都不加，请求体与旧版逐字节相同。
+    if let Some(ctx) = context {
+        let ctx = ctx.trim();
+        if !ctx.is_empty() {
+            messages.push(ChatMessage::system(ctx.to_string()));
+        }
+    }
+
     if !user.is_empty() {
         messages.push(ChatMessage::user(user));
     }
@@ -283,5 +321,100 @@ mod tests {
         let assembled = build_chat_request(&prefix, &[], &[], "你好", &cfg, false, Vec::new());
         assert_eq!(assembled.request.messages.len(), 2); // system + user
         assert_eq!(assembled.request.messages[1].role, "user");
+    }
+
+    /// 环境说明（时间）只落动态区：`messages[0]` 与固定区逐字节相同，
+    /// 说明本身排在最后一条用户消息之前。
+    #[test]
+    fn context_notice_lands_in_dynamic_area_only() {
+        let prefix = make_prefix();
+        let cfg = make_config();
+        let notice = "【现在】2026-12-11 周五 20:25（UTC+08:00）。";
+
+        let plain = build_chat_request(&prefix, &[], &[], "你好", &cfg, false, Vec::new());
+        let with_ctx = build_chat_request_with_context(
+            &prefix,
+            &[],
+            Some(notice),
+            &[],
+            "你好",
+            &cfg,
+            false,
+            Vec::new(),
+        );
+
+        assert_eq!(with_ctx.request.messages[0].content, prefix.text());
+        assert_eq!(with_ctx.prefix_sha256, plain.prefix_sha256);
+        assert_eq!(
+            with_ctx.request.messages.len(),
+            plain.request.messages.len() + 1,
+            "环境说明只应多出一条消息"
+        );
+        let idx = with_ctx.request.messages.len() - 2;
+        assert_eq!(with_ctx.request.messages[idx].role, "system");
+        assert_eq!(with_ctx.request.messages[idx].content, notice);
+        assert_eq!(with_ctx.request.messages.last().unwrap().role, "user");
+        assert_eq!(with_ctx.dynamic_messages, plain.dynamic_messages + 1);
+    }
+
+    /// 中间轮没有用户消息时，环境说明落在末尾（最后一轮收尾提示同理排在其后）。
+    #[test]
+    fn context_notice_without_user_message_sits_at_tail() {
+        let prefix = make_prefix();
+        let cfg = make_config();
+        let notice = "【现在】2026-12-11 周五 20:25（UTC+08:00）。";
+        let history = vec![Message::assistant("正在跑")];
+
+        let assembled = build_chat_request_with_context(
+            &prefix,
+            &[],
+            Some(notice),
+            &history,
+            "",
+            &cfg,
+            false,
+            Vec::new(),
+        );
+
+        let last = assembled.request.messages.last().expect("至少两条消息");
+        assert_eq!(last.role, "system");
+        assert_eq!(last.content, notice);
+        assert_eq!(assembled.request.messages[0].content, prefix.text());
+    }
+
+    /// `None` / 空白说明：请求体与旧签名逐字节相同（既有入口零行为变化）。
+    #[test]
+    fn empty_context_keeps_old_bytes() {
+        let prefix = make_prefix();
+        let cfg = make_config();
+        let memories = vec!["记忆一".to_string()];
+        let history = vec![Message::user("早上好"), Message::assistant("早")];
+
+        let base = build_chat_request(
+            &prefix,
+            &memories,
+            &history,
+            "今天几号",
+            &cfg,
+            false,
+            Vec::new(),
+        );
+        for ctx in [None, Some(""), Some("   \n\t ")] {
+            let other = build_chat_request_with_context(
+                &prefix,
+                &memories,
+                ctx,
+                &history,
+                "今天几号",
+                &cfg,
+                false,
+                Vec::new(),
+            );
+            assert_eq!(
+                serde_json::to_string(&base.request).expect("可序列化"),
+                serde_json::to_string(&other.request).expect("可序列化"),
+                "ctx={ctx:?} 时请求体应与旧版逐字节相同"
+            );
+        }
     }
 }
