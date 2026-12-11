@@ -151,6 +151,8 @@ $env:HOME = $env:USERPROFILE
 | 迁移在 `001` 失败 | 库里没有 `vector` 扩展 | 用带 pgvector 的库（镜像 `pgvector/pgvector:pg17` 自带）。 |
 | 第一句话返回 401 / 403 | 令牌不对或没有权限 | 核对令牌与服务商的控制台；令牌只填在 `YQ_LLM_API_KEY` 或配置文件里。 |
 | 第一句话返回 404 | 地址少了或多了 `/v1` | 地址要以 `/v1` 结尾，后面不要再带 `/chat/completions`。 |
+| `Missing environment variable: YUNQIAGENT_PROVIDER_KEY` | `hub submit --wait` 在本进程里起执行器，不继承 serve 的 systemd 环境 | 见 [`deploy-runbook.md`](deploy-runbook.md) 第七节；或去掉 `--wait` 交给 serve 领取。 |
+| `global/pg_filenode.map: Permission denied` | PostgreSQL 数据目录属主不是 999（容器内 postgres 的 uid） | 停容器 → `chown -R 999:999 <pgdata>` → 起容器，详见 deploy-runbook 第七节。 |
 
 Linux 包的一个无关警告：在 Ubuntu 24.04 上编译的二进制，在较旧的 glibc（例如 Debian 12 的 2.36）上启动时会打印一行
 
@@ -159,6 +161,12 @@ weak version `GLIBC_2.39' not found (required by ./yunqiagent)
 ```
 
 这是**弱符号**提示，实测程序照常启动、`--help`、`config`、`repl` 都能跑。如果你那边直接报 `version GLIBC_2.39 not found` 并退出，那是硬性缺符号，换 Ubuntu 24.04 一类的系统，或用源码编译。
+
+## 已经有一台在跑的机器，要升级
+
+看 [`deploy-runbook.md`](deploy-runbook.md)：预检、`rsync -a` 的 mtime 坑、编译耗时、
+迁移自检、三服务重启、真实任务验收，以及三个真机才会遇到的坑（缺 `YUNQIAGENT_PROVIDER_KEY`、
+PostgreSQL 数据目录属主错配、`E0432` 其实没重编）。
 
 ## 从源码编译（不走二进制包）
 
@@ -173,9 +181,13 @@ YQ=target/debug/yunqiagent bash scripts/quickstart.sh
 
 下面这些**我这边没有真实环境**，只能说「按设计应该如此」。你跑通之后如果哪条不对，直接贴报错，我改。
 
-1. **Docker 起库**：沙箱里没有 Docker 守护进程，`docker run`、`pg_isready` 轮询、复用已有容器这三段只在逻辑上验证过（`--print-only` 打印的就是会执行的命令）。
-2. **迁移成功**：沙箱装不了 PostgreSQL（包源被代理挡住），`migrate` 只验证到「连不上库时报错正确」。
-3. **真实模型对话**：没有真实令牌，`repl` 的端到端回复没验过；模型地址、模型名按你那家服务商的实际值填。
+> 2026-12-11 的真机部署已经补上了其中 1–3 的真实验证（编译、迁移 v11→v23、服务重启、
+> 一条真实 Hub 任务），过程与坑都写进了 [`deploy-runbook.md`](deploy-runbook.md)。
+> 但**那是另一台机器的结果**，不是你在自己机器上跑通的证据；下面的清单按你的机器重新核对。
+
+1. **Docker 起库**：沙箱里没有 Docker 守护进程，`docker run`、`pg_isready` 轮询、复用已有容器这三段只在逻辑上验证过（`--print-only` 打印的就是会执行的命令）。真机部署用的是已有容器，不是这条路径。
+2. **迁移成功**：沙箱装不了 PostgreSQL（包源被代理挡住）。真机上 v11→v23 全部 success；`migrate` 现在会打印「内嵌迁移 N 个」和「数据库版本 x / N」，一眼能对。
+3. **真实模型对话**：沙箱没有真实令牌。真机上 official 已连上 QQ 网关、模型就绪，但 `repl` 的端到端回复仍建议你自己说一句确认。
 4. **Windows**：`scripts/quickstart.ps1` 在沙箱里没有 PowerShell 可跑，只做了静态检查。按路径 B 的命令手工跑是更稳的退路。
 5. **全屏 TUI**：`--tui` 需要真终端；沙箱里没有 TTY。
 
