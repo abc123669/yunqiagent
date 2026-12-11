@@ -23,7 +23,9 @@ use yq_core::message::Message;
 use yq_core::prompt::StaticPrefix;
 use yq_core::tools::ToolRegistry;
 use yq_llm::client::LlmClient;
-use yq_llm::{LlmConfig, ToolProtocol, ToolSpec, assemble::build_chat_request, build_tools_array};
+use yq_llm::{
+    LlmConfig, ToolProtocol, ToolSpec, assemble::build_chat_request_with_context, build_tools_array,
+};
 
 /// Agent 运行配置。
 #[derive(Debug, Clone)]
@@ -913,9 +915,14 @@ impl Agent {
                 Vec::new()
             };
 
-            let assembled = build_chat_request(
+            // 时间感知：每轮重算「现在（含星期与时区）」。
+            // 它只进**动态区尾部**（用户消息之前），固定区字节不变，前缀缓存照旧命中。
+            let time_context = yq_core::prompt::current_time_notice();
+
+            let assembled = build_chat_request_with_context(
                 &self.prefix,
                 memories,
+                Some(&time_context),
                 &working_history,
                 &user_prompt,
                 &llm_cfg,
@@ -947,9 +954,10 @@ impl Agent {
                                 yq_redact::redact_secrets(&err.to_string())
                             );
                             native_downgraded = true;
-                            let assembled = build_chat_request(
+                            let assembled = build_chat_request_with_context(
                                 &self.prefix,
                                 memories,
+                                Some(&time_context),
                                 &working_history,
                                 &user_prompt,
                                 &llm_cfg,
@@ -985,9 +993,10 @@ impl Agent {
                                 yq_redact::redact_secrets(&e.to_string())
                             );
                             native_downgraded = true;
-                            let assembled = build_chat_request(
+                            let assembled = build_chat_request_with_context(
                                 &self.prefix,
                                 memories,
+                                Some(&time_context),
                                 &working_history,
                                 &user_prompt,
                                 &llm_cfg,
