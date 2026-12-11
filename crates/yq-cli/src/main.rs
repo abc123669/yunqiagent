@@ -1324,6 +1324,41 @@ async fn submit_hub_request(
     Ok(task_id)
 }
 
+/// 执行器在本机启动时**必需**的环境变量（名字里含左侧关键字即命中）。
+///
+/// 只登记「缺了必然白跑一次」的那些：codex CLI 走网关 provider 时，
+/// `~/.codex/config.toml` 里写的是 `env_key = "YUNQIAGENT_PROVIDER_KEY"`，
+/// 变量不在，codex 会在真正干活之前就失败退出。
+const EXECUTOR_REQUIRED_ENV: &[(&str, &str)] = &[("codex", "YUNQIAGENT_PROVIDER_KEY")];
+
+/// 某个执行器在本机启动时需要的环境变量（纯函数，便于单测）。
+fn executor_required_env(executor: &str) -> Option<&'static str> {
+    let name = executor.to_ascii_lowercase();
+    EXECUTOR_REQUIRED_ENV
+        .iter()
+        .find(|(keyword, _)| name.contains(keyword))
+        .map(|(_, key)| *key)
+}
+
+/// 缺环境变量时在 stderr 上把原因、取法和两条出路说清楚。
+///
+/// 只提示、不改行为：别的机器上 codex 可能自带登录态（`codex login`）而不走这个变量，
+/// 直接拒绝提交会把那些用法一起挡掉。
+fn warn_missing_executor_env(executor: &str) {
+    let Some(key) = executor_required_env(executor) else {
+        return;
+    };
+    if std::env::var_os(key).is_some() {
+        return;
+    }
+    eprintln!("⚠ 执行器 {executor} 在本机执行时需要环境变量 {key}，当前进程没有设置。");
+    eprintln!("   serve 的 systemd drop-in 里配的 Environment= 不会继承给一次性 CLI，");
+    eprintln!("   所以 serve 能跑、`hub submit --wait` 会在执行器内部报 missing env var。");
+    eprintln!("   取法（在跑的 unit 上直接读，不必去翻 drop-in 文件）：");
+    eprintln!("     systemctl show yunqiagent -p Environment | tr ' ' '\\n' | grep {key}");
+    eprintln!("   要么 `export {key}=…` 后重跑这条命令，要么去掉 --wait 交给 serve 领取。");
+}
+
 /// `hub submit`：默认只把任务写成 `queued` 并立即返回。
 ///
 /// 不在一次性进程里启动执行协程。执行由 serve（`[hub] enabled=true`）
@@ -1334,6 +1369,13 @@ async fn cmd_hub_submit(
     wait: bool,
     json_output: bool,
 ) -> Result<()> {
+    // `--wait` 是在**这个一次性进程**里起执行器，环境变量只有你自己的；
+    // serve 的 systemd drop-in 里的 `Environment=` 不会被继承。2026-12-11 的真机
+    // 部署就是这么踩的：任务跑到 codex 内部才报 `Missing environment variable:
+    // YUNQIAGENT_PROVIDER_KEY`，白等 20 秒。这里先把话说在前面（只提示，不拦）。
+    if wait {
+        warn_missing_executor_env(&request.executor);
+    }
     let hub = yq_hub::Hub::new(pool.clone());
     let start = std::time::Instant::now();
     let task_id = submit_hub_request(&hub.manager, request, wait)
@@ -2355,12 +2397,65 @@ mod maintenance_tests {
     }
 }
 
-/// `migrate`：执行迁移。
+/// `migrate`：执行迁移，并在同一条命令里自检「二进制内嵌了哪些迁移」。
+///
+/// 为什么要在同一条命令里自检：二进制包和数据库是分开升级的，部署后
+/// 「这份二进制到底带没带最新的 012–023」以前只能靠 `strings <bin> | grep <名字>`
+/// 去猜 —— 2026-12-11 的真机部署就这么试过，好几个名字 grep 出来是 0（字符串被
+/// 合并/优化掉），差点被误判成没编进去。这里直接读编译期内嵌的静态清单，
+/// 再把库里的实际版本一起打出来，两个数字一对就知道新鲜不新鲜。
 async fn cmd_migrate() -> Result<()> {
+    let embedded = embedded_migration_summary();
+    println!("{embedded}");
+
     let pool = pool().await?;
     yq_db::run_migrations(&pool).await?;
+
+    let applied: Option<(Option<i64>, i64)> = sqlx::query_as(
+        "SELECT MAX(version)::bigint, COUNT(*)::bigint FROM _sqlx_migrations WHERE success",
+    )
+    .fetch_optional(&pool)
+    .await
+    .context("读取 _sqlx_migrations 失败")?;
+    println!(
+        "{}",
+        migration_state_line(applied, yq_db::MIGRATOR.iter().map(|m| m.version).max())
+    );
     println!("✅ 数据库迁移完成");
     Ok(())
+}
+
+/// 编译期内嵌的迁移清单（版本区间 + 条数）。
+fn embedded_migration_summary() -> String {
+    let versions: Vec<i64> = yq_db::MIGRATOR.iter().map(|m| m.version).collect();
+    match (versions.first(), versions.last()) {
+        (Some(first), Some(last)) => {
+            format!(
+                "内嵌迁移: {} 个（v{first} → v{last}，编译期静态嵌入，改名/删文件都会改变这一行）",
+                versions.len()
+            )
+        }
+        _ => "内嵌迁移: 0 个（异常：二进制里没有迁移）".to_string(),
+    }
+}
+
+/// 把「库里已成功应用的迁移」和「二进制内嵌的最新版本」对比成一行。
+///
+/// `applied` 为 `(MAX(version), COUNT(*))`；空表时 sqlx 返回 `(None, 0)`。
+fn migration_state_line(applied: Option<(Option<i64>, i64)>, embedded_max: Option<i64>) -> String {
+    let (db_max, db_count) = applied.unwrap_or((None, 0));
+    match db_max {
+        None => "数据库版本: 空库（本次迁移前没有任何记录）".to_string(),
+        Some(db_max) => {
+            let ratio = match embedded_max {
+                Some(top) if top == db_max => format!("{db_max} / {top}（已是最新）"),
+                Some(top) if top > db_max => format!("{db_max} / {top}（落后，本次应补齐）"),
+                Some(top) => format!("{db_max} / {top}（库比二进制新：这台机器跑的是旧二进制）"),
+                None => format!("{db_max}（二进制没有内嵌迁移，异常）"),
+            };
+            format!("数据库版本: {ratio}，成功记录 {db_count} 条")
+        }
+    }
 }
 
 /// `mem add` / `mem list`。
@@ -4982,6 +5077,57 @@ mod tests {
         )];
         let messages = messages_from_history_rows(rows);
         assert_eq!(messages[0].content, "没有工具证据的回答");
+    }
+
+    // ── 执行器的必需环境变量（真机部署踩过的坑）──
+
+    #[test]
+    fn codex_executor_requires_provider_key() {
+        assert_eq!(
+            executor_required_env("codex-cli"),
+            Some("YUNQIAGENT_PROVIDER_KEY")
+        );
+        assert_eq!(
+            executor_required_env("Codex"),
+            Some("YUNQIAGENT_PROVIDER_KEY")
+        );
+        assert_eq!(executor_required_env("opencode"), None);
+        assert_eq!(executor_required_env("hermes"), None);
+    }
+
+    // ── 迁移自检：库版本与内嵌版本对得上对不上 ──
+
+    #[test]
+    fn migration_state_line_reports_latest_and_lagging() {
+        assert_eq!(
+            migration_state_line(Some((Some(23), 23)), Some(23)),
+            "数据库版本: 23 / 23（已是最新），成功记录 23 条"
+        );
+        assert_eq!(
+            migration_state_line(Some((Some(11), 11)), Some(23)),
+            "数据库版本: 11 / 23（落后，本次应补齐），成功记录 11 条"
+        );
+        assert_eq!(
+            migration_state_line(Some((Some(24), 24)), Some(23)),
+            "数据库版本: 24 / 23（库比二进制新：这台机器跑的是旧二进制），成功记录 24 条"
+        );
+        assert_eq!(
+            migration_state_line(Some((None, 0)), Some(23)),
+            "数据库版本: 空库（本次迁移前没有任何记录）"
+        );
+        assert_eq!(
+            migration_state_line(Some((Some(3), 3)), None),
+            "数据库版本: 3（二进制没有内嵌迁移，异常），成功记录 3 条"
+        );
+    }
+
+    #[test]
+    fn embedded_migration_summary_counts_the_static_list() {
+        let line = embedded_migration_summary();
+        let expected = yq_db::MIGRATOR.iter().count();
+        assert!(line.contains(&format!("内嵌迁移: {expected} 个")), "{line}");
+        // 迁移清单是编译期静态嵌入的：一份可部署的二进制不该是 0 个。
+        assert!(expected >= 23, "{line}");
     }
 
     // ── REPL 斜杠命令路由（此前 REPL 完全没有命令处理）──
