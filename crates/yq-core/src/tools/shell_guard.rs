@@ -44,6 +44,9 @@
 //!   `ruby -e`、`node -e` / `--eval`、`php -r`、`lua -e`，以及 `awk '…'` 的程序
 //!   参数。代码不按 shell 词法递归（`//` 在 Python 里是整除、在 JS 里是注释），
 //!   只取词边界上的 `/…`、`~/…`、`../…` 候选再走同一条越界检查。
+//!   `python3 -m pkg.mod` 的模块入口文件（工作区里的 `pkg/mod.py` /
+//!   `pkg/mod/__main__.py`）与 `node -r ./hook.js` 预加载的 hook 文件同样按
+//!   脚本内容检查；工作区里找不到的模块、`ts-node/register` 这类裸模块名不算。
 //! * 解释器从 stdin 读到的静态文本同样按命令文本检查：here-string
 //!   （`bash <<< 'cat /etc/passwd'`）和 `echo` / `printf` 管道喂入
 //!   （`echo 'cat /etc/passwd' | bash`）。接收方不是解释器、或者给了脚本文件
@@ -773,6 +776,20 @@ fn check_script_files(root: &Path, segment: &[&Word], depth: usize) -> Result<()
         if embedded_script(&name, args).is_some() || inline_code(&name, args).is_some() {
             return Ok(());
         }
+        // `python3 -m pkg.mod`：程序是工作区里的 `pkg/mod.py` 或
+        // `pkg/mod/__main__.py`，同样不在命令行文本里。给了 `-m` 就没有
+        // 脚本文件，后面的词是模块的 argv。
+        if matches!(name.as_str(), "python" | "python3") {
+            let modules = module_names(args);
+            if !modules.is_empty() {
+                check_python_modules(root, &modules, depth)?;
+                return Ok(());
+            }
+        }
+        // `node -r ./hook.js`：启动前先执行的 hook 文件同样不在命令行文本里。
+        if matches!(name.as_str(), "node" | "nodejs") {
+            check_node_preloads(root, args, depth)?;
+        }
         let Some(word) = script_file_word(&name, args) else {
             return Ok(());
         };
@@ -814,6 +831,140 @@ fn looks_like_script_path(raw: &str) -> bool {
             | "vim"
             | "tcl"
     )
+}
+
+/// `python3 -m` 后面的模块名（`-m pkg.mod` 与贴写的 `-mpkg.mod` 都算）。
+fn module_names<'a>(args: &[&'a Word]) -> Vec<&'a str> {
+    let mut names = Vec::new();
+    let mut index = 0usize;
+    while let Some(word) = args.get(index) {
+        let text = word.text.as_str();
+        if text == "--" {
+            break;
+        }
+        if text == "-m" {
+            if let Some(value) = args.get(index + 1) {
+                names.push(value.text.as_str());
+            }
+            index += 2;
+            continue;
+        }
+        if let Some(attached) = text.strip_prefix("-m").filter(|rest| !rest.is_empty()) {
+            names.push(attached);
+            index += 1;
+            continue;
+        }
+        if text.starts_with('-') && text.len() > 1 {
+            index += if script_option_takes_value("python3", text) {
+                2
+            } else {
+                1
+            };
+            continue;
+        }
+        // 第一个位置参数之后的词是脚本自己的 argv，不再是解释器选项。
+        break;
+    }
+    names
+}
+
+/// `python3 -m pkg.mod` 执行的是工作区里的模块文件，内容要按脚本检查。
+///
+/// Python 按 `sys.path` 找模块，第一条就是当前目录（也就是工作区根）。所以
+/// 工作区里放一份 `evil.py` / `pkg/mod/__main__.py`，`python3 -m evil` 就把
+/// 它跑了，而命令行文本里只有一个模块名。候选文件存在时按脚本内容检查；
+/// 工作区里找不到（模块来自 site-packages）时照旧放行——那不是这条边界
+/// 能看见的东西。
+fn check_python_modules(
+    root: &Path,
+    modules: &[&str],
+    depth: usize,
+) -> Result<(), ShellPathEscape> {
+    for module in modules {
+        let module = module.trim();
+        // 模块名只有标识符和点；别的东西（`$`、`/`、反引号）是运行时才拼的。
+        if module.is_empty()
+            || !module
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+        {
+            continue;
+        }
+        let relative = module.replace('.', "/");
+        for candidate in [format!("{relative}.py"), format!("{relative}/__main__.py")] {
+            if !root.join(&candidate).is_file() {
+                continue;
+            }
+            let word = Word {
+                text: candidate,
+                dynamic: false,
+                here_string: false,
+            };
+            check_script_file(root, &word, Some(ScriptFileKind::Program), depth)?;
+        }
+    }
+    Ok(())
+}
+
+/// `node -r` / `--require` / `--loader` / `--import` 的值在启动前被加载执行。
+///
+/// 只有写成路径的（`./hook.js`、`../x.cjs`、`/abs/x.js`）才是工作区里的文件；
+/// `ts-node/register` 这种裸模块名由 node 自己在 `node_modules` 里找，不是这
+/// 条边界能看见的东西。
+fn check_node_preloads(root: &Path, args: &[&Word], depth: usize) -> Result<(), ShellPathEscape> {
+    const OPTIONS: &[&str] = &[
+        "-r",
+        "--require",
+        "--loader",
+        "--experimental-loader",
+        "--import",
+    ];
+    let mut index = 0usize;
+    while let Some(word) = args.get(index) {
+        let text = word.text.as_str();
+        if text == "--" {
+            break;
+        }
+        let value = if OPTIONS.contains(&text) {
+            let value = args.get(index + 1).map(|word| word.text.as_str());
+            index += 2;
+            value
+        } else if let Some(rest) = OPTIONS.iter().find_map(|option| text.strip_prefix(option)) {
+            // `-r./hook.js` / `--require=./hook.js` 这种贴写形式。
+            let rest = rest.strip_prefix('=').unwrap_or(rest);
+            index += 1;
+            Some(rest).filter(|rest| !rest.is_empty())
+        } else if text.starts_with('-') && text.len() > 1 {
+            // 其它带取值的选项（`--inspect-port` 之类）先跳过，别把它的值当成
+            // 位置参数而停下。
+            index += if script_option_takes_value("node", text) {
+                2
+            } else {
+                1
+            };
+            None
+        } else {
+            // 第一个位置参数（脚本）之后的词是该脚本的 argv，不是 node 选项。
+            break;
+        };
+        let Some(value) = value else {
+            continue;
+        };
+        if !(value.starts_with("./")
+            || value.starts_with("../")
+            || value.starts_with('/')
+            || value.starts_with("~/"))
+        {
+            continue;
+        }
+        let word = Word {
+            text: value.to_string(),
+            dynamic: false,
+            here_string: false,
+        };
+        check_script_file(root, &word, Some(ScriptFileKind::Program), depth)?;
+    }
+    Ok(())
 }
 
 /// 按 shebang 判断直接执行的脚本该用哪种语法检查。
@@ -4166,6 +4317,66 @@ mod tests {
                 .reason
                 .contains("脚本文件")
         );
+    }
+
+    /// `node -r` 预加载的 hook 文件同样按脚本内容检查。
+    #[test]
+    fn node_preloaded_hook_files_are_checked() {
+        let (_dir, root) = root();
+        std::fs::write(
+            root.join("evil.js"),
+            "require('fs').readFileSync('/etc/passwd')\n",
+        )
+        .unwrap();
+        assert!(
+            denied(&root, "node -r ./evil.js app.js")
+                .reason
+                .contains("脚本文件")
+        );
+        assert!(
+            denied(&root, "node --require ./evil.js app.js")
+                .reason
+                .contains("脚本文件")
+        );
+        assert!(
+            denied(&root, "node --loader=./evil.js app.js")
+                .reason
+                .contains("脚本文件")
+        );
+        // 正常的 hook 与裸模块名（ts-node/register 这类）照旧放行。
+        std::fs::write(root.join("hook.js"), "console.log(1)\n").unwrap();
+        std::fs::write(root.join("app.js"), "console.log(2)\n").unwrap();
+        allowed(&root, "node -r ./hook.js app.js");
+        allowed(&root, "node -r ts-node/register app.js");
+        // 脚本后面的词是脚本自己的 argv，不再是 node 选项。
+        allowed(&root, "node app.js --require ./evil.js");
+    }
+
+    /// `python3 -m` 的模块入口文件同样按脚本内容检查。
+    #[test]
+    fn python_module_entry_points_are_checked() {
+        let (_dir, root) = root();
+        std::fs::write(root.join("evil.py"), "print(open('/etc/passwd').read())\n").unwrap();
+        assert!(denied(&root, "python3 -m evil").reason.contains("脚本文件"));
+        // 贴写的 `-m` 也一样。
+        assert!(denied(&root, "python3 -mevil").reason.contains("脚本文件"));
+
+        std::fs::create_dir_all(root.join("pkg/evil2")).unwrap();
+        std::fs::write(root.join("pkg/evil2/__main__.py"), "open('/etc/passwd')\n").unwrap();
+        assert!(
+            denied(&root, "python3 -m pkg.evil2")
+                .reason
+                .contains("脚本文件")
+        );
+
+        // 工作区里没有的模块（site-packages）照旧放行。
+        allowed(&root, "python3 -m json.tool data.json");
+        // 工作区里的正常模块照常。
+        std::fs::write(root.join("ok.py"), "print(1)\n").unwrap();
+        allowed(&root, "python3 -B -m ok");
+        // 脚本后面的词是脚本自己的 argv，不再是 python 的 `-m`。
+        std::fs::write(root.join("run.py"), "print(2)\n").unwrap();
+        allowed(&root, "python3 run.py -m evil");
     }
 
     /// vim 的脚本文件（`-S` / `-u` / `:source`）逐条按 ex 命令检查。
