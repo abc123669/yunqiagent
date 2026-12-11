@@ -1,0 +1,28 @@
+===== 体检 2026-12-11 20:47:40 =====
+--- DB 容器 ---
+yunqiagent-pg Up 11 days
+--- pg_isready ---
+/var/run/postgresql:5432 - accepting connections
+--- 迁移版本 ---
+1|init
+2|delivery ledger
+3|tool audit
+4|distributed agents
+5|distributed runtime extensions
+6|provider worker scope
+7|memories partition safety
+8|agent hub
+9|life loop
+10|usage
+11|distributed verification diagnostics
+--- 服务状态 ---
+active
+2693 /usr/local/bin/yunqiagent serve-official
+2938 /home/yq/.local/bin/yunqiagent-worker run --config /home/yq/.yunqiagent/worker.toml
+--- 二进制 ---
+-rwxr-xr-x 1 yq   yq    3658848 Nov 22 23:07 /home/yq/.local/bin/yunqiagent-worker
+-rwxr-xr-x 1 root root 10393520 Nov 22 23:07 /usr/local/bin/yunqiagent
+--- 当前源码 HEAD ---
+6030e5c 2026-12-05 18:17:08 +0800 fix: serve-api 兜底不再把 finish_reason/思维链混入正文
+--- upstream/main ---
+00b529d 2026-12-11 18:07:04 +0800 Merge pull request #108 from abc123669/quickstart/one-command

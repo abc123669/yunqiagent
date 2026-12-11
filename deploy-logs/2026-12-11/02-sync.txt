@@ -1,0 +1,62 @@
+===== 同步 2026-12-11 20:48:08 =====
+--- incoming 顶层 ---
+Cargo.lock
+Cargo.toml
+LICENSE-APACHE
+LICENSE-MIT
+README.md
+SPEC.md
+SUMMARY.md
+crates
+docker-compose.yml
+docs
+packaging
+scripts
+systemd
+verify_phase1.sh
+--- 同步前 crates ---
+17
+rsync crates OK
+Cargo.toml OK
+Cargo.lock OK
+--- 同步后 crates ---
+yq-cli
+yq-core
+yq-db
+yq-distributed
+yq-heartbeat
+yq-hub
+yq-life
+yq-llm
+yq-master
+yq-memory
+yq-onebot
+yq-plugin
+yq-qq
+yq-qqofficial
+yq-redact
+yq-tui
+yq-usage
+yq-worker
+--- 新增迁移 ---
+009_life_loop.sql
+010_usage.sql
+011_distributed_verification_diagnostics.sql
+012_worker_start_fence.sql
+013_world_and_goals.sql
+014_memory_revision.sql
+015_cognitive_runtime.sql
+016_memory_embeddings.sql
+017_distributed_cognitive_evidence.sql
+018_cognitive_request_budget.sql
+019_memory_proposal_resolution.sql
+020_cognitive_provider_capabilities.sql
+021_goal_proposals.sql
+022_replay_capability.sql
+023_life_share_delivery.sql
+--- 强制重编 yq-db（sqlx 迁移内嵌坑）---
+touched
+--- 同步后 diff 统计 ---
+ crates/yq-worker/src/runner.rs                     | 4857 ++++++-------
+ crates/yq-worker/src/runtime.rs                    | 1048 ++-
+ 105 files changed, 36448 insertions(+), 15981 deletions(-)
