@@ -18,7 +18,7 @@
 //!      「配置目录必须存在」的校验语义）；
 //!   2. 禁用执行器（`hub_executors.enabled = false`）；未被 scan 探测到的行
 //!      根本不存在，等价「离线」；
-//!   3. 无专用适配器（`manager::adapter_for` 只认 codex-cli / opencode / deepseek-harness，
+//!   3. 无专用适配器（`manager::adapter_for` 只认 codex-cli / opencode / deepseek-harness / antigravity，
 //!      其余会被**名不副实**地排除，见 [`adapter_supported`]）；
 //!   4. 并发已满（活跃 execution 数 ≥ 上限；上限取策略常量，因为
 //!      `hub_executors` **没有并发列**，见 [`RoutePolicy::concurrency_cli`]）。
@@ -420,7 +420,12 @@ pub const UNSCANNED_FALLBACK_EXECUTOR: &str = "codex-cli";
 /// `opencode` → HTTP adapter，`codex-cli` → CLI adapter；`claude-code` /
 /// `hermes` 目前没有本机 Hub 专用适配器，属于**名不副实**，第一期诚实排除
 ///（第二期补 adapter 后加入此表）。显式指定时 Manager 也会拒绝，不会 fallback。
-pub const DEFAULT_SUPPORTED_EXECUTORS: &[&str] = &["codex-cli", "opencode", "deepseek-harness"];
+pub const DEFAULT_SUPPORTED_EXECUTORS: &[&str] = &[
+    "codex-cli",
+    "opencode",
+    "deepseek-harness",
+    "antigravity",
+];
 
 pub fn adapter_supported(name: &str) -> bool {
     DEFAULT_SUPPORTED_EXECUTORS.contains(&name)

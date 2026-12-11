@@ -151,6 +151,19 @@ pub async fn start_task(
                 )
                 .await
             }
+            "antigravity" => {
+                run_agy(
+                    task,
+                    worker_id,
+                    executor,
+                    config,
+                    spool.clone(),
+                    notify.clone(),
+                    control_rx,
+                    workdir_tx,
+                )
+                .await
+            }
             _ => Err(anyhow::anyhow!(
                 "this Worker has no adapter for the assigned executor"
             )),
@@ -1352,6 +1365,386 @@ pub(super) async fn run_claude(
     Ok(())
 }
 
+#[derive(Debug, Default)]
+struct AgyJsonOutput {
+    conversation_id: Option<String>,
+    status: Option<String>,
+    response: Option<String>,
+}
+
+/// 解析 `agy -p ... --output-format json` 的 stdout。
+/// 优先整段解析，失败时回退扫描最后一个非空 JSON 行，容忍 CLI 前置诊断日志。
+fn parse_agy_json_output(raw: &str) -> Option<AgyJsonOutput> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let value = serde_json::from_str::<Value>(trimmed).ok().or_else(|| {
+        trimmed
+            .lines()
+            .rev()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .find_map(|line| serde_json::from_str::<Value>(line).ok())
+    })?;
+    let object = value.as_object()?;
+    let conversation_id = object
+        .get("conversation_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string);
+    let status = object
+        .get("status")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let response = object
+        .get("response")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    Some(AgyJsonOutput {
+        conversation_id,
+        status,
+        response,
+    })
+}
+
+pub(super) async fn run_agy(
+    task: LeasedTask,
+    worker_id: WorkerId,
+    executor: ExecutorInfo,
+    config: WorkerConfig,
+    spool: SharedSpool,
+    notify: mpsc::UnboundedSender<RunnerSignal>,
+    mut control: mpsc::UnboundedReceiver<TaskControl>,
+    workdir_tx: tokio::sync::oneshot::Sender<Option<PathBuf>>,
+) -> Result<()> {
+    let task_id = task.request.task_id;
+    let attempt_id = task.attempt_id;
+    let epoch = task.lease_epoch;
+    if executor.executor_id != "antigravity" {
+        let _ = workdir_tx.send(None);
+        emit_executor_error_event(
+            &spool,
+            &notify,
+            worker_id,
+            task_id,
+            &executor.executor_id,
+            attempt_id,
+            epoch,
+            "unsupported",
+            "No executor adapter for this CLI".into(),
+        )
+        .await?;
+        return Ok(());
+    }
+    let (cwd, workspace_id) = match create_isolated_worktree(&config, &task).await {
+        Ok(workspace) => workspace,
+        Err(error) => {
+            let _ = workdir_tx.send(None);
+            emit_executor_error_event(
+                &spool,
+                &notify,
+                worker_id,
+                task_id,
+                "antigravity",
+                attempt_id,
+                epoch,
+                "start_failed",
+                error.to_string(),
+            )
+            .await?;
+            return Ok(());
+        }
+    };
+    let _ = workdir_tx.send(Some(cwd.clone()));
+    emit_simple_event(
+        &spool,
+        &notify,
+        worker_id,
+        task_id,
+        "antigravity",
+        attempt_id,
+        epoch,
+        TaskEventKind::AgentStarted,
+        json!({"workspace_id": workspace_id, "isolated_worktree": true}),
+    )
+    .await?;
+
+    let timeout_seconds = task
+        .request
+        .timeout_seconds
+        .unwrap_or(3600)
+        .clamp(1, 24 * 3600);
+    let prompt = task_prompt(&task.request);
+    let mut command = Command::new(&executor.executable);
+    command
+        .arg("-p")
+        .arg(&prompt)
+        .arg("--output-format")
+        .arg("json")
+        .arg("--add-dir")
+        .arg(&cwd)
+        // Worker 侧无交互审批终端，显式放行工具权限并禁用斜杠命令展开，防止任务挂死。
+        .arg("--dangerously-skip-permissions")
+        .arg("--disable-slash-commands")
+        .arg("--print-timeout")
+        .arg(format!("{timeout_seconds}s"));
+    if let Some(model) = task.request.preferred_model.as_deref().or_else(|| {
+        task.provider
+            .as_ref()
+            .and_then(|p| p.models.first().map(|m| m.model_id.as_str()))
+    }) {
+        command.arg("--model").arg(model);
+    }
+
+    // agy 默认使用本机登录态，不强制依赖外部 provider；若 Master 配了凭据则按需注入。
+    let mut provider_key: Option<Zeroizing<String>> = None;
+    if let Some(provider) = task.provider.as_ref() {
+        if matches!(
+            provider.authentication,
+            AuthenticationKind::ApiKey | AuthenticationKind::EnvironmentCredential
+        ) {
+            if let Some(reference) = provider.secret_ref.as_deref() {
+                provider_key = Some(resolve_secret(&config.secret_sources, reference)?);
+            }
+        }
+    }
+
+    command
+        .current_dir(&cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    apply_minimal_child_environment(&mut command);
+    // 透传非凭据的目录定位环境变量，避免 agy 找不到本机配置/缓存目录。
+    for name in [
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_CACHE_HOME",
+        "USER",
+        "APPDATA",
+        "LOCALAPPDATA",
+    ] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    command.env("DISABLE_AUTOUPDATER", "1");
+    if let Some(key) = provider_key.as_ref() {
+        command.env("YUNQIAGENT_PROVIDER_KEY", key.as_str());
+    }
+
+    let (mut child, tree) = match crate::process_tree::spawn(&mut command) {
+        Ok(child) => child,
+        Err(error) => {
+            emit_executor_error_event(
+                &spool,
+                &notify,
+                worker_id,
+                task_id,
+                "antigravity",
+                attempt_id,
+                epoch,
+                "start_failed",
+                format!("Antigravity CLI could not start ({})", error.kind()),
+            )
+            .await?;
+            return Ok(());
+        }
+    };
+    let mut tree = Some(tree);
+    let stdout = child
+        .stdout
+        .take()
+        .context("Antigravity stdout pipe missing")?;
+    let stderr = child
+        .stderr
+        .take()
+        .context("Antigravity stderr pipe missing")?;
+    let stdout_task = tokio::spawn(read_capped(stdout, 1024 * 1024));
+    let stderr_task = tokio::spawn(read_capped(stderr, 64 * 1024));
+
+    let until = tokio::time::Instant::now() + Duration::from_secs(timeout_seconds);
+    let wait = tokio::time::sleep_until(until);
+    tokio::pin!(wait);
+    let mut stop: Option<StopKind> = None;
+    let mut timed_out = false;
+    let mut child_status = None;
+
+    loop {
+        tokio::select! {
+            _ = &mut wait => {
+                timed_out = true;
+                // 先释放进程树句柄对整组发 SIGKILL，确保后代进程一起停止，不继续改写工作区。
+                drop(tree.take());
+                let _ = child.kill().await;
+                break;
+            }
+            control_event = control.recv() => match control_event {
+                Some(TaskControl::Cancel) | None => {
+                    stop = Some(StopKind::Cancel);
+                    drop(tree.take());
+                    let _ = child.kill().await;
+                    break;
+                }
+                Some(TaskControl::Fence) => {
+                    stop = Some(StopKind::Fence);
+                    drop(tree.take());
+                    let _ = child.kill().await;
+                    break;
+                }
+                Some(TaskControl::Steer(_)) => {
+                    emit_simple_event(
+                        &spool,
+                        &notify,
+                        worker_id,
+                        task_id,
+                        "antigravity",
+                        attempt_id,
+                        epoch,
+                        TaskEventKind::AgentError,
+                        json!({"class": "steer_unsupported"}),
+                    )
+                    .await?;
+                }
+            },
+            status = child.wait() => {
+                child_status = status.ok();
+                break;
+            }
+        }
+    }
+    if child_status.is_none() {
+        child_status = timeout(Duration::from_secs(2), child.wait())
+            .await
+            .ok()
+            .and_then(Result::ok);
+    }
+    // 子进程结束后立即收掉整个进程组，防止脱离的子工具占着管道不退。
+    drop(tree.take());
+    let stdout = timeout(Duration::from_secs(2), stdout_task)
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default();
+    let stderr = timeout(Duration::from_secs(2), stderr_task)
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default();
+
+    let raw_stdout = String::from_utf8_lossy(&stdout);
+    let raw_stderr = String::from_utf8_lossy(&stderr);
+    let parsed = parse_agy_json_output(&raw_stdout);
+    let session_id = parsed.as_ref().and_then(|out| out.conversation_id.clone());
+    let process_exit = child_status.and_then(|s| s.code()).unwrap_or(1);
+
+    let mut protocol_error = false;
+    let mut final_text = String::new();
+    let mut status_failed = false;
+    if let Some(out) = parsed {
+        if let Some(status_str) = out.status.as_deref() {
+            if !status_str.eq_ignore_ascii_case("SUCCESS") {
+                status_failed = true;
+            }
+        }
+        if let Some(response) = out.response {
+            final_text = response;
+        }
+    } else if stop.is_none() && !timed_out && process_exit == 0 {
+        // 要求 --output-format json 却拿不到合法 JSON，不能当作成功交付。
+        protocol_error = true;
+        final_text = raw_stdout.trim().to_string();
+    } else {
+        final_text = raw_stdout.trim().to_string();
+    }
+
+    let exit_code = if stop.is_some() {
+        130
+    } else if timed_out {
+        124
+    } else if protocol_error || status_failed {
+        if process_exit == 0 { 1 } else { process_exit }
+    } else {
+        process_exit
+    };
+
+    let mut snapshot = capture_snapshot(
+        &task,
+        &cwd,
+        "antigravity",
+        session_id,
+        sanitize_summary(&final_text),
+        exit_code,
+        protocol_error,
+    )
+    .await;
+    if let Some(op) = snapshot.operations.first_mut() {
+        op.kind = "antigravity_cli".into();
+    }
+
+    if let Some(kind) = stop {
+        emit_simple_event(
+            &spool,
+            &notify,
+            worker_id,
+            task_id,
+            "antigravity",
+            attempt_id,
+            epoch,
+            stop_receipt(kind),
+            json!({"reason": stop_reason(kind)}),
+        )
+        .await?;
+    } else {
+        let diagnostic_source = if timed_out {
+            format!(
+                "Antigravity CLI timed out after {timeout_seconds}s\n{raw_stderr}\n{final_text}"
+            )
+        } else {
+            format!("{raw_stderr}\n{final_text}")
+        };
+        let error_class = classify_local_exit(exit_code, protocol_error, &diagnostic_source);
+        let diagnostic = if exit_code == 0 {
+            String::new()
+        } else {
+            sanitize_diagnostic(&diagnostic_source)
+        };
+        if exit_code != 0 {
+            snapshot.last_error = Some(format!("{error_class}: {diagnostic}"));
+        }
+        let summary = if exit_code == 0 {
+            snapshot.final_summary.clone().unwrap_or_default()
+        } else {
+            format!("Antigravity CLI exited with code {exit_code} ({error_class}): {diagnostic}")
+        };
+        emit_simple_event(
+            &spool,
+            &notify,
+            worker_id,
+            task_id,
+            "antigravity",
+            attempt_id,
+            epoch,
+            TaskEventKind::AgentProcessCompleted,
+            json!({
+                "exit_code": exit_code,
+                "error_class": error_class,
+                "summary": summary,
+                "diagnostic": diagnostic,
+                "snapshot": snapshot.clone(),
+                "provider_id": snapshot.provider_id,
+            }),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 fn task_prompt(request: &TaskRequest) -> String {
     let mut context = String::new();
     if let Some(snapshot) = request.resume_snapshot.as_ref() {
@@ -2443,5 +2836,166 @@ mod tests {
         let secret = resolve_secret(&sources, "worker:local-llm").unwrap();
         assert_eq!(secret.as_str(), "sk-local-test-credential-value");
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn agy_json_parser_extracts_fields_even_with_leading_log_lines() {
+        let raw = "initializing runtime...\n{\"conversation_id\":\"conv-42\",\"status\":\"SUCCESS\",\"response\":\"all checks passed\",\"duration_seconds\":2.5,\"num_turns\":1}\n";
+        let parsed = parse_agy_json_output(raw).expect("应能解析尾行 JSON");
+        assert_eq!(parsed.conversation_id.as_deref(), Some("conv-42"));
+        assert_eq!(parsed.status.as_deref(), Some("SUCCESS"));
+        assert_eq!(parsed.response.as_deref(), Some("all checks passed"));
+        assert!(parse_agy_json_output("   \n").is_none());
+        assert!(parse_agy_json_output("plain text only").is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn agy_adapter_runs_in_isolated_worktree_and_redacts_response() {
+        let root = std::env::temp_dir().join(format!("yunqi-agy-worker-test-{}", Uuid::new_v4()));
+        let repo = root.join("repo");
+        let state = root.join("state");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(repo.join("README.md"), "seed\n").unwrap();
+        assert!(
+            Command::new("git")
+                .args(["-C", repo.to_str().unwrap(), "init", "-q"])
+                .status()
+                .await
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["-C", repo.to_str().unwrap(), "add", "README.md"])
+                .status()
+                .await
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args([
+                    "-C",
+                    repo.to_str().unwrap(),
+                    "-c",
+                    "user.name=Worker Test",
+                    "-c",
+                    "user.email=worker-test@example.invalid",
+                    "commit",
+                    "-m",
+                    "seed",
+                    "-q"
+                ])
+                .status()
+                .await
+                .unwrap()
+                .success()
+        );
+        let fake = root.join("agy");
+        std::fs::write(
+            &fake,
+            "#!/bin/sh\nprintf '%s\\n' '{\"conversation_id\":\"agy-conv-1\",\"status\":\"SUCCESS\",\"response\":\"agy-ok Authorization: Bearer secret_token_123456\"}'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let worker_id = WorkerId::new_v4();
+        let task_id = TaskId::new_v4();
+        let attempt_id = AttemptId::new_v4();
+        let config = WorkerConfig {
+            worker_id,
+            display_name: "worker-test".into(),
+            master_url: "ws://100.64.1.2:7428".into(),
+            credential_file: root.join("token"),
+            state_directory: state.clone(),
+            heartbeat_interval_seconds: 10,
+            max_parallel: 1,
+            workspaces: vec![crate::config::WorkerWorkspace {
+                workspace_id: "repo".into(),
+                display_name: "repo".into(),
+                local_path: repo.clone(),
+                git_remote_fingerprint: None,
+            }],
+            secret_sources: Vec::new(),
+            verification: crate::config::VerificationPolicy::default(),
+            claude_permission_mode: "acceptEdits".to_string(),
+        };
+        let task = LeasedTask {
+            request: TaskRequest {
+                task_id,
+                idempotency_key: Uuid::new_v4().to_string(),
+                goal: "Say agy-ok".into(),
+                depends_on: Vec::new(),
+                dependency_context: Vec::new(),
+                workspace_id: Some("repo".into()),
+                workdir: "".into(),
+                preferred_executor: Some("antigravity".into()),
+                preferred_provider: None,
+                preferred_model: None,
+                timeout_seconds: Some(20),
+                verification: None,
+                resume_snapshot: None,
+                created_at: Utc::now(),
+            },
+            attempt_id,
+            lease_epoch: 1,
+            lease_expires_at: Utc::now(),
+            provider: None,
+        };
+        let executor = ExecutorInfo {
+            executor_id: "antigravity".into(),
+            display_name: "Antigravity CLI".into(),
+            version: "1.5.25".into(),
+            executable: fake.to_string_lossy().into_owned(),
+            capabilities: ExecutorCapabilities {
+                structured_output: false,
+                session_resume: false,
+                steer_running_session: false,
+                pause: false,
+                cancel: true,
+                custom_model_provider: false,
+                custom_api_base_url: false,
+                non_interactive: true,
+                worktree_isolation: false,
+                approval_events: false,
+                replay_capability: yq_distributed::ReplayCapability::Unproven,
+            },
+            supported_protocols: vec![ApiProtocol::Other],
+            available: true,
+            availability_reason: None,
+            local_auth_available: true,
+        };
+        let spool = Arc::new(Mutex::new(
+            yq_distributed::spool::EventSpool::open(state.join("outbox"), worker_id).unwrap(),
+        ));
+        let (notify, _rx) = mpsc::unbounded_channel();
+        let (_cancel_tx, control_rx) = mpsc::unbounded_channel();
+        let (workdir_tx, workdir_rx) = tokio::sync::oneshot::channel();
+        run_agy(
+            task,
+            worker_id,
+            executor,
+            config,
+            spool.clone(),
+            notify,
+            control_rx,
+            workdir_tx,
+        )
+        .await
+        .unwrap();
+        let workdir = workdir_rx.await.unwrap().unwrap();
+        assert_ne!(workdir, repo);
+        let events = spool.lock().await.pending(20).unwrap();
+        let completed = events
+            .iter()
+            .find(|event| event.kind == TaskEventKind::AgentProcessCompleted)
+            .unwrap();
+        assert_eq!(completed.data["exit_code"], 0);
+        assert_eq!(completed.data["snapshot"]["session_id"], "agy-conv-1");
+        let summary = completed.data["summary"].as_str().unwrap();
+        assert!(summary.contains("agy-ok"), "{summary}");
+        assert!(!summary.contains("secret_token_123456"), "{summary}");
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

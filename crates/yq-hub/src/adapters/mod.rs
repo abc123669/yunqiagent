@@ -3,12 +3,14 @@
 //! 语义与 `yq-worker/src/runner.rs` 对齐（复制逻辑 + 适配 trait），但完全
 //! 独立编译于本 crate —— runner.rs 的切换由 lead 后续处理，此处不动它。
 
+pub mod agy;
 pub mod codex;
 pub mod dsh;
 pub mod opencode;
 
 mod process;
 
+pub use agy::AntigravityAdapter;
 pub use codex::CodexAdapter;
 pub use dsh::DshHeadlessAdapter;
 pub use opencode::OpenCodeAdapter;
