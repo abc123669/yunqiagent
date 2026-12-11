@@ -1,0 +1,187 @@
+# 最快上手：一条命令开始对话
+
+这一页只干一件事：让你的机器上出现一个**能对话**的 `yunqiagent`。三步之内跑起来；哪一步需要你自己准备东西，页面上直接写清楚。
+
+它不替代 [first-usable.md](first-usable.md)（那份讲迁移、Hub、Worker、Master 和服务），也不改台账里的验收状态。
+
+维护署名：云栖。本文件与仓库同许可（MIT OR Apache-2.0）。
+
+## 你需要准备什么
+
+| 东西 | 必需 | 说明 |
+| --- | --- | --- |
+| `yunqiagent` 二进制 | 是 | 用预发布包，或自己编译（见文末）。单个文件，不用安装。 |
+| Docker | 二选一 | 脚本用它起一个带 pgvector 的 Postgres。没有 Docker 就走「手动路径」，自己装 PostgreSQL + pgvector。 |
+| 模型 API | 是 | 任意 OpenAI 兼容接口：地址、模型名、令牌。没有令牌只能跑到报错，聊不起来。 |
+
+数据库不是可选项：记忆、会话、用量都落在 PostgreSQL 里，`repl` 启动时会连库。这是这一版的结构，不是配置问题。
+
+## 路径 A：有 Docker（推荐）
+
+### 1. 拿到二进制
+
+预发布包：<https://github.com/abc123669/yunqiagent/releases/tag/v0.1.0-first-usable>
+
+- Linux：`yunqiagent-0.1.0-first-usable-linux-x86_64.tar.gz`
+- Windows：`yunqiagent-0.1.0-first-usable-windows-x86_64.zip`
+
+解压，进去。包里同时有 `scripts/quickstart.sh`、`scripts/quickstart.ps1` 和这一页。
+
+```bash
+tar xzf yunqiagent-0.1.0-first-usable-linux-x86_64.tar.gz
+cd yunqiagent-0.1.0-first-usable-linux-x86_64
+```
+
+### 2. 跑那一条命令
+
+Linux / macOS（WSL 同理）：
+
+```bash
+bash scripts/quickstart.sh
+```
+
+Windows PowerShell（在解压目录里）：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\quickstart.ps1
+```
+
+它会依次：
+
+1. 找到同目录的 `yunqiagent`；
+2. `docker run` 一个 `pgvector/pgvector:pg17` 容器，名字 `yunqiagent-pg`，只监听 `127.0.0.1:5432`，数据放命名卷 `yunqiagent-pgdata`；
+3. 等 `pg_isready` 通过（最多 90 秒）；
+4. 问你模型地址 / 模型名 / 令牌；
+5. `yunqiagent migrate`；
+6. 进 `repl`。
+
+第一次运行会先拉镜像（约 100 MB）。容器已经存在时脚本直接复用，口令从容器里读，不会再问数据库口令。
+
+### 3. 说第一句话
+
+看到 `你 >` 就可以打字了。`/exit` 或 Ctrl-D 退出。
+
+```
+═══════════════════════════════════════════
+  yunqiagent REPL
+  会话 ID: ...
+═══════════════════════════════════════════
+你 > 你好，介绍一下你自己
+```
+
+想用全屏界面（ratatui）换成：
+
+```bash
+bash scripts/quickstart.sh --tui
+```
+
+`--tui` 只是把第 6 步换成 `yunqiagent tui`，前面几步完全一样。
+
+## 路径 B：没有 Docker，用本机 PostgreSQL
+
+要求：PostgreSQL 16 或 17，并且装了 `vector` 扩展（pgvector）。`001` 迁移会执行 `CREATE EXTENSION vector`，没有扩展就会在这里失败，这是预期行为。
+
+```bash
+export DATABASE_URL='postgres://你的用户:你的口令@127.0.0.1:5432/你的库名'
+bash scripts/quickstart.sh --no-db
+```
+
+`--no-db` 跳过 Docker 那一步，直接用你给 `DATABASE_URL`。其余流程一样：问模型配置 → 迁移 → REPL。
+
+安全口径：库只监听 `127.0.0.1`；口令和令牌只留在你机器上，不要贴进 issue、PR 或聊天。
+
+## 模型 API 怎么填
+
+脚本问三项：地址、模型名、令牌。地址是**OpenAI 兼容**的 `…/v1`，常见写法：
+
+| 场景 | 地址 | 模型名 |
+| --- | --- | --- |
+| 自建 NewAPI / one-api 中转 | `http://127.0.0.1:3000/v1` | 你那台网关上配的名字，例如 `deepseek-chat` |
+| DeepSeek 官方 | `https://api.deepseek.com/v1` | `deepseek-chat` |
+| OpenAI 官方 | `https://api.openai.com/v1` | `gpt-4o-mini` 之类你自己的可用模型 |
+| 其它 OpenAI 兼容服务 | 服务方给的 `…/v1` | 服务方的模型名 |
+
+模型名以你那家服务商的实际清单为准；填错时第一句话就会返回 4xx/5xx，把错误原样贴出来看。
+
+三项也可以先用环境变量给，脚本就不再问：
+
+```bash
+export YQ_LLM_BASE_URL='https://api.deepseek.com/v1'
+export YQ_LLM_MODEL='deepseek-chat'
+export YQ_LLM_API_KEY='sk-...'
+bash scripts/quickstart.sh
+```
+
+同理，`POSTGRES_PASSWORD` 可以先设；不设时容器口令随机生成并只存在于容器里。
+
+## 想固定下来：写配置文件
+
+脚本不写配置文件，每次靠环境变量。要固定，用模板：
+
+```bash
+./yunqiagent config --init     # 写到 $HOME/.yunqiagent/config.toml，已存在不覆盖
+./yunqiagent config            # 打印当前生效值，口令和短密钥都打成 ***
+```
+
+模板里至少改 `[database].url` 和 `[llm].api_key`。环境变量会盖过文件同名项：`DATABASE_URL`、`YQ_LLM_BASE_URL`、`YQ_LLM_API_KEY`、`YQ_LLM_MODEL`。
+
+Windows 上命令只认 `HOME`。没有 `HOME` 时会把配置写到当前目录的 `.yunqiagent`，所以先设：
+
+```powershell
+$env:HOME = $env:USERPROFILE
+```
+
+## 看到什么算跑通了
+
+按顺序核对，每一步都有明确的「成功长相」：
+
+1. **二进制能跑**：`./yunqiagent --help` 印出子命令列表，含 `repl`、`tui`、`migrate`、`config`。
+2. **容器起来了**：`docker ps` 里 `yunqiagent-pg` 是 `Up`，`docker exec yunqiagent-pg pg_isready -U yunqi -d yunqiagent` 回 `accepting connections`。
+3. **迁移过了**：脚本打印「数据库迁移完成」。
+4. **能对话**：`repl` 里第一句话有回复，不是报错。
+
+## 常见报错
+
+| 现象 | 原因 | 怎么办 |
+| --- | --- | --- |
+| `没有找到 docker` | 机器上没有 Docker | 装 Docker Desktop / Engine，或走路径 B。 |
+| `docker 命令在，但守护进程没有响应` | Docker 装了没启动 | 启动 Docker Desktop，确认 `docker ps` 能跑。 |
+| `docker run 失败` / 端口被占 | 5432 已被别的 Postgres 占着 | 先停掉旧的，或 `POSTGRES_PORT=5433 bash scripts/quickstart.sh`（同时改 `DATABASE_URL` 的端口）。 |
+| `无法连接数据库…pool timed out` | 连接串指不到库 | 核对 `DATABASE_URL` 的主机、端口、用户、库名；路径 A 下先看 `docker ps`。 |
+| 迁移在 `001` 失败 | 库里没有 `vector` 扩展 | 用带 pgvector 的库（镜像 `pgvector/pgvector:pg17` 自带）。 |
+| 第一句话返回 401 / 403 | 令牌不对或没有权限 | 核对令牌与服务商的控制台；令牌只填在 `YQ_LLM_API_KEY` 或配置文件里。 |
+| 第一句话返回 404 | 地址少了或多了 `/v1` | 地址要以 `/v1` 结尾，后面不要再带 `/chat/completions`。 |
+
+Linux 包的一个无关警告：在 Ubuntu 24.04 上编译的二进制，在较旧的 glibc（例如 Debian 12 的 2.36）上启动时会打印一行
+
+```
+weak version `GLIBC_2.39' not found (required by ./yunqiagent)
+```
+
+这是**弱符号**提示，实测程序照常启动、`--help`、`config`、`repl` 都能跑。如果你那边直接报 `version GLIBC_2.39 not found` 并退出，那是硬性缺符号，换 Ubuntu 24.04 一类的系统，或用源码编译。
+
+## 从源码编译（不走二进制包）
+
+```bash
+cargo build --locked -p yq-cli -p yq-worker
+YQ=target/debug/yunqiagent bash scripts/quickstart.sh
+```
+
+`rust-version = "1.85"`、edition 2024，装当前 stable 即可。脚本会自动在 `./target/release/`、`./target/debug/` 里找二进制，找不到时用 `YQ=` 指定。
+
+## 哪些还需要你在真机上确认
+
+下面这些**我这边没有真实环境**，只能说「按设计应该如此」。你跑通之后如果哪条不对，直接贴报错，我改。
+
+1. **Docker 起库**：沙箱里没有 Docker 守护进程，`docker run`、`pg_isready` 轮询、复用已有容器这三段只在逻辑上验证过（`--print-only` 打印的就是会执行的命令）。
+2. **迁移成功**：沙箱装不了 PostgreSQL（包源被代理挡住），`migrate` 只验证到「连不上库时报错正确」。
+3. **真实模型对话**：没有真实令牌，`repl` 的端到端回复没验过；模型地址、模型名按你那家服务商的实际值填。
+4. **Windows**：`scripts/quickstart.ps1` 在沙箱里没有 PowerShell 可跑，只做了静态检查。按路径 B 的命令手工跑是更稳的退路。
+5. **全屏 TUI**：`--tui` 需要真终端；沙箱里没有 TTY。
+
+## 已知边界
+
+- 这一版 `repl` / `tui` **必须**有 PostgreSQL。需要一个不依赖数据库的纯对话模式，是另一件事，不在这版里。
+- 桌面图形客户端不在本仓库；`desktop-stdio` 是给已有 Windows 客户端做 NDJSON 桥的。
+- `serve` 是 OneBot11 WebSocket，不是 HTTP API；第一天先别开。
+- DIST-04 的 soak / 跨机 / 断电，SEC-05 的工作区边界，LIFE-01 的真实 QQ 送达，SEC-04 的线上验收，全部**未关闭**。跑通这一页不代表它们验收了。
