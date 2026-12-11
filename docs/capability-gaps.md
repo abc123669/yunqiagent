@@ -68,7 +68,7 @@ SEC-05 静态旁路清理转到补齐能力上限，这份文档就是那次转�
 
 | 缺口 | 代码位置 | 影响 |
 |---|---|---|
-| 没有 persona 的读写入口 | `crates/yq-cli/src/main.rs:251`（`Config` 只有 `--init`） | 用户想调语气只能手写 TOML；模型想「记住自己该怎么说话」也没有工具 |
+| ~~没有 persona 的读写入口~~（2026-12-11 已补：`yq persona show/set/add/remove` 用 `toml_edit` 保格式改写、写前按 `Persona` 校验、临时文件 + rename 原子落盘，见 `crates/yq-cli/src/persona_cli.rs`） | `crates/yq-cli/src/main.rs`（`Command::Persona`） | 剩「模型自己也改不了」：persona 现在只有命令行能写，还不是一个工具 |
 | persona 只在启动时读一次 | `crates/yq-cli/src/main.rs:714`、`:2061` | 会话中改了文件不生效，重启才生效 |
 | 角色卡与 persona 双轨 | `crates/yq-core/src/prompt/mod.rs:37` vs `persona.rs` | 换一个人格要改代码重新编译，`persona.toml` 只能微调 |
 | 没有语气自适应 | — | 用户连续几句很短，助手仍然长篇；没有「读空气」的实现 |
@@ -93,7 +93,7 @@ SEC-05 静态旁路清理转到补齐能力上限，这份文档就是那次转�
 1. ~~**时间感知**：把「现在」注入动态区（不动固定区字节），让相对时间可换算。~~ 已完成（2026-12-11）。
 2. ~~**REPL 跨会话续聊**：与桌面桥对齐，按会话 ID 回读最近若干条。~~ 已完成（2026-12-11，`--session` 路径）。
 3. **会话归档**：会话结束/`/new` 时写 `session_summary`，下一轮自动带上。
-4. **persona 读写入口**：`yq persona show|set`，并支持会话内热加载。
+4. ~~**persona 读写入口**：`yq persona show/set`，并支持会话内热加载。~~ 读写已完成（2026-12-11，`show/set/add/remove`）；**热加载仍未做**——会话内固定区必须稳定（KV-cache 纪律），换人格是重启边界。
 5. **定时提醒**：`remind` 语义 + 到点投递到当前入口。
 6. **联网取页**：把 `explore` 的白名单与 `<untrusted>` 包裹复用到前台工具。
 

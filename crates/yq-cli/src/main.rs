@@ -30,6 +30,7 @@ mod desktop;
 mod gate;
 mod life_cli;
 mod notify;
+mod persona_cli;
 mod shared;
 mod state;
 mod stop;
@@ -245,6 +246,12 @@ enum Command {
     Usage {
         #[command(subcommand)]
         action: usage_cli::UsageAction,
+    },
+
+    /// 声音与称呼（persona）：看当前设定、改单个字段，不用手写 TOML
+    Persona {
+        #[command(subcommand)]
+        action: persona_cli::PersonaAction,
     },
 
     /// 配置管理（生成模板 / 查看当前配置）
@@ -520,6 +527,7 @@ async fn main() -> Result<()> {
         Command::Hub { action } => cmd_hub(action).await,
         Command::Life { action } => life_cli::cmd_life(action).await,
         Command::Usage { action } => usage_cli::cmd_usage(action).await,
+        Command::Persona { action } => persona_cli::cmd_persona(action),
         Command::Config { init } => cmd_config(init),
         Command::ServeOfficial { probe } => cmd_serve_official(probe).await,
         Command::Checkpoint {
