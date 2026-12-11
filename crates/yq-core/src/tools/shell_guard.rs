@@ -47,6 +47,9 @@
 //!   `python3 -m pkg.mod` 的模块入口文件（工作区里的 `pkg/mod.py` /
 //!   `pkg/mod/__main__.py`）与 `node -r ./hook.js` 预加载的 hook 文件同样按
 //!   脚本内容检查；工作区里找不到的模块、`ts-node/register` 这类裸模块名不算。
+//!   `sed -f script.sed` 与 `awk -f prog.awk` 的程序**文件**同样读一遍：sed
+//!   按 sed 语法找 `e` / `s///e` / `r` / `w`，awk 按候选路径扫描（`system(…)`、
+//!   `getline < "…"`、`print > "…"`）；文件还不存在时同样拒绝。
 //! * 解释器从 stdin 读到的静态文本同样按命令文本检查：here-string
 //!   （`bash <<< 'cat /etc/passwd'`）和 `echo` / `printf` 管道喂入
 //!   （`echo 'cat /etc/passwd' | bash`）。接收方不是解释器、或者给了脚本文件
@@ -263,6 +266,7 @@ fn check_one_segment(
     check_stdin_script(root, segment, piped_from, depth)?;
     check_script_files(root, segment, depth)?;
     check_inline_code(root, segment)?;
+    check_awk_program_files(root, segment)?;
     check_argument_commands(root, segment, depth)?;
     check_option_commands(root, segment, depth)?;
     check_positional_commands(root, segment, depth)?;
@@ -271,6 +275,22 @@ fn check_one_segment(
     check_sed_scripts(root, segment, depth)?;
     check_interactive_commands(root, segment, depth)?;
     Ok(())
+}
+
+/// `busybox sed …` 这类调用的真正命令名与参数（applet 就是命令）。
+fn applet_parts<'w>(command: &Invocation<'w>) -> (String, Vec<&'w Word>) {
+    if command.name == "busybox" {
+        if let Some(applet) = command.args.first() {
+            let name = applet
+                .text
+                .rsplit('/')
+                .next()
+                .unwrap_or(&applet.text)
+                .to_string();
+            return (name, command.args[1..].to_vec());
+        }
+    }
+    (command.name.clone(), command.args.clone())
 }
 
 /// 一段简单命令：命令名、命令词本身、以及它后面的参数。
@@ -1354,7 +1374,8 @@ fn inline_code(name: &str, args: &[&Word]) -> Option<String> {
     None
 }
 
-/// `awk '…'`：程序是第一个非选项参数；`-f prog.awk` 的程序在文件里，不在范围。
+/// `awk '…'`：程序是第一个非选项参数；`-f prog.awk` 的程序在文件里，由
+/// [`check_awk_program_files`] 读一遍。
 fn positional_program(args: &[&Word]) -> Option<String> {
     let mut index = 0usize;
     while let Some(word) = args.get(index) {
@@ -1909,31 +1930,260 @@ fn check_sed_scripts(root: &Path, segment: &[&Word], depth: usize) -> Result<(),
     let Some(command) = invocation(segment) else {
         return Ok(());
     };
-    if command.name != "sed" {
+    // `busybox sed …`：真正执行的是第一个词（applet）。
+    let (name, args) = applet_parts(&command);
+    if name != "sed" {
         return Ok(());
     }
-    for index in sed_script_indices(&command.args) {
-        let script = command.args[index];
+    for index in sed_script_indices(&args) {
+        let script = args[index];
         if script.dynamic {
             return Err(ShellPathEscape {
                 token: script.text.clone(),
                 reason: "sed 脚本含变量或通配展开，无法静态确认内容".into(),
             });
         }
-        for action in sed_actions(&script.text) {
-            match action {
-                SedAction::Run(text) => check_executed_value(root, "sed e", &text, depth)?,
-                SedAction::Dynamic(reason) => {
-                    return Err(ShellPathEscape {
-                        token: script.text.clone(),
-                        reason: reason.into(),
-                    });
-                }
-                SedAction::File(path) => check_literal(root, &path, false)?,
+        check_sed_script_text(root, &script.text, &script.text, depth)?;
+    }
+    // `sed -f script.sed`：脚本在文件里，内容同样按 sed 语法看。
+    for word in sed_script_file_words(&args) {
+        check_sed_script_file(root, &word, depth)?;
+    }
+    Ok(())
+}
+
+/// 一份 sed 脚本里会碰到工作区外的动作。
+fn check_sed_script_text(
+    root: &Path,
+    script: &str,
+    token: &str,
+    depth: usize,
+) -> Result<(), ShellPathEscape> {
+    for action in sed_actions(script) {
+        match action {
+            SedAction::Run(text) => check_executed_value(root, "sed e", &text, depth)?,
+            SedAction::Dynamic(reason) => {
+                return Err(ShellPathEscape {
+                    token: token.to_string(),
+                    reason: reason.into(),
+                });
             }
+            SedAction::File(path) => check_literal(root, &path, false)?,
         }
     }
     Ok(())
+}
+
+/// `sed -f script.sed` / `--file=script.sed`：脚本不在命令行文本里。
+///
+/// `sed 'e cat /etc/passwd'` 早已按脚本检查，但 `-f` 只看脚本文件**路径**：
+/// 工作区里放一份 `e cat /etc/passwd`，`sed -f evil.sed` 就把边界整段绕过去。
+/// 文件存在时按 sed 语法逐条看；还不存在（同一条命令刚写出来）同样按
+/// 「算不准就拒绝」处理。
+fn check_sed_script_file(root: &Path, word: &Word, depth: usize) -> Result<(), ShellPathEscape> {
+    let raw = word.text.trim();
+    let source = match read_script_source(root, word)? {
+        ScriptSourceLookup::Found(source) => source,
+        ScriptSourceLookup::Missing => {
+            return Err(ShellPathEscape {
+                token: raw.to_string(),
+                reason: format!(
+                    "sed 脚本文件 {raw} 还不存在（可能由同一条命令刚生成），内容无法静态确认"
+                ),
+            });
+        }
+    };
+    if source.text.trim().is_empty() {
+        return Ok(());
+    }
+    if depth >= MAX_SCRIPT_DEPTH {
+        return Err(ShellPathEscape {
+            token: raw.to_string(),
+            reason: format!("sed 脚本嵌套超过 {MAX_SCRIPT_DEPTH} 层，无法确认内容"),
+        });
+    }
+    check_sed_script_text(root, &source.text, raw, depth + 1).map_err(|error| ShellPathEscape {
+        token: raw.to_string(),
+        reason: format!("sed 脚本文件 {raw} 的内容：{}", error.reason),
+    })
+}
+
+/// sed 的 `-f` / `--file`（含 `-fscript.sed`、`--file=script.sed`）取到的脚本文件。
+fn sed_script_file_words(args: &[&Word]) -> Vec<Word> {
+    let mut files = Vec::new();
+    let mut index = 0usize;
+    while let Some(word) = args.get(index) {
+        let text = word.text.as_str();
+        if text == "--" {
+            break;
+        }
+        if let Some(long) = text.strip_prefix("--") {
+            if let Some(value) = long.strip_prefix("file=") {
+                push_derived(&mut files, value, word);
+                index += 1;
+                continue;
+            }
+            if long == "file" {
+                push_next(&mut files, args, index);
+                index += 2;
+                continue;
+            }
+            // `--expression=…` 自带取值；其余长选项不带值。
+            index += 1;
+            continue;
+        }
+        if text == "-f" {
+            push_next(&mut files, args, index);
+            index += 2;
+            continue;
+        }
+        if let Some(value) = text.strip_prefix("-f") {
+            push_derived(&mut files, value, word);
+            index += 1;
+            continue;
+        }
+        if matches!(text, "-e" | "-l") {
+            index += 2;
+            continue;
+        }
+        if text.starts_with("-e") || text.starts_with("-l") {
+            index += 1;
+            continue;
+        }
+        if text.starts_with('-') && text.len() > 1 {
+            // 短选项连写：`-nf script.sed` 的 `f` 在最末尾，取值是下一个词。
+            if text.ends_with('f') {
+                push_next(&mut files, args, index);
+                index += 2;
+                continue;
+            }
+            index += 1;
+            continue;
+        }
+        // 位置参数是脚本本身或输入文件，不是 `-f` 的取值。
+        index += 1;
+    }
+    files
+}
+
+/// 把 `-f` / `--file` 后面那个词当成脚本文件。
+fn push_next(files: &mut Vec<Word>, args: &[&Word], index: usize) {
+    if let Some(next) = args.get(index + 1) {
+        files.push(copied_word(next));
+    }
+}
+
+/// 贴写形式（`--file=x`、`-fx`）里的取值合成一个词。
+fn push_derived(files: &mut Vec<Word>, value: &str, source: &Word) {
+    if value.is_empty() {
+        return;
+    }
+    files.push(Word {
+        text: value.to_string(),
+        dynamic: source.dynamic,
+        here_string: false,
+    });
+}
+
+fn copied_word(word: &Word) -> Word {
+    Word {
+        text: word.text.clone(),
+        dynamic: word.dynamic,
+        here_string: false,
+    }
+}
+
+/// `awk -f prog.awk`：程序在文件里。
+///
+/// `awk 'BEGIN{system("cat /etc/passwd")}'` 的内联程序早已按候选路径检查，
+/// 但 `-f` 只看了程序文件**路径**，文件里写什么没人看：工作区里放一份
+/// `BEGIN{system("cat /etc/passwd")}`，`awk -f evil.awk` 就绕过去了。
+fn check_awk_program_files(root: &Path, segment: &[&Word]) -> Result<(), ShellPathEscape> {
+    let Some(command) = invocation(segment) else {
+        return Ok(());
+    };
+    let (name, args) = applet_parts(&command);
+    if !POSITIONAL_PROGRAM.contains(&name.as_str()) {
+        return Ok(());
+    }
+    for word in awk_program_file_words(&args) {
+        check_awk_program_file(root, &word)?;
+    }
+    Ok(())
+}
+
+fn check_awk_program_file(root: &Path, word: &Word) -> Result<(), ShellPathEscape> {
+    let raw = word.text.trim();
+    let source = match read_script_source(root, word)? {
+        ScriptSourceLookup::Found(source) => source,
+        ScriptSourceLookup::Missing => {
+            return Err(ShellPathEscape {
+                token: raw.to_string(),
+                reason: format!(
+                    "awk 程序文件 {raw} 还不存在（可能由同一条命令刚生成），内容无法静态确认"
+                ),
+            });
+        }
+    };
+    if source.text.trim().is_empty() {
+        return Ok(());
+    }
+    check_program_text(root, &source.text).map_err(|error| ShellPathEscape {
+        token: raw.to_string(),
+        reason: format!("awk 程序文件 {raw} 的内容：{}", error.reason),
+    })
+}
+
+/// awk 的 `-f` / `--file`（含 `-fprog.awk`、`--file=prog.awk`）取到的程序文件。
+fn awk_program_file_words(args: &[&Word]) -> Vec<Word> {
+    let mut files = Vec::new();
+    let mut index = 0usize;
+    while let Some(word) = args.get(index) {
+        let text = word.text.as_str();
+        if text == "--" {
+            break;
+        }
+        if let Some(long) = text.strip_prefix("--") {
+            if let Some(value) = long.strip_prefix("file=") {
+                push_derived(&mut files, value, word);
+                index += 1;
+                continue;
+            }
+            if long == "file" {
+                push_next(&mut files, args, index);
+                index += 2;
+                continue;
+            }
+            if matches!(long, "field-separator" | "assign") {
+                index += 2;
+                continue;
+            }
+            index += 1;
+            continue;
+        }
+        if text == "-f" {
+            push_next(&mut files, args, index);
+            index += 2;
+            continue;
+        }
+        if let Some(value) = text.strip_prefix("-f") {
+            push_derived(&mut files, value, word);
+            index += 1;
+            continue;
+        }
+        if matches!(text, "-F" | "-v") {
+            index += 2;
+            continue;
+        }
+        if text.starts_with('-') && text.len() > 1 {
+            // `-F,` / `-vOFS=,` 这类贴写取值；它们不是程序文件。
+            index += 1;
+            continue;
+        }
+        // 第一个非选项参数就是程序文本，后面是输入文件 / 变量赋值。
+        break;
+    }
+    files
 }
 
 /// 这段命令里「是程序不是路径」的词：sed 脚本，以及编辑器 / 翻页器的命令。
@@ -1955,7 +2205,9 @@ fn sed_script_word_indices(segment: &[&Word]) -> Vec<usize> {
     let Some(command) = invocation(segment) else {
         return Vec::new();
     };
-    if command.name != "sed" {
+    // `busybox sed …` 的脚本同样由 [`check_sed_scripts`] 负责，通用逐词检查要跳过。
+    let (name, args) = applet_parts(&command);
+    if name != "sed" {
         return Vec::new();
     }
     let Some(base) = segment
@@ -1964,9 +2216,11 @@ fn sed_script_word_indices(segment: &[&Word]) -> Vec<usize> {
     else {
         return Vec::new();
     };
-    sed_script_indices(&command.args)
+    // `busybox` 和 applet 各占一个词，参数从第三个词开始。
+    let offset = if command.name == "busybox" { 2 } else { 1 };
+    sed_script_indices(&args)
         .into_iter()
-        .map(|index| base + 1 + index)
+        .map(|index| base + offset + index)
         .collect()
 }
 
@@ -4319,6 +4573,74 @@ mod tests {
         );
     }
 
+    /// `sed -f` / `awk -f` 的程序文件同样按内容检查。
+    #[test]
+    fn program_files_are_checked() {
+        let (_dir, root) = root();
+
+        // sed 脚本文件里的 `e` / `r` / `w` 与命令行里的脚本同一口径。
+        std::fs::write(root.join("evil.sed"), "e cat /etc/passwd\n").unwrap();
+        assert!(
+            denied(&root, "sed -f evil.sed notes.txt")
+                .reason
+                .contains("sed 脚本文件")
+        );
+        std::fs::write(root.join("read.sed"), "1r /etc/passwd\n").unwrap();
+        assert!(
+            denied(&root, "sed -f read.sed notes.txt")
+                .reason
+                .contains("sed 脚本文件")
+        );
+        // `s///e` 把替换结果当命令跑，静态看不见，同样拒绝。
+        std::fs::write(root.join("subst.sed"), "s/x/echo hi/e\n").unwrap();
+        assert!(
+            denied(&root, "sed -f subst.sed notes.txt")
+                .reason
+                .contains("sed 脚本文件")
+        );
+        // 普通替换脚本照常放行，几种写法都要认得出是同一个文件。
+        std::fs::write(root.join("ok.sed"), "s/a/b/\n").unwrap();
+        allowed(&root, "sed -n -f ok.sed notes.txt");
+        allowed(&root, "sed --file=ok.sed notes.txt");
+        allowed(&root, "sed -nf ok.sed notes.txt");
+        allowed(&root, "busybox sed -f ok.sed notes.txt");
+
+        std::fs::write(
+            root.join("evil.awk"),
+            "BEGIN{system(\"cat /etc/passwd\")}\n",
+        )
+        .unwrap();
+        assert!(
+            denied(&root, "awk -f evil.awk data.txt")
+                .reason
+                .contains("awk 程序文件")
+        );
+        std::fs::write(root.join("ok.awk"), "{print $1}\n").unwrap();
+        allowed(&root, "awk -f ok.awk data.txt");
+        allowed(&root, "awk --file=ok.awk -F, data.txt");
+        allowed(&root, "gawk -fok.awk -v n=1 data.txt");
+
+        // 文件还不存在：与解释器脚本同一条口径（先写后跑）。
+        assert!(
+            denied(&root, "sed -f not-created-yet.sed notes.txt")
+                .reason
+                .contains("还不存在")
+        );
+        assert!(
+            denied(&root, "awk -f not-created-yet.awk data.txt")
+                .reason
+                .contains("还不存在")
+        );
+        assert!(
+            denied(
+                &root,
+                "printf 'e cat /etc/passwd\n' > new.sed && sed -f new.sed x"
+            )
+            .reason
+            .contains("还不存在")
+        );
+    }
+
     /// `node -r` 预加载的 hook 文件同样按脚本内容检查。
     #[test]
     fn node_preloaded_hook_files_are_checked() {
@@ -4533,7 +4855,6 @@ mod tests {
             r#"node -e 'console.log("a/b")'"#,
             r#"node -e 'console.log(process.cwd())'"#,
             r#"awk -F/ '{print $1}'"#,
-            r#"awk -f prog.awk data.txt"#,
             r#"perl -e 'print "hello\n"'"#,
             r#"php -r 'echo 1+1;'"#,
         ] {
