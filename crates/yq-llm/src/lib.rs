@@ -14,7 +14,7 @@
 //! 因此组装遵循 SPEC 第四节：
 //! ```text
 //! messages[0] = system  ← 固定区全文（系统提示 + 工具定义 + persona + 静态指令），字节级固定
-//! messages[1..] = 动态区（本轮记忆注入 + 历史对话 + 当前用户消息），只追加
+//! messages[1..] = 动态区（本轮记忆注入 + 历史对话 + 环境说明 + 当前用户消息），只追加
 //! ```
 //! **固定区必须整个塞进 `messages[0]` 且永不变化** —— 只要它不变，provider 就能命中缓存。
 
@@ -23,7 +23,7 @@ pub mod client;
 pub mod config;
 pub mod types;
 
-pub use assemble::{AssembledRequest, build_chat_request};
+pub use assemble::{AssembledRequest, build_chat_request, build_chat_request_with_context};
 pub use client::{LlmClient, SharedHttpClient};
 pub use config::LlmConfig;
 pub use types::{

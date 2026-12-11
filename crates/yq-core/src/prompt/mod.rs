@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! [固定区] 系统提示 + 工具定义 + persona + 静态指令
-//! [动态区] 本轮记忆注入（追加） + 历史对话 + 当前用户消息
+//! [动态区] 本轮记忆注入（追加） + 历史对话 + 环境说明（「现在」） + 当前用户消息
 //! ```
 //!
 //! 硬性规则：
@@ -12,10 +12,14 @@
 //!   2. 记忆注入只能**追加**，不得前置、不得插入固定区
 //!   3. 工具定义顺序确定，不因运行时状态重排
 //!   4. 工具结果、心跳消息、子代理摘要只能出现在动态区
+//!   5. 时间戳只能以「环境说明」形态出现在动态区**最末**（见 `clock`），
+//!      且必须排在最后一条用户消息之前 —— 越靠前，被截断的前缀缓存越长
 
+pub mod clock;
 pub mod context;
 pub mod prefix;
 
+pub use clock::{current_time_notice, time_notice};
 pub use context::{BuiltContext, ContextBuilder};
 pub use prefix::StaticPrefix;
 

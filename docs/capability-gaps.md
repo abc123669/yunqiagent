@@ -23,7 +23,7 @@ SEC-05 静态旁路清理转到补齐能力上限，这份文档就是那次转�
 | 前台没有联网取页能力；`explore` 只服务后台 Life 循环，且只读 + 域名白名单 | `crates/yq-life/src/explore.rs:36`（`host_allowed`） | 用户贴一个链接，前台只能靠 `bash curl` 自己拼，没有统一的白名单与 `<untrusted>` 包裹 |
 | 没有「向用户提问」的通道 | `crates/yq-core/src/tools/mod.rs:146` 起无此工具 | 长任务里遇到歧义只能猜；伙伴应当能停下来问一句 |
 | 没有文件检索工具（按名/按内容） | 同上 | 只能靠 `bash grep`/`find`，边界开启时还受命令文本检查限制 |
-| 没有时间工具，也没有时间注入 | `crates/yq-core/src/prompt/prefix.rs:38`（固定区组成）、`crates/yq-cli/src/agent.rs:798`（`respond`） | 模型不知道「今天几号、现在几点」，`明天`/`这周` 这类相对时间无法可靠换算 |
+| ~~没有时间注入~~（2026-12-11 已补：`respond` 每轮把「现在」放进动态区尾部，见 `crates/yq-core/src/prompt/clock.rs`、`crates/yq-llm/src/assemble.rs` 的 `build_chat_request_with_context`；固定区字节不变） | `crates/yq-core/src/prompt/prefix.rs:38`（固定区组成）、`crates/yq-cli/src/agent.rs`（`respond`） | 剩「没有独立的时间工具」：模型能读日期时间，但不能主动换算别的时区或做时间运算 |
 
 ## 二、长期记忆与跨会话上下文
 
@@ -90,7 +90,7 @@ SEC-05 静态旁路清理转到补齐能力上限，这份文档就是那次转�
 
 ## 推进顺序（后续每轮取一项，一个 PR）
 
-1. **时间感知**：把「现在」注入动态区（不动固定区字节），让相对时间可换算。
+1. ~~**时间感知**：把「现在」注入动态区（不动固定区字节），让相对时间可换算。~~ 已完成（2026-12-11）。
 2. ~~**REPL 跨会话续聊**：与桌面桥对齐，按会话 ID 回读最近若干条。~~ 已完成（2026-12-11，`--session` 路径）。
 3. **会话归档**：会话结束/`/new` 时写 `session_summary`，下一轮自动带上。
 4. **persona 读写入口**：`yq persona show|set`，并支持会话内热加载。
