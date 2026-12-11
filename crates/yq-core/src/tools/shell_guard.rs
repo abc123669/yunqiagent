@@ -60,6 +60,11 @@
 //!   与 `Match exec "…"` 是本地命令，`Include` 的简单路径跟着读（带通配或
 //!   变量的按动态内容拒绝）。`ssh -o ProxyCommand=…` 早已在命令文本里查过，
 //!   `-F` 这条一直只看路径。
+//! * `make` 读到的 Makefile 同样按命令文本检查：TAB 开头的配方（先剥掉行首的
+//!   `@` / `-` / `+`）、行内配方（`all: ; cat /etc/passwd`）、`$(shell …)` 与
+//!   `NAME != …` 赋值逐条检查，`include` 的简单路径跟着读（相对 Makefile 所在
+//!   目录）。没有 `-f` 时按 `GNUmakefile` / `makefile` / `Makefile` 的顺序找
+//!   工作区里的文件；`-f -` 与含变量 / 通配的 include 目标按「算不准就拒绝」处理。
 //! * 会被程序当命令执行的赋值 / 配置值也算命令文本：`GIT_SSH_COMMAND=…`、
 //!   `GIT_PAGER=…`、`PAGER`、`EDITOR` / `VISUAL`、`GIT_EXTERNAL_DIFF`、
 //!   `LESSOPEN`，以及 `git -c core.pager=…` / `core.sshCommand` / `diff.external`
@@ -280,6 +285,7 @@ fn check_one_segment(
     check_env_split_string(root, segment, depth)?;
     check_git_subcommands(root, segment, depth)?;
     check_sed_scripts(root, segment, depth)?;
+    check_makefiles(root, segment, depth)?;
     check_interactive_commands(root, segment, depth)?;
     Ok(())
 }
@@ -2592,6 +2598,560 @@ fn awk_program_file_words(args: &[&Word]) -> Vec<Word> {
         break;
     }
     files
+}
+
+/// 会读 Makefile 的 `make` 变体。
+const MAKE_PROGRAMS: &[&str] = &["make", "gmake", "bmake", "mingw32-make"];
+
+/// 没有 `-f` 时 `make` 的工作区查找顺序（GNU make 的顺序）。
+const DEFAULT_MAKEFILES: &[&str] = &["GNUmakefile", "makefile", "Makefile"];
+
+/// 短选项里还带走一个词的：`-j4` 的 `4`、`-fevil.mk` 的文件名都贴在选项后面。
+const MAKE_SHORT_VALUED: &[char] = &['C', 'f', 'j', 'l', 'o', 'W', 'I'];
+
+/// 一次 `make` 调用里读到的东西：`-C` 目录、`-f` 文件、`--eval` 片段。
+struct MakeScan {
+    dir: Option<Word>,
+    files: Vec<Word>,
+    fragments: Vec<Word>,
+}
+
+/// `make` 的配方写在 Makefile 文件里（SEC-05）。
+///
+/// `make` 不带任何参数就会读工作区里的 `Makefile`，TAB 开头的每一行都是一条
+/// 交给 shell 的命令；`make -f evil.mk` 指到的文件、`--eval='…'` 的片段同理。
+/// 命令行文本里只有一个文件名，命令本身看不见：工作区里放一份
+/// `all: ; cat /etc/passwd`，`make` 就把它跑掉了。文件存在时逐条检查配方；
+/// 文件还不存在（同一条命令刚写出来）同样按「算不准就拒绝」处理。
+fn check_makefiles(root: &Path, segment: &[&Word], depth: usize) -> Result<(), ShellPathEscape> {
+    let Some(command) = invocation(segment) else {
+        return Ok(());
+    };
+    let (name, args) = applet_parts(&command);
+    if !MAKE_PROGRAMS.contains(&name.as_str()) {
+        return Ok(());
+    }
+    let scan = make_scan(&args);
+    for fragment in &scan.fragments {
+        let raw = fragment.text.trim();
+        if raw.is_empty() {
+            continue;
+        }
+        check_makefile_text(root, raw, &format!("make --eval `{raw}`"), 0, "").map_err(
+            |error| ShellPathEscape {
+                token: raw.to_string(),
+                reason: format!("make --eval 片段的内容：{}", error.reason),
+            },
+        )?;
+    }
+    if !scan.files.is_empty() {
+        for word in &scan.files {
+            check_makefile(root, word, depth)?;
+        }
+        return Ok(());
+    }
+    // 没有 `-f`：`make` 自己在目录里找工作区里的 Makefile（GNUmakefile 优先）。
+    let directory = match &scan.dir {
+        Some(word) => {
+            let raw = word.text.trim();
+            if raw.is_empty() {
+                None
+            } else {
+                if word.dynamic {
+                    return Err(ShellPathEscape {
+                        token: raw.to_string(),
+                        reason: "make -C 的目录含变量或通配展开，无法静态确认 Makefile".into(),
+                    });
+                }
+                Some(raw.to_string())
+            }
+        }
+        None => None,
+    };
+    for candidate in DEFAULT_MAKEFILES {
+        let rel = match &directory {
+            Some(dir) => format!("{}/{}", dir.trim_end_matches('/'), candidate),
+            None => (*candidate).to_string(),
+        };
+        if !root.join(&rel).is_file() {
+            continue;
+        }
+        let word = Word {
+            text: rel,
+            dynamic: false,
+            here_string: false,
+        };
+        return check_makefile(root, &word, depth);
+    }
+    Ok(())
+}
+
+/// 把 `make` 的参数分成目录、Makefile 文件与 `--eval` 片段。
+fn make_scan(args: &[&Word]) -> MakeScan {
+    let mut scan = MakeScan {
+        dir: None,
+        files: Vec::new(),
+        fragments: Vec::new(),
+    };
+    let mut index = 0usize;
+    while let Some(word) = args.get(index) {
+        let text = word.text.as_str();
+        if text == "--" {
+            break;
+        }
+        if let Some(long) = text.strip_prefix("--") {
+            if let Some(value) = long.strip_prefix("directory=") {
+                let mut dirs = Vec::new();
+                push_derived(&mut dirs, value, word);
+                scan.dir = dirs.pop();
+                index += 1;
+                continue;
+            }
+            if let Some(value) = long.strip_prefix("file=") {
+                push_derived(&mut scan.files, value, word);
+                index += 1;
+                continue;
+            }
+            if let Some(value) = long.strip_prefix("makefile=") {
+                push_derived(&mut scan.files, value, word);
+                index += 1;
+                continue;
+            }
+            if let Some(value) = long.strip_prefix("eval=") {
+                push_derived(&mut scan.fragments, value, word);
+                index += 1;
+                continue;
+            }
+            match long {
+                "directory" => {
+                    scan.dir = args.get(index + 1).map(|word| copied_word(word));
+                    index += 2;
+                    continue;
+                }
+                "file" | "makefile" => {
+                    push_next(&mut scan.files, args, index);
+                    index += 2;
+                    continue;
+                }
+                "eval" => {
+                    push_next(&mut scan.fragments, args, index);
+                    index += 2;
+                    continue;
+                }
+                // `--jobs=8` / `--load-average=4` 这类长选项自带取值，不影响定位。
+                _ => {
+                    index += 1;
+                    continue;
+                }
+            }
+        }
+        if text.starts_with('-') && text.len() > 1 {
+            let mut consumed = false;
+            for (offset, ch) in text.char_indices().skip(1) {
+                if !MAKE_SHORT_VALUED.contains(&ch) {
+                    continue;
+                }
+                let value = &text[offset + ch.len_utf8()..];
+                match ch {
+                    'f' => {
+                        if value.is_empty() {
+                            push_next(&mut scan.files, args, index);
+                            consumed = true;
+                        } else {
+                            push_derived(&mut scan.files, value, word);
+                        }
+                    }
+                    'C' => {
+                        if value.is_empty() {
+                            scan.dir = args.get(index + 1).map(|word| copied_word(word));
+                            consumed = true;
+                        } else {
+                            let mut dirs = Vec::new();
+                            push_derived(&mut dirs, value, word);
+                            scan.dir = dirs.pop();
+                        }
+                    }
+                    // `-j` / `-l` 的取值可省略：只有下一个词是数字才算它的取值，
+                    // 否则 `make -j -f evil.mk` 会把这个 `-f` 当成 `-j` 的值吃掉。
+                    'j' | 'l' => {
+                        if value.is_empty()
+                            && args
+                                .get(index + 1)
+                                .is_some_and(|next| next.text.trim().parse::<f64>().is_ok())
+                        {
+                            consumed = true;
+                        }
+                    }
+                    // `-o old` / `-W file` / `-I dir` 的取值不是 Makefile。
+                    _ => {
+                        if value.is_empty() {
+                            consumed = true;
+                        }
+                    }
+                }
+                break;
+            }
+            index += if consumed { 2 } else { 1 };
+            continue;
+        }
+        // 第一个非选项词是目标名，后面都是目标名。
+        break;
+    }
+    scan
+}
+
+/// 一个 `-f` 指到的 Makefile：内容同样是命令文本。
+fn check_makefile(root: &Path, word: &Word, depth: usize) -> Result<(), ShellPathEscape> {
+    let raw = word.text.trim();
+    if raw == "-" {
+        return Err(ShellPathEscape {
+            token: raw.to_string(),
+            reason: "make 从 stdin 读 Makefile（`-f -`），内容无法静态确认".into(),
+        });
+    }
+    let source = match read_script_source(root, word)? {
+        ScriptSourceLookup::Found(source) => source,
+        ScriptSourceLookup::Missing => {
+            return Err(ShellPathEscape {
+                token: raw.to_string(),
+                reason: format!(
+                    "Makefile {raw} 还不存在（可能由同一条命令刚生成），内容无法静态确认"
+                ),
+            });
+        }
+    };
+    if depth >= MAX_SCRIPT_DEPTH {
+        return Err(ShellPathEscape {
+            token: raw.to_string(),
+            reason: format!("Makefile 嵌套超过 {MAX_SCRIPT_DEPTH} 层，无法确认内容"),
+        });
+    }
+    let prefix = makefile_prefix(raw);
+    check_makefile_text(root, &source.text, raw, depth + 1, &prefix).map_err(|error| {
+        ShellPathEscape {
+            token: raw.to_string(),
+            reason: format!("Makefile {raw} 的内容：{}", error.reason),
+        }
+    })
+}
+
+/// Makefile 所在目录（带结尾 `/`），`include` 的相对路径按它解析。
+fn makefile_prefix(raw: &str) -> String {
+    match raw.rfind('/') {
+        Some(index) => raw[..=index].to_string(),
+        None => String::new(),
+    }
+}
+
+/// 一份 Makefile 文本里会被当成命令执行的部分。
+fn check_makefile_text(
+    root: &Path,
+    text: &str,
+    token: &str,
+    depth: usize,
+    prefix: &str,
+) -> Result<(), ShellPathEscape> {
+    let mut in_define = false;
+    for line in makefile_logical_lines(text) {
+        let head = line.trim_start();
+        if in_define {
+            if head == "endef" || head.starts_with("endef ") {
+                in_define = false;
+                continue;
+            }
+            // `define` 里的正文是文本，不是命令；只有 `$(shell …)` 会执行。
+            check_make_shell_calls(root, &line, token, depth)?;
+            continue;
+        }
+        if ["define ", "override define ", "export define "]
+            .iter()
+            .any(|prefix| head.starts_with(prefix))
+        {
+            in_define = true;
+            continue;
+        }
+        // 配方：TAB 开头，行首的 `@` / `-` / `+` 是 make 的修饰，不交给 shell。
+        if line.starts_with('\t') {
+            let recipe = strip_recipe_prefixes(line.trim_start_matches('\t').trim_end());
+            if recipe.is_empty() {
+                continue;
+            }
+            check_command_text(root, recipe, depth).map_err(|error| ShellPathEscape {
+                token: token.to_string(),
+                reason: format!("配方 `{recipe}`：{}", error.reason),
+            })?;
+            continue;
+        }
+        let body = strip_make_comment(&line);
+        if let Some(paths) = make_include_paths(body) {
+            for path in paths {
+                if path.is_empty() {
+                    continue;
+                }
+                if path.starts_with('/') || path.contains(['$', '*', '?', '[', '%', '~']) {
+                    return Err(ShellPathEscape {
+                        token: token.to_string(),
+                        reason: format!("include 目标 {path} 含变量或通配展开，无法静态确认内容"),
+                    });
+                }
+                let rel = format!("{prefix}{path}");
+                let word = Word {
+                    text: rel,
+                    dynamic: false,
+                    here_string: false,
+                };
+                check_makefile(root, &word, depth)?;
+            }
+            continue;
+        }
+        // `all: ; cat /etc/passwd`：行内配方同样交给 shell。
+        if let Some(recipe) = inline_recipe(body) {
+            if !recipe.is_empty() {
+                check_command_text(root, recipe, depth).map_err(|error| ShellPathEscape {
+                    token: token.to_string(),
+                    reason: format!("行内配方 `{recipe}`：{}", error.reason),
+                })?;
+            }
+        }
+        check_make_shell_calls(root, body, token, depth)?;
+        // `DATA != cat /etc/passwd`：右边整段交给 shell。
+        if let Some(command) = shell_assignment(body) {
+            if !command.is_empty() {
+                check_command_text(root, command, depth).map_err(|error| ShellPathEscape {
+                    token: token.to_string(),
+                    reason: format!("`!=` 赋值 `{command}`：{}", error.reason),
+                })?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 把 `\` 续行合成一条逻辑行（TAB 行与非 TAB 行都这么连）。
+fn makefile_logical_lines(text: &str) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    for line in text.lines() {
+        if line_continues(line) {
+            current.push_str(line.trim_end().trim_end_matches('\\'));
+            current.push(' ');
+            continue;
+        }
+        current.push_str(line);
+        lines.push(std::mem::take(&mut current));
+    }
+    if !current.trim().is_empty() {
+        lines.push(current);
+    }
+    lines
+}
+
+/// 行尾的 `\` 是续行；`\\` 是转义的反斜杠，不续行。
+fn line_continues(line: &str) -> bool {
+    let trimmed = line.trim_end();
+    trimmed.chars().rev().take_while(|ch| *ch == '\\').count() % 2 == 1
+}
+
+/// 配方行首的 `@`（不回显）/ `-`（忽略错误）/ `+`（即使 -n 也执行）。
+fn strip_recipe_prefixes(line: &str) -> &str {
+    let mut rest = line.trim_start();
+    loop {
+        match rest.chars().next() {
+            Some('@') | Some('-') | Some('+') => rest = rest[1..].trim_start(),
+            _ => return rest,
+        }
+    }
+}
+
+/// 剥掉 make 注释（`#` 到行尾）；`\#` 是字面量，`$(…)` 里的 `#` 不算注释。
+fn strip_make_comment(line: &str) -> &str {
+    let mut escaped = false;
+    let mut depth = 0usize;
+    let chars: Vec<(usize, char)> = line.char_indices().collect();
+    let mut index = 0usize;
+    while index < chars.len() {
+        let (offset, ch) = chars[index];
+        if escaped {
+            escaped = false;
+            index += 1;
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            '$' => {
+                if chars
+                    .get(index + 1)
+                    .is_some_and(|(_, next)| *next == '(' || *next == '{')
+                {
+                    depth += 1;
+                    index += 2;
+                    continue;
+                }
+            }
+            ')' | '}' if depth > 0 => depth -= 1,
+            '#' if depth == 0 => return &line[..offset],
+            _ => {}
+        }
+        index += 1;
+    }
+    line
+}
+
+/// `include` / `-include` / `sinclude` 后面那串文件。
+fn make_include_paths(body: &str) -> Option<Vec<&str>> {
+    let trimmed = body.trim_start();
+    let end = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
+    let directive = &trimmed[..end];
+    if !matches!(directive, "include" | "-include" | "sinclude") {
+        return None;
+    }
+    Some(trimmed[end..].split_whitespace().collect())
+}
+
+/// `target: ; recipe` 里 `;` 后面的配方（`$(…)`/`${…}` 里的 `;` 不算）。
+fn inline_recipe(body: &str) -> Option<&str> {
+    let chars: Vec<(usize, char)> = body.char_indices().collect();
+    let mut depth = 0usize;
+    let mut colon = false;
+    let mut index = 0usize;
+    while index < chars.len() {
+        let (offset, ch) = chars[index];
+        if ch == '$'
+            && chars
+                .get(index + 1)
+                .is_some_and(|(_, next)| *next == '(' || *next == '{')
+        {
+            depth += 1;
+            index += 2;
+            continue;
+        }
+        if depth > 0 {
+            if ch == ')' || ch == '}' {
+                depth -= 1;
+            }
+            index += 1;
+            continue;
+        }
+        match ch {
+            ':' => colon = true,
+            ';' if colon => return Some(body[offset + ch.len_utf8()..].trim()),
+            _ => {}
+        }
+        index += 1;
+    }
+    None
+}
+
+/// `$(shell …)` / `${shell …}` 里的命令。
+fn check_make_shell_calls(
+    root: &Path,
+    text: &str,
+    token: &str,
+    depth: usize,
+) -> Result<(), ShellPathEscape> {
+    for call in make_shell_calls(text) {
+        let command = call.trim();
+        if command.is_empty() {
+            continue;
+        }
+        check_command_text(root, command, depth).map_err(|error| ShellPathEscape {
+            token: token.to_string(),
+            reason: format!("`$(shell {command})`：{}", error.reason),
+        })?;
+    }
+    Ok(())
+}
+
+fn make_shell_calls(text: &str) -> Vec<String> {
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let mut calls = Vec::new();
+    let mut index = 0usize;
+    while index + 2 < chars.len() {
+        if chars[index].1 != '$' {
+            index += 1;
+            continue;
+        }
+        let open = chars[index + 1].1;
+        if open != '(' && open != '{' {
+            index += 1;
+            continue;
+        }
+        let close = if open == '(' { ')' } else { '}' };
+        let mut name_end = index + 2;
+        while name_end < chars.len()
+            && (chars[name_end].1.is_ascii_alphanumeric()
+                || chars[name_end].1 == '-'
+                || chars[name_end].1 == '_')
+        {
+            name_end += 1;
+        }
+        let name: String = chars[index + 2..name_end]
+            .iter()
+            .map(|(_, ch)| *ch)
+            .collect();
+        if name != "shell" || name_end >= chars.len() {
+            index += 1;
+            continue;
+        }
+        let mut depth = 1usize;
+        let mut end = None;
+        let mut cursor = name_end;
+        while cursor < chars.len() {
+            let ch = chars[cursor].1;
+            if ch == open {
+                depth += 1;
+            } else if ch == close {
+                depth -= 1;
+                if depth == 0 {
+                    end = Some(cursor);
+                    break;
+                }
+            }
+            cursor += 1;
+        }
+        let Some(end_index) = end else {
+            break;
+        };
+        let start_byte = chars[name_end].0;
+        let end_byte = chars[end_index].0;
+        if start_byte < end_byte {
+            calls.push(text[start_byte..end_byte].to_string());
+        }
+        index = end_index + 1;
+    }
+    calls
+}
+
+/// `NAME != command`：make 把右边整段交给 shell，取值是命令输出。
+fn shell_assignment(body: &str) -> Option<&str> {
+    let chars: Vec<(usize, char)> = body.char_indices().collect();
+    let mut depth = 0usize;
+    let mut index = 0usize;
+    while index < chars.len() {
+        let (_, ch) = chars[index];
+        if ch == '$'
+            && chars
+                .get(index + 1)
+                .is_some_and(|(_, next)| *next == '(' || *next == '{')
+        {
+            depth += 1;
+            index += 2;
+            continue;
+        }
+        if depth > 0 {
+            if ch == ')' || ch == '}' {
+                depth -= 1;
+            }
+            index += 1;
+            continue;
+        }
+        if ch == '!' && chars.get(index + 1).is_some_and(|(_, next)| *next == '=') {
+            let offset = chars[index + 1].0;
+            return Some(body[offset + 1..].trim());
+        }
+        index += 1;
+    }
+    None
 }
 
 /// 这段命令里「是程序不是路径」的词：sed 脚本，以及编辑器 / 翻页器的命令。
@@ -6333,5 +6893,99 @@ mod tests {
                 panic!("正常 `:put` 被误拒: {command} -> {error}");
             }
         }
+    }
+
+    /// `make` 读到的 Makefile 里的配方也是命令文本（SEC-05）。
+    ///
+    /// `make` 不带任何参数就会读工作区里的 `Makefile`，TAB 开头的每一行都是
+    /// 一条交给 shell 的命令；`make -f evil.mk` 指到的文件同理。命令行文本里
+    /// 只有一个文件名，命令本身看不见，边界整段被绕过去。
+    #[test]
+    fn makefile_recipes_are_checked() {
+        let (_dir, root) = root();
+
+        // 不带任何选项的 `make` 就会读工作区里的 Makefile。
+        std::fs::write(root.join("Makefile"), "all:\n\tcat /etc/passwd\n").unwrap();
+        let escape = denied(&root, "make");
+        assert!(escape.reason.contains("Makefile"), "{escape}");
+
+        // `-f` / `--file=` 指到的文件同样按内容检查。
+        std::fs::write(root.join("evil.mk"), "all:\n\tls /tmp\n").unwrap();
+        assert!(denied(&root, "make -f evil.mk").reason.contains("evil.mk"));
+        assert!(
+            denied(&root, "make --file=evil.mk")
+                .reason
+                .contains("evil.mk")
+        );
+        assert!(
+            denied(&root, "make -j4 -f evil.mk")
+                .reason
+                .contains("evil.mk")
+        );
+        // `-j` 的值可省略：`make -j -f evil.mk` 的 `-f` 不能被当成 `-j` 的取值吃掉。
+        assert!(
+            denied(&root, "make -j -f evil.mk")
+                .reason
+                .contains("evil.mk")
+        );
+
+        // 行内配方（`all: ; cmd`）不在 TAB 行里，也是交给 shell 执行的。
+        std::fs::write(root.join("inline.mk"), "all: ; cat /etc/passwd\n").unwrap();
+        assert!(
+            denied(&root, "make -f inline.mk")
+                .reason
+                .contains("inline.mk")
+        );
+
+        // `$(shell …)` 在变量赋值、条件里同样会执行。
+        std::fs::write(
+            root.join("shell.mk"),
+            "DATA := $(shell cat /etc/shadow)\nall:\n\t@echo ok\n",
+        )
+        .unwrap();
+        assert!(
+            denied(&root, "make -f shell.mk")
+                .reason
+                .contains("shell.mk")
+        );
+        // `!=` 赋值把右边整段交给 shell。
+        std::fs::write(
+            root.join("bang.mk"),
+            "DATA != cat /etc/shadow\nall:\n\t@echo ok\n",
+        )
+        .unwrap();
+        assert!(denied(&root, "make -f bang.mk").reason.contains("bang.mk"));
+
+        // `include` 把配方藏到另一个文件里。
+        std::fs::write(
+            root.join("main.mk"),
+            "include sub/evil.mk\nall:\n\t@echo ok\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub/evil.mk"), "all:\n\tcat /etc/passwd\n").unwrap();
+        assert!(denied(&root, "make -f main.mk").reason.contains("evil.mk"));
+
+        // `--eval` 的片段本身就是 makefile 文本。
+        assert!(
+            denied(&root, "make --eval='all: ; cat /etc/passwd'")
+                .reason
+                .contains("--eval")
+        );
+
+        // `make -f -` 从 stdin 读 Makefile，内容静态看不见。
+        assert!(denied(&root, "make -f -").reason.contains("stdin"));
+
+        // 正常项目里的 Makefile 照常放行。
+        std::fs::write(
+            root.join("ok.mk"),
+            "CC := cc\nall:\n\t@$(CC) -o target/app src/main.c\n\tcargo test --workspace\n",
+        )
+        .unwrap();
+        allowed(&root, "make -f ok.mk");
+        // 工作区里没有 Makefile 时不读任何文件。
+        std::fs::remove_file(root.join("Makefile")).unwrap();
+        allowed(&root, "make");
+        allowed(&root, "make test");
     }
 }
