@@ -54,6 +54,10 @@
 //!   （`bash <<< 'cat /etc/passwd'`）和 `echo` / `printf` 管道喂入
 //!   （`echo 'cat /etc/passwd' | bash`）。接收方不是解释器、或者给了脚本文件
 //!   （`echo … | bash run.sh`）时，stdin 仍是数据。
+//! * `ssh -F config` 指到的配置文件同样读一遍：`ProxyCommand` / `LocalCommand`
+//!   与 `Match exec "…"` 是本地命令，`Include` 的简单路径跟着读（带通配或
+//!   变量的按动态内容拒绝）。`ssh -o ProxyCommand=…` 早已在命令文本里查过，
+//!   `-F` 这条一直只看路径。
 //! * 会被程序当命令执行的赋值 / 配置值也算命令文本：`GIT_SSH_COMMAND=…`、
 //!   `GIT_PAGER=…`、`PAGER`、`EDITOR` / `VISUAL`、`GIT_EXTERNAL_DIFF`、
 //!   `LESSOPEN`，以及 `git -c core.pager=…` / `core.sshCommand` / `diff.external`
@@ -269,6 +273,7 @@ fn check_one_segment(
     check_awk_program_files(root, segment)?;
     check_argument_commands(root, segment, depth)?;
     check_option_commands(root, segment, depth)?;
+    check_ssh_config(root, segment, depth)?;
     check_positional_commands(root, segment, depth)?;
     check_env_split_string(root, segment, depth)?;
     check_git_subcommands(root, segment, depth)?;
@@ -1755,6 +1760,170 @@ fn check_option_commands(
         index += consumed;
     }
     Ok(())
+}
+
+/// `ssh -F config`：配置文件里的命令同样会被 ssh 执行。
+///
+/// `ssh -o ProxyCommand=…` 早已按命令文本检查，但 `-F` 指到的文件只看路径：
+/// 工作区里放一份 `ProxyCommand cat /etc/passwd`，`ssh -F evil.conf host` 就把
+/// 边界绕过去了。`ProxyCommand` / `LocalCommand` / `Match exec …` 都按命令文本查；
+/// `Include` 的简单路径跟着读（相对路径按配置文件所在目录解析），带通配或
+/// 变量的按「算不准就拒绝」处理。
+fn check_ssh_config(root: &Path, segment: &[&Word], depth: usize) -> Result<(), ShellPathEscape> {
+    let Some(command) = invocation(segment) else {
+        return Ok(());
+    };
+    if command.name != "ssh" {
+        return Ok(());
+    }
+    let mut index = 0usize;
+    while let Some(word) = command.args.get(index) {
+        let text = word.text.as_str();
+        if text == "--" {
+            break;
+        }
+        let file = if text == "-F" {
+            let next = command.args.get(index + 1).copied().map(copied_word);
+            index += 2;
+            next
+        } else if let Some(rest) = text.strip_prefix("-F") {
+            index += 1;
+            if rest.is_empty() {
+                None
+            } else {
+                Some(Word {
+                    text: rest.to_string(),
+                    dynamic: word.dynamic,
+                    here_string: false,
+                })
+            }
+        } else {
+            index += 1;
+            continue;
+        };
+        let Some(file) = file else {
+            continue;
+        };
+        if file.text.trim() == "none" {
+            continue;
+        }
+        check_ssh_config_file(root, &file, depth)?;
+    }
+    Ok(())
+}
+
+fn check_ssh_config_file(root: &Path, word: &Word, depth: usize) -> Result<(), ShellPathEscape> {
+    let raw = word.text.trim();
+    let source = match read_script_source(root, word)? {
+        ScriptSourceLookup::Found(source) => source,
+        ScriptSourceLookup::Missing => {
+            return Err(ShellPathEscape {
+                token: raw.to_string(),
+                reason: format!(
+                    "ssh 配置文件 {raw} 还不存在（可能由同一条命令刚生成），内容无法静态确认"
+                ),
+            });
+        }
+    };
+    if source.text.trim().is_empty() {
+        return Ok(());
+    }
+    if depth >= MAX_SCRIPT_DEPTH {
+        return Err(ShellPathEscape {
+            token: raw.to_string(),
+            reason: format!("ssh 配置嵌套超过 {MAX_SCRIPT_DEPTH} 层，无法确认内容"),
+        });
+    }
+    let directory = resolve(root, raw)?.parent().map(Path::to_path_buf);
+    check_ssh_config_text(root, &source.text, directory.as_deref(), raw, depth + 1).map_err(
+        |error| ShellPathEscape {
+            token: raw.to_string(),
+            reason: format!("ssh 配置文件 {raw} 的内容：{}", error.reason),
+        },
+    )
+}
+
+/// 一份 ssh 配置里的命令项。
+fn check_ssh_config_text(
+    root: &Path,
+    text: &str,
+    directory: Option<&Path>,
+    token: &str,
+    depth: usize,
+) -> Result<(), ShellPathEscape> {
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((keyword, rest)) = line.split_once(|c: char| c.is_whitespace() || c == '=') else {
+            continue;
+        };
+        let rest = rest.trim_start_matches([' ', '\t', '=']);
+        match keyword.to_ascii_lowercase().as_str() {
+            "proxycommand" | "localcommand" => {
+                check_executed_value(root, &format!("ssh 配置 {keyword}"), rest, depth)?;
+            }
+            "match" => {
+                for script in match_exec_commands(rest) {
+                    check_executed_value(root, "ssh 配置 Match exec", &script, depth)?;
+                }
+            }
+            "include" => {
+                for pattern in rest.split_whitespace() {
+                    if pattern.contains(['*', '?', '[', '%', '$']) {
+                        return Err(ShellPathEscape {
+                            token: token.to_string(),
+                            reason: format!(
+                                "ssh 配置 Include {pattern} 含通配或变量，无法静态确认内容"
+                            ),
+                        });
+                    }
+                    let path = match directory {
+                        Some(directory) => directory.join(pattern),
+                        None => Path::new(pattern).to_path_buf(),
+                    };
+                    let word = Word {
+                        text: path.to_string_lossy().into_owned(),
+                        dynamic: false,
+                        here_string: false,
+                    };
+                    check_ssh_config_file(root, &word, depth)?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// `Match exec "cmd"` 里的命令；`Match` 的其余条件不执行任何东西。
+fn match_exec_commands(rest: &str) -> Vec<String> {
+    let mut commands = Vec::new();
+    let mut tokens = rest.split_whitespace().peekable();
+    while let Some(token) = tokens.next() {
+        if !token.eq_ignore_ascii_case("exec") {
+            continue;
+        }
+        let Some(next) = tokens.next() else {
+            break;
+        };
+        if let Some(quoted) = next.strip_prefix('"') {
+            let mut command = quoted.to_string();
+            // 引号里的内容可能被空格拆成几个词，拼回到结束引号为止。
+            while !command.ends_with('"') {
+                let Some(part) = tokens.next() else {
+                    break;
+                };
+                command.push(' ');
+                command.push_str(part);
+            }
+            commands.push(command.trim_matches('"').to_string());
+        } else {
+            commands.push(next.to_string());
+        }
+    }
+    commands
 }
 
 /// `ssh -o` 的取值里会被 ssh 拿去执行的那两项。
@@ -4570,6 +4739,56 @@ mod tests {
             denied(&root, "bash \"$SCRIPT\"")
                 .reason
                 .contains("脚本文件")
+        );
+    }
+
+    /// `ssh -F` 的配置文件里的命令同样检查。
+    #[test]
+    fn ssh_config_files_are_checked() {
+        let (_dir, root) = root();
+
+        std::fs::write(
+            root.join("evil.conf"),
+            "Host *\n  ProxyCommand cat /etc/passwd\n",
+        )
+        .unwrap();
+        assert!(
+            denied(&root, "ssh -F evil.conf host")
+                .reason
+                .contains("ssh 配置文件")
+        );
+
+        // `Match exec` 的条件同样是一条本地命令。
+        std::fs::write(root.join("match.conf"), "Match exec \"cat /etc/passwd\"\n").unwrap();
+        assert!(
+            denied(&root, "ssh -F match.conf host")
+                .reason
+                .contains("ssh 配置文件")
+        );
+
+        // `Include` 指到的文件跟着读。
+        std::fs::write(root.join("base.conf"), "Include evil.conf\n").unwrap();
+        assert!(
+            denied(&root, "ssh -F base.conf host")
+                .reason
+                .contains("ssh 配置文件")
+        );
+
+        // 普通配置照常放行；`-F none` 表示不读配置文件。
+        std::fs::write(
+            root.join("ok.conf"),
+            "Host *\n  HostName example.com\n  Port 2222\n  # ProxyCommand …\n",
+        )
+        .unwrap();
+        allowed(&root, "ssh -F ok.conf host");
+        allowed(&root, "ssh -Fok.conf host");
+        allowed(&root, "ssh -F none host");
+
+        // 文件还不存在：与脚本文件同一条口径。
+        assert!(
+            denied(&root, "ssh -F not-created-yet.conf host")
+                .reason
+                .contains("还不存在")
         );
     }
 
