@@ -37,7 +37,7 @@ pub async fn run() -> Result<()> {
     Ok(())
 }
 
-fn history_with_tool_trace(content: String, evidence: Option<&Value>) -> String {
+pub(crate) fn history_with_tool_trace(content: String, evidence: Option<&Value>) -> String {
     let trace = evidence
         .and_then(|v| v.get("tool_trace"))
         .and_then(Value::as_str)

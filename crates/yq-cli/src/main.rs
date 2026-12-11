@@ -2752,6 +2752,43 @@ where
     }
 }
 
+/// `sessions` 表里一条历史行：角色、正文、工具证据（JSON）。
+type HistoryRow = (String, String, Option<serde_json::Value>);
+
+/// 回读某个会话的最近 40 条历史。
+///
+/// 查询与桌面桥（`desktop.rs`）逐字一致：先按 id 倒序取最近 40 条，再正序还原
+/// 对话顺序。回读失败只记日志并返回空历史 —— 续不上话不该让 REPL 起不来。
+async fn load_session_history(pool: &sqlx::PgPool, session_id: Uuid) -> Vec<Message> {
+    let rows = sqlx::query_as::<_, HistoryRow>(
+        "SELECT role, COALESCE(content, ''), tool_calls FROM (SELECT id, role, content, tool_calls FROM sessions WHERE session_id=$1 ORDER BY id DESC LIMIT 40) recent ORDER BY id",
+    )
+    .bind(session_id)
+    .fetch_all(pool)
+    .await;
+    match rows {
+        Ok(rows) => messages_from_history_rows(rows),
+        Err(e) => {
+            tracing::warn!("回读会话历史失败（按新会话继续）: {}", e);
+            Vec::new()
+        }
+    }
+}
+
+/// 把历史行映射成消息：只保留 user / assistant（工具结果行由 Agent 自己重建）。
+fn messages_from_history_rows(rows: Vec<HistoryRow>) -> Vec<Message> {
+    rows.into_iter()
+        .filter_map(|(role, content, evidence)| match role.as_str() {
+            "user" => Some(Message::user(content)),
+            "assistant" => Some(Message::assistant(desktop::history_with_tool_trace(
+                content,
+                evidence.as_ref(),
+            ))),
+            _ => None,
+        })
+        .collect()
+}
+
 /// `repl`：交互循环（接入真实 LLM + 记忆注入闭环）。
 async fn cmd_repl(session: Option<String>, debug_cache_prefix: bool) -> Result<()> {
     let prefix = build_static_prefix();
@@ -2806,8 +2843,16 @@ async fn cmd_repl(session: Option<String>, debug_cache_prefix: bool) -> Result<(
 
     let stdin = io::stdin();
     let mut input_src = ReplInput::new(stdin.lock().lines(), mode);
-    // 本会话的历史（滚动窗口由 Agent 内部管理）
-    let mut history: Vec<Message> = Vec::new();
+    // 本会话的历史（滚动窗口由 Agent 内部管理）。
+    //
+    // `--session <uuid>` 指到已有会话时先回读最近若干条 —— 与桌面桥
+    // （`crates/yq-cli/src/desktop.rs`）同一张表、同一查询、同一映射，
+    // 这样「关掉终端再打开还能接着聊」两条入口才一致。随机 UUID 的新会话
+    // 查不到行，行为与从前完全相同。
+    let mut history: Vec<Message> = load_session_history(&pool, session_id).await;
+    if !history.is_empty() {
+        println!("  已接续会话 {session_id} 的最近 {} 条历史", history.len());
+    }
 
     loop {
         print!("> ");
@@ -4901,6 +4946,42 @@ mod tests {
             vec!["MSG:一句话", "QUIT"]
         );
         assert_eq!(drain(&mut tty(&[])), vec!["EOF"]);
+    }
+
+    // ── REPL 续会话：sessions 行 → 消息映射 ──
+
+    #[test]
+    fn history_rows_keep_only_user_and_assistant() {
+        let rows: Vec<HistoryRow> = vec![
+            ("user".to_string(), "上次说到哪了".to_string(), None),
+            ("assistant".to_string(), "说到部署".to_string(), None),
+            ("tool".to_string(), "工具原始输出".to_string(), None),
+            (
+                "assistant".to_string(),
+                "跑完了".to_string(),
+                Some(serde_json::json!({"tool_trace": "[TOOL_TRACE] bash(ls)✓"})),
+            ),
+        ];
+
+        let messages = messages_from_history_rows(rows);
+        assert_eq!(messages.len(), 3, "tool 行不重建，交给 Agent 自己维护");
+        assert_eq!(messages[0].content, "上次说到哪了");
+        assert_eq!(messages[1].content, "说到部署");
+        assert_eq!(
+            messages[2].content, "跑完了\n[TOOL_TRACE] bash(ls)✓",
+            "助手消息要带工具证据（与桌面桥同一口径）"
+        );
+    }
+
+    #[test]
+    fn history_rows_without_evidence_keep_content_as_is() {
+        let rows: Vec<HistoryRow> = vec![(
+            "assistant".to_string(),
+            "没有工具证据的回答".to_string(),
+            Some(serde_json::json!({"tool_trace": "   "})),
+        )];
+        let messages = messages_from_history_rows(rows);
+        assert_eq!(messages[0].content, "没有工具证据的回答");
     }
 
     // ── REPL 斜杠命令路由（此前 REPL 完全没有命令处理）──
