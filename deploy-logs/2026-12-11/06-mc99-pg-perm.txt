@@ -1,0 +1,8 @@
+===== mc99 分布式 PG 故障取证 2026-12-11 21:37:42 =====
+现象: master 每 15s 报 'expired lease sweep failed: could not open file "global/pg_filenode.map": Permission denied'
+      docker exec psql 同样 FATAL: could not open file "global/pg_filenode.map": Permission denied
+      → mc99 分布式 master/worker 链路整体不可用（树莓派 worker 连它也只会失败）
+容器内属主: 容器 /var/lib/postgresql/data 属主为 1000:1000（容器内 postgres 期望 999）
+容器状态: running, StartedAt 2026-11-09T18:01:46Z
+判定: pgdata 目录属主/权限错配（疑似宿主机挂载属主变更），非本次树莓派部署引入
+影响: 真实任务不能走分布式 enqueue-task，改用本机 hub

@@ -1,0 +1,14 @@
+===== 编译产物验证 2026-12-11 22:00:02 =====
+-rwxrwxr-x 2 yq yq 11594192 2026-12-11 21:55:29.243634176 +0800 /mnt/kingston-data/yunqiagent-target/release/yunqiagent
+-rwxrwxr-x 2 yq yq  3806192 2026-12-11 21:59:45.695092182 +0800 /mnt/kingston-data/yunqiagent-target/release/yunqiagent-worker
+--- 新迁移内嵌检查（strings grep 计数，应 >0）---
+worker_start_fence = 0
+world_and_goals = 0
+memory_revision = 8
+cognitive_runtime = 0
+memory_embeddings = 0
+replay_capability = 3
+life_share_delivery = 1
+goal_proposals = 6
+--- 新 crate yq-redact 符号 ---
+yq_redact = 0

@@ -1,0 +1,6 @@
+===== 首轮编译（00b529d）2026-12-11 21:34:41 =====
+工具链: rustc 1.90.0 (RUSTUP_TOOLCHAIN=1.90.0, CARGO_BUILD_JOBS=1)
+target: /mnt/kingston-data/yunqiagent-target
+结果: Finished release profile [optimized] in 45m 50s ; BUILD_EXIT=0
+-rwxrwxr-x 2 yq yq 11602384 2026-12-11 21:29:59.419869563 +0800 /mnt/kingston-data/yunqiagent-target/release/yunqiagent
+-rwxrwxr-x 2 yq yq  3806192 2026-12-11 21:34:19.731739743 +0800 /mnt/kingston-data/yunqiagent-target/release/yunqiagent-worker

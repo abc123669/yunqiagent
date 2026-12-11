@@ -1,0 +1,23 @@
+===== migrate 2026-12-11 22:00:24 =====
+[2m2026-12-11T14:00:24.296744Z[0m [32m INFO[0m 已加载配置: /home/yq/.yunqiagent/config.toml
+[2m2026-12-11T14:00:24.323346Z[0m [32m INFO[0m 数据库连接池已建立（max_connections=20, statement_timeout=15s）
+[2m2026-12-11T14:00:24.344885Z[0m [32m INFO[0m relation "_sqlx_migrations" already exists, skipping
+[2m2026-12-11T14:00:25.702606Z[0m [32m INFO[0m constraint "life_notifications_outcome_check" of relation "life_notifications" does not exist, skipping
+[2m2026-12-11T14:00:25.712102Z[0m [32m INFO[0m 数据库迁移已执行完毕
+✅ 数据库迁移完成
+MIGRATE_EXIT=0
+--- 迁移后版本 ---
+23 / 23
+--- 23 号迁移详情 ---
+12|worker start fence|t
+13|world and goals|t
+14|memory revision|t
+15|cognitive runtime|t
+16|memory embeddings|t
+17|distributed cognitive evidence|t
+18|cognitive request budget|t
+19|memory proposal resolution|t
+20|cognitive provider capabilities|t
+21|goal proposals|t
+22|replay capability|t
+23|life share delivery|t

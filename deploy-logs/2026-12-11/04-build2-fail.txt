@@ -1,0 +1,6 @@
+===== 第二轮编译失败记录 2026-12-11 21:36:53 =====
+现象: yq-cli 报 E0432 unresolved import yq_llm::assemble::build_chat_request_with_context;
+      E0425 cannot find yq_core::prompt::current_time_notice
+根因: rsync -a 保留 mtime，cargo 认为 yq-core/yq-llm 未变，复用旧 rlib（首轮 00b529d 产物），
+      而 yq-cli 已用 812c670 的 agent.rs 调用了新 API。
+修法: touch crates/yq-core/src/lib.rs crates/yq-llm/src/lib.rs（及全部自研 crate lib.rs）强制重编。

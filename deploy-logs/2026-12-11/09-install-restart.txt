@@ -1,0 +1,8 @@
+===== 装机 + 重启 2026-12-11 22:00:45 =====
+install yunqiagent OK
+install worker OK
+-rwxr-xr-x 1 yq   yq    3806192 2026-12-11 22:00:45.452769736 +0800 /home/yq/.local/bin/yunqiagent-worker
+-rwxr-xr-x 1 root root 11594192 2026-12-11 22:00:45.408771483 +0800 /usr/local/bin/yunqiagent
+--- 重启 official ---
+official restarted
+--- 重启 kenkin/worker（user）---
