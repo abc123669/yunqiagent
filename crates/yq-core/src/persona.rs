@@ -12,10 +12,10 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Persona {
     /// 称呼方式
-    #[serde(default)]
+    #[serde(default = "default_address")]
     pub address: String,
     /// 语气风格
-    #[serde(default)]
+    #[serde(default = "default_tone")]
     pub tone: String,
     /// 语言（默认中文简体）
     #[serde(default = "default_language")]
@@ -36,11 +36,19 @@ fn default_language() -> String {
     "zh-CN".to_string()
 }
 
+fn default_address() -> String {
+    "用户".to_string()
+}
+
+fn default_tone() -> String {
+    "平实".to_string()
+}
+
 impl Default for Persona {
     fn default() -> Self {
         Self {
-            address: "用户".to_string(),
-            tone: "平实".to_string(),
+            address: default_address(),
+            tone: default_tone(),
             language: default_language(),
             forbidden_words: Vec::new(),
             preferences: Vec::new(),
@@ -97,5 +105,34 @@ impl Persona {
         out.push('\n');
 
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_file_keeps_defaults_instead_of_blank() {
+        // 只写了语气的人不该把称呼丢成空字符串（那会让固定区出现 `address=`）
+        let p: Persona = toml::from_str("tone = \"戏谑\"").expect("合法 TOML");
+        assert_eq!(p.address, "用户");
+        assert_eq!(p.tone, "戏谑");
+        assert_eq!(p.language, "zh-CN");
+    }
+
+    #[test]
+    fn empty_file_renders_same_as_default() {
+        let p: Persona = toml::from_str("").expect("空文件也是合法 TOML");
+        assert_eq!(p, Persona::default());
+        assert!(p.render().contains("address=用户\n"));
+        assert!(p.render().contains("tone=平实\n"));
+    }
+
+    #[test]
+    fn explicit_empty_string_is_still_respected() {
+        // 显式写空串是用户的决定，不替它兜底
+        let p: Persona = toml::from_str("address = \"\"").expect("合法 TOML");
+        assert_eq!(p.address, "");
     }
 }
