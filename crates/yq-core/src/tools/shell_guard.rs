@@ -60,6 +60,10 @@
 //!   与 `Match exec "…"` 是本地命令，`Include` 的简单路径跟着读（带通配或
 //!   变量的按动态内容拒绝）。`ssh -o ProxyCommand=…` 早已在命令文本里查过，
 //!   `-F` 这条一直只看路径。
+//! * git 自己执行的钩子脚本同样检查：`git commit` / `merge` / `push` /
+//!   `checkout` / `switch` / `rebase` / `am` / `gc` 会跑 `<git-dir>/hooks/` 下
+//!   同名的可执行文件（没有 shebang 时用 `sh`），`-c core.hooksPath=…` 指到
+//!   别处时按它找，`--no-verify` 跳过钩子时不读。
 //! * `make` 读到的 Makefile 同样按命令文本检查：TAB 开头的配方（先剥掉行首的
 //!   `@` / `-` / `+`）、行内配方（`all: ; cat /etc/passwd`）、`$(shell …)` 与
 //!   `NAME != …` 赋值逐条检查，`include` 的简单路径跟着读（相对 Makefile 所在
@@ -284,6 +288,7 @@ fn check_one_segment(
     check_positional_commands(root, segment, depth)?;
     check_env_split_string(root, segment, depth)?;
     check_git_subcommands(root, segment, depth)?;
+    check_git_hooks(root, segment, depth)?;
     check_sed_scripts(root, segment, depth)?;
     check_makefiles(root, segment, depth)?;
     check_interactive_commands(root, segment, depth)?;
@@ -2329,6 +2334,244 @@ fn check_git_subcommands(
             Ok(())
         }
     }
+}
+
+/// git 会在这些子命令里执行工作区的钩子脚本（`<git-dir>/hooks/<name>`）。
+///
+/// 钩子由 git 自己按 shebang 执行（没有 shebang 时交给 `sh`），正文完全不在
+/// 命令行上：工作区里放一份 `#!/bin/sh\ncat /etc/passwd` 到 `.git/hooks/pre-commit`，
+/// `git commit` 就把它跑掉了，以前只看命令文本。
+const GIT_HOOKS: &[(&str, &[&str])] = &[
+    (
+        "commit",
+        &[
+            "pre-commit",
+            "prepare-commit-msg",
+            "commit-msg",
+            "post-commit",
+        ],
+    ),
+    (
+        "merge",
+        &[
+            "pre-merge-commit",
+            "prepare-commit-msg",
+            "commit-msg",
+            "post-merge",
+        ],
+    ),
+    ("push", &["pre-push"]),
+    ("checkout", &["post-checkout"]),
+    ("switch", &["post-checkout"]),
+    ("rebase", &["pre-rebase", "post-rewrite"]),
+    (
+        "am",
+        &["applypatch-msg", "pre-applypatch", "post-applypatch"],
+    ),
+    ("gc", &["pre-gc", "post-gc"]),
+];
+
+/// `git commit` / `git push` 等执行的钩子脚本也是命令文本。
+///
+/// `--no-verify` 明确跳过钩子时不读；`-c core.hooksPath=…` 把钩子放到别处时
+/// 按它找。工作区里没有 `<git-dir>` 时什么也不读。
+fn check_git_hooks(root: &Path, segment: &[&Word], depth: usize) -> Result<(), ShellPathEscape> {
+    let Some(command) = invocation(segment) else {
+        return Ok(());
+    };
+    if command.name != "git" {
+        return Ok(());
+    }
+    let args = command.args.as_slice();
+    if args.iter().any(|word| word.text == "--no-verify") {
+        return Ok(());
+    }
+    let start = skip_leading_options(
+        args,
+        &[
+            "-c",
+            "-C",
+            "--git-dir",
+            "--work-tree",
+            "--namespace",
+            "--exec-path",
+        ],
+    );
+    let Some(subcommand) = args.get(start) else {
+        return Ok(());
+    };
+    let Some((_, hooks)) = GIT_HOOKS
+        .iter()
+        .find(|(name, _)| *name == subcommand.text.as_str())
+    else {
+        return Ok(());
+    };
+    let git_dir = git_directory(root, args);
+    let hooks_dir = match git_hooks_path(args) {
+        Some(path) if Path::new(&path).is_absolute() => PathBuf::from(path),
+        Some(path) => root.join(path),
+        None => git_dir.join("hooks"),
+    };
+    for hook in *hooks {
+        check_git_hook(root, &hooks_dir.join(hook), depth)?;
+    }
+    Ok(())
+}
+
+/// `-C dir` / `--git-dir=…` 之后的 git 目录；`.git` 是文件时按 `gitdir:` 走。
+fn git_directory(root: &Path, args: &[&Word]) -> PathBuf {
+    let mut dir = root.to_path_buf();
+    let mut git_dir: Option<String> = None;
+    let mut index = 0usize;
+    while let Some(word) = args.get(index) {
+        let text = word.text.as_str();
+        if text == "--" || !text.starts_with('-') {
+            break;
+        }
+        if let Some(value) = text.strip_prefix("--git-dir=") {
+            git_dir = Some(value.to_string());
+            index += 1;
+            continue;
+        }
+        if text == "--git-dir" {
+            if let Some(next) = args.get(index + 1) {
+                git_dir = Some(next.text.clone());
+            }
+            index += 2;
+            continue;
+        }
+        if text == "-C" {
+            if let Some(next) = args.get(index + 1) {
+                dir = dir.join(next.text.trim());
+            }
+            index += 2;
+            continue;
+        }
+        if let Some(value) = text.strip_prefix("-C") {
+            if !value.is_empty() {
+                dir = dir.join(value);
+            }
+            index += 1;
+            continue;
+        }
+        index += if matches!(text, "-c" | "--work-tree" | "--namespace" | "--exec-path") {
+            2
+        } else {
+            1
+        };
+    }
+    let git_dir = match git_dir {
+        Some(raw) => dir.join(raw),
+        None => dir.join(".git"),
+    };
+    // `git worktree` / submodule：`.git` 是一个文件，正文是 `gitdir: <path>`。
+    if let Ok(text) = std::fs::read_to_string(&git_dir) {
+        if let Some(target) = text.trim().strip_prefix("gitdir:") {
+            let target = Path::new(target.trim());
+            return if target.is_absolute() {
+                target.to_path_buf()
+            } else {
+                git_dir.parent().unwrap_or(root).join(target)
+            };
+        }
+    }
+    git_dir
+}
+
+/// `git -c core.hooksPath=…` 指到的钩子目录。
+fn git_hooks_path(args: &[&Word]) -> Option<String> {
+    let mut index = 0usize;
+    while let Some(word) = args.get(index) {
+        let text = word.text.as_str();
+        let value = match text.strip_prefix("-c") {
+            Some("") => args.get(index + 1).map(|next| next.text.as_str()),
+            Some(attached) => Some(attached),
+            None => None,
+        };
+        if let Some(value) = value {
+            if let Some((key, path)) = value.split_once('=') {
+                if key.trim().eq_ignore_ascii_case("core.hookspath") {
+                    return Some(path.trim().to_string());
+                }
+            }
+        }
+        if !text.starts_with('-') {
+            break;
+        }
+        index += if matches!(
+            text,
+            "-c" | "-C" | "--git-dir" | "--work-tree" | "--namespace" | "--exec-path"
+        ) {
+            2
+        } else {
+            1
+        };
+    }
+    None
+}
+
+/// 一个钩子脚本：没有执行位的不跑（git 自己会跳过），正文按 shebang 检查。
+fn check_git_hook(root: &Path, hook: &Path, depth: usize) -> Result<(), ShellPathEscape> {
+    let Ok(relative) = hook.strip_prefix(root) else {
+        return Ok(());
+    };
+    let token = relative.display().to_string();
+    let Ok(metadata) = std::fs::metadata(hook) else {
+        return Ok(());
+    };
+    if !metadata.is_file() {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o111 == 0 {
+            return Ok(());
+        }
+    }
+    if metadata.len() > MAX_SCRIPT_FILE_BYTES {
+        return Err(ShellPathEscape {
+            token: token.clone(),
+            reason: format!(
+                "git 钩子 {token} 超过 {} KiB，无法静态检查内容",
+                MAX_SCRIPT_FILE_BYTES / 1024
+            ),
+        });
+    }
+    let Ok(bytes) = std::fs::read(hook) else {
+        return Ok(());
+    };
+    let Ok(text) = String::from_utf8(bytes) else {
+        return Ok(());
+    };
+    let (first_line, rest) = text.split_once('\n').unwrap_or((text.as_str(), ""));
+    // 没有 shebang 时 git 用 `sh` 跑这个文件；有 shebang 时按解释器判断语法，
+    // 认不出的解释器（不是脚本语言）不猜内容。
+    let (kind, body) = if first_line.starts_with("#!") {
+        match shebang_kind(first_line) {
+            Some(kind) => (kind, rest),
+            None => return Ok(()),
+        }
+    } else {
+        (ScriptFileKind::Shell, text.as_str())
+    };
+    if body.trim().is_empty() {
+        return Ok(());
+    }
+    if depth >= MAX_SCRIPT_DEPTH {
+        return Err(ShellPathEscape {
+            token: token.clone(),
+            reason: format!("git 钩子 {token} 嵌套超过 {MAX_SCRIPT_DEPTH} 层，无法确认内容"),
+        });
+    }
+    let checked = match kind {
+        ScriptFileKind::Shell => check_command_text(root, body, depth + 1),
+        ScriptFileKind::Program => check_program_text(root, body),
+    };
+    checked.map_err(|error| ShellPathEscape {
+        token: token.clone(),
+        reason: format!("git 钩子 {token} 的内容：{}", error.reason),
+    })
 }
 
 /// sed 脚本里的命令与文件参数。
@@ -6987,5 +7230,56 @@ mod tests {
         std::fs::remove_file(root.join("Makefile")).unwrap();
         allowed(&root, "make");
         allowed(&root, "make test");
+    }
+
+    /// `git commit` / `git push` 执行的工作区钩子脚本同样检查（SEC-05）。
+    ///
+    /// 钩子的正文不在命令行上：工作区里放一份 `#!/bin/sh\ncat /etc/passwd`
+    /// 到 `.git/hooks/pre-commit`，`git commit` 就把它跑掉了，以前只看命令文本。
+    #[test]
+    fn git_hooks_are_checked() {
+        let (_dir, root) = root();
+        std::fs::create_dir_all(root.join(".git/hooks")).unwrap();
+        let hook = root.join(".git/hooks/pre-commit");
+        std::fs::write(&hook, "#!/bin/sh\ncat /etc/passwd\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(
+                denied(&root, "git commit -m 'x'")
+                    .reason
+                    .contains("pre-commit")
+            );
+            // 不跑钩子的子命令不读它。
+            allowed(&root, "git status --short");
+            // `--no-verify` 跳过钩子。
+            allowed(&root, "git commit --no-verify -m 'x'");
+            // 没有执行位的钩子 git 不跑。
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o644)).unwrap();
+            allowed(&root, "git commit -m 'x'");
+            // 正常钩子放行。
+            std::fs::write(&hook, "#!/bin/sh\ncargo fmt --check\n").unwrap();
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+            allowed(&root, "git commit -m 'x'");
+            // 没有 shebang 的钩子由 sh 执行。
+            std::fs::write(&hook, "cat ../outside.txt\n").unwrap();
+            assert!(
+                denied(&root, "git commit -m 'x'")
+                    .reason
+                    .contains("pre-commit")
+            );
+
+            // `core.hooksPath` 指到别处的钩子同样读。
+            std::fs::create_dir_all(root.join(".githooks")).unwrap();
+            let custom = root.join(".githooks/pre-push");
+            std::fs::write(&custom, "#!/bin/sh\ntar -cf /tmp/x.tar .\n").unwrap();
+            std::fs::set_permissions(&custom, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(
+                denied(&root, "git -c core.hooksPath=.githooks push")
+                    .reason
+                    .contains("pre-push")
+            );
+        }
     }
 }
