@@ -37,7 +37,7 @@ ls -l /usr/local/bin/yunqiagent ~/.local/bin/yunqiagent-worker
 pg_dump "$DATABASE_URL" | gzip > ~/yunqiagent-$(date +%F-%H%M).sql.gz
 ```
 
-实测那次备份是 6.0M（2026-12-11 21:47 前后），你的库更大就多等一会儿。
+实测那次备份是 6.0M，你的库更大就多等一会儿。
 
 ## 二、同步源码：小心 `rsync -a` 的 mtime 坑
 
@@ -136,8 +136,8 @@ yunqiagent hub submit --executor codex-cli --workspace ~/hub-workspace --wait \
 2. `hub_tasks` 里这条任务 `status=succeeded`
 3. 工作区里的文件真的存在，`cat` 出来的内容对
 
-那次实测：首派失败（缺环境变量，见下），补上 `YUNQIAGENT_PROVIDER_KEY` 后
-16 秒跑完，文件与 `cat` 输出都对。
+那次实测：首派失败（缺环境变量，见下）；补上 `YUNQIAGENT_PROVIDER_KEY` 重派后
+约 90 秒跑完，状态 `succeeded`、exit 0，文件与 `cat` 输出都对。
 
 ## 七、三个真机上才会遇到的坑
 
