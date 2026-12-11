@@ -1,0 +1,101 @@
+# 能力缺口清单：从「助手」到「伙伴」
+
+这份清单回答一个问题：**离一个真正像人、像伙伴的产品，还差什么？**
+写法是「现状 → 缺口 → 代码位置 → 影响」，每条都能落到具体文件，不写口号。
+
+背景：2026-12-11 的评语是「现在还只是助手，而且还不是很强」。当时把巡检方向从
+SEC-05 静态旁路清理转到补齐能力上限，这份文档就是那次转向的第一步盘点。
+它不是路线图承诺，只是把已有实现与缺口摆在一起，供后续逐项推进（一项一个 PR）。
+
+维护署名：云栖。本文件与仓库同许可（MIT OR Apache-2.0）。
+
+## 一、工具面
+
+**现状**：注册表固定八个工具 —— `read` / `write` / `edit` / `bash` / `delegate`
+（`crates/yq-core/src/tools/mod.rs:146`），再追加 `memory` / `todo` /
+`distributed_task`（`crates/yq-core/src/tools/mod.rs:228`）。顺序写死、schema 是编译期
+字面量，进固定区。远程聊天（QQ）走 `render_for_remote_chat`，只给 `memory`。
+
+**缺口**
+
+| 缺口 | 代码位置 | 影响 |
+|---|---|---|
+| 前台没有联网取页能力；`explore` 只服务后台 Life 循环，且只读 + 域名白名单 | `crates/yq-life/src/explore.rs:36`（`host_allowed`） | 用户贴一个链接，前台只能靠 `bash curl` 自己拼，没有统一的白名单与 `<untrusted>` 包裹 |
+| 没有「向用户提问」的通道 | `crates/yq-core/src/tools/mod.rs:146` 起无此工具 | 长任务里遇到歧义只能猜；伙伴应当能停下来问一句 |
+| 没有文件检索工具（按名/按内容） | 同上 | 只能靠 `bash grep`/`find`，边界开启时还受命令文本检查限制 |
+| 没有时间工具，也没有时间注入 | `crates/yq-core/src/prompt/prefix.rs:38`（固定区组成）、`crates/yq-cli/src/agent.rs:798`（`respond`） | 模型不知道「今天几号、现在几点」，`明天`/`这周` 这类相对时间无法可靠换算 |
+
+## 二、长期记忆与跨会话上下文
+
+**现状**：`memory` 工具支持 `add/replace/remove/list/search/history`
+（`crates/yq-core/src/tools/memory.rs:47`），写入前扫提示注入；检索是四路 RRF
+（向量 / 全文 / 时间衰减 / 字符 bigram，`crates/yq-memory/src/search.rs:1`）；
+每轮按输入检索后经 `build_memory_block` 按 4000 字符预算裁剪
+（`crates/yq-core/src/tools/memory.rs:349`）。
+
+**缺口**
+
+| 缺口 | 代码位置 | 影响 |
+|---|---|---|
+| REPL 每进程从空历史开始，不读回上次对话 | `crates/yq-cli/src/main.rs:2810`（`let mut history = Vec::new()`） | 关掉终端再打开，「上次聊到哪」就断了；只剩记忆条目，没有对话上下文 |
+| 桌面桥反而会回读 | `crates/yq-cli/src/desktop.rs:127`（`FROM sessions ... LIMIT 40`） | 两条入口的连续性不一致：桌面能接着聊，CLI 不能 |
+| 没有会话归档闭环 | `crates/yq-memory/src/lib.rs:7` 定义了 `session_summary`，但没有代码在会话结束时自动写 | 长会话的结论只能靠模型当场决定要不要 `memory add`，容易漏 |
+| 记忆注入只有字符预算，没有「本轮最相关」的二次筛选 | `crates/yq-core/src/tools/memory.rs:357`（`build_memory_block`） | 记忆变多后，前几条占满预算，后面的相关条目被挤掉 |
+
+## 三、主动性
+
+**现状**：Life 循环按 360 分钟基准 ±20% 抖动唤醒（`crates/yq-life/src/config.rs:14`，
+`crates/yq-life/src/scheduler.rs:67`），先过确定性门禁再叫模型；分享有 mode 分级、
+勿扰 defer、日配额与判重（`crates/yq-life/src/share.rs`）。**默认 `enabled = false`**
+（`crates/yq-life/src/config.rs:134`）。
+
+**缺口**
+
+| 缺口 | 代码位置 | 影响 |
+|---|---|---|
+| 主动消息只能回到 QQ 会话 | `crates/yq-cli/src/notify.rs:91`（注释里写着「预留给主动通知」） | CLI / 桌面用户收不到任何主动提醒 |
+| 没有「到这个点提醒我」的语义 | `crates/yq-core/src/tools/todo.rs` 只有清单，没有时间点与投递 | 伙伴最常用的能力之一（定时提醒）缺席 |
+| 主动性没有「人设」维度 | `crates/yq-life/src/planner.rs` | 分享内容只按门禁筛，不按用户的语气与关系远近调整 |
+
+## 四、人格与语气
+
+**现状**：`Persona` 六个字段（称呼 / 语气 / 语言 / 禁忌词 / 偏好 / 额外规则），
+渲染格式写死（`crates/yq-core/src/persona.rs:11`、`:63`），启动时从
+`~/.yunqiagent/persona.toml` 读一次（`crates/yq-cli/src/main.rs:737`）；
+系统提示里写死了「胡桃」角色卡（`crates/yq-core/src/prompt/mod.rs:37`）。
+
+**缺口**
+
+| 缺口 | 代码位置 | 影响 |
+|---|---|---|
+| 没有 persona 的读写入口 | `crates/yq-cli/src/main.rs:251`（`Config` 只有 `--init`） | 用户想调语气只能手写 TOML；模型想「记住自己该怎么说话」也没有工具 |
+| persona 只在启动时读一次 | `crates/yq-cli/src/main.rs:714`、`:2061` | 会话中改了文件不生效，重启才生效 |
+| 角色卡与 persona 双轨 | `crates/yq-core/src/prompt/mod.rs:37` vs `persona.rs` | 换一个人格要改代码重新编译，`persona.toml` 只能微调 |
+| 没有语气自适应 | — | 用户连续几句很短，助手仍然长篇；没有「读空气」的实现 |
+
+## 五、日常入口渠道
+
+**现状**：`repl`（带 `--session`）、`tui`、`serve`（OneBot11）、`serve-kenkin`、
+`serve-official`（QQ 开放平台）、`desktop-stdio`
+（`crates/yq-cli/src/main.rs:73` 起）。回复投递有台账与孤儿重投
+（`crates/yq-cli/src/delivery.rs`）。
+
+**缺口**
+
+| 缺口 | 代码位置 | 影响 |
+|---|---|---|
+| 只有 QQ 与终端两条真正的对话入口 | `Command` 枚举 | 微信 / 飞书 / Telegram / 邮件都要另写适配 |
+| 没有 HTTP API | `docs/first-usable.md`「不在范围内」 | 第三方或手机端无法接入 |
+| 没有系统级通知 | `crates/yq-cli/src/notify.rs` | 后台任务结束，用户不看 QQ 就不知道 |
+
+## 推进顺序（后续每轮取一项，一个 PR）
+
+1. **时间感知**：把「现在」注入动态区（不动固定区字节），让相对时间可换算。
+2. **REPL 跨会话续聊**：与桌面桥对齐，按会话 ID 回读最近若干条。
+3. **会话归档**：会话结束/`/new` 时写 `session_summary`，下一轮自动带上。
+4. **persona 读写入口**：`yq persona show|set`，并支持会话内热加载。
+5. **定时提醒**：`remind` 语义 + 到点投递到当前入口。
+6. **联网取页**：把 `explore` 的白名单与 `<untrusted>` 包裹复用到前台工具。
+
+判断标准不是「功能有没有」，而是：用户隔一天回来，它记不记得；用户说一句含糊的，
+它会不会问；用户没开口，它该不该说。这三条不达标，就还是助手，不是伙伴。
