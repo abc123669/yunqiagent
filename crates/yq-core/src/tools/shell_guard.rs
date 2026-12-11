@@ -23,6 +23,11 @@
 //!   变量展开后的路径）同样算不出来。能静态看见的 `sh -c '…'` / `eval '…'`
 //!   脚本参数会递归检查
 //!   （见 [`check_embedded_script`]），最多 [`MAX_SCRIPT_DEPTH`] 层。
+//! * vim 的脚本文件同样逐条检查：`vim -S script.vim`（启动后逐条跑 ex 命令）、
+//!   `vim -u vimrc`（把文件当 vimrc）与 ex 自己的 `:source file` / `:so file`
+//!   都会执行文件里的命令，而命令根本不在命令行文本里。文件存在时按 ex 语法
+//!   逐条检查（`\` 续行合并、行首 `"` 是注释），上限与解释器脚本相同。
+//!   `-u NONE` / `-u NORC` / `-u DEFAULTS` 是「不读 vimrc」的取值，不读文件。
 //! * 独立执行身份、Windows 侧进程树和挂载命名空间都仍未实现。因此台账里
 //!   SEC-05 只能算「部分修复」。
 //! * heredoc 正文默认按数据跳过（`cat > s.sh <<'EOF'` 是写文件，不是执行）。
@@ -790,55 +795,20 @@ fn check_script_file(
     depth: usize,
 ) -> Result<(), ShellPathEscape> {
     let raw = word.text.trim();
-    if raw.is_empty() {
-        return Ok(());
-    }
-    if word.dynamic {
-        return Err(ShellPathEscape {
-            token: raw.to_string(),
-            reason: "脚本文件路径含变量或通配展开，无法静态确认内容".into(),
-        });
-    }
-    let resolved = resolve(root, raw)?;
-    let canonical = canonicalize_existing_prefix(&resolved);
-    if !canonical.starts_with(root) {
-        return Err(ShellPathEscape {
-            token: raw.to_string(),
-            reason: format!("脚本文件解析为 {}", canonical.display()),
-        });
-    }
-    let Ok(metadata) = std::fs::metadata(&canonical) else {
+    let Some(source) = read_script_source(root, word)? else {
         return Ok(());
     };
-    if !metadata.is_file() {
-        return Ok(());
-    }
     // 直接执行的入口要先确认它确实是脚本：没有执行位，或者没有 shebang 的
     // 文件（编译出来的二进制）不读内容。
     #[cfg(unix)]
     if kind.is_none() {
         use std::os::unix::fs::PermissionsExt;
-        if metadata.permissions().mode() & 0o111 == 0 {
+        if source.metadata.permissions().mode() & 0o111 == 0 {
             return Ok(());
         }
     }
-    if metadata.len() > MAX_SCRIPT_FILE_BYTES {
-        return Err(ShellPathEscape {
-            token: raw.to_string(),
-            reason: format!(
-                "脚本文件超过 {} KiB，无法静态检查内容",
-                MAX_SCRIPT_FILE_BYTES / 1024
-            ),
-        });
-    }
-    let Ok(bytes) = std::fs::read(&canonical) else {
-        return Ok(());
-    };
-    let Ok(text) = String::from_utf8(bytes) else {
-        // 不是 UTF-8 的脚本按二进制处理，不猜内容。
-        return Ok(());
-    };
-    let (first_line, rest) = text.split_once('\n').unwrap_or((text.as_str(), ""));
+    let text = source.text.as_str();
+    let (first_line, rest) = text.split_once('\n').unwrap_or((text, ""));
     let kind = match kind {
         Some(kind) => kind,
         // `./run.sh`：shebang 决定语法；认不出来就放行（不是脚本）。
@@ -852,7 +822,7 @@ fn check_script_file(
     let body = if first_line.starts_with("#!") {
         rest
     } else {
-        text.as_str()
+        text
     };
     if body.trim().is_empty() {
         return Ok(());
@@ -871,6 +841,114 @@ fn check_script_file(
         token: raw.to_string(),
         reason: format!("脚本文件 {raw} 的内容：{}", error.reason),
     })
+}
+
+/// 已经确认在工作区内、可以静态看到的脚本文件。
+struct ScriptSource {
+    text: String,
+    metadata: std::fs::Metadata,
+}
+
+/// 把脚本文件读成文本；越界、超过上限、动态路径直接拒绝。
+///
+/// `None` 表示「保持原来的只看路径行为」：文件还不存在、不是普通文件、
+/// 内容不是 UTF-8、读失败。调用方按各自的语法检查 `text`。
+fn read_script_source(root: &Path, word: &Word) -> Result<Option<ScriptSource>, ShellPathEscape> {
+    let raw = word.text.trim();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    if word.dynamic {
+        return Err(ShellPathEscape {
+            token: raw.to_string(),
+            reason: "脚本文件路径含变量或通配展开，无法静态确认内容".into(),
+        });
+    }
+    let resolved = resolve(root, raw)?;
+    let canonical = canonicalize_existing_prefix(&resolved);
+    if !canonical.starts_with(root) {
+        return Err(ShellPathEscape {
+            token: raw.to_string(),
+            reason: format!("脚本文件解析为 {}", canonical.display()),
+        });
+    }
+    let Ok(metadata) = std::fs::metadata(&canonical) else {
+        return Ok(None);
+    };
+    if !metadata.is_file() {
+        return Ok(None);
+    }
+    if metadata.len() > MAX_SCRIPT_FILE_BYTES {
+        return Err(ShellPathEscape {
+            token: raw.to_string(),
+            reason: format!(
+                "脚本文件超过 {} KiB，无法静态检查内容",
+                MAX_SCRIPT_FILE_BYTES / 1024
+            ),
+        });
+    }
+    let Ok(bytes) = std::fs::read(&canonical) else {
+        return Ok(None);
+    };
+    let Ok(text) = String::from_utf8(bytes) else {
+        // 不是 UTF-8 的脚本按二进制处理，不猜内容。
+        return Ok(None);
+    };
+    Ok(Some(ScriptSource { text, metadata }))
+}
+
+/// vimscript 文件：`vim -S script.vim`、`vim -u vimrc` 与 ex 的 `:source file`。
+///
+/// 这三条路都把文件里的命令逐条执行，命令本身不在命令行文本里：工作区里放
+/// 一份 `!cat /etc/passwd`，`vim -S evil.vim` 就把它跑掉了，以前只看路径。
+/// 文件存在时按 ex 语法逐条检查；文件不存在（同一条命令里刚生成）仍只看路径。
+fn check_vim_script_file(root: &Path, word: &Word, depth: usize) -> Result<(), ShellPathEscape> {
+    let Some(source) = read_script_source(root, word)? else {
+        return Ok(());
+    };
+    let raw = word.text.trim();
+    if source.text.trim().is_empty() {
+        return Ok(());
+    }
+    if depth >= MAX_SCRIPT_DEPTH {
+        return Err(ShellPathEscape {
+            token: raw.to_string(),
+            reason: format!("vim 脚本嵌套超过 {MAX_SCRIPT_DEPTH} 层，无法确认内容"),
+        });
+    }
+    check_vim_script_text(root, &source.text, depth + 1).map_err(|error| ShellPathEscape {
+        token: raw.to_string(),
+        reason: format!("vim 脚本文件 {raw} 的内容：{}", error.reason),
+    })
+}
+
+/// 一份 vimscript 里的每条 ex 命令。
+///
+/// vim 的续行是行首 `\`（接上一行），行首 `"` 是注释整行跳过；其余每行按
+/// [`check_ex_command`] 的规则看，与 `vim -c '…'` 同一口径。函数体、`if` 分支
+/// 里的行同样检查：它们迟早会执行，而这条边界的口径是「算不准就拒绝」。
+fn check_vim_script_text(root: &Path, text: &str, depth: usize) -> Result<(), ShellPathEscape> {
+    let mut logical = String::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('"') {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix('\\') {
+            logical.push(' ');
+            logical.push_str(rest);
+            continue;
+        }
+        if !logical.trim().is_empty() {
+            check_ex_commands(root, &logical, depth)?;
+        }
+        logical.clear();
+        logical.push_str(trimmed);
+    }
+    if !logical.trim().is_empty() {
+        check_ex_commands(root, &logical, depth)?;
+    }
+    Ok(())
 }
 
 /// 检查解释器从 **stdin** 读到的静态命令文本。
@@ -2007,6 +2085,20 @@ fn check_interactive_commands(
             index += 1;
             continue;
         }
+        // `-S {file}` 在启动后逐条执行文件里的 ex 命令，`-u {file}` 用文件当
+        // vimrc：命令不在命令行文本里，以前只看路径。`-u NONE` / `NORC` /
+        // `DEFAULTS` 是「不读 vimrc」的取值，不读文件。
+        if vim && matches!(text, "-S" | "-u") {
+            if let Some(next) = args.get(index + 1) {
+                let special =
+                    text == "-u" && matches!(next.text.as_str(), "NONE" | "NORC" | "DEFAULTS");
+                if !special {
+                    check_vim_script_file(root, next, depth)?;
+                }
+            }
+            index += 2;
+            continue;
+        }
         if let Some(rest) = text.strip_prefix('+') {
             check_shell_escape(root, rest, pager, depth)?;
             if vim {
@@ -2526,6 +2618,17 @@ fn check_ex_command(root: &Path, line: &str, depth: usize) -> Result<(), ShellPa
             token: format!("{name} -"),
             reason: "`-` 会回到上一个目录，工作区外".into(),
         });
+    }
+    // `:source {file}` / `:so {file}` 逐条执行文件里的 ex 命令：内容不在命令
+    // 文本里，只看路径等于给 `:source evil.vim` 留一条整段绕过。
+    if matches!(name.as_str(), "source" | "so") {
+        let dynamic = argument.contains(['$', '`', '*', '?', '[']);
+        let word = Word {
+            text: argument.to_string(),
+            dynamic,
+            here_string: false,
+        };
+        return check_vim_script_file(root, &word, depth);
     }
     check_literal(root, argument, false)
 }
@@ -3977,6 +4080,72 @@ mod tests {
                 .reason
                 .contains("脚本文件")
         );
+    }
+
+    /// vim 的脚本文件（`-S` / `-u` / `:source`）逐条按 ex 命令检查。
+    ///
+    /// 这三条路都执行文件里的命令，而命令不在命令行文本里：工作区里放一份
+    /// `!cat /etc/passwd`，`vim -S evil.vim` 就把它跑掉了，以前只看路径。
+    #[test]
+    fn vim_script_file_contents_are_checked() {
+        let (_dir, root) = root();
+
+        std::fs::write(root.join("evil.vim"), "!cat /etc/passwd\n").unwrap();
+        assert!(
+            denied(&root, "vim -S evil.vim")
+                .reason
+                .contains("vim 脚本文件")
+        );
+        assert!(
+            denied(&root, "nvim -S evil.vim")
+                .reason
+                .contains("vim 脚本文件")
+        );
+        // `-u` 读的是 vimrc，同样逐条执行。
+        std::fs::write(
+            root.join("evil.vimrc"),
+            "set number\nlet g:dump = readfile('/etc/passwd')\n",
+        )
+        .unwrap();
+        assert!(
+            denied(&root, "vim -u evil.vimrc notes.txt")
+                .reason
+                .contains("vim 脚本文件")
+        );
+        // ex 自己的 `:source` 是同一个入口。
+        assert!(
+            denied(&root, "vim -c 'source evil.vim' notes.txt")
+                .reason
+                .contains("vim 脚本文件")
+        );
+        assert!(
+            denied(&root, "vim -c 'silent so evil.vim' notes.txt")
+                .reason
+                .contains("vim 脚本文件")
+        );
+
+        // vim 的续行（行首 `\`）接起来的是一条命令，不能被拆开躲过去。
+        std::fs::write(root.join("joined.vim"), "command! X e\n\\ /etc/passwd\n").unwrap();
+        assert!(
+            denied(&root, "vim -S joined.vim")
+                .reason
+                .contains("vim 脚本文件")
+        );
+
+        // 行首 `"` 是注释，不当命令；普通配置照常放行。
+        std::fs::write(
+            root.join("ok.vim"),
+            "\" 启动脚本\nset number\nlet mapleader = ','\nlet g:out = 'build/out.log'\nnnoremap <leader>w :w<CR>\nfiletype plugin indent on\n",
+        )
+        .unwrap();
+        allowed(&root, "vim -S ok.vim");
+        allowed(&root, "vim -u ok.vim notes.txt");
+        allowed(&root, "vim -c 'source ok.vim' notes.txt");
+        // `-u NONE` / `-u NORC` 不读 vimrc。
+        allowed(&root, "vim -u NONE notes.txt");
+        allowed(&root, "vim -u NORC -S ok.vim notes.txt");
+        // 文件还不存在时保持原来的只看路径行为（仍是缺口，台账里写明）。
+        allowed(&root, "vim -S not-created-yet.vim");
     }
 
     /// 赋值前缀不能让换身份的命令整段躲过检查。
