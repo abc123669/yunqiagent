@@ -15,6 +15,7 @@ pub mod edit;
 pub mod fetch;
 pub mod memory;
 pub mod read;
+pub mod search;
 pub mod shell_guard;
 pub mod todo;
 pub mod write;
@@ -249,6 +250,7 @@ impl ToolRegistry {
         boundary: Option<WorkspaceBoundary>,
         fetcher: Option<fetch::FetchFn>,
     ) -> Self {
+        let search_boundary = boundary.clone();
         let mut reg = Self::new_default_with_delegator(delegator, boundary);
         reg.tools.push(Box::new(memory::MemoryTool::new(memories)));
         reg.tools.push(Box::new(todo::TodoTool::new()));
@@ -258,6 +260,8 @@ impl ToolRegistry {
             crate::persona::tool::PersonaTool::from_default_path(),
         ));
         reg.tools.push(Box::new(fetch::FetchTool::new(fetcher)));
+        reg.tools
+            .push(Box::new(search::SearchTool::with_boundary(search_boundary)));
         reg
     }
 
@@ -406,6 +410,15 @@ impl ToolRegistry {
         out.push_str(fetch::FETCH_INPUT_SCHEMA);
         out.push('\n');
 
+        // Index 10 is the local file search tool (pure Rust，跨平台行为一致).
+        out.push_str("[tool 10] name=search\n");
+        out.push_str("description=");
+        out.push_str("在工作区里按文件名或文件内容找东西（纯子串、大小写不敏感）。name 与 content 至少给一个；不跟随符号链接，大文件与二进制跳过");
+        out.push('\n');
+        out.push_str("input_schema=");
+        out.push_str(search::SEARCH_SCHEMA_FOR_PREFIX);
+        out.push('\n');
+
         out
     }
 }
@@ -445,7 +458,9 @@ mod registry_tests {
         let rendered = ToolRegistry::render_for_prefix_with_memory();
         // 索引 9 = fetch：只能追加在 persona 之后，前九个工具的字节不变。
         assert!(rendered.contains("[tool 9] name=fetch\n"), "{rendered}");
-        assert!(!rendered.contains("[tool 10]"), "{rendered}");
+        // 索引 10 = search：同样只能追加，不重排前面的工具
+        assert!(rendered.contains("[tool 10] name=search\n"), "{rendered}");
+        assert!(!rendered.contains("[tool 11]"), "{rendered}");
         let persona_at = rendered.find("[tool 8] name=persona").expect("persona");
         let fetch_at = rendered.find("[tool 9] name=fetch").expect("fetch");
         assert!(persona_at < fetch_at);
