@@ -126,8 +126,8 @@ pub fn estimate_text_tokens(text: &str) -> usize {
         }
     }
     // 中文约 0.70 token/字，英文/代码约 0.28 token/字符
-    let cjk_tokens = (cjk_chars * 7 + 9) / 10;
-    let ascii_tokens = (other_chars * 28 + 99) / 100;
+    let cjk_tokens = (cjk_chars * 7).div_ceil(10);
+    let ascii_tokens = (other_chars * 28).div_ceil(100);
     (cjk_tokens + ascii_tokens).max(1)
 }
 
