@@ -58,7 +58,8 @@ CI 全绿，并且和仍在认领中的路径没有冲突，就可以合。云�
 
 ## 当前占用
 
-- 2026-12-13 06:55 起的 Lane A 占用（`patrol/remote-chat-tools`）：工具面「远程聊天的受信工具面」——QQ / 官方通道从 `memory` / `todo` 扩到 `memory` / `todo` / `time` / `ask`，固定区前缀与运行时 retain 改为同一张表（`REMOTE_CHAT_DEFS` / `REMOTE_CHAT_TOOLS`），前两个工具字节不变。只碰 `crates/yq-core/src/tools/mod.rs`、`crates/yq-cli/src/agent.rs`、本文件与 `docs/capability-gaps.md`。随本 PR 合入后释放。
+- 2026-12-13 06:55 起的 Lane A 占用（`patrol/remote-chat-tools`）：工具面「远程聊天的受信工具面」——QQ / 官方通道从 `memory` / `todo` 扩到 `memory` / `todo` / `time` / `ask`，固定区前缀与运行时 retain 改为同一张表（`REMOTE_CHAT_DEFS` / `REMOTE_CHAT_TOOLS`），前两个工具字节不变。只碰 `crates/yq-core/src/tools/mod.rs`、`crates/yq-cli/src/agent.rs`、本文件与 `docs/capability-gaps.md`。已随 [#138](https://github.com/abc123669/yunqiagent/pull/138) 合入 `main`（`3d71fa5`），占用已释放。
+- 2026-12-13 07:20 起的 Lane A 占用（`patrol/scene-hint`）：人格与语气「读空气」的场合这一半——用户本地时间落在深夜 `[23:00, 06:00)` 时，在动态区尾部追加一行收敛提示（`scene_hint` / `current_scene_hint`），不判情绪、不猜用户在做什么。只碰 `crates/yq-core/src/prompt/scene.rs`、`crates/yq-core/src/prompt/mod.rs`、`crates/yq-core/src/lib.rs`、`crates/yq-cli/src/agent.rs`、本文件与 `docs/capability-gaps.md`。随本 PR 合入后释放。
 
 快照时间：2026-12-09 06:22 +08。[#45](https://github.com/abc123669/yunqiagent/pull/45)（`dist-04/hub-lib-db-tests`，把 yq-hub 三条库内真库用例接进 CI）已合入 `main`（`ee56364`）。这只是回归覆盖，不是 soak，DIST-04 仍是部分修复。[#46](https://github.com/abc123669/yunqiagent/pull/46)（`patrol/hub-wait-retry-capacity`，满载等待区分「别处已领走」，`hub submit --wait` 满载后继续重试领取）已合入 `main`（`f2cc3f14`），下面 Lane A 这一行占用已释放。[#31](https://github.com/abc123669/yunqiagent/pull/31) 已合入 `main`（`73c05a12`），二进制包路径的占用已释放。
 
