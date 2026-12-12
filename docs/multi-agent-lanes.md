@@ -65,6 +65,8 @@ CI 全绿，并且和仍在认领中的路径没有冲突，就可以合。云�
 | （空，待认领） | A | — | — | — | — |
 | （空，待云栖点名） | B | — | — | — | — |
 
+- 2026-12-13 02:55 起的 Lane A 占用（`patrol/notices-inbox`）：把 Life 循环与定时提醒落盘的通知接到前台——新增 `crates/yq-cli/src/notices.rs` 收件箱（已读偏移落盘、只消费完整行）与 `yq notices` 子命令，REPL 启动播报未读。只碰 `crates/yq-cli/src/notices.rs`、`crates/yq-cli/src/main.rs`、本文件与 `docs/capability-gaps.md`。随本 PR 合入后释放。
+
 - 2026-12-13 02:35 起的 Lane A 占用（`patrol/time-tool`）：工具面「独立时间工具」——新增 `time` 工具（`now / convert / add / diff`，IANA 时区 + 夏令时空档与重复段处理），追加在工具索引 11，前十个工具字节不变。只碰 `crates/yq-core/src/tools/time.rs`、`crates/yq-core/src/tools/mod.rs`、`Cargo.toml`、`crates/yq-core/Cargo.toml`、本文件与 `docs/capability-gaps.md`。随本 PR 合入后释放。
 
 - 2026-12-12 20:55 起的 Lane A 占用（`patrol/ci-toolchain-components`）修复 #119 锁定 1.90.0 minimal 后 CI 的连环失败：补 rustfmt/clippy 组件、整理 #118 未格式化代码、clippy 1.90 兼容、WASM 轨单独用 1.97.0。该片随 [#120](https://github.com/abc123669/yunqiagent/pull/120) 合入，占用行已在本 PR 内释放。

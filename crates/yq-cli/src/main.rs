@@ -29,6 +29,7 @@ mod delivery;
 mod desktop;
 mod gate;
 mod life_cli;
+mod notices;
 mod notify;
 mod persona_cli;
 mod shared;
@@ -244,6 +245,13 @@ enum Command {
     Life {
         #[command(subcommand)]
         action: life_cli::LifeAction,
+    },
+
+    /// 查看你不在时攒下的通知（Life 循环与定时提醒落盘的消息）
+    Notices {
+        /// 最多显示多少条
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
     },
 
     /// Usage Center（用量中心）：今日/本月/按 agent/按模型用量与 Codex 配额
@@ -533,6 +541,7 @@ async fn main() -> Result<()> {
         Command::Mem { action } => cmd_mem(action).await,
         Command::Hub { action } => cmd_hub(action).await,
         Command::Life { action } => life_cli::cmd_life(action).await,
+        Command::Notices { limit } => cmd_notices(limit),
         Command::Usage { action } => usage_cli::cmd_usage(action).await,
         Command::Persona { action } => persona_cli::cmd_persona(action),
         Command::Config { init } => cmd_config(init),
@@ -542,6 +551,38 @@ async fn main() -> Result<()> {
             task_id,
             limit,
         } => cmd_checkpoint(dir, task_id, limit),
+    }
+}
+
+/// `notices`：把 Life 循环与定时提醒落盘的通知拿到前台。
+///
+/// QQ 服务与桌面桥各自有推送通道，CLI 用户只有这里能看到「它想说的话」。
+fn cmd_notices(limit: usize) -> Result<()> {
+    let inbox = notices::Inbox::default_inbox();
+    let lines = inbox.take_unseen(limit)?;
+    if lines.is_empty() {
+        println!("（没有未读通知）");
+    } else {
+        println!("📬 未读通知（{} 条）：", lines.len());
+        for line in &lines {
+            println!("  {line}");
+        }
+    }
+    println!("通知目录：{}", inbox.dir().display());
+    Ok(())
+}
+
+/// REPL 启动时把未读通知念一遍（读过的不会重复念）。
+fn show_unseen_notices(limit: usize) {
+    match notices::Inbox::default_inbox().take_unseen(limit) {
+        Ok(lines) if lines.is_empty() => {}
+        Ok(lines) => {
+            println!("📬 你不在时，它攒下了 {} 条想说的：", lines.len());
+            for line in lines {
+                println!("  {line}");
+            }
+        }
+        Err(err) => eprintln!("（读取通知失败：{err}）"),
     }
 }
 
@@ -3123,6 +3164,9 @@ async fn cmd_repl(
         println!("  （管道输入：空行分隔多行消息）");
     }
     println!("═══════════════════════════════════════════");
+
+    // 你不在时攒下的通知：终端用户没有 QQ 推送，这里是唯一的可见入口
+    show_unseen_notices(10);
 
     let stdin = io::stdin();
     let mut input_src = ReplInput::new(stdin.lock().lines(), mode);
