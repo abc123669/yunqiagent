@@ -20,7 +20,7 @@ SEC-05 静态旁路清理转到补齐能力上限，这份文档就是那次转�
 
 | 缺口 | 代码位置 | 影响 |
 |---|---|---|
-| ~~前台没有联网取页能力~~（2026-12-12 已补：`fetch` 工具接真抓取，白名单与 `<untrusted>` 包裹和后台 `explore` 共用 `yq_core::net`，见 `crates/yq-core/src/tools/fetch.rs`、`crates/yq-core/src/net.rs`） | `crates/yq-life/src/explore.rs`（`Explorer`，只读 + 域名白名单） | 剩「取页结果没有缓存」：同一链接重复抓取仍会再发一次请求 |
+| ~~前台没有联网取页能力~~（2026-12-12 已补：`fetch` 工具接真抓取，白名单与 `<untrusted>` 包裹和后台 `explore` 共用 `yq_core::net`，见 `crates/yq-core/src/tools/fetch.rs`、`crates/yq-core/src/net.rs`） | `crates/yq-life/src/explore.rs`（`Explorer`，只读 + 域名白名单） | ~~取页结果没有缓存~~（2026-12-12 已补：`FetchTool` 进程内缓存，TTL 300 秒、容量 32，命中时在标题后注明「未重新抓取」；缓存存原始正文，每次渲染仍过 `<untrusted>` 包裹与 128KB 裁剪，见 `crates/yq-core/src/tools/fetch.rs`） |
 | 没有「向用户提问」的通道 | `crates/yq-core/src/tools/mod.rs:146` 起无此工具 | 长任务里遇到歧义只能猜；伙伴应当能停下来问一句 |
 | ~~没有文件检索工具（按名/按内容）~~（2026-12-12 已补：`search` 工具，纯 Rust 遍历、不跟随符号链接、跳过 .git/target 与大文件与二进制，见 `crates/yq-core/src/tools/search.rs`） | 同上 | 剩「没有正则」：只做子串匹配，复杂模式仍要退到 `bash grep` |
 | ~~没有时间注入~~（2026-12-11 已补：`respond` 每轮把「现在」放进动态区尾部，见 `crates/yq-core/src/prompt/clock.rs`、`crates/yq-llm/src/assemble.rs` 的 `build_chat_request_with_context`；固定区字节不变） | `crates/yq-core/src/prompt/prefix.rs:38`（固定区组成）、`crates/yq-cli/src/agent.rs`（`respond`） | 剩「没有独立的时间工具」：模型能读日期时间，但不能主动换算别的时区或做时间运算 |
@@ -40,7 +40,7 @@ SEC-05 静态旁路清理转到补齐能力上限，这份文档就是那次转�
 | ~~REPL 每进程从空历史开始，不读回上次对话~~（2026-12-11 已补：`repl --session <uuid>` 用与桌面桥逐字相同的查询回读最近 40 条，见 `crates/yq-cli/src/main.rs` 的 `load_session_history`） | `crates/yq-cli/src/main.rs`（`cmd_repl`） | 剩「默认续上一场」：现在必须显式给 `--session`，没有 `--continue` / 自动挑最近会话 |
 | 桌面桥反而会回读 | `crates/yq-cli/src/desktop.rs:127`（`FROM sessions ... LIMIT 40`） | 两条入口的连续性不一致：桌面能接着聊，CLI 不能 |
 | 没有会话归档闭环 | `crates/yq-memory/src/lib.rs:7` 定义了 `session_summary`，但没有代码在会话结束时自动写 | 长会话的结论只能靠模型当场决定要不要 `memory add`，容易漏 |
-| 记忆注入只有字符预算，没有「本轮最相关」的二次筛选 | `crates/yq-core/src/tools/memory.rs:357`（`build_memory_block`） | 记忆变多后，前几条占满预算，后面的相关条目被挤掉 |
+| ~~记忆注入只有字符预算，没有「本轮最相关」的二次筛选~~（2026-12-12 已补：`select_for_injection` 先按内容去重（规范化后相同只留第一次出现），再按 `kind` 轮转，保证后面 kind 的条目不被饿死；渲染仍按相关度序，见 `crates/yq-core/src/tools/memory.rs`） | — | 剩「召回质量」：筛选只解决预算怎么分，不改检索本身的四路 RRF 打分 |
 
 ## 三、主动性
 
@@ -59,18 +59,21 @@ SEC-05 静态旁路清理转到补齐能力上限，这份文档就是那次转�
 
 ## 四、人格与语气
 
-**现状**：`Persona` 六个字段（称呼 / 语气 / 语言 / 禁忌词 / 偏好 / 额外规则），
-渲染格式写死（`crates/yq-core/src/persona.rs:11`、`:63`），启动时从
-`~/.yunqiagent/persona.toml` 读一次（`crates/yq-cli/src/main.rs:737`）；
-系统提示里写死了「胡桃」角色卡（`crates/yq-core/src/prompt/mod.rs:37`）。
+**现状**：`Persona` 字段（称呼 / 语气 / 语言 / 禁忌词 / 偏好 / 额外规则 / 性格特征 /
+说话示例 / 边界 / 出戏兜底），渲染格式在 `crates/yq-core/src/persona/mod.rs`；
+启动时从 `~/.yunqiagent/persona.toml` 读一次（`crates/yq-cli/src/main.rs`）。
+两条写入路径：命令 `yq persona show/set/add/remove`（`crates/yq-cli/src/persona_cli.rs`），
+以及模型自己能调用的 `persona` 工具（`crates/yq-core/src/persona/tool.rs`，含
+`preset` 预设与 `history` 变更审计）。系统提示里仍写死「胡桃」角色卡
+（`crates/yq-core/src/prompt/mod.rs`）。
 
 **缺口**
 
 | 缺口 | 代码位置 | 影响 |
 |---|---|---|
-| ~~没有 persona 的读写入口~~（2026-12-11 已补：`yq persona show/set/add/remove` 用 `toml_edit` 保格式改写、写前按 `Persona` 校验、临时文件 + rename 原子落盘，见 `crates/yq-cli/src/persona_cli.rs`） | `crates/yq-cli/src/main.rs`（`Command::Persona`） | 剩「模型自己也改不了」：persona 现在只有命令行能写，还不是一个工具 |
+| ~~没有 persona 的读写入口~~（2026-12-11 已补：`yq persona show/set/add/remove` 用 `toml_edit` 保格式改写、写前按 `Persona` 校验、临时文件 + rename 原子落盘，见 `crates/yq-cli/src/persona_cli.rs`） | `crates/yq-cli/src/main.rs`（`Command::Persona`） | ~~模型自己也改不了~~（2026-12-12 已补：`persona` 工具，`show/set/add/remove/preset/history`，写盘经 `PersonaStore` 校验并记审计）；剩「写盘后要重启才生效」——见下一行 |
 | persona 只在启动时读一次 | `crates/yq-cli/src/main.rs:714`、`:2061` | 会话中改了文件不生效，重启才生效 |
-| 角色卡与 persona 双轨 | `crates/yq-core/src/prompt/mod.rs:37` vs `persona.rs` | 换一个人格要改代码重新编译，`persona.toml` 只能微调 |
+| 角色卡与 persona 双轨 | `crates/yq-core/src/prompt/mod.rs`（写死的「胡桃」卡） vs `crates/yq-core/src/persona/mod.rs` | 换一个人格仍要改代码重新编译；`persona.toml` 只能在这张卡的基础上微调 |
 | 没有语气自适应 | — | 用户连续几句很短，助手仍然长篇；没有「读空气」的实现 |
 
 ## 五、日常入口渠道
@@ -97,6 +100,8 @@ SEC-05 静态旁路清理转到补齐能力上限，这份文档就是那次转�
 5. ~~**定时提醒**：`remind` 语义 + 到点投递到当前入口。~~ 已完成（2026-12-12，迁移 026 `life_reminders` + `life remind add/list/cancel/flush` + LifeLoop 自动轮询与 `~/.yunqiagent/notices/` 本地落盘）。
 7. ~~**文件检索**：给前台一个按名/按内容找文件的工具，跨平台行为一致，不依赖 `grep`。~~ 已完成（2026-12-12，`search` 工具；不跟随符号链接，跳过 VCS/构建目录、>1 MiB 与二进制文件，命中上限 200 且在结果里明说截断）。
 6. ~~**联网取页**：把 `explore` 的白名单与 `<untrusted>` 包裹复用到前台工具。~~ 已完成（2026-12-12：判定与包裹上收到 `yq_core::net`，前台 `fetch` 工具接 `Explorer` 真抓取；未接线时诚实失败）。
+8. ~~**记忆注入二次筛选**：去重 + 按 kind 轮转，别让一种记忆吃满预算。~~ 已完成（2026-12-12，`select_for_injection`）。
+9. ~~**取页缓存**：同一链接短时间内复用上次结果，不重复发请求。~~ 已完成（2026-12-12，`FetchTool` 内 300 秒 TTL 缓存）。
 
 判断标准不是「功能有没有」，而是：用户隔一天回来，它记不记得；用户说一句含糊的，
 它会不会问；用户没开口，它该不该说。这三条不达标，就还是助手，不是伙伴。
