@@ -420,12 +420,8 @@ pub const UNSCANNED_FALLBACK_EXECUTOR: &str = "codex-cli";
 /// `opencode` → HTTP adapter，`codex-cli` → CLI adapter；`claude-code` /
 /// `hermes` 目前没有本机 Hub 专用适配器，属于**名不副实**，第一期诚实排除
 ///（第二期补 adapter 后加入此表）。显式指定时 Manager 也会拒绝，不会 fallback。
-pub const DEFAULT_SUPPORTED_EXECUTORS: &[&str] = &[
-    "codex-cli",
-    "opencode",
-    "deepseek-harness",
-    "antigravity",
-];
+pub const DEFAULT_SUPPORTED_EXECUTORS: &[&str] =
+    &["codex-cli", "opencode", "deepseek-harness", "antigravity"];
 
 pub fn adapter_supported(name: &str) -> bool {
     DEFAULT_SUPPORTED_EXECUTORS.contains(&name)
