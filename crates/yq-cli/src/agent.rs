@@ -1079,6 +1079,11 @@ impl Agent {
                 .take(5)
                 .map(|m| m.content.as_str())
                 .collect();
+            // 场合感知：深夜时收敛回复与主动性（同样只进动态区尾部）。
+            let time_context = match yq_core::prompt::current_scene_hint() {
+                Some(hint) => format!("{time_context}\n{hint}"),
+                None => time_context,
+            };
             let time_context = match yq_core::prompt::brevity_hint(&recent_user_texts) {
                 Some(hint) => format!("{time_context}\n{hint}"),
                 None => time_context,
