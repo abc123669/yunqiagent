@@ -1,9 +1,9 @@
-# 第一版可用二进制包。
+# 多架构二进制打包与 GitHub Release 工作流。
 #
-# pull_request：Linux 与 Windows 各编一次 release，上传 Actions 产物，不发 Release。
-# 推送匹配 v*-first-usable 的标签：同样打包，再挂到该标签的 GitHub Release（预发布）。
+# pull_request：按多架构矩阵编译并上传 Actions 产物，不发 Release。
+# 推送匹配 v*-first-usable 或 v2.* 的标签：同样多架构编译打包，汇总所有成功产物发布到 GitHub Release。
 #   只有 event_name == push 且 ref 是标签才会发 Release。
-# workflow_dispatch：只打包上传产物。即便对着标签点 Run workflow，也不发 Release。
+# workflow_dispatch：只打包上传产物，不发 Release。
 #
 # 预发布不会取代 v0.2.18 的 Latest。本工作流不跑 soak，也不改生产。
 
@@ -27,6 +27,7 @@ on:
   push:
     tags:
       - "v*-first-usable"
+      - "v2.*"
   workflow_dispatch:
 
 permissions:
@@ -41,6 +42,7 @@ jobs:
   pack:
     name: pack (${{ matrix.slug }})
     runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ matrix.optional }}
     strategy:
       fail-fast: false
       matrix:
@@ -49,19 +51,35 @@ jobs:
             target: x86_64-unknown-linux-gnu
             slug: linux-x86_64
             archive: dist/*.tar.gz
+            optional: false
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            slug: linux-arm64
+            archive: dist/*.tar.gz
+            optional: true
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             slug: windows-x86_64
             archive: dist/*.zip
+            optional: false
+          - os: windows-latest
+            target: i686-pc-windows-msvc
+            slug: windows-x86
+            archive: dist/*.zip
+            optional: true
+          - os: windows-latest
+            target: aarch64-pc-windows-msvc
+            slug: windows-arm64
+            archive: dist/*.zip
+            optional: true
 
     steps:
       - name: 检出代码
         uses: actions/checkout@v4
 
-      - name: 安装 Rust 工具链
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
+      - name: 安装 Rust 目标
+        shell: bash
+        run: rustup target add "${{ matrix.target }}"
 
       - name: 依赖缓存
         uses: Swatinem/rust-cache@v2
@@ -95,7 +113,7 @@ jobs:
       - name: 检出代码
         uses: actions/checkout@v4
 
-      - name: 下载两个平台的包
+      - name: 下载所有成功架构的包
         uses: actions/download-artifact@v4
         with:
           pattern: pack-*
@@ -108,21 +126,20 @@ jobs:
         run: |
           set -euo pipefail
           shopt -s nullglob
-          linux=(packs/*linux-x86_64.tar.gz)
-          windows=(packs/*windows-x86_64.zip)
-          if [[ ${#linux[@]} -ne 1 || ${#windows[@]} -ne 1 ]]; then
-            echo "需要恰好一个 Linux tar.gz 和一个 Windows zip" >&2
+          assets=(packs/*.tar.gz packs/*.zip)
+          if [[ ${#assets[@]} -lt 1 ]]; then
+            echo "没有找到任何可发布的压缩包产物" >&2
             ls -la packs >&2 || true
             exit 1
           fi
           (
             cd packs
-            sha256sum -- *.tar.gz *.zip > SHA256SUMS
+            files=(*.tar.gz *.zip)
+            sha256sum -- "${files[@]}" > SHA256SUMS
           )
           gh release create "$GITHUB_REF_NAME" \
-            packs/*.tar.gz \
-            packs/*.zip \
+            "${assets[@]}" \
             packs/SHA256SUMS \
             --prerelease \
-            --title "YunqiAgent ${GITHUB_REF_NAME} · 第一版可用二进制" \
+            --title "YunqiAgent ${GITHUB_REF_NAME} · 多架构发行版" \
             --notes-file packaging/RELEASE-NOTES.md
