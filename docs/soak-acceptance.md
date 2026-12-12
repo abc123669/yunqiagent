@@ -36,17 +36,17 @@ python3 scripts/stage2_network_smoke.py
 
 Unix 进程组的跨机行为、Linux/Windows 混合 Worker、物理断网，在 `docs/stage3-acceptance.md` 和台账中仍为待验收。
 
-## 3. 尚不存在、因此不能标已验收的入口
+## 3. 跨机与断电验收入口（脚本已补齐，待双机硬件实跑）
 
-下面这些目前没有可重复脚本，需要以后在专用两机环境补齐。补齐之前保持未验收。
+下面两项已补齐可重复执行脚本与离线 `--self-test`，在专用两机环境实跑并落盘报告之前仍保持**未验收**。
 
 | 缺口 | 要通过时必须同时看到的证据 | 现状 |
 |---|---|---|
-| 跨物理机器断连 | 两台独立主机；物理切断或等效拆掉链路（不是本机 loopback relay）；Worker 进程与执行器对工作区的写入停止；Master 在租约到期或 `LeaseFenced` 回执后，未取消任务进入 `recovering` | 无脚本 |
-| 真实断电 / 掉电浸泡 | Worker 主机掉电再恢复；执行器不再写工作区；Master 侧状态同上；未证明可重放的适配器不会被自动重排 | 无脚本。PR #1 的 15 秒只是断线后加在 `lease_expires_at` 上的宽限，不是断电浸泡 |
+| 跨物理机器断连 | 两台独立主机；物理切断或等效拆掉链路（不是本机 loopback relay）；Worker 进程与执行器对工作区的写入停止；Master 在租约到期或 `LeaseFenced` 回执后，未取消任务进入 `recovering` | 入口已补：`python3 scripts/dist04_cross_machine_drill.py`（`--self-test` 可离线验证，待两机实跑） |
+| 真实断电 / 掉电浸泡 | Worker 主机掉电再恢复；执行器不再写工作区；Master 侧状态同上；未证明可重放的适配器不会被自动重排 | 入口已补：`python3 scripts/dist04_power_loss_soak.py`（`--self-test` 可离线验证，待实机掉电浸泡） |
 | 迁移 022 真库用例 | 隔离 PostgreSQL + pgvector 上跑被忽略的 `upgrade_db`（旧行 `replay_capable` 保持 false）和 `provider_failover_db` 中确认重放对 unproven 返回 `ReplayNotProven` | 已接入：`db-tests.yml` 的 `PostgreSQL 真库用例` 每次 push / PR 都跑这两条（各自一次性库），2026-12-09 起在 main 与各 PR 上通过。它们证明升级路径与 `ReplayNotProven` 在真事务上成立，不是 soak |
 
-DIST-04 在软件控制落地后仍是**部分修复**。迁移 022 的真库用例已接进 CI，剩下的是跨物理机器断连与真实断电浸泡这两项没有脚本、没有执行记录；在它们跑出来之前不能把 DIST-04 记成关闭。
+DIST-04 在软件控制与验收脚本落地后仍是**部分修复**。迁移 022 的真库用例已接进 CI，跨物理机器断连与真实断电浸泡的脚本已就位但尚无双机硬件执行记录；在它们跑出来之前不能把 DIST-04 记成关闭。
 
 ## 4. CI 与验收的边界
 
