@@ -131,6 +131,24 @@ pub trait Tool: Send + Sync {
 /// 五工具注册表。
 ///
 /// 内部 `Vec` 的顺序即固定区中的定义顺序 —— **注册顺序写死，永不重排**。
+/// 远程聊天（QQ / 官方通道）可用的工具定义表：`(名字, 描述, schema)`。
+///
+/// 远程入口没有主机执行权，这里只放**会话内**能力：记忆、清单、时间换算、
+/// 向用户提问。顺序即固定区里的索引顺序，只能往末尾追加（追加一次固定区
+/// 变长一次，属重启边界，会话内字节稳定）。
+pub const REMOTE_CHAT_DEFS: &[(&str, &str, &str)] = &[
+    ("memory", "检索和维护当前会话记忆。", memory::MEMORY_SCHEMA),
+    ("todo", "维护当前会话的任务清单。", todo::TODO_SCHEMA),
+    ("time", time::TIME_DESCRIPTION, time::TIME_INPUT_SCHEMA),
+    ("ask", ask::ASK_DESCRIPTION, ask::ASK_INPUT_SCHEMA),
+];
+
+/// 远程聊天运行时真正保留的工具名，顺序与 [`REMOTE_CHAT_DEFS`] 一致。
+///
+/// `restrict_remote_tools` 直接用它 retain，避免「前缀列了、运行时没有」或
+/// 反过来「运行时有、模型看不见」的两处漂移。
+pub const REMOTE_CHAT_TOOLS: &[&str] = &["memory", "todo", "time", "ask"];
+
 pub struct ToolRegistry {
     tools: Vec<Box<dyn Tool>>,
     /// `None` 是交互操作员的默认：read/write/edit/bash 不收进某个目录。
@@ -275,13 +293,27 @@ impl ToolRegistry {
     }
 
     /// Fixed prefix for remote chat that has no host execution authority.
+    ///
+    /// 渲染源是 [`REMOTE_CHAT_DEFS`] —— 与 [`REMOTE_CHAT_TOOLS`] 同一张表，
+    /// 前缀里列出的工具和运行时真正 retain 的工具不可能对不上（此前是两处
+    /// 手写：前缀只写 memory/todo，retain 也只留 memory/todo，加一个工具要
+    /// 记得改两个地方）。前两个工具的字节与历史完全一致。
     pub fn render_for_remote_chat() -> String {
-        format!(
-            "[tool 0] name=memory\ndescription=检索和维护当前会话记忆。\ninput_schema={}\n\
-             [tool 1] name=todo\ndescription=维护当前会话的任务清单。\ninput_schema={}\n",
-            memory::MEMORY_SCHEMA,
-            todo::TODO_SCHEMA,
-        )
+        let mut out = String::new();
+        for (idx, (name, description, schema)) in REMOTE_CHAT_DEFS.iter().enumerate() {
+            out.push_str("[tool ");
+            out.push_str(&idx.to_string());
+            out.push_str("] name=");
+            out.push_str(name);
+            out.push('\n');
+            out.push_str("description=");
+            out.push_str(description);
+            out.push('\n');
+            out.push_str("input_schema=");
+            out.push_str(schema);
+            out.push('\n');
+        }
+        out
     }
 
     /// 工具定义列表，顺序即注册顺序。
@@ -490,6 +522,68 @@ mod registry_tests {
         let persona_at = rendered.find("[tool 8] name=persona").expect("persona");
         let fetch_at = rendered.find("[tool 9] name=fetch").expect("fetch");
         assert!(persona_at < fetch_at);
+    }
+
+    /// 远程聊天前缀的前两个工具必须与历史字节完全一致：补工具只能追加。
+    #[test]
+    fn remote_chat_prefix_keeps_first_two_tools_byte_identical() {
+        let rendered = ToolRegistry::render_for_remote_chat();
+        let expected_head = format!(
+            "[tool 0] name=memory\ndescription=检索和维护当前会话记忆。\ninput_schema={}\n\
+             [tool 1] name=todo\ndescription=维护当前会话的任务清单。\ninput_schema={}\n",
+            memory::MEMORY_SCHEMA,
+            todo::TODO_SCHEMA,
+        );
+        assert!(
+            rendered.starts_with(&expected_head),
+            "前两个工具字节被改动: {rendered}"
+        );
+    }
+
+    /// 前缀里列出的工具 == 运行时 retain 的工具，顺序一致、无主机执行权工具。
+    #[test]
+    fn remote_chat_prefix_and_retain_list_stay_in_sync() {
+        let rendered = ToolRegistry::render_for_remote_chat();
+        let names: Vec<&str> = REMOTE_CHAT_DEFS.iter().map(|(name, _, _)| *name).collect();
+        assert_eq!(names, REMOTE_CHAT_TOOLS.to_vec(), "两张表必须同序同名");
+        for (idx, name) in REMOTE_CHAT_TOOLS.iter().enumerate() {
+            let marker = format!("[tool {idx}] name={name}\n");
+            assert!(rendered.contains(&marker), "缺 {marker}: {rendered}");
+        }
+        assert!(
+            !rendered.contains(&format!("[tool {}]", REMOTE_CHAT_TOOLS.len())),
+            "多渲染了工具: {rendered}"
+        );
+        // 远程入口无主机执行权：文件、shell、委派、联网、检索都不给。
+        for forbidden in [
+            "name=read",
+            "name=write",
+            "name=edit",
+            "name=bash",
+            "name=delegate",
+            "name=fetch",
+            "name=search",
+            "name=persona",
+            "name=distributed_task",
+        ] {
+            assert!(
+                !rendered.contains(forbidden),
+                "远程入口不应出现 {forbidden}: {rendered}"
+            );
+        }
+    }
+
+    /// 远程清单里的每个工具都必须真的注册在完整注册表里，否则模型会看到
+    /// 一个调不通的工具。
+    #[test]
+    fn remote_chat_tools_are_all_registered() {
+        let full = ToolRegistry::render_for_prefix_with_memory();
+        for name in REMOTE_CHAT_TOOLS {
+            assert!(
+                full.contains(&format!("name={name}\n")),
+                "远程工具 {name} 没有注册在完整注册表里"
+            );
+        }
     }
 }
 
