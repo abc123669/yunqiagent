@@ -48,8 +48,12 @@ use yq_llm::LlmClient;
 pub mod capabilities;
 pub mod cognition;
 pub mod config;
+pub mod delegation;
+pub mod eval;
+pub mod experience;
 pub mod explore;
 pub mod planner;
+pub mod reminders;
 pub mod scheduler;
 pub mod share;
 pub mod share_delivery;
@@ -690,6 +694,15 @@ impl LifeLoop {
                         biased;
                         () = &mut wake => break,
                         _ = poll.tick() => {
+                            let notices_dir = reminders::default_notices_dir();
+                            if let Err(error) = reminders::flush_due_reminders(
+                                inner.store.pool(),
+                                inner.notify_sink.as_ref(),
+                                &notices_dir,
+                                Utc::now(),
+                            ).await {
+                                tracing::warn!(%error, "life reminders poll failed");
+                            }
                             if inner.foreground_busy.as_ref().is_some_and(|busy| busy()) { continue; }
                             match inner.store.all_rhythm().await {
                                 Ok(rhythm) => {

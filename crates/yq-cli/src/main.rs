@@ -184,6 +184,9 @@ enum Command {
         /// 指定会话 ID（默认随机生成）
         #[arg(long)]
         session: Option<String>,
+        /// 自动续接最近一次会话（与 --session 互斥时以 --session 为准）
+        #[arg(long = "continue", default_value_t = false)]
+        continue_last: bool,
     },
 
     /// 启动全屏 TUI（ratatui 流式界面）
@@ -511,7 +514,10 @@ async fn main() -> Result<()> {
             )
             .await
         }
-        Command::Repl { session } => cmd_repl(session, cli.debug_cache_prefix).await,
+        Command::Repl {
+            session,
+            continue_last,
+        } => cmd_repl(session, continue_last, cli.debug_cache_prefix).await,
         Command::Tui => cmd_tui(cli.debug_cache_prefix).await,
         Command::Serve {
             mode,
@@ -2892,8 +2898,79 @@ fn messages_from_history_rows(rows: Vec<HistoryRow>) -> Vec<Message> {
         .collect()
 }
 
+/// 生成紧凑的会话归档摘要（确定性、零额外模型成本，不阻塞退出与 `/new`）。
+///
+/// 剥离内部 `[TOOL_TRACE]` 段落，保留首尾轮次要点与总轮次，受 `max_chars` 严格裁剪。
+fn build_session_summary(history: &[Message], max_chars: usize) -> Option<String> {
+    if history.is_empty() || max_chars < 32 {
+        return None;
+    }
+    let cleaned: Vec<(&str, String)> = history
+        .iter()
+        .filter_map(|m| {
+            let role = match m.role {
+                yq_core::message::Role::User => "用户",
+                yq_core::message::Role::Assistant => "助手",
+                _ => return None,
+            };
+            let body = m.content.split("[TOOL_TRACE]").next().unwrap_or("").trim();
+            if body.is_empty() {
+                return None;
+            }
+            let snippet: String = body.chars().take(120).collect();
+            Some((role, snippet.replace('\n', " ")))
+        })
+        .collect();
+    if cleaned.is_empty() {
+        return None;
+    }
+    let total = cleaned.len();
+    let mut parts = vec![format!("会话归档（共 {total} 条消息）")];
+    if let Some((r, text)) = cleaned.first() {
+        parts.push(format!("起：{r}: {text}"));
+    }
+    if total > 2 {
+        let (r, text) = &cleaned[total - 2];
+        parts.push(format!("近：{r}: {text}"));
+    }
+    if total > 1
+        && let Some((r, text)) = cleaned.last()
+    {
+        parts.push(format!("末：{r}: {text}"));
+    }
+    let joined = parts.join(" | ");
+    let clipped: String = joined.chars().take(max_chars).collect();
+    Some(clipped)
+}
+
+async fn archive_session_summary(memories: &Memories, session_id: Uuid, history: &[Message]) {
+    let Some(summary) = build_session_summary(history, 420) else {
+        return;
+    };
+    let scope = format!("repl:{session_id}");
+    let scoped = memories.for_conversation(&scope);
+    if let Err(e) = scoped
+        .remember(yq_memory::MemoryKind::SessionSummary, &summary, 0.6)
+        .await
+    {
+        tracing::warn!("写入会话归档摘要失败（已忽略）: {}", e);
+    }
+}
+
+async fn latest_session_id(pool: &sqlx::PgPool) -> Option<Uuid> {
+    sqlx::query_scalar::<_, Uuid>("SELECT session_id FROM sessions ORDER BY id DESC LIMIT 1")
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten()
+}
+
 /// `repl`：交互循环（接入真实 LLM + 记忆注入闭环）。
-async fn cmd_repl(session: Option<String>, debug_cache_prefix: bool) -> Result<()> {
+async fn cmd_repl(
+    session: Option<String>,
+    continue_last: bool,
+    debug_cache_prefix: bool,
+) -> Result<()> {
     let prefix = build_static_prefix();
     if debug_cache_prefix {
         print_cache_prefix(&prefix);
@@ -2912,6 +2989,7 @@ async fn cmd_repl(session: Option<String>, debug_cache_prefix: bool) -> Result<(
 
     let session_id = match session {
         Some(s) => Uuid::parse_str(&s).context("session 参数不是合法 UUID")?,
+        None if continue_last => latest_session_id(&pool).await.unwrap_or_else(Uuid::new_v4),
         None => Uuid::new_v4(),
     };
 
@@ -2965,10 +3043,12 @@ async fn cmd_repl(session: Option<String>, debug_cache_prefix: bool) -> Result<(
         let input = match input_src.next_message() {
             Ok(NextInput::Message(m)) => m,
             Ok(NextInput::Quit) => {
+                archive_session_summary(&memories, session_id, &history).await;
                 println!("👋 呀吼！那本堂主先告退啦，旅行者～");
                 break;
             }
             Ok(NextInput::Eof) => {
+                archive_session_summary(&memories, session_id, &history).await;
                 println!("\n（输入结束，退出）");
                 break;
             }
@@ -2991,6 +3071,7 @@ async fn cmd_repl(session: Option<String>, debug_cache_prefix: bool) -> Result<(
                 continue;
             }
             ReplCommand::ResetHistory(text) => {
+                archive_session_summary(&memories, session_id, &history).await;
                 history.clear();
                 println!("{}", text);
                 continue;
@@ -5200,6 +5281,23 @@ mod tests {
         for text in ["/verbose", "/verbose on", "/verbose off"] {
             assert_eq!(classify_repl_input(text), ReplIntent::VerboseUnsupported);
         }
+    }
+
+    #[test]
+    fn session_summary_strips_tool_trace_and_respects_budget() {
+        assert!(build_session_summary(&[], 200).is_none());
+        let history = vec![
+            Message::user("帮我看看 2.0 进度"),
+            Message::assistant("已核对完成。[TOOL_TRACE]\nread: secret internal trace"),
+            Message::user("好的，继续推进"),
+            Message::assistant("收到，已安排下一步。"),
+        ];
+        let summary = build_session_summary(&history, 160).expect("非空历史应产出摘要");
+        assert!(summary.contains("会话归档（共 4 条消息）"));
+        assert!(summary.contains("帮我看看 2.0 进度"));
+        assert!(!summary.contains("[TOOL_TRACE]"));
+        assert!(!summary.contains("secret internal trace"));
+        assert!(summary.chars().count() <= 160);
     }
 
     // ══════════════════════════════════════════════════════════

@@ -183,6 +183,41 @@ pub enum LifeAction {
         #[arg(long)]
         verbose: bool,
     },
+
+    /// 定时提醒管理（到点推送到当前入口或本地通知文件）
+    Remind {
+        #[command(subcommand)]
+        action: RemindAction,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum RemindAction {
+    /// 新增一条定时提醒（支持 +15m / in 2h / RFC3339）
+    Add {
+        /// 触发时间（如 +15m、in 2h、2026-12-13T09:00:00+08:00）
+        due: String,
+        /// 提醒内容
+        content: String,
+        /// 投递渠道：local（默认）/ qq / both
+        #[arg(long, default_value = "local")]
+        channel: String,
+        /// 关联会话键（可选）
+        #[arg(long)]
+        session: Option<String>,
+    },
+    /// 列出定时提醒
+    List {
+        /// 包含已送达与已取消记录
+        #[arg(long, default_value_t = false)]
+        all: bool,
+        #[arg(long, default_value_t = 20)]
+        limit: i64,
+    },
+    /// 取消一条待触发提醒
+    Cancel { id: uuid::Uuid },
+    /// 立即派发当前已到点的本地提醒
+    Flush,
 }
 
 // ───────────────────────────── 子命令实现 ─────────────────────────────
@@ -198,7 +233,67 @@ pub async fn cmd_life(action: LifeAction) -> Result<()> {
         LifeAction::Candidates { limit } => cmd_life_candidates(limit).await,
         LifeAction::Clear { what, yes } => cmd_life_clear(&what, yes).await,
         LifeAction::RunOnce { verbose } => cmd_life_run_once(verbose).await,
+        LifeAction::Remind { action } => cmd_life_remind(action).await,
     }
+}
+
+async fn cmd_life_remind(action: RemindAction) -> Result<()> {
+    let pool = crate::pool().await?;
+    match action {
+        RemindAction::Add {
+            due,
+            content,
+            channel,
+            session,
+        } => {
+            let channel =
+                yq_life::reminders::normalize_channel(&channel).map_err(anyhow::Error::msg)?;
+            let due_at = yq_life::reminders::parse_due_time(&due, chrono::Utc::now())
+                .map_err(anyhow::Error::msg)?;
+            let trimmed = content.trim();
+            anyhow::ensure!(
+                !trimmed.is_empty() && trimmed.chars().count() <= 500,
+                "提醒内容长度须在 1..=500 字符之间"
+            );
+            let created = yq_life::reminders::create_reminder(
+                &pool,
+                session.as_deref(),
+                channel,
+                trimmed,
+                due_at,
+            )
+            .await?;
+            println!("{}", serde_json::to_string_pretty(&created)?);
+        }
+        RemindAction::List { all, limit } => {
+            let rows = yq_life::reminders::list_reminders(&pool, all, limit).await?;
+            println!("{}", serde_json::to_string_pretty(&rows)?);
+        }
+        RemindAction::Cancel { id } => {
+            let cancelled = yq_life::reminders::cancel_reminder(&pool, id).await?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "id": id,
+                    "cancelled": cancelled,
+                }))?
+            );
+        }
+        RemindAction::Flush => {
+            let dir = yq_life::reminders::default_notices_dir();
+            let count =
+                yq_life::reminders::flush_due_reminders(&pool, None, &dir, chrono::Utc::now())
+                    .await?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "delivered": count,
+                    "notices_dir": dir,
+                }))?
+            );
+        }
+    }
+    Ok(())
 }
 
 /// `life enable|disable`：改写配置 + 如实说明生效时机。
@@ -1283,6 +1378,7 @@ shares = 2
             Candidates(usize),
             Clear(String, bool),
             RunOnce(bool),
+            Remind,
         }
 
         pub fn sample_from_command(cmd: Command) -> Result<LifeActionSample, String> {
@@ -1296,6 +1392,7 @@ shares = 2
                     LifeAction::Candidates { limit } => LifeActionSample::Candidates(limit),
                     LifeAction::Clear { what, yes } => LifeActionSample::Clear(what, yes),
                     LifeAction::RunOnce { verbose } => LifeActionSample::RunOnce(verbose),
+                    LifeAction::Remind { .. } => LifeActionSample::Remind,
                 }),
                 _ => Err("不是 life 子命令".to_string()),
             }

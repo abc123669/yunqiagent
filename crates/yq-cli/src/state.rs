@@ -88,6 +88,55 @@ pub enum StateAction {
     AllowGoalProposals { goal: Uuid },
     /// List follow-up drafts awaiting operator review.
     GoalProposals { goal: Uuid },
+    /// Approve a pending goal proposal and materialize it into an active goal.
+    ApproveProposal { proposal_event_id: Uuid },
+    /// Reject a pending goal proposal.
+    RejectProposal { proposal_event_id: Uuid },
+    /// Authorize constrained autonomous task delegation for an active goal.
+    AllowDelegation {
+        goal: Uuid,
+        /// Allowed executor IDs (repeatable, e.g. --executor agy --executor codex-cli).
+        #[arg(long = "executor", required = true)]
+        executors: Vec<String>,
+        /// Allowed workspace root paths (repeatable).
+        #[arg(long = "workspace", required = true)]
+        workspaces: Vec<String>,
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(i16).range(1..=10))]
+        max_tasks: i16,
+        #[arg(long, default_value_t = 600, value_parser = clap::value_parser!(i32).range(30..=3600))]
+        max_timeout_seconds: i32,
+        /// Submit directly to distributed_tasks within policy bounds without operator confirmation.
+        #[arg(long, default_value_t = false)]
+        auto_submit: bool,
+    },
+    /// Revoke constrained autonomous delegation for a goal.
+    RevokeDelegation { goal: Uuid },
+    /// List constrained task delegations for a goal.
+    Delegations { goal: Uuid },
+    /// Approve a pending task delegation and enqueue it into distributed_tasks.
+    ApproveDelegation { delegation_id: Uuid },
+    /// Reject a pending task delegation.
+    RejectDelegation { delegation_id: Uuid },
+    /// List verified experiences ordered by quality score and recency.
+    Experiences {
+        #[arg(long)]
+        subject: Option<String>,
+        #[arg(long)]
+        predicate: Option<String>,
+        #[arg(long, default_value_t = 20)]
+        limit: i64,
+    },
+    /// Record positive or negative outcome feedback for a verified experience.
+    RateExperience {
+        event_id: Uuid,
+        #[arg(long, default_value_t = false)]
+        negative: bool,
+    },
+    /// Run the built-in 2.0 behavior quality evaluation suite (offline unless --persist is passed).
+    EvalReport {
+        #[arg(long, default_value_t = false)]
+        persist: bool,
+    },
     /// Revoke background authorization and cancel pending work.
     RevokeCheck { goal: Uuid },
     /// Read durable checkpoints created for a goal.
@@ -109,6 +158,11 @@ pub enum StateAction {
 }
 
 pub async fn run(action: StateAction) -> Result<()> {
+    if let StateAction::EvalReport { persist: false } = action {
+        let report = yq_life::eval::evaluate_builtin_suite();
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
     let pool = crate::pool().await?;
     let result = execute(&pool, action).await?;
     println!("{}", serde_json::to_string_pretty(&result)?);
@@ -237,6 +291,113 @@ async fn execute(pool: &PgPool, action: StateAction) -> Result<Value> {
         StateAction::GoalProposals { goal } => Ok(Value::Array(
             yq_life::cognition::goal_proposals(pool, goal).await?,
         )),
+        StateAction::ApproveProposal { proposal_event_id } => {
+            let created = yq_life::delegation::approve_goal_proposal(pool, proposal_event_id)
+                .await?
+                .ok_or_else(|| {
+                    anyhow::anyhow!("proposal is missing, expired, or already reviewed")
+                })?;
+            Ok(
+                json!({"proposal_event_id": proposal_event_id, "created_goal_id": created, "status": "approved"}),
+            )
+        }
+        StateAction::RejectProposal { proposal_event_id } => {
+            let rejected =
+                yq_life::delegation::reject_goal_proposal(pool, proposal_event_id).await?;
+            ensure!(rejected, "proposal is missing or already reviewed");
+            Ok(json!({"proposal_event_id": proposal_event_id, "status": "rejected"}))
+        }
+        StateAction::AllowDelegation {
+            goal,
+            executors,
+            workspaces,
+            max_tasks,
+            max_timeout_seconds,
+            auto_submit,
+        } => {
+            ensure!(
+                !executors.is_empty() && executors.len() <= 16,
+                "executors count must be between 1 and 16"
+            );
+            ensure!(
+                !workspaces.is_empty() && workspaces.len() <= 16,
+                "workspaces count must be between 1 and 16"
+            );
+            let policy = yq_life::delegation::DelegationPolicy {
+                goal_id: goal,
+                allowed_executors: executors
+                    .iter()
+                    .map(|s| bounded(s, 64).map(str::to_owned))
+                    .collect::<Result<Vec<_>>>()?,
+                allowed_workspaces: workspaces
+                    .iter()
+                    .map(|s| bounded(s, 512).map(str::to_owned))
+                    .collect::<Result<Vec<_>>>()?,
+                max_tasks,
+                max_timeout_seconds,
+                auto_submit,
+                enabled: true,
+            };
+            ensure!(
+                yq_life::delegation::allow_delegation(pool, &policy).await?,
+                "goal is missing or not active"
+            );
+            Ok(json!({
+                "goal": goal,
+                "delegation_allowed": true,
+                "auto_submit": auto_submit,
+                "max_tasks": max_tasks,
+                "max_timeout_seconds": max_timeout_seconds,
+            }))
+        }
+        StateAction::RevokeDelegation { goal } => {
+            let revoked = yq_life::delegation::revoke_delegation(pool, goal).await?;
+            Ok(json!({"goal": goal, "revoked": revoked}))
+        }
+        StateAction::Delegations { goal } => Ok(Value::Array(
+            yq_life::delegation::list_delegations(pool, goal).await?,
+        )),
+        StateAction::ApproveDelegation { delegation_id } => {
+            let task_id = yq_life::delegation::approve_delegation(pool, delegation_id)
+                .await?
+                .ok_or_else(|| {
+                    anyhow::anyhow!("delegation is missing, expired, or already reviewed")
+                })?;
+            Ok(
+                json!({"delegation_id": delegation_id, "distributed_task_id": task_id, "status": "approved"}),
+            )
+        }
+        StateAction::RejectDelegation { delegation_id } => {
+            let rejected = yq_life::delegation::reject_delegation(pool, delegation_id).await?;
+            ensure!(rejected, "delegation is missing or already reviewed");
+            Ok(json!({"delegation_id": delegation_id, "status": "rejected"}))
+        }
+        StateAction::Experiences {
+            subject,
+            predicate,
+            limit,
+        } => {
+            let subject = subject.as_deref().map(|s| bounded(s, 128)).transpose()?;
+            let predicate = predicate.as_deref().map(|s| bounded(s, 128)).transpose()?;
+            Ok(Value::Array(
+                yq_life::experience::list_experiences(pool, subject, predicate, limit).await?,
+            ))
+        }
+        StateAction::RateExperience { event_id, negative } => {
+            let score = yq_life::experience::record_feedback(pool, event_id, !negative)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("verified experience not found"))?;
+            Ok(json!({"event_id": event_id, "positive": !negative, "quality_score": score}))
+        }
+        StateAction::EvalReport { persist } => {
+            let report = yq_life::eval::evaluate_builtin_suite();
+            let run_id = if persist {
+                Some(yq_life::eval::persist_eval_run(pool, &report).await?)
+            } else {
+                None
+            };
+            Ok(json!({"run_id": run_id, "report": report}))
+        }
         StateAction::RevokeCheck { goal } => {
             let revoked = yq_life::cognition::revoke(pool, goal).await?;
             Ok(json!({"goal":goal,"revoked":revoked}))
