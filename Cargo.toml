@@ -26,6 +26,7 @@ members = [
     "crates/yq-hub",
     "crates/yq-usage",
     "crates/yq-life",
+    "crates/yq-actor",
     "crates/yq-cli",
     "crates/yq-heartbeat",
     "crates/yq-onebot",
@@ -98,6 +99,7 @@ yq-distributed = { path = "crates/yq-distributed" }
 yq-redact      = { path = "crates/yq-redact" }
 yq-master = { path = "crates/yq-master" }
 yq-hub    = { path = "crates/yq-hub" }
+yq-actor  = { path = "crates/yq-actor" }
 
 # ── 发布 / 性能 ──
 [profile.release]

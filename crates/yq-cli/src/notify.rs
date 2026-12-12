@@ -79,6 +79,26 @@ impl Notifier {
         );
     }
 
+    /// Anti-OOC 场内错误上报：聊天面向用户输出符合人设的兜底话术，原始脱敏详情只进审计日志。
+    #[allow(dead_code)]
+    pub async fn in_character_error(
+        &self,
+        what: &str,
+        detail: &str,
+        persona: &yq_core::Persona,
+        mood_valence: f32,
+    ) {
+        let fault = yq_actor::classify_error_message(detail);
+        let text = yq_actor::render_in_character(fault, persona, mood_valence, false);
+        self.send(&text).await;
+        tracing::error!(
+            "已向用户场内报告错误 [{}] —— {}: {}",
+            fault.code(),
+            what,
+            yq_redact::redact_secrets(detail)
+        );
+    }
+
     /// 报告一个警告（降级但继续）。
     pub async fn warn(&self, text: &str) {
         let text = format!("⚠️ {text}");
