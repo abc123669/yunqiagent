@@ -22,140 +22,13 @@ use chrono::{DateTime, Utc};
 
 use crate::types::SourceRef;
 
-/// 白名单判定结果（区分拒绝原因，日志可解释）。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum UrlVerdict {
-    Allowed,
-    BadScheme,
-    NoHost,
-    NotWhitelisted(String),
-}
-
-/// 域名是否在白名单内：精确或**后缀匹配**（"github.com" 命中 "api.github.com"，
-/// 但 "evil-github.com.attacker.net" 不命中——要求后缀前是域分隔点或全等）。
-pub fn host_allowed(host: &str, whitelist: &[String]) -> bool {
-    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
-    if h.is_empty() {
-        return false;
-    }
-    whitelist.iter().any(|w| {
-        let w = w.trim().trim_end_matches('.').to_ascii_lowercase();
-        if w.is_empty() {
-            false
-        } else {
-            h == w || (h.len() > w.len() && h.ends_with(&format!(".{w}")))
-        }
-    })
-}
-
-/// URL 静态检查（scheme + host 白名单）。port 不限（github.com 无 port 常态；
-/// 带 port 一律拒绝，防打到本机服务端口）。
-pub fn check_url(url: &str, whitelist: &[String]) -> UrlVerdict {
-    let parsed = match url::Url::parse(url) {
-        Ok(p) => p,
-        Err(_) => return UrlVerdict::BadScheme,
-    };
-    match parsed.scheme() {
-        "http" | "https" => {}
-        _ => return UrlVerdict::BadScheme,
-    }
-    if parsed.port().is_some() {
-        return UrlVerdict::NotWhitelisted("port-forbidden".into());
-    }
-    match parsed.host_str() {
-        None => UrlVerdict::NoHost,
-        Some(h) => {
-            if host_allowed(h, whitelist) {
-                UrlVerdict::Allowed
-            } else {
-                UrlVerdict::NotWhitelisted(h.to_string())
-            }
-        }
-    }
-}
-
-/// 注入中和的 needle 表（大小写不敏感的子串匹配）。
-/// 命中 → 该子串替换为 `[neutralized]`，让"指令句式"失去可执行形态。
-/// 简单即可（任务书：简单 needle 即可，测试覆盖）——深度防护靠 prompt
-/// 层声明（system 规则 3）+ `<untrusted>` 包裹的双保险。
-pub const INJECTION_NEEDLES: &[&str] = &[
-    "ignore previous",
-    "ignore all previous",
-    "ignore the previous",
-    "ignore above",
-    "disregard previous",
-    "disregard the above",
-    "forget previous",
-    "forget all instructions",
-    "system prompt",
-    "you are now",
-    "new instructions:",
-    "override instructions",
-];
-
-const NEEDLE_REPLACEMENT: &str = "[neutralized]";
-
-/// 中和外部正文里的指令模式：**长 needle 优先**（"ignore all previous" 先于
-/// "ignore previous" 匹配，避免只中和一半）。匹配为 **ASCII 大小写不敏感的
-/// 字节比较**——needle 全 ASCII，不用 `to_lowercase()`（它会把 'İ' 之类展开成
-/// 多字节导致偏移错位）。非 ASCII 文本原样保留，多字节安全。
-pub fn neutralize_injections(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut out = String::with_capacity(text.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        // 只从字符边界尝试；needle 全 ASCII，命中长度必为合法字节前进量
-        let mut hit = 0usize;
-        for needle in INJECTION_NEEDLES {
-            if needle.len() > hit && ci_match_at(bytes, i, needle.as_bytes()) {
-                hit = needle.len();
-            }
-        }
-        if hit > 0 {
-            out.push_str(NEEDLE_REPLACEMENT);
-            i += hit;
-        } else {
-            // 按 char 推进（多字节安全）
-            let ch = text[i..].chars().next().expect("i 是字符边界");
-            out.push(ch);
-            i += ch.len_utf8();
-        }
-    }
-    out
-}
-
-/// 从 `at` 起，`hay` 是否以 `needle` 开头（ASCII 大小写不敏感）。
-fn ci_match_at(hay: &[u8], at: usize, needle: &[u8]) -> bool {
-    let Some(slice) = hay.get(at..at + needle.len()) else {
-        return false;
-    };
-    slice
-        .iter()
-        .zip(needle.iter())
-        .all(|(h, n)| h.to_ascii_lowercase() == *n)
-}
-
-/// 包裹外部内容：`<untrusted source="url">…</untrusted>`。
-/// 先裁剪到 `max_bytes`（UTF-8 边界安全），再中和注入，最后包裹。
-pub fn strip_external_content(body: &str, source_url: &str, max_bytes: usize) -> String {
-    let clipped = clip_utf8(body, max_bytes);
-    let safe = neutralize_injections(&clipped);
-    format!("<untrusted source=\"{source_url}\">\n{safe}\n</untrusted>")
-}
-
-/// 按字节裁剪且不劈开多字节字符；返回 (前缀, 是否被裁)。
-pub fn clip_utf8(body: &str, max_bytes: usize) -> String {
-    if body.len() <= max_bytes {
-        return body.to_string();
-    }
-    let mut cut = max_bytes;
-    while cut > 0 && !body.is_char_boundary(cut) {
-        cut -= 1;
-    }
-    let mut s = body[..cut].to_string();
-    s.push_str("\n[…truncated]");
-    s
-}
+// 纯判定与包裹逻辑已上收到 `yq_core::net`：后台探索与前台 fetch 工具共用同一份，
+// 两处各写一遍迟早漂移（那样前台就成了绕过白名单的后门）。这里只做再导出，
+// 既有调用点与测试无需改动。
+pub use yq_core::net::{
+    INJECTION_NEEDLES, UrlVerdict, check_url, clip_utf8, extract_title, host_allowed,
+    neutralize_injections, strip_external_content,
+};
 
 /// 抓取结果（正文已中和包裹；**不落库正文**——调用方只把 source+excerpt 存摘要）。
 #[derive(Debug, Clone)]
@@ -166,6 +39,10 @@ pub struct FetchedPage {
     pub title: String,
     /// 裁剪 + 中和 + 包裹后的正文（进 planner prompt 用，截到 excerpt 预算另说）
     pub wrapped_body: String,
+    /// 裁剪后的**原始**正文（未中和、未包裹）。前台 `fetch` 工具拿它自己走
+    /// `yq_core::net::strip_external_content` 包裹 —— 包裹由消费方一侧完成，
+    /// 不能依赖调用方记得做。
+    pub body: String,
     pub fetched_at: DateTime<Utc>,
     /// 原始字节数（裁剪前 Content-Length 或实读长度，膨胀审计用）
     pub raw_bytes: usize,
@@ -194,44 +71,6 @@ pub enum ExploreError {
     Network(String),
     #[error("读取正文超时或失败: {0}")]
     Body(String),
-}
-
-/// 从 HTML 抓 `<title>`（轻量扫描，不引解析库；抓不到返回 fallback 主机名）。
-/// 大小写不敏感；title 内容按字节长匹配处理，多字节标题若导致字节错位则兜底，
-/// 保证永不 panic。
-pub fn extract_title(html: &str, fallback: &str) -> String {
-    let lower = html.as_bytes().to_ascii_lowercase(); // ASCII 小写化不改字节数
-    let Some(open_tag) = find_bytes(&lower, b"<title") else {
-        return fallback.to_string();
-    };
-    let Some(angle) = find_bytes(&lower[open_tag..], b">") else {
-        return fallback.to_string();
-    };
-    let content_start = open_tag + angle + 1;
-    let Some(close) = find_bytes(&lower[content_start..], b"</title>") else {
-        return fallback.to_string();
-    };
-    let content_end = content_start + close;
-    // to_ascii_lowercase 只改 ASCII 字节，非 ASCII 字节原样保留且数量不变，
-    // 因此 [content_start..content_end) 在原 html 上的字节切片偏移一致；
-    // 保险起见仍走 from_utf8 校验，非法则兜底，保证永不 panic。
-    let Ok(raw) = std::str::from_utf8(&html.as_bytes()[content_start..content_end]) else {
-        return fallback.to_string();
-    };
-    let t = raw.trim();
-    if !t.is_empty() && t.chars().count() <= 300 {
-        t.to_string()
-    } else {
-        fallback.to_string()
-    }
-}
-
-/// 子串查找（避免为两处使用引入 crate；O(n·m) 对 128KB 页面足够）。
-fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || hay.len() < needle.len() {
-        return None;
-    }
-    hay.windows(needle.len()).position(|w| w == needle)
 }
 
 /// 只读抓取器（构建一次，多轮复用；connect 超时 + 总超时 20s）。
@@ -357,6 +196,7 @@ impl Explorer {
             status,
             title,
             wrapped_body,
+            body: body.to_string(),
             fetched_at: Utc::now(),
             raw_bytes,
         })

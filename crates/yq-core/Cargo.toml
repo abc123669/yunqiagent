@@ -21,6 +21,7 @@ yq-master   = { workspace = true }
 yq-distributed = { workspace = true }
 uuid        = { workspace = true }
 sha2        = "0.10"
+url         = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

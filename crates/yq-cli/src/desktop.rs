@@ -99,6 +99,8 @@ async fn request() -> Result<()> {
     let usage_on = cfg.usage_enabled();
     // `[hub].interactive_workspace` 非空时，桌面通道与 REPL / TUI 同一条边界。
     let boundary = crate::interactive_boundary(&cfg)?;
+    // 抓取回调要在 `cfg.llm` 被部分移动之前构造。
+    let fetcher = crate::fetcher_for(&cfg);
     let agent = crate::agent::Agent::new(
         cfg.llm,
         crate::build_static_prefix_for(hub_enabled),
@@ -110,6 +112,8 @@ async fn request() -> Result<()> {
         },
         Some(pool.clone()),
         delegator,
+        // 前台联网取页：桌面通道同样接真抓取（白名单取 `[life]`）。
+        fetcher,
         // Desktop 是单会话路径：不共享，自建（与从前完全一致）。
         None,
         boundary,

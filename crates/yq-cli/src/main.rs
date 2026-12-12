@@ -1819,6 +1819,52 @@ pub(crate) fn delegator_for(
     }
 }
 
+/// `fetch` 工具的真实抓取回调（前台只读联网取页）。
+///
+/// 白名单、正文上限、超时全部取 `[life]` 配置，用与后台探索**同一个**
+/// `yq_life::explore::Explorer`（GET only、每一跳复核白名单、禁端口）。
+/// 包裹与中和在前台工具内完成，这里只负责把原始正文交回去。
+///
+/// 构造失败（reqwest 客户端建不起来）只记 warn 并返回 `None`：
+/// `fetch` 回到诚实失败态，其余工具与对话完全不受影响（与 delegate 未接线同口径）。
+pub(crate) fn fetcher_for(cfg: &AppConfig) -> Option<yq_core::tools::fetch::FetchFn> {
+    use std::sync::Arc;
+    use yq_core::tools::delegate::BoxFuture;
+    use yq_core::tools::fetch::{FetchFn, FetchedDoc};
+
+    let life = cfg.life_cfg();
+    let explorer = match yq_life::explore::Explorer::new(
+        life.whitelist.clone(),
+        life.fetch_max_bytes,
+        life.fetch_timeout_secs,
+    ) {
+        Ok(explorer) => Arc::new(explorer),
+        Err(error) => {
+            tracing::warn!(
+                "前台联网取页未接线（只读抓取器构造失败）: {}",
+                yq_redact::redact_secrets(&error.to_string())
+            );
+            return None;
+        }
+    };
+    let caller = move |url: String| -> BoxFuture<'static, Result<FetchedDoc, String>> {
+        let explorer = Arc::clone(&explorer);
+        Box::pin(async move {
+            explorer
+                .fetch(&url)
+                .await
+                .map(|page| FetchedDoc {
+                    final_url: page.final_url,
+                    status: page.status,
+                    title: page.title,
+                    body: page.body,
+                })
+                .map_err(|error| error.to_string())
+        })
+    };
+    Some(Arc::new(caller) as FetchFn)
+}
+
 /// 构造 Agent（LLM 配置来自 ~/.yunqiagent/config.toml）。
 ///
 /// `memories` 透传给 `Agent::new`，使 `memory` 工具对模型可用
@@ -1838,7 +1884,11 @@ fn build_agent(
     cfg.validate()?;
     // `[hub].interactive_workspace` 非空时才收边；空串保持操作员全权。
     let boundary = interactive_boundary(&cfg)?;
-    let agent = build_agent_from(cfg.llm, prefix, memories, pool, None, None, boundary)?;
+    // 前台联网取页：repl / tui 这条线也接真抓取（白名单来自 `[life]`）。
+    let fetcher = fetcher_for(&cfg);
+    let agent = build_agent_from(
+        cfg.llm, prefix, memories, pool, None, fetcher, None, boundary,
+    )?;
 
     // P0 持久化检查点：设置 `YQ_CHECKPOINT_DIR` 即启用。
     // 每次工具调用完成后 fsync 一条记录，进程崩溃后可恢复「已完成的操作 / 阶段 / 用量」。
@@ -1880,6 +1930,7 @@ fn build_agent_from(
     memories: Memories,
     pool: Option<sqlx::PgPool>,
     delegator: Option<yq_core::tools::delegate::DelegateFn>,
+    fetcher: Option<yq_core::tools::fetch::FetchFn>,
     shared: Option<crate::shared::SharedResources>,
     boundary: Option<yq_core::tools::WorkspaceBoundary>,
 ) -> Result<Agent> {
@@ -1890,6 +1941,7 @@ fn build_agent_from(
         AgentConfig::default(),
         pool,
         delegator,
+        fetcher,
         shared,
         boundary,
     )?)
@@ -2095,6 +2147,10 @@ struct SessionStore {
     /// `None` = 关闭（默认），授权私聊与从前一样按 OS 帐号全权。
     /// 用 `with_interactive_boundary` 装配，`new` 的签名不变。
     interactive_boundary: Option<yq_core::tools::WorkspaceBoundary>,
+    /// 前台联网取页的抓取回调（进程级一份，所有会话共享同一个 Explorer）。
+    /// `None` = 未接线（`fetch` 诚实失败）。用 `with_fetcher` 装配，
+    /// 与 `with_usage_wire` 同一套路，`new` 的签名不变。
+    fetcher: Option<yq_core::tools::fetch::FetchFn>,
 }
 
 impl SessionStore {
@@ -2134,6 +2190,7 @@ impl SessionStore {
             delegator,
             usage_wire: None,
             interactive_boundary: None,
+            fetcher: None,
         }
     }
 
@@ -2144,6 +2201,12 @@ impl SessionStore {
     /// （`[usage].enabled=false` 时根本不调这里，关闭态零状态零开销）。
     fn with_usage_wire(mut self, pool: sqlx::PgPool, scope_prefix: String) -> Self {
         self.usage_wire = Some((pool, scope_prefix));
+        self
+    }
+
+    /// 装配前台联网取页的抓取回调（进程级一份，所有会话共享）。
+    fn with_fetcher(mut self, fetcher: Option<yq_core::tools::fetch::FetchFn>) -> Self {
+        self.fetcher = fetcher;
         self
     }
 
@@ -2189,6 +2252,8 @@ impl SessionStore {
             Some(self.pool.clone()),
             // 每会话共享同一个委派回调（Arc 闭包持 hub 句柄，安全）
             self.delegator.clone(),
+            // 前台联网取页：同一份只读 Explorer，全进程共享。
+            self.fetcher.clone(),
             // 进程级共享资源（LLM 连接池 + 备份队列）——
             // 重资源全进程一份，但 Agent 的 journal/todo/usage 仍按会话独立。
             Some((*self.shared).clone()),
@@ -2623,6 +2688,8 @@ async fn cmd_tui(debug_cache_prefix: bool) -> Result<()> {
     let boundary = interactive_boundary(&cfg)?;
     let pool = pool().await?;
     let memories = Memories::new(pool.clone());
+    // 抓取回调要在 `cfg.llm` 被部分移动之前构造。
+    let fetcher = fetcher_for(&cfg);
     let agent = Agent::new(
         cfg.llm,
         prefix.clone(),
@@ -2634,6 +2701,8 @@ async fn cmd_tui(debug_cache_prefix: bool) -> Result<()> {
         Some(pool.clone()),
         // tui 路径不接 hub 委派：delegate 保持诚实占位失败（与 repl 一致）
         None,
+        // 前台联网取页：与 repl 同一条线，接真抓取。
+        fetcher,
         // TUI 是单会话路径：不共享，自建（与从前完全一致）。
         None,
         boundary,
@@ -3322,7 +3391,9 @@ async fn cmd_serve(
         delegator,
     )
     // `[hub].interactive_workspace` 非空时，授权私聊也收进这条边界。
-    .with_interactive_boundary(interactive_boundary(&app_cfg)?);
+    .with_interactive_boundary(interactive_boundary(&app_cfg)?)
+    // 前台联网取页：白名单与正文上限取 `[life]`。
+    .with_fetcher(fetcher_for(&app_cfg));
     let trusted_gateway = mode_str == "forward"
         && (endpoint.starts_with("wss://")
             || endpoint.strip_prefix("ws://").is_some_and(|rest| {
@@ -3811,7 +3882,9 @@ async fn cmd_serve_official(probe: bool) -> Result<()> {
             configured_openid("YQ_TRUSTED_OFFICIAL_OPENID").map(|id| format!("qqc2c:{id}")),
         )
         // `[hub].interactive_workspace` 非空时，官方通道的授权私聊同样收边。
-        .with_interactive_boundary(interactive_boundary(&app_cfg)?);
+        .with_interactive_boundary(interactive_boundary(&app_cfg)?)
+        // 前台联网取页：与 serve 路径同一份只读 Explorer。
+        .with_fetcher(fetcher_for(&app_cfg));
     // P4 采集：与 serve 路径同一开关（scope 前缀区分官方通道）
     if app_cfg.usage_enabled() {
         store = store.with_usage_wire(pool.clone(), "serve-official".to_string());

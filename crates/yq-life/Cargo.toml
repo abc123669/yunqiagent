@@ -34,6 +34,10 @@ futures-util = "0.3"
 # path 依赖：复用连接池与 LLM 客户端；**不依赖 yq-hub**——委派出口用泛型回调
 # （SubmitFn 函数指针注入）保持解耦，见 lib.rs。
 yq-llm      = { path = "../yq-llm" }
+# 外部网页的白名单判定与 `<untrusted>` 包裹已上收到 `yq_core::net`：
+# 后台探索与前台 fetch 工具必须用同一份，否则两处会漂移。
+# 不成环：yq-llm 本来就依赖 yq-core，yq-life → yq-llm → yq-core 早已存在。
+yq-core     = { workspace = true }
 
 yq-memory      = { workspace = true }
 yq-distributed = { workspace = true }

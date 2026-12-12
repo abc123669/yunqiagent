@@ -10,6 +10,7 @@
 
 pub mod error;
 pub mod message;
+pub mod net;
 pub mod ops;
 pub mod persona;
 mod proc;
