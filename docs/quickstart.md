@@ -140,6 +140,26 @@ $env:HOME = $env:USERPROFILE
 3. **迁移过了**：脚本打印「数据库迁移完成」。
 4. **能对话**：`repl` 里第一句话有回复，不是报错。
 
+## 确认 worker 在跑
+
+`repl` 只需要数据库，不需要 worker；但用 `hub submit` 委派任务、或让 `serve` 接分布式任务时，worker 必须活着。重启完别只看「命令没报错」，一条命令确认：
+
+```bash
+systemctl --user is-active yunqiagent-worker      # 单元名见 deploy-runbook.md 第五节
+# 系统级安装改成：
+# sudo systemctl is-active yunqiagent-worker
+```
+
+回 `active` 就是起来了。回 `inactive` / `failed` / 报 unit 不存在时，按顺序看三条，每条都有明确的长相：
+
+1. `systemctl --user status yunqiagent-worker --no-pager | head -20` —— 最后几行通常就是起不来的原因（缺 `DATABASE_URL`、缺 `YUNQIAGENT_PROVIDER_KEY`、二进制路径不对）。
+2. `journalctl --user -u yunqiagent-worker -n 50 --no-pager` —— 完整启动日志，`Started` 之后紧跟退出码就是崩溃。
+3. `ls -l ~/.local/bin/yunqiagent-worker` —— 二进制在不在、有没有执行位。
+
+进程活着不等于连上了：在能连到同一个 Master（和同一个库）的机器上跑一次 `./yunqiagent workers`，输出里那台 worker 的 status 列应是 `online`，executors 列能看到它注册的执行器（每行是「worker_id、显示名、系统、状态、执行器、workspaces」用制表符分隔）。输出为空、或连库就报错，说明 worker 还没连上 Master / 库不在这一台 —— 先确认 `DATABASE_URL` 指的是同一个库，再回到第 1、2 条看 worker 侧的日志。
+
+> 只有同时满足「unit 是 active」和「`workers` 里是 online」，才算 worker 真的在跑。
+
 ## 常见报错
 
 | 现象 | 原因 | 怎么办 |
