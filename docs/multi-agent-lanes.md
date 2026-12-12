@@ -62,12 +62,12 @@ CI 全绿，并且和仍在认领中的路径没有冲突，就可以合。云�
 
 | 代理 | 车道 | 分支 | 触及路径 | PR | 开始（Asia/Shanghai） |
 | --- | --- | --- | --- | --- | --- |
-| 小云（patrol） | A | `patrol/quickstart-worker-selfcheck` | `docs/quickstart.md`、本文件 | TBD → 本 PR | 2026-12-12 21:40 |
+| （空，待认领） | A | — | — | — | — |
 | （空，待云栖点名） | B | — | — | — | — |
 
 - 2026-12-12 20:55 起的 Lane A 占用（`patrol/ci-toolchain-components`）修复 #119 锁定 1.90.0 minimal 后 CI 的连环失败：补 rustfmt/clippy 组件、整理 #118 未格式化代码、clippy 1.90 兼容、WASM 轨单独用 1.97.0。该片随 [#120](https://github.com/abc123669/yunqiagent/pull/120) 合入，占用行已在本 PR 内释放。
 
-- 2026-12-12 21:40 起 Lane A 占用（`patrol/quickstart-worker-selfcheck`）：在 quickstart 补一节「确认 worker 在跑」——`systemctl --user is-active` + `yunqiagent workers` 两条命令，明确「unit active 且 status=online 才算在跑」。起因是真机记录里重启段是空的，不能据此判断 worker 是否起来了。只改文档，不碰代码。
+- 2026-12-12 21:40 起的 Lane A 占用（`patrol/quickstart-worker-selfcheck`）：在 quickstart 补一节「确认 worker 在跑」——`systemctl --user is-active` + `yunqiagent workers` 两条命令，明确「unit active 且 status=online 才算在跑」。起因是真机记录里重启段是空的，不能据此判断 worker 是否起来了。只改文档，不碰代码。该片已随 [#121](https://github.com/abc123669/yunqiagent/pull/121) 合入 `main`（`0c7288a`），占用行已释放。
 
 分支或 PR 一旦出现，由占着这一行的代理把 `尚未推送` / `TBD` 改成实链。
 
