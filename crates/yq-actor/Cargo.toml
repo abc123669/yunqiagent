@@ -1,0 +1,18 @@
+[package]
+name        = "yq-actor"
+description = "yunqiagent 极致扮演与双轨架构：表里分离路由、外部状态机、心流门控、节奏去格式化、动态表达学习、戏剧化记忆与 Anti-OOC 兜底"
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+authors.workspace      = true
+
+[dependencies]
+serde      = { workspace = true }
+serde_json = { workspace = true }
+chrono     = { workspace = true }
+uuid       = { workspace = true }
+sqlx       = { workspace = true }
+thiserror  = { workspace = true }
+tracing    = { workspace = true }
+yq-core    = { path = "../yq-core" }

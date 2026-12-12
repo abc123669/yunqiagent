@@ -4250,6 +4250,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "yq-actor"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "thiserror 2.0.21",
+ "tracing",
+ "uuid",
+ "yq-core",
+]
+
+[[package]]
 name = "yq-cli"
 version = "0.1.0"
 dependencies = [
@@ -4268,6 +4282,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "yq-actor",
  "yq-core",
  "yq-db",
  "yq-distributed",

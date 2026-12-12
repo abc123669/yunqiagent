@@ -43,11 +43,12 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
+use chrono::Timelike;
 use clap::{Parser, Subcommand};
 use uuid::Uuid;
 use yq_core::message::Message;
-use yq_core::persona::Persona;
-use yq_core::prompt::{STATIC_RULES, SYSTEM_PROMPT, StaticPrefix};
+use yq_core::persona::{Persona, PersonaStore};
+use yq_core::prompt::{ACTOR_RULES, STATIC_RULES, StaticPrefix};
 use yq_core::tools::ToolRegistry;
 use yq_memory::Memories;
 
@@ -722,15 +723,29 @@ fn build_static_prefix() -> Arc<StaticPrefix> {
 /// 是**真委派文案**（与原生协议 tools 数组一致）。启停 hub 会让固定区
 /// 变化一次字节 —— 那是重启边界，会话内保持稳定，不破坏 KV-cache 纪律。
 pub(crate) fn build_static_prefix_for(delegate_active: bool) -> Arc<StaticPrefix> {
-    // 用**含 memory** 的完整定义渲染固定区 —— 否则模型看不到 memory 的参数
+    // 用**含 memory / persona** 的完整定义渲染固定区 —— 否则模型看不到工具参数
     // schema，只能靠 STATIC_RULES 的自然语言猜（容易调错）。
     let tools_prefix = ToolRegistry::render_for_prefix_with_memory_state(delegate_active);
     let persona = load_persona();
+    let worker_prompt = persona.render_worker_system_prompt();
     Arc::new(StaticPrefix::build(
-        SYSTEM_PROMPT,
+        &worker_prompt,
         &tools_prefix,
         &persona,
         STATIC_RULES,
+    ))
+}
+
+/// 构建轻量 Actor 扮演轨固定区前缀（仅含受限工具集与扮演纪律，同样保持字节级稳定）。
+#[allow(dead_code)]
+pub(crate) fn build_actor_static_prefix() -> Arc<StaticPrefix> {
+    let persona = load_persona();
+    let actor_prompt = persona.render_actor_system_prompt();
+    Arc::new(StaticPrefix::build(
+        &actor_prompt,
+        &ToolRegistry::render_for_remote_chat(),
+        &persona,
+        ACTOR_RULES,
     ))
 }
 
@@ -749,14 +764,7 @@ fn configured_openid(name: &str) -> Option<String> {
 
 /// 加载 persona：优先 `~/.yunqiagent/persona.toml`，缺失则用默认。
 fn load_persona() -> Persona {
-    let path = dirs_persona_path();
-    match std::fs::read_to_string(&path) {
-        Ok(text) => toml::from_str(&text).unwrap_or_else(|e| {
-            tracing::warn!("persona 解析失败（{}），使用默认 persona", e);
-            Persona::default()
-        }),
-        Err(_) => Persona::default(),
-    }
+    PersonaStore::new(dirs_persona_path()).load()
 }
 
 /// persona 文件路径：`~/.yunqiagent/persona.toml`。
@@ -2111,12 +2119,16 @@ impl SessionStore {
             prefix,
             memories,
             pool,
-            remote_prefix: Arc::new(StaticPrefix::build(
-                SYSTEM_PROMPT,
-                &ToolRegistry::render_for_remote_chat(),
-                &load_persona(),
-                "仅可使用当前会话提供的工具。需要操作主机、工作区或委派时，请引导用户去已授权的入口。",
-            )),
+            remote_prefix: {
+                let persona = load_persona();
+                let worker_prompt = persona.render_worker_system_prompt();
+                Arc::new(StaticPrefix::build(
+                    &worker_prompt,
+                    &ToolRegistry::render_for_remote_chat(),
+                    &persona,
+                    "仅可使用当前会话提供的工具。需要操作主机、工作区或委派时，请引导用户去已授权的入口。",
+                ))
+            },
             trusted_private_session: None,
             shared,
             delegator,
@@ -3030,6 +3042,10 @@ async fn cmd_repl(
     // （`crates/yq-cli/src/desktop.rs`）同一张表、同一查询、同一映射，
     // 这样「关掉终端再打开还能接着聊」两条入口才一致。随机 UUID 的新会话
     // 查不到行，行为与从前完全相同。
+    let persona = load_persona();
+    let mut actor_state =
+        yq_actor::ActorState::initial(format!("repl:{session_id}"), chrono::Utc::now());
+
     let mut history: Vec<Message> = load_session_history(&pool, session_id).await;
     if !history.is_empty() {
         println!("  已接续会话 {session_id} 的最近 {} 条历史", history.len());
@@ -3044,7 +3060,10 @@ async fn cmd_repl(
             Ok(NextInput::Message(m)) => m,
             Ok(NextInput::Quit) => {
                 archive_session_summary(&memories, session_id, &history).await;
-                println!("👋 呀吼！那本堂主先告退啦，旅行者～");
+                println!(
+                    "👋 {} {}先告退啦，{}～",
+                    persona.greeting, persona.self_claim, persona.address
+                );
                 break;
             }
             Ok(NextInput::Eof) => {
@@ -3127,14 +3146,30 @@ async fn cmd_repl(
             }
         };
 
-        // 3) 调用 Agent（流式回调直接打印）
+        // 3) 表里双轨路由与外部状态机推进（日常闲聊注入舞台调度，明确任务冷静执行）
+        let route = yq_actor::route_input(input, false);
+        actor_state = yq_actor::advance_state(
+            &actor_state,
+            input,
+            chrono::Utc::now(),
+            chrono::Local::now().hour(),
+            None,
+        );
+        let stage_context = if route.track == yq_actor::Track::Actor {
+            Some(yq_actor::render_stage_direction(&actor_state, &persona))
+        } else {
+            None
+        };
+
+        // 4) 调用 Agent（流式回调直接打印）
         print!("🤖 ");
         io::stdout().flush().ok();
 
         let reply = match agent
-            .respond(
+            .respond_with_context(
                 &history,
                 &injected,
+                stage_context.as_deref(),
                 input,
                 |delta| {
                     print!("{}", delta);
@@ -3152,10 +3187,12 @@ async fn cmd_repl(
         {
             Ok(r) => r,
             Err(e) => {
-                println!(
-                    "\n（调用模型失败: {}）",
-                    yq_redact::redact_secrets(&e.to_string())
-                );
+                let raw_err = yq_redact::redact_secrets(&e.to_string());
+                tracing::error!("REPL 调用模型失败: {}", raw_err);
+                let fault = yq_actor::classify_error_message(&raw_err);
+                let in_char =
+                    yq_actor::render_in_character(fault, &persona, actor_state.mood_valence, true);
+                println!("\n{in_char}");
                 continue;
             }
         };

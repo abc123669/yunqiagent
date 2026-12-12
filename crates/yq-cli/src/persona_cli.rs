@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use clap::Subcommand;
-use yq_core::persona::Persona;
+use yq_core::persona::{Persona, PersonaPatch, PersonaStore};
 
 /// `yq persona` 的子命令。
 #[derive(Subcommand, Debug)]
@@ -30,24 +30,35 @@ pub enum PersonaAction {
     Show,
     /// 覆盖一个字段（单值字段给值；集合字段用逗号或分号分隔）
     Set {
-        /// address / tone / language / forbidden_words / preferences / extra_rules
+        /// address / tone / language / name / title / self_claim / greeting / style 或列表字段
         field: String,
         /// 新值；集合字段支持 `,` `，` `;` `；` 分隔
         value: String,
     },
     /// 往集合字段追加一条（已存在则什么都不改）
     Add {
-        /// forbidden_words / preferences / extra_rules
+        /// forbidden_words / preferences / extra_rules / traits / speaking_examples / boundaries / ooc_fallbacks
         field: String,
         /// 要追加的一条
         value: String,
     },
     /// 从集合字段删掉一条（不存在则什么都不改）
     Remove {
-        /// forbidden_words / preferences / extra_rules
+        /// forbidden_words / preferences / extra_rules / traits / speaking_examples / boundaries / ooc_fallbacks
         field: String,
         /// 要删掉的那一条（按整条精确匹配）
         value: String,
+    },
+    /// 应用内置人格预设（default / hutao / calm_engineer）
+    Preset {
+        /// 预设名称：default / hutao / calm_engineer
+        name: String,
+    },
+    /// 查看用户与 AI 自维护人格的变更审计日志
+    History {
+        /// 最多显示条数
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
     },
 }
 
@@ -58,13 +69,15 @@ enum FieldKind {
     List,
 }
 
-/// 可写字段清单一的文本形式，报错时直接展示。
-const FIELDS: &str = "address / tone / language / forbidden_words / preferences / extra_rules";
+/// 可写字段清单的文本形式，报错时直接展示。
+const FIELDS: &str = "address / tone / language / name / title / self_claim / greeting / style / forbidden_words / preferences / extra_rules / traits / speaking_examples / boundaries / ooc_fallbacks";
 
 fn field_kind(field: &str) -> Option<FieldKind> {
     match field {
-        "address" | "tone" | "language" => Some(FieldKind::Scalar),
-        "forbidden_words" | "preferences" | "extra_rules" => Some(FieldKind::List),
+        "address" | "tone" | "language" | "name" | "title" | "self_claim" | "greeting"
+        | "style" => Some(FieldKind::Scalar),
+        "forbidden_words" | "preferences" | "extra_rules" | "traits" | "speaking_examples"
+        | "boundaries" | "ooc_fallbacks" => Some(FieldKind::List),
         _ => None,
     }
 }
@@ -246,6 +259,7 @@ fn cmd_show() -> Result<()> {
 /// `yq persona …` 的入口。
 pub fn cmd_persona(action: PersonaAction) -> Result<()> {
     let path = persona_path();
+    let store = PersonaStore::new(&path);
     match action {
         PersonaAction::Show => cmd_show(),
         PersonaAction::Set { field, value } => {
@@ -275,6 +289,32 @@ pub fn cmd_persona(action: PersonaAction) -> Result<()> {
                 println!("✅ {field} 已删掉: {}（下次启动生效）", value.trim());
             } else {
                 println!("没找到，未改动: {field} 里没有「{}」", value.trim());
+            }
+            Ok(())
+        }
+        PersonaAction::Preset { name } => {
+            let updated = store
+                .apply_patch(
+                    "cli",
+                    &format!("CLI 切换预设 {name}"),
+                    PersonaPatch::ApplyPreset {
+                        preset: name.clone(),
+                    },
+                )
+                .map_err(|e| anyhow::anyhow!(e))?;
+            println!(
+                "✅ 已应用人格预设 `{}`（name={}，version=v{}）",
+                name, updated.name, updated.version
+            );
+            println!("   文件: {}（下次启动生效）", path.display());
+            Ok(())
+        }
+        PersonaAction::History { limit } => {
+            let entries = store.history(limit);
+            if entries.is_empty() {
+                println!("暂无人格变更审计记录（{}）", store.history_path().display());
+            } else {
+                println!("{}", serde_json::to_string_pretty(&entries)?);
             }
             Ok(())
         }

@@ -802,6 +802,26 @@ impl Agent {
         history: &[Message],
         memories: &[String],
         user: &str,
+        on_delta: F,
+        on_progress: H,
+        stop: crate::stop::StopSignal,
+    ) -> Result<AgentReply>
+    where
+        F: FnMut(&str),
+        H: FnMut(&RoundProgress),
+    {
+        self.respond_with_context(history, memories, None, user, on_delta, on_progress, stop)
+            .await
+    }
+
+    /// 携带额外动态区尾部上下文（舞台调度 / 风格样本 / 顺嘴提起线索）的响应入口，
+    /// 固定区前缀 `self.prefix` 保持逐字节不变。
+    pub async fn respond_with_context<F, H>(
+        &self,
+        history: &[Message],
+        memories: &[String],
+        extra_context: Option<&str>,
+        user: &str,
         mut on_delta: F,
         mut on_progress: H,
         stop: crate::stop::StopSignal,
@@ -915,14 +935,18 @@ impl Agent {
                 Vec::new()
             };
 
-            // 时间感知：每轮重算「现在（含星期与时区）」。
+            // 时间感知：每轮重算「现在（含星期与时区）」，并可选合并双轨动态舞台上下文。
             // 它只进**动态区尾部**（用户消息之前），固定区字节不变，前缀缓存照旧命中。
             let time_context = yq_core::prompt::current_time_notice();
+            let merged_context = match extra_context.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(extra) => format!("{time_context}\n\n{extra}"),
+                None => time_context,
+            };
 
             let assembled = build_chat_request_with_context(
                 &self.prefix,
                 memories,
-                Some(&time_context),
+                Some(&merged_context),
                 &working_history,
                 &user_prompt,
                 &llm_cfg,
@@ -957,7 +981,7 @@ impl Agent {
                             let assembled = build_chat_request_with_context(
                                 &self.prefix,
                                 memories,
-                                Some(&time_context),
+                                Some(&merged_context),
                                 &working_history,
                                 &user_prompt,
                                 &llm_cfg,
@@ -996,7 +1020,7 @@ impl Agent {
                             let assembled = build_chat_request_with_context(
                                 &self.prefix,
                                 memories,
-                                Some(&time_context),
+                                Some(&merged_context),
                                 &working_history,
                                 &user_prompt,
                                 &llm_cfg,

@@ -308,6 +308,14 @@ mod tests {
     }
 
     #[test]
+    fn embedded_migrations_include_actor_runtime() {
+        assert!(
+            MIGRATOR.iter().any(|migration| migration.version == 27),
+            "027 必须包含扮演状态机、动态表达库与记忆锚点表"
+        );
+    }
+
+    #[test]
     fn embedded_migrations_include_partition_safety() {
         // 007 = DEFAULT 分区 + 预建月分区，少了它 12-01 起写入必炸
         assert!(MIGRATOR.iter().any(|migration| migration.version == 7));

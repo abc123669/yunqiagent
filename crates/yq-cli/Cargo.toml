@@ -40,6 +40,7 @@ yq-master          = { workspace = true }
 yq-distributed     = { workspace = true }
 yq-hub             = { workspace = true }
 yq-life            = { path = "../yq-life" }
+yq-actor           = { workspace = true }
 yq-usage           = { path = "../yq-usage" }
 yq-redact          = { workspace = true }
 zeroize            = "1"
