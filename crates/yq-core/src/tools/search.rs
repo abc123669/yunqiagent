@@ -21,15 +21,16 @@
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
+use regex::{Regex, RegexBuilder};
 use serde_json::Value;
 
 use super::{Tool, ToolDefinition};
 use crate::error::ToolError;
 
 /// 参数 JSON Schema —— 编译期字面量，直接进固定区。
-pub const SEARCH_INPUT_SCHEMA: &str = r#"{"type":"object","properties":{"path":{"type":"string","description":"检索起点目录，默认当前目录（须在工作区内）"},"name":{"type":"string","description":"按文件名匹配的子串（大小写不敏感）"},"content":{"type":"string","description":"按文件内容匹配的子串（大小写不敏感）"},"max_results":{"type":"integer","description":"最多返回多少条命中，默认 50，上限 200"}},"required":[]}"#;
+pub const SEARCH_INPUT_SCHEMA: &str = r#"{"type":"object","properties":{"path":{"type":"string","description":"检索起点目录，默认当前目录（须在工作区内）"},"name":{"type":"string","description":"按文件名匹配的子串（大小写不敏感）"},"content":{"type":"string","description":"按文件内容匹配的子串（大小写不敏感）"},"regex":{"type":"boolean","description":"为 true 时把 name/content 当作正则表达式（Rust 语法，大小写不敏感；写复杂模式不必再退到 bash grep）"},"max_results":{"type":"integer","description":"最多返回多少条命中，默认 50，上限 200"}},"required":[]}"#;
 
-pub const DESCRIPTION: &str = "在工作区里按文件名或文件内容找东西（纯子串、大小写不敏感）。name 与 content 至少给一个；不跟随符号链接，大文件与二进制跳过";
+pub const DESCRIPTION: &str = "在工作区里按文件名或文件内容找东西（默认纯子串、大小写不敏感；regex=true 时按正则匹配）。name 与 content 至少给一个；不跟随符号链接，大文件与二进制跳过";
 
 /// 单文件读取上限：超过即跳过（正文检索不读大文件）。
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
@@ -44,6 +45,8 @@ const MAX_FILES_SCANNED: usize = 20_000;
 const MAX_DEPTH: usize = 32;
 /// 单行摘要字符数上限。
 const MAX_SNIPPET_CHARS: usize = 200;
+/// 正则编译程序的大小上限（字节）：病态模式会在编译期被拒，不会吃满内存。
+const REGEX_SIZE_LIMIT: usize = 1 << 20;
 /// 一定不进目录的名字：版本库、构建产物、依赖缓存。
 const SKIP_DIRS: &[&str] = &[
     ".git",
@@ -55,16 +58,27 @@ const SKIP_DIRS: &[&str] = &[
     ".svn",
 ];
 
-/// 检索条件（三者组合，`name`/`content` 至少一个非空）。
+/// 检索条件（`name` / `content` 至少一个非空）。
+///
+/// `regex = true` 时，对应的 `name_re` / `content_re` 是编译好的正则；
+/// 否则两者为 `None`，走原来的大小写不敏感子串匹配。两条路径的「命中
+/// 一条报一条」语义完全相同，不改任何上限。
 #[derive(Debug, Clone, Default)]
 pub struct SearchQuery {
     pub name: Option<String>,
     pub content: Option<String>,
+    /// 文件名正则（`regex = true` 且给了 `name` 时）。
+    pub name_re: Option<Regex>,
+    /// 正文行正则（`regex = true` 且给了 `content` 时）。
+    pub content_re: Option<Regex>,
 }
 
 impl SearchQuery {
-    /// 大小写不敏感的子串匹配：文件名命中 name，或正文行命中 content。
+    /// 文件名匹配：有正则走正则，否则大小写不敏感的子串。
     fn name_matches(&self, file_name: &str) -> bool {
+        if let Some(re) = &self.name_re {
+            return re.is_match(file_name);
+        }
         match self.name.as_deref() {
             None => false,
             Some(needle) => contains_ci(file_name, needle),
@@ -75,9 +89,34 @@ impl SearchQuery {
         self.content.as_deref().filter(|s| !s.is_empty())
     }
 
+    /// 是否需要读正文：给了子串或给了正文正则。
+    fn content_wanted(&self) -> bool {
+        self.content_needle().is_some() || self.content_re.is_some()
+    }
+
+    /// 单行正文是否命中：有正则走正则，否则大小写不敏感的子串。
+    fn line_matches(&self, line: &str) -> bool {
+        if let Some(re) = &self.content_re {
+            return re.is_match(line);
+        }
+        self.content_needle()
+            .map(|needle| contains_ci(line, needle))
+            .unwrap_or(false)
+    }
+
     fn is_empty(&self) -> bool {
         self.name.is_none() && self.content.is_none()
     }
+}
+
+/// 编译一条检索正则：大小写不敏感（与子串路径同一口径），编译程序大小设
+/// 上限，避免一条病态模式吃掉内存；语法错误如实报给模型，不猜。
+fn compile_regex(pattern: &str) -> Result<Regex, ToolError> {
+    RegexBuilder::new(pattern)
+        .case_insensitive(true)
+        .size_limit(REGEX_SIZE_LIMIT)
+        .build()
+        .map_err(|e| ToolError::InvalidArguments(format!("正则不合法：{e}")))
 }
 
 /// ASCII 大小写不敏感的子串判断（needle 是用户输入，可能含非 ASCII：
@@ -171,7 +210,7 @@ pub fn scan(root: &Path, query: &SearchQuery, max_results: usize) -> (Vec<Hit>, 
                     snippet: rel.clone(),
                 });
             }
-            if let Some(needle) = query.content_needle() {
+            if query.content_wanted() {
                 if meta.len() > MAX_FILE_BYTES {
                     stats.files_skipped_big += 1;
                     continue;
@@ -184,7 +223,7 @@ pub fn scan(root: &Path, query: &SearchQuery, max_results: usize) -> (Vec<Hit>, 
                         }
                         let text = String::from_utf8_lossy(&bytes);
                         for (idx, line) in text.lines().enumerate() {
-                            if contains_ci(line, needle) {
+                            if query.line_matches(line) {
                                 hits.push(Hit {
                                     path: rel.clone(),
                                     line: Some(idx + 1),
@@ -252,17 +291,30 @@ impl Tool for SearchTool {
     }
 
     async fn execute(&self, args: Value) -> Result<String, ToolError> {
+        let use_regex = args.get("regex").and_then(|v| v.as_bool()).unwrap_or(false);
+        let name = args
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let content = args
+            .get("content")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let (name_re, content_re) = if use_regex {
+            (
+                name.as_deref().map(compile_regex).transpose()?,
+                content.as_deref().map(compile_regex).transpose()?,
+            )
+        } else {
+            (None, None)
+        };
         let query = SearchQuery {
-            name: args
-                .get("name")
-                .and_then(|v| v.as_str())
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty()),
-            content: args
-                .get("content")
-                .and_then(|v| v.as_str())
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty()),
+            name,
+            content,
+            name_re,
+            content_re,
         };
         if query.is_empty() {
             return Err(ToolError::InvalidArguments(
@@ -373,6 +425,7 @@ mod tests {
             &SearchQuery {
                 name: None,
                 content: Some("TARGET_HERE".into()),
+                ..Default::default()
             },
             50,
         );
@@ -391,6 +444,7 @@ mod tests {
             &SearchQuery {
                 name: Some("readme".into()),
                 content: None,
+                ..Default::default()
             },
             50,
         );
@@ -411,6 +465,7 @@ mod tests {
             &SearchQuery {
                 name: None,
                 content: Some("needle".into()),
+                ..Default::default()
             },
             50,
         );
@@ -429,6 +484,7 @@ mod tests {
             &SearchQuery {
                 name: None,
                 content: Some("needle".into()),
+                ..Default::default()
             },
             50,
         );
@@ -447,6 +503,7 @@ mod tests {
             &SearchQuery {
                 name: None,
                 content: Some("hit".into()),
+                ..Default::default()
             },
             3,
         );
@@ -471,6 +528,68 @@ mod tests {
             .await
             .unwrap();
         assert!(out.starts_with("未命中"), "{out}");
+    }
+
+    #[test]
+    fn regex_content_matches_pattern() {
+        let dir = scratch("regex-content");
+        std::fs::write(dir.join("a.rs"), "fn main() {\n    let x = 1;\n}\n").unwrap();
+        std::fs::write(dir.join("b.rs"), "fn  main_is_not_here\n").unwrap();
+        let (hits, _) = scan(
+            &dir,
+            &SearchQuery {
+                content: Some(r"fn\s+main\(\)".into()),
+                content_re: Some(compile_regex(r"fn\s+main\(\)").unwrap()),
+                ..Default::default()
+            },
+            50,
+        );
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].path, "a.rs");
+        assert_eq!(hits[0].line, Some(1));
+    }
+
+    #[test]
+    fn regex_name_matches_anchored_pattern() {
+        let dir = scratch("regex-name");
+        std::fs::write(dir.join("ReadMe.MD"), "x").unwrap();
+        std::fs::write(dir.join("notes.txt"), "x").unwrap();
+        let (hits, _) = scan(
+            &dir,
+            &SearchQuery {
+                name: Some("^readme".into()),
+                name_re: Some(compile_regex("^readme").unwrap()),
+                ..Default::default()
+            },
+            50,
+        );
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].path, "ReadMe.MD");
+    }
+
+    #[test]
+    fn regex_off_keeps_substring_semantics() {
+        let dir = scratch("regex-off");
+        std::fs::write(dir.join("a.rs"), "fn main() {}\n").unwrap();
+        // 关掉正则时反斜杠是普通字符：这个模式不应命中
+        let (hits, _) = scan(
+            &dir,
+            &SearchQuery {
+                content: Some(r"fn\s+main".into()),
+                ..Default::default()
+            },
+            50,
+        );
+        assert!(hits.is_empty(), "子串语义不应把反斜杠当转义：{hits:?}");
+    }
+
+    #[tokio::test]
+    async fn invalid_regex_is_an_honest_error() {
+        let err = SearchTool::with_boundary(None)
+            .execute(serde_json::json!({"content": "(", "regex": true}))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("正则不合法"), "{err}");
     }
 
     #[tokio::test]
