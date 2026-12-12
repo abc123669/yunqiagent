@@ -65,6 +65,8 @@ CI 全绿，并且和仍在认领中的路径没有冲突，就可以合。云�
 | （空，待认领） | A | — | — | — | — |
 | （空，待云栖点名） | B | — | — | — | — |
 
+- 2026-12-13 03:20 起的 Lane A 占用（`patrol/tone-adaptive`）：人格与语气「没读空气」的确定性一半——用户最近几条都很短时，在动态区尾部追加一行压短提示（`brevity_hint`）。只碰 `crates/yq-core/src/prompt/style.rs`、`crates/yq-core/src/prompt/mod.rs`、`crates/yq-core/src/lib.rs`、`crates/yq-cli/src/agent.rs`、本文件与 `docs/capability-gaps.md`。随本 PR 合入后释放。
+
 - 2026-12-13 02:55 起的 Lane A 占用（`patrol/notices-inbox`）：把 Life 循环与定时提醒落盘的通知接到前台——新增 `crates/yq-cli/src/notices.rs` 收件箱（已读偏移落盘、只消费完整行）与 `yq notices` 子命令，REPL 启动播报未读。只碰 `crates/yq-cli/src/notices.rs`、`crates/yq-cli/src/main.rs`、本文件与 `docs/capability-gaps.md`。随本 PR 合入后释放。
 
 - 2026-12-13 02:35 起的 Lane A 占用（`patrol/time-tool`）：工具面「独立时间工具」——新增 `time` 工具（`now / convert / add / diff`，IANA 时区 + 夏令时空档与重复段处理），追加在工具索引 11，前十个工具字节不变。只碰 `crates/yq-core/src/tools/time.rs`、`crates/yq-core/src/tools/mod.rs`、`Cargo.toml`、`crates/yq-core/Cargo.toml`、本文件与 `docs/capability-gaps.md`。随本 PR 合入后释放。

@@ -18,10 +18,12 @@
 pub mod clock;
 pub mod context;
 pub mod prefix;
+pub mod style;
 
 pub use clock::{current_time_notice, time_notice};
 pub use context::{BuiltContext, ContextBuilder};
 pub use prefix::StaticPrefix;
+pub use style::brevity_hint;
 
 /// 系统提示 —— 编译期常量，锁死在代码里，进固定区。
 ///
