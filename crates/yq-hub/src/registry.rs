@@ -265,8 +265,48 @@ pub async fn probe(spec: &KnownExecutor) -> Option<(PathBuf, String)> {
     }
 }
 
+/// 探测尝试次数：CI 高并发下 `fork`/`exec` 可能瞬时 `EAGAIN`（进程数上限），
+/// 一次失败不等于「没安装」，所以重试一次再下结论。
+const PROBE_ATTEMPTS: usize = 2;
+/// 两次尝试之间的间隔（只在上一次失败时等待）。
+const PROBE_RETRY_DELAY: Duration = Duration::from_millis(150);
+
 /// Probe a configured executable path with the same bounded version check.
+///
+/// 失败（启动错误 / 超时 / 非零退出）重试一次；两次都失败才返回 `None`，
+/// 并把最后一次的原因写进 debug 日志——此前这里 `_ => return None` 把原因
+/// 全吞了，CI 上看到「没探测到」却没有任何线索。
 pub async fn probe_path(path: &std::path::Path) -> Option<(PathBuf, String)> {
+    let mut last_reason = String::new();
+    for attempt in 1..=PROBE_ATTEMPTS {
+        match probe_once(path).await {
+            Ok(output) => {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let version = parse_version(&stdout)
+                    .or_else(|| parse_version(&stderr))
+                    .unwrap_or_else(|| "unknown".to_string());
+                return Some((path.to_path_buf(), version));
+            }
+            Err(reason) => {
+                last_reason = reason;
+                if attempt < PROBE_ATTEMPTS {
+                    tokio::time::sleep(PROBE_RETRY_DELAY).await;
+                }
+            }
+        }
+    }
+    tracing::debug!(
+        "探测 {} 失败（已尝试 {} 次）：{}",
+        path.display(),
+        PROBE_ATTEMPTS,
+        last_reason
+    );
+    None
+}
+
+/// 单次版本探测：成功返回进程输出，失败返回可读原因（不在这里重试）。
+async fn probe_once(path: &std::path::Path) -> Result<std::process::Output, String> {
     let mut command = Command::new(path);
     command.arg("--version").kill_on_drop(true);
     // 自动化护栏：不让探测触发 CLI 自带的自动更新或交互。
@@ -275,16 +315,16 @@ pub async fn probe_path(path: &std::path::Path) -> Option<(PathBuf, String)> {
         Duration::from_secs(VERSION_PROBE_TIMEOUT_SECS),
         command.output(),
     );
-    let output = match timeout.await {
-        Ok(Ok(output)) if output.status.success() => output,
-        _ => return None,
-    };
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let version = parse_version(&stdout)
-        .or_else(|| parse_version(&stderr))
-        .unwrap_or_else(|| "unknown".to_string());
-    Some((path.to_path_buf(), version))
+    match timeout.await {
+        Ok(Ok(output)) if output.status.success() => Ok(output),
+        Ok(Ok(output)) => Err(format!(
+            "退出码 {:?}：{}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        )),
+        Ok(Err(e)) => Err(format!("启动失败：{e}")),
+        Err(_) => Err(format!("{VERSION_PROBE_TIMEOUT_SECS} 秒内没有返回")),
+    }
 }
 
 /// 扫描 PATH，探测到多少注册多少（探测不到不写入）。返回本次探测到的列表。
@@ -398,6 +438,60 @@ mod tests {
                 "未知 executor 能力必须全 false"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn probe_path_retries_a_transient_failure_once() {
+        // 第一次非零退出、第二次成功：模拟 CI 上偶发的 fork/exec 抖动。
+        let path = std::env::temp_dir().join(format!(
+            "yq-probe-retry-{}-{}.sh",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(
+            &path,
+            "#!/bin/sh\nif [ -f \"$0.attempt\" ]; then printf '2.5.0\\n'; else : > \"$0.attempt\"; exit 1; fi\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&path).unwrap().permissions();
+            perms.set_mode(0o700);
+            std::fs::set_permissions(&path, perms).unwrap();
+        }
+        let probed = probe_path(&path).await.expect("第二次尝试应成功");
+        assert_eq!(probed.1, "2.5.0");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}.attempt", path.display()));
+    }
+
+    #[tokio::test]
+    async fn probe_path_gives_up_after_both_attempts() {
+        let path = std::env::temp_dir().join(format!(
+            "yq-probe-fail-{}-{}.sh",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&path, "#!/bin/sh\nexit 3\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&path).unwrap().permissions();
+            perms.set_mode(0o700);
+            std::fs::set_permissions(&path, perms).unwrap();
+        }
+        assert!(
+            probe_path(&path).await.is_none(),
+            "两次都失败必须如实返回 None"
+        );
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
