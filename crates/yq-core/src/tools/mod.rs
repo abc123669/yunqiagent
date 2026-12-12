@@ -17,6 +17,7 @@ pub mod memory;
 pub mod read;
 pub mod search;
 pub mod shell_guard;
+pub mod time;
 pub mod todo;
 pub mod write;
 
@@ -262,6 +263,7 @@ impl ToolRegistry {
         reg.tools.push(Box::new(fetch::FetchTool::new(fetcher)));
         reg.tools
             .push(Box::new(search::SearchTool::with_boundary(search_boundary)));
+        reg.tools.push(Box::new(time::TimeTool::new()));
         reg
     }
 
@@ -419,6 +421,15 @@ impl ToolRegistry {
         out.push_str(search::SEARCH_SCHEMA_FOR_PREFIX);
         out.push('\n');
 
+        // Index 11 is the standalone time tool (纯计算，不需要接线).
+        out.push_str("[tool 11] name=time\n");
+        out.push_str("description=");
+        out.push_str(time::TIME_DESCRIPTION);
+        out.push('\n');
+        out.push_str("input_schema=");
+        out.push_str(time::TIME_INPUT_SCHEMA);
+        out.push('\n');
+
         out
     }
 }
@@ -460,7 +471,9 @@ mod registry_tests {
         assert!(rendered.contains("[tool 9] name=fetch\n"), "{rendered}");
         // 索引 10 = search：同样只能追加，不重排前面的工具
         assert!(rendered.contains("[tool 10] name=search\n"), "{rendered}");
-        assert!(!rendered.contains("[tool 11]"), "{rendered}");
+        // 索引 11 = time：同样只能追加在末尾
+        assert!(rendered.contains("[tool 11] name=time\n"), "{rendered}");
+        assert!(!rendered.contains("[tool 12]"), "{rendered}");
         let persona_at = rendered.find("[tool 8] name=persona").expect("persona");
         let fetch_at = rendered.find("[tool 9] name=fetch").expect("fetch");
         assert!(persona_at < fetch_at);
