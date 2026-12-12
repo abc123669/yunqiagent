@@ -64,8 +64,10 @@ SEC-05 静态旁路清理转到补齐能力上限，这份文档就是那次转�
 启动时从 `~/.yunqiagent/persona.toml` 读一次（`crates/yq-cli/src/main.rs`）。
 两条写入路径：命令 `yq persona show/set/add/remove`（`crates/yq-cli/src/persona_cli.rs`），
 以及模型自己能调用的 `persona` 工具（`crates/yq-core/src/persona/tool.rs`，含
-`preset` 预设与 `history` 变更审计）。系统提示里仍写死「胡桃」角色卡
-（`crates/yq-core/src/prompt/mod.rs`）。
+`preset` 预设与 `history` 变更审计）。固定区里的系统提示由 `Persona` 渲染
+（Worker 轨 `render_worker_system_prompt` / Actor 轨 `render_actor_system_prompt`，
+见 `crates/yq-core/src/persona/mod.rs`）；`crates/yq-core/src/prompt/mod.rs` 里的
+`SYSTEM_PROMPT` 常量已不进入固定区，只剩测试拿它当样本。
 
 **缺口**
 
@@ -73,7 +75,7 @@ SEC-05 静态旁路清理转到补齐能力上限，这份文档就是那次转�
 |---|---|---|
 | ~~没有 persona 的读写入口~~（2026-12-11 已补：`yq persona show/set/add/remove` 用 `toml_edit` 保格式改写、写前按 `Persona` 校验、临时文件 + rename 原子落盘，见 `crates/yq-cli/src/persona_cli.rs`） | `crates/yq-cli/src/main.rs`（`Command::Persona`） | ~~模型自己也改不了~~（2026-12-12 已补：`persona` 工具，`show/set/add/remove/preset/history`，写盘经 `PersonaStore` 校验并记审计）；剩「写盘后要重启才生效」——见下一行 |
 | persona 只在启动时读一次 | `crates/yq-cli/src/main.rs:714`、`:2061` | 会话中改了文件不生效，重启才生效 |
-| 角色卡与 persona 双轨 | `crates/yq-core/src/prompt/mod.rs`（写死的「胡桃」卡） vs `crates/yq-core/src/persona/mod.rs` | 换一个人格仍要改代码重新编译；`persona.toml` 只能在这张卡的基础上微调 |
+| ~~角色卡与 persona 双轨~~（2026-12-12 已补：硬编码角色卡不再进入固定区，系统提示由 `Persona` 的两轨渲染函数生成，见 `crates/yq-core/src/persona/mod.rs`；`prompt::SYSTEM_PROMPT` 常量只剩测试在用） | `crates/yq-core/src/prompt/mod.rs`（遗留常量） | 换人格不必改代码，但仍要改 `persona.toml` 并重启（见上一行）；内置 `preset` 只有 default / hutao / calm_engineer 三档 |
 | ~~没有语气自适应~~（2026-12-13 部分补齐：用户最近几条都很短时，动态区尾部追加一行「压短回复」提示；判据是确定性的，见 `crates/yq-core/src/prompt/style.rs`、`crates/yq-cli/src/agent.rs`。固定区字节不变） | — | 剩「读空气的另一半」：情绪、场合、关系远近仍不感知；这里只按句长阈值判断 |
 
 ## 五、日常入口渠道
