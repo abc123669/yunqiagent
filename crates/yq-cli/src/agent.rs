@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use serde::Deserialize;
-use yq_core::message::Message;
+use yq_core::message::{Message, Role};
 use yq_core::prompt::StaticPrefix;
 use yq_core::tools::ToolRegistry;
 use yq_llm::client::LlmClient;
@@ -1069,6 +1069,20 @@ impl Agent {
             // 时间感知：每轮重算「现在（含星期与时区）」，并可选合并双轨动态舞台上下文。
             // 它只进**动态区尾部**（用户消息之前），固定区字节不变，前缀缓存照旧命中。
             let time_context = yq_core::prompt::current_time_notice();
+            // 语气自适应：用户最近几条都很短时压短回复（确定性判据，不叫模型猜）。
+            // 同样只进动态区尾部，固定区字节不变。
+            let recent_user_texts: Vec<&str> = working_history
+                .iter()
+                .rev()
+                .filter(|m| m.role == Role::User)
+                .filter(|m| !m.content.trim_start().starts_with("[TOOL_RESULT"))
+                .take(5)
+                .map(|m| m.content.as_str())
+                .collect();
+            let time_context = match yq_core::prompt::brevity_hint(&recent_user_texts) {
+                Some(hint) => format!("{time_context}\n{hint}"),
+                None => time_context,
+            };
             let merged_context = match extra_context.map(str::trim).filter(|s| !s.is_empty()) {
                 Some(extra) => format!("{time_context}\n\n{extra}"),
                 None => time_context,

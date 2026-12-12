@@ -65,6 +65,8 @@ CI 全绿，并且和仍在认领中的路径没有冲突，就可以合。云�
 | （空，待认领） | A | — | — | — | — |
 | （空，待云栖点名） | B | — | — | — | — |
 
+- 2026-12-13 03:20 起的 Lane A 占用（`patrol/tone-adaptive`）：人格与语气「没读空气」的确定性一半——用户最近几条都很短时，在动态区尾部追加一行压短提示（`brevity_hint`）。只碰 `crates/yq-core/src/prompt/style.rs`、`crates/yq-core/src/prompt/mod.rs`、`crates/yq-core/src/lib.rs`、`crates/yq-cli/src/agent.rs`、本文件与 `docs/capability-gaps.md`。随本 PR 合入后释放。
+
 - 2026-12-12 20:55 起的 Lane A 占用（`patrol/ci-toolchain-components`）修复 #119 锁定 1.90.0 minimal 后 CI 的连环失败：补 rustfmt/clippy 组件、整理 #118 未格式化代码、clippy 1.90 兼容、WASM 轨单独用 1.97.0。该片随 [#120](https://github.com/abc123669/yunqiagent/pull/120) 合入，占用行已在本 PR 内释放。
 
 - 2026-12-12 23:20 起的 Lane A 占用（`patrol/search-tool`）：工具面「文件检索」——新增纯 Rust 的 `search` 工具（按名/按内容，不跟随符号链接），追加在索引 10。只碰 `crates/yq-core/src/tools/search.rs`、`tools/mod.rs` 的注册与固定区渲染、本文件与 `docs/capability-gaps.md`。随本 PR 合入后释放。

@@ -74,7 +74,7 @@ SEC-05 静态旁路清理转到补齐能力上限，这份文档就是那次转�
 | ~~没有 persona 的读写入口~~（2026-12-11 已补：`yq persona show/set/add/remove` 用 `toml_edit` 保格式改写、写前按 `Persona` 校验、临时文件 + rename 原子落盘，见 `crates/yq-cli/src/persona_cli.rs`） | `crates/yq-cli/src/main.rs`（`Command::Persona`） | ~~模型自己也改不了~~（2026-12-12 已补：`persona` 工具，`show/set/add/remove/preset/history`，写盘经 `PersonaStore` 校验并记审计）；剩「写盘后要重启才生效」——见下一行 |
 | persona 只在启动时读一次 | `crates/yq-cli/src/main.rs:714`、`:2061` | 会话中改了文件不生效，重启才生效 |
 | 角色卡与 persona 双轨 | `crates/yq-core/src/prompt/mod.rs`（写死的「胡桃」卡） vs `crates/yq-core/src/persona/mod.rs` | 换一个人格仍要改代码重新编译；`persona.toml` 只能在这张卡的基础上微调 |
-| 没有语气自适应 | — | 用户连续几句很短，助手仍然长篇；没有「读空气」的实现 |
+| ~~没有语气自适应~~（2026-12-13 部分补齐：用户最近几条都很短时，动态区尾部追加一行「压短回复」提示；判据是确定性的，见 `crates/yq-core/src/prompt/style.rs`、`crates/yq-cli/src/agent.rs`。固定区字节不变） | — | 剩「读空气的另一半」：情绪、场合、关系远近仍不感知；这里只按句长阈值判断 |
 
 ## 五、日常入口渠道
 
@@ -102,6 +102,7 @@ SEC-05 静态旁路清理转到补齐能力上限，这份文档就是那次转�
 6. ~~**联网取页**：把 `explore` 的白名单与 `<untrusted>` 包裹复用到前台工具。~~ 已完成（2026-12-12：判定与包裹上收到 `yq_core::net`，前台 `fetch` 工具接 `Explorer` 真抓取；未接线时诚实失败）。
 8. ~~**记忆注入二次筛选**：去重 + 按 kind 轮转，别让一种记忆吃满预算。~~ 已完成（2026-12-12，`select_for_injection`）。
 9. ~~**取页缓存**：同一链接短时间内复用上次结果，不重复发请求。~~ 已完成（2026-12-12，`FetchTool` 内 300 秒 TTL 缓存）。
+10. ~~**语气自适应（句长这一半）**：用户连续几条都很短时压短回复。~~ 部分完成（2026-12-13，`brevity_hint` 提示只进动态区；情绪与场合仍不感知）。
 
 判断标准不是「功能有没有」，而是：用户隔一天回来，它记不记得；用户说一句含糊的，
 它会不会问；用户没开口，它该不该说。这三条不达标，就还是助手，不是伙伴。
