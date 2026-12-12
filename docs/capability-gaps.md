@@ -23,7 +23,7 @@ SEC-05 静态旁路清理转到补齐能力上限，这份文档就是那次转�
 | ~~前台没有联网取页能力~~（2026-12-12 已补：`fetch` 工具接真抓取，白名单与 `<untrusted>` 包裹和后台 `explore` 共用 `yq_core::net`，见 `crates/yq-core/src/tools/fetch.rs`、`crates/yq-core/src/net.rs`） | `crates/yq-life/src/explore.rs`（`Explorer`，只读 + 域名白名单） | ~~取页结果没有缓存~~（2026-12-12 已补：`FetchTool` 进程内缓存，TTL 300 秒、容量 32，命中时在标题后注明「未重新抓取」；缓存存原始正文，每次渲染仍过 `<untrusted>` 包裹与 128KB 裁剪，见 `crates/yq-core/src/tools/fetch.rs`） |
 | 没有「向用户提问」的通道 | `crates/yq-core/src/tools/mod.rs:146` 起无此工具 | 长任务里遇到歧义只能猜；伙伴应当能停下来问一句 |
 | ~~没有文件检索工具（按名/按内容）~~（2026-12-12 已补：`search` 工具，纯 Rust 遍历、不跟随符号链接、跳过 .git/target 与大文件与二进制，见 `crates/yq-core/src/tools/search.rs`） | 同上 | 剩「没有正则」：只做子串匹配，复杂模式仍要退到 `bash grep` |
-| ~~没有时间注入~~（2026-12-11 已补：`respond` 每轮把「现在」放进动态区尾部，见 `crates/yq-core/src/prompt/clock.rs`、`crates/yq-llm/src/assemble.rs` 的 `build_chat_request_with_context`；固定区字节不变） | `crates/yq-core/src/prompt/prefix.rs:38`（固定区组成）、`crates/yq-cli/src/agent.rs`（`respond`） | 剩「没有独立的时间工具」：模型能读日期时间，但不能主动换算别的时区或做时间运算 |
+| ~~没有时间注入~~（2026-12-11 已补：`respond` 每轮把「现在」放进动态区尾部，见 `crates/yq-core/src/prompt/clock.rs`、`crates/yq-llm/src/assemble.rs` 的 `build_chat_request_with_context`；固定区字节不变） | `crates/yq-core/src/prompt/prefix.rs:38`（固定区组成）、`crates/yq-cli/src/agent.rs`（`respond`） | ~~没有独立的时间工具~~（2026-12-13 已补：`time` 工具 `now / convert / add / diff`，IANA 时区 + 夏令时空档与重复段如实处理，见 `crates/yq-core/src/tools/time.rs`） |
 
 ## 二、长期记忆与跨会话上下文
 
@@ -53,7 +53,7 @@ SEC-05 静态旁路清理转到补齐能力上限，这份文档就是那次转�
 
 | 缺口 | 代码位置 | 影响 |
 |---|---|---|
-| 主动消息只能回到 QQ 会话 | `crates/yq-cli/src/notify.rs:91`（注释里写着「预留给主动通知」） | CLI / 桌面用户收不到任何主动提醒 |
+| ~~主动消息只能回到 QQ 会话~~（2026-12-13 部分补齐：`yq notices` 收件箱 + REPL 启动播报，读过的行不重复念，见 `crates/yq-cli/src/notices.rs`） | `crates/yq-cli/src/notify.rs:91`（注释里写着「预留给主动通知」） | 剩「真正的即时推送」：TUI 弹窗与桌面系统通知仍未做，用户仍要主动跑一次命令或开 REPL 才看得到 |
 | 没有「到这个点提醒我」的语义 | `crates/yq-core/src/tools/todo.rs` 只有清单，没有时间点与投递 | 伙伴最常用的能力之一（定时提醒）缺席 |
 | 主动性没有「人设」维度 | `crates/yq-life/src/planner.rs` | 分享内容只按门禁筛，不按用户的语气与关系远近调整 |
 
@@ -89,7 +89,7 @@ SEC-05 静态旁路清理转到补齐能力上限，这份文档就是那次转�
 |---|---|---|
 | 只有 QQ 与终端两条真正的对话入口 | `Command` 枚举 | 微信 / 飞书 / Telegram / 邮件都要另写适配 |
 | 没有 HTTP API | `docs/first-usable.md`「不在范围内」 | 第三方或手机端无法接入 |
-| 没有系统级通知 | `crates/yq-cli/src/notify.rs` | 后台任务结束，用户不看 QQ 就不知道 |
+| 没有系统级通知 | `crates/yq-cli/src/notify.rs` | 后台任务结束，用户不看 QQ 就不知道；2026-12-13 起终端侧有 `yq notices` 收件箱，但「不主动看就收不到」这一点没变 |
 
 ## 推进顺序（后续每轮取一项，一个 PR）
 
@@ -102,7 +102,9 @@ SEC-05 静态旁路清理转到补齐能力上限，这份文档就是那次转�
 6. ~~**联网取页**：把 `explore` 的白名单与 `<untrusted>` 包裹复用到前台工具。~~ 已完成（2026-12-12：判定与包裹上收到 `yq_core::net`，前台 `fetch` 工具接 `Explorer` 真抓取；未接线时诚实失败）。
 8. ~~**记忆注入二次筛选**：去重 + 按 kind 轮转，别让一种记忆吃满预算。~~ 已完成（2026-12-12，`select_for_injection`）。
 9. ~~**取页缓存**：同一链接短时间内复用上次结果，不重复发请求。~~ 已完成（2026-12-12，`FetchTool` 内 300 秒 TTL 缓存）。
-10. ~~**语气自适应（句长这一半）**：用户连续几条都很短时压短回复。~~ 部分完成（2026-12-13，`brevity_hint` 提示只进动态区；情绪与场合仍不感知）。
+10. ~~**独立时间工具**：时区换算、加减时长、算时间差，跨夏令时不靠心算。~~ 已完成（2026-12-13，`time` 工具，追加在工具索引 11；`add` 按绝对时长语义并在结果里写明）。
+11. ~~**通知回到前台**：把 `~/.yunqiagent/notices/` 落盘的通知做成收件箱，REPL 启动播报未读、`yq notices` 可查。~~ 部分完成（2026-12-13，`crates/yq-cli/src/notices.rs`，已读偏移落盘、不重复念；即时推送仍未做）。
+12. ~~**语气自适应（句长这一半）**：用户连续几条都很短时压短回复。~~ 部分完成（2026-12-13，`brevity_hint` 提示只进动态区；情绪与场合仍不感知）。
 
 判断标准不是「功能有没有」，而是：用户隔一天回来，它记不记得；用户说一句含糊的，
 它会不会问；用户没开口，它该不该说。这三条不达标，就还是助手，不是伙伴。

@@ -1,0 +1,267 @@
+//! 通知收件箱 —— 把「你不在时它想说的话」拿到前台
+//!
+//! ## 它补的是什么缺口
+//!
+//! Life 循环与定时提醒会把要说的内容落盘到 `~/.yunqiagent/notices/`
+//! （`yq_life::reminders::write_local_notice`），但**没有任何前台入口读它**：
+//! `yq life remind list` 看的是还没到点的提醒，不是已经送达的通知。结果是
+//! 桌面上的人只有打开 QQ 才看得到主动消息，CLI / TUI 用户一律错过。
+//!
+//! 这个模块把那个目录当成一个**收件箱**：记录每个文件已经读到哪一行，下次
+//! 只拿新的；读过的偏移写在 `notices/.seen.json`，重启不重复念旧消息。
+//!
+//! ## 边界
+//!
+//! · 只读 `reminders-*.md`，别的文件一概不碰。
+//! · 只消费**完整行**（末尾没换行的半行留在原地，避免读到写一半的内容）。
+//! · 偏移文件损坏时按「全部未读」处理，不会因为状态文件坏了就丢通知。
+//! · 单次最多返回 [`MAX_UNSEEN_LINES`] 行，剩下的行偏移不前移，下次继续。
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+/// 单次最多取多少行。超出的留在文件里，下次再取。
+pub const MAX_UNSEEN_LINES: usize = 50;
+
+/// 通知文件名前缀（与 `yq_life::reminders::write_local_notice` 一致）。
+const NOTICE_PREFIX: &str = "reminders-";
+
+/// 已读偏移文件名（隐藏文件，不参与通知列表）。
+const SEEN_FILE: &str = ".seen.json";
+
+/// 每个通知文件已经消费到的字节偏移。
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct SeenState {
+    #[serde(default)]
+    files: BTreeMap<String, u64>,
+}
+
+/// 本地通知收件箱。
+#[derive(Debug, Clone)]
+pub struct Inbox {
+    dir: PathBuf,
+}
+
+impl Inbox {
+    /// 用默认通知目录（`~/.yunqiagent/notices`）建收件箱。
+    pub fn default_inbox() -> Self {
+        Self::new(yq_life::reminders::default_notices_dir())
+    }
+
+    /// 指定目录（测试用）。
+    pub fn new(dir: impl Into<PathBuf>) -> Self {
+        Self { dir: dir.into() }
+    }
+
+    /// 收件箱目录。
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// 取未读通知并记账（调用后这些行就算读过了）。
+    ///
+    /// 目录不存在视为「还没有任何通知」，不报错。
+    pub fn take_unseen(&self, limit: usize) -> io::Result<Vec<String>> {
+        let limit = limit.clamp(1, MAX_UNSEEN_LINES);
+        let mut state = self.load_state();
+        let mut out = Vec::new();
+        let mut changed = false;
+
+        for name in self.notice_files()? {
+            if out.len() >= limit {
+                break;
+            }
+            let path = self.dir.join(&name);
+            let content = match fs::read(&path) {
+                Ok(bytes) => bytes,
+                // 刚被清理掉的文件：跳过，不失败
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(err),
+            };
+            let offset = state
+                .files
+                .get(&name)
+                .copied()
+                .unwrap_or(0)
+                .min(content.len() as u64) as usize;
+            let tail = &content[offset..];
+            // 只消费到最后一个换行：末尾的半行可能正在写入
+            let complete_end = match tail.iter().rposition(|b| *b == b'\n') {
+                Some(pos) => pos + 1,
+                None => continue,
+            };
+            let text = String::from_utf8_lossy(&tail[..complete_end]);
+            let mut cursor = offset as u64;
+            for line in text.split_inclusive('\n') {
+                if out.len() >= limit {
+                    break;
+                }
+                cursor += line.len() as u64;
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                out.push(trimmed.to_string());
+            }
+            if cursor > offset as u64 {
+                state.files.insert(name, cursor);
+                changed = true;
+            }
+        }
+
+        if changed {
+            self.save_state(&state)?;
+        }
+        Ok(out)
+    }
+
+    /// 列出通知文件（`reminders-*.md`，按文件名排序 —— 名字里带日期）。
+    fn notice_files(&self) -> io::Result<Vec<String>> {
+        let entries = match fs::read_dir(&self.dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => return Err(err),
+        };
+        let mut names = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if name.starts_with(NOTICE_PREFIX) && name.ends_with(".md") {
+                names.push(name.to_string());
+            }
+        }
+        names.sort();
+        Ok(names)
+    }
+
+    fn state_path(&self) -> PathBuf {
+        self.dir.join(SEEN_FILE)
+    }
+
+    fn load_state(&self) -> SeenState {
+        // 损坏或不存在都当作「全部未读」：宁可重复念，也不丢通知
+        fs::read_to_string(self.state_path())
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default()
+    }
+
+    fn save_state(&self, state: &SeenState) -> io::Result<()> {
+        fs::create_dir_all(&self.dir)?;
+        let path = self.state_path();
+        let tmp = self.dir.join(format!("{SEEN_FILE}.tmp"));
+        let body = serde_json::to_string(state).map_err(io::Error::other)?;
+        fs::write(&tmp, body)?;
+        // Windows 上 rename 覆盖已存在文件会失败，退一步：先删再改名
+        if fs::rename(&tmp, &path).is_err() {
+            let _ = fs::remove_file(&path);
+            fs::rename(&tmp, &path)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn temp_inbox(tag: &str) -> Inbox {
+        let dir = std::env::temp_dir().join(format!("yq-notices-{tag}-{}", uuid::Uuid::new_v4()));
+        Inbox::new(dir)
+    }
+
+    fn append(dir: &Path, name: &str, text: &str) {
+        fs::create_dir_all(dir).unwrap();
+        let mut f = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join(name))
+            .unwrap();
+        f.write_all(text.as_bytes()).unwrap();
+    }
+
+    #[test]
+    fn first_read_returns_lines_then_second_is_empty() {
+        let inbox = temp_inbox("first");
+        append(
+            inbox.dir(),
+            "reminders-2026-12-12.md",
+            "- [提醒] 喝水\n- [提醒] 收工\n",
+        );
+        let first = inbox.take_unseen(10).unwrap();
+        assert_eq!(first, vec!["- [提醒] 喝水", "- [提醒] 收工"]);
+        let second = inbox.take_unseen(10).unwrap();
+        assert!(second.is_empty(), "同一条通知不该被念第二遍");
+        let _ = fs::remove_dir_all(inbox.dir());
+    }
+
+    #[test]
+    fn newly_appended_lines_are_returned_next_time() {
+        let inbox = temp_inbox("append");
+        append(inbox.dir(), "reminders-2026-12-12.md", "- [提醒] 第一条\n");
+        assert_eq!(inbox.take_unseen(10).unwrap().len(), 1);
+        append(inbox.dir(), "reminders-2026-12-12.md", "- [提醒] 第二条\n");
+        assert_eq!(
+            inbox.take_unseen(10).unwrap(),
+            vec!["- [提醒] 第二条"],
+            "追加的行必须能被读到"
+        );
+        let _ = fs::remove_dir_all(inbox.dir());
+    }
+
+    #[test]
+    fn partial_line_without_newline_is_not_consumed() {
+        let inbox = temp_inbox("partial");
+        append(
+            inbox.dir(),
+            "reminders-2026-12-12.md",
+            "- [提醒] 完整行\n- [提醒] 半",
+        );
+        assert_eq!(inbox.take_unseen(10).unwrap(), vec!["- [提醒] 完整行"]);
+        // 补齐这一行后，下一次才念它
+        append(inbox.dir(), "reminders-2026-12-12.md", "行\n");
+        assert_eq!(inbox.take_unseen(10).unwrap(), vec!["- [提醒] 半行"]);
+        let _ = fs::remove_dir_all(inbox.dir());
+    }
+
+    #[test]
+    fn limit_leaves_remaining_lines_for_next_time() {
+        let inbox = temp_inbox("limit");
+        append(inbox.dir(), "reminders-2026-12-12.md", "- a\n- b\n- c\n");
+        assert_eq!(inbox.take_unseen(2).unwrap(), vec!["- a", "- b"]);
+        assert_eq!(inbox.take_unseen(2).unwrap(), vec!["- c"]);
+        let _ = fs::remove_dir_all(inbox.dir());
+    }
+
+    #[test]
+    fn missing_dir_is_empty_not_an_error() {
+        let inbox = temp_inbox("missing");
+        assert!(inbox.take_unseen(10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn corrupt_state_falls_back_to_all_unread() {
+        let inbox = temp_inbox("corrupt");
+        append(inbox.dir(), "reminders-2026-12-12.md", "- 重要提醒\n");
+        fs::write(inbox.state_path(), "{ 不是 json").unwrap();
+        assert_eq!(inbox.take_unseen(10).unwrap(), vec!["- 重要提醒"]);
+        let _ = fs::remove_dir_all(inbox.dir());
+    }
+
+    #[test]
+    fn unrelated_files_are_ignored() {
+        let inbox = temp_inbox("ignore");
+        append(inbox.dir(), "notes.md", "- 不该出现\n");
+        append(inbox.dir(), "reminders-2026-12-12.txt", "- 不该出现\n");
+        assert!(inbox.take_unseen(10).unwrap().is_empty());
+        let _ = fs::remove_dir_all(inbox.dir());
+    }
+}
