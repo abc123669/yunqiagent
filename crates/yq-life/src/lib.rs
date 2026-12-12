@@ -48,6 +48,7 @@ use yq_llm::LlmClient;
 pub mod capabilities;
 pub mod cognition;
 pub mod config;
+pub mod delegation;
 pub mod explore;
 pub mod planner;
 pub mod scheduler;

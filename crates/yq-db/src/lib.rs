@@ -284,6 +284,14 @@ mod tests {
     }
 
     #[test]
+    fn embedded_migrations_include_constrained_delegation() {
+        assert!(
+            MIGRATOR.iter().any(|migration| migration.version == 24),
+            "024 必须包含受约束自主任务委托策略与草案表"
+        );
+    }
+
+    #[test]
     fn embedded_migrations_include_partition_safety() {
         // 007 = DEFAULT 分区 + 预建月分区，少了它 12-01 起写入必炸
         assert!(MIGRATOR.iter().any(|migration| migration.version == 7));
