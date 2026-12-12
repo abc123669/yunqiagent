@@ -1474,6 +1474,8 @@ impl Agent {
             let mut round_tools: Vec<String> = Vec::new();
             // 本轮是否有任何工具**成功**（无进展检测用）
             let mut any_success = false;
+            // 本轮是否请求了用户输入（`ask` 工具）：成功即暂停，把问题当作答复返回
+            let mut paused_question: Option<String> = None;
 
             // ── 分组执行：连续的只读工具并行，写类工具逐个串行 ──
             //
@@ -1529,6 +1531,18 @@ impl Agent {
                     tool_invocations += 1;
                     if !result.is_error && !was_interrupted {
                         any_success = true;
+                    }
+
+                    // `ask` 是「停下来问一句」：问题内容就是工具结果，本轮结束
+                    // 后由调用方原样呈现给用户（交互入口等用户下一条回答，
+                    // 非交互入口如实交回调用方）。多个 ask 只认第一个。
+                    if paused_question.is_none() {
+                        paused_question = ask_pause(
+                            &it.call.tool,
+                            &result.content,
+                            result.is_error,
+                            was_interrupted,
+                        );
                     }
 
                     // 备份登记内存日志（供 /stop 回滚）
@@ -1637,6 +1651,16 @@ impl Agent {
                 if stop.is_stopped() {
                     break;
                 }
+            }
+
+            // ── ask 暂停：问题已经交给用户，本轮到此为止 ──
+            //
+            // 为什么不在工具内部阻塞读输入：REPL 持有 stdin 锁、各入口没有统一
+            // 的输入通道；把「暂停」放在循环层，交互入口自然用下一条消息回答，
+            // 非交互入口也不会自己编一个答案继续跑。
+            if let Some(question) = paused_question {
+                final_text = question;
+                break;
             }
 
             // ── 无进展检测：所有工具都失败 + 正文与上轮高度重复 → 停止 ──
@@ -1969,7 +1993,7 @@ impl Agent {
             },
             None => ToolOutcome {
                 content: format!(
-                    "未知工具 `{}`。可用工具：read / write / edit / bash / delegate / memory / todo",
+                    "未知工具 `{}`。可用工具：read / write / edit / bash / delegate / memory / todo / persona / fetch / search / time / ask",
                     call.tool
                 ),
                 is_error: true,
@@ -3414,6 +3438,17 @@ fn trace_arg_summary(tool: &str, args: &serde_json::Value) -> String {
 }
 
 /// 组装一条证据：`{tool}({参数摘要}){标记}`。
+/// `ask` 工具的暂停判据：成功执行时才把问题当作本轮答复。
+///
+/// 失败（参数不合法）与被 `/stop` 打断都不暂停——那时没有可信的问题可呈现，
+/// 照常把错误回灌给模型让它改。
+fn ask_pause(tool: &str, content: &str, is_error: bool, interrupted: bool) -> Option<String> {
+    if is_error || interrupted || tool != yq_core::tools::ask::ASK_TOOL_NAME {
+        return None;
+    }
+    Some(content.to_string())
+}
+
 fn trace_entry(tool: &str, args: &serde_json::Value, is_error: bool, interrupted: bool) -> String {
     format!(
         "{}({}){}",
@@ -3444,6 +3479,21 @@ fn assemble_tool_trace(entries: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ask_pauses_only_on_success() {
+        // 成功：问题原样返回，交给调用方呈现
+        assert_eq!(
+            ask_pause("ask", "要合并吗？", false, false).as_deref(),
+            Some("要合并吗？")
+        );
+        // 其它工具：不暂停
+        assert_eq!(ask_pause("bash", "ok", false, false), None);
+        // ask 自身失败（参数不合法）：不暂停，照常回灌错误
+        assert_eq!(ask_pause("ask", "工具执行失败", true, false), None);
+        // 被 /stop 打断：不暂停
+        assert_eq!(ask_pause("ask", "（执行被 /stop 中断）", false, true), None);
+    }
 
     #[tokio::test]
     async fn database_backed_agent_wires_distributed_task_to_master() {

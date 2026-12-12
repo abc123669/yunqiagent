@@ -8,6 +8,7 @@
 //!   · 工具**结果**只能进入动态区，绝不出现在固定区
 //!   · 所有标识符 snake_case
 
+pub mod ask;
 pub mod bash;
 pub mod delegate;
 pub mod distributed_task;
@@ -264,6 +265,7 @@ impl ToolRegistry {
         reg.tools
             .push(Box::new(search::SearchTool::with_boundary(search_boundary)));
         reg.tools.push(Box::new(time::TimeTool::new()));
+        reg.tools.push(Box::new(ask::AskTool::new()));
         reg
     }
 
@@ -430,6 +432,15 @@ impl ToolRegistry {
         out.push_str(time::TIME_INPUT_SCHEMA);
         out.push('\n');
 
+        // Index 12 is the "ask the user" channel (暂停语义在 Agent 循环里).
+        out.push_str("[tool 12] name=ask\n");
+        out.push_str("description=");
+        out.push_str(ask::ASK_DESCRIPTION);
+        out.push('\n');
+        out.push_str("input_schema=");
+        out.push_str(ask::ASK_INPUT_SCHEMA);
+        out.push('\n');
+
         out
     }
 }
@@ -473,7 +484,9 @@ mod registry_tests {
         assert!(rendered.contains("[tool 10] name=search\n"), "{rendered}");
         // 索引 11 = time：同样只能追加在末尾
         assert!(rendered.contains("[tool 11] name=time\n"), "{rendered}");
-        assert!(!rendered.contains("[tool 12]"), "{rendered}");
+        // 索引 12 = ask：暂停语义由 Agent 循环负责，定义只能追加
+        assert!(rendered.contains("[tool 12] name=ask\n"), "{rendered}");
+        assert!(!rendered.contains("[tool 13]"), "{rendered}");
         let persona_at = rendered.find("[tool 8] name=persona").expect("persona");
         let fetch_at = rendered.find("[tool 9] name=fetch").expect("fetch");
         assert!(persona_at < fetch_at);
