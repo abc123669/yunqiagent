@@ -767,9 +767,9 @@ async fn tool_session(
                 }
                 ("search_experience", Some(arg)) if arg == json!({}) => {
                     let experience: Vec<Value> = sqlx::query_scalar(
-                        "SELECT jsonb_build_object('strategy',strategy,'revision',observed_revision)
+                        "SELECT jsonb_build_object('strategy',strategy,'revision',observed_revision,'quality_score',quality_score)
                          FROM verified_experiences WHERE subject=$1 AND predicate=$2 AND expires_at>now()
-                         ORDER BY created_at DESC LIMIT 2",
+                         ORDER BY quality_score DESC, created_at DESC LIMIT 3",
                     ).bind(&ctx.subject).bind(&ctx.predicate).fetch_all(pool).await?;
                     json!({"previous_verified_strategies":experience})
                 }

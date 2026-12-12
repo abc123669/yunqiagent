@@ -49,6 +49,8 @@ pub mod capabilities;
 pub mod cognition;
 pub mod config;
 pub mod delegation;
+pub mod eval;
+pub mod experience;
 pub mod explore;
 pub mod planner;
 pub mod scheduler;

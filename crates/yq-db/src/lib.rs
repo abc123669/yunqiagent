@@ -292,6 +292,14 @@ mod tests {
     }
 
     #[test]
+    fn embedded_migrations_include_experience_quality() {
+        assert!(
+            MIGRATOR.iter().any(|migration| migration.version == 25),
+            "025 必须包含经验学习质量分与行为评测报告表"
+        );
+    }
+
+    #[test]
     fn embedded_migrations_include_partition_safety() {
         // 007 = DEFAULT 分区 + 预建月分区，少了它 12-01 起写入必炸
         assert!(MIGRATOR.iter().any(|migration| migration.version == 7));

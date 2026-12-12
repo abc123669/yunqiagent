@@ -117,6 +117,26 @@ pub enum StateAction {
     ApproveDelegation { delegation_id: Uuid },
     /// Reject a pending task delegation.
     RejectDelegation { delegation_id: Uuid },
+    /// List verified experiences ordered by quality score and recency.
+    Experiences {
+        #[arg(long)]
+        subject: Option<String>,
+        #[arg(long)]
+        predicate: Option<String>,
+        #[arg(long, default_value_t = 20)]
+        limit: i64,
+    },
+    /// Record positive or negative outcome feedback for a verified experience.
+    RateExperience {
+        event_id: Uuid,
+        #[arg(long, default_value_t = false)]
+        negative: bool,
+    },
+    /// Run the built-in 2.0 behavior quality evaluation suite (offline unless --persist is passed).
+    EvalReport {
+        #[arg(long, default_value_t = false)]
+        persist: bool,
+    },
     /// Revoke background authorization and cancel pending work.
     RevokeCheck { goal: Uuid },
     /// Read durable checkpoints created for a goal.
@@ -138,6 +158,11 @@ pub enum StateAction {
 }
 
 pub async fn run(action: StateAction) -> Result<()> {
+    if let StateAction::EvalReport { persist: false } = action {
+        let report = yq_life::eval::evaluate_builtin_suite();
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
     let pool = crate::pool().await?;
     let result = execute(&pool, action).await?;
     println!("{}", serde_json::to_string_pretty(&result)?);
@@ -346,6 +371,32 @@ async fn execute(pool: &PgPool, action: StateAction) -> Result<Value> {
             let rejected = yq_life::delegation::reject_delegation(pool, delegation_id).await?;
             ensure!(rejected, "delegation is missing or already reviewed");
             Ok(json!({"delegation_id": delegation_id, "status": "rejected"}))
+        }
+        StateAction::Experiences {
+            subject,
+            predicate,
+            limit,
+        } => {
+            let subject = subject.as_deref().map(|s| bounded(s, 128)).transpose()?;
+            let predicate = predicate.as_deref().map(|s| bounded(s, 128)).transpose()?;
+            Ok(Value::Array(
+                yq_life::experience::list_experiences(pool, subject, predicate, limit).await?,
+            ))
+        }
+        StateAction::RateExperience { event_id, negative } => {
+            let score = yq_life::experience::record_feedback(pool, event_id, !negative)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("verified experience not found"))?;
+            Ok(json!({"event_id": event_id, "positive": !negative, "quality_score": score}))
+        }
+        StateAction::EvalReport { persist } => {
+            let report = yq_life::eval::evaluate_builtin_suite();
+            let run_id = if persist {
+                Some(yq_life::eval::persist_eval_run(pool, &report).await?)
+            } else {
+                None
+            };
+            Ok(json!({"run_id": run_id, "report": report}))
         }
         StateAction::RevokeCheck { goal } => {
             let revoked = yq_life::cognition::revoke(pool, goal).await?;
