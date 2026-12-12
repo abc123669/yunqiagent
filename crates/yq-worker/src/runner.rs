@@ -1,5 +1,5 @@
 #![allow(clippy::too_many_arguments)]
-#![allow(clippy::possible_missing_else)]
+#![allow(unknown_lints, clippy::possible_missing_else)]
 
 use std::{
     collections::HashMap,
@@ -971,7 +971,23 @@ pub(super) async fn run_hermes(
                         "text"=>{if let Some(text)=value.get("text").and_then(Value::as_str){final_text.push_str(text);}}
                         "tool_use"=>{let name=value.get("name").and_then(Value::as_str).unwrap_or("tool");emit_simple_event(&spool,&notify,worker_id,task_id,"hermes",attempt_id,epoch,TaskEventKind::ToolCallStarted,json!({"tool":name})).await?;}
                         "tool_result"=>{let name=value.get("name").and_then(Value::as_str).unwrap_or("tool");let failed=value.get("is_error").and_then(Value::as_bool).unwrap_or(false);emit_simple_event(&spool,&notify,worker_id,task_id,"hermes",attempt_id,epoch,TaskEventKind::ToolCallCompleted,json!({"tool":name,"failed":failed})).await?;}
-                        "result"=>{if let Some(id)=value.get("session_id").and_then(Value::as_str){session_id=Some(id.to_string());}if let Some(text)=value.get("text").and_then(Value::as_str){final_text=text.to_string();}if let Some(error)=value.get("error").and_then(Value::as_str){if !error.is_empty(){final_text.push_str(error);}}structured_exit=value.get("exit_code").and_then(Value::as_i64).map(|v|v as i32);}
+                        "result" => {
+                            if let Some(id) = value.get("session_id").and_then(Value::as_str) {
+                                session_id = Some(id.to_string());
+                            }
+                            if let Some(text) = value.get("text").and_then(Value::as_str) {
+                                final_text = text.to_string();
+                            }
+                            if let Some(error) = value.get("error").and_then(Value::as_str) {
+                                if !error.is_empty() {
+                                    final_text.push_str(error);
+                                }
+                            }
+                            structured_exit = value
+                                .get("exit_code")
+                                .and_then(Value::as_i64)
+                                .map(|v| v as i32);
+                        }
                         _=>{}
                     }
                 }
