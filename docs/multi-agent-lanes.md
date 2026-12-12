@@ -62,8 +62,10 @@ CI 全绿，并且和仍在认领中的路径没有冲突，就可以合。云�
 
 | 代理 | 车道 | 分支 | 触及路径 | PR | 开始（Asia/Shanghai） |
 | --- | --- | --- | --- | --- | --- |
-| 小云 | A | `patrol/ci-toolchain-components` | `rust-toolchain.toml`、`crates/yq-hub/src/adapters/agy.rs`、`crates/yq-hub/src/routing.rs`（仅 rustfmt）、`crates/yq-worker/src/runner.rs`、`crates/yq-cli/src/agent.rs`、`crates/yq-hub/src/manager.rs`（仅 clippy 1.90 兼容）、`.github/workflows/ci.yml`（WASM 轨） | [#120](https://github.com/abc123669/yunqiagent/pull/120) | 2026-12-12 20:55 |
+| （空，待认领） | A | — | — | — | — |
 | （空，待云栖点名） | B | — | — | — | — |
+
+- 2026-12-12 20:55 起的 Lane A 占用（`patrol/ci-toolchain-components`）修复 #119 锁定 1.90.0 minimal 后 CI 的连环失败：补 rustfmt/clippy 组件、整理 #118 未格式化代码、clippy 1.90 兼容、WASM 轨单独用 1.97.0。该片随 [#120](https://github.com/abc123669/yunqiagent/pull/120) 合入，占用行已在本 PR 内释放。
 
 分支或 PR 一旦出现，由占着这一行的代理把 `尚未推送` / `TBD` 改成实链。
 
