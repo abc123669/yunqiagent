@@ -65,6 +65,8 @@ CI 全绿，并且和仍在认领中的路径没有冲突，就可以合。云�
 | （空，待认领） | A | — | — | — | — |
 | （空，待云栖点名） | B | — | — | — | — |
 
+- 2026-12-12 20:55 起的 Lane A 占用（`patrol/ci-toolchain-components`）修复 #119 锁定 1.90.0 minimal 后 CI 的连环失败：补 rustfmt/clippy 组件、整理 #118 未格式化代码、clippy 1.90 兼容、WASM 轨单独用 1.97.0。该片随 [#120](https://github.com/abc123669/yunqiagent/pull/120) 合入，占用行已在本 PR 内释放。
+
 分支或 PR 一旦出现，由占着这一行的代理把 `尚未推送` / `TBD` 改成实链。
 
 备注：

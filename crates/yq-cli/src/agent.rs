@@ -4211,7 +4211,7 @@ mod tests {
             "fail-closed：预算超限必须跳过备份"
         );
         // None 仍是放行（路径未知），与旧行为一致
-        assert!(!None.is_some_and(|mb: u64| mb > MAX_BACKUP_TARGET_MB));
+        assert!(None::<u64>.is_none_or(|mb| mb <= MAX_BACKUP_TARGET_MB));
     }
 
     // ── [TOOL_TRACE] 证据串 ──────────────────────────────────────

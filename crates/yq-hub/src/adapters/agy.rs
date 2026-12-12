@@ -110,9 +110,7 @@ impl AntigravityAdapter {
         let executable = self
             .resolve_executable()
             .ok_or_else(|| ExecutorError::NotInstalled {
-                message: format!(
-                    "未找到 agy CLI；请配置 {EXECUTABLE_ENV} 或将 agy 安装至 PATH"
-                ),
+                message: format!("未找到 agy CLI；请配置 {EXECUTABLE_ENV} 或将 agy 安装至 PATH"),
             })?;
         let workdir = request.task.workdir.clone();
         let timeout_seconds = request
@@ -133,10 +131,7 @@ impl AntigravityAdapter {
             .arg("--print-timeout")
             .arg(format!("{timeout_seconds}s"));
         if !workdir.is_empty() {
-            command
-                .current_dir(&workdir)
-                .arg("--add-dir")
-                .arg(&workdir);
+            command.current_dir(&workdir).arg("--add-dir").arg(&workdir);
         }
         if let Some(model) = request
             .model_id
@@ -371,9 +366,8 @@ async fn monitor(
                             return;
                         }
                         let parsed = parse_agy_json(&record.stdout);
-                        if let Some(session_id) = parsed
-                            .as_ref()
-                            .and_then(|out| out.conversation_id.clone())
+                        if let Some(session_id) =
+                            parsed.as_ref().and_then(|out| out.conversation_id.clone())
                         {
                             record.session_id = Some(session_id.clone());
                             push_event(record, ExecutorEvent::SessionIdentified { session_id });
@@ -727,10 +721,11 @@ mod tests {
             event,
             ExecutorEvent::TextDelta { text } if text.contains("done") && !text.contains("secret_abc12345")
         )));
-        assert!(events.iter().any(|(_, event)| matches!(
-            event,
-            ExecutorEvent::Completed { exit_code: 0, .. }
-        )));
+        assert!(
+            events
+                .iter()
+                .any(|(_, event)| matches!(event, ExecutorEvent::Completed { exit_code: 0, .. }))
+        );
         let _ = std::fs::remove_file(path);
     }
 
@@ -777,7 +772,11 @@ mod tests {
     async fn agy_detect_and_recover_contract() {
         let path = fake_agy("#!/bin/sh\nprintf '1.5.25\\n'\n");
         let adapter = AntigravityAdapter::with_executable(&path);
-        let detected = adapter.detect().await.unwrap().expect("should detect fake agy");
+        let detected = adapter
+            .detect()
+            .await
+            .unwrap()
+            .expect("should detect fake agy");
         assert_eq!(detected.executor_id, "antigravity");
         assert_eq!(detected.version, "1.5.25");
         assert!(!detected.capabilities.structured_output);

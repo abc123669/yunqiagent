@@ -3364,7 +3364,7 @@ mod tests {
     fn auto_executor_keyword_is_the_single_source_of_truth() {
         assert!(crate::routing::is_auto_selection(AUTO_EXECUTOR));
         assert!(!crate::routing::is_auto_selection("codex-cli"));
-        assert!(NO_EXECUTOR_MARKER.is_empty());
+        assert_eq!(NO_EXECUTOR_MARKER, "");
         // cli 并发口径只数未完成态（终态行不得让分数永久失真）。
         assert_eq!(states::ROUTING_ACTIVE, states::UNFINISHED);
         assert!(!states::ROUTING_HISTORY_STATES.contains(&"orphaned"));

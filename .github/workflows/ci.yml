@@ -65,5 +65,11 @@ jobs:
 
       # WASM 轨由 `wasm` feature 控制、默认关闭，主 workspace 测试不编译它。
       # wasmtime 升级这类改动如果没有这一步，CI 不会碰、也就永远没人验证。
+      # 根目录 rust-toolchain.toml 锁定 1.90.0，但 wasmtime / wiggle 51 要求 rustc >= 1.97，
+      # 在 1.90.0 上这一步会直接报「rustc 1.90.0 is not supported」。
+      # 只有这一步临时改用 1.97.0（RUSTUP_TOOLCHAIN 优先于 rust-toolchain.toml），
+      # 其余步骤仍走锁定的 1.90.0。
       - name: WASM 轨（可选 feature）编译与运行时用例
-        run: cargo test --locked -p yq-plugin --features wasm
+        run: |
+          rustup toolchain install 1.97.0 --profile minimal
+          RUSTUP_TOOLCHAIN=1.97.0 cargo test --locked -p yq-plugin --features wasm
