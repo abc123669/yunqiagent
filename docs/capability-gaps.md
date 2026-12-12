@@ -23,7 +23,7 @@ schema 是编译期字面量，进固定区；新增只能追加在末尾（固�
 |---|---|---|
 | ~~前台没有联网取页能力~~（2026-12-12 已补：`fetch` 工具接真抓取，白名单与 `<untrusted>` 包裹和后台 `explore` 共用 `yq_core::net`，见 `crates/yq-core/src/tools/fetch.rs`、`crates/yq-core/src/net.rs`） | `crates/yq-life/src/explore.rs`（`Explorer`，只读 + 域名白名单） | ~~取页结果没有缓存~~（2026-12-12 已补：`FetchTool` 进程内缓存，TTL 300 秒、容量 32，命中时在标题后注明「未重新抓取」；缓存存原始正文，每次渲染仍过 `<untrusted>` 包裹与 128KB 裁剪，见 `crates/yq-core/src/tools/fetch.rs`） |
 | ~~没有「向用户提问」的通道~~（2026-12-13 已补：`ask` 工具把「停下来问一句」变成明确动作——工具只校验并渲染问题，暂停语义在 Agent 循环（`crates/yq-cli/src/agent.rs` 的 `ask_pause`）：成功执行即结束本轮，把问题原样当作答复返回，交互入口用下一条消息回答，非交互入口如实交回调用方；见 `crates/yq-core/src/tools/ask.rs`） | `crates/yq-core/src/tools/ask.rs`、`crates/yq-cli/src/agent.rs` | 剩「一次问一件」：`options` 上限 6 条；远程聊天（QQ）的受信工具面仍只有 `memory` / `todo`，尚未开放 `ask` |
-| ~~没有文件检索工具（按名/按内容）~~（2026-12-12 已补：`search` 工具，纯 Rust 遍历、不跟随符号链接、跳过 .git/target 与大文件与二进制，见 `crates/yq-core/src/tools/search.rs`） | 同上 | 剩「没有正则」：只做子串匹配，复杂模式仍要退到 `bash grep` |
+| ~~没有文件检索工具（按名/按内容）~~（2026-12-12 已补：`search` 工具，纯 Rust 遍历、不跟随符号链接、跳过 .git/target 与大文件与二进制，见 `crates/yq-core/src/tools/search.rs`） | 同上 | ~~剩「没有正则」~~（2026-12-13 已补：`regex=true` 时按正则匹配，大小写不敏感、编译程序上限 1 MiB、非法模式如实报错；默认仍是子串语义） |
 | ~~没有时间注入~~（2026-12-11 已补：`respond` 每轮把「现在」放进动态区尾部，见 `crates/yq-core/src/prompt/clock.rs`、`crates/yq-llm/src/assemble.rs` 的 `build_chat_request_with_context`；固定区字节不变） | `crates/yq-core/src/prompt/prefix.rs:38`（固定区组成）、`crates/yq-cli/src/agent.rs`（`respond`） | ~~没有独立的时间工具~~（2026-12-13 已补：`time` 工具 `now / convert / add / diff`，IANA 时区 + 夏令时空档与重复段如实处理，见 `crates/yq-core/src/tools/time.rs`） |
 
 ## 二、长期记忆与跨会话上下文
@@ -109,6 +109,7 @@ schema 是编译期字面量，进固定区；新增只能追加在末尾（固�
 11. ~~**通知回到前台**：把 `~/.yunqiagent/notices/` 落盘的通知做成收件箱，REPL 启动播报未读、`yq notices` 可查。~~ 部分完成（2026-12-13，`crates/yq-cli/src/notices.rs`，已读偏移落盘、不重复念；即时推送仍未做）。
 12. ~~**语气自适应（句长这一半）**：用户连续几条都很短时压短回复。~~ 部分完成（2026-12-13，`brevity_hint` 提示只进动态区；情绪与场合仍不感知）。
 13. ~~**向用户提问**：遇到歧义能停住问一句，而不是猜。~~ 已完成（2026-12-13，`ask` 工具追加在工具索引 12；暂停由 Agent 循环负责，`run` / REPL / serve 行为一致：问题即本轮答复，回答走下一条消息）。
+14. ~~**检索正则**：`search` 支持正则，复杂模式不必退到 `bash grep`。~~ 已完成（2026-12-13，`regex=true` 走 `RegexBuilder`，大小写不敏感、编译程序上限 1 MiB、非法模式如实报错；默认子串语义逐字不变）。
 
 判断标准不是「功能有没有」，而是：用户隔一天回来，它记不记得；用户说一句含糊的，
 它会不会问；用户没开口，它该不该说。这三条不达标，就还是助手，不是伙伴。

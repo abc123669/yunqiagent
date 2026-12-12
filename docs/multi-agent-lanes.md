@@ -65,6 +65,8 @@ CI 全绿，并且和仍在认领中的路径没有冲突，就可以合。云�
 | （空，待认领） | A | — | — | — | — |
 | （空，待云栖点名） | B | — | — | — | — |
 
+- 2026-12-13 05:05 起的 Lane A 占用（`patrol/search-regex`）：工具面「检索正则」——`search` 增加 `regex` 开关（`RegexBuilder`，大小写不敏感、编译程序上限 1 MiB、非法模式如实报错），默认子串语义逐字不变。只碰 `crates/yq-core/src/tools/search.rs`、`Cargo.toml`、`crates/yq-core/Cargo.toml`、`Cargo.lock`、本文件与 `docs/capability-gaps.md`。随本 PR 合入后释放。
+
 - 2026-12-13 04:25 起的 Lane A 占用（`patrol/ask-tool`）：工具面「向用户提问的通道」——新增 `ask` 工具（校验并渲染问题，`options` 最多 6 条），**暂停语义放在 Agent 循环**（执行成功即结束本轮、问题原样作为答复返回；失败与被 `/stop` 打断照常回灌），追加在工具索引 12，前十二个工具字节不变。只碰 `crates/yq-core/src/tools/ask.rs`、`crates/yq-core/src/tools/mod.rs`、`crates/yq-cli/src/agent.rs`、本文件与 `docs/capability-gaps.md`。随本 PR 合入后释放。
 
 - 2026-12-13 03:55 起的 Lane A 占用（`patrol/docs-persona-card-sync`）：纯文档修正——`docs/capability-gaps.md` 人格一节仍写着「系统提示里写死胡桃角色卡」，但 2026-12-12 的双轨改造后固定区已改由 `Persona` 渲染、`SYSTEM_PROMPT` 只剩测试在用；把现状与那一行缺口改回与代码一致。只碰本文件与 `docs/capability-gaps.md`。随本 PR 合入后释放。

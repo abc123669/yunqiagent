@@ -67,6 +67,9 @@ toml       = "0.8"
 toml_edit  = "0.22"
 url        = "2.5"
 
+# 正则（search 工具的正则模式）
+regex = "1"
+
 # 错误处理
 thiserror = "2"
 anyhow    = "1"
