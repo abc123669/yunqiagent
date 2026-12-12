@@ -32,6 +32,7 @@ use yq_distributed::executor::{
     AgentExecutor, ExecutionId, ExecutionRequest, ExecutionState, ExecutorEvent,
 };
 
+use crate::adapters::agy::AntigravityAdapter;
 use crate::adapters::codex::CodexAdapter;
 use crate::adapters::dsh::DshHeadlessAdapter;
 use crate::adapters::opencode::OpenCodeAdapter;
@@ -263,6 +264,7 @@ pub struct Manager {
     codex: Arc<dyn HubExecutor>,
     opencode: Arc<dyn HubExecutor>,
     dsh: Arc<dyn HubExecutor>,
+    agy: Arc<dyn HubExecutor>,
     liveness: Arc<dyn ProcessLiveness>,
     active: Arc<Mutex<HashMap<Uuid, ActiveRun>>>,
     /// P2 智能路由：分类器接口（第一期默认 NoopClassifier = 纯规则层；
@@ -348,6 +350,7 @@ impl Manager {
             codex: Arc::new(CodexAdapter::new()),
             opencode: Arc::new(OpenCodeAdapter::new(None)),
             dsh: Arc::new(DshHeadlessAdapter::new()),
+            agy: Arc::new(AntigravityAdapter::new()),
             liveness: Arc::new(SystemLiveness),
             active: Arc::new(Mutex::new(HashMap::new())),
             classifier: Arc::new(NoopClassifier),
@@ -366,6 +369,7 @@ impl Manager {
             codex,
             opencode,
             dsh: Arc::new(DshHeadlessAdapter::new()),
+            agy: Arc::new(AntigravityAdapter::new()),
             liveness: Arc::new(SystemLiveness),
             active: Arc::new(Mutex::new(HashMap::new())),
             classifier: Arc::new(NoopClassifier),
@@ -375,6 +379,11 @@ impl Manager {
 
     pub fn with_dsh_adapter(mut self, dsh: Arc<dyn HubExecutor>) -> Self {
         self.dsh = dsh;
+        self
+    }
+
+    pub fn with_agy_adapter(mut self, agy: Arc<dyn HubExecutor>) -> Self {
+        self.agy = agy;
         self
     }
 
@@ -631,6 +640,7 @@ impl Manager {
             codex: Arc::clone(&self.codex),
             opencode: Arc::clone(&self.opencode),
             dsh: Arc::clone(&self.dsh),
+            agy: Arc::clone(&self.agy),
             active: Arc::clone(&self.active),
             classifier: Arc::clone(&self.classifier),
             policy: self.policy.clone(),
@@ -638,7 +648,7 @@ impl Manager {
     }
 
     fn adapter_for(&self, executor: &str) -> Option<Arc<dyn HubExecutor>> {
-        adapter_for(&self.codex, &self.opencode, &self.dsh, executor)
+        adapter_for(&self.codex, &self.opencode, &self.dsh, &self.agy, executor)
     }
 
     /// 取消：登记位存在 → adapter.cancel；queued 未起直接落状态。
@@ -871,6 +881,7 @@ struct HubRuntime {
     codex: Arc<dyn HubExecutor>,
     opencode: Arc<dyn HubExecutor>,
     dsh: Arc<dyn HubExecutor>,
+    agy: Arc<dyn HubExecutor>,
     active: Arc<Mutex<HashMap<Uuid, ActiveRun>>>,
     classifier: Arc<dyn RouteClassifier>,
     policy: RoutePolicy,
@@ -1169,12 +1180,14 @@ impl HubRuntime {
             }
         }
         let executor = request.executor.clone();
-        let Some(adapter) = adapter_for(&self.codex, &self.opencode, &self.dsh, &executor) else {
+        let Some(adapter) =
+            adapter_for(&self.codex, &self.opencode, &self.dsh, &self.agy, &executor)
+        else {
             // Explicitly naming an executor is not permission to run a
             // different binary. Claude/Hermes are currently Worker-only
             // in this crate; never silently fall through to Codex.
             let message = format!(
-                "本机 Hub 尚未提供 {executor} 专用适配器；可用执行器：codex-cli、opencode、deepseek-harness"
+                "本机 Hub 尚未提供 {executor} 专用适配器；可用执行器：codex-cli、opencode、deepseek-harness、antigravity"
             );
             fail_claimed(
                 &self.store,
@@ -1393,18 +1406,20 @@ impl HubRuntime {
 /// adapter 选择（自由函数版，供 spawn_task 协程内使用，避免捕获 &self）。
 ///
 /// 语义与 `Manager::adapter_for` 一致；**路由层已保证自动路径只会派到
-/// `adapter_supported` 白名单内**（codex-cli / opencode / deepseek-harness）；显式指定了
+/// `adapter_supported` 白名单内**（codex-cli / opencode / deepseek-harness / antigravity）；显式指定了
 /// 尚未接入本机 Hub 的执行器时返回 `None`，绝不静默改跑 Codex。
 fn adapter_for(
     codex: &Arc<dyn HubExecutor>,
     opencode: &Arc<dyn HubExecutor>,
     dsh: &Arc<dyn HubExecutor>,
+    agy: &Arc<dyn HubExecutor>,
     executor: &str,
 ) -> Option<Arc<dyn HubExecutor>> {
     match executor {
         "codex-cli" => Some(Arc::clone(codex)),
         "opencode" => Some(Arc::clone(opencode)),
         "deepseek-harness" => Some(Arc::clone(dsh)),
+        "antigravity" => Some(Arc::clone(agy)),
         _ => None,
     }
 }

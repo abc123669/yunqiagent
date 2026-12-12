@@ -62,6 +62,12 @@ pub const KNOWN: &[KnownExecutor] = &[
         executable: "dsh",
         kind: "cli",
     },
+    KnownExecutor {
+        id: "antigravity",
+        display_name: "Antigravity CLI",
+        executable: "agy",
+        kind: "cli",
+    },
 ];
 
 /// 静态能力表。来源为官方文档/源码（调研已核实），逐条附注；
@@ -142,6 +148,19 @@ pub fn static_capabilities(executor_id: &str) -> ExecutorCapabilities {
             custom_model_provider: false,
             custom_api_base_url: false,
             non_interactive: true, // 官方 CLI headless 单次任务
+            worktree_isolation: false,
+            approval_events: false,
+            replay_capability: ReplayCapability::Unproven,
+        },
+        "antigravity" => ExecutorCapabilities {
+            structured_output: false, // 一次性 -p --output-format json 仅结束时返回单条 JSON，不承诺流式结构化事件
+            session_resume: false,    // 当前按一次性适配器接入，未实现会话续跑路径
+            steer_running_session: false,
+            pause: false,
+            cancel: true, // 通过独立进程组持有 agy 及其派生工具进程，可整组终止
+            custom_model_provider: false,
+            custom_api_base_url: false,
+            non_interactive: true, // 实测 agy -p <goal> --output-format json 支持非交互单次执行
             worktree_isolation: false,
             approval_events: false,
             replay_capability: ReplayCapability::Unproven,
@@ -230,6 +249,10 @@ pub fn parse_version(output: &str) -> Option<String> {
 pub async fn probe(spec: &KnownExecutor) -> Option<(PathBuf, String)> {
     let path = if spec.id == "deepseek-harness" {
         std::env::var_os(crate::adapters::dsh::EXECUTABLE_ENV)
+            .map(PathBuf::from)
+            .or_else(|| find_executable(spec.executable))?
+    } else if spec.id == "antigravity" {
+        std::env::var_os(crate::adapters::agy::EXECUTABLE_ENV)
             .map(PathBuf::from)
             .or_else(|| find_executable(spec.executable))?
     } else {
@@ -350,6 +373,12 @@ mod tests {
             "OpenCode serve 无 kill 语义，诚实标 false"
         );
         assert!(opencode.steer_running_session);
+        let agy = static_capabilities("antigravity");
+        assert!(!agy.structured_output);
+        assert!(agy.cancel);
+        assert!(agy.non_interactive);
+        assert!(!agy.session_resume);
+        assert_eq!(agy.replay_capability, ReplayCapability::Unproven);
         for flag in [
             static_capabilities("mystery-agent"),
             static_capabilities(""),
@@ -394,10 +423,12 @@ mod tests {
                 "claude-code",
                 "hermes",
                 "opencode",
-                "deepseek-harness"
+                "deepseek-harness",
+                "antigravity"
             ]
         );
         assert!(is_known_executor("codex-cli"));
+        assert!(is_known_executor("antigravity"));
         assert!(!is_known_executor("cursor-agent"));
     }
 

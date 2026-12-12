@@ -143,7 +143,7 @@ async fn build_registration(config: &WorkerConfig) -> Result<WorkerRegistration>
         .filter(|info| {
             matches!(
                 info.executor_id.as_str(),
-                "codex-cli" | "claude-code" | "hermes"
+                "codex-cli" | "claude-code" | "hermes" | "antigravity"
             )
         })
         .collect();

@@ -89,6 +89,13 @@ const PROBES: &[ProbeSpec] = &[
         help_args: &["chat", "--help"],
         auth_args: None,
     },
+    ProbeSpec {
+        id: "antigravity",
+        display_name: "Antigravity CLI",
+        executable: "agy",
+        help_args: &["--help"],
+        auth_args: None,
+    },
 ];
 
 #[derive(Debug)]
@@ -105,7 +112,7 @@ async fn main() -> Result<()> {
             if json {
                 println!("{}", serde_json::to_string_pretty(&executors)?);
             } else if executors.is_empty() {
-                println!("没有检测到可运行的 Codex、Claude Code 或 Hermes CLI。");
+                println!("没有检测到可运行的 Codex、Claude Code、Hermes 或 Antigravity CLI。");
             } else {
                 for agent in &executors {
                     println!(
@@ -243,12 +250,15 @@ async fn probe_with_capabilities(
     let local_auth_available = match spec.auth_args {
         Some(args) => run_auth_probe(&path, args).await,
         None if spec.id == "hermes" => hermes_local_credentials_present(),
+        // agy 通过本机 OAuth 凭据文件认证，不依赖外部 provider 路由；仅查文件存在且非空，不读内容。
+        None if spec.id == "antigravity" => agy_local_credentials_present(),
         None => false,
     };
     let supported_protocols = match spec.id {
         "codex-cli" => vec![yq_distributed::ApiProtocol::OpenAiResponses],
         "claude-code" => vec![yq_distributed::ApiProtocol::AnthropicMessages],
         "hermes" => vec![yq_distributed::ApiProtocol::OpenAiChatCompletions],
+        "antigravity" => vec![yq_distributed::ApiProtocol::Other],
         _ => Vec::new(),
     };
     Ok(Some(ProbeResult {
@@ -381,6 +391,21 @@ fn hermes_local_credentials_present() -> bool {
         })
 }
 
+fn agy_local_credentials_present() -> bool {
+    let Some(home) = env::var_os("HOME")
+        .or_else(|| env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+    else {
+        return false;
+    };
+    // 只核验 OAuth 凭据文件存在且非空，绝不读取其内容，避免凭据进入探测进程内存。
+    let token_file = home
+        .join(".gemini")
+        .join("antigravity-cli")
+        .join("antigravity-oauth-token");
+    std::fs::metadata(token_file).is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+}
+
 #[derive(Debug)]
 struct ProbeOutput {
     status: std::process::ExitStatus,
@@ -504,17 +529,25 @@ fn capabilities(executor_id: &str, help: &str) -> ExecutorCapabilities {
         "codex-cli" => has_flag(help, "--json"),
         "claude-code" => has_flag(help, "stream-json"),
         "hermes" => has_flag(help, "stream-json"),
+        // agy 当前以一次性 `-p --output-format json` 接入，不输出流式结构化事件，保守标 false。
+        "antigravity" => false,
         _ => false,
     };
-    let session_resume = has_flag(help, "--resume") || has_flag(help, "resume <");
+    let session_resume = match executor_id {
+        // agy 适配器暂未接会话续跑路径，即便 CLI 帮助暴露 --resume 也不提前声明。
+        "antigravity" => false,
+        _ => has_flag(help, "--resume") || has_flag(help, "resume <"),
+    };
     let custom_model_provider = match executor_id {
         "codex-cli" => help.contains("model_providers") || has_flag(help, "--local-provider"),
         "claude-code" => true, // Anthropic documents process-level gateway settings.
         "hermes" => has_flag(help, "--provider"),
+        "antigravity" => false,
         _ => false,
     };
     let custom_api_base_url = match executor_id {
         "claude-code" => true, // ANTHROPIC_BASE_URL is a supported process environment setting.
+        "antigravity" => false,
         _ => has_flag(help, "--base-url") || help.contains("base_url"),
     };
     ExecutorCapabilities {
@@ -529,9 +562,13 @@ fn capabilities(executor_id: &str, help: &str) -> ExecutorCapabilities {
             "codex-cli" => has_flag(help, "codex exec"),
             "claude-code" => has_flag(help, "--print") || has_flag(help, "-p"),
             "hermes" => has_flag(help, "--query") || has_flag(help, "-q"),
+            "antigravity" => has_flag(help, "--print") || has_flag(help, "-p"),
             _ => false,
         },
-        worktree_isolation: has_flag(help, "--worktree") || has_flag(help, "-w"),
+        worktree_isolation: match executor_id {
+            "antigravity" => false,
+            _ => has_flag(help, "--worktree") || has_flag(help, "-w"),
+        },
         // This Worker has not yet wired Claude's permission-prompt tool back to
         // the Master approval inbox, so don't advertise an event path we do not
         // implement even if the installed CLI exposes the flag.
@@ -568,6 +605,18 @@ mod tests {
         let old_claude = capabilities("claude-code", "Usage: claude -p <prompt>");
         assert!(!old_claude.structured_output);
         assert!(!old_claude.session_resume);
+        let agy = capabilities(
+            "antigravity",
+            "Usage of agy: -p --print --output-format json --resume",
+        );
+        assert!(agy.non_interactive);
+        assert!(agy.cancel);
+        assert!(!agy.structured_output);
+        assert!(!agy.session_resume);
+        assert!(!agy.custom_model_provider);
+        assert!(!agy.custom_api_base_url);
+        assert!(!agy.worktree_isolation);
+        assert_eq!(agy.replay_capability, ReplayCapability::Unproven);
     }
 
     #[test]
