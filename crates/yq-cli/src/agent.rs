@@ -561,8 +561,12 @@ impl Agent {
         self.tools.workspace_boundary()
     }
 
+    /// 远程聊天（QQ / 官方通道）只留会话内能力：记忆、清单、时间换算、提问。
+    ///
+    /// 白名单来自 `yq_core::tools::REMOTE_CHAT_TOOLS` —— 与固定区前缀
+    /// `render_for_remote_chat()` 同源，避免「前缀列了、运行时没有」的漂移。
     pub fn restrict_remote_tools(&mut self) {
-        self.tools.retain(&["memory", "todo"]);
+        self.tools.retain(yq_core::tools::REMOTE_CHAT_TOOLS);
         self.native_tools = build_tools_array(&self.tools.definitions());
     }
 
