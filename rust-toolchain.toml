@@ -1,0 +1,7 @@
+# 锁定工具链版本。
+# 原因：rustup `stable` 可能被升级（如 1.99.1），其内置 LLVM 在 arm64（树莓派）上会 SIGSEGV——
+# 症状是「编译任意 crate 都段错误」，连 hello world 都不行，极易误判成代码或磁盘问题。
+# 1.90.0 在 x86_64 与 aarch64 上均验证可正常构建。首次签出会在各机器自动下载该工具链。
+[toolchain]
+channel = "1.90.0"
+profile = "minimal"
