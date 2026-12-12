@@ -65,6 +65,8 @@ CI 全绿，并且和仍在认领中的路径没有冲突，就可以合。云�
 | （空，待认领） | A | — | — | — | — |
 | （空，待云栖点名） | B | — | — | — | — |
 
+- 2026-12-13 02:35 起的 Lane A 占用（`patrol/time-tool`）：工具面「独立时间工具」——新增 `time` 工具（`now / convert / add / diff`，IANA 时区 + 夏令时空档与重复段处理），追加在工具索引 11，前十个工具字节不变。只碰 `crates/yq-core/src/tools/time.rs`、`crates/yq-core/src/tools/mod.rs`、`Cargo.toml`、`crates/yq-core/Cargo.toml`、本文件与 `docs/capability-gaps.md`。随本 PR 合入后释放。
+
 - 2026-12-12 20:55 起的 Lane A 占用（`patrol/ci-toolchain-components`）修复 #119 锁定 1.90.0 minimal 后 CI 的连环失败：补 rustfmt/clippy 组件、整理 #118 未格式化代码、clippy 1.90 兼容、WASM 轨单独用 1.97.0。该片随 [#120](https://github.com/abc123669/yunqiagent/pull/120) 合入，占用行已在本 PR 内释放。
 
 - 2026-12-12 23:20 起的 Lane A 占用（`patrol/search-tool`）：工具面「文件检索」——新增纯 Rust 的 `search` 工具（按名/按内容，不跟随符号链接），追加在索引 10。只碰 `crates/yq-core/src/tools/search.rs`、`tools/mod.rs` 的注册与固定区渲染、本文件与 `docs/capability-gaps.md`。随本 PR 合入后释放。
