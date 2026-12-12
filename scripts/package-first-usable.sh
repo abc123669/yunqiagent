@@ -9,10 +9,14 @@
 #   scripts/package-first-usable.sh --build --target x86_64-unknown-linux-gnu
 #   scripts/package-first-usable.sh --build --target x86_64-pc-windows-msvc
 #
-# 不传 --target 时用当前 rustc 的 host。只接受下面这些 x86_64 目标：
-#   x86_64-unknown-linux-gnu   -> dist/*.tar.gz
-#   x86_64-pc-windows-msvc     -> dist/*.zip
-#   x86_64-pc-windows-gnu      -> dist/*.zip（同样标成 windows-x86_64）
+# 不传 --target 时用当前 rustc 的 host。支持以下目标：
+#   x86_64-unknown-linux-gnu     -> dist/*-linux-x86_64.tar.gz
+#   aarch64-unknown-linux-gnu    -> dist/*-linux-arm64.tar.gz
+#   aarch64-unknown-linux-musl   -> dist/*-linux-arm64-musl.tar.gz
+#   armv7-unknown-linux-gnueabihf -> dist/*-linux-armv7.tar.gz
+#   x86_64-pc-windows-msvc|gnu   -> dist/*-windows-x86_64.zip
+#   i686-pc-windows-msvc|gnu     -> dist/*-windows-x86.zip
+#   aarch64-pc-windows-msvc      -> dist/*-windows-arm64.zip
 #
 # 版本默认 0.1.0-first-usable，可用 --version 或 PACK_VERSION 覆盖。
 # 前缀 v 会去掉，避免文件名变成 vv0.1.0-...。
@@ -64,27 +68,66 @@ if [[ ! "$VERSION" =~ ^[0-9A-Za-z._+-]+$ ]]; then
   exit 2
 fi
 
+HOST=$(rustc -vV | sed -n 's/^host: //p')
 if [[ -z "$TARGET" ]]; then
-  TARGET=$(rustc -vV | sed -n 's/^host: //p')
+  TARGET="$HOST"
 fi
 
 case "$TARGET" in
   x86_64-unknown-linux-gnu)
     os_slug=linux
+    arch_slug=x86_64
+    exe=""
+    archive_ext=tar.gz
+    ;;
+  aarch64-unknown-linux-gnu)
+    os_slug=linux
+    arch_slug=arm64
+    exe=""
+    archive_ext=tar.gz
+    ;;
+  aarch64-unknown-linux-musl)
+    os_slug=linux
+    arch_slug=arm64-musl
+    exe=""
+    archive_ext=tar.gz
+    ;;
+  armv7-unknown-linux-gnueabihf)
+    os_slug=linux
+    arch_slug=armv7
     exe=""
     archive_ext=tar.gz
     ;;
   x86_64-pc-windows-msvc|x86_64-pc-windows-gnu)
     os_slug=windows
+    arch_slug=x86_64
+    exe=".exe"
+    archive_ext=zip
+    ;;
+  i686-pc-windows-msvc|i686-pc-windows-gnu)
+    os_slug=windows
+    arch_slug=x86
+    exe=".exe"
+    archive_ext=zip
+    ;;
+  aarch64-pc-windows-msvc)
+    os_slug=windows
+    arch_slug=arm64
     exe=".exe"
     archive_ext=zip
     ;;
   *)
     echo "不支持的目标: $TARGET" >&2
-    echo "只打 Linux x86_64 与 Windows x86_64。" >&2
     exit 2
     ;;
 esac
+
+CAN_RUN=0
+if [[ "$TARGET" == "$HOST" ]]; then
+  CAN_RUN=1
+elif [[ "$HOST" == x86_64-pc-windows-* && "$TARGET" == i686-pc-windows-* ]]; then
+  CAN_RUN=1
+fi
 
 if python3 -c 'import sys' >/dev/null 2>&1; then
   PY=python3
@@ -126,13 +169,17 @@ if [[ ! -s "$cli" || ! -s "$worker" ]]; then
   exit 1
 fi
 
-cli_help=$("$cli" --help)
-worker_help=$("$worker" --help)
-grep -q 'desktop-stdio' <<<"$cli_help"
-grep -q 'tui' <<<"$cli_help"
-grep -q 'yunqiagent-worker' <<<"$worker_help"
+if [[ "$CAN_RUN" -eq 1 ]]; then
+  cli_help=$("$cli" --help)
+  worker_help=$("$worker" --help)
+  grep -q 'desktop-stdio' <<<"$cli_help"
+  grep -q 'tui' <<<"$cli_help"
+  grep -q 'yunqiagent-worker' <<<"$worker_help"
+else
+  echo "交叉编译目标 $TARGET（host=$HOST），跳过本机 --help 运行校验"
+fi
 
-name="yunqiagent-${VERSION}-${os_slug}-x86_64"
+name="yunqiagent-${VERSION}-${os_slug}-${arch_slug}"
 stage="$ROOT/dist/$name"
 rm -rf "$stage"
 mkdir -p "$stage/docs" "$stage/scripts"
@@ -299,7 +346,7 @@ if not expected <= seen:
     raise SystemExit("SHA256SUMS missing: " + ", ".join(sorted(expected - seen)))
 PY
 
-if [[ "$archive_ext" == tar.gz ]]; then
+if [[ "$archive_ext" == tar.gz && "$CAN_RUN" -eq 1 ]]; then
   extracted_cli="$verify_tmp/$name/yunqiagent"
   chmod 755 "$extracted_cli" "$verify_tmp/$name/yunqiagent-worker"
   grep -q 'desktop-stdio' <<<"$("$extracted_cli" --help)"

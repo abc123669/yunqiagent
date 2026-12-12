@@ -8,6 +8,7 @@
 //!   · `prompt`   KV-cache 前缀组装（一等设计约束）
 //!   · `text`     文本工具（按字符截断，错误/日志路径共用）
 
+pub mod compaction;
 pub mod error;
 pub mod message;
 pub mod ops;

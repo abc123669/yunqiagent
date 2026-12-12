@@ -67,6 +67,8 @@ pub struct AgentConfig {
     /// 自动降级回文本协议（`<tool_call>` 块）；Text 则完全沿用老路径。
     /// 默认从环境变量 `YQ_TOOL_PROTOCOL` 读取（native / text / 其它=auto）。
     pub tool_protocol: ToolProtocol,
+    /// 长上下文自动压缩配置（滞回阈值 + 确定性零失败兜底）。
+    pub compaction: yq_core::compaction::CompactionConfig,
 }
 
 impl Default for AgentConfig {
@@ -106,10 +108,11 @@ impl Default for AgentConfig {
             max_iterations,
             max_provider_attempts,
             max_output_tokens_per_turn,
-            history_window: 20,
+            history_window: 80,
             max_working_history,
             memory_limit: 20,
             tool_protocol,
+            compaction: yq_core::compaction::CompactionConfig::from_env(),
         }
     }
 }
@@ -134,6 +137,11 @@ pub struct AgentReply {
     /// 工具证据是防假报闭环的最后一块拼图，与审计表 `op_audit`（id62-66）
     /// 的证据链同源，只是这份只在内存历史里给模型看。
     pub tool_trace: String,
+    /// 本回合若触发过长上下文自动压缩，返回压缩后的基准历史（不含本回合消息），
+    /// 供调用方回写会话历史以延续冻结的 Epoch 摘要前缀、稳定命中 KV-cache。
+    pub compacted_history: Option<Vec<Message>>,
+    /// 压缩说明（如 `Epoch 1 · 压缩 14 条（约 26100 → 7400 tokens，语义压缩）`）。
+    pub compaction_note: Option<String>,
 }
 
 impl AgentReply {
@@ -788,6 +796,76 @@ impl Agent {
         self.usage.lock().map(|u| u.clone()).unwrap_or_default()
     }
 
+    /// 执行一次长上下文压缩：优先尝试低成本语义摘要，任何失败/超时无缝降级为确定性摘要。
+    async fn compact_with_fallback(
+        &self,
+        plan: yq_core::compaction::CompactionPlan,
+        prefix_tokens: usize,
+        memories_tokens: usize,
+        provider_budget: &mut yq_llm::client::RequestBudget,
+    ) -> yq_core::compaction::CompactedHistory {
+        let max_chars = self.config.compaction.max_summary_chars;
+        let (sys_prompt, user_prompt) =
+            yq_core::compaction::build_compaction_prompt(&plan, max_chars);
+
+        let mut used_llm = false;
+        let mut llm_summary: Option<String> = None;
+
+        if provider_budget.remaining() > 0
+            && let Ok(cfg) = self.llm.snapshot()
+        {
+            let req = yq_llm::types::ChatRequest {
+                model: cfg.model,
+                messages: vec![
+                    yq_llm::types::ChatMessage::system(sys_prompt),
+                    yq_llm::types::ChatMessage::user(user_prompt),
+                ],
+                temperature: Some(0.2),
+                max_tokens: Some(900),
+                stream: None,
+                stream_options: None,
+                tools: Vec::new(),
+                tool_choice: None,
+            };
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(25),
+                self.llm.complete_with_budget(req, provider_budget),
+            )
+            .await
+            {
+                Ok(Ok(resp)) => {
+                    if let Some(text) = resp.first_text().map(|t| t.trim().to_string())
+                        && !text.is_empty()
+                    {
+                        used_llm = true;
+                        llm_summary = Some(text);
+                    }
+                }
+                Ok(Err(e)) => {
+                    tracing::warn!(
+                        "长上下文语义压缩请求失败，无缝降级为确定性压缩: {}",
+                        yq_redact::redact_secrets(&e.to_string())
+                    );
+                }
+                Err(_) => {
+                    tracing::warn!("长上下文语义压缩超时，无缝降级为确定性压缩");
+                }
+            }
+        }
+
+        let summary_body = llm_summary.unwrap_or_else(|| {
+            yq_core::compaction::deterministic_fallback_compact(&plan, max_chars)
+        });
+        yq_core::compaction::apply_compaction_result(
+            plan,
+            summary_body,
+            prefix_tokens,
+            memories_tokens,
+            max_chars,
+            used_llm,
+        )
+    }
+
     /// 处理一条用户消息，返回最终答复。
     ///
     /// 参数：
@@ -830,14 +908,67 @@ impl Agent {
         F: FnMut(&str),
         H: FnMut(&RoundProgress),
     {
-        // 滚动窗口：只保留最近 N 条历史
-        let window = if history.len() > self.config.history_window {
-            &history[history.len() - self.config.history_window..]
+        // 滚动窗口：保留最近 N 条历史；若头部已有滚动摘要 Epoch 对，裁剪时予以保留
+        let mut prior_history: Vec<Message> = if history.len() > self.config.history_window {
+            let epoch_header = yq_core::compaction::parse_existing_epoch(history);
+            let keep = self.config.history_window;
+            if let Some((_, _, header_len)) = epoch_header {
+                let tail_keep = keep.saturating_sub(header_len).max(2);
+                let raw_start = history.len().saturating_sub(tail_keep).max(header_len);
+                let start = yq_core::compaction::repair_tool_group_boundary(history, raw_start);
+                let mut combined = history[..header_len].to_vec();
+                if start < history.len() {
+                    combined.extend_from_slice(&history[start..]);
+                }
+                combined
+            } else {
+                let raw_start = history.len() - keep;
+                let start = yq_core::compaction::repair_tool_group_boundary(history, raw_start);
+                history[start..].to_vec()
+            }
         } else {
-            history
+            history.to_vec()
         };
 
-        let mut working_history: Vec<Message> = window.to_vec();
+        let mut provider_budget =
+            yq_llm::client::RequestBudget::new(self.config.max_provider_attempts);
+        let prefix_tokens = yq_core::compaction::estimate_text_tokens(self.prefix.text());
+        let mut active_memories: Vec<String> = memories.to_vec();
+        let memories_tokens: usize = active_memories
+            .iter()
+            .map(|m| yq_core::compaction::estimate_text_tokens(m))
+            .sum();
+
+        // ── 阶段 A：滞回主动长上下文压缩（超触发线一次压至低水位，后续多轮稳定命中 KV-cache）──
+        let mut compacted_base: Option<Vec<Message>> = None;
+        let mut compaction_note: Option<String> = None;
+        if let Some(plan) = yq_core::compaction::plan_compaction(
+            &prior_history,
+            prefix_tokens,
+            memories_tokens,
+            &self.config.compaction,
+            false,
+        ) {
+            let compacted = self
+                .compact_with_fallback(plan, prefix_tokens, memories_tokens, &mut provider_budget)
+                .await;
+            compaction_note = Some(format!(
+                "Epoch {} · 压缩 {} 条（约 {} → {} tokens，{}）",
+                compacted.epoch,
+                compacted.evicted_count,
+                compacted.before_tokens,
+                compacted.after_tokens,
+                if compacted.used_llm {
+                    "语义压缩"
+                } else {
+                    "确定性压缩"
+                }
+            ));
+            compacted_base = Some(compacted.messages.clone());
+            prior_history = compacted.messages;
+        }
+
+        let mut working_history: Vec<Message> = prior_history;
         let mut task_anchor = working_history.len();
 
         // ── 原始任务**只进历史一次**（关键修复）──
@@ -870,8 +1001,7 @@ impl Agent {
         let mut last_text: Option<String> = None;
         // 连续停滞轮数：本轮所有工具都失败 + 正文与上轮高度重复
         let mut stagnant_rounds = 0usize;
-        let mut provider_budget =
-            yq_llm::client::RequestBudget::new(self.config.max_provider_attempts);
+        let mut emergency_compacted = false;
         let mut output_tokens_used = 0u64;
         let mut output_budget_estimated = false;
         // P4 采集：本回合（一次 respond 全程）的用量累积器，
@@ -943,9 +1073,13 @@ impl Agent {
                 None => time_context,
             };
 
+            let mem_tokens_now: usize = active_memories
+                .iter()
+                .map(|m| yq_core::compaction::estimate_text_tokens(m))
+                .sum();
             let assembled = build_chat_request_with_context(
                 &self.prefix,
-                memories,
+                &active_memories,
                 Some(&merged_context),
                 &working_history,
                 &user_prompt,
@@ -980,7 +1114,7 @@ impl Agent {
                             native_downgraded = true;
                             let assembled = build_chat_request_with_context(
                                 &self.prefix,
-                                memories,
+                                &active_memories,
                                 Some(&merged_context),
                                 &working_history,
                                 &user_prompt,
@@ -995,6 +1129,25 @@ impl Agent {
                                 &mut provider_budget,
                             )
                             .await?
+                        } else if !emergency_compacted && is_context_length_anyhow(&err) {
+                            // ── 阶段 B：ContextLength 透明紧急压缩救援重试 ──
+                            emergency_compacted = true;
+                            if self
+                                .try_emergency_compact(
+                                    &mut working_history,
+                                    &mut task_anchor,
+                                    &mut active_memories,
+                                    prefix_tokens,
+                                    mem_tokens_now,
+                                    &mut compacted_base,
+                                    &mut compaction_note,
+                                    &mut provider_budget,
+                                )
+                                .await
+                            {
+                                continue;
+                            }
+                            return Err(err);
                         } else {
                             return Err(err);
                         }
@@ -1019,7 +1172,7 @@ impl Agent {
                             native_downgraded = true;
                             let assembled = build_chat_request_with_context(
                                 &self.prefix,
-                                memories,
+                                &active_memories,
                                 Some(&merged_context),
                                 &working_history,
                                 &user_prompt,
@@ -1030,6 +1183,30 @@ impl Agent {
                             self.llm
                                 .complete_with_budget(assembled.request, &mut provider_budget)
                                 .await?
+                        } else if !emergency_compacted
+                            && yq_llm::client::FailureSignal::of(&e)
+                                == yq_llm::client::FailureSignal::Provider(
+                                    yq_llm::types::ProviderFailureClass::ContextLength,
+                                )
+                        {
+                            // ── 阶段 B：ContextLength 透明紧急压缩救援重试 ──
+                            emergency_compacted = true;
+                            if self
+                                .try_emergency_compact(
+                                    &mut working_history,
+                                    &mut task_anchor,
+                                    &mut active_memories,
+                                    prefix_tokens,
+                                    mem_tokens_now,
+                                    &mut compacted_base,
+                                    &mut compaction_note,
+                                    &mut provider_budget,
+                                )
+                                .await
+                            {
+                                continue;
+                            }
+                            return Err(e.into());
                         } else {
                             return Err(e.into());
                         }
@@ -1559,7 +1736,79 @@ impl Agent {
             prefix_sha256: self.prefix.sha256().to_string(),
             // 纯函数组装：空轮次得空串，超 600 字符截断（不撑爆下一轮上下文）
             tool_trace: assemble_tool_trace(&trace_entries),
+            compacted_history: compacted_base,
+            compaction_note,
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn try_emergency_compact(
+        &self,
+        working_history: &mut Vec<Message>,
+        task_anchor: &mut usize,
+        active_memories: &mut Vec<String>,
+        prefix_tokens: usize,
+        memories_tokens: usize,
+        compacted_base: &mut Option<Vec<Message>>,
+        compaction_note: &mut Option<String>,
+        provider_budget: &mut yq_llm::client::RequestBudget,
+    ) -> bool {
+        // 优先压缩进入本轮前的历史（task_anchor 之前），保证调用方写回历史干净可复现；
+        // 若前置历史太短（单轮工具循环撑爆），再压缩整段 working_history 并清空注入记忆兜底。
+        if *task_anchor >= 5
+            && let Some(plan) = yq_core::compaction::plan_compaction(
+                &working_history[..*task_anchor],
+                prefix_tokens,
+                memories_tokens,
+                &self.config.compaction,
+                true,
+            )
+        {
+            let compacted = self
+                .compact_with_fallback(plan, prefix_tokens, memories_tokens, provider_budget)
+                .await;
+            let suffix = working_history[*task_anchor..].to_vec();
+            *compaction_note = Some(format!(
+                "Epoch {} · 紧急压缩 {} 条（约 {} → {} tokens）",
+                compacted.epoch,
+                compacted.evicted_count,
+                compacted.before_tokens,
+                compacted.after_tokens
+            ));
+            *compacted_base = Some(compacted.messages.clone());
+            *working_history = compacted.messages;
+            *task_anchor = working_history.len();
+            working_history.extend(suffix);
+            return true;
+        }
+
+        let mut changed = false;
+        if !active_memories.is_empty() {
+            active_memories.clear();
+            changed = true;
+        }
+        if let Some(plan) = yq_core::compaction::plan_compaction(
+            working_history,
+            prefix_tokens,
+            0,
+            &self.config.compaction,
+            true,
+        ) {
+            let compacted = self
+                .compact_with_fallback(plan, prefix_tokens, 0, provider_budget)
+                .await;
+            *compaction_note = Some(format!(
+                "Epoch {} · 工具循环紧急压缩 {} 条（约 {} → {} tokens）",
+                compacted.epoch,
+                compacted.evicted_count,
+                compacted.before_tokens,
+                compacted.after_tokens
+            ));
+            *working_history = compacted.messages;
+            *task_anchor = 0;
+            changed = true;
+        }
+        changed
     }
 
     /// Consume SSE while keeping cancellation responsive during both headers and token reads.
@@ -2819,6 +3068,16 @@ fn extract_attr(attrs: &str, key: &str) -> Option<String> {
 /// `is_tool_protocol_compatibility_error()` 只匹配 400/422 工具 schema 拒绝
 /// （发生在 SSE 建流之前），因此命中即可安全重放；流开始后的
 /// `StreamInterrupted` / `StreamClosed` 等一律不降级，避免重复回答。
+fn is_context_length_anyhow(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<yq_llm::client::LlmError>()
+        .is_some_and(|e| {
+            yq_llm::client::FailureSignal::of(e)
+                == yq_llm::client::FailureSignal::Provider(
+                    yq_llm::types::ProviderFailureClass::ContextLength,
+                )
+        })
+}
+
 fn is_downgradeable_stream_error(err: &anyhow::Error) -> bool {
     err.downcast_ref::<yq_llm::client::LlmError>()
         .is_some_and(|e| e.is_tool_protocol_compatibility_error())
@@ -4403,6 +4662,8 @@ mod tests {
             tool_invocations: 1,
             prefix_sha256: "deadbeef".to_string(),
             tool_trace: "[TOOL_TRACE] bash(cargo test)\u{2713}".to_string(),
+            compacted_history: None,
+            compaction_note: None,
         };
         assert_eq!(
             r.history_text(),
@@ -4417,8 +4678,22 @@ mod tests {
             tool_invocations: 0,
             prefix_sha256: "deadbeef".to_string(),
             tool_trace: String::new(),
+            compacted_history: None,
+            compaction_note: None,
         };
         assert_eq!(r2.history_text(), "你好");
+    }
+
+    #[test]
+    fn default_config_enables_compaction_and_detects_context_length() {
+        let cfg = AgentConfig::default();
+        assert!(cfg.compaction.enabled);
+        assert!(cfg.history_window >= 40);
+        let ctx_err = anyhow::Error::new(yq_llm::client::LlmError::Status {
+            status: 400,
+            body: "maximum context length exceeded".into(),
+        });
+        assert!(is_context_length_anyhow(&ctx_err));
     }
 
     // ── 截断场景：部分解析救回完整调用（2026-10-11 线上事故回归测试）──

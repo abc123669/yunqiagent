@@ -2247,15 +2247,32 @@ impl SessionStore {
         ActiveGuard::try_acquire(self.active.clone(), key)
     }
 
-    /// 追加一轮历史并裁剪到滚动窗口。
+    /// 用本回合自动压缩产生的基准历史替换旧历史（保留 Epoch 摘要前缀）。
+    fn apply_compacted_history(&mut self, key: &str, compacted: Vec<Message>) {
+        self.histories.insert(key, compacted);
+    }
+
+    /// 追加一轮历史并裁剪到滚动窗口（若头部有滚动摘要 Epoch 对则优先保留）。
     fn push_history(&mut self, key: &str, user: &str, assistant: Message) {
         let window = AgentConfig::default().history_window;
         let mut entry = self.histories.remove(key).unwrap_or_default();
         entry.push(Message::user(user));
         entry.push(assistant);
         if entry.len() > window {
-            let cut = entry.len() - window;
-            entry.drain(..cut);
+            if let Some((_, _, header_len)) = yq_core::compaction::parse_existing_epoch(&entry) {
+                let tail_keep = window.saturating_sub(header_len).max(2);
+                let raw_start = entry.len().saturating_sub(tail_keep).max(header_len);
+                let start = yq_core::compaction::repair_tool_group_boundary(&entry, raw_start);
+                if start > header_len && start < entry.len() {
+                    entry.drain(header_len..start);
+                }
+            } else {
+                let raw_cut = entry.len() - window;
+                let cut = yq_core::compaction::repair_tool_group_boundary(&entry, raw_cut);
+                if cut > 0 && cut < entry.len() {
+                    entry.drain(..cut);
+                }
+            }
         }
         self.histories.insert(key, entry);
     }
@@ -2716,8 +2733,12 @@ async fn cmd_tui(debug_cache_prefix: bool) -> Result<()> {
                     let evidence = serde_json::json!({"tool_trace": reply.tool_trace.clone()});
                     let _ = sqlx::query("INSERT INTO sessions (session_id, role, content, tool_calls) VALUES ($1, 'user', $2, NULL), ($1, 'assistant', $3, $4)")
                         .bind(session_id).bind(&input).bind(&reply.text).bind(evidence).execute(&pool).await;
+                    let assistant_msg = Message::assistant(reply.history_text());
+                    if let Some(compacted) = reply.compacted_history {
+                        history = compacted;
+                    }
                     history.push(Message::user(input));
-                    history.push(Message::assistant(reply.history_text()));
+                    history.push(assistant_msg);
                     let _ = worker_tx.send(yq_tui::TuiEvent::Done {
                         text: reply.text,
                         tools: reply.tool_invocations,
@@ -3198,6 +3219,10 @@ async fn cmd_repl(
         };
         println!();
 
+        if let Some(ref note) = reply.compaction_note {
+            println!("   [context] {note}");
+        }
+
         if debug_cache_prefix {
             println!(
                 "   [cache] prefix={} 工具调用={} 次",
@@ -3218,6 +3243,24 @@ async fn cmd_repl(
             tracing::warn!("写入助手消息失败: {}", e);
         }
 
+        let assistant_msg = Message::assistant(reply.history_text());
+        if let Some(compacted) = reply.compacted_history {
+            if let Some((_, summary_body, _)) =
+                yq_core::compaction::parse_existing_epoch(&compacted)
+            {
+                let scope = format!("repl:{session_id}");
+                let scoped = memories.for_conversation(&scope);
+                let clipped: String = summary_body.chars().take(420).collect();
+                if let Err(e) = scoped
+                    .remember(yq_memory::MemoryKind::SessionSummary, &clipped, 0.7)
+                    .await
+                {
+                    tracing::warn!("写入压缩摘要记忆失败（已忽略）: {}", e);
+                }
+            }
+            history = compacted;
+        }
+
         // 5) 维护本地历史窗口
         //
         // 为什么助手消息要带 [TOOL_TRACE]（而第 4) 步入库仍只存 reply.text）：
@@ -3228,7 +3271,7 @@ async fn cmd_repl(
         // 这份证据只进**内存历史**给模型看：sessions 表是用户可见的原始对话
         // （上面第 4) 步 bind 的仍是 reply.text），不掺内部证据。
         history.push(Message::user(input));
-        history.push(Message::assistant(reply.history_text()));
+        history.push(assistant_msg);
     }
 
     Ok(())
@@ -3695,7 +3738,11 @@ async fn cmd_serve(
                 // 用户可见的原始对话，不掺内部证据；发给 QQ 的 reply.text 同样不变。
                 {
                     let mut s = store.lock().await;
-                    s.push_history(&key, &msg.text, Message::assistant(reply.history_text()));
+                    let assistant_msg = Message::assistant(reply.history_text());
+                    if let Some(compacted) = reply.compacted_history {
+                        s.apply_compacted_history(&key, compacted);
+                    }
+                    s.push_history(&key, &msg.text, assistant_msg);
                 }
 
                 // 5f) 分片发送
@@ -4413,7 +4460,11 @@ async fn handle_official_message(
     // 归档入库（上面 INSERT sessions）与发给用户的消息仍只用 reply.text。
     {
         let mut s = store.lock().await;
-        s.push_history(&key, &text, Message::assistant(reply.history_text()));
+        let assistant_msg = Message::assistant(reply.history_text());
+        if let Some(compacted) = reply.compacted_history {
+            s.apply_compacted_history(&key, compacted);
+        }
+        s.push_history(&key, &text, assistant_msg);
     }
 
     // ── 发送回复（经台账，保证不无痕丢失）──
