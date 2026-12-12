@@ -300,6 +300,14 @@ mod tests {
     }
 
     #[test]
+    fn embedded_migrations_include_life_reminders() {
+        assert!(
+            MIGRATOR.iter().any(|migration| migration.version == 26),
+            "026 必须包含定时提醒表 life_reminders"
+        );
+    }
+
+    #[test]
     fn embedded_migrations_include_partition_safety() {
         // 007 = DEFAULT 分区 + 预建月分区，少了它 12-01 起写入必炸
         assert!(MIGRATOR.iter().any(|migration| migration.version == 7));
