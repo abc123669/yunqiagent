@@ -67,6 +67,8 @@ CI 全绿，并且和仍在认领中的路径没有冲突，就可以合。云�
 
 - 2026-12-12 20:55 起的 Lane A 占用（`patrol/ci-toolchain-components`）修复 #119 锁定 1.90.0 minimal 后 CI 的连环失败：补 rustfmt/clippy 组件、整理 #118 未格式化代码、clippy 1.90 兼容、WASM 轨单独用 1.97.0。该片随 [#120](https://github.com/abc123669/yunqiagent/pull/120) 合入，占用行已在本 PR 内释放。
 
+- 2026-12-12 22:30 起的 Lane A 占用（`patrol/fetch-tool`）：工具面第 6 项「前台联网取页」——把 `explore` 的白名单与 `<untrusted>` 包裹上收到 `yq_core::net`，新增 `fetch` 工具并接 `Explorer` 真抓取。触及 `crates/yq-core/src/net.rs`、`crates/yq-core/src/tools/fetch.rs`、`crates/yq-core/src/tools/mod.rs`、`crates/yq-life/src/explore.rs`、`crates/yq-cli/src/main.rs`、`desktop.rs`、`agent.rs`、本文件与 `docs/capability-gaps.md`。PR 见下表补链；合入后释放。
+
 - 2026-12-12 21:40 起的 Lane A 占用（`patrol/quickstart-worker-selfcheck`）：在 quickstart 补一节「确认 worker 在跑」——`systemctl --user is-active` + `yunqiagent workers` 两条命令，明确「unit active 且 status=online 才算在跑」。起因是真机记录里重启段是空的，不能据此判断 worker 是否起来了。只改文档，不碰代码。该片已随 [#121](https://github.com/abc123669/yunqiagent/pull/121) 合入 `main`（`0c7288a`），占用行已释放。
 
 分支或 PR 一旦出现，由占着这一行的代理把 `尚未推送` / `TBD` 改成实链。

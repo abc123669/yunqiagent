@@ -480,6 +480,7 @@ impl Agent {
         config: AgentConfig,
         pool: Option<sqlx::PgPool>,
         delegator: Option<yq_core::tools::delegate::DelegateFn>,
+        fetcher: Option<yq_core::tools::fetch::FetchFn>,
         shared: Option<crate::shared::SharedResources>,
         boundary: Option<yq_core::tools::WorkspaceBoundary>,
     ) -> Result<Self> {
@@ -525,8 +526,8 @@ impl Agent {
             .or(pool.as_ref())
             .map(|pool| yq_master::MasterStore::new(pool.clone()));
 
-        let tools = ToolRegistry::with_memory_todo_master_and_boundary(
-            memories, master, delegator, boundary,
+        let tools = ToolRegistry::with_memory_todo_master_boundary_and_fetcher(
+            memories, master, delegator, boundary, fetcher,
         );
         // 工具注册后固定，原生协议的 tools 数组构建一次即可
         let native_tools = build_tools_array(&tools.definitions());
@@ -3447,6 +3448,8 @@ mod tests {
             AgentConfig::default(),
             Some(pool),
             None,
+            // 前台联网取页未接线：本用例只关心 distributed_task 的错误语义。
+            None,
             None,
             // 默认交互注册表无边界：这一条断言的是「不传边界」的旧行为。
             None,
@@ -3487,6 +3490,7 @@ mod tests {
             crate::build_static_prefix_for(true),
             yq_memory::Memories::new(pool),
             AgentConfig::default(),
+            None,
             None,
             None,
             None,

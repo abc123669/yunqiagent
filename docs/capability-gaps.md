@@ -20,7 +20,7 @@ SEC-05 静态旁路清理转到补齐能力上限，这份文档就是那次转�
 
 | 缺口 | 代码位置 | 影响 |
 |---|---|---|
-| 前台没有联网取页能力；`explore` 只服务后台 Life 循环，且只读 + 域名白名单 | `crates/yq-life/src/explore.rs:36`（`host_allowed`） | 用户贴一个链接，前台只能靠 `bash curl` 自己拼，没有统一的白名单与 `<untrusted>` 包裹 |
+| ~~前台没有联网取页能力~~（2026-12-12 已补：`fetch` 工具接真抓取，白名单与 `<untrusted>` 包裹和后台 `explore` 共用 `yq_core::net`，见 `crates/yq-core/src/tools/fetch.rs`、`crates/yq-core/src/net.rs`） | `crates/yq-life/src/explore.rs`（`Explorer`，只读 + 域名白名单） | 剩「取页结果没有缓存」：同一链接重复抓取仍会再发一次请求 |
 | 没有「向用户提问」的通道 | `crates/yq-core/src/tools/mod.rs:146` 起无此工具 | 长任务里遇到歧义只能猜；伙伴应当能停下来问一句 |
 | 没有文件检索工具（按名/按内容） | 同上 | 只能靠 `bash grep`/`find`，边界开启时还受命令文本检查限制 |
 | ~~没有时间注入~~（2026-12-11 已补：`respond` 每轮把「现在」放进动态区尾部，见 `crates/yq-core/src/prompt/clock.rs`、`crates/yq-llm/src/assemble.rs` 的 `build_chat_request_with_context`；固定区字节不变） | `crates/yq-core/src/prompt/prefix.rs:38`（固定区组成）、`crates/yq-cli/src/agent.rs`（`respond`） | 剩「没有独立的时间工具」：模型能读日期时间，但不能主动换算别的时区或做时间运算 |
@@ -95,7 +95,7 @@ SEC-05 静态旁路清理转到补齐能力上限，这份文档就是那次转�
 3. ~~**会话归档**：会话结束/`/new` 时写 `session_summary`，下一轮自动带上。~~ 已完成（2026-12-12，确定性摘要写入 `MemoryKind::SessionSummary`，不阻塞退出）。
 4. ~~**persona 读写入口**：`yq persona show/set`，并支持会话内热加载。~~ 读写已完成（2026-12-11，`show/set/add/remove`）；**热加载仍未做**——会话内固定区必须稳定（KV-cache 纪律），换人格是重启边界。
 5. ~~**定时提醒**：`remind` 语义 + 到点投递到当前入口。~~ 已完成（2026-12-12，迁移 026 `life_reminders` + `life remind add/list/cancel/flush` + LifeLoop 自动轮询与 `~/.yunqiagent/notices/` 本地落盘）。
-6. **联网取页**：把 `explore` 的白名单与 `<untrusted>` 包裹复用到前台工具。
+6. ~~**联网取页**：把 `explore` 的白名单与 `<untrusted>` 包裹复用到前台工具。~~ 已完成（2026-12-12：判定与包裹上收到 `yq_core::net`，前台 `fetch` 工具接 `Explorer` 真抓取；未接线时诚实失败）。
 
 判断标准不是「功能有没有」，而是：用户隔一天回来，它记不记得；用户说一句含糊的，
 它会不会问；用户没开口，它该不该说。这三条不达标，就还是助手，不是伙伴。

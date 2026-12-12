@@ -12,6 +12,7 @@ pub mod bash;
 pub mod delegate;
 pub mod distributed_task;
 pub mod edit;
+pub mod fetch;
 pub mod memory;
 pub mod read;
 pub mod shell_guard;
@@ -231,6 +232,23 @@ impl ToolRegistry {
         delegator: Option<delegate::DelegateFn>,
         boundary: Option<WorkspaceBoundary>,
     ) -> Self {
+        Self::with_memory_todo_master_boundary_and_fetcher(
+            memories, master, delegator, boundary, None,
+        )
+    }
+
+    /// 与 [`Self::with_memory_todo_master_and_boundary`] 同序，另注入前台联网取页的
+    /// 抓取回调（`None` = 未接线，`fetch` 保持诚实失败）。
+    ///
+    /// `fetch` 追加在**末尾**（索引 9），前九个工具的定义字节完全不变 ——
+    /// 加它只让固定区变长一次，属重启边界，会话内稳定。
+    pub fn with_memory_todo_master_boundary_and_fetcher(
+        memories: yq_memory::Memories,
+        master: Option<yq_master::MasterStore>,
+        delegator: Option<delegate::DelegateFn>,
+        boundary: Option<WorkspaceBoundary>,
+        fetcher: Option<fetch::FetchFn>,
+    ) -> Self {
         let mut reg = Self::new_default_with_delegator(delegator, boundary);
         reg.tools.push(Box::new(memory::MemoryTool::new(memories)));
         reg.tools.push(Box::new(todo::TodoTool::new()));
@@ -239,6 +257,7 @@ impl ToolRegistry {
         reg.tools.push(Box::new(
             crate::persona::tool::PersonaTool::from_default_path(),
         ));
+        reg.tools.push(Box::new(fetch::FetchTool::new(fetcher)));
         reg
     }
 
@@ -377,6 +396,16 @@ impl ToolRegistry {
         out.push_str(crate::persona::tool::PERSONA_SCHEMA);
         out.push('\n');
 
+        // Index 9 is the read-only web fetch tool. 固定区恒用未接线文案：
+        // 接线与否是重启边界，渲染路径不依赖运行时状态（与 delegate 同口径）。
+        out.push_str("[tool 9] name=fetch\n");
+        out.push_str("description=");
+        out.push_str(fetch::PLACEHOLDER_DESCRIPTION);
+        out.push('\n');
+        out.push_str("input_schema=");
+        out.push_str(fetch::FETCH_INPUT_SCHEMA);
+        out.push('\n');
+
         out
     }
 }
@@ -409,6 +438,17 @@ mod registry_tests {
         assert_eq!(diffs.len(), 1, "只允许 delegate 描述一行不同: {diffs:?}");
         assert!(ph_lines[diffs[0]].starts_with("description="));
         assert!(ToolRegistry::new_default().workspace_boundary().is_none());
+    }
+
+    #[test]
+    fn fetch_tool_is_appended_after_persona() {
+        let rendered = ToolRegistry::render_for_prefix_with_memory();
+        // 索引 9 = fetch：只能追加在 persona 之后，前九个工具的字节不变。
+        assert!(rendered.contains("[tool 9] name=fetch\n"), "{rendered}");
+        assert!(!rendered.contains("[tool 10]"), "{rendered}");
+        let persona_at = rendered.find("[tool 8] name=persona").expect("persona");
+        let fetch_at = rendered.find("[tool 9] name=fetch").expect("fetch");
+        assert!(persona_at < fetch_at);
     }
 }
 
