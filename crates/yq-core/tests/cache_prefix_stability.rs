@@ -25,6 +25,7 @@ fn test_persona() -> Persona {
         forbidden_words: vec!["敷衍".to_string(), "随便".to_string()],
         preferences: vec!["中文".to_string(), "直接".to_string()],
         extra_rules: vec!["保持一致性".to_string(), "不臆造数据".to_string()],
+        ..Persona::default()
     }
 }
 

@@ -236,6 +236,9 @@ impl ToolRegistry {
         reg.tools.push(Box::new(todo::TodoTool::new()));
         reg.tools
             .push(Box::new(distributed_task::DistributedTaskTool::new(master)));
+        reg.tools.push(Box::new(
+            crate::persona::tool::PersonaTool::from_default_path(),
+        ));
         reg
     }
 
@@ -363,6 +366,15 @@ impl ToolRegistry {
         out.push('\n');
         out.push_str("input_schema=");
         out.push_str(distributed_task::DISTRIBUTED_TASK_SCHEMA);
+        out.push('\n');
+
+        // Index 8 is the self-maintained persona tool.
+        out.push_str("[tool 8] name=persona\n");
+        out.push_str("description=");
+        out.push_str(crate::persona::tool::PERSONA_DESCRIPTION);
+        out.push('\n');
+        out.push_str("input_schema=");
+        out.push_str(crate::persona::tool::PERSONA_SCHEMA);
         out.push('\n');
 
         out
