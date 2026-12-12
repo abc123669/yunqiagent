@@ -5,3 +5,6 @@
 [toolchain]
 channel = "1.90.0"
 profile = "minimal"
+# minimal 不带 rustfmt / clippy：CI 的「格式检查」「静态检查」会报 component is not installed。
+# 这里显式补上这两个组件，保持 1.90.0 锁定不变。
+components = ["rustfmt", "clippy"]
