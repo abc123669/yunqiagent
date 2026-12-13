@@ -1092,6 +1092,22 @@ impl Agent {
                 Some(hint) => format!("{time_context}\n{hint}"),
                 None => time_context,
             };
+            // 情绪与关系远近：用户这轮偏急/偏烦躁时先接住情绪；关系阶段不同时
+            // 调整称呼与客套（同样只进动态区尾部，固定区字节不变）。
+            let session_turns = working_history
+                .iter()
+                .filter(|m| m.role == Role::User)
+                .filter(|m| !m.content.trim_start().starts_with("[TOOL_RESULT"))
+                .count();
+            let time_context = match yq_core::prompt::frustration_hint(&recent_user_texts) {
+                Some(hint) => format!("{time_context}\n{hint}"),
+                None => time_context,
+            };
+            let time_context =
+                match yq_core::prompt::distance_hint(session_turns, &recent_user_texts) {
+                    Some(hint) => format!("{time_context}\n{hint}"),
+                    None => time_context,
+                };
             let merged_context = match extra_context.map(str::trim).filter(|s| !s.is_empty()) {
                 Some(extra) => format!("{time_context}\n\n{extra}"),
                 None => time_context,
