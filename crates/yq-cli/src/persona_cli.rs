@@ -14,8 +14,9 @@
 //!   · **落盘不半截**：写同目录临时文件再 `rename`，权限收紧到 0600。
 //!
 //! ## 不做的
-//! 运行中的 repl / serve 不会热加载 —— 固定区在会话内必须稳定（KV-cache
-//! 纪律），换人格是重启边界。`set` 的提示里会写明这一点。
+//! 运行中的会话不会当场换掉固定区 —— 固定区在会话内必须稳定（KV-cache
+//! 纪律）；换人格的生效点是下一场会话：REPL 的 `/new` 会重新读文件，
+//! 其余入口是下次启动。`set` 的提示里会写明这一点。
 
 use std::path::{Path, PathBuf};
 
@@ -252,7 +253,9 @@ fn cmd_show() -> Result<()> {
     println!();
     println!("改一个字段: yq persona set tone 戏谑");
     println!("追加偏好:   yq persona add preferences 回答先给结论");
-    println!("改完下次启动 repl / serve 生效（会话内固定区不变，保 KV-cache）。");
+    println!(
+        "改完在 REPL 里输 /new（或下次启动 repl / serve）生效，会话内固定区不变，保 KV-cache。"
+    );
     Ok(())
 }
 
@@ -267,7 +270,7 @@ pub fn cmd_persona(action: PersonaAction) -> Result<()> {
             set_field(&mut doc, &field, &value)?;
             save_doc(&path, &doc)?;
             println!("✅ {field} 已改成: {}", value.trim());
-            println!("   文件: {}（下次启动生效）", path.display());
+            println!("   文件: {}（REPL 里 /new 或下次启动生效）", path.display());
             Ok(())
         }
         PersonaAction::Add { field, value } => {
@@ -275,7 +278,10 @@ pub fn cmd_persona(action: PersonaAction) -> Result<()> {
             let changed = add_item(&mut doc, &field, &value)?;
             if changed {
                 save_doc(&path, &doc)?;
-                println!("✅ {field} 已追加: {}（下次启动生效）", value.trim());
+                println!(
+                    "✅ {field} 已追加: {}（REPL 里 /new 或下次启动生效）",
+                    value.trim()
+                );
             } else {
                 println!("已存在，未改动: {field} 里已有「{}」", value.trim());
             }
@@ -286,7 +292,10 @@ pub fn cmd_persona(action: PersonaAction) -> Result<()> {
             let changed = remove_item(&mut doc, &field, &value)?;
             if changed {
                 save_doc(&path, &doc)?;
-                println!("✅ {field} 已删掉: {}（下次启动生效）", value.trim());
+                println!(
+                    "✅ {field} 已删掉: {}（REPL 里 /new 或下次启动生效）",
+                    value.trim()
+                );
             } else {
                 println!("没找到，未改动: {field} 里没有「{}」", value.trim());
             }
@@ -306,7 +315,7 @@ pub fn cmd_persona(action: PersonaAction) -> Result<()> {
                 "✅ 已应用人格预设 `{}`（name={}，version=v{}）",
                 name, updated.name, updated.version
             );
-            println!("   文件: {}（下次启动生效）", path.display());
+            println!("   文件: {}（REPL 里 /new 或下次启动生效）", path.display());
             Ok(())
         }
         PersonaAction::History { limit } => {

@@ -77,7 +77,7 @@ schema 是编译期字面量，进固定区；新增只能追加在末尾（固�
 | 缺口 | 代码位置 | 影响 |
 |---|---|---|
 | ~~没有 persona 的读写入口~~（2026-12-11 已补：`yq persona show/set/add/remove` 用 `toml_edit` 保格式改写、写前按 `Persona` 校验、临时文件 + rename 原子落盘，见 `crates/yq-cli/src/persona_cli.rs`） | `crates/yq-cli/src/main.rs`（`Command::Persona`） | ~~模型自己也改不了~~（2026-12-12 已补：`persona` 工具，`show/set/add/remove/preset/history`，写盘经 `PersonaStore` 校验并记审计）；剩「写盘后要重启才生效」——见下一行 |
-| persona 只在启动时读一次 | `crates/yq-cli/src/main.rs:714`、`:2061` | 会话中改了文件不生效，重启才生效 |
+| ~~persona 只在启动时读一次~~（2026-12-14 已补：REPL 的 `/new` 是会话边界，那里重新读 `persona.toml` 并重建固定区——`Agent::reload_prefix` 只在字节真变了才换对象、才打一行提示，人格没改的 `/new` 输出逐字不变；会话内固定区仍逐字节稳定，KV-cache 纪律不变。见 `crates/yq-cli/src/main.rs` 的 `ResetHistory` 分支与 `crates/yq-cli/src/agent.rs` 的 `reload_prefix`） | `crates/yq-cli/src/main.rs`（`cmd_repl`） | ~~会话中改了文件要重启才生效~~（REPL 里 `/new` 即可；serve / 桌面等其它入口仍是下次启动） |
 | ~~角色卡与 persona 双轨~~（2026-12-12 已补：硬编码角色卡不再进入固定区，系统提示由 `Persona` 的两轨渲染函数生成，见 `crates/yq-core/src/persona/mod.rs`；`prompt::SYSTEM_PROMPT` 常量只剩测试在用） | `crates/yq-core/src/prompt/mod.rs`（遗留常量） | 换人格不必改代码，但仍要改 `persona.toml` 并重启（见上一行）；内置 `preset` 只有 default / hutao / calm_engineer 三档 |
 | ~~没有语气自适应~~（2026-12-13 部分补齐：用户最近几条都很短时，动态区尾部追加一行「压短回复」提示；判据是确定性的，见 `crates/yq-core/src/prompt/style.rs`、`crates/yq-cli/src/agent.rs`。固定区字节不变） | — | ~~「读空气」的另外三维~~（2026-12-13 已补：**场合**——深夜 23:00–06:00 追加一行收敛提示，见 `crates/yq-core/src/prompt/scene.rs`；**情绪**——最新一句出现强信号词或连续两个感叹号时先接住情绪，见 `crates/yq-core/src/prompt/mood.rs` 的 `frustration_hint`；**关系远近**——会话早期的敬语与熟络后的口语各给一行称呼/客套提示，见同文件的 `distance_hint`。三者都只进动态区尾部，固定区字节不变） |
 
@@ -101,7 +101,7 @@ schema 是编译期字面量，进固定区；新增只能追加在末尾（固�
 1. ~~**时间感知**：把「现在」注入动态区（不动固定区字节），让相对时间可换算。~~ 已完成（2026-12-11）。
 2. ~~**REPL 跨会话续聊**：与桌面桥对齐，按会话 ID 回读最近若干条。~~ 已完成（2026-12-11 `--session`；2026-12-12 补齐 `--continue` 自动续上一场）。
 3. ~~**会话归档**：会话结束/`/new` 时写 `session_summary`，下一轮自动带上。~~ 已完成（2026-12-12，确定性摘要写入 `MemoryKind::SessionSummary`，不阻塞退出）。
-4. ~~**persona 读写入口**：`yq persona show/set`，并支持会话内热加载。~~ 读写已完成（2026-12-11，`show/set/add/remove`）；**热加载仍未做**——会话内固定区必须稳定（KV-cache 纪律），换人格是重启边界。
+4. ~~**persona 读写入口**：`yq persona show/set`，并支持会话内热加载。~~ 读写已完成（2026-12-11，`show/set/add/remove`）；**会话边界重载**已完成（2026-12-14，REPL 的 `/new` 重新读文件并重建固定区，见 `Agent::reload_prefix`）——会话**内**固定区必须稳定（KV-cache 纪律），所以换人格的生效点是下一场会话，不是随便哪一轮；serve / 桌面等入口仍是下次启动。
 5. ~~**定时提醒**：`remind` 语义 + 到点投递到当前入口。~~ 已完成（2026-12-12，迁移 026 `life_reminders` + `life remind add/list/cancel/flush` + LifeLoop 自动轮询与 `~/.yunqiagent/notices/` 本地落盘）。
 7. ~~**文件检索**：给前台一个按名/按内容找文件的工具，跨平台行为一致，不依赖 `grep`。~~ 已完成（2026-12-12，`search` 工具；不跟随符号链接，跳过 VCS/构建目录、>1 MiB 与二进制文件，命中上限 200 且在结果里明说截断）。
 6. ~~**联网取页**：把 `explore` 的白名单与 `<untrusted>` 包裹复用到前台工具。~~ 已完成（2026-12-12：判定与包裹上收到 `yq_core::net`，前台 `fetch` 工具接 `Explorer` 真抓取；未接线时诚实失败）。

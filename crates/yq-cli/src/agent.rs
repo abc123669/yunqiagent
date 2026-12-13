@@ -565,6 +565,21 @@ impl Agent {
         self.tools.workspace_boundary()
     }
 
+    /// 在会话边界上换成新算出来的固定区（`/new` 重新读 persona 时用）。
+    ///
+    /// 只允许在会话边界调用：KV-cache 纪律要求**一场会话内**固定区逐字节
+    /// 不变，而 `/new` 开的是新会话、历史已经清空，前缀本来就要重算一次。
+    /// 这时把新人格换进来，既不会让正在使用的缓存失效，也不用以「重启进程」
+    /// 作为换人格的唯一出口。字节完全相同时不换对象、返回 `false`，
+    /// 人格文件没改的 `/new` 因此与从前逐字一致。
+    pub fn reload_prefix(&mut self, prefix: Arc<StaticPrefix>) -> bool {
+        if prefix.sha256() == self.prefix.sha256() {
+            return false;
+        }
+        self.prefix = prefix;
+        true
+    }
+
     /// 远程聊天（QQ / 官方通道）只留会话内能力：记忆、清单、时间换算、提问。
     ///
     /// 白名单来自 `yq_core::tools::REMOTE_CHAT_TOOLS` —— 与固定区前缀
@@ -3546,6 +3561,50 @@ mod tests {
         assert_eq!(ask_pause("ask", "工具执行失败", true, false), None);
         // 被 /stop 打断：不暂停
         assert_eq!(ask_pause("ask", "（执行被 /stop 中断）", false, true), None);
+    }
+
+    #[tokio::test]
+    async fn session_boundary_reload_swaps_prefix_only_when_persona_changed() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(50))
+            .connect_lazy("postgres://u:p@127.0.0.1:1/yq_test")
+            .expect("lazy pool");
+        let prefix = crate::build_static_prefix_for(false);
+        let original = prefix.sha256().to_string();
+        let mut agent = Agent::new(
+            LlmConfig {
+                api_key: "test-only".into(),
+                ..LlmConfig::default()
+            },
+            prefix,
+            yq_memory::Memories::new(pool),
+            AgentConfig::default(),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("agent construction");
+
+        // 人格文件没动：重算出来的前缀字节相同，`/new` 不换对象、不多说一句。
+        assert!(!agent.reload_prefix(crate::build_static_prefix_for(false)));
+        assert_eq!(agent.prefix.sha256(), original.as_str());
+
+        // 人格换过之后：新会话的前缀跟着换，且换进来的是新那一份。
+        let persona = crate::load_persona();
+        let refreshed = Arc::new(StaticPrefix::build(
+            &persona.render_worker_system_prompt(),
+            "工具定义占位",
+            &persona,
+            "静态规则占位",
+        ));
+        let refreshed_sha = refreshed.sha256().to_string();
+        assert_ne!(refreshed_sha, original);
+        assert!(agent.reload_prefix(refreshed.clone()));
+        assert_eq!(agent.prefix.sha256(), refreshed_sha.as_str());
+        // 同一份再来一次不算变化（幂等，`/new` 连按不会重复换）。
+        assert!(!agent.reload_prefix(refreshed));
     }
 
     #[tokio::test]

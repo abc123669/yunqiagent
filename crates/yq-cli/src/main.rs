@@ -3443,7 +3443,8 @@ async fn cmd_repl(
 
     // 记忆仓储先建好再构造 Agent —— memory 工具需要它
     // pool 已有（供 Memories 用），顺带交给 Agent 做审计落库
-    let agent = build_agent(prefix.clone(), memories.clone(), Some(pool.clone()))?;
+    // `mut`：`/new` 是会话边界，要在那里把新读到的人格换进固定区。
+    let mut agent = build_agent(prefix.clone(), memories.clone(), Some(pool.clone()))?;
     announce_workspace_boundary(&agent);
 
     let session_id = match session {
@@ -3582,6 +3583,12 @@ async fn cmd_repl(
                 .await;
                 history.clear();
                 println!("{}", text);
+                // 新会话 = 新前缀：把此刻的 persona.toml 读进来（可能刚被
+                // `yq persona set` 或 `persona` 工具改过）。人格没变时字节
+                // 相同、什么都不打印，`/new` 的输出与从前逐字一致。
+                if agent.reload_prefix(build_static_prefix()) {
+                    println!("  （人格文件有更新，这次新会话已按新设定重载）");
+                }
                 continue;
             }
             ReplCommand::Compress => {
