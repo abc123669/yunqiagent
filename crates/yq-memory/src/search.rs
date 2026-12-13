@@ -660,19 +660,33 @@ impl Searcher {
 /// 名次来自**实际命中**（分数 `> 0`）的候选，按分数降序、同分按 id 升序
 /// （与 [`rank_by`] 一致的可复现规则）。未命中的候选完全退出第四路，
 /// 不影响它们在其它路的名次。
+///
+/// **一条记忆只占一个名次**：`candidates` 来自四路 `UNION ALL`，同一条记忆可能
+/// 有多行 —— 时间路取最近 50 条、子串窗取最近 500 条，两个集合高度重叠，
+/// 一条记忆同时落进这两路就会出现两次。若不去重，它会连占两个名次：后面的
+/// 记忆整体往后挤，它自己的名次又会被后写的那一行覆盖成更差的
+/// （[`rrf_fuse`] 里 `table.entry(id).3 = Some(rank)` 是后写覆盖，不是取最优），
+/// 「谁该排在前面」因此被重复行污染。
 pub fn score_substring_window(
     candidates: &[Candidate],
     route_ranks: &[(i64, i32, usize)],
     query_bigrams: &[String],
 ) -> Vec<(i64, usize)> {
+    use std::collections::BTreeSet;
+
+    // 只在本路窗口（route 3）内打分，避免与其它路的集合混淆
+    let window: BTreeSet<i64> = route_ranks
+        .iter()
+        .filter(|(_, route, _)| *route == 3)
+        .map(|(id, _, _)| *id)
+        .collect();
+
+    // 每个 id 只打分一次（见「一条记忆只占一个名次」）
+    let mut seen: BTreeSet<i64> = BTreeSet::new();
     let mut scored: Vec<(i64, f64)> = candidates
         .iter()
-        // 只在本路窗口（route 3）内打分，避免与其它路的集合混淆
-        .filter(|c| {
-            route_ranks
-                .iter()
-                .any(|(id, route, _)| *id == c.id && *route == 3)
-        })
+        .filter(|c| window.contains(&c.id))
+        .filter(|c| seen.insert(c.id))
         .filter_map(|c| substring_overlap_score(query_bigrams, c).map(|s| (c.id, s)))
         .collect();
 
@@ -994,5 +1008,48 @@ mod tests {
         let route_ranks: Vec<(i64, i32, usize)> = vec![(7, 2, 1)];
         let q = bigrams("用户偏好");
         assert!(score_substring_window(&candidates, &route_ranks, &q).is_empty());
+    }
+
+    #[test]
+    fn substring_window_scores_each_memory_once() {
+        // 真实候选里同一条记忆会出现两次：一条 SQL 的 UNION ALL 把时间路（最近 50 条）
+        // 与子串窗（最近 500 条）并在一起，两个集合高度重叠。这里显式构造这种重复。
+        let hit = cand_with_content(1, "部署端口是 7428", 0.5);
+        let candidates = vec![
+            hit.clone(), // 子串窗（route 3）那一行
+            hit,         // 时间路（route 2）那一行
+            cand_with_content(2, "部署端口是 7428", 0.5),
+        ];
+        let route_ranks: Vec<(i64, i32, usize)> = vec![(1, 3, 1), (1, 2, 1), (2, 3, 2)];
+        let q = bigrams("部署端口"); // 部署 / 署端 / 端口
+        let ranks = score_substring_window(&candidates, &route_ranks, &q);
+
+        assert_eq!(
+            ranks,
+            vec![(1, 1), (2, 2)],
+            "重复候选不得连占两个名次，也不得把后面的记忆往后挤：{ranks:?}"
+        );
+    }
+
+    #[test]
+    fn substring_window_duplicate_rows_do_not_shift_later_ranks() {
+        // 三条都命中，其中 2 号在候选里出现两次（route 2 + route 3）。
+        // 名次必须是密集的 1/2/3，而不是 1/2/3/4（4 号位置被重复行占掉）。
+        let dup = cand_with_content(2, "用户偏好：暗色主题", 0.5);
+        let candidates = vec![
+            cand_with_content(1, "用户偏好：暗色主题", 0.5),
+            dup.clone(),
+            dup,
+            cand_with_content(3, "用户偏好：暗色主题", 0.5),
+        ];
+        let route_ranks: Vec<(i64, i32, usize)> = vec![(1, 3, 1), (2, 3, 2), (2, 2, 1), (3, 3, 3)];
+        let q = bigrams("用户偏好");
+        let ranks = score_substring_window(&candidates, &route_ranks, &q);
+        let ids: Vec<i64> = ranks.iter().map(|(id, _)| *id).collect();
+        assert_eq!(ids, vec![1, 2, 3], "重复行不能挤掉别人的名次：{ranks:?}");
+        assert!(
+            ranks.iter().enumerate().all(|(i, (_, r))| *r == i + 1),
+            "名次必须从 1 开始且密集：{ranks:?}"
+        );
     }
 }
