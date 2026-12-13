@@ -2,7 +2,8 @@
 """Check migration preflight and startup guards on a disposable cluster only.
 
 No DSN parameter. The shared prefix is built from the exact SQL bytes in this
-checkout. The divergent main ledger is synthetic; this is not a data converter.
+checkout. The main ledger is synthetic; --main-158-sql additionally verifies
+the upstream DDL byte for byte, applies it, and restores both databases.
 """
 import argparse
 import hashlib
@@ -11,7 +12,7 @@ from pathlib import Path
 import secrets
 import subprocess
 
-from continuity_replay import Run
+from continuity_replay import Run, invoke
 from isolated_pg import dsn, isolated_pg
 
 
@@ -77,7 +78,69 @@ def prefix(r):
              VALUES('合成提醒正文',now()+interval '2 days')""")
 
 
-def exercise(cluster):
+def restore_copy(cluster, original):
+    """Always restore into a separately created empty database; never overlay."""
+    archive = str(Path(cluster.tmp) / f"{original.db}.dump")
+    invoke(["pg_dump", "--format=custom", "--file", archive, original.db],
+           original.env, original.tmp)
+    copy = database(cluster, original.db + "_restore")
+    invoke(["pg_restore", "--exit-on-error", "--single-transaction",
+            "--dbname", copy.db, archive], copy.env, copy.tmp)
+    assert history(original) == history(copy)
+    return copy
+
+
+def check_main(other):
+    fingerprint = history(other)
+    wrong = check(other, "main_repeat_029")
+    assert wrong["verified_through"] == 28 and wrong["conflict_at"] == 29
+    assert wrong["next"] is None
+    expect_block(other, "migrate")
+    expect_block(other, "companion", "home")
+    expect_block(other, "life", "remind", "list")
+    desktop = json.loads(other.command("desktop-stdio", data='{"kind":"today"}\n'))
+    assert desktop["type"] == "error" and "main_repeat_029" in desktop["message"]
+    assert history(other) == fingerprint and not other.sql("SELECT to_regclass('companion_events')")
+
+
+def restore_both(cluster, other, shared):
+    def records(r):
+        items = json.loads(r.command("companion", "--json", "checkin", "list", "--all"))
+        scene = json.loads(r.command("companion", "--json", "pickup"))
+        assert len(items) == 1 and items[0]["source"]["origin"] == "手记/cli"
+        assert "检查木桨" in items[0]["source"]["quote"]
+        assert scene["step_title"] == "先选底图" and not scene["changed"]
+        return items, scene
+
+    # Reminder values and constraints have to survive the main round trip.
+    old = history(other)
+    main_copy = restore_copy(cluster, other)
+    for r in (other, main_copy):
+        assert r.sql("""SELECT count(*) FROM pg_constraint
+            WHERE conrelid='life_reminders'::regclass
+              AND conname='life_reminders_repeat_rule_check'""") == "1"
+        assert r.sql("""SELECT coalesce(repeat_rule,'once'),count(*) FROM life_reminders
+                        GROUP BY 1 ORDER BY 1""") == "daily|1\nonce|1\nweekdays|1"
+    check_main(main_copy)
+    assert history(main_copy) == old
+
+    # The other branch has separate owner-authored notes and a live handoff.
+    note = json.loads(shared.command("companion", "--json", "note",
+                                     data="关于蓝色船票，我还要检查木桨。\n"))
+    shared.command("companion", "checkin", "plan", str(note["turn_no"]), "1d")
+    item = json.loads(shared.command("companion", "--json", "start", "晨雾相册", "选一页照片"))
+    shared.command("companion", "add", str(item["id"]), "先选底图")
+    shared.command("companion", "handoff", str(item["id"]))
+    expected = records(shared)
+    v3_copy = restore_copy(cluster, shared)
+    assert check(v3_copy, "companion_3")["next"] is None
+    v3_copy.command("migrate")
+    assert records(v3_copy) == expected and history(shared) == history(v3_copy)
+    assert history(other) == old
+    print("PASS pinned main #158 SQL + pg_dump/pg_restore into two separate databases; main still blocked, 3.0 continuity preserved")
+
+
+def exercise(cluster, main_sql):
     new = database(cluster, "new_db")
     assert check(new, "empty")["next"] == 1
     assert not new.sql("SELECT to_regclass('_sqlx_migrations')")
@@ -102,26 +165,23 @@ def exercise(cluster):
     before = history(shared)
     assert check(shared, "shared_pre_029")["next"] == 29 and before == history(shared)
     other = database(cluster, "main_158", shared.db)
-    other.sql(f"""ALTER TABLE life_reminders ADD COLUMN repeat_rule text;
+    ddl = main_sql or "ALTER TABLE life_reminders ADD COLUMN repeat_rule text;"
+    other.sql("BEGIN;\n" + ddl + f"""
         INSERT INTO _sqlx_migrations(version,description,success,checksum,execution_time)
         VALUES (29,'life reminder repeat',TRUE,decode('{REPEAT_HASH}','hex'),0);
         INSERT INTO life_reminders(content,due_at,repeat_rule)
-        VALUES('合成提醒正文',now()+interval '3 days','weekdays')""")
+        VALUES('合成提醒正文',now()+interval '3 days','weekdays'),
+              ('合成日提醒',now()+interval '3 days','daily'); COMMIT;""")
     fingerprint = history(other)
-    wrong = check(other, "main_repeat_029")
-    assert wrong["verified_through"] == 28 and wrong["conflict_at"] == 29
-    assert wrong["next"] is None
-    expect_block(other, "migrate")
-    expect_block(other, "companion", "home")
-    desktop = json.loads(other.command("desktop-stdio", data='{"kind":"today"}\n'))
-    assert desktop["type"] == "error" and "main_repeat_029" in desktop["message"]
-    assert history(other) == fingerprint and not other.sql("SELECT to_regclass('companion_events')")
+    check_main(other)
     shared.command("migrate")
     shared.command("migrate")
     assert check(shared, "companion_3") == current
     assert shared.sql("SELECT count(*) FROM life_reminders WHERE content='合成提醒正文'") == "1"
     assert history(other) == fingerprint
-    print("PASS real 001–028 prefix upgrades separately; synthetic #158 conflict blocked on explicit and implicit migration; original rows unchanged")
+    print("PASS real 001–028 prefix upgrades separately; #158 ledger blocked on explicit and implicit migration; original rows unchanged")
+    if main_sql:
+        restore_both(cluster, other, shared)
 
     for database_name, version, success, digest, state in [
         ("unrelated_029", 29, True, "ab"*48, "unknown_029"),
@@ -166,8 +226,16 @@ def main():
         raise RuntimeError("Run with assertions enabled.")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=Path("target/debug/yunqiagent"))
-    with isolated_pg(parser.parse_args().binary.resolve(strict=True)) as cluster:
-        exercise(cluster)
+    parser.add_argument("--main-158-sql", type=Path, help="exact 982aa4f Git blob; enables independent archive restores")
+    args = parser.parse_args()
+    main_sql = None
+    if args.main_158_sql:
+        source = args.main_158_sql.read_bytes()
+        if hashlib.sha384(source).hexdigest() != REPEAT_HASH:
+            parser.error("not the pinned #158 SQL bytes; no server started or SQL applied")
+        main_sql = source.decode("utf-8")
+    with isolated_pg(args.binary.resolve(strict=True)) as cluster:
+        exercise(cluster, main_sql)
 
 
 if __name__ == "__main__":

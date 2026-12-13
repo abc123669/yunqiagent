@@ -49,3 +49,20 @@ python3 -B scripts/migration_lineage_smoke.py --binary target/debug/yunqiagent
 ```
 
 脚本在非 root Unix 环境新建仅回环的临时 PostgreSQL（需 pgvector、`initdb`、`pg_ctl`、`psql`），不接受外部连接地址。它执行仓库真实的 001–028 SQL，在其克隆库中用 main 的真实 029 校验值和合成重复提醒列构造分叉，再分别验证直接迁移、自动迁移、桌面读取和两个独立数据库。它也验证空库不建表、仅账本权限的只读账号、缺失/失败/混合状态。**不是**对 main 程序或生产数据的实测。
+
+### 使用上游原始 SQL 演练两份恢复
+
+若本地 Git 已有 #158 合入时的提交，并已安装与测试 PostgreSQL 匹配的 `pg_dump`、`pg_restore`，可在项目根目录执行以下命令。不会切换分支或合并源码。重定向仅生成临时 SQL 文件，不指向任何生产库：
+
+```bash
+git cat-file blob 982aa4f6f5f510eb2e5dfc9037a4cd5be6f3637a:crates/yq-db/migrations/029_life_reminder_repeat.sql > target/main-158-029.sql
+python3 -B scripts/migration_lineage_smoke.py --main-158-sql target/main-158-029.sql
+```
+
+该模式只接受上述 Git 对象的原始字节，校验不符则在初始化测试集群前停止。脚本在独立的 028 副本运行官方 SQL，创建一次、每天、工作日三类合成提醒，并构造对应的 SQLx 迁移记录。另一份 028 副本用 3.0 CLI 迁移，加入一条有来源的手记预约和一个旅程接力点。然后：
+
+1. `pg_dump` 分别生成两个逻辑备份，`pg_restore --single-transaction` 分别恢复进同一隔离集群内的**两个空白新库**。
+2. 比较两条分支各自的迁移记录、提醒行及对象名摘要；核对 main 的重复规则约束与三类提醒。3.0 的常规迁移、手帐、LIFE 读取和桌面请求必须继续拒绝 main 恢复库。
+3. 复查 3.0 恢复库可再次运行迁移，手记来源、回访号、到期时间、旅程与接力内容仍一致。临时数据库和测试备份随夹具销毁。
+
+此演练不运行 main 二进制，不复现跨主机角色、配置或扩展差异，不模拟用户生产数据，也不证明任意备份均可恢复。
