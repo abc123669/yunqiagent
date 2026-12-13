@@ -493,11 +493,12 @@ impl ToolRegistry {
         out.push_str(ask::ASK_INPUT_SCHEMA);
         out.push('\n');
 
-        // Index 13 is the reminder tool. 与 fetch 同口径：固定区恒用未接线文案，
-        // 接线与否是重启边界，渲染路径不依赖运行时状态。
+        // Index 13 is the reminder tool. 固定区用**中性**描述（不写接线状态）：
+        // 「没接线」写进前缀会让模型干脆不调它，接线态只体现在工具定义与真实
+        // 调用结果上（见 `remind::REMIND_STATIC_DESCRIPTION` 的说明）。
         out.push_str("[tool 13] name=remind\n");
         out.push_str("description=");
-        out.push_str(remind::REMIND_PLACEHOLDER_DESCRIPTION);
+        out.push_str(remind::REMIND_STATIC_DESCRIPTION);
         out.push('\n');
         out.push_str("input_schema=");
         out.push_str(remind::REMIND_INPUT_SCHEMA);
