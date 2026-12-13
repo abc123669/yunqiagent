@@ -9,6 +9,8 @@ mod journey;
 pub(crate) use controls::local as inspect_local;
 mod signals;
 mod tuning;
+pub(crate) use signals::safe as portable_text;
+pub(crate) use tuning::parse as portable_vote;
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};

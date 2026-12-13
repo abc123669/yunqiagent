@@ -46,6 +46,8 @@ yq-actor           = { workspace = true }
 yq-usage           = { path = "../yq-usage" }
 yq-redact          = { workspace = true }
 zeroize            = "1"
+ring               = "0.17"
+sha2               = "0.10"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

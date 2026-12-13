@@ -1,6 +1,7 @@
 //! Owner controls for the companion kernel. None is registered as a model tool.
 pub(crate) mod desk;
 mod studio;
+mod vault;
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use clap::Subcommand;
@@ -37,6 +38,11 @@ pub enum Action {
     Desk,
     /// 个人手帐：称呼、接力、待核对的变化、可做的下一步与作品
     Home,
+    /// 加密个人手帐，只携带有依据的个人资料，不转移执行权限
+    Vault {
+        #[command(subcommand)]
+        action: vault::Action,
+    },
     /// 同行工作室：预览、单次草拟、核对并采纳本地作品
     Studio {
         #[command(subcommand)]
@@ -126,9 +132,16 @@ pub enum Action {
 }
 
 pub async fn run(action: Option<Action>, json: bool, version: Option<i64>) -> Result<()> {
+    if let Some(Action::Vault { action }) = &action
+        && let Some(value) = vault::offline(action)?
+    {
+        println!("{}", serde_json::to_string_pretty(&value)?);
+        return Ok(());
+    }
     let pool = crate::pool().await?;
     yq_db::run_migrations(&pool).await?;
     let value = match action.unwrap_or(Action::Today) {
+        Action::Vault { action } => vault::run(&pool, action).await?,
         Action::Studio { action } => studio::run(&pool, action).await?,
         Action::Moments {
             year,

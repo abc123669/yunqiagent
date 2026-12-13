@@ -367,7 +367,53 @@ def almanac(r, c):
     print('PASS decades-apart synthetic dates, unconfirmed/confirmed one-hop recall, no present inference, hide and unlink')
 
 
-CASES = {case.__name__:case for case in (journey, attention, handoff, changes, controls, concurrency, tuning, studio, tickets, home, almanac,)}
+def vault(r, c):
+
+    def vault(*args):
+        return c('vault', *args)
+
+    def rejected(*args):
+        try:
+            vault(*args)
+        except RuntimeError:
+            return
+        raise AssertionError(args)
+    r.chat('关于海图，我决定用淡粉色。')
+    r.chat('关于海图，改成靛蓝色。')
+    r.chat('我第一次去雪地露营，见到了星云。')
+    r.chat('以后聊到海图时，回答简洁一点。')
+    r.chat('我以后叫你星河。')
+    r.chat('关于北港，我决定用墨色。')
+    r.chat('关于北港，改成湖蓝。')
+    r.sql("DELETE FROM sessions WHERE id=(SELECT source_id FROM companion_events WHERE topic='北港' ORDER BY turn_no DESC LIMIT 1)")
+    r.chat('关于西港，我决定用奶白色。')
+    r.command('continuity', 'mute', '西港')
+    a = c('start', '海图', '完成一张水彩画')['id']
+    s = c('add', a, '先看潮汐记录')['id']
+    c('add', a, '描一遍路线', '--after', s)
+    c('handoff', a)
+    c('pulse')
+    r.sql("INSERT INTO sessions(session_id,role,content) VALUES(gen_random_uuid(),'user','其他入口的私聊')")
+    assert vault('key', 'test.yqvault-key')['key_created']
+    path = Path(r.tmp) / 'test.yqvault'
+    key = ['--key', 'test.yqvault-key']
+    before = len(r.server.captured)
+    receipt = vault('seal', path, *key)
+    assert receipt['records'] == 4 and receipt['paths'] == 1 and (receipt['steps'] == 2) and (receipt['preferences'] == 1), receipt
+    assert vault('inspect', path, *key)['records'] == 4
+    assert len(r.server.captured) == before
+    raw = path.read_bytes()
+    assert '水彩画'.encode() not in raw and '雪地'.encode() not in raw
+    rejected('key', 'test.yqvault-key')
+    rejected('seal', path, *key)
+    vault('key', 'wrong.yqvault-key')
+    rejected('inspect', path, '--key', 'wrong.yqvault-key')
+    path.write_bytes(raw[:-1] + bytes([raw[-1] ^ 1]))
+    rejected('inspect', path, *key)
+    print('PASS minimum encrypted capsule, missing-head tombstone, no overwrite, wrong key and modified ciphertext rejected')
+
+
+CASES = {case.__name__:case for case in (journey, attention, handoff, changes, controls, concurrency, tuning, studio, tickets, home, almanac, vault,)}
 
 
 def main():

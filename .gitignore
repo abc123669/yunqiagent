@@ -24,3 +24,7 @@ pgdata/
 
 # 本地运行日志（cargo / 冒烟输出），不要提交
 *.log
+
+# 个人手帐密文和独立密钥（请放在仓库外）
+*.yqvault
+*.yqvault-key
