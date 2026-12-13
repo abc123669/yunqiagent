@@ -316,6 +316,55 @@ mod tests {
     }
 
     #[test]
+    fn embedded_migrations_include_partner_evolution() {
+        let migration = MIGRATOR
+            .iter()
+            .find(|migration| migration.version == 28)
+            .expect("028 必须包含伙伴级记忆生命周期、审计、默契状态、作息画像与多端投递表");
+        for table in [
+            "partner_audit_log",
+            "memory_recall_stats",
+            "partner_relationship_state",
+            "partner_presence",
+            "partner_proactive_log",
+            "partner_outbox",
+        ] {
+            assert!(
+                migration.sql.contains(&format!("CREATE TABLE IF NOT EXISTS {table}")),
+                "028 缺少表 {table}"
+            );
+        }
+    }
+
+    /// 硬约束守门：028 起的迁移只能追加，严禁 DROP TABLE / TRUNCATE / DELETE FROM，
+    /// 也不允许对分区表 memories 做任何 ALTER（生命周期复用 expires_at + meta）。
+    #[test]
+    fn partner_migrations_are_append_only() {
+        for migration in MIGRATOR.iter().filter(|m| m.version >= 28) {
+            // 只检查可执行语句：剥掉 `--` 行注释（注释里写「不 DROP」不算违规）。
+            let executable: String = migration
+                .sql
+                .lines()
+                .map(|line| line.split("--").next().unwrap_or(""))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let upper = executable.to_ascii_uppercase();
+            for banned in ["DROP TABLE", "TRUNCATE", "DELETE FROM", "ALTER TABLE MEMORIES "] {
+                assert!(
+                    !upper.contains(banned),
+                    "迁移 {} 含禁止语句 {banned}",
+                    migration.version
+                );
+            }
+        }
+        let versions: Vec<i64> = MIGRATOR.iter().map(|m| m.version).collect();
+        let mut sorted = versions.clone();
+        sorted.sort_unstable();
+        assert_eq!(versions, sorted, "迁移必须按版本顺序内嵌");
+        assert!(versions.windows(2).all(|w| w[1] == w[0] + 1), "迁移版本不得跳号");
+    }
+
+    #[test]
     fn embedded_migrations_include_partition_safety() {
         // 007 = DEFAULT 分区 + 预建月分区，少了它 12-01 起写入必炸
         assert!(MIGRATOR.iter().any(|migration| migration.version == 7));
