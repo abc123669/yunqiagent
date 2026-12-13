@@ -1,23 +1,21 @@
 use super::{review, studio};
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, ensure};
 use sqlx::PgPool;
 use std::time::Duration;
 use tokio::time::{MissedTickBehavior, interval};
 
-pub(super) async fn run(bootstrap: PgPool, seconds: u64, studio: bool) -> Result<()> {
+pub(super) fn validate(seconds: u64) -> Result<()> {
     ensure!(yq_companion::enabled(), "个人时间线已关闭");
     ensure!((10..=86400).contains(&seconds), "回顾间隔为 10–86400 秒");
-    let (pool, mut rejected) = yq_db::runtime::watch_pool(bootstrap).await?;
-    // Keep both listeners alive during connection acquisition, a blocked
-    // review transaction and optional studio work, not just between ticks.
+    Ok(())
+}
+
+pub(super) async fn run(pool: &PgPool, seconds: u64, studio: bool) -> Result<()> {
+    // Keep Ctrl-C active through acquisition, a blocked transaction and studio work.
     tokio::select! {
         biased;
-        reason = rejected.recv() => {
-            let reason = reason.context("驻留连接检查中断")?;
-            bail!("驻留预检未通过，已停止回顾。请核对数据库后重新启动。{reason}");
-        }
         res = tokio::signal::ctrl_c() => Ok(res?),
-        res = watch(&pool, seconds, studio) => res,
+        res = watch(pool, seconds, studio) => res,
     }
 }
 

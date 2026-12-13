@@ -5,7 +5,7 @@ pub(crate) mod returning;
 mod studio;
 mod vault;
 mod watch;
-use anyhow::Result;
+use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use clap::Subcommand;
 use serde_json::to_value;
@@ -155,12 +155,43 @@ pub async fn run(action: Option<Action>, json: bool, version: Option<i64>) -> Re
         return Ok(());
     }
     let pool = crate::pool().await?;
-    // Watch pins the original target on the very connection that migrates it.
+    let action = action.unwrap_or(Action::Today);
+    if let Action::Watch { seconds, .. } = action {
+        watch::validate(seconds)?;
+    }
+    // A one-off studio request also crosses a network wait. Its response
+    // must not land in a replacement database with the same draft number.
+    if matches!(
+        action,
+        Action::Watch { .. }
+            | Action::Studio {
+                action: studio::Action::Prepare { .. } | studio::Action::Tick
+            }
+    ) {
+        let (pool, mut rejected) = yq_db::runtime::pinned_pool(pool).await?;
+        return tokio::select! {
+            biased;
+            reason = rejected.recv() => {
+                let reason = reason.context("数据库连接检查中断")?;
+                bail!("数据库预检未通过，已停止本次操作。请核对数据库后重新启动。{reason}");
+            }
+            res = dispatch(pool, action, json, version) => res,
+        };
+    }
     // A return is a read, even when migrations are pending or the role is SELECT-only.
-    if !matches!(action, Some(Action::Return { .. } | Action::Watch { .. })) {
+    if !matches!(action, Action::Return { .. }) {
         yq_db::run_migrations(&pool).await?;
     }
-    let value = match action.unwrap_or(Action::Today) {
+    dispatch(pool, action, json, version).await
+}
+
+async fn dispatch(
+    pool: sqlx::PgPool,
+    action: Action,
+    json: bool,
+    version: Option<i64>,
+) -> Result<()> {
+    let value = match action {
         Action::Vault { action } => vault::run(&pool, action).await?,
         Action::Studio { action } => studio::run(&pool, action).await?,
         Action::Moments {
@@ -240,7 +271,7 @@ pub async fn run(action: Option<Action>, json: bool, version: Option<i64>) -> Re
         }
         Action::Clear => serde_json::json!({"cleared":yq_companion::relay::clear(&pool).await?}),
         Action::Pulse => to_value(review::pulse(&pool, 32).await?)?,
-        Action::Watch { seconds, studio } => return watch::run(pool, seconds, studio).await,
+        Action::Watch { seconds, studio } => return watch::run(&pool, seconds, studio).await,
         Action::Inbox => {
             let cards = review::inbox(&pool).await?;
             if !json {

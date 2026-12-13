@@ -1,4 +1,4 @@
-//! A foreground watch can outlive its original PostgreSQL connection.
+//! A watch or an in-flight draft can outlive its PostgreSQL connection.
 //! Recheck *every new physical connection*, including those used after a
 //! successful pulse. A check on a different connection would not protect it.
 use super::{
@@ -22,10 +22,10 @@ async fn target(conn: &mut PgConnection) -> Result<Target, sqlx::Error> {
 }
 
 /// Migrate once at startup, then retire the bootstrap pool. The caller must
-/// stop the watch on a rejection; SQLx otherwise retries after_connect errors.
+/// stop on a rejection; SQLx otherwise retries after_connect errors.
 /// An unavailable database cannot be checked and never supplies a connection,
 /// but it is not positive evidence of a switch. Let transient failures retry.
-pub async fn watch_pool(bootstrap: PgPool) -> Result<(PgPool, mpsc::Receiver<String>), DbError> {
+pub async fn pinned_pool(bootstrap: PgPool) -> Result<(PgPool, mpsc::Receiver<String>), DbError> {
     let original = {
         let mut conn = bootstrap.acquire().await?;
         migrate_connection(&mut conn).await?;
@@ -45,7 +45,7 @@ pub async fn watch_pool(bootstrap: PgPool) -> Result<(PgPool, mpsc::Receiver<Str
                 let reason = if !history.compatible() {
                     history.to_string()
                 } else if let Some(next) = history.next {
-                    format!("pending_migration：目标尚待迁移 {next:03}，驻留期间不会自动升级")
+                    format!("pending_migration：目标尚待迁移 {next:03}，重连时不会自动升级")
                 } else if target(conn).await? != original {
                     "target_changed：数据库或模式已更换".into()
                 } else {
@@ -54,7 +54,7 @@ pub async fn watch_pool(bootstrap: PgPool) -> Result<(PgPool, mpsc::Receiver<Str
                 // Reject before the connection can enter the pool, even if
                 // the receiver is busy or already shutting down.
                 let _ = reject.try_send(reason);
-                Err(sqlx::Error::Protocol("驻留连接未通过迁移预检".into()))
+                Err(sqlx::Error::Protocol("新连接未通过迁移预检".into()))
             })
         })
         .connect_lazy_with((*options).clone());
