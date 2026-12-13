@@ -11,6 +11,16 @@ use yq_companion::review::{self, Feedback};
 pub enum Action {
     /// 当前可做的一步，跳过暂停、静音或依赖未满足的事项
     Today,
+    /// 为下一个受信客户端留下明确接力点；不复制聊天原文
+    Handoff {
+        id: i64,
+        #[arg(long, default_value_t = 48)]
+        hours: i32,
+    },
+    /// 读取最新进度，而不是交接时的过期内容
+    Pickup,
+    /// 撤销接力点
+    Clear,
     /// 核对事实、期限、承诺和步骤，仅在本地生成有新依据的跟进
     Pulse,
     /// 无模型、无远程出口的持续回顾进程（Ctrl-C 退出）
@@ -64,6 +74,21 @@ pub async fn run(action: Option<Action>, json: bool, version: Option<i64>) -> Re
     let pool = crate::pool().await?;
     yq_db::run_migrations(&pool).await?;
     let value = match action.unwrap_or(Action::Today) {
+        Action::Handoff { id, hours } => {
+            to_value(yq_companion::relay::handoff(&pool, id, hours, version).await?)?
+        }
+        Action::Pickup => {
+            let scene = yq_companion::relay::pickup(&pool).await?;
+            if !json {
+                println!(
+                    "{}",
+                    scene.map_or_else(|| "没有可用的接力点。".into(), |s| s.render())
+                );
+                return Ok(());
+            }
+            to_value(scene)?
+        }
+        Action::Clear => serde_json::json!({"cleared":yq_companion::relay::clear(&pool).await?}),
         Action::Pulse => to_value(review::pulse(&pool, 32).await?)?,
         Action::Watch { seconds } => {
             anyhow::ensure!(yq_companion::enabled(), "个人时间线已关闭");

@@ -4,6 +4,7 @@
 //! executes no jobs and gives the model no new write authority. The original
 //! utterance is dynamic *user data*, never a system prompt or a rewritten fact.
 
+mod journey;
 mod signals;
 
 use anyhow::{Context, Result};
@@ -102,6 +103,23 @@ pub fn eligible_welcome(text: &str) -> bool {
 pub async fn inspect(pool: &PgPool, owner: bool, input: &str) -> Option<String> {
     let input = input.trim();
     let (command, argument) = input.split_once(char::is_whitespace).unwrap_or((input, ""));
+    if matches!(command, "/接着" | "/pickup") {
+        if !owner || !enabled() {
+            return Some("这个入口未启用个人时间线。".into());
+        }
+        return Some(
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                yq_companion::relay::pickup(pool),
+            )
+            .await
+            {
+                Ok(Ok(Some(s))) => s.render(),
+                Ok(Ok(None)) => "没有可用的接力点。".into(),
+                _ => "暂时读不到接力点，请检查数据库和迁移。".into(),
+            },
+        );
+    }
     if matches!(command, "/跟进" | "/inbox") {
         if !owner || !enabled() {
             return Some("这个入口未启用个人时间线。".into());
@@ -233,7 +251,15 @@ impl Turn {
             turn.skip_archive = true;
             return turn;
         }
-        match recall(pool, text, true).await {
+        let scenes = journey::select(pool, text).await.unwrap_or_default();
+        let pickup;
+        let query = if let Some(scene) = scenes.first().filter(|s| s.marked_at.is_some()) {
+            pickup = format!("关于{}的约定和进展", scene.topic);
+            &pickup
+        } else {
+            text
+        };
+        match recall(pool, query, true).await {
             Ok(rows) => {
                 turn.skip_archive =
                     !rows.is_empty() || signals::wants_open(text) || history_question(text);
@@ -252,6 +278,7 @@ impl Turn {
                 tracing::warn!("时间线读取失败，跳过：{}", error_kind(&e));
             }
         }
+        journey::attach(&mut turn, scenes);
         turn
     }
 

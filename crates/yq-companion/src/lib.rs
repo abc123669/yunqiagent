@@ -2,6 +2,7 @@
 //! Writes are explicit owner actions. No tool dispatch or goal mutation here.
 
 pub mod paths;
+pub mod relay;
 pub mod review;
 
 use anyhow::{Result, ensure};

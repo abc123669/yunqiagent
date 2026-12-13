@@ -65,12 +65,25 @@ async fn request() -> Result<()> {
         sqlx::query("SELECT 1").execute(&pool).await?;
         emit(
             json!({"type":"info", "model":cfg.llm.model, "version":env!("CARGO_PKG_VERSION"),
-            "transport":"SSH", "capabilities":["chat", "stream", "cancel", "memories", "tools", "today"]}),
+            "transport":"SSH", "capabilities":["chat", "stream", "cancel", "memories", "tools", "today", "inbox", "pickup"]}),
         );
         return Ok(());
     }
     let pool = crate::pool().await?;
     let memories = Memories::new(pool.clone());
+    if matches!(req.kind.as_str(), "today" | "inbox" | "pickup") {
+        anyhow::ensure!(yq_companion::enabled(), "个人时间线已关闭");
+    }
+    if req.kind == "inbox" {
+        let cards = yq_companion::review::inbox(&pool).await?;
+        emit(json!({"type":"inbox","items":cards}));
+        return Ok(());
+    }
+    if req.kind == "pickup" {
+        let scene = yq_companion::relay::pickup(&pool).await?;
+        emit(json!({"type":"pickup","item":scene}));
+        return Ok(());
+    }
     if req.kind == "today" {
         let rows = yq_companion::paths::today(&pool).await?;
         emit(json!({"type":"today","items":rows}));
