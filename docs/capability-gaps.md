@@ -78,7 +78,7 @@ schema 是编译期字面量，进固定区；新增只能追加在末尾（固�
 | ~~没有 persona 的读写入口~~（2026-12-11 已补：`yq persona show/set/add/remove` 用 `toml_edit` 保格式改写、写前按 `Persona` 校验、临时文件 + rename 原子落盘，见 `crates/yq-cli/src/persona_cli.rs`） | `crates/yq-cli/src/main.rs`（`Command::Persona`） | ~~模型自己也改不了~~（2026-12-12 已补：`persona` 工具，`show/set/add/remove/preset/history`，写盘经 `PersonaStore` 校验并记审计）；剩「写盘后要重启才生效」——见下一行 |
 | persona 只在启动时读一次 | `crates/yq-cli/src/main.rs:714`、`:2061` | 会话中改了文件不生效，重启才生效 |
 | ~~角色卡与 persona 双轨~~（2026-12-12 已补：硬编码角色卡不再进入固定区，系统提示由 `Persona` 的两轨渲染函数生成，见 `crates/yq-core/src/persona/mod.rs`；`prompt::SYSTEM_PROMPT` 常量只剩测试在用） | `crates/yq-core/src/prompt/mod.rs`（遗留常量） | 换人格不必改代码，但仍要改 `persona.toml` 并重启（见上一行）；内置 `preset` 只有 default / hutao / calm_engineer 三档 |
-| ~~没有语气自适应~~（2026-12-13 部分补齐：用户最近几条都很短时，动态区尾部追加一行「压短回复」提示；判据是确定性的，见 `crates/yq-core/src/prompt/style.rs`、`crates/yq-cli/src/agent.rs`。固定区字节不变） | — | 剩「读空气的另一半」：**场合**这一维已补（2026-12-13，深夜 23:00–06:00 追加一行收敛提示，见 `crates/yq-core/src/prompt/scene.rs`）；情绪与关系远近仍不感知 |
+| ~~没有语气自适应~~（2026-12-13 部分补齐：用户最近几条都很短时，动态区尾部追加一行「压短回复」提示；判据是确定性的，见 `crates/yq-core/src/prompt/style.rs`、`crates/yq-cli/src/agent.rs`。固定区字节不变） | — | ~~「读空气」的另外三维~~（2026-12-13 已补：**场合**——深夜 23:00–06:00 追加一行收敛提示，见 `crates/yq-core/src/prompt/scene.rs`；**情绪**——最新一句出现强信号词或连续两个感叹号时先接住情绪，见 `crates/yq-core/src/prompt/mood.rs` 的 `frustration_hint`；**关系远近**——会话早期的敬语与熟络后的口语各给一行称呼/客套提示，见同文件的 `distance_hint`。三者都只进动态区尾部，固定区字节不变） |
 
 ## 五、日常入口渠道
 
@@ -108,7 +108,7 @@ schema 是编译期字面量，进固定区；新增只能追加在末尾（固�
 9. ~~**取页缓存**：同一链接短时间内复用上次结果，不重复发请求。~~ 已完成（2026-12-12，`FetchTool` 内 300 秒 TTL 缓存）。
 10. ~~**独立时间工具**：时区换算、加减时长、算时间差，跨夏令时不靠心算。~~ 已完成（2026-12-13，`time` 工具，追加在工具索引 11；`add` 按绝对时长语义并在结果里写明）。
 11. ~~**通知回到前台**：把 `~/.yunqiagent/notices/` 落盘的通知做成收件箱，REPL 启动播报未读、`yq notices` 可查。~~ 部分完成（2026-12-13，`crates/yq-cli/src/notices.rs`，已读偏移落盘、不重复念）。~~**桌面推送**：收件箱接系统通知中心，`--desktop` 弹一次、`--watch` 常驻轮询。~~ 已完成（2026-12-13，`crates/yq-cli/src/desktop_notify.rs`；Linux `notify-send`、macOS `osascript`，正文单行化并截断，2 秒超时杀子进程，`YQ_NOTIFY_BACKEND` 可强制指定或关掉；Windows 仍未做）。~~**TUI 内看到**：TUI 宿主轮询收件箱，新通知直接进对话。~~ 已完成（2026-12-13，`TuiEvent::Notice`，不碰文件系统、退出时随 worker 一起 abort）。
-12. ~~**语气自适应（句长 + 场合）**：用户连续几条都很短时压短回复；深夜时收敛主动性。~~ 部分完成（2026-12-13，`brevity_hint` 与 `scene_hint` 都只进动态区；情绪与关系远近仍不感知）。
+12. ~~**语气自适应（句长 + 场合 + 情绪 + 关系远近）**：用户连续几条都很短时压短回复；深夜时收敛主动性；语气急/烦躁时先接住情绪；关系阶段不同时调整称呼与客套。~~ 已完成（2026-12-13，`brevity_hint` / `scene_hint` / `frustration_hint` / `distance_hint` 都只进动态区，固定区字节不变；情绪与关系判据写死且保守，见 `crates/yq-core/src/prompt/mood.rs`）。
 13. ~~**向用户提问**：遇到歧义能停住问一句，而不是猜。~~ 已完成（2026-12-13，`ask` 工具追加在工具索引 12；暂停由 Agent 循环负责，`run` / REPL / serve 行为一致：问题即本轮答复，回答走下一条消息）。
 14. ~~**检索正则**：`search` 支持正则，复杂模式不必退到 `bash grep`。~~ 已完成（2026-12-13，`regex=true` 走 `RegexBuilder`，大小写不敏感、编译程序上限 1 MiB、非法模式如实报错；默认子串语义逐字不变）。
 15. ~~**远程入口的工具面**：QQ / 官方通道不再只有记忆与清单，把「几点了」「停下来问一句」也给到。~~ 已完成（2026-12-13，`REMOTE_CHAT_DEFS` / `REMOTE_CHAT_TOOLS` 一张表同时供固定区前缀与运行时 retain；前两个工具字节不变，新工具追加在索引 2、3）。

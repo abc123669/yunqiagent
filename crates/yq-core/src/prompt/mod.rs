@@ -17,12 +17,17 @@
 
 pub mod clock;
 pub mod context;
+pub mod mood;
 pub mod prefix;
 pub mod scene;
 pub mod style;
 
 pub use clock::{current_time_notice, time_notice};
 pub use context::{BuiltContext, ContextBuilder};
+pub use mood::{
+    FAMILIAR_DISTANCE_HINT, FORMAL_DISTANCE_HINT, FRUSTRATION_HINT, distance_hint,
+    frustration_hint, looks_frustrated,
+};
 pub use prefix::StaticPrefix;
 pub use scene::{LATE_NIGHT_HINT, current_scene_hint, scene_hint};
 pub use style::brevity_hint;
