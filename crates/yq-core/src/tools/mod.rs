@@ -16,6 +16,7 @@ pub mod edit;
 pub mod fetch;
 pub mod memory;
 pub mod read;
+pub mod remind;
 pub mod search;
 pub mod shell_guard;
 pub mod time;
@@ -270,6 +271,24 @@ impl ToolRegistry {
         boundary: Option<WorkspaceBoundary>,
         fetcher: Option<fetch::FetchFn>,
     ) -> Self {
+        Self::with_memory_todo_master_boundary_fetcher_and_reminder(
+            memories, master, delegator, boundary, fetcher, None,
+        )
+    }
+
+    /// 与 [`Self::with_memory_todo_master_boundary_and_fetcher`] 同序，另注入
+    /// 提醒后端（`None` = 未接线，`remind` 保持诚实失败）。
+    ///
+    /// `remind` 追加在**末尾**（索引 13），前十三（0..=12）个工具的定义字节
+    /// 完全不变 —— 加它只让固定区变长一次，属重启边界，会话内稳定。
+    pub fn with_memory_todo_master_boundary_fetcher_and_reminder(
+        memories: yq_memory::Memories,
+        master: Option<yq_master::MasterStore>,
+        delegator: Option<delegate::DelegateFn>,
+        boundary: Option<WorkspaceBoundary>,
+        fetcher: Option<fetch::FetchFn>,
+        reminder: Option<remind::RemindFn>,
+    ) -> Self {
         let search_boundary = boundary.clone();
         let mut reg = Self::new_default_with_delegator(delegator, boundary);
         reg.tools.push(Box::new(memory::MemoryTool::new(memories)));
@@ -284,6 +303,7 @@ impl ToolRegistry {
             .push(Box::new(search::SearchTool::with_boundary(search_boundary)));
         reg.tools.push(Box::new(time::TimeTool::new()));
         reg.tools.push(Box::new(ask::AskTool::new()));
+        reg.tools.push(Box::new(remind::RemindTool::new(reminder)));
         reg
     }
 
@@ -473,6 +493,16 @@ impl ToolRegistry {
         out.push_str(ask::ASK_INPUT_SCHEMA);
         out.push('\n');
 
+        // Index 13 is the reminder tool. 与 fetch 同口径：固定区恒用未接线文案，
+        // 接线与否是重启边界，渲染路径不依赖运行时状态。
+        out.push_str("[tool 13] name=remind\n");
+        out.push_str("description=");
+        out.push_str(remind::REMIND_PLACEHOLDER_DESCRIPTION);
+        out.push('\n');
+        out.push_str("input_schema=");
+        out.push_str(remind::REMIND_INPUT_SCHEMA);
+        out.push('\n');
+
         out
     }
 }
@@ -518,7 +548,9 @@ mod registry_tests {
         assert!(rendered.contains("[tool 11] name=time\n"), "{rendered}");
         // 索引 12 = ask：暂停语义由 Agent 循环负责，定义只能追加
         assert!(rendered.contains("[tool 12] name=ask\n"), "{rendered}");
-        assert!(!rendered.contains("[tool 13]"), "{rendered}");
+        // 索引 13 = remind：提醒工具也只能追加在末尾，前十三个工具字节不变
+        assert!(rendered.contains("[tool 13] name=remind\n"), "{rendered}");
+        assert!(!rendered.contains("[tool 14]"), "{rendered}");
         let persona_at = rendered.find("[tool 8] name=persona").expect("persona");
         let fetch_at = rendered.find("[tool 9] name=fetch").expect("fetch");
         assert!(persona_at < fetch_at);

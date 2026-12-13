@@ -526,8 +526,12 @@ impl Agent {
             .or(pool.as_ref())
             .map(|pool| yq_master::MasterStore::new(pool.clone()));
 
-        let tools = ToolRegistry::with_memory_todo_master_boundary_and_fetcher(
-            memories, master, delegator, boundary, fetcher,
+        // 提醒后端：与 `fetch` 同一种接法 —— 有库才有得设，没库就诚实失败。
+        // 回调持池的克隆，`remind` 设下的提醒落 `life_reminders` 表，与
+        // `yq life remind add` 命令写的是同一张表、同一套校验。
+        let reminder = pool.as_ref().map(|pool| crate::remind_fn_for(pool.clone()));
+        let tools = ToolRegistry::with_memory_todo_master_boundary_fetcher_and_reminder(
+            memories, master, delegator, boundary, fetcher, reminder,
         );
         // 工具注册后固定，原生协议的 tools 数组构建一次即可
         let native_tools = build_tools_array(&tools.definitions());
