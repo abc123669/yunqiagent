@@ -111,11 +111,13 @@ pub fn spawn_resident_loop(
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             ticker.tick().await;
-            let sink: yq_life::NotifySinkResult = {
+            // 带会话键的出口：`group:…` 回那个群、`private:…` 回那个私聊、
+            // `qqc2c:…` 回那个官方私聊；键缺失或解析不出时退回既有缺省目标。
+            let sink: yq_life::reminders::ReminderSink = {
                 let notifier = notifier.clone();
-                std::sync::Arc::new(move |text: String| {
+                std::sync::Arc::new(move |text: String, session_key: Option<String>| {
                     let notifier = notifier.clone();
-                    Box::pin(async move { notifier.deliver(text).await })
+                    Box::pin(async move { notifier.deliver_to(text, session_key.as_deref()).await })
                 })
             };
             match yq_life::reminders::flush_due_reminders(

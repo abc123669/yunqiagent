@@ -573,6 +573,8 @@ pub struct LifeLoop {
     submit: Option<SubmitFn>,
     queue_probe: Option<QueueProbe>,
     notify_sink: Option<NotifySinkResult>,
+    /// 提醒专用出口（带会话键）。没设时退回 `notify_sink`（忽略会话键的旧行为）。
+    reminder_sink: Option<reminders::ReminderSink>,
     foreground_busy: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
@@ -585,6 +587,7 @@ impl LifeLoop {
             submit: None,
             queue_probe: None,
             notify_sink: None,
+            reminder_sink: None,
             foreground_busy: None,
         }
     }
@@ -642,6 +645,26 @@ impl LifeLoop {
         self.notify_sink = sink;
     }
 
+    /// 提醒出口：`text → (正文, 会话键)`。
+    ///
+    /// 与分享出口分开，是因为提醒要多带一个「当初设在哪个会话」的参数：
+    /// 同一个通道既能回 A 群，也能回 B 私聊。不设时退回分享出口，
+    /// 行为与从前一致（只是丢掉会话信息）。
+    pub fn with_reminder_sink_result(
+        mut self,
+        f: impl Fn(String, Option<String>) -> BoxFuture<'static, Result<(), String>>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.reminder_sink = Some(Arc::new(f));
+        self
+    }
+
+    pub fn set_reminder_sink_result(&mut self, sink: Option<reminders::ReminderSink>) {
+        self.reminder_sink = sink;
+    }
+
     pub fn set_notify_sink(&mut self, sink: Option<NotifySink>) {
         self.notify_sink = sink.map(|f| {
             Arc::new(move |text| {
@@ -675,6 +698,7 @@ impl LifeLoop {
             submit: self.submit.clone(),
             queue_probe: self.queue_probe.clone(),
             notify_sink: self.notify_sink.clone(),
+            reminder_sink: self.reminder_sink.clone(),
             foreground_busy: self.foreground_busy.clone(),
         };
         Some(tokio::spawn(async move {
@@ -682,6 +706,23 @@ impl LifeLoop {
             // 语义即 MissedTickBehavior::Delay：一轮做完才开始等下一段，
             // 积压/慢轮不连发（对照 worker 教训）。
             let base = std::time::Duration::from_millis(inner.cfg.interval_minutes * 60_000);
+            // 提醒出口：优先用带会话键的那个；没设时退回分享出口（忽略会话键，
+            // 行为与从前一致 —— 只是回推不到「原来那个会话」）。
+            let reminder_sink: Option<reminders::ReminderSink> =
+                match (inner.reminder_sink.as_ref(), inner.notify_sink.as_ref()) {
+                    (Some(sink), _) => Some(std::sync::Arc::clone(sink)),
+                    (None, Some(share)) => {
+                        let share = std::sync::Arc::clone(share);
+                        Some(std::sync::Arc::new(
+                            move |text: String, _session_key: Option<String>| {
+                                let share = std::sync::Arc::clone(&share);
+                                Box::pin(async move { share(text).await })
+                                    as BoxFuture<'static, Result<(), String>>
+                            },
+                        ) as reminders::ReminderSink)
+                    }
+                    (None, None) => None,
+                };
             let mut seq: u32 = 0;
             let mut poll = tokio::time::interval(std::time::Duration::from_secs(5));
             poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -700,7 +741,7 @@ impl LifeLoop {
                             let notices_dir = reminders::default_notices_dir();
                             if let Err(error) = reminders::flush_due_reminders(
                                 inner.store.pool(),
-                                inner.notify_sink.as_ref(),
+                                reminder_sink.as_ref(),
                                 &notices_dir,
                                 Utc::now(),
                             ).await {
@@ -839,6 +880,8 @@ struct LifeLoopInner {
     submit: Option<SubmitFn>,
     queue_probe: Option<QueueProbe>,
     notify_sink: Option<NotifySinkResult>,
+    /// 提醒专用出口（带会话键）；`None` 时退回 `notify_sink`。
+    reminder_sink: Option<reminders::ReminderSink>,
     foreground_busy: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
@@ -2094,8 +2137,8 @@ mod tests {
 
         // 外部出口计数：每投一次算一次，用来抓「同一条投了两遍」
         let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let make_sink = |counter: Arc<std::sync::atomic::AtomicUsize>| -> NotifySinkResult {
-            Arc::new(move |_text: String| {
+        let make_sink = |counter: Arc<std::sync::atomic::AtomicUsize>| -> reminders::ReminderSink {
+            Arc::new(move |_text: String, _session_key: Option<String>| {
                 counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 Box::pin(async { Ok(()) })
             })
@@ -2131,6 +2174,63 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir_a);
         let _ = std::fs::remove_dir_all(&dir_b);
+        pool.close().await;
+    }
+
+    /// 到点提醒要回到**当初设它的那个会话**：`session_key` 必须一路传给出站口。
+    ///
+    /// 真实现场：QQ 群里说「明天九点提醒我」，serve 常驻循环到点把提醒推回
+    /// 配置里的缺省群 —— 用户在另一个群里设的提醒，响在了别人那儿。库里
+    /// 早就存了 `session_key`（迁移 026），但投递时没往下传。
+    #[tokio::test]
+    #[ignore = "requires YQ_TEST_DATABASE_URL pointing at a disposable PostgreSQL database"]
+    async fn reminder_delivery_carries_the_session_key_against_real_db() {
+        let _db_test_guard = serialize_real_db_test().await;
+        let url = std::env::var("YQ_TEST_DATABASE_URL").expect("set YQ_TEST_DATABASE_URL");
+        let pool = yq_db::connect(&url).await.expect("connect");
+        yq_db::run_migrations(&pool).await.expect("migrations");
+
+        let now = chrono::Utc::now();
+        let reminder = reminders::create_reminder(
+            &pool,
+            Some("group:931409187"),
+            "qq",
+            "在哪儿设的就回哪儿",
+            now - chrono::Duration::minutes(1),
+        )
+        .await
+        .expect("insert reminder");
+
+        let seen: Arc<std::sync::Mutex<Vec<Option<String>>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink_seen = Arc::clone(&seen);
+        let sink: reminders::ReminderSink =
+            Arc::new(move |_text: String, session_key: Option<String>| {
+                sink_seen.lock().unwrap().push(session_key);
+                Box::pin(async { Ok(()) })
+            });
+
+        let dir = std::env::temp_dir().join(format!("yq-remind-route-{}", Uuid::new_v4()));
+        let delivered = reminders::flush_due_reminders(&pool, Some(&sink), &dir, now)
+            .await
+            .expect("flush");
+        assert_eq!(delivered, 1, "这条提醒应当投递出去");
+
+        let keys = seen.lock().unwrap().clone();
+        assert_eq!(
+            keys,
+            vec![Some("group:931409187".to_string())],
+            "出站口必须拿到「设在哪个会话」"
+        );
+
+        let status: String = sqlx::query_scalar("SELECT status FROM life_reminders WHERE id = $1")
+            .bind(reminder.id)
+            .fetch_one(&pool)
+            .await
+            .expect("read status");
+        assert_eq!(status, "delivered");
+
+        let _ = std::fs::remove_dir_all(&dir);
         pool.close().await;
     }
 

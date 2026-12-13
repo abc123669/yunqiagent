@@ -13,7 +13,16 @@ use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::NotifySinkResult;
+use crate::BoxFuture;
+
+/// 提醒专用出口：`(正文, 当初设这条提醒的会话键)`。
+///
+/// 与分享用的 [`NotifySinkResult`] 分成两个类型，是因为它会多带一个参数：
+/// 提醒到点该回哪个群 / 哪个私聊，只有「设它的那一刻」知道（`session_key` 列）。
+/// `None` = 终端入口设的、或旧数据 —— 由接线方决定落到哪儿（终端就是本地收件箱）。
+pub type ReminderSink = std::sync::Arc<
+    dyn Fn(String, Option<String>) -> BoxFuture<'static, Result<(), String>> + Send + Sync,
+>;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
 pub struct Reminder {
@@ -264,7 +273,7 @@ pub async fn requeue_stale_claims(
 /// 返回**本次真正送达**的条数（被别的入口抢走的不计）。
 pub async fn flush_due_reminders(
     pool: &PgPool,
-    sink: Option<&NotifySinkResult>,
+    sink: Option<&ReminderSink>,
     notices_dir: &Path,
     now: DateTime<Utc>,
 ) -> Result<usize, sqlx::Error> {
@@ -303,7 +312,8 @@ pub async fn flush_due_reminders(
         let mut ok = true;
         if want_qq {
             if let Some(s) = sink {
-                if let Err(err) = s(text.clone()).await {
+                // 带上这条提醒自己的会话键：同一个出口既能回到 A 群，也能回到 B 私聊。
+                if let Err(err) = s(text.clone(), reminder.session_key.clone()).await {
                     tracing::warn!("定时提醒 {} 外部推送失败，降级本地落盘: {err}", reminder.id);
                     if let Err(io_err) = write_local_notice(notices_dir, &reminder) {
                         tracing::warn!("定时提醒 {} 本地落盘也失败: {io_err}", reminder.id);

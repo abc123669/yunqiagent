@@ -83,7 +83,7 @@ jobs:
           for db in yq_upgrade_011 yq_provider_failover yq_hub_terminal yq_master_steer yq_hub_capacity \
                     yq_hub_store yq_hub_boot yq_hub_routing yq_hub_wait_cli \
                     yq_life_share_claim yq_life_notify_retry yq_life_reminders \
-                    yq_life_reminder_claim yq_life_reminder_stale; do
+                    yq_life_reminder_claim yq_life_reminder_stale yq_life_reminder_route; do
             psql -h 127.0.0.1 -U postgres -d postgres -c "CREATE DATABASE $db;"
           done
 
@@ -177,6 +177,13 @@ jobs:
         env:
           YQ_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/yq_life_reminder_stale
         run: cargo test --locked -p yq-life --lib -- --ignored --exact tests::stale_claim_is_requeued_and_delivered_against_real_db --nocapture --test-threads=1
+
+      # 提醒要回到「当初设它的那个会话」：session_key 必须一路传给出站口，
+      # 否则群里设的提醒会响在配置的缺省群里
+      - name: reminder_delivery_carries_the_session_key_against_real_db（按会话回推）
+        env:
+          YQ_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/yq_life_reminder_route
+        run: cargo test --locked -p yq-life --lib -- --ignored --exact tests::reminder_delivery_carries_the_session_key_against_real_db --nocapture --test-threads=1
 
       # 路由决策读的是 hub_executors / hub_executions / hub_tasks 的真库快照
       - name: decide_executor_reads_real_store_snapshots（路由读真库快照）

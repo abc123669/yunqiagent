@@ -576,6 +576,15 @@ impl Agent {
         self.native_tools = build_tools_array(&self.tools.definitions());
     }
 
+    /// 告诉 `remind`「这个 Agent 属于哪个会话」。
+    ///
+    /// 远程入口（QQ 群 / 私聊 / 官方通道）的 Agent 是按会话键分开建的，
+    /// 到点提醒要回到**当初设它的那个会话**，而不是跟着「最近活跃」走。
+    /// 终端入口不叫它，提醒就照旧落本机收件箱。
+    pub fn set_reminder_session_key(&mut self, key: &str) {
+        self.tools.set_reminder_session_key(key);
+    }
+
     /// 为本轮任务启用持久化检查点。
     ///
     /// 启用后，每次工具调用完成都会 fsync 一条检查点；进程崩溃后可从最后一条

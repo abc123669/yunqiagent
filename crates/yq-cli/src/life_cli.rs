@@ -652,36 +652,121 @@ where
     Ok(())
 }
 
+/// 会话键解析出的投递目标。
+///
+/// 只有能确定落到「谁」的键才返回 `Some`：`group:123` / `private:9`（OneBot），
+/// `qqc2c:OPENID`（官方私聊）。别的键（旧数据、官方群 `qqgroup:…`、别的通道）
+/// 一律 `None`，由调用方退回既有缺省目标 —— 宁可回错到默认群，也不要抛错不发。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionTarget {
+    Group(i64),
+    Private(i64),
+    C2c(String),
+}
+
+/// 把会话键解析成具体目标。纯函数，便于单测。
+pub fn parse_session_target(key: &str) -> Option<SessionTarget> {
+    let (kind, rest) = key.trim().split_once(':')?;
+    let rest = rest.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    match kind {
+        "group" => rest
+            .parse::<i64>()
+            .ok()
+            .filter(|id| *id > 0)
+            .map(SessionTarget::Group),
+        "private" => rest
+            .parse::<i64>()
+            .ok()
+            .filter(|id| *id > 0)
+            .map(SessionTarget::Private),
+        "qqc2c" => Some(SessionTarget::C2c(rest.to_string())),
+        _ => None,
+    }
+}
+
 impl LifeNotifier {
     /// 把一条文本发到当前会话通道。返回明确发送结果，供 LifeLoop 进行有限
     /// 重试与 sent/deferred 状态推进；没有可用目标时如实返回错误。
     pub async fn deliver(&self, text: String) -> Result<(), String> {
+        self.deliver_to(text, None).await
+    }
+
+    /// 按会话键投递：**回到当初设下这条提醒的那个会话**。
+    ///
+    /// `session_key = None` 或键解析不出具体目标时，逐字退回 [`Self::deliver`]
+    /// 的既有行为（OneBot 走配置群、官方走最近一次私聊），所以旧数据不会因为
+    /// 没有键就发不出去。
+    pub async fn deliver_to(&self, text: String, session_key: Option<&str>) -> Result<(), String> {
+        let target = session_key.and_then(parse_session_target);
         match self {
             Self::Onebot(actions) => {
-                let Some(gid) = crate::events_group_cache() else {
-                    // 没有目标群时至少落到本地收件箱：终端用户不该因为没配群就
-                    // 永远看不到它想说的话。
-                    tracing::debug!("心迹分享未投递（未配置 YQ_HEARTBEAT_GROUP），改投本地收件箱");
-                    return spill_to_local_inbox(&text);
-                };
                 let parts = yq_qq::format_reply(&text);
-                send_parts(&parts, |part| {
-                    let action = yq_onebot::Action::send_group_msg(gid, part.to_string());
-                    async move {
-                        actions
-                            .try_send(action)
-                            .map_err(|e| format!("OneBot 出站队列不可用: {e}"))
+                let actions = actions.clone();
+                match target {
+                    Some(SessionTarget::Group(gid)) => {
+                        send_parts(&parts, |part| {
+                            let actions = actions.clone();
+                            let action = yq_onebot::Action::send_group_msg(gid, part.to_string());
+                            async move {
+                                actions
+                                    .try_send(action)
+                                    .map_err(|e| format!("OneBot 出站队列不可用: {e}"))
+                            }
+                        })
+                        .await
                     }
-                })
-                .await
+                    Some(SessionTarget::Private(user_id)) => {
+                        send_parts(&parts, |part| {
+                            let actions = actions.clone();
+                            let action =
+                                yq_onebot::Action::send_private_msg(user_id, part.to_string());
+                            async move {
+                                actions
+                                    .try_send(action)
+                                    .map_err(|e| format!("OneBot 出站队列不可用: {e}"))
+                            }
+                        })
+                        .await
+                    }
+                    _ => {
+                        let Some(gid) = crate::events_group_cache() else {
+                            // 没有目标群时至少落到本地收件箱：终端用户不该因为没配群就
+                            // 永远看不到它想说的话。
+                            tracing::debug!(
+                                "心迹分享未投递（未配置 YQ_HEARTBEAT_GROUP），改投本地收件箱"
+                            );
+                            return spill_to_local_inbox(&text);
+                        };
+                        send_parts(&parts, |part| {
+                            let actions = actions.clone();
+                            let action = yq_onebot::Action::send_group_msg(gid, part.to_string());
+                            async move {
+                                actions
+                                    .try_send(action)
+                                    .map_err(|e| format!("OneBot 出站队列不可用: {e}"))
+                            }
+                        })
+                        .await
+                    }
+                }
             }
             Self::Official { api, user_openid } => {
+                // 只有「官方私聊」的会话键能精确回推；官方群沿用既有缺省私聊目标。
+                let openid = match target {
+                    Some(SessionTarget::C2c(openid)) => openid,
+                    _ => user_openid.clone(),
+                };
                 let plain = yq_qq::markdown_to_plain(&yq_qq::sanitize_or_replace(&text));
                 let parts = yq_qq::format_reply_with_limit(&plain, yq_qq::QQ_OFFICIAL_MAX_CHARS);
                 send_parts(&parts, |part| {
                     let body = yq_qqofficial::api::SendMessageBody::text(part);
+                    let api = api.clone();
+                    let openid = openid.clone();
                     async move {
-                        api.send_c2c_message(user_openid, &body)
+                        api.send_c2c_message(&openid, &body)
                             .await
                             .map(|_| ())
                             .map_err(|e| format!("官方机器人投递失败: {e}"))
@@ -827,9 +912,18 @@ fn build_serve_loop(
     }
 
     if let Some(n) = notifier {
-        life = life.with_notify_sink_result(move |text| {
+        // 分享出口（回最近活跃会话）与提醒出口（回当初设提醒的那个会话）分开接线：
+        // 提醒多带一个会话键，分享没有。
+        life = life.with_notify_sink_result({
+            let share = n.clone();
+            move |text| {
+                let share = share.clone();
+                Box::pin(async move { share.deliver(text).await })
+            }
+        });
+        life = life.with_reminder_sink_result(move |text, session_key| {
             let n = n.clone();
-            Box::pin(async move { n.deliver(text).await })
+            Box::pin(async move { n.deliver_to(text, session_key.as_deref()).await })
         });
     }
     Arc::new(life)
@@ -1290,6 +1384,50 @@ shares = 2
         assert!(!cfg.life_enabled());
         let pool = lazy_pool();
         assert!(wire_life_on_serve(&cfg, &pool, None).is_none());
+    }
+
+    #[test]
+    fn session_target_parses_only_routable_keys() {
+        assert_eq!(
+            parse_session_target("group:931409187"),
+            Some(SessionTarget::Group(931409187))
+        );
+        assert_eq!(
+            parse_session_target("private:10001"),
+            Some(SessionTarget::Private(10001))
+        );
+        // 官方私聊的 openid 不是数字，按字符串原样带过去。
+        assert_eq!(
+            parse_session_target("qqc2c:U9_AB"),
+            Some(SessionTarget::C2c("U9_AB".to_string()))
+        );
+        // 官方群的 openid 目前没有出站动作可用：退回缺省目标，而不是发错地方。
+        assert_eq!(parse_session_target("qqgroup:F7E0840E"), None);
+        for junk in ["", ":", "group:", "private:0", "group:abc", "nonsense"] {
+            assert_eq!(parse_session_target(junk), None, "不该解析出目标: {junk}");
+        }
+    }
+
+    #[tokio::test]
+    async fn onebot_reminder_goes_back_to_the_session_it_was_set_in() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let notifier = LifeNotifier::Onebot(tx);
+
+        notifier
+            .deliver_to("交报告".to_string(), Some("group:931409187"))
+            .await
+            .expect("入队应成功");
+        let action = rx.recv().await.expect("应当入队一条动作");
+        assert_eq!(action.action, "send_group_msg");
+        assert_eq!(action.params["group_id"], 931409187);
+
+        notifier
+            .deliver_to("交报告".to_string(), Some("private:10001"))
+            .await
+            .expect("入队应成功");
+        let action = rx.recv().await.expect("应当入队一条动作");
+        assert_eq!(action.action, "send_private_msg");
+        assert_eq!(action.params["user_id"], 10001);
     }
 
     #[tokio::test]

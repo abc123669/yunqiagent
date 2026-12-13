@@ -80,6 +80,12 @@ pub enum RemindOp {
         content: String,
         when: String,
         channel: String,
+        /// 设下这条提醒的会话键（`group:123` / `private:9` / `qqc2c:OPENID`）。
+        ///
+        /// `None` = 终端入口（本机收件箱）或尚未接线；远程入口由
+        /// [`RemindTool::with_remote_flag_and_session`] 填，到点才能回到**当初设它
+        /// 的那个会话**，而不是跟着「最近活跃」走。
+        session_key: Option<String>,
     },
     /// 列出现有提醒。
     List { all: bool, limit: i64 },
@@ -95,6 +101,12 @@ pub type RemindFn =
 /// remind 工具。`scheduler == None` 时诚实失败。
 pub struct RemindTool {
     scheduler: Option<RemindFn>,
+    /// 当前会话键（由入口在取用 Agent 时拨上）。
+    ///
+    /// 提醒只记在库里一行，到点该推回哪个群 / 哪个私聊，只有「设它的那一刻」
+    /// 知道。此前这一列永远是 `NULL`，回推只能跟着「最近活跃会话」走 ——
+    /// 你在 A 群设的提醒，可能响在 B 群。
+    session_key: Arc<std::sync::Mutex<Option<String>>>,
     /// 是否运行在远程通道（QQ / 官方私聊）里。
     ///
     /// 同一份工具定义在两处入口复用，但「缺省投到哪里」必须不同：
@@ -110,6 +122,7 @@ impl RemindTool {
         Self {
             scheduler,
             remote_channel: Arc::new(AtomicBool::new(false)),
+            session_key: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -118,7 +131,32 @@ impl RemindTool {
         Self {
             scheduler,
             remote_channel,
+            session_key: Arc::new(std::sync::Mutex::new(None)),
         }
+    }
+
+    /// 用调用方持有的开关构造：远程渠道 + **会话键**。
+    ///
+    /// 会话键是「到点回哪儿」的唯一依据，交给注册表持句柄，入口取用 Agent 时拨上。
+    pub fn with_remote_flag_and_session(
+        scheduler: Option<RemindFn>,
+        remote_channel: Arc<AtomicBool>,
+        session_key: Arc<std::sync::Mutex<Option<String>>>,
+    ) -> Self {
+        Self {
+            scheduler,
+            remote_channel,
+            session_key,
+        }
+    }
+
+    /// 当前会话键（未设置时为 `None`）。
+    fn current_session_key(&self) -> Option<String> {
+        self.session_key
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+            .filter(|key| !key.trim().is_empty())
     }
 
     /// 当前入口的缺省投递渠道。
@@ -150,7 +188,11 @@ impl Tool for RemindTool {
     }
 
     async fn execute(&self, args: Value) -> Result<String, ToolError> {
-        let op = parse_op_with_default(&args, self.default_channel())?;
+        let mut op = parse_op_with_default(&args, self.default_channel())?;
+        // 只给 add 补会话键：list / cancel 不需要知道「在哪个会话」。
+        if let RemindOp::Add { session_key, .. } = &mut op {
+            *session_key = self.current_session_key();
+        }
         let Some(scheduler) = &self.scheduler else {
             return Err(ToolError::Other(
                 "提醒后端未接线（这条路径没有数据库连接），这次提醒**没有**记下来；\
@@ -217,6 +259,8 @@ pub fn parse_op_with_default(args: &Value, default_channel: &str) -> Result<Remi
                 content: content.to_string(),
                 when: when.to_string(),
                 channel,
+                // 纯解析层不认识会话：由 [`RemindTool::execute`] 补上。
+                session_key: None,
             })
         }
         "list" => {
@@ -276,6 +320,7 @@ mod tests {
                 content: "给妈妈打电话".into(),
                 when: "+2h".into(),
                 channel: "local".into(),
+                session_key: None,
             }
         );
     }
@@ -294,6 +339,7 @@ mod tests {
                 content: "吃饭".into(),
                 when: "+1h".into(),
                 channel: "qq".into(),
+                session_key: None,
             }
         );
         // 模型显式指定时以它为准（有人就是想把提醒留在这台机器上）。
@@ -308,6 +354,7 @@ mod tests {
                 content: "吃饭".into(),
                 when: "+1h".into(),
                 channel: "local".into(),
+                session_key: None,
             }
         );
     }
@@ -417,6 +464,7 @@ mod tests {
                 content: "交报告".into(),
                 when: "+30m".into(),
                 channel: "both".into(),
+                session_key: None,
             }]
         );
     }
@@ -444,6 +492,42 @@ mod tests {
             .await
             .expect_err("后端失败要冒泡");
         assert!(err.to_string().contains("无法解析提醒时间"));
+    }
+
+    #[tokio::test]
+    async fn add_carries_the_session_key_so_it_can_ring_back_where_it_was_set() {
+        let (scheduler, seen) = recording_scheduler();
+        let flag = Arc::new(AtomicBool::new(true));
+        let key = Arc::new(Mutex::new(None));
+        let tool =
+            RemindTool::with_remote_flag_and_session(Some(scheduler), flag, Arc::clone(&key));
+
+        // 还没拨上会话键（例如旧接线）：如实为 None，行为与从前一致。
+        tool.execute(json!({"action": "add", "content": "交报告", "when": "+30m"}))
+            .await
+            .expect("应成功");
+        match &seen.lock().unwrap()[0] {
+            RemindOp::Add { session_key, .. } => assert!(session_key.is_none()),
+            other => panic!("应当是 add：{other:?}"),
+        }
+
+        // 入口取用 Agent 时拨上会话键：设下的提醒记住「在哪儿设的」。
+        *key.lock().unwrap() = Some("group:931409187".to_string());
+        tool.execute(json!({"action": "add", "content": "交报告", "when": "+30m"}))
+            .await
+            .expect("应成功");
+        match &seen.lock().unwrap()[1] {
+            RemindOp::Add { session_key, .. } => {
+                assert_eq!(session_key.as_deref(), Some("group:931409187"))
+            }
+            other => panic!("应当是 add：{other:?}"),
+        }
+
+        // list / cancel 不需要会话键（它们不写库、不投递）。
+        tool.execute(json!({"action": "list"}))
+            .await
+            .expect("应成功");
+        assert!(matches!(seen.lock().unwrap()[2], RemindOp::List { .. }));
     }
 
     #[test]
