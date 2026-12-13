@@ -58,6 +58,8 @@ CI 全绿，并且和仍在认领中的路径没有冲突，就可以合。云�
 
 ## 当前占用
 
+- 2026-12-13 08:55 起的 Lane A 占用（`patrol/desktop-notify`）：主动性「即时推送」——把通知收件箱接到系统通知中心：`yq notices --desktop` 弹一次，`--watch <秒>` 常驻轮询、新通知一到就弹；Linux 走 `notify-send`、macOS 走 `osascript`，不经过 shell、2 秒超时即收场、没有可用后端时如实说不支持（Windows 未做）。只碰 `crates/yq-cli/src/desktop_notify.rs`、`crates/yq-cli/src/main.rs`、本文件与 `docs/capability-gaps.md`。随本 PR 合入后释放。
+
 - 2026-12-13 06:55 起的 Lane A 占用（`patrol/remote-chat-tools`）：工具面「远程聊天的受信工具面」——QQ / 官方通道从 `memory` / `todo` 扩到 `memory` / `todo` / `time` / `ask`，固定区前缀与运行时 retain 改为同一张表（`REMOTE_CHAT_DEFS` / `REMOTE_CHAT_TOOLS`），前两个工具字节不变。只碰 `crates/yq-core/src/tools/mod.rs`、`crates/yq-cli/src/agent.rs`、本文件与 `docs/capability-gaps.md`。已随 [#138](https://github.com/abc123669/yunqiagent/pull/138) 合入 `main`（`3d71fa5`），占用已释放。
 - 2026-12-13 07:20 起的 Lane A 占用（`patrol/scene-hint`）：人格与语气「读空气」的场合这一半——用户本地时间落在深夜 `[23:00, 06:00)` 时，在动态区尾部追加一行收敛提示（`scene_hint` / `current_scene_hint`），不判情绪、不猜用户在做什么。只碰 `crates/yq-core/src/prompt/scene.rs`、`crates/yq-core/src/prompt/mod.rs`、`crates/yq-core/src/lib.rs`、`crates/yq-cli/src/agent.rs`、本文件与 `docs/capability-gaps.md`。随本 PR 合入后释放。
 

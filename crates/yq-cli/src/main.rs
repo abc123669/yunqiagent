@@ -27,6 +27,7 @@ mod checkpoint;
 mod config;
 mod delivery;
 mod desktop;
+mod desktop_notify;
 mod gate;
 mod life_cli;
 mod notices;
@@ -252,6 +253,12 @@ enum Command {
         /// 最多显示多少条
         #[arg(long, default_value_t = 20)]
         limit: usize,
+        /// 同时发一条系统桌面通知（Linux 走 notify-send，macOS 走 osascript）
+        #[arg(long)]
+        desktop: bool,
+        /// 常驻盯着通知目录：每隔这么多秒检查一次新通知并弹桌面通知（Ctrl-C 退出）
+        #[arg(long, value_name = "SECONDS")]
+        watch: Option<u64>,
     },
 
     /// Usage Center（用量中心）：今日/本月/按 agent/按模型用量与 Codex 配额
@@ -541,7 +548,11 @@ async fn main() -> Result<()> {
         Command::Mem { action } => cmd_mem(action).await,
         Command::Hub { action } => cmd_hub(action).await,
         Command::Life { action } => life_cli::cmd_life(action).await,
-        Command::Notices { limit } => cmd_notices(limit),
+        Command::Notices {
+            limit,
+            desktop,
+            watch,
+        } => cmd_notices(limit, desktop, watch).await,
         Command::Usage { action } => usage_cli::cmd_usage(action).await,
         Command::Persona { action } => persona_cli::cmd_persona(action),
         Command::Config { init } => cmd_config(init),
@@ -557,8 +568,38 @@ async fn main() -> Result<()> {
 /// `notices`：把 Life 循环与定时提醒落盘的通知拿到前台。
 ///
 /// QQ 服务与桌面桥各自有推送通道，CLI 用户只有这里能看到「它想说的话」。
-fn cmd_notices(limit: usize) -> Result<()> {
+/// 带 `--desktop` 时同一批通知再弹一次系统通知；带 `--watch` 时变成常驻轮询，
+/// 新通知一到就弹出来 —— 不用再等人主动来问。
+async fn cmd_notices(limit: usize, desktop: bool, watch: Option<u64>) -> Result<()> {
     let inbox = notices::Inbox::default_inbox();
+    let backend = desktop_notify::detect();
+
+    if let Some(secs) = watch {
+        let every = std::time::Duration::from_secs(secs.clamp(5, 3600));
+        if let desktop_notify::Backend::Unsupported(why) = &backend {
+            println!("（这台机器暂时发不出桌面通知：{why}；新通知仍会打在终端上）");
+        }
+        println!(
+            "👀 盯着通知目录：{}（每 {} 秒检查一次，Ctrl-C 退出）",
+            inbox.dir().display(),
+            every.as_secs()
+        );
+        let mut warned = false;
+        loop {
+            for line in inbox.take_unseen(limit)? {
+                println!("  {line}");
+                if let Err(err) =
+                    desktop_notify::push(&backend, desktop_notify::DEFAULT_TITLE, &line)
+                    && !warned
+                {
+                    eprintln!("（桌面通知没发出去：{err}）");
+                    warned = true;
+                }
+            }
+            tokio::time::sleep(every).await;
+        }
+    }
+
     let lines = inbox.take_unseen(limit)?;
     if lines.is_empty() {
         println!("（没有未读通知）");
@@ -566,6 +607,15 @@ fn cmd_notices(limit: usize) -> Result<()> {
         println!("📬 未读通知（{} 条）：", lines.len());
         for line in &lines {
             println!("  {line}");
+        }
+        if desktop {
+            for line in &lines {
+                if let Err(err) =
+                    desktop_notify::push(&backend, desktop_notify::DEFAULT_TITLE, line)
+                {
+                    eprintln!("（桌面通知没发出去：{err}）");
+                }
+            }
         }
     }
     println!("通知目录：{}", inbox.dir().display());
