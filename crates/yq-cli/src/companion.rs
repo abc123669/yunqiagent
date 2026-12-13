@@ -10,6 +10,8 @@ use yq_companion::review::{self, Feedback};
 
 #[derive(Debug, Subcommand)]
 pub enum Action {
+    /// 个人手帐：称呼、接力、待核对的变化、可做的下一步与作品
+    Home,
     /// 同行工作室：预览、单次草拟、核对并采纳本地作品
     Studio {
         #[command(subcommand)]
@@ -103,6 +105,14 @@ pub async fn run(action: Option<Action>, json: bool, version: Option<i64>) -> Re
     yq_db::run_migrations(&pool).await?;
     let value = match action.unwrap_or(Action::Today) {
         Action::Studio { action } => studio::run(&pool, action).await?,
+        Action::Home => {
+            let home = yq_companion::home::home(&pool).await?;
+            if !json {
+                println!("{}", home.render());
+                return Ok(());
+            }
+            to_value(home)?
+        }
         Action::Manner => {
             let profile = yq_companion::tuning::active(&pool, None).await?;
             if !json {

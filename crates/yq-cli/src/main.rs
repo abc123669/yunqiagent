@@ -3245,6 +3245,7 @@ async fn last_session_summary(
          SELECT recent.created_at,s.content FROM recent JOIN sessions s ON s.session_id=recent.sid
          WHERE s.role='user' AND s.companion_origin='repl'
            AND s.content IS NOT NULL AND s.created_at<=recent.created_at
+           AND NOT EXISTS(SELECT FROM companion_muted m WHERE strpos(lower(s.content),m.topic)>0)
          ORDER BY s.id DESC LIMIT 1"
     } else {
         "SELECT created_at,content FROM memories WHERE kind='session_summary'
@@ -3413,7 +3414,9 @@ async fn cmd_repl(
     println!("  模型: {} @ {}", llm_cfg.model, llm_cfg.base_url);
     println!("  输入内容开始对话；输入 exit / quit 或 Ctrl-D 退出");
     // 让用户知道 REPL 也认这些命令（此前打了会被当普通消息喂给模型）
-    println!("  可用命令：/new /model /usage /compress /回忆 /同行 /今日 /跟进 /接着 /习惯 /help");
+    println!(
+        "  可用命令：/new /model /usage /compress /我们 /回忆 /同行 /今日 /跟进 /接着 /习惯 /help"
+    );
     if mode == InputMode::Pipe {
         // 管道里没有回车即发送的直觉，必须明说怎么分隔多条消息
         println!("  （管道输入：空行分隔多行消息）");

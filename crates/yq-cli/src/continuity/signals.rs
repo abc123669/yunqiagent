@@ -249,18 +249,15 @@ fn structured(text: &str) -> Option<Change> {
     {
         return Some(change);
     }
-    if has_value(
-        s,
-        &[
-            "以后叫我",
-            "请叫我",
-            "以后喊我",
-            "以后称呼我",
-            "我改名叫",
-            "我的昵称是",
-        ],
-    ) {
-        return item(Kind::Decided, "称呼");
+    if let Some((key, nick)) = yq_companion::identity::name(s) {
+        return item(
+            if nick.is_some() {
+                Kind::Decided
+            } else {
+                Kind::Withdrawn
+            },
+            key,
+        );
     }
     if let Some(rest) = s.strip_prefix("我的") {
         for sep in [

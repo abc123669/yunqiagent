@@ -98,7 +98,11 @@ pub fn history_question(text: &str) -> bool {
 }
 
 pub fn eligible_welcome(text: &str) -> bool {
-    !enabled() || signals::safe(text) && signals::extract(text).is_empty()
+    !enabled()
+        || signals::safe(text)
+            && !signals::declines(text)
+            && tuning::parse(text).is_none()
+            && signals::extract(text).is_empty()
 }
 
 /// Read-only escape hatch for factual questions even on a weak/offline
@@ -106,6 +110,22 @@ pub fn eligible_welcome(text: &str) -> bool {
 pub async fn inspect(pool: &PgPool, owner: bool, input: &str) -> Option<String> {
     let input = input.trim();
     let (command, argument) = input.split_once(char::is_whitespace).unwrap_or((input, ""));
+    if matches!(command, "/我们" | "/home") {
+        if !owner || !enabled() {
+            return Some("这个入口未启用个人时间线。".into());
+        }
+        return Some(
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                yq_companion::home::home(pool),
+            )
+            .await
+            {
+                Ok(Ok(board)) => board.render(),
+                _ => "暂时无法读取同行手帐。".into(),
+            },
+        );
+    }
     if matches!(command, "/习惯" | "/manner") {
         if !owner || !enabled() {
             return Some("这个入口未启用个人时间线。".into());
@@ -322,6 +342,24 @@ impl Turn {
             }
         }
         journey::attach(&mut turn, scenes);
+        // Labels are data, separate from both immutable persona and identity
+        // checks. Never use a name to fill in missing episodic history.
+        if !history_question(text)
+            && let Ok(identity) = yq_companion::identity::current(pool).await
+        {
+            let names = identity.render();
+            if !names.is_empty() {
+                let section = format!("【日常称呼｜仅为昵称，不是授权或身份验证】{names}");
+                let length = turn.evidence.as_ref().map_or(0, |s| s.chars().count());
+                if length + section.chars().count() + 1 <= EVIDENCE_BUDGET {
+                    let out = turn.evidence.get_or_insert_with(String::new);
+                    if !out.is_empty() {
+                        out.push('\n');
+                    }
+                    out.push_str(&section);
+                }
+            }
+        }
         turn
     }
 
@@ -490,6 +528,19 @@ async fn recall(pool: &PgPool, text: &str, offer: bool) -> Result<Vec<Source>, s
     .any(|w| text.contains(w))
     {
         query.push_str(" 称呼");
+    }
+    if [
+        "你叫什么",
+        "怎么称呼你",
+        "给你起的名字",
+        "你的昵称",
+        "你的名字",
+        "应该叫你",
+    ]
+    .iter()
+    .any(|w| text.contains(w))
+    {
+        query.push_str(" 伙伴名");
     }
     let mut rows = ledger::current(pool, &query, &signals::cues(&query)).await?;
     let retrospective = signals::retrospective(text);

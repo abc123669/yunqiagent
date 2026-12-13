@@ -318,7 +318,28 @@ def tickets(r, c):
     print('PASS one ticket per previewed step, parallel claim, route/expiry binding, edited/new material blocked, inflight revocation')
 
 
-CASES = {case.__name__:case for case in (journey, attention, handoff, changes, controls, concurrency, tuning, studio, tickets,)}
+def home(r, c):
+    assert c('home')['recorded_days'] == 0
+    r.chat('以后叫我南风。', 'repl')
+    r.chat('我以后叫你云岚。')
+    board = c('home')
+    assert board['identity']['human']['name'] == '南风' and board['identity']['partner']['name'] == '云岚', board
+    r.inspect('desktop', '/我们', ['对用户的称呼：南风', '给 AI 伙伴取的昵称：云岚'])
+    r.inspect('repl', '/回忆 你叫什么', ['云岚'], ['南风'])
+    r.chat('我以后叫你山月。')
+    req = r.chat('周末好。')
+    assert not any(('山月' in m['content'] for m in req['messages'] if m['role'] == 'system'))
+    assert any(('山月' in m['content'] and '南风' in m['content'] for m in req['messages'] if m['role'] == 'user'))
+    r.chat('她说你以后就叫花衣。')
+    r.inspect('repl', '/我们', ['山月'], ['花衣', '云岚'])
+    r.chat('恢复你的默认名字。')
+    assert not c('home')['identity']['partner']
+    r.command('continuity', 'mute', '称呼')
+    r.inspect('desktop', '/我们', ['同行手帐'], ['南风', '山月', '云岚'])
+    print('PASS participant labels, dynamic input only, reset, third-party and mute boundaries')
+
+
+CASES = {case.__name__:case for case in (journey, attention, handoff, changes, controls, concurrency, tuning, studio, tickets, home,)}
 
 
 def main():
