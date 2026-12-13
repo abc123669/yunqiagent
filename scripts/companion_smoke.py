@@ -509,6 +509,25 @@ def privacy(r, c):
     assert not any(('未归属会话标记' in m['content'] for m in r.server.captured[-1]['messages']))
     print('PASS muted legacy copies and aliases excluded, no implicit continuation of unidentified sessions')
 
+    def desktop(sid, text):
+        payload = {'kind': 'chat', 'input': text, 'session': sid}
+        n = len(r.server.captured)
+        response = r.command('desktop-stdio', data=json.dumps(payload) + '\n')
+        assert '"type":"done"' in response and len(r.server.captured) == n + 1
+        return '\n'.join((m['content'] for m in r.server.captured[-1]['messages'][:-1]))
+    assert '未归属会话标记' not in desktop(sid, '没有归属就别猜。')
+    owner = str(uuid.uuid4())
+    r.server.reply = '不应回放这条旧回复'
+    desktop(owner, '小屿的早晨是安静的。')
+    r.server.reply = '新的可见回答'
+    masked = desktop(owner, '换个话题，一起读诗。')
+    assert '小屿的早晨' not in masked and '不应回放这条旧回复' not in masked
+    resumed = desktop(owner, '接着聊。')
+    assert '新的可见回答' in resumed and '小屿的早晨' not in resumed and ('旧回复' not in resumed)
+    r.sql('ALTER TABLE sessions RENAME COLUMN companion_import TO withheld_import')
+    assert '可见回答' not in desktop(owner, '迁移尚未就绪，允许新问题。')
+    print('PASS exact-session private cutoff, no orphan replies, next safe exchange resumes, missing-column fallback')
+
 
 CASES = {case.__name__:case for case in (journey, attention, handoff, changes, controls, concurrency, tuning, studio, tickets, home, almanac, vault, restore, privacy,)}
 

@@ -3211,11 +3211,28 @@ type HistoryRow = (String, String, Option<serde_json::Value>);
 
 /// 回读某个会话的最近 40 条历史。
 ///
-/// 查询与桌面桥（`desktop.rs`）逐字一致：先按 id 倒序取最近 40 条，再正序还原
-/// 对话顺序。回读失败只记日志并返回空历史 —— 续不上话不该让 REPL 起不来。
+/// 桌面桥和 REPL 共用：不把隐去、静音、非本人或导入片段重新放回提示。
+/// 跳过最后一条受保护内容及其后续的助手/工具回复，从下一条可信的用户输入起。
+/// 旧库缺列或回读失败时，从空历史开始，不影响新消息。
 async fn load_session_history(pool: &sqlx::PgPool, session_id: Uuid) -> Vec<Message> {
     let rows = sqlx::query_as::<_, HistoryRow>(
-        "SELECT role, COALESCE(content, ''), tool_calls FROM (SELECT id, role, content, tool_calls FROM sessions WHERE session_id=$1 AND companion_import IS NULL ORDER BY id DESC LIMIT 40) recent ORDER BY id",
+        "WITH recent AS MATERIALIZED (
+            SELECT id,role,content,tool_calls,companion_origin,companion_import
+            FROM sessions WHERE session_id=$1 ORDER BY id DESC LIMIT 40
+         ), boundary AS (
+            SELECT COALESCE(max(r.id),0) AS last_unsafe FROM recent r
+            WHERE r.companion_import IS NOT NULL
+            OR (r.role='user' AND COALESCE(r.companion_origin,'') NOT IN ('repl','desktop','tui'))
+            OR EXISTS (SELECT FROM companion_events e JOIN companion_veiled v USING(turn_no)
+                       WHERE e.source_id=r.id)
+            OR EXISTS (SELECT FROM companion_quiet_topics q
+                       WHERE strpos(lower(r.content),q.topic)>0
+                          OR strpos(lower(r.tool_calls::text),q.topic)>0)
+         )
+         SELECT role,COALESCE(content,''),tool_calls FROM recent
+         WHERE id>=(SELECT min(r.id) FROM recent r,boundary b
+                     WHERE r.id>b.last_unsafe AND r.role='user')
+         ORDER BY id",
     )
     .bind(session_id)
     .fetch_all(pool)
@@ -3240,8 +3257,10 @@ async fn last_session_summary(
     let scope = format!("conversation:repl:{current}");
     // Old archives may contain assistant speculation. Use an actual user
     // turn of a known REPL session, never the assistant half of a summary.
-    let statement = if continuity::enabled() {
-        "WITH recent AS (
+    if !continuity::enabled() {
+        return None;
+    }
+    let statement = "WITH recent AS (
             SELECT created_at, split_part(scope,':',3)::uuid AS sid
             FROM memories WHERE kind='session_summary' AND scope<>$1
               AND scope ~ '^conversation:repl:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
@@ -3253,13 +3272,8 @@ async fn last_session_summary(
            AND s.content IS NOT NULL AND s.created_at<=recent.created_at
            AND NOT EXISTS(SELECT FROM companion_events e JOIN companion_veiled v USING(turn_no)
                           WHERE e.source_id=s.id)
-           AND NOT EXISTS(SELECT FROM companion_muted m WHERE strpos(lower(s.content),m.topic)>0)
-         ORDER BY s.id DESC LIMIT 1"
-    } else {
-        "SELECT created_at,content FROM memories WHERE kind='session_summary'
-        AND scope LIKE 'conversation:repl:%' AND scope<>$1 AND (expires_at IS NULL OR expires_at>now())
-        ORDER BY created_at DESC,id DESC LIMIT 1"
-    };
+           AND NOT EXISTS(SELECT FROM companion_quiet_topics m WHERE strpos(lower(s.content),m.topic)>0)
+         ORDER BY s.id DESC LIMIT 1";
     let row = sqlx::query_as::<_, (chrono::DateTime<chrono::Utc>, String)>(statement)
         .bind(scope)
         .fetch_optional(pool)

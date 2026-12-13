@@ -4,7 +4,6 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::io::Write;
 use tokio::io::{AsyncBufReadExt, BufReader};
-use yq_core::message::Message;
 use yq_memory::Memories;
 
 #[derive(Deserialize)]
@@ -155,26 +154,11 @@ async fn request() -> Result<()> {
             format!("desktop:{session}"),
         ));
     }
-    let (rows, memory_rows, turn) = tokio::join!(
-        sqlx::query_as::<_, (String, String, Option<Value>)>(
-            "SELECT role, COALESCE(content, ''), tool_calls FROM (SELECT id, role, content, tool_calls FROM sessions WHERE session_id=$1 AND companion_import IS NULL ORDER BY id DESC LIMIT 40) recent ORDER BY id"
-        )
-        .bind(session).fetch_all(&pool),
+    let (history, memory_rows, turn) = tokio::join!(
+        crate::load_session_history(&pool, session),
         memories.retrieve_for_chat(&input, 20),
-        crate::continuity::Turn::prepare(&pool,Some("desktop"),&input),
+        crate::continuity::Turn::prepare(&pool, Some("desktop"), &input),
     );
-    let rows = rows?;
-    let history: Vec<Message> = rows
-        .into_iter()
-        .filter_map(|(role, content, evidence)| match role.as_str() {
-            "user" => Some(Message::user(content)),
-            "assistant" => Some(Message::assistant(history_with_tool_trace(
-                content,
-                evidence.as_ref(),
-            ))),
-            _ => None,
-        })
-        .collect();
     let injected = match memory_rows {
         Ok(rows) => turn.block(&turn.items(rows)),
         Err(e) => {
