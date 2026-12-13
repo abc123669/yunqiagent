@@ -52,6 +52,7 @@ pub mod delegation;
 pub mod eval;
 pub mod experience;
 pub mod explore;
+pub mod persona;
 pub mod planner;
 pub mod reminders;
 pub mod scheduler;
@@ -523,6 +524,7 @@ async fn retry_due_candidates(
             shares_sent: budget.shares_sent,
             daily_share_cap: budget.cap_shares.unwrap_or(cfg.caps.shares),
             recent_sent,
+            forbidden_words: crate::persona::forbidden_words(),
             dedup_threshold: cfg.dedup_threshold,
         };
         let facts = share::CandidateFacts {
@@ -966,6 +968,7 @@ async fn run_once_core(
         recent,
         now: planned_at,
         budget_line,
+        persona: crate::persona::load_default(),
     };
     let outcome_plan = planner::plan_with_notification(
         llm,
@@ -1314,6 +1317,7 @@ async fn run_once_core(
             shares_sent: budget.shares_sent,
             daily_share_cap: budget.cap_shares.unwrap_or(cfg.caps.shares),
             recent_sent,
+            forbidden_words: crate::persona::forbidden_words(),
             dedup_threshold: cfg.dedup_threshold,
         };
         let facts = share::CandidateFacts {

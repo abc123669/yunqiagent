@@ -3,13 +3,14 @@
 //! 纪律（任务书）：门禁是 **Rust 算的**，不信模型自评。规则顺序即优先级：
 //!   1. mode：paused / explore_only → 全丢（mode_blocked）；alerts_only → 只放
 //!      novelty ≥ alert_threshold 的（低价值 discard: low_value）；
-//!   2. 过期：created_at + ttl < now → discard 'expired'；
-//!   3. 勿扰窗：命中 quiet_hours → defer（到窗口结束；用户硬设置优先于
+//!   2. 人设禁忌词：文案里出现人格里明令禁止的词 → discard 'persona_taboo'；
+//!   3. 过期：created_at + ttl < now → discard 'expired'；
+//!   4. 勿扰窗：命中 quiet_hours → defer（到窗口结束；用户硬设置优先于
 //!      learned——生效值由调用方按 origin 合成后传入，这里只吃最终值）；
 //!      注意勿扰不发不等于丢弃——defer 保留候选，出窗后重议（不强行推送，
 //!      也不永久吞掉）；若 defer 会直接把候选拖过期则 discard 'expired'；
-//!   4. 日配额：shares_sent ≥ cap → defer 到次日零点（配额是"今日"语义）；
-//!   5. 主题去重：与近期已发候选 bigram 相似度 ≥ 阈值 → discard 'duplicate'
+//!   5. 日配额：shares_sent ≥ cap → defer 到次日零点（配额是"今日"语义）；
+//!   6. 主题去重：与近期已发候选 bigram 相似度 ≥ 阈值 → discard 'duplicate'
 //!      并 dup_of 指向被模仿的那条。
 //!
 //! 纯函数零 IO：`gate()` 吃快照吐裁决，全部规则可单测（本 crate 测试主体）。
@@ -44,6 +45,8 @@ pub struct GateSnapshot {
     pub daily_share_cap: i32,
     /// 去重基准：近期已发送候选（文本 + id + 创建时刻）
     pub recent_sent: Vec<RecentShare>,
+    /// 人格里的禁忌词（空表 = 不做这一层拦截，旧行为逐字不变）
+    pub forbidden_words: Vec<String>,
     /// 相似度判重阈值
     pub dedup_threshold: f64,
 }
@@ -69,6 +72,7 @@ impl GateSnapshot {
             shares_sent: 0,
             daily_share_cap: 1,
             recent_sent: Vec::new(),
+            forbidden_words: Vec::new(),
             dedup_threshold: 0.85,
         }
     }
@@ -157,7 +161,18 @@ pub fn gate(c: &CandidateFacts, s: &GateSnapshot) -> ShareVerdict {
         LifeMode::Full => {}
     }
 
-    // 2. 过期
+    // 2. 人设禁忌词：文案里出现用户明令禁止的词 → 直接丢弃（不靠模型自觉）
+    if s.forbidden_words
+        .iter()
+        .any(|word| !word.is_empty() && c.draft_text.contains(word.as_str()))
+    {
+        return ShareVerdict::Discard {
+            reason: DiscardReason::PersonaTaboo,
+            dup_of: None,
+        };
+    }
+
+    // 3. 过期
     if c.created_at + s.ttl <= s.now {
         return ShareVerdict::Discard {
             reason: DiscardReason::Expired,
@@ -165,7 +180,7 @@ pub fn gate(c: &CandidateFacts, s: &GateSnapshot) -> ShareVerdict {
         };
     }
 
-    // 3. 勿扰窗 → defer 到窗尾（用户硬设置的生效值已由调用方合成传入）
+    // 4. 勿扰窗 → defer 到窗尾（用户硬设置的生效值已由调用方合成传入）
     if let Some(q) = s.quiet {
         if q.contains(s.minute_of_day) {
             let until = quiet_end_from(s.now, q, s.minute_of_day);
@@ -180,7 +195,7 @@ pub fn gate(c: &CandidateFacts, s: &GateSnapshot) -> ShareVerdict {
         }
     }
 
-    // 4. 日配额 → defer 到次日
+    // 5. 日配额 → defer 到次日
     if s.shares_sent >= s.daily_share_cap {
         let until = next_local_midnight(s.now, s.minute_of_day);
         if c.created_at + s.ttl <= until {
@@ -192,7 +207,7 @@ pub fn gate(c: &CandidateFacts, s: &GateSnapshot) -> ShareVerdict {
         return ShareVerdict::Defer { until };
     }
 
-    // 5. 主题去重（对近期已发比较；dup_of 指向被模仿条目）
+    // 6. 主题去重（对近期已发比较；dup_of 指向被模仿条目）
     if let Some(dup_of) = duplicate_check(&c.draft_text, &s.recent_sent, s.dedup_threshold) {
         return ShareVerdict::Discard {
             reason: DiscardReason::Duplicate,
@@ -576,6 +591,50 @@ mod tests {
             ),
             None
         );
+    }
+
+    // ── 人设禁忌词 ──
+
+    #[test]
+    fn persona_taboo_discards_the_candidate() {
+        let mut s = snap();
+        s.forbidden_words = vec!["死".into(), "内卷".into()];
+        assert_eq!(
+            gate(&cand("今天这条真的累死人了"), &s),
+            ShareVerdict::Discard {
+                reason: DiscardReason::PersonaTaboo,
+                dup_of: None
+            }
+        );
+    }
+
+    #[test]
+    fn persona_taboo_runs_before_other_rules() {
+        // 就算同时命中勿扰窗，禁忌词也先判丢弃（优先级写死在顺序里）
+        let mut s = snap();
+        s.forbidden_words = vec!["内卷".into()];
+        s.quiet = Some(QuietHours {
+            start_min: 0,
+            end_min: 1439,
+        });
+        s.minute_of_day = 600;
+        assert_eq!(
+            gate(&cand("聊聊内卷"), &s),
+            ShareVerdict::Discard {
+                reason: DiscardReason::PersonaTaboo,
+                dup_of: None
+            }
+        );
+    }
+
+    #[test]
+    fn empty_forbidden_list_keeps_old_behavior() {
+        let s = snap();
+        assert_eq!(gate(&cand("随便说点什么"), &s), ShareVerdict::Sent);
+        // 空串不该匹配任何文本
+        let mut s = snap();
+        s.forbidden_words = vec!["".into()];
+        assert_eq!(gate(&cand("随便说点什么"), &s), ShareVerdict::Sent);
     }
 
     #[test]
