@@ -4,6 +4,7 @@ pub(crate) mod desk;
 pub(crate) mod returning;
 mod studio;
 mod vault;
+mod watch;
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use clap::Subcommand;
@@ -154,8 +155,9 @@ pub async fn run(action: Option<Action>, json: bool, version: Option<i64>) -> Re
         return Ok(());
     }
     let pool = crate::pool().await?;
+    // Watch pins the original target on the very connection that migrates it.
     // A return is a read, even when migrations are pending or the role is SELECT-only.
-    if !matches!(action, Some(Action::Return { .. })) {
+    if !matches!(action, Some(Action::Return { .. } | Action::Watch { .. })) {
         yq_db::run_migrations(&pool).await?;
     }
     let value = match action.unwrap_or(Action::Today) {
@@ -238,34 +240,7 @@ pub async fn run(action: Option<Action>, json: bool, version: Option<i64>) -> Re
         }
         Action::Clear => serde_json::json!({"cleared":yq_companion::relay::clear(&pool).await?}),
         Action::Pulse => to_value(review::pulse(&pool, 32).await?)?,
-        Action::Watch { seconds, studio } => {
-            anyhow::ensure!(yq_companion::enabled(), "个人时间线已关闭");
-            anyhow::ensure!((10..=86400).contains(&seconds), "回顾间隔为 10–86400 秒");
-            let mut tick = tokio::time::interval(std::time::Duration::from_secs(seconds));
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                tokio::select! {
-                    res=tokio::signal::ctrl_c()=>{res?;return Ok(())}
-                    _=tick.tick()=>{
-                        match review::pulse(&pool,16).await{
-                           Ok(report) if report.created>0 || report.connections>0=>println!("{}", serde_json::to_string(&report)?),
-                           Ok(_)=>{},
-                           Err(_)=>tracing::warn!("本轮回顾失败；保留进度，等待下一个周期"),
-                        }
-                        if studio {
-                            tokio::select!{
-                                res=tokio::signal::ctrl_c()=>{res?;return Ok(())}
-                                result=studio::tick(&pool)=>match result{
-                                    Ok(Some(value))=>println!("{value}"),
-                                    Ok(None)=>{},
-                                    Err(_)=>tracing::warn!("本次工作室未完成；不重复使用已消费的工作票"),
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        Action::Watch { seconds, studio } => return watch::run(pool, seconds, studio).await,
         Action::Inbox => {
             let cards = review::inbox(&pool).await?;
             if !json {

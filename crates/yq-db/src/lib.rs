@@ -32,6 +32,7 @@ use sqlx::postgres::{PgPool, PgPoolOptions};
 
 pub mod audit;
 pub mod lineage;
+pub mod runtime;
 
 /// yq-db 统一错误类型。
 #[derive(Debug, thiserror::Error)]
@@ -82,28 +83,8 @@ pub fn database_url() -> Result<String, DbError> {
 /// 超过即视为库异常卡死，宁可让本轮操作报错降级（检索失败=跳过注入、
 /// 审计失败=fail-open），也不要拖死整个消息通道。
 pub async fn connect(database_url: &str) -> Result<PgPool, DbError> {
-    let secs = std::env::var("YQ_DB_STATEMENT_TIMEOUT_SECS")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(DEFAULT_STATEMENT_TIMEOUT_SECS);
-    let mut builder = PgPoolOptions::new()
-        .max_connections(DEFAULT_MAX_CONNECTIONS)
-        .min_connections(1)
-        .acquire_timeout(Duration::from_secs(10))
-        .idle_timeout(Some(Duration::from_secs(600)))
-        .max_lifetime(Some(Duration::from_secs(1800)));
-    if secs > 0 {
-        // sqlx 0.8 无池级 statement_timeout 便捷方法：在每条物理连接建立后
-        // 设置会话级 statement_timeout（连接复用，语义等价）。
-        builder = builder.after_connect(move |conn, _| {
-            Box::pin(async move {
-                sqlx::query(&format!("SET statement_timeout = {}", secs * 1000))
-                    .execute(conn)
-                    .await
-                    .map(|_| ())
-            })
-        });
-    }
+    let secs = statement_timeout_secs();
+    let builder = pool_options().after_connect(move |conn, _| Box::pin(set_timeout(conn, secs)));
     let pool = builder.connect(database_url).await?;
 
     tracing::info!(
@@ -112,6 +93,35 @@ pub async fn connect(database_url: &str) -> Result<PgPool, DbError> {
         secs
     );
     Ok(pool)
+}
+
+fn pool_options() -> PgPoolOptions {
+    PgPoolOptions::new()
+        .max_connections(DEFAULT_MAX_CONNECTIONS)
+        .min_connections(1)
+        .acquire_timeout(Duration::from_secs(10))
+        .idle_timeout(Some(Duration::from_secs(600)))
+        .max_lifetime(Some(Duration::from_secs(1800)))
+}
+
+fn statement_timeout_secs() -> u64 {
+    std::env::var("YQ_DB_STATEMENT_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_STATEMENT_TIMEOUT_SECS)
+}
+
+// 保留每条物理连接的会话级超时，包括迁移后新建的驻留连接。
+async fn set_timeout(conn: &mut sqlx::PgConnection, secs: u64) -> Result<(), sqlx::Error> {
+    if secs > 0 {
+        sqlx::query(&format!(
+            "SET statement_timeout = {}",
+            secs.saturating_mul(1000)
+        ))
+        .execute(conn)
+        .await?;
+    }
+    Ok(())
 }
 
 /// 便捷入口：读环境变量并构建连接池。
@@ -126,8 +136,12 @@ pub async fn connect_from_env() -> Result<PgPool, DbError> {
 /// 部署时无须携带 SQL 文件。
 pub async fn run_migrations(pool: &PgPool) -> Result<(), DbError> {
     let mut conn = pool.acquire().await?;
-    lineage::guard(&mut conn).await?;
-    MIGRATOR.run_direct(&mut *conn).await?;
+    migrate_connection(&mut conn).await
+}
+
+async fn migrate_connection(conn: &mut sqlx::PgConnection) -> Result<(), DbError> {
+    lineage::guard(conn).await?;
+    MIGRATOR.run_direct(conn).await?;
     tracing::info!("数据库迁移已执行完毕");
     Ok(())
 }
