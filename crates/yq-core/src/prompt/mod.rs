@@ -19,6 +19,7 @@ pub mod clock;
 pub mod context;
 pub mod mood;
 pub mod prefix;
+pub mod recall;
 pub mod scene;
 pub mod style;
 
@@ -29,6 +30,7 @@ pub use mood::{
     frustration_hint, looks_frustrated,
 };
 pub use prefix::StaticPrefix;
+pub use recall::welcome_back_hint;
 pub use scene::{LATE_NIGHT_HINT, current_scene_hint, scene_hint};
 pub use style::brevity_hint;
 
