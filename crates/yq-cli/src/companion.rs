@@ -31,10 +31,12 @@ pub enum Action {
     Clear,
     /// 核对事实、期限、承诺和步骤，仅在本地生成有新依据的跟进
     Pulse,
-    /// 无模型、无远程出口的持续回顾进程（Ctrl-C 退出）
+    /// 持续回顾（Ctrl-C 退出），默认不联网；--studio 可使用已批准的工作票
     Watch {
         #[arg(long, default_value_t = 60)]
         seconds: u64,
+        #[arg(long)]
+        studio: bool,
     },
     /// 查看尚有效的本地回顾；不标记送达
     Inbox,
@@ -125,7 +127,7 @@ pub async fn run(action: Option<Action>, json: bool, version: Option<i64>) -> Re
         }
         Action::Clear => serde_json::json!({"cleared":yq_companion::relay::clear(&pool).await?}),
         Action::Pulse => to_value(review::pulse(&pool, 32).await?)?,
-        Action::Watch { seconds } => {
+        Action::Watch { seconds, studio } => {
             anyhow::ensure!(yq_companion::enabled(), "个人时间线已关闭");
             anyhow::ensure!((10..=86400).contains(&seconds), "回顾间隔为 10–86400 秒");
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(seconds));
@@ -133,10 +135,22 @@ pub async fn run(action: Option<Action>, json: bool, version: Option<i64>) -> Re
             loop {
                 tokio::select! {
                     res=tokio::signal::ctrl_c()=>{res?;return Ok(())}
-                    _=tick.tick()=>match review::pulse(&pool,16).await{
-                       Ok(report) if report.created>0=>println!("{}", serde_json::to_string(&report)?),
-                       Ok(_)=>{},
-                       Err(_)=>tracing::warn!("本轮回顾失败；保留进度，等待下一个周期"),
+                    _=tick.tick()=>{
+                        match review::pulse(&pool,16).await{
+                           Ok(report) if report.created>0=>println!("{}", serde_json::to_string(&report)?),
+                           Ok(_)=>{},
+                           Err(_)=>tracing::warn!("本轮回顾失败；保留进度，等待下一个周期"),
+                        }
+                        if studio {
+                            tokio::select!{
+                                res=tokio::signal::ctrl_c()=>{res?;return Ok(())}
+                                result=studio::tick(&pool)=>match result{
+                                    Ok(Some(value))=>println!("{value}"),
+                                    Ok(None)=>{},
+                                    Err(_)=>tracing::warn!("本次工作室未完成；不重复使用已消费的工作票"),
+                                }
+                            }
+                        }
                     }
                 }
             }

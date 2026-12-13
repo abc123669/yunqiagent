@@ -16,6 +16,26 @@ pub enum Action {
         #[arg(long)]
         confirm: String,
     },
+    /// 预览限时委托。最多六份逐字固定的材料；新步骤不在许可内
+    Series {
+        id: i64,
+        #[arg(long, default_value_t = 48)]
+        hours: i32,
+    },
+    /// 为预览的每份材料发一张一次性工作票。仅 tick 或 watch --studio 可消费
+    Grant {
+        id: i64,
+        #[arg(long, default_value_t = 48)]
+        hours: i32,
+        #[arg(long)]
+        confirm: String,
+    },
+    /// 撤销剩余委托，丢弃还在生成的结果
+    Revoke { id: i64 },
+    /// 查看委托、已用次数、路由摘要与模型报告的用量
+    Status { id: i64 },
+    /// 仅处理一个已获准且现在轮到的步骤
+    Tick,
     /// 查看当前可审的成果清单
     List,
     /// 通读未采纳的模型草稿、依据标签与步骤验收条件
@@ -49,6 +69,10 @@ fn destination() -> Result<(LlmConfig, String, String)> {
 async fn prepare(pool: &PgPool, r: studio::Reservation, cfg: LlmConfig) -> Result<Value> {
     let input = r.brief.input()?;
     let id = r.id;
+    ensure!(
+        studio::tickets::valid(pool, id).await?,
+        "草稿依据或委托已失效"
+    );
     let response = LlmClient::draft_once(cfg, PROMPT, input).await;
     let Ok((raw, usage)) = response else {
         studio::fail(pool, id).await?;
@@ -60,6 +84,15 @@ async fn prepare(pool: &PgPool, r: studio::Reservation, cfg: LlmConfig) -> Resul
     };
     studio::publish(pool, r, item, usage.map(|u| u.total_tokens)).await?;
     Ok(json!({"id":id,"status":"ready","next":"用 companion studio show 查看全文；尚未采纳步骤"}))
+}
+
+pub(super) async fn tick(pool: &PgPool) -> Result<Option<Value>> {
+    ensure!(yq_companion::enabled(), "个人时间线已关闭");
+    let (cfg, route, _) = destination()?;
+    let Some(r) = studio::tickets::claim(pool, &route).await? else {
+        return Ok(None);
+    };
+    Ok(Some(prepare(pool, r, cfg).await?))
 }
 
 pub async fn run(pool: &PgPool, action: Action) -> Result<Value> {
@@ -85,6 +118,26 @@ pub async fn run(pool: &PgPool, action: Action) -> Result<Value> {
             )
             .await
         }
+        Action::Series { id, hours } => {
+            let (cfg, route, destination) = destination()?;
+            let series = studio::tickets::preview(pool, id, &route, hours).await?;
+            Ok(
+                json!({"series":series,"model":cfg.model,"destination":destination,
+                "route_fingerprint":route,"max_output_each":cfg.max_tokens.min(1800),
+                "note":"每项至多一次请求，失败也计次。仅轮到此步骤才准备，不包含以后新增或改写的材料。"}),
+            )
+        }
+        Action::Grant { id, hours, confirm } => {
+            ensure!(yq_companion::enabled(), "个人时间线已关闭");
+            let (_, route, _) = destination()?;
+            let n = studio::tickets::grant(pool, id, &route, hours, &confirm).await?;
+            Ok(
+                json!({"path_id":id,"hours":hours,"max_attempts":n,"activated_by":"companion watch --studio / companion studio tick"}),
+            )
+        }
+        Action::Revoke { id } => Ok(json!({"revoked":studio::tickets::revoke(pool,id).await?})),
+        Action::Status { id } => Ok(to_value(studio::tickets::status(pool, id).await?)?),
+        Action::Tick => Ok(tick(pool).await?.unwrap_or(json!({"status":"idle"}))),
         Action::Show { draft } => Ok(to_value(studio::read(pool, draft).await?)?),
         Action::List => Ok(to_value(studio::list(pool).await?)?),
         Action::Dismiss { draft } => {

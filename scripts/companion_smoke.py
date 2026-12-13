@@ -264,7 +264,61 @@ def studio(r, c):
     print('PASS exact projection, no tools, proof-bound DAG, duplicate/stale refusal, invalid evidence and forward edge')
 
 
-CASES = {case.__name__:case for case in (journey, attention, handoff, changes, controls, concurrency, tuning, studio,)}
+def tickets(r, c):
+    i = c('start', '潮汐放映室', '写一段适合小朋友的观潮说明')['id']
+    sample = {'title': '小小观潮员', 'paragraphs': ['海边的石阶像一把尺子。站在安全位置，你数数有几级露在水面上？', '比较两张照片时，找同一块石头当作记号。'], 'based_on': ['purpose'], 'question': '有一对在同一地点拍的照片吗？', 'steps': [{'title': '选两张照片', 'done_when': '两张照片看得到同一处记号', 'after': None}, {'title': '圈出相同记号', 'done_when': '两张图的圆圈都指向同一块石头', 'after': 1}]}
+
+    def studio(*args):
+        return c('studio', *args)
+
+    def denied(*args):
+        try:
+            studio(*args)
+        except RuntimeError:
+            return
+        raise AssertionError(args)
+    r.server.reply = json.dumps(sample, ensure_ascii=False)
+    a = c('add', i, '写小朋友可读的第一段')['id']
+    b = c('add', i, '准备一道观察题', '--after', a)['id']
+    assert studio('tick')['status'] == 'idle'
+    s = studio('series', i)['series']
+    assert len(s['items']) == 2 and (not r.server.captured)
+    denied('grant', i, '--hours', 72, '--confirm', s['confirm'])
+    assert studio('grant', i, '--confirm', s['confirm'])['max_attempts'] == 2
+    assert not r.server.captured
+    assert 'idle' in r.command('companion', '--json', 'studio', 'tick', model='another-model')
+    assert not r.server.captured
+    with ThreadPoolExecutor(max_workers=3) as workers:
+        ticks = list(workers.map(lambda _: studio('tick'), range(3)))
+    assert sorted((t['status'] for t in ticks)) == ['idle', 'idle', 'ready']
+    assert len(r.server.captured) == 1
+    assert json.loads(r.server.captured[0]['messages'][1]['content']) == s['items'][0]['input']
+    assert studio('tick')['status'] == 'idle'
+    c('finish', a)
+    assert studio('tick')['status'] == 'ready'
+    assert len(r.server.captured) == 2
+    assert json.loads(r.server.captured[1]['messages'][1]['content']) == s['items'][1]['input']
+    assert all((x['status'] == 'spent' for x in studio('status', i)))
+    c('finish', b)
+    step = c('add', i, '新增未批准材料，不应对外提供')['id']
+    assert studio('tick')['status'] == 'idle' and len(r.server.captured) == 2
+    s = studio('series', i)['series']
+    studio('grant', i, '--confirm', s['confirm'])
+    c('revise', step, '--title', '调整后的新要求')
+    assert studio('tick')['status'] == 'idle' and len(r.server.captured) == 2
+    assert studio('status', i)[0]['status'] == 'revoked'
+    s = studio('series', i)['series']
+    studio('grant', i, '--confirm', s['confirm'])
+    r.server.on_request = lambda: studio('revoke', i)
+    denied('tick')
+    assert len(r.server.captured) == 3
+    assert studio('status', i)[0]['draft_state'] == 'obsolete'
+    assert not studio('list')
+    assert studio('tick')['status'] == 'idle' and len(r.server.captured) == 3
+    print('PASS one ticket per previewed step, parallel claim, route/expiry binding, edited/new material blocked, inflight revocation')
+
+
+CASES = {case.__name__:case for case in (journey, attention, handoff, changes, controls, concurrency, tuning, studio, tickets,)}
 
 
 def main():

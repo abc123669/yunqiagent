@@ -1,6 +1,7 @@
 //! Consent-bound studio. Only a narrow projection can leave the database.
 //! Untrusted drafts are never put in a prompt, fed to tools or added to a
 //! plan until an explicit review of that exact payload and current version.
+pub mod tickets;
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -225,9 +226,7 @@ pub async fn publish(
     crate::paths::lock(&mut tx, r.brief.path_id, None).await?;
     let ok = sqlx::query(
         "UPDATE companion_drafts d SET state='ready',payload=$2,tokens=$3
-         FROM companion_brief b WHERE d.id=$1 AND d.state='reserved' AND d.path_id=b.path_id
-         AND d.basis=b.basis AND d.version=b.version
-         AND d.started_at>clock_timestamp()-interval '3 minutes'",
+         FROM companion_publishable b WHERE d.id=$1 AND b.id=d.id AND d.state='reserved'",
     )
     .bind(r.id)
     .bind(value)

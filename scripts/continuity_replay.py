@@ -28,6 +28,8 @@ class Capture(http.server.BaseHTTPRequestHandler):
         assert self.path == "/v1/chat/completions", self.path
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.captured.append(request)
+        if hook := getattr(self.server, "on_request", None):
+            hook()
         reply = {"role": "assistant", "content": getattr(self.server, "reply", "好。")}
         if request.get("stream"):
             frame = {"choices": [{"delta": reply, "finish_reason": "stop"}]}
