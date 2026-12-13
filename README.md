@@ -5,7 +5,7 @@
 ### 让智能跨越时间，让陪伴不止于此。
 
 ![Rust](https://img.shields.io/badge/Rust-核心运行时-DEA584?style=for-the-badge&logo=rust&logoColor=white)
-![Version](https://img.shields.io/badge/Version-2.0--Dev-6366F1?style=for-the-badge)
+![Version](https://img.shields.io/badge/Source-3.0.0-6366F1?style=for-the-badge)
 ![PostgreSQL](https://img.shields.io/badge/PostgreSQL-持久化记忆-4169E1?style=for-the-badge&logo=postgresql&logoColor=white)
 ![AI](https://img.shields.io/badge/AI-Autonomous_Agent-0D9488?style=for-the-badge)
 
@@ -20,6 +20,23 @@
 </div>
 
 ---
+
+## 同行 3.0 · 从一件想做很久的事开始
+
+第一次想做一本相册，你告诉它“黑白”，后来改成了“彩色”。下次换设备时，应该接上的是新决定、还没做的那一步，以及你同意它替你准备的那一页。它不该把黑白又说成现状，更不该擅自把照片发出去。
+
+**[从离线手帐开始](docs/companion-3.md)** · [3.0 验证记录与反例](docs/companion-3-evidence.md) · [原话与记忆边界](docs/companion-continuity.md)
+
+```bash
+# 在已配置 DATABASE_URL 的专用 PostgreSQL + pgvector 测试库上
+cargo build --locked -p yq-cli
+./target/debug/yunqiagent migrate
+./target/debug/yunqiagent companion desk
+```
+
+按 F2 打开私人页，输入 `/同行` 查看可直接操作的命令。离线手帐不需要模型配置。先试 `/同行 开始 海岸手记｜做一本潮汐相册`，再用 `/我们` 看今天。配置主模型后，`companion studio preview` 只展示材料；未经你确认，不会向工作室模型发出请求。
+
+> 3.0.0 是这条分支的源码版本，非正式发布。旧包没有这套入口。先备份，在隔离库验证迁移；不要直接替换生产服务。
 
 ## 🌌 关于 YunqiAgent
 
@@ -118,16 +135,7 @@ YunqiAgent 的本体专注于认知、记忆、规划、决策与陪伴，将复
 
 ## 🚀 当前研发进度
 
-<div align="center">
-
-![Tests](https://img.shields.io/badge/Regression_Tests-873_Passed-22C55E?style=flat-square)
-![Database](https://img.shields.io/badge/PostgreSQL_Tests-21_Passed-22C55E?style=flat-square)
-![Protocol](https://img.shields.io/badge/Distributed_Protocol-V2-6366F1?style=flat-square)
-![Status](https://img.shields.io/badge/Status-Active_Development-F59E0B?style=flat-square)
-
-</div>
-
-目前已完成 2.0-D（受约束自主任务委托、经验学习质量评分与行为质量评测、长期生活循环归档与定时提醒）的软件研发与单元测试；跨物理机断电与 2/6/24h 硬件浸泡脚本已就位，待双机实跑验收后即可封版 2.0。
+3.0 在合并 #153 的 2.0 基础上，增加了以用户原话为依据的个人时间线、可纠正的计划、跨端接力、限时委托、私密手帐和加密迁移。现有任务系统仍负责执行与核验。局部回归和三个合成模型样本见[验证记录](docs/companion-3-evidence.md)，更大范围的验收仍待完成。
 
 - [x] Rust 核心运行时
 - [x] Master / Worker 分布式执行
@@ -142,9 +150,9 @@ YunqiAgent 的本体专注于认知、记忆、规划、决策与陪伴，将复
 - [x] 经验学习与行为质量评测（贝叶斯质量分 / 衰减排序 / 离线行为回归套件）
 - [x] 完整的长期自主生活循环（定时提醒 / 跨端本地通知 / REPL 自动会话归档与 `--continue`）
 - [ ] 跨物理机器与长期耐久验收（脚本已补齐，待双物理机断电与 2/6/24h soak 实跑）
-- [ ] Personal Agent OS
-- [ ] 自适应交互与多设备协同
-- [ ] 跨模型的长期人格与身份连续性
+- [x] 同行内核：旅程、变化复核、偏好、跟进与有限工作票
+- [x] 手帐、回忆、年轮、受信会话接力、独立加密档案
+- [ ] 真实多端长期使用、换模型盲测及可审计的生产发行
 
 ## 🗺️ Roadmap
 
@@ -156,10 +164,8 @@ YunqiAgent 的本体专注于认知、记忆、规划、决策与陪伴，将复
 | 2.0-C | Real Intelligence · 真实模型认知 | ✅ 核心验证 |
 | 2.0-D | Constrained Autonomy · 约束自主 | ✅ 软件完成 |
 | 2.0 Release | Reliable Companion · 长期稳定运行 | 🚧 待双机与长时 soak 验收 |
-| 2.1 | Continuous Growth · 持续成长 | 📋 |
-| 2.2 | Personal Agent OS · 个人智能系统 | 📋 |
-| 2.3 | Adaptive Interface · 自适应交互 | 📋 |
-| 3.0 | Beyond Time · 跨越时间的伙伴 | 🌌 |
+| 3.0 | 同行 · 证据、旅程、工作室与跨代迁移 | 本分支已实现，待完整验收 |
+| 3.0 发行 | 长时可靠性、跨端实测、签名与发布 | 尚未发行 |
 
 ## 🛠️ Technology Stack
 
