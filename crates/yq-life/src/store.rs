@@ -244,6 +244,36 @@ impl LifeStore {
         }
     }
 
+    // ── 会话关系（主动分享的分寸依据） ──
+
+    /// 会话关系统计：首个用户发言时间 + 最近 [`crate::relationship::TURN_WINDOW`] 条
+    /// 用户发言时间（新→旧）。
+    ///
+    /// 只数 `role = 'user'`：助手回复与工具调用不算互动，用户自己说的话才算。
+    /// 计数在应用侧累加（本模块头「列选择纪律」：不把聚合表达式作为结果集返回列，
+    /// arm pgvector 镜像的 SIGSEGV 就出在这条路径上），开销由 `LIMIT` 钉死。
+    /// `created_at` 列可空，NULL 行直接排除，避免解码失败把整轮唤醒拖垮。
+    pub async fn relationship_turns(&self) -> Result<(Option<DateTime<Utc>>, Vec<DateTime<Utc>>)> {
+        let first: Option<DateTime<Utc>> = sqlx::query_scalar(
+            "SELECT created_at FROM sessions \
+             WHERE role = 'user' AND created_at IS NOT NULL \
+             ORDER BY created_at ASC, id ASC LIMIT 1",
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+
+        let recent: Vec<DateTime<Utc>> = sqlx::query_scalar(
+            "SELECT created_at FROM sessions \
+             WHERE role = 'user' AND created_at IS NOT NULL \
+             ORDER BY created_at DESC, id DESC LIMIT $1",
+        )
+        .bind(crate::relationship::TURN_WINDOW as i64)
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok((first, recent))
+    }
+
     // ── life_activities ──
 
     /// 幂等插入活动：UNIQUE 冲突 → `Duplicate`（重放/并发时调用方据此跳过后续动作）。

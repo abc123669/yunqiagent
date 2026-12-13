@@ -57,7 +57,7 @@ schema 是编译期字面量，进固定区；新增只能追加在末尾（固�
 |---|---|---|
 | ~~主动消息只能回到 QQ 会话~~（2026-12-13 部分补齐：`yq notices` 收件箱 + REPL 启动播报，读过的行不重复念，见 `crates/yq-cli/src/notices.rs`；同日再把收件箱接到桌面通知中心：`yq notices --desktop` 弹一次，`yq notices --watch <秒>` 常驻轮询、新通知一到就弹，Linux 走 `notify-send`、macOS 走 `osascript`，见 `crates/yq-cli/src/desktop_notify.rs`） | `crates/yq-cli/src/notify.rs:91`（注释里写着「预留给主动通知」） | ~~TUI 内弹窗~~（2026-12-13 已补：TUI 宿主每 30 秒轮询一次收件箱，新通知以「通知」署名直接落进对话，见 `crates/yq-cli/src/main.rs` 与 `crates/yq-tui/src/app.rs`）；剩 Windows 的系统通知（Windows 的气泡要 WinRT 或常驻进程托 `NotifyIcon`，没真机不做） |
 | 没有「到这个点提醒我」的语义 | `crates/yq-core/src/tools/todo.rs` 只有清单，没有时间点与投递 | 伙伴最常用的能力之一（定时提醒）缺席 |
-| ~~主动性没有「人设」维度~~（2026-12-13 已补：人格里能确定的**称呼 / 语气 / 禁忌词**进 planner 的 user 消息，分享文案按「跟谁说话」起草；禁忌词同时进确定性门禁——命中文案即 `discard 'persona_taboo'`，不靠模型自觉；人格文件缺失或损坏时 prompt 与门禁逐字回到旧行为，见 `crates/yq-life/src/persona.rs`、`crates/yq-life/src/share.rs`） | `crates/yq-life/src/planner.rs` | 剩「关系远近」在主动分享这一侧只到称呼与语气，不按历史亲密度改写分享内容 |
+| ~~主动性没有「人设」维度~~（2026-12-13 已补：人格里能确定的**称呼 / 语气 / 禁忌词**进 planner 的 user 消息，分享文案按「跟谁说话」起草；禁忌词同时进确定性门禁——命中文案即 `discard 'persona_taboo'`，不靠模型自觉；人格文件缺失或损坏时 prompt 与门禁逐字回到旧行为，见 `crates/yq-life/src/persona.rs`、`crates/yq-life/src/share.rs`） | `crates/yq-life/src/planner.rs` | ~~「关系远近」在主动分享这一侧只到称呼与语气~~（2026-12-13 已补：`crates/yq-life/src/relationship.rs` 把关系做成确定性判据——**累计用户发言**与**认识天数**两个维度各给一档、取更不熟的那一档（陌生 / 认识 / 熟 / 老朋友），渲染成 planner user 消息里的一行分寸提示；只读 `sessions` 里 `role='user'` 的发言、计数按窗口上限渲染成「400+ 句」，统计失败只少一行、不阻塞唤醒。固定区（system 前缀）字节不变） |
 
 ## 四、人格与语气
 
@@ -113,6 +113,7 @@ schema 是编译期字面量，进固定区；新增只能追加在末尾（固�
 14. ~~**检索正则**：`search` 支持正则，复杂模式不必退到 `bash grep`。~~ 已完成（2026-12-13，`regex=true` 走 `RegexBuilder`，大小写不敏感、编译程序上限 1 MiB、非法模式如实报错；默认子串语义逐字不变）。
 15. ~~**远程入口的工具面**：QQ / 官方通道不再只有记忆与清单，把「几点了」「停下来问一句」也给到。~~ 已完成（2026-12-13，`REMOTE_CHAT_DEFS` / `REMOTE_CHAT_TOOLS` 一张表同时供固定区前缀与运行时 retain；前两个工具字节不变，新工具追加在索引 2、3）。
 16. ~~**主动性的人设维度**：自主分享按称呼、语气与禁忌词来写。~~ 已完成（2026-12-13，`crates/yq-life/src/persona.rs`；称呼/语气进 planner 的 user 消息，禁忌词进确定性门禁 `persona_taboo`，人格文件缺失时逐字回到旧行为）。
+17. ~~**主动性里的关系远近**：自主分享按「跟这个人有多熟」调整分寸，而不是对所有人一个语气。~~ 已完成（2026-12-13，`crates/yq-life/src/relationship.rs`；累计用户发言与认识天数两维取更不熟的一档，进 planner 的 user 消息；`Store::relationship_turns` 只取普通列、计数在应用侧累加，遵守列选择纪律）。
 
 判断标准不是「功能有没有」，而是：用户隔一天回来，它记不记得；用户说一句含糊的，
 它会不会问；用户没开口，它该不该说。这三条不达标，就还是助手，不是伙伴。

@@ -54,6 +54,7 @@ pub mod experience;
 pub mod explore;
 pub mod persona;
 pub mod planner;
+pub mod relationship;
 pub mod reminders;
 pub mod scheduler;
 pub mod share;
@@ -962,6 +963,20 @@ async fn run_once_core(
         budget.shares_sent,
         budget.cap_shares.unwrap_or(cfg.caps.shares),
     );
+    // 关系远近：同一句分享，对刚认识的人和聊了半年的朋友重量不同。
+    // 统计失败只是少一行提示（关系是提示，不是门禁），绝不能因此跳过整轮唤醒。
+    let relationship = match store.relationship_turns().await {
+        Ok((first_seen, recent_turns)) => crate::relationship::Relationship::from_stats(
+            first_seen,
+            recent_turns.len(),
+            recent_turns.len() >= crate::relationship::TURN_WINDOW,
+            planned_at,
+        ),
+        Err(error) => {
+            tracing::warn!(%error, "life 关系统计失败，本轮分享不按关系远近调整");
+            None
+        }
+    };
     let ctx = PlannerContext {
         interests,
         threads: threads.clone(),
@@ -969,6 +984,7 @@ async fn run_once_core(
         now: planned_at,
         budget_line,
         persona: crate::persona::load_default(),
+        relationship,
     };
     let outcome_plan = planner::plan_with_notification(
         llm,
