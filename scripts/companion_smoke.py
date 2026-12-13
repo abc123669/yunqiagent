@@ -226,6 +226,10 @@ def studio(r, c):
     v = studio('preview', i)
     assert len(r.server.captured) == before
     denied('prepare', i, '--confirm', 'wrong')
+    r.env['YQ_LLM_MAX_TOKENS'] = '750'
+    denied('prepare', i, '--confirm', v['confirm'])
+    assert studio('preview', i)['confirm'] != v['confirm']
+    del r.env['YQ_LLM_MAX_TOKENS']
     assert len(r.server.captured) == before
     r.server.reply = json.dumps(sample, ensure_ascii=False)
     d = studio('prepare', i, '--confirm', v['confirm'])['id']
@@ -235,7 +239,7 @@ def studio(r, c):
     assert json.loads(req['messages'][1]['content']) == v['sends_only'] == {'topic': '潮汐放映室', 'purpose': '写一段适合小朋友的观潮说明'}
     assert '银灰色' not in json.dumps(req, ensure_ascii=False)
     a = studio('show', d)
-    assert a['payload'] == sample
+    assert a['payload'] == sample and a['purpose'] == v['sends_only']['purpose'] and ('未核实' in a['notice'])
     assert c('today')[0]['waiting'] == 0
     denied('adopt', d, '--review', 'wrong')
     denied('prepare', i, '--confirm', v['confirm'])
@@ -247,12 +251,13 @@ def studio(r, c):
     assert r.sql('SELECT count(*) FROM agent_goals') == '0'
     c('finish', s[0]['id'])
     v = studio('preview', i)
+    r.server.usage = {'prompt_tokens': 12, 'completion_tokens': 17, 'total_tokens': 29}
     r.server.reply = json.dumps(dict(sample, based_on=['purpose', 'unseen_source']))
     denied('prepare', i, '--confirm', v['confirm'])
     r.server.reply = json.dumps(dict(sample, steps=[dict(sample['steps'][0], after=1)]))
     denied('prepare', i, '--confirm', v['confirm'])
     assert not studio('list')
-    assert r.sql("SELECT count(*) FROM companion_drafts WHERE state='failed' AND payload IS NULL") == '2'
+    assert r.sql("SELECT count(*) FROM companion_drafts WHERE state='failed' AND payload IS NULL AND tokens=29") == '2'
     r.server.reply = json.dumps(sample)
     d = studio('prepare', i, '--confirm', v['confirm'])['id']
     a = studio('show', d)

@@ -13,8 +13,10 @@ fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-pub fn route(endpoint: &str, model: &str) -> String {
-    digest(format!("studio/v1\0{endpoint}\0{model}").as_bytes())
+/// A ticket cannot be silently repurposed by changing the system task,
+/// endpoint, model or approved response budget after it was issued.
+pub fn route(endpoint: &str, model: &str, limit: u32, instructions: &str) -> String {
+    digest(format!("studio/v2\0{endpoint}\0{model}\0{limit}\0{instructions}").as_bytes())
 }
 
 #[derive(Debug, sqlx::FromRow, Serialize)]
@@ -132,6 +134,13 @@ impl Artifact {
             step.title = safe(&step.title, 180)?;
             step.done_when = safe(&step.done_when, 180)?;
             ensure!(
+                !matches!(
+                    step.done_when.as_str(),
+                    "验收标准" | "可由本人验收的标准" | "完成条件"
+                ) && step.title != step.done_when,
+                "缺少具体的验收条件"
+            );
+            ensure!(
                 titles.insert(step.title.to_lowercase())
                     && step
                         .after
@@ -206,11 +215,17 @@ pub async fn reserve(pool: &PgPool, id: i64, route: &str, seal: &str) -> Result<
     Ok(r)
 }
 
-pub async fn fail(pool: &PgPool, id: i64) -> Result<()> {
-    sqlx::query("UPDATE companion_drafts SET state='failed' WHERE id=$1 AND state='reserved'")
-        .bind(id)
-        .execute(pool)
-        .await?;
+pub async fn fail(pool: &PgPool, id: i64, tokens: Option<u32>) -> Result<()> {
+    // Billable text may be invalid. Preserve provider-reported usage,
+    // even if the owner dismissed the request while it was in flight.
+    sqlx::query(
+        "UPDATE companion_drafts SET tokens=COALESCE(tokens,$2),
+        state=CASE WHEN state='reserved' THEN 'failed' ELSE state END WHERE id=$1",
+    )
+    .bind(id)
+    .bind(tokens.map(i64::from))
+    .execute(pool)
+    .await?;
     Ok(())
 }
 
@@ -237,9 +252,11 @@ pub async fn publish(
         == 1;
     if !ok {
         sqlx::query(
-            "UPDATE companion_drafts SET state='obsolete' WHERE id=$1 AND state='reserved'",
+            "UPDATE companion_drafts SET tokens=COALESCE(tokens,$2),
+            state=CASE WHEN state='reserved' THEN 'obsolete' ELSE state END WHERE id=$1",
         )
         .bind(r.id)
+        .bind(tokens.map(i64::from))
         .execute(&mut *tx)
         .await?;
     }
@@ -255,6 +272,10 @@ pub struct Draft {
     pub version: i64,
     pub origin: String,
     pub topic: String,
+    pub purpose: String,
+    pub next: Option<String>,
+    pub due_at: Option<DateTime<Utc>>,
+    pub goal: Option<String>,
     pub started_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
     pub tokens: Option<i64>,

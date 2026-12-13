@@ -37,6 +37,8 @@ class Capture(http.server.BaseHTTPRequestHandler):
             kind = "text/event-stream"
         else:
             frame = {"choices": [{"message": reply, "finish_reason": "stop"}]}
+            if usage := getattr(self.server, "usage", None):
+                frame["usage"] = usage
             body = json.dumps(frame).encode()
             kind = "application/json"
         self.send_response(200)
