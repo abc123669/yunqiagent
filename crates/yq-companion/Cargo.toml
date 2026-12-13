@@ -1,0 +1,23 @@
+[package]
+name = "yq-companion"
+description = "Personal continuity, commitments and local reflection. No tool or provider client."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+uuid.workspace = true
+yq-core.workspace = true
+yq-memory.workspace = true
+yq-redact.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+yq-db.workspace = true

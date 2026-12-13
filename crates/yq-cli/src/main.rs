@@ -18,6 +18,7 @@
 
 mod agent;
 mod checkpoint;
+mod companion;
 mod config;
 mod continuity;
 mod delivery;
@@ -224,6 +225,18 @@ enum Command {
     State {
         #[command(subcommand)]
         action: state::StateAction,
+    },
+
+    /// 同行：跨设备长期旅程、下一步和持续跟进
+    Companion {
+        #[command(subcommand)]
+        action: Option<companion::Action>,
+        /// 输出机器可读的今日状态
+        #[arg(long, global = true)]
+        json: bool,
+        /// 多客户端修改前核对旅程版本
+        #[arg(long, global = true)]
+        if_version: Option<i64>,
     },
 
     /// 个人时间线：核对原话、决策变迁与尚未办完的事
@@ -549,6 +562,11 @@ async fn main() -> Result<()> {
         Command::State { action } => state::run(action).await,
         Command::Mem { action } => cmd_mem(action).await,
         Command::Continuity { action } => continuity::run(action).await,
+        Command::Companion {
+            action,
+            json,
+            if_version,
+        } => companion::run(action, json, if_version).await,
         Command::Hub { action } => cmd_hub(action).await,
         Command::Life { action } => life_cli::cmd_life(action).await,
         Command::Notices {
@@ -3395,7 +3413,7 @@ async fn cmd_repl(
     println!("  模型: {} @ {}", llm_cfg.model, llm_cfg.base_url);
     println!("  输入内容开始对话；输入 exit / quit 或 Ctrl-D 退出");
     // 让用户知道 REPL 也认这些命令（此前打了会被当普通消息喂给模型）
-    println!("  可用命令：/new /model /usage /compress /回忆 /help");
+    println!("  可用命令：/new /model /usage /compress /回忆 /今日 /help");
     if mode == InputMode::Pipe {
         // 管道里没有回车即发送的直觉，必须明说怎么分隔多条消息
         println!("  （管道输入：空行分隔多行消息）");

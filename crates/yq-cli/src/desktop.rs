@@ -65,12 +65,17 @@ async fn request() -> Result<()> {
         sqlx::query("SELECT 1").execute(&pool).await?;
         emit(
             json!({"type":"info", "model":cfg.llm.model, "version":env!("CARGO_PKG_VERSION"),
-            "transport":"SSH", "capabilities":["chat", "stream", "cancel", "memories", "tools"]}),
+            "transport":"SSH", "capabilities":["chat", "stream", "cancel", "memories", "tools", "today"]}),
         );
         return Ok(());
     }
     let pool = crate::pool().await?;
     let memories = Memories::new(pool.clone());
+    if req.kind == "today" {
+        let rows = yq_companion::paths::today(&pool).await?;
+        emit(json!({"type":"today","items":rows}));
+        return Ok(());
+    }
     if req.kind == "memories" {
         let rows = memories.list_all(200).await?;
         let items: Vec<Value> = rows

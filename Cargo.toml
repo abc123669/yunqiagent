@@ -5,6 +5,7 @@ resolver = "3"
 members = [
     "crates/yq-db",
     "crates/yq-memory",
+    "crates/yq-companion",
     "crates/yq-core",
     "crates/yq-tui",
     "crates/yq-distributed",
@@ -81,6 +82,7 @@ dotenvy = "0.15"
 # 内部 crate 互引
 yq-db     = { path = "crates/yq-db" }
 yq-memory = { path = "crates/yq-memory" }
+yq-companion = { path = "crates/yq-companion" }
 yq-core   = { path = "crates/yq-core" }
 yq-tui    = { path = "crates/yq-tui" }
 yq-llm    = { path = "crates/yq-llm" }

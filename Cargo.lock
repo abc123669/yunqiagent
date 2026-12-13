@@ -4326,6 +4326,7 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "yq-actor",
+ "yq-companion",
  "yq-core",
  "yq-db",
  "yq-distributed",
@@ -4342,6 +4343,23 @@ dependencies = [
  "yq-tui",
  "yq-usage",
  "zeroize",
+]
+
+[[package]]
+name = "yq-companion"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tokio",
+ "uuid",
+ "yq-core",
+ "yq-db",
+ "yq-memory",
+ "yq-redact",
 ]
 
 [[package]]

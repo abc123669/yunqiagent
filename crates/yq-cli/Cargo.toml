@@ -29,6 +29,7 @@ chrono             = { workspace = true }
 uuid               = { workspace = true }
 yq-db              = { workspace = true }
 yq-memory          = { workspace = true }
+yq-companion       = { workspace = true }
 yq-core            = { workspace = true }
 yq-tui             = { workspace = true }
 yq-llm             = { workspace = true }

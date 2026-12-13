@@ -109,6 +109,20 @@ pub fn eligible_welcome(text: &str) -> bool {
 pub async fn inspect(pool: &PgPool, owner: bool, input: &str) -> Option<String> {
     let input = input.trim();
     let (command, argument) = input.split_once(char::is_whitespace).unwrap_or((input, ""));
+    if matches!(command, "/今日" | "/today") {
+        if !owner || !enabled() {
+            return Some("这个入口未启用个人时间线。".into());
+        }
+        let rows = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            yq_companion::paths::today(pool),
+        )
+        .await;
+        return Some(match rows {
+            Ok(Ok(state)) => yq_companion::paths::render(&state),
+            _ => "暂时无法读取旅程，请检查迁移与数据库。".to_string(),
+        });
+    }
     if !matches!(command, "/回忆" | "/recall") {
         return None;
     }
