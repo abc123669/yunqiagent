@@ -1,0 +1,505 @@
+//! 伙伴运行时中枢 —— 把「读空气 / 时间间隔 / 默契演化 / 伙伴记忆三层 / 前后台同一个我 / 在场画像」
+//! 统一收口到一份可复用的逻辑，供 `repl` / `tui` / `desktop-stdio` / `serve` / `serve-kenkin` /
+//! `serve-official` / `gateway` 共同调用，避免多入口行为分裂。
+//!
+//! 铁律：本模块产出的所有上下文片段**严格只进入动态区**，绝不触碰 `StaticPrefix` 固定区。
+
+use chrono::{DateTime, Duration as ChronoDuration, Local, Timelike, Utc};
+use sqlx::PgPool;
+use yq_actor::{
+    ActorState, ChannelKind, RelationshipState, RoomReading, advance_state,
+    assemble_partner_dynamic_context, classify_error_message, detect_agreement_or_pref,
+    extract_partner_anchors, load_active_anchors, load_relationship, load_state,
+    mark_anchor_mentioned, read_the_room, render_callback_cue, render_in_character,
+    render_stage_direction, route_input, select_callback_anchor, upsert_partner_anchor,
+    upsert_relationship, upsert_state,
+};
+use yq_core::Persona;
+use yq_core::message::{Message, Role};
+use yq_core::prompt::clock::time_notice;
+use yq_core::tools::memory::{INJECTION_CHAR_BUDGET, build_context_aware_memory_block};
+use yq_memory::Memories;
+
+/// 本轮伙伴上下文准备结果（全部进动态区，零污染固定区）。
+#[derive(Debug, Clone)]
+pub struct PartnerTurnPrep {
+    /// 语境敏感精筛后的长期记忆块（空则不注入）
+    pub memory_block: String,
+    /// 动态区尾部综合说明（时间 + 读空气 + 舞台调度 + 默契 + 后台同一个我 + 记忆回调）
+    pub dynamic_context: String,
+    /// 本轮路由结果（Actor / Worker）
+    pub route: yq_actor::RouteDecision,
+    /// 本轮读空气评估（供后续气泡拆条与节奏控制）
+    pub reading: RoomReading,
+    /// 推进后的外部状态机
+    pub actor_state: ActorState,
+    /// 推进后的长期默契状态
+    pub relationship: RelationshipState,
+}
+
+/// 渠道名称标准化（与 028 `partner_presence.channel` CHECK 约束严格一致）。
+pub fn normalize_presence_channel(channel: &str) -> &'static str {
+    match channel {
+        "qq_official" => "qq_official",
+        "onebot" => "onebot",
+        "kenkin" => "kenkin",
+        "repl" => "repl",
+        "tui" => "tui",
+        "desktop" => "desktop",
+        "gateway" => "gateway",
+        _ => "repl",
+    }
+}
+
+/// 记录用户在某渠道的实时活跃（更新 24 小时作息直方图 + 最近活跃目标，供打扰成本与多端投递路由使用）。
+/// Fail-open：数据库写入失败只打 debug 日志，绝不阻断对话。
+pub async fn record_user_presence(
+    pool: &PgPool,
+    channel: &str,
+    target: &str,
+    local_hour: u32,
+) {
+    let ch = normalize_presence_channel(channel);
+    let idx = (local_hour.min(23) + 1) as i32; // PostgreSQL 数组下标从 1 开始
+    let target_clean: String = target.trim().chars().take(200).collect();
+    let res = sqlx::query(
+        "INSERT INTO partner_presence (channel, target, last_active_at, message_count, hour_histogram, updated_at)
+         VALUES ($1, $2, now(), 1,
+                 (SELECT array_agg(CASE WHEN g = $3 THEN 1 ELSE 0 END ORDER BY g) FROM generate_series(1, 24) g),
+                 now())
+         ON CONFLICT (channel) DO UPDATE SET
+             target = CASE WHEN EXCLUDED.target <> '' THEN EXCLUDED.target ELSE partner_presence.target END,
+             last_active_at = now(),
+             message_count = partner_presence.message_count + 1,
+             hour_histogram[$3] = COALESCE(partner_presence.hour_histogram[$3], 0) + 1,
+             updated_at = now()",
+    )
+    .bind(ch)
+    .bind(&target_clean)
+    .bind(idx)
+    .execute(pool)
+    .await;
+    if let Err(err) = res {
+        tracing::debug!(%err, channel = ch, "record_user_presence skipped");
+    }
+}
+
+/// 聚合近期后台活动（Life 活动 + 已投递提醒 + Hub 已完结任务），实现前后台「同一个我」的记忆连贯性。
+pub async fn build_background_self_note(
+    pool: &PgPool,
+    since: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> Option<String> {
+    let cutoff = since
+        .unwrap_or_else(|| now - ChronoDuration::hours(6))
+        .max(now - ChronoDuration::hours(24));
+    let mut notes: Vec<String> = Vec::new();
+
+    // 1) Life 近期活动
+    if let Ok(rows) = sqlx::query_as::<_, (String, String)>(
+        "SELECT kind, summary FROM life_activities
+         WHERE created_at > $1 AND summary <> ''
+         ORDER BY created_at DESC LIMIT 3",
+    )
+    .bind(cutoff)
+    .fetch_all(pool)
+    .await
+    {
+        for (kind, summary) in rows {
+            let brief: String = summary.trim().chars().take(90).collect();
+            if !brief.is_empty() {
+                notes.push(format!("后台探索[{kind}]：{brief}"));
+            }
+        }
+    }
+
+    // 2) 近期已投递的定时提醒
+    if let Ok(rows) = sqlx::query_as::<_, (String,)>(
+        "SELECT content FROM life_reminders
+         WHERE status = 'sent' AND delivered_at IS NOT NULL AND delivered_at > $1
+         ORDER BY delivered_at DESC LIMIT 2",
+    )
+    .bind(cutoff)
+    .fetch_all(pool)
+    .await
+    {
+        for (body,) in rows {
+            let brief: String = body.trim().chars().take(80).collect();
+            if !brief.is_empty() {
+                notes.push(format!("刚提醒过对方：{brief}"));
+            }
+        }
+    }
+
+    // 3) Hub 近期完结的委派任务
+    if let Ok(rows) = sqlx::query_as::<_, (String, String, String)>(
+        "SELECT id, status, goal FROM hub_tasks
+         WHERE status IN ('completed', 'failed') AND finished_at IS NOT NULL AND finished_at > $1
+         ORDER BY finished_at DESC LIMIT 3",
+    )
+    .bind(cutoff)
+    .fetch_all(pool)
+    .await
+    {
+        for (id, status, goal) in rows {
+            let brief: String = goal.trim().chars().take(70).collect();
+            let state_zh = if status == "completed" { "已完成" } else { "执行失败" };
+            notes.push(format!("后台任务 {id}（{state_zh}）：{brief}"));
+        }
+    }
+
+    if notes.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "【你刚刚在后台做过的事（保持前后台是同一个你，被问到时能自然接上）】\n- {}",
+        notes.join("\n- ")
+    ))
+}
+
+/// 为一轮真实对话准备完整的伙伴级动态上下文（不触碰任何固定区字节）。
+#[allow(clippy::too_many_arguments)]
+pub async fn prepare_partner_turn(
+    pool: &PgPool,
+    memories: &Memories,
+    persona: &Persona,
+    scope: &str,
+    channel: &str,
+    target: &str,
+    user_input: &str,
+    history: &[Message],
+    force_worker: bool,
+    consecutive_errors: usize,
+) -> PartnerTurnPrep {
+    let now = Utc::now();
+    let local_now = Local::now();
+    let local_hour = local_now.hour();
+    let local_day = local_now.date_naive();
+
+    // 1) 记录在场与 24h 作息直方图（fail-open）
+    record_user_presence(pool, channel, target, local_hour).await;
+
+    // 2) 读取并推进外部状态机 + 长期默契状态
+    let prev_actor = load_state(pool, scope)
+        .await
+        .unwrap_or_else(|_| ActorState::initial(scope, now));
+    let mut relationship = load_relationship(pool, scope)
+        .await
+        .unwrap_or_else(|_| RelationshipState::initial(scope, now));
+
+    // 取上次互动时间（若已有历史互动）
+    let last_interaction = if relationship.total_turns > 0 {
+        Some(relationship.last_seen_at)
+    } else {
+        None
+    };
+
+    // 3) 读空气（近期用户短句 + 时间间隔 + 深夜 + 连续报错）
+    let mut recent_users: Vec<&str> = history
+        .iter()
+        .rev()
+        .filter(|m| m.role == Role::User)
+        .take(2)
+        .map(|m| m.content.as_str())
+        .collect();
+    recent_users.reverse();
+    recent_users.push(user_input);
+
+    let reading = read_the_room(
+        &recent_users,
+        last_interaction,
+        now,
+        local_hour,
+        consecutive_errors,
+    );
+
+    // 4) 自动抽取三类伙伴记忆锚点（未竟之事 / 共同经历与梗 / 人物关系图谱）与默契约定
+    let extracted = extract_partner_anchors(user_input, now);
+    for anchor in &extracted {
+        let _ = upsert_partner_anchor(pool, scope, anchor).await;
+    }
+    let (agreement, pref) = detect_agreement_or_pref(user_input);
+    if let Some(ag) = agreement {
+        relationship.add_agreement(&ag);
+    }
+    if let Some((k, v)) = pref {
+        relationship.set_expression_pref(&k, &v);
+    }
+
+    // 5) 前后台「同一个我」：读取上次游标之后的后台活动
+    let background_self = build_background_self_note(pool, relationship.last_event_cursor, now).await;
+    let life_brief = background_self
+        .as_deref()
+        .and_then(|s| s.lines().nth(1))
+        .map(|l| l.trim_start_matches("- "));
+
+    // 6) 推进状态机与默契并落库
+    let actor_state = advance_state(&prev_actor, user_input, now, local_hour, life_brief);
+    relationship.record_turn(now, local_day);
+    relationship.last_event_cursor = Some(now);
+    let _ = upsert_state(pool, &actor_state).await;
+    let _ = upsert_relationship(pool, &relationship).await;
+
+    // 7) 检索记忆并做语境敏感二次精筛 + 记录召回统计
+    let recent_ctx: Vec<&str> = history
+        .iter()
+        .rev()
+        .take(4)
+        .map(|m| m.content.as_str())
+        .collect();
+    let memory_block = match memories.retrieve(user_input, 24).await {
+        Ok(hits) if !hits.is_empty() => {
+            let (block, _taken, ids) = build_context_aware_memory_block(
+                &hits,
+                user_input,
+                &recent_ctx,
+                INJECTION_CHAR_BUDGET,
+            );
+            if !ids.is_empty() {
+                let _ = memories.record_recall(&ids).await;
+            }
+            block
+        }
+        _ => String::new(),
+    };
+
+    // 8) 选出最多一条未冷却的伙伴回调线索
+    let callback_cue = match load_active_anchors(pool, scope, 25).await {
+        Ok(anchors) => {
+            if let Some(picked) = select_callback_anchor(user_input, &anchors, now) {
+                let _ = mark_anchor_mentioned(pool, picked.id).await;
+                Some(render_callback_cue(picked))
+            } else {
+                None
+            }
+        }
+        Err(_) => None,
+    };
+
+    // 9) 意图双轨路由与动态区尾部拼装
+    let route = route_input(user_input, force_worker);
+    let stage = if route.track == yq_actor::Track::Actor {
+        Some(render_stage_direction(&actor_state, persona))
+    } else {
+        None
+    };
+    let room_hint = reading.render_dynamic_hint();
+    let rel_tail = relationship.render_dynamic_tail(now);
+    let time_notice_text = time_notice(local_now);
+
+    let dynamic_context = assemble_partner_dynamic_context(
+        &time_notice_text,
+        Some(&room_hint),
+        stage.as_deref(),
+        Some(&rel_tail),
+        background_self.as_deref(),
+        None,
+        callback_cue.as_deref(),
+    );
+
+    PartnerTurnPrep {
+        memory_block,
+        dynamic_context,
+        route,
+        reading,
+        actor_state,
+        relationship,
+    }
+}
+
+/// 当调用链路异常时，按角色人设执行 Anti-OOC 拦截兜底。
+pub fn render_partner_fault(
+    raw_error: &str,
+    persona: &Persona,
+    mood_valence: f32,
+    include_code: bool,
+) -> String {
+    let fault = classify_error_message(raw_error);
+    render_in_character(fault, persona, mood_valence, include_code)
+}
+
+/// 根据当前渠道与读空气结果决定是否拆气泡发送（仅对日常闲聊生效，绝不破坏代码块或日志）。
+pub fn format_partner_bubbles(
+    raw_reply: &str,
+    route: &yq_actor::RouteDecision,
+    reading: &RoomReading,
+    channel: ChannelKind,
+) -> Vec<yq_actor::Bubble> {
+    if matches!(channel, ChannelKind::TerminalRepl | ChannelKind::Desktop)
+        || route.track != yq_actor::Track::Actor
+        || yq_actor::classify_worker_output(raw_reply) == yq_actor::WorkerOutputKind::StructuredArtifact
+    {
+        return vec![yq_actor::Bubble {
+            text: raw_reply.to_string(),
+            delay_ms: 0,
+        }];
+    }
+    let bubbles = yq_actor::split_into_bubbles(raw_reply, reading.recommended_max_bubbles);
+    if bubbles.is_empty() {
+        vec![yq_actor::Bubble {
+            text: raw_reply.to_string(),
+            delay_ms: 0,
+        }]
+    } else {
+        bubbles
+    }
+}
+
+/// 构造 REPL 终端的交互式 `ask_user` 提问回调（Unix 下直连 `/dev/tty`，避免与主输入循环锁 stdin 死锁）。
+pub fn build_repl_asker() -> Option<yq_core::tools::ask_user::AskUserFn> {
+    #[cfg(unix)]
+    {
+        if std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/tty")
+            .is_err()
+        {
+            return None;
+        }
+        Some(std::sync::Arc::new(|req| {
+            Box::pin(async move {
+                let prompt = req.render_for_human();
+                tokio::task::spawn_blocking(move || {
+                    use std::io::{BufRead, BufReader, Write};
+                    let mut tty_out = std::fs::OpenOptions::new()
+                        .write(true)
+                        .open("/dev/tty")
+                        .map_err(|e| format!("打开 /dev/tty 失败: {e}"))?;
+                    writeln!(tty_out, "\n❓ [伙伴想和你确认一下]\n{prompt}")
+                        .map_err(|e| e.to_string())?;
+                    write!(tty_out, "你的回答 > ").map_err(|e| e.to_string())?;
+                    let _ = tty_out.flush();
+                    let tty_in = std::fs::OpenOptions::new()
+                        .read(true)
+                        .open("/dev/tty")
+                        .map_err(|e| format!("读取 /dev/tty 失败: {e}"))?;
+                    let mut reader = BufReader::new(tty_in);
+                    let mut buf = String::new();
+                    reader
+                        .read_line(&mut buf)
+                        .map_err(|e| format!("读取终端回答失败: {e}"))?;
+                    Ok(buf.trim().to_string())
+                })
+                .await
+                .map_err(|e| format!("终端提问任务失败: {e}"))?
+            })
+        }))
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
+/// 异步连发防抖聚合器：包装 `yq_actor::BurstBuffer`，用于 IM（OneBot / Kenkin / QQ Official）
+/// 将短时间连发的多条碎消息合并为一条完整语境再交付模型；遇到明确任务则立即冲刷放出。
+#[derive(Clone)]
+pub struct AsyncBurstDebouncer {
+    window_ms: u64,
+    inner: std::sync::Arc<tokio::sync::Mutex<DebouncerState>>,
+}
+
+struct DebouncerState {
+    buffer: yq_actor::BurstBuffer,
+    generations: std::collections::HashMap<String, u64>,
+}
+
+impl AsyncBurstDebouncer {
+    pub fn new(window_ms: u64) -> Self {
+        let clamped = window_ms.clamp(200, 10_000);
+        Self {
+            window_ms: clamped,
+            inner: std::sync::Arc::new(tokio::sync::Mutex::new(DebouncerState {
+                buffer: yq_actor::BurstBuffer::new(clamped),
+                generations: std::collections::HashMap::new(),
+            })),
+        }
+    }
+
+    /// 提交一条新消息：
+    /// - 若 `bypass_debounce == true`（明确任务 / 强制唤醒），立即连同已有缓存一起冲刷返回 `Some(merged)`；
+    /// - 否则等待防抖窗口结束：若期间有新消息到达，较早的调用返回 `None`（交由最新一条合并送出），
+    ///   最后一条在静默满窗后返回 `Some(merged)`。
+    pub async fn submit(&self, session_key: &str, text: &str, bypass_debounce: bool) -> Option<String> {
+        let now = Utc::now();
+        let my_gen = {
+            let mut guard = self.inner.lock().await;
+            guard.buffer.push(session_key, text, now);
+            let gen_slot = guard
+                .generations
+                .entry(session_key.to_string())
+                .or_insert(0);
+            *gen_slot = gen_slot.wrapping_add(1);
+            let g = *gen_slot;
+            if bypass_debounce {
+                return guard.buffer.flush_now(session_key);
+            }
+            g
+        };
+
+        tokio::time::sleep(std::time::Duration::from_millis(self.window_ms)).await;
+
+        let mut guard = self.inner.lock().await;
+        if guard.generations.get(session_key).copied() != Some(my_gen) {
+            // 窗口内又有新消息到来，让后续那条负责合并放出
+            return None;
+        }
+        guard.buffer.flush_now(session_key)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn async_burst_debouncer_merges_rapid_messages_and_flushes_immediately_on_task() {
+        let debouncer = AsyncBurstDebouncer::new(220);
+        let d1 = debouncer.clone();
+        let d2 = debouncer.clone();
+        let h1 = tokio::spawn(async move { d1.submit("s1", "等一下", false).await });
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        let h2 = tokio::spawn(async move { d2.submit("s1", "我补一句", false).await });
+
+        let r1 = h1.await.unwrap();
+        let r2 = h2.await.unwrap();
+        assert!(r1.is_none(), "较早的碎消息应让给后到消息合并");
+        assert_eq!(r2.as_deref(), Some("等一下\n我补一句"));
+
+        // 任务类消息直接绕过防抖立即放出
+        let immediate = debouncer.submit("s2", "帮我查磁盘空间", true).await;
+        assert_eq!(immediate.as_deref(), Some("帮我查磁盘空间"));
+    }
+
+    #[test]
+    fn format_partner_bubbles_preserves_code_artifacts_and_splits_casual_chat() {
+        let now = Utc::now();
+        let reading = read_the_room(&["在吗", "吃饭没"], Some(now), now, 19, 0);
+        let actor_route = route_input("哈哈今天好累", false);
+
+        // 日常 IM 闲聊拆成短气泡且遵守 recommended_max_bubbles
+        let bubbles = format_partner_bubbles(
+            "呀吼！<split>刚忙完手头这阵儿。<split>快去吃口热乎的！",
+            &actor_route,
+            &reading,
+            ChannelKind::ImPrivate,
+        );
+        assert!(bubbles.len() <= reading.recommended_max_bubbles);
+        assert!(!bubbles.is_empty());
+
+        // 代码块/结构化产物严禁去格式化或拆条
+        let code = "```rust\nfn main() {}\n```";
+        let kept = format_partner_bubbles(code, &actor_route, &reading, ChannelKind::ImPrivate);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].text, code);
+    }
+
+    #[test]
+    fn normalize_presence_channel_maps_known_and_unknown_safely() {
+        assert_eq!(normalize_presence_channel("qq_official"), "qq_official");
+        assert_eq!(normalize_presence_channel("kenkin"), "kenkin");
+        assert_eq!(normalize_presence_channel("gateway"), "gateway");
+        assert_eq!(normalize_presence_channel("unknown_xyz"), "repl");
+    }
+}

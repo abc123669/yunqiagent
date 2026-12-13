@@ -60,6 +60,15 @@ pub enum PersonaAction {
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
+    /// 一键回滚人格设定（默认回滚最近一次变更，也可指定目标版本号）
+    Rollback {
+        /// 可选目标版本号（如 `--version 2`）；省略则回滚到上一版
+        #[arg(long)]
+        version: Option<u32>,
+        /// 回滚原因（记入审计日志）
+        #[arg(long, default_value = "CLI 一键回滚")]
+        reason: String,
+    },
 }
 
 /// 字段类型：单值还是列表。
@@ -316,6 +325,17 @@ pub fn cmd_persona(action: PersonaAction) -> Result<()> {
             } else {
                 println!("{}", serde_json::to_string_pretty(&entries)?);
             }
+            Ok(())
+        }
+        PersonaAction::Rollback { version, reason } => {
+            let restored = store
+                .rollback("cli", &reason, version)
+                .map_err(|e| anyhow::anyhow!(e))?;
+            println!(
+                "✅ 已回滚人格设定（version=v{}，name={}，tone={}，address={}）",
+                restored.version, restored.name, restored.tone, restored.address
+            );
+            println!("   文件: {}（下次启动生效）", path.display());
             Ok(())
         }
     }

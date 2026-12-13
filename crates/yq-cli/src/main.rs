@@ -28,9 +28,12 @@ mod config;
 mod delivery;
 mod desktop;
 mod gate;
+mod gateway;
 mod life_cli;
 mod notify;
+mod partner_runtime;
 mod persona_cli;
+mod remote_auth;
 mod shared;
 mod state;
 mod stop;
@@ -43,7 +46,6 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use chrono::Timelike;
 use clap::{Parser, Subcommand};
 use uuid::Uuid;
 use yq_core::message::Message;
@@ -277,6 +279,16 @@ enum Command {
         #[arg(long, default_value_t = 5)]
         limit: usize,
     },
+
+    /// 启动统一本地/内网 HTTP + WebSocket 跨端网关（实时会话同步、主动推送、状态与审计查询）
+    Gateway {
+        /// 监听地址（默认读 [gateway].bind 或 127.0.0.1:7430）
+        #[arg(long)]
+        bind: Option<String>,
+        /// 可选 Bearer Token（覆盖 [gateway].auth_token 或 YQ_GATEWAY_TOKEN）
+        #[arg(long)]
+        token: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
@@ -341,6 +353,30 @@ enum MemAction {
         kind: Option<String>,
         /// 返回条数上限
         #[arg(long, default_value_t = 20)]
+        limit: i64,
+    },
+    /// 手动触发一次记忆睡眠整理（提炼长期认知、消解冲突、合并重复、软遗忘冷归档）
+    Consolidate {
+        /// 仅预览将执行的整理动作，不修改数据库
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// 列出已移入冷归档的记忆（可追溯、可一键恢复）
+    Archived {
+        #[arg(long, default_value_t = 30)]
+        limit: i64,
+    },
+    /// 一键恢复被冷归档或被冲突降权的记忆
+    Restore {
+        /// 记忆 ID
+        id: i64,
+    },
+    /// 查看伙伴自治动作审计日志（记忆整理 / 冷归档 / 冲突降权 / 恢复等）
+    Audit {
+        /// 按目标类别过滤（如 memory / memory_store）
+        #[arg(long)]
+        kind: Option<String>,
+        #[arg(long, default_value_t = 30)]
         limit: i64,
     },
 }
@@ -542,6 +578,7 @@ async fn main() -> Result<()> {
             task_id,
             limit,
         } => cmd_checkpoint(dir, task_id, limit),
+        Command::Gateway { bind, token } => gateway::run_gateway(bind, token).await,
     }
 }
 
@@ -2151,6 +2188,10 @@ struct SessionStore {
     /// `None` = 未接线（`fetch` 诚实失败）。用 `with_fetcher` 装配，
     /// 与 `with_usage_wire` 同一套路，`new` 的签名不变。
     fetcher: Option<yq_core::tools::fetch::FetchFn>,
+    /// 远程聊天经认证管理员的只读固定区前缀。
+    remote_admin_prefix: Arc<StaticPrefix>,
+    /// 远程分级授权配置（`[remote_auth]`）。
+    remote_auth: crate::config::RemoteAuthConfig,
 }
 
 impl SessionStore {
@@ -2185,6 +2226,17 @@ impl SessionStore {
                     "仅可使用当前会话提供的工具。需要操作主机、工作区或委派时，请引导用户去已授权的入口。",
                 ))
             },
+            remote_admin_prefix: {
+                let persona = load_persona();
+                let worker_prompt = persona.render_worker_system_prompt();
+                Arc::new(StaticPrefix::build(
+                    &worker_prompt,
+                    &ToolRegistry::render_for_remote_admin_readonly(),
+                    &persona,
+                    "当前会话已通过远程本人只读授权，可使用只读检索、文件读取、联网取页、记忆与澄清工具；涉及写文件或执行命令的高危动作需走确认门禁或本机终端。",
+                ))
+            },
+            remote_auth: crate::config::RemoteAuthConfig::default(),
             trusted_private_session: None,
             shared,
             delegator,
@@ -2225,6 +2277,12 @@ impl SessionStore {
         self
     }
 
+    /// 注入 `[remote_auth]` 远程聊天本人分级授权配置。
+    fn with_remote_auth(mut self, cfg: crate::config::RemoteAuthConfig) -> Self {
+        self.remote_auth = cfg;
+        self
+    }
+
     /// 取（或按会话键新建）该会话的 Agent 实例（R18 核心）。
     fn agent_for(&mut self, key: &str) -> Result<Arc<Agent>> {
         if let Some(a) = self.agents.get(key).cloned() {
@@ -2233,21 +2291,25 @@ impl SessionStore {
             self.stop_flags.touch(key);
             return Ok(a);
         }
-        let trusted = self.trusted_private_session.as_deref() == Some(key);
-        // 授权私聊是操作员本人入口，和 REPL / TUI 一样受同一条可选边界；
-        // 非受信会话本来就只有 memory / todo，没有文件系统工具。
-        let boundary = if trusted {
-            self.interactive_boundary.clone()
-        } else {
-            None
+        let tier = crate::remote_auth::resolve_remote_tier(
+            key,
+            self.trusted_private_session.as_deref(),
+            &self.remote_auth,
+        );
+        // TrustedOwner 与 AdminReadonly 均受可选工作区边界保护；Guest 仅 memory/todo/ask_user。
+        let boundary = match tier {
+            crate::remote_auth::RemoteTier::TrustedOwner
+            | crate::remote_auth::RemoteTier::AdminReadonly => self.interactive_boundary.clone(),
+            crate::remote_auth::RemoteTier::Guest => None,
+        };
+        let chosen_prefix = match tier {
+            crate::remote_auth::RemoteTier::TrustedOwner => self.prefix.clone(),
+            crate::remote_auth::RemoteTier::AdminReadonly => self.remote_admin_prefix.clone(),
+            crate::remote_auth::RemoteTier::Guest => self.remote_prefix.clone(),
         };
         let mut agent = build_agent_from(
             self.llm_config.clone(),
-            if trusted {
-                self.prefix.clone()
-            } else {
-                self.remote_prefix.clone()
-            },
+            chosen_prefix,
             self.memories.for_conversation(key),
             Some(self.pool.clone()),
             // 每会话共享同一个委派回调（Arc 闭包持 hub 句柄，安全）
@@ -2259,8 +2321,20 @@ impl SessionStore {
             Some((*self.shared).clone()),
             boundary,
         )?;
-        if !trusted {
-            agent.restrict_remote_tools();
+        match tier {
+            crate::remote_auth::RemoteTier::TrustedOwner => {}
+            crate::remote_auth::RemoteTier::AdminReadonly => {
+                let allowed: Vec<&str> = self
+                    .remote_auth
+                    .readonly_tools
+                    .iter()
+                    .map(String::as_str)
+                    .collect();
+                agent.restrict_tools(&allowed);
+            }
+            crate::remote_auth::RemoteTier::Guest => {
+                agent.restrict_remote_tools();
+            }
         }
         let agent = Arc::new(agent);
         // P4 采集：接线开启时为该会话装独立 recorder
@@ -2686,6 +2760,84 @@ async fn cmd_mem(action: MemAction) -> Result<()> {
                 }
             }
         }
+        MemAction::Consolidate { dry_run } => {
+            let out = yq_life::consolidation::run_sleep_consolidation(
+                memories.pool(),
+                &yq_memory::ConsolidationPolicy::default(),
+                chrono::Utc::now(),
+                0,
+                true,
+                dry_run,
+            )
+            .await?;
+            let r = &out.consolidation;
+            println!(
+                "{} 睡眠整理完成：扫描 {} 条 | 提炼 {} 条 | 合并 {} 条 | 冲突降权 {} 条 | 软遗忘 {} 条 | 收割关心线索 {} 条",
+                if dry_run { "🧪 [DRY-RUN]" } else { "✅" },
+                r.scanned,
+                r.distilled,
+                r.merged,
+                r.superseded,
+                r.forgotten,
+                out.care_cues_added
+            );
+            for act in &r.actions {
+                println!("  · {:?}", act);
+            }
+        }
+        MemAction::Archived { limit } => {
+            let rows = memories.list_archived(limit).await?;
+            if rows.is_empty() {
+                println!("（当前没有冷归档记忆）");
+            } else {
+                println!("冷归档记忆（共 {} 条，可用 `yunqiagent mem restore <id>` 一键恢复）：", rows.len());
+                for r in rows {
+                    println!(
+                        "  id={} [{}] 归档时间={} 原因={} | {}",
+                        r.id,
+                        r.kind,
+                        r.archived_at.as_deref().unwrap_or("-"),
+                        r.reason.as_deref().unwrap_or("-"),
+                        r.content
+                    );
+                }
+            }
+        }
+        MemAction::Restore { id } => {
+            if memories.restore(id, "cli").await? {
+                println!("✅ 已一键恢复记忆 id={id}（原重要度与生效状态已恢复，审计日志已标记回滚）。");
+            } else {
+                println!("未找到可恢复的冷归档或降权记忆 id={id}。");
+            }
+        }
+        MemAction::Audit { kind, limit } => {
+            let rows = yq_memory::recent_audit(memories.pool(), kind.as_deref(), limit).await?;
+            if rows.is_empty() {
+                println!("（暂无自治动作审计记录）");
+            } else {
+                println!("伙伴自治审计日志（最近 {} 条）：", rows.len());
+                for e in rows {
+                    let rev = if e.reverted_at.is_some() {
+                        "已回滚"
+                    } else if e.reversible {
+                        "可恢复"
+                    } else {
+                        "-"
+                    };
+                    println!(
+                        "  #{} {} | actor={} action={} target={}:{} [{}] | {}",
+                        e.id,
+                        e.created_at.format("%Y-%m-%d %H:%M"),
+                        e.actor,
+                        e.action,
+                        e.target_kind,
+                        e.target_id,
+                        rev,
+                        e.reason
+                    );
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -3057,6 +3209,16 @@ async fn archive_session_summary(memories: &Memories, session_id: Uuid, history:
     {
         tracing::warn!("写入会话归档摘要失败（已忽略）: {}", e);
     }
+    // 自动从本次会话的用户发言里收割轻量「未竟之事 / 近期关注点」注入 life 关注池
+    let user_texts: Vec<&str> = history
+        .iter()
+        .filter(|m| m.role == yq_core::message::Role::User)
+        .map(|m| m.content.as_str())
+        .collect();
+    let cues = yq_life::consolidation::extract_care_cues(&user_texts);
+    if !cues.is_empty() {
+        let _ = yq_life::consolidation::persist_care_cues(memories.pool(), &cues).await;
+    }
 }
 
 async fn latest_session_id(pool: &sqlx::PgPool) -> Option<Uuid> {
@@ -3086,7 +3248,10 @@ async fn cmd_repl(
 
     // 记忆仓储先建好再构造 Agent —— memory 工具需要它
     // pool 已有（供 Memories 用），顺带交给 Agent 做审计落库
-    let agent = build_agent(prefix.clone(), memories.clone(), Some(pool.clone()))?;
+    let mut agent = build_agent(prefix.clone(), memories.clone(), Some(pool.clone()))?;
+    if io::stdin().is_terminal() {
+        agent.set_asker(partner_runtime::build_repl_asker());
+    }
     announce_workspace_boundary(&agent);
 
     let session_id = match session {
@@ -3133,8 +3298,8 @@ async fn cmd_repl(
     // 这样「关掉终端再打开还能接着聊」两条入口才一致。随机 UUID 的新会话
     // 查不到行，行为与从前完全相同。
     let persona = load_persona();
-    let mut actor_state =
-        yq_actor::ActorState::initial(format!("repl:{session_id}"), chrono::Utc::now());
+    let repl_scope = format!("repl:{session_id}");
+    let mut consecutive_errors: usize = 0;
 
     let mut history: Vec<Message> = load_session_history(&pool, session_id).await;
     if !history.is_empty() {
@@ -3204,54 +3369,27 @@ async fn cmd_repl(
             tracing::warn!("写入用户消息失败: {}", e);
         }
 
-        // 2) 检索相关记忆（阶段一为基础实现：按重要度取最近若干条）
-        //
-        // 用 build_memory_block 做**字符预算裁剪**：记忆条数会随使用增长，
-        // 全量注入迟早吃爆 context。这里只把预算内的条目拼成一段文本。
-        let injected: Vec<String> = match memories
-            .retrieve(input, agent_config_memory_limit() as usize)
-            .await
-        {
-            Ok(rows) => {
-                let items: Vec<(String, String)> = rows
-                    .iter()
-                    .map(|m| (m.prompt_kind(), m.content.clone()))
-                    .collect();
-                let (block, taken) = yq_core::tools::memory::build_memory_block(
-                    &items,
-                    yq_core::tools::memory::INJECTION_CHAR_BUDGET,
-                );
-                if taken < rows.len() {
-                    tracing::debug!("记忆注入裁剪：{} 条中纳入 {} 条", rows.len(), taken);
-                }
-                if block.trim().is_empty() {
-                    Vec::new()
-                } else {
-                    vec![block]
-                }
-            }
-            Err(e) => {
-                tracing::warn!("记忆检索失败（已跳过注入）: {}", e);
-                Vec::new()
-            }
-        };
-
-        // 3) 表里双轨路由与外部状态机推进（日常闲聊注入舞台调度，明确任务冷静执行）
-        let route = yq_actor::route_input(input, false);
-        actor_state = yq_actor::advance_state(
-            &actor_state,
+        // 2) 伙伴级动态上下文准备（在场画像 + 语境敏感记忆精筛 + 读空气 + 默契 + 前后台同一个我 + 记忆回调）
+        let prep = partner_runtime::prepare_partner_turn(
+            &pool,
+            &memories,
+            &persona,
+            &repl_scope,
+            "repl",
+            &repl_scope,
             input,
-            chrono::Utc::now(),
-            chrono::Local::now().hour(),
-            None,
-        );
-        let stage_context = if route.track == yq_actor::Track::Actor {
-            Some(yq_actor::render_stage_direction(&actor_state, &persona))
+            &history,
+            false,
+            consecutive_errors,
+        )
+        .await;
+        let injected: Vec<String> = if prep.memory_block.trim().is_empty() {
+            Vec::new()
         } else {
-            None
+            vec![prep.memory_block.clone()]
         };
 
-        // 4) 调用 Agent（流式回调直接打印）
+        // 3) 调用 Agent（流式回调直接打印；动态区尾部带完整伙伴上下文，绝不污染固定区）
         print!("🤖 ");
         io::stdout().flush().ok();
 
@@ -3259,7 +3397,7 @@ async fn cmd_repl(
             .respond_with_context(
                 &history,
                 &injected,
-                stage_context.as_deref(),
+                Some(prep.dynamic_context.as_str()),
                 input,
                 |delta| {
                     print!("{}", delta);
@@ -3275,13 +3413,20 @@ async fn cmd_repl(
             )
             .await
         {
-            Ok(r) => r,
+            Ok(r) => {
+                consecutive_errors = 0;
+                r
+            }
             Err(e) => {
+                consecutive_errors = consecutive_errors.saturating_add(1);
                 let raw_err = yq_redact::redact_secrets(&e.to_string());
                 tracing::error!("REPL 调用模型失败: {}", raw_err);
-                let fault = yq_actor::classify_error_message(&raw_err);
-                let in_char =
-                    yq_actor::render_in_character(fault, &persona, actor_state.mood_valence, true);
+                let in_char = partner_runtime::render_partner_fault(
+                    &raw_err,
+                    &persona,
+                    prep.actor_state.mood_valence,
+                    true,
+                );
                 println!("\n{in_char}");
                 continue;
             }
@@ -3344,11 +3489,6 @@ async fn cmd_repl(
     }
 
     Ok(())
-}
-
-/// REPL 记忆注入条数上限。
-fn agent_config_memory_limit() -> i64 {
-    AgentConfig::default().memory_limit
 }
 
 /// `serve`：启动 QQ 服务（OneBot11 + 非阻塞心跳）。
@@ -3436,7 +3576,9 @@ async fn cmd_serve(
     // `[hub].interactive_workspace` 非空时，授权私聊也收进这条边界。
     .with_interactive_boundary(interactive_boundary(&app_cfg)?)
     // 前台联网取页：白名单与正文上限取 `[life]`。
-    .with_fetcher(fetcher_for(&app_cfg));
+    .with_fetcher(fetcher_for(&app_cfg))
+    // 远程聊天本人分级授权（`[remote_auth]`）
+    .with_remote_auth(app_cfg.remote_auth.clone());
     let trusted_gateway = mode_str == "forward"
         && (endpoint.starts_with("wss://")
             || endpoint.strip_prefix("ws://").is_some_and(|rest| {
@@ -3538,6 +3680,12 @@ async fn cmd_serve(
 
     let policy = TriggerPolicy::default();
     let mut self_id: i64 = 0;
+    let burst_debouncer = partner_runtime::AsyncBurstDebouncer::new(1_200);
+    let persona_shared = Arc::new(load_persona());
+    let channel_label = if use_kenkin { "kenkin" } else { "onebot" };
+    let confirm_gate = Arc::new(tokio::sync::Mutex::new(
+        crate::remote_auth::RemoteConfirmGate::default(),
+    ));
 
     loop {
         // 1) 非阻塞取心跳产出（绝不 await，绝不阻塞消息处理）
@@ -3634,124 +3782,230 @@ async fn cmd_serve(
             continue;
         }
 
-        // 5) 普通消息：spawn 独立 task 处理（与官方路径同构）
-        //
-        // 此前主循环**原地 await** respond：一个会话跑长任务期间整条
-        // OneBot 链路被占死，后续消息（包括 /stop）根本读不到——这正是
-        // R21「StopSignal 从不 trigger」的根因之一。现在：
-        //   · R18：取**该会话的** Agent 实例（journal/todo 隔离）
-        //   · R21：复位该会话停止标志、只清该会话的操作日志，
-        //     并把该会话的 signal 传进 respond —— /stop 能真正打断它
-        //   · R20：begin_active 挂起逐出保护，处理结束（含 panic）自动解除
-        //   · P0：全局并发闸门（try_acquire 快速拒绝，**不排队**）
+        // 4b) 远程管理员写/高危操作确认门禁（`/confirm <code>` 或 `/request-write <tool> <desc>`）
+        if let Some(code) = crate::remote_auth::parse_confirm_command(&msg.text) {
+            let notice = match confirm_gate
+                .lock()
+                .await
+                .consume(&key, &code, chrono::Utc::now())
+            {
+                Ok(entry) => {
+                    let _ = yq_memory::write_audit(
+                        &pool,
+                        &key,
+                        "remote_confirm",
+                        "remote_tool",
+                        &entry.tool_name,
+                        Some(&key),
+                        &entry.summary,
+                        serde_json::json!({"code": entry.code}),
+                        false,
+                    )
+                    .await;
+                    format!(
+                        "✅ 已核销确认码 {}（工具：{}，说明：{}）。",
+                        entry.code, entry.tool_name, entry.summary
+                    )
+                }
+                Err(reason) => format!("⚠️ 确认失败：{reason}"),
+            };
+            let action = match msg.kind {
+                yq_qq::MessageKind::Group => {
+                    yq_onebot::Action::send_group_msg(msg.group_id.unwrap_or(0), notice)
+                }
+                yq_qq::MessageKind::Private => {
+                    yq_onebot::Action::send_private_msg(msg.user_id, notice)
+                }
+            };
+            let _ = actions.send(action).await;
+            continue;
+        }
+        if let Some(rest) = msg.text.trim().strip_prefix("/request-write ") {
+            let tier = crate::remote_auth::resolve_remote_tier(
+                &key,
+                None,
+                &app_cfg.remote_auth,
+            );
+            let notice = if tier == crate::remote_auth::RemoteTier::AdminReadonly {
+                let mut parts = rest.trim().splitn(2, ' ');
+                let tool = parts.next().unwrap_or("write");
+                let summary = parts.next().unwrap_or("远程写操作申请");
+                let issued = confirm_gate.lock().await.issue(
+                    &key,
+                    tool,
+                    summary,
+                    app_cfg.remote_auth.confirm_ttl_secs,
+                    chrono::Utc::now(),
+                );
+                format!(
+                    "🔒 已为高危动作 `{}` 生成确认码：{}（{} 秒内有效）。确认执行请回复：/confirm {}",
+                    issued.tool_name,
+                    issued.code,
+                    app_cfg.remote_auth.confirm_ttl_secs,
+                    issued.code
+                )
+            } else {
+                "⚠️ 当前账号未列入 [remote_auth].admin_users，无法申请远程写操作确认码。".into()
+            };
+            let action = match msg.kind {
+                yq_qq::MessageKind::Group => {
+                    yq_onebot::Action::send_group_msg(msg.group_id.unwrap_or(0), notice)
+                }
+                yq_qq::MessageKind::Private => {
+                    yq_onebot::Action::send_private_msg(msg.user_id, notice)
+                }
+            };
+            let _ = actions.send(action).await;
+            continue;
+        }
+
+        // 5) 普通消息：连发防抖（BurstBuffer）→ 并发闸门 → 伙伴动态上下文 → 气泡节奏发送
         {
-            // ── P0 全局并发闸门 ──
-            //
-            // 进程级共享信号量：拿不到许可就**立刻**拒绝，任务根本不 spawn。
-            // 排队会把洪峰变成内存积压（每个排队任务都占着 Agent 实例、
-            // 历史快照与逐出守卫），且 /stop 语义会错乱。
-            //
-            // 闸门在**取 Agent 之前**取：闸门满时连 Agent 都不必构造。
-            let Some(message_permit) = crate::gate::try_acquire_message_permit() else {
-                tracing::warn!("全局并发闸门已满，快速拒绝消息（会话 {key}）");
-                let action = match msg.kind {
-                    yq_qq::MessageKind::Group => {
-                        yq_onebot::Action::send_group_msg(msg.group_id.unwrap_or(0), OVERLOAD_TEXT)
-                    }
-                    yq_qq::MessageKind::Private => {
-                        yq_onebot::Action::send_private_msg(msg.user_id, OVERLOAD_TEXT)
-                    }
-                };
-                let _ = actions.send(action).await;
-                continue;
-            };
-
-            let active_guard = store.lock().await.begin_active(&key);
-            let Some(active_guard) = active_guard else {
-                let action = match msg.kind {
-                    yq_qq::MessageKind::Group => yq_onebot::Action::send_group_msg(
-                        msg.group_id.unwrap_or(0),
-                        SESSION_BUSY_TEXT,
-                    ),
-                    yq_qq::MessageKind::Private => {
-                        yq_onebot::Action::send_private_msg(msg.user_id, SESSION_BUSY_TEXT)
-                    }
-                };
-                let _ = actions.send(action).await;
-                continue;
-            };
-
-            let (agent, signal) = {
-                let mut s = store.lock().await;
-                let agent = match s.agent_for(&key) {
-                    Ok(a) => a,
-                    Err(e) => {
-                        tracing::error!("构造会话 Agent 失败: {}", e);
-                        let _ = actions
-                            .send(yq_onebot::Action::send_group_msg(
-                                msg.group_id.unwrap_or(0),
-                                format!("（内部错误：{e}）"),
-                            ))
-                            .await;
-                        continue;
-                    }
-                };
-                let signal = s.signal_for(&key);
-                signal.reset();
-                // 新一轮开始，只清空**该会话**上一轮的操作日志（R18）
-                agent.clear_journal();
-                (agent, signal)
-            };
-
+            let debouncer = burst_debouncer.clone();
             let store = store.clone();
             let actions = actions.clone();
             let pool = pool.clone();
             let memories = memories.for_conversation(&key);
+            let persona = Arc::clone(&persona_shared);
+            let key_owned = key.clone();
+            let msg_owned = msg.clone();
+            let initial_route = yq_actor::route_input(&msg.text, false);
 
             tokio::spawn(async move {
-                // 许可随整个任务存活：任务结束（含 panic）时自动释放。
-                // 绝不能提前 drop —— 否则闸门形同虚设。
-                let _message_permit = message_permit;
-                let _ = &active_guard; // 守卫随任务存活，Drop 时解除逐出保护
-
-                // 5a) 检索记忆注入（按字符预算裁剪，避免长会话吃爆 context）
-                let injected: Vec<String> = match memories
-                    .retrieve(&msg.text, agent_config_memory_limit() as usize)
+                // 5.0) 连发合并防抖：日常短句在 1200ms 窗口内自动聚合，明确任务立即冲刷放行
+                let Some(merged_text) = debouncer
+                    .submit(&key_owned, &msg_owned.text, initial_route.bypass_timing_gate)
                     .await
-                {
-                    Ok(rows) => {
-                        let items: Vec<(String, String)> = rows
-                            .iter()
-                            .map(|m| (m.prompt_kind(), m.content.clone()))
-                            .collect();
-                        let (block, taken) = yq_core::tools::memory::build_memory_block(
-                            &items,
-                            yq_core::tools::memory::INJECTION_CHAR_BUDGET,
-                        );
-                        if taken < items.len() {
-                            tracing::debug!("记忆注入裁剪：{} 条中纳入 {} 条", items.len(), taken);
-                        }
-                        if block.trim().is_empty() {
-                            Vec::new()
-                        } else {
-                            vec![block]
-                        }
-                    }
-                    Err(e) => {
-                        tracing::warn!("记忆检索失败（已跳过注入）: {}", e);
-                        Vec::new()
-                    }
+                else {
+                    return;
                 };
 
-                // 5b) 取该会话历史（锁内只读，respond 在锁外跑）
-                let history = { store.lock().await.history_of(&key) };
+                let Some(message_permit) = crate::gate::try_acquire_message_permit() else {
+                    tracing::warn!("全局并发闸门已满，快速拒绝消息（会话 {key_owned}）");
+                    let action = match msg_owned.kind {
+                        yq_qq::MessageKind::Group => yq_onebot::Action::send_group_msg(
+                            msg_owned.group_id.unwrap_or(0),
+                            OVERLOAD_TEXT,
+                        ),
+                        yq_qq::MessageKind::Private => {
+                            yq_onebot::Action::send_private_msg(msg_owned.user_id, OVERLOAD_TEXT)
+                        }
+                    };
+                    let _ = actions.send(action).await;
+                    return;
+                };
+                let _message_permit = message_permit;
 
-                // 5c) 调 Agent（传入**该会话的** StopSignal，/stop 才能打断它）
+                let active_guard = store.lock().await.begin_active(&key_owned);
+                let Some(active_guard) = active_guard else {
+                    let action = match msg_owned.kind {
+                        yq_qq::MessageKind::Group => yq_onebot::Action::send_group_msg(
+                            msg_owned.group_id.unwrap_or(0),
+                            SESSION_BUSY_TEXT,
+                        ),
+                        yq_qq::MessageKind::Private => {
+                            yq_onebot::Action::send_private_msg(msg_owned.user_id, SESSION_BUSY_TEXT)
+                        }
+                    };
+                    let _ = actions.send(action).await;
+                    return;
+                };
+                let _ = &active_guard;
+
+                let (agent, signal) = {
+                    let mut s = store.lock().await;
+                    let agent = match s.agent_for(&key_owned) {
+                        Ok(a) => a,
+                        Err(e) => {
+                            tracing::error!("构造会话 Agent 失败: {}", e);
+                            let in_char = partner_runtime::render_partner_fault(
+                                &e.to_string(),
+                                &persona,
+                                0.0,
+                                false,
+                            );
+                            let action = match msg_owned.kind {
+                                yq_qq::MessageKind::Group => yq_onebot::Action::send_group_msg(
+                                    msg_owned.group_id.unwrap_or(0),
+                                    in_char,
+                                ),
+                                yq_qq::MessageKind::Private => {
+                                    yq_onebot::Action::send_private_msg(msg_owned.user_id, in_char)
+                                }
+                            };
+                            let _ = actions.send(action).await;
+                            return;
+                        }
+                    };
+                    let signal = s.signal_for(&key_owned);
+                    signal.reset();
+                    agent.clear_journal();
+                    (agent, signal)
+                };
+
+                // 5a) 取该会话历史（锁内只读，respond 在锁外跑）
+                let history = { store.lock().await.history_of(&key_owned) };
+
+                // 5b) 伙伴动态上下文（读空气 + 记忆二次精筛 + 默契 + 前后台同一个我 + 记忆回调）
+                let target_id = match msg_owned.kind {
+                    yq_qq::MessageKind::Group => {
+                        format!("group:{}", msg_owned.group_id.unwrap_or(0))
+                    }
+                    yq_qq::MessageKind::Private => format!("user:{}", msg_owned.user_id),
+                };
+                let prep = partner_runtime::prepare_partner_turn(
+                    &pool,
+                    &memories,
+                    &persona,
+                    &key_owned,
+                    channel_label,
+                    &target_id,
+                    &merged_text,
+                    &history,
+                    false,
+                    0,
+                )
+                .await;
+
+                // 5b-2) 心流时机门控（群聊无点名水群可自然潜水，私聊轻停顿）
+                let channel_kind = match msg_owned.kind {
+                    yq_qq::MessageKind::Group => yq_actor::ChannelKind::ImGroup,
+                    yq_qq::MessageKind::Private => yq_actor::ChannelKind::ImPrivate,
+                };
+                let timing = yq_actor::evaluate_timing(&yq_actor::TimingInput {
+                    channel: channel_kind,
+                    route: &prep.route,
+                    state: &prep.actor_state,
+                    text: &merged_text,
+                    mentioned_explicitly: true,
+                    is_question: merged_text.contains('?') || merged_text.contains('？'),
+                    now: chrono::Utc::now(),
+                });
+                match timing {
+                    yq_actor::TimingDecision::StaySilent { reason, .. } => {
+                        tracing::debug!(session = %key_owned, reason, "timing gate chose silence");
+                        return;
+                    }
+                    yq_actor::TimingDecision::ReplyDelayed { delay_ms } => {
+                        tokio::time::sleep(std::time::Duration::from_millis(delay_ms.min(1200)))
+                            .await;
+                    }
+                    yq_actor::TimingDecision::ForceWorker | yq_actor::TimingDecision::ReplyNow => {}
+                }
+
+                let injected: Vec<String> = if prep.memory_block.trim().is_empty() {
+                    Vec::new()
+                } else {
+                    vec![prep.memory_block.clone()]
+                };
+
+                // 5c) 调 Agent（带动态区伙伴上下文，绝不污染固定区）
                 let reply = match agent
-                    .respond(
+                    .respond_with_context(
                         &history,
                         &injected,
-                        &msg.text,
+                        Some(prep.dynamic_context.as_str()),
+                        &merged_text,
                         |_| {},
                         |progress| {
                             if let Some(text) = progress.render(false) {
@@ -3767,19 +4021,24 @@ async fn cmd_serve(
                 {
                     Ok(r) => r,
                     Err(e) => {
-                        tracing::error!(
-                            "Agent 调用失败: {}",
-                            yq_redact::redact_secrets(&e.to_string())
+                        let raw_err = yq_redact::redact_secrets(&e.to_string());
+                        tracing::error!("Agent 调用失败: {}", raw_err);
+                        let in_char = partner_runtime::render_partner_fault(
+                            &raw_err,
+                            &persona,
+                            prep.actor_state.mood_valence,
+                            false,
                         );
-                        let _ = actions
-                            .send(yq_onebot::Action::send_group_msg(
-                                msg.group_id.unwrap_or(0),
-                                format!(
-                                    "（出错了：{}）",
-                                    yq_redact::redact_secrets(&e.to_string())
-                                ),
-                            ))
-                            .await;
+                        let action = match msg_owned.kind {
+                            yq_qq::MessageKind::Group => yq_onebot::Action::send_group_msg(
+                                msg_owned.group_id.unwrap_or(0),
+                                in_char,
+                            ),
+                            yq_qq::MessageKind::Private => {
+                                yq_onebot::Action::send_private_msg(msg_owned.user_id, in_char)
+                            }
+                        };
+                        let _ = actions.send(action).await;
                         return;
                     }
                 };
@@ -3789,7 +4048,7 @@ async fn cmd_serve(
                     "INSERT INTO sessions (session_id, role, content) VALUES ($1, 'user', $2)",
                 )
                 .bind(session_id)
-                .bind(&msg.text)
+                .bind(&merged_text)
                 .execute(&pool)
                 .await;
                 let _ = sqlx::query(
@@ -3801,39 +4060,48 @@ async fn cmd_serve(
                 .await;
 
                 // 5e) 更新历史窗口（LRU 触达 + 超限逐出，R20）
-                //
-                // 历史带 [TOOL_TRACE]：给第二轮模型留下「上一轮真跑过什么」的证据，
-                // 避免它对着自己的「测试通过」声称查无实据而假认错重干
-                // （2026-10 事故，证据链同审计表 op_audit id62-66）。
-                // 上面 5d) 入库的 sessions 仍只存 reply.text —— 数据库归档是
-                // 用户可见的原始对话，不掺内部证据；发给 QQ 的 reply.text 同样不变。
                 {
                     let mut s = store.lock().await;
                     let assistant_msg = Message::assistant(reply.history_text());
                     if let Some(compacted) = reply.compacted_history {
-                        s.apply_compacted_history(&key, compacted);
+                        s.apply_compacted_history(&key_owned, compacted);
                     }
-                    s.push_history(&key, &msg.text, assistant_msg);
+                    s.push_history(&key_owned, &merged_text, assistant_msg);
                 }
 
-                // 5f) 分片发送
-                let parts = yq_qq::format_reply(&reply.text);
-                for part in parts {
-                    let action = match msg.kind {
-                        yq_qq::MessageKind::Group => {
-                            yq_onebot::Action::send_group_msg(msg.group_id.unwrap_or(0), part)
+                // 5f) 气泡节奏拆分 + 分片发送（日常闲聊按拟人打字停顿拆 1~3 条，代码块原样保护）
+                let bubbles = partner_runtime::format_partner_bubbles(
+                    &reply.text,
+                    &prep.route,
+                    &prep.reading,
+                    channel_kind,
+                );
+                for (b_idx, bubble) in bubbles.iter().enumerate() {
+                    if b_idx > 0 && bubble.delay_ms > 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(
+                            bubble.delay_ms.min(2000),
+                        ))
+                        .await;
+                    }
+                    let parts = yq_qq::format_reply(&bubble.text);
+                    for part in parts {
+                        let action = match msg_owned.kind {
+                            yq_qq::MessageKind::Group => yq_onebot::Action::send_group_msg(
+                                msg_owned.group_id.unwrap_or(0),
+                                part,
+                            ),
+                            yq_qq::MessageKind::Private => {
+                                yq_onebot::Action::send_private_msg(msg_owned.user_id, part)
+                            }
+                        };
+                        if let Err(e) = actions.send(action).await {
+                            tracing::warn!("发送消息失败: {}", e);
+                            return;
                         }
-                        yq_qq::MessageKind::Private => {
-                            yq_onebot::Action::send_private_msg(msg.user_id, part)
-                        }
-                    };
-                    if let Err(e) = actions.send(action).await {
-                        tracing::warn!("发送消息失败: {}", e);
-                        break;
                     }
                 }
 
-                tracing::info!("已回复 [{}] 会话 {}", msg.user_id, key);
+                tracing::info!("已回复 [{}] 会话 {}", msg_owned.user_id, key_owned);
             });
         }
     }
@@ -3931,7 +4199,9 @@ async fn cmd_serve_official(probe: bool) -> Result<()> {
         // `[hub].interactive_workspace` 非空时，官方通道的授权私聊同样收边。
         .with_interactive_boundary(interactive_boundary(&app_cfg)?)
         // 前台联网取页：与 serve 路径同一份只读 Explorer。
-        .with_fetcher(fetcher_for(&app_cfg));
+        .with_fetcher(fetcher_for(&app_cfg))
+        // 远程聊天本人分级授权（`[remote_auth]`）
+        .with_remote_auth(app_cfg.remote_auth.clone());
     // P4 采集：与 serve 路径同一开关（scope 前缀区分官方通道）
     if app_cfg.usage_enabled() {
         store = store.with_usage_wire(pool.clone(), "serve-official".to_string());
@@ -4072,6 +4342,8 @@ async fn cmd_serve_official(probe: bool) -> Result<()> {
         _ => {}
     }
     println!("   可用命令：/new /model /usage /compress /verbose /stop /help");
+    let official_debouncer = partner_runtime::AsyncBurstDebouncer::new(1_200);
+    let official_persona = Arc::new(load_persona());
 
     while let Some(ev) = events.recv().await {
         let Some(msg) = adapter::official_to_incoming(ev.event_type, &ev.data) else {
@@ -4175,88 +4447,9 @@ async fn cmd_serve_official(probe: bool) -> Result<()> {
             continue;
         }
 
-        // ── 普通消息：spawn 独立 task 处理 ──
-        //
-        // 必须并发处理，否则 agent 跑长任务时主循环被占住，
-        // /stop 与 /new 这类命令无法及时生效。
+        // ── 普通消息：连发防抖（BurstBuffer）→ 并发闸门 → 独立 task 处理 ──
         {
-            // ── P0 全局并发闸门 ──
-            //
-            // 进程级共享信号量：拿不到许可就**立刻**拒绝，任务根本不 spawn。
-            // 排队会把洪峰变成内存积压（每个排队任务都占着 Agent 实例、
-            // 历史快照与逐出守卫），且 /stop 语义会错乱。
-            //
-            // 闸门在**取 Agent 之前**取：闸门满时连 Agent 都不必构造。
-            let Some(message_permit) = crate::gate::try_acquire_message_permit() else {
-                tracing::warn!("全局并发闸门已满，快速拒绝消息（会话 {key}）");
-                let plain = yq_qq::markdown_to_plain(OVERLOAD_TEXT);
-                let body = yq_qqofficial::api::SendMessageBody::reply(
-                    &plain,
-                    &msg.message_id,
-                    next_seq(&msg_seq_counter),
-                );
-                let _ = match msg.scene {
-                    yq_qqofficial::adapter::Scene::Group => {
-                        api.send_group_message(msg.group_openid.as_deref().unwrap_or(""), &body)
-                            .await
-                    }
-                    _ => api.send_c2c_message(&msg.user_openid, &body).await,
-                };
-                continue;
-            };
-
-            // R18：取**该会话的** Agent 实例；R21：新消息进来时复位该会话
-            // 的停止标志（上一轮的 stop 不该影响本轮），并只清该会话的
-            // 操作日志（journal 随实例隔离，不再波及别的会话）。
-            // R20：`begin_active` 挂起逐出保护，处理结束（含 panic）自动解除。
-            let active_guard = store.lock().await.begin_active(&key);
-            let Some(active_guard) = active_guard else {
-                let body = yq_qqofficial::api::SendMessageBody::reply(
-                    SESSION_BUSY_TEXT,
-                    &msg.message_id,
-                    next_seq(&msg_seq_counter),
-                );
-                let _ = match msg.scene {
-                    yq_qqofficial::adapter::Scene::Group => {
-                        api.send_group_message(msg.group_openid.as_deref().unwrap_or(""), &body)
-                            .await
-                    }
-                    _ => api.send_c2c_message(&msg.user_openid, &body).await,
-                };
-                continue;
-            };
-
-            let (agent, signal) = {
-                let mut s = store.lock().await;
-                let agent = match s.agent_for(&key) {
-                    Ok(a) => a,
-                    Err(e) => {
-                        tracing::error!("构造会话 Agent 失败: {}", e);
-                        let plain = yq_qq::markdown_to_plain(&format!("（内部错误：{e}）"));
-                        let body = yq_qqofficial::api::SendMessageBody::reply(
-                            &plain,
-                            &msg.message_id,
-                            next_seq(&msg_seq_counter),
-                        );
-                        let _ = match msg.scene {
-                            yq_qqofficial::adapter::Scene::Group => {
-                                api.send_group_message(
-                                    msg.group_openid.as_deref().unwrap_or(""),
-                                    &body,
-                                )
-                                .await
-                            }
-                            _ => api.send_c2c_message(&msg.user_openid, &body).await,
-                        };
-                        continue;
-                    }
-                };
-                let signal = s.signal_for(&key);
-                signal.reset();
-                agent.clear_journal();
-                (agent, signal)
-            };
-
+            let debouncer = official_debouncer.clone();
             let store = store.clone();
             let api = api.clone();
             let pool = pool.clone();
@@ -4265,21 +4458,95 @@ async fn cmd_serve_official(probe: bool) -> Result<()> {
             let verbose_flag = official_verbose.clone();
             let seq_counter = msg_seq_counter.clone();
             let ledger = ledger.clone();
+            let persona = Arc::clone(&official_persona);
             let life_for_msg = life_loop.clone().filter(|_| {
                 msg.scene == yq_qqofficial::adapter::Scene::C2c
                     && life_recipient.as_deref() == Some(msg.user_openid.as_str())
             });
+            let initial_route = yq_actor::route_input(&text, false);
+            let key_owned = key.clone();
 
             tokio::spawn(async move {
-                // 许可随整个任务存活：任务结束（含 panic）时自动释放。
-                // 绝不能提前 drop —— 否则闸门形同虚设。
+                let Some(merged_text) = debouncer
+                    .submit(&key_owned, &text, initial_route.bypass_timing_gate)
+                    .await
+                else {
+                    return;
+                };
+
+                let Some(message_permit) = crate::gate::try_acquire_message_permit() else {
+                    tracing::warn!("全局并发闸门已满，快速拒绝消息（会话 {key_owned}）");
+                    let plain = yq_qq::markdown_to_plain(OVERLOAD_TEXT);
+                    let body = yq_qqofficial::api::SendMessageBody::reply(
+                        &plain,
+                        &msg.message_id,
+                        next_seq(&seq_counter),
+                    );
+                    let _ = match msg.scene {
+                        yq_qqofficial::adapter::Scene::Group => {
+                            api.send_group_message(msg.group_openid.as_deref().unwrap_or(""), &body)
+                                .await
+                        }
+                        _ => api.send_c2c_message(&msg.user_openid, &body).await,
+                    };
+                    return;
+                };
                 let _message_permit = message_permit;
 
-                // ── panic 保护 ──
-                //
-                // 处理逻辑万一 panic（unwrap 失败、索引越界等），
-                // 用户本来会「什么都收不到」。这里捕获它并如实汇报，
-                // 至少让用户知道"这次请求崩了"，而不是傻等。
+                let active_guard = store.lock().await.begin_active(&key_owned);
+                let Some(active_guard) = active_guard else {
+                    let body = yq_qqofficial::api::SendMessageBody::reply(
+                        SESSION_BUSY_TEXT,
+                        &msg.message_id,
+                        next_seq(&seq_counter),
+                    );
+                    let _ = match msg.scene {
+                        yq_qqofficial::adapter::Scene::Group => {
+                            api.send_group_message(msg.group_openid.as_deref().unwrap_or(""), &body)
+                                .await
+                        }
+                        _ => api.send_c2c_message(&msg.user_openid, &body).await,
+                    };
+                    return;
+                };
+
+                let (agent, signal) = {
+                    let mut s = store.lock().await;
+                    let agent = match s.agent_for(&key_owned) {
+                        Ok(a) => a,
+                        Err(e) => {
+                            tracing::error!("构造会话 Agent 失败: {}", e);
+                            let in_char = partner_runtime::render_partner_fault(
+                                &e.to_string(),
+                                &persona,
+                                0.0,
+                                false,
+                            );
+                            let plain = yq_qq::markdown_to_plain(&in_char);
+                            let body = yq_qqofficial::api::SendMessageBody::reply(
+                                &plain,
+                                &msg.message_id,
+                                next_seq(&seq_counter),
+                            );
+                            let _ = match msg.scene {
+                                yq_qqofficial::adapter::Scene::Group => {
+                                    api.send_group_message(
+                                        msg.group_openid.as_deref().unwrap_or(""),
+                                        &body,
+                                    )
+                                    .await
+                                }
+                                _ => api.send_c2c_message(&msg.user_openid, &body).await,
+                            };
+                            return;
+                        }
+                    };
+                    let signal = s.signal_for(&key_owned);
+                    signal.reset();
+                    agent.clear_journal();
+                    (agent, signal)
+                };
+
                 let panic_notifier = crate::notify::Notifier::new(
                     api.clone(),
                     msg.scene,
@@ -4291,6 +4558,8 @@ async fn cmd_serve_official(probe: bool) -> Result<()> {
 
                 let fut = handle_official_message(
                     msg,
+                    merged_text,
+                    persona,
                     agent,
                     store,
                     active_guard,
@@ -4332,6 +4601,8 @@ async fn cmd_serve_official(probe: bool) -> Result<()> {
 #[allow(clippy::too_many_arguments)]
 async fn handle_official_message(
     msg: yq_qqofficial::adapter::OfficialMessage,
+    text: String,
+    persona: Arc<Persona>,
     agent: Arc<Agent>,
     store: Arc<tokio::sync::Mutex<SessionStore>>,
     active_guard: ActiveGuard,
@@ -4345,7 +4616,6 @@ async fn handle_official_message(
     ledger: Arc<crate::delivery::DeliveryLedger>,
     life: Option<Arc<yq_life::LifeLoop>>,
 ) {
-    let text = msg.stripped_content();
     let key = msg.session_key();
 
     // 错误上报器（所有关键失败都推回这个对话）
@@ -4367,44 +4637,57 @@ async fn handle_official_message(
     // 守卫确保随任务存活（即便上面提前 return 也随函数 Drop 解除保护）
     let _ = &active_guard;
 
-    // 记忆注入（失败时降级但不静默）
-    //
-    // 按字符预算裁剪后再注入：官方 QQ 通道上下文更紧，全量记忆尤其危险。
-    let injected: Vec<String> = match memories
-        .retrieve(&text, agent_config_memory_limit() as usize)
-        .await
-    {
-        Ok(rows) => {
-            let items: Vec<(String, String)> = rows
-                .iter()
-                .map(|m| (m.prompt_kind(), m.content.clone()))
-                .collect();
-            // 心迹开启时并入"今天做了什么"（同一份字符预算，
-            // 心迹条目排最后：预算紧张先裁它，不裁既定事实）
-            let items = life_cli::items_with_today(items, life.as_ref()).await;
-            let (block, taken) = yq_core::tools::memory::build_memory_block(
-                &items,
-                yq_core::tools::memory::INJECTION_CHAR_BUDGET,
-            );
-            if taken < items.len() {
-                tracing::debug!("记忆注入裁剪：{} 条中纳入 {} 条", items.len(), taken);
-            }
-            if block.trim().is_empty() {
-                Vec::new()
-            } else {
-                vec![block]
-            }
+    // 伙伴级动态上下文准备（在场画像 + 语境敏感记忆精筛 + 读空气 + 默契 + 前后台同一个我 + 回调）
+    let target_id = match msg.scene {
+        yq_qqofficial::adapter::Scene::Group => {
+            format!("group:{}", msg.group_openid.as_deref().unwrap_or(""))
         }
-        Err(e) => {
-            notifier
-                .warn(&format!(
-                    "记忆检索失败，本次对话将不带历史记忆\n原因：{}",
-                    e
-                ))
-                .await;
-            Vec::new()
-        }
+        _ => format!("c2c:{}", msg.user_openid),
     };
+    let prep = partner_runtime::prepare_partner_turn(
+        &pool,
+        &memories,
+        &persona,
+        &key,
+        "qq_official",
+        &target_id,
+        &text,
+        &history,
+        false,
+        0,
+    )
+    .await;
+
+    let channel_kind = match msg.scene {
+        yq_qqofficial::adapter::Scene::Group => yq_actor::ChannelKind::ImGroup,
+        _ => yq_actor::ChannelKind::ImPrivate,
+    };
+    let timing = yq_actor::evaluate_timing(&yq_actor::TimingInput {
+        channel: channel_kind,
+        route: &prep.route,
+        state: &prep.actor_state,
+        text: &text,
+        mentioned_explicitly: true,
+        is_question: text.contains('?') || text.contains('？'),
+        now: chrono::Utc::now(),
+    });
+    if let yq_actor::TimingDecision::ReplyDelayed { delay_ms } = timing {
+        tokio::time::sleep(std::time::Duration::from_millis(delay_ms.min(1200))).await;
+    }
+
+    let mut injected: Vec<String> = if prep.memory_block.trim().is_empty() {
+        Vec::new()
+    } else {
+        vec![prep.memory_block.clone()]
+    };
+    // 心迹开启时并入"今天做了什么"
+    let life_items = life_cli::items_with_today(Vec::new(), life.as_ref()).await;
+    if !life_items.is_empty() {
+        let (life_block, _) = yq_core::tools::memory::build_memory_block(&life_items, 1200);
+        if !life_block.trim().is_empty() {
+            injected.push(life_block);
+        }
+    }
 
     // ── 实时进度推送：闭包内非阻塞投递，独立 task 负责发送 ──
     let (progress_tx, mut progress_rx) = tokio::sync::mpsc::channel::<String>(32);
@@ -4454,9 +4737,10 @@ async fn handle_official_message(
     let verbose = verbose_flag.load(std::sync::atomic::Ordering::Relaxed);
 
     let result = agent
-        .respond(
+        .respond_with_context(
             &history,
             &injected,
+            Some(prep.dynamic_context.as_str()),
             &text,
             |_| {},
             |progress| {
@@ -4476,14 +4760,15 @@ async fn handle_official_message(
     let reply = match result {
         Ok(r) => r,
         Err(e) => {
-            tracing::error!(
-                "Agent 调用失败: {}",
-                yq_redact::redact_secrets(&e.to_string())
+            let raw_err = yq_redact::redact_secrets(&e.to_string());
+            tracing::error!("Agent 调用失败: {}", raw_err);
+            let in_char = partner_runtime::render_partner_fault(
+                &raw_err,
+                &persona,
+                prep.actor_state.mood_valence,
+                false,
             );
-            let notice = yq_qq::markdown_to_plain(&format!(
-                "（调用模型失败：{}）",
-                yq_redact::redact_secrets(&e.to_string())
-            ));
+            let notice = yq_qq::markdown_to_plain(&in_char);
             let body = yq_qqofficial::api::SendMessageBody::reply(
                 &notice,
                 &msg.message_id,
@@ -4540,25 +4825,35 @@ async fn handle_official_message(
         s.push_history(&key, &text, assistant_msg);
     }
 
-    // ── 发送回复（经台账，保证不无痕丢失）──
-    if let Err(e) = send_with_ledger(
-        Some(&ledger),
-        &api,
-        msg.scene,
-        SendRoute {
-            group_openid: msg.group_openid.as_deref(),
-            user_openid: &msg.user_openid,
-            reply_to: &msg.message_id,
-            chat_key: &key,
-        },
-        &seq_counter,
+    // ── 发送回复（经台账 + 气泡节奏拆分，保证不无痕丢失）──
+    let bubbles = partner_runtime::format_partner_bubbles(
         &reply.text,
-    )
-    .await
-    {
-        // 发送失败没法再"通知用户"（渠道就是它本身），只能记 error 日志；
-        // 但台账里留着 pending/attempting 记录，重启后会尝试补发。
-        tracing::error!("回复发送失败（已记入台账，重启后将尝试补发）: {}", e);
+        &prep.route,
+        &prep.reading,
+        channel_kind,
+    );
+    for (b_idx, bubble) in bubbles.iter().enumerate() {
+        if b_idx > 0 && bubble.delay_ms > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(bubble.delay_ms.min(2000))).await;
+        }
+        if let Err(e) = send_with_ledger(
+            Some(&ledger),
+            &api,
+            msg.scene,
+            SendRoute {
+                group_openid: msg.group_openid.as_deref(),
+                user_openid: &msg.user_openid,
+                reply_to: &msg.message_id,
+                chat_key: &key,
+            },
+            &seq_counter,
+            &bubble.text,
+        )
+        .await
+        {
+            tracing::error!("回复发送失败（已记入台账，重启后将尝试补发）: {}", e);
+            break;
+        }
     }
 }
 

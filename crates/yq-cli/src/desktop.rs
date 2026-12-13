@@ -126,14 +126,12 @@ async fn request() -> Result<()> {
             format!("desktop:{session}"),
         ));
     }
-    let (rows, memory_rows) = tokio::join!(
-        sqlx::query_as::<_, (String, String, Option<Value>)>(
-            "SELECT role, COALESCE(content, ''), tool_calls FROM (SELECT id, role, content, tool_calls FROM sessions WHERE session_id=$1 ORDER BY id DESC LIMIT 40) recent ORDER BY id"
-        )
-        .bind(session).fetch_all(&pool),
-        memories.retrieve(&input, 20),
-    );
-    let rows = rows?;
+    let rows = sqlx::query_as::<_, (String, String, Option<Value>)>(
+        "SELECT role, COALESCE(content, ''), tool_calls FROM (SELECT id, role, content, tool_calls FROM sessions WHERE session_id=$1 ORDER BY id DESC LIMIT 40) recent ORDER BY id",
+    )
+    .bind(session)
+    .fetch_all(&pool)
+    .await?;
     let history: Vec<Message> = rows
         .into_iter()
         .filter_map(|(role, content, evidence)| match role.as_str() {
@@ -145,31 +143,31 @@ async fn request() -> Result<()> {
             _ => None,
         })
         .collect();
-    let injected = match memory_rows {
-        Ok(rows) => {
-            let items: Vec<(String, String)> = rows
-                .into_iter()
-                .map(|m| (m.prompt_kind(), m.content))
-                .collect();
-            let (block, _) = yq_core::tools::memory::build_memory_block(
-                &items,
-                yq_core::tools::memory::INJECTION_CHAR_BUDGET,
-            );
-            if block.is_empty() {
-                vec![]
-            } else {
-                vec![block]
-            }
-        }
-        Err(e) => {
-            tracing::warn!("desktop memory retrieval: {e}");
-            vec![]
-        }
+    let persona = crate::load_persona();
+    let scope = format!("desktop:{session}");
+    let prep = crate::partner_runtime::prepare_partner_turn(
+        &pool,
+        &memories,
+        &persona,
+        &scope,
+        "desktop",
+        &scope,
+        &input,
+        &history,
+        false,
+        0,
+    )
+    .await;
+    let injected = if prep.memory_block.trim().is_empty() {
+        vec![]
+    } else {
+        vec![prep.memory_block.clone()]
     };
     let stop = crate::stop::StopSignal::new();
-    let response = agent.respond(
+    let response = agent.respond_with_context(
         &history,
         &injected,
+        Some(prep.dynamic_context.as_str()),
         &input,
         |text| emit(json!({"type":"delta", "text":text})),
         |p| {

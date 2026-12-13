@@ -561,8 +561,19 @@ impl Agent {
         self.tools.workspace_boundary()
     }
 
+    /// 替换 `ask_user` 回调（仅交互式 REPL 等入口挂载终端问答，不改变工具定义顺序）。
+    pub fn set_asker(&mut self, asker: Option<yq_core::tools::ask_user::AskUserFn>) {
+        self.tools.set_asker(asker);
+    }
+
     pub fn restrict_remote_tools(&mut self) {
-        self.tools.retain(&["memory", "todo"]);
+        self.tools.retain(&["memory", "todo", "ask_user"]);
+        self.native_tools = build_tools_array(&self.tools.definitions());
+    }
+
+    /// 按显式白名单收敛当前 Agent 可用工具（供远程聊天管理员只读分级授权使用）。
+    pub fn restrict_tools(&mut self, allowed: &[&str]) {
+        self.tools.retain(allowed);
         self.native_tools = build_tools_array(&self.tools.definitions());
     }
 
@@ -1446,6 +1457,7 @@ impl Agent {
                         })
                         .collect(),
                     tool_result: None,
+                    images: Vec::new(),
                 });
             } else {
                 working_history.push(Message::assistant(text.clone()));
@@ -1509,12 +1521,20 @@ impl Agent {
                 };
 
                 // ── 按顺序落账：备份日志 / 审计 / 证据串 / 进度通知 / 历史回写 ──
+                let mut await_user_question: Option<String> = None;
                 for (it, out) in run.iter().zip(outcomes.iter()) {
                     let result = &out.result;
                     let was_interrupted = out.interrupted;
                     tool_invocations += 1;
                     if !result.is_error && !was_interrupted {
                         any_success = true;
+                        if it.call.tool == "ask_user" {
+                            if let Some(q) =
+                                yq_core::tools::ask_user::extract_await_question(&result.content)
+                            {
+                                await_user_question = Some(q.to_string());
+                            }
+                        }
                     }
 
                     // 备份登记内存日志（供 /stop 回滚）
@@ -1619,10 +1639,18 @@ impl Agent {
                     }
                 }
 
-                // 中断后不再启动下一组
-                if stop.is_stopped() {
+                // 中断或等待用户澄清回复后，不再启动下一组工具调用
+                if stop.is_stopped() || await_user_question.is_some() {
+                    if let Some(q) = await_user_question {
+                        final_text = q;
+                        break;
+                    }
                     break;
                 }
+            }
+
+            if !final_text.is_empty() {
+                break;
             }
 
             // ── 无进展检测：所有工具都失败 + 正文与上轮高度重复 → 停止 ──
@@ -4111,6 +4139,7 @@ mod tests {
                 })
                 .collect(),
             tool_result: None,
+            images: Vec::new(),
         }
     }
 

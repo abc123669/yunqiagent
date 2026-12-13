@@ -145,6 +145,94 @@ impl Default for UsageConfig {
     }
 }
 
+/// 远程聊天本人分级授权配置（`[remote_auth]` 段，全字段 `#[serde(default)]`）。
+///
+/// - `admin_users`：认证通过的管理员/本人标识（支持 `user_openid` / `c2c:<openid>` / `private:<qq>` / `<qq>`）；
+/// - 管理员在远程聊天中默认开放只读工具（`read`/`search`/`fetch`/`memory`/`todo`/`ask_user`/`persona`），
+///   写操作与高危工具（`write`/`edit`/`bash`/`delegate`/`distributed_task`）必须走明确确认门禁；
+/// - 未列入名单的非授权用户保持最小权限（仅 `memory`/`todo`/`ask_user`）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RemoteAuthConfig {
+    /// 经配置认证的管理员/本人标识列表（空 = 全部远端按非授权最小权限处理）
+    pub admin_users: Vec<String>,
+    /// 管理员远程聊天默认开放的只读工具清单
+    pub readonly_tools: Vec<String>,
+    /// 管理员远程聊天需要显式二次确认的高危/写工具清单
+    pub confirm_write_tools: Vec<String>,
+    /// 确认码有效期（秒，默认 300 秒）
+    pub confirm_ttl_secs: u64,
+}
+
+impl Default for RemoteAuthConfig {
+    fn default() -> Self {
+        Self {
+            admin_users: Vec::new(),
+            readonly_tools: vec![
+                "read".into(),
+                "search".into(),
+                "fetch".into(),
+                "memory".into(),
+                "todo".into(),
+                "ask_user".into(),
+                "persona".into(),
+            ],
+            confirm_write_tools: vec![
+                "write".into(),
+                "edit".into(),
+                "bash".into(),
+                "delegate".into(),
+                "distributed_task".into(),
+            ],
+            confirm_ttl_secs: 300,
+        }
+    }
+}
+
+/// 统一本地/内网 HTTP + WebSocket 网关配置（`[gateway]` 段，全字段 `#[serde(default)]`）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GatewayConfig {
+    /// 监听地址（默认仅回环 `127.0.0.1:7430`，安全保守）
+    pub bind: String,
+    /// 可选 Bearer 鉴权令牌（强烈建议在内网暴露时配置；空则仅限本机信任场景）
+    pub auth_token: String,
+    /// 是否将 `partner_outbox` 路由到 `gateway` 的主动事件实时推送给 WS 客户端
+    pub enable_outbox_push: bool,
+}
+
+impl Default for GatewayConfig {
+    fn default() -> Self {
+        Self {
+            bind: "127.0.0.1:7430".to_string(),
+            auth_token: String::new(),
+            enable_outbox_push: true,
+        }
+    }
+}
+
+/// 多模态视觉桥接配置（`[vision]` 段，全字段 `#[serde(default)]`）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VisionConfig {
+    /// 是否启用 OpenAI Vision `image_url` 图片直传（关闭时自动优雅降级为文字描述）
+    pub enabled: bool,
+    /// 默认细节级别（auto / low / high）
+    pub detail: String,
+    /// 单条消息最多附带图片张数（1..=8）
+    pub max_images: usize,
+}
+
+impl Default for VisionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            detail: "auto".to_string(),
+            max_images: 4,
+        }
+    }
+}
+
 /// 顶层应用配置。
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct AppConfig {
@@ -188,6 +276,15 @@ pub struct AppConfig {
     /// `#[serde(default)]` 使老配置缺段照常解析，且缺段 = 默认开启。
     #[serde(default)]
     pub usage: UsageConfig,
+    /// 远程聊天本人分级授权（`[remote_auth]` 段，缺段即默认全最小权限）
+    #[serde(default)]
+    pub remote_auth: RemoteAuthConfig,
+    /// 统一本地/内网 HTTP + WebSocket 网关（`[gateway]` 段）
+    #[serde(default)]
+    pub gateway: GatewayConfig,
+    /// 多模态视觉桥接（`[vision]` 段）
+    #[serde(default)]
+    pub vision: VisionConfig,
 }
 
 impl AppConfig {
@@ -380,6 +477,14 @@ impl AppConfig {
         {
             if !path.trim().is_empty() {
                 self.llm.ca_bundle = Some(std::path::PathBuf::from(path.trim()));
+            }
+        }
+        if self.vision.enabled {
+            self.llm.vision_enabled = true;
+        }
+        if let Ok(tok) = std::env::var("YQ_GATEWAY_TOKEN") {
+            if !tok.trim().is_empty() {
+                self.gateway.auth_token = tok.trim().to_string();
             }
         }
     }

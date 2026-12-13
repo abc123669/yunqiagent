@@ -25,6 +25,7 @@ tracing            = { workspace = true }
 tracing-subscriber = { workspace = true }
 dotenvy            = { workspace = true }
 futures-util       = "0.3"
+tokio-tungstenite  = "0.24"
 chrono             = { workspace = true }
 uuid               = { workspace = true }
 yq-db              = { workspace = true }
