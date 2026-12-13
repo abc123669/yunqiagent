@@ -3215,7 +3215,7 @@ type HistoryRow = (String, String, Option<serde_json::Value>);
 /// 对话顺序。回读失败只记日志并返回空历史 —— 续不上话不该让 REPL 起不来。
 async fn load_session_history(pool: &sqlx::PgPool, session_id: Uuid) -> Vec<Message> {
     let rows = sqlx::query_as::<_, HistoryRow>(
-        "SELECT role, COALESCE(content, ''), tool_calls FROM (SELECT id, role, content, tool_calls FROM sessions WHERE session_id=$1 ORDER BY id DESC LIMIT 40) recent ORDER BY id",
+        "SELECT role, COALESCE(content, ''), tool_calls FROM (SELECT id, role, content, tool_calls FROM sessions WHERE session_id=$1 AND companion_import IS NULL ORDER BY id DESC LIMIT 40) recent ORDER BY id",
     )
     .bind(session_id)
     .fetch_all(pool)
@@ -3362,11 +3362,17 @@ async fn archive_session_summary(memories: &Memories, session_id: Uuid, history:
 }
 
 async fn latest_session_id(pool: &sqlx::PgPool) -> Option<Uuid> {
-    sqlx::query_scalar::<_, Uuid>("SELECT session_id FROM sessions ORDER BY id DESC LIMIT 1")
-        .fetch_optional(pool)
-        .await
-        .ok()
-        .flatten()
+    sqlx::query_scalar::<_, Uuid>(
+        "SELECT session_id FROM sessions
+        WHERE role='user' AND companion_import IS NULL AND
+        (NOT $1 OR companion_origin IN ('repl','desktop','tui'))
+        ORDER BY id DESC LIMIT 1",
+    )
+    .bind(continuity::enabled())
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten()
 }
 
 /// `repl`：交互循环（接入真实 LLM + 记忆注入闭环）。

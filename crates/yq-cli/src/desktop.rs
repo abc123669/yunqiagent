@@ -157,7 +157,7 @@ async fn request() -> Result<()> {
     }
     let (rows, memory_rows, turn) = tokio::join!(
         sqlx::query_as::<_, (String, String, Option<Value>)>(
-            "SELECT role, COALESCE(content, ''), tool_calls FROM (SELECT id, role, content, tool_calls FROM sessions WHERE session_id=$1 ORDER BY id DESC LIMIT 40) recent ORDER BY id"
+            "SELECT role, COALESCE(content, ''), tool_calls FROM (SELECT id, role, content, tool_calls FROM sessions WHERE session_id=$1 AND companion_import IS NULL ORDER BY id DESC LIMIT 40) recent ORDER BY id"
         )
         .bind(session).fetch_all(&pool),
         memories.retrieve_for_chat(&input, 20),

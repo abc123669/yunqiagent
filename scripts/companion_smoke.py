@@ -413,7 +413,85 @@ def vault(r, c):
     print('PASS minimum encrypted capsule, missing-head tombstone, no overwrite, wrong key and modified ciphertext rejected')
 
 
-CASES = {case.__name__:case for case in (journey, attention, handoff, changes, controls, concurrency, tuning, studio, tickets, home, almanac, vault,)}
+def restore(r, c):
+
+    def vault(*args):
+        return c('vault', *args)
+
+    def rejected(*args):
+        try:
+            vault(*args)
+        except RuntimeError:
+            return
+        raise AssertionError(args)
+    r.chat('关于海图，我决定用淡粉色。')
+    r.chat('关于海图，改成靛蓝色。')
+    r.chat('我第一次去雪地露营，见到了星云。')
+    r.chat('以后聊到海图时，回答简洁一点。')
+    r.chat('我以后叫你星河。')
+    r.chat('关于北港，我决定用墨色。')
+    r.chat('关于北港，改成湖蓝。')
+    r.sql("DELETE FROM sessions WHERE id=(SELECT source_id FROM companion_events WHERE topic='北港' ORDER BY turn_no DESC LIMIT 1)")
+    r.chat('关于西港，我决定用奶白色。')
+    r.command('continuity', 'mute', '西港')
+    a = c('start', '海图', '完成一张水彩画')['id']
+    s = c('add', a, '先看潮汐记录')['id']
+    c('add', a, '描一遍路线', '--after', s)
+    c('handoff', a)
+    c('pulse')
+    r.sql("INSERT INTO sessions(session_id,role,content) VALUES(gen_random_uuid(),'user','其他入口的私聊')")
+    assert vault('key', 'test.yqvault-key')['key_created']
+    path = Path(r.tmp) / 'test.yqvault'
+    key = ['--key', 'test.yqvault-key']
+    before = len(r.server.captured)
+    receipt = vault('seal', path, *key)
+    assert receipt['records'] == 4 and receipt['paths'] == 1 and (receipt['steps'] == 2) and (receipt['preferences'] == 1), receipt
+    assert vault('inspect', path, *key)['records'] == 4
+    assert len(r.server.captured) == before
+    seal = vault('inspect', path, *key)['confirm']
+    rejected('restore', path, *key, '--confirm', seal)
+    assert not r.sql('SELECT id FROM companion_imports')
+    with fixture(r.binary) as destination:
+
+        def d(*args):
+            return json.loads(destination.command('companion', '--json', *map(str, args)))
+        args = ['vault', 'restore', path, '--key', Path(r.tmp) / 'test.yqvault-key', '--confirm', seal]
+        try:
+            d(*args[:-1], 'wrong')
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError('accepted wrong import fingerprint')
+        assert d(*args)['restored']
+        board = d('home')
+        assert not board['today'] and (not board['inbox']) and (not board['pickup'])
+        assert board['identity']['partner']['name'] == '星河'
+        assert d('manner')[0]['scope'] == '海图'
+        destination.inspect('desktop', '/回忆 海图', ['靛蓝色'], ['淡粉色'])
+        destination.inspect('desktop', '/回忆 海图最初怎么定的', ['淡粉色', '靛蓝色'])
+        destination.inspect('desktop', '/回忆 西港', ['没有可核对'], ['奶白色'])
+        destination.inspect('desktop', '/回忆 北港', ['没有可核对'], ['墨色', '湖蓝'])
+        destination.inspect('desktop', '/年轮', ['雪地露营'])
+        assert not destination.sql("SELECT id FROM sessions WHERE companion_import IS NULL OR role<>'user' OR content LIKE '%其他入口%'")
+        assert not destination.sql('SELECT id FROM companion_tickets UNION SELECT id FROM companion_reviews')
+        assert not destination.server.captured
+        assert d('pulse')['created'] == 0
+        m = d('list')[0]['id']
+        steps = d('show', m)['steps']
+        assert steps[0]['id'] == steps[1]['after_id']
+        d('resume', m)
+        assert d('today')[0]['next_title'] == '先看潮汐记录'
+        try:
+            d(*args)
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError('duplicate restore accepted')
+        assert d('list')[0]['status'] == 'active'
+    print('PASS fresh second DB, chronological corrections, no jobs/grants/unattributed chats, paused DAG, no overwrite')
+
+
+CASES = {case.__name__:case for case in (journey, attention, handoff, changes, controls, concurrency, tuning, studio, tickets, home, almanac, vault, restore,)}
 
 
 def main():

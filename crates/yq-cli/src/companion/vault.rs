@@ -2,6 +2,7 @@
 //! Only verifiable personal fragments are eligible. No chats from others,
 //! model replies, tool traces, credentials, jobs, reminders or grants.
 mod envelope;
+mod restore;
 use anyhow::{Result, ensure};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -22,6 +23,14 @@ pub enum Action {
         out: PathBuf,
         #[arg(long)]
         key: PathBuf,
+    },
+    /// 仅恢复本人手帐到停用的空库；旅程暂停、所有机器与执行授权留空
+    Restore {
+        file: PathBuf,
+        #[arg(long)]
+        key: PathBuf,
+        #[arg(long)]
+        confirm: String,
     },
     /// 离线校验密钥、密文和格式，只输出计数与本文件确认码
     Inspect {
@@ -240,12 +249,24 @@ pub fn offline(action: &Action) -> Result<Option<Value>> {
             details["confirm"] = json!(&hash[..16]);
             Ok(Some(details))
         }
-        Action::Seal { .. } => Ok(None),
+        Action::Seal { .. } | Action::Restore { .. } => Ok(None),
     }
 }
 
 pub async fn run(pool: &PgPool, action: Action) -> Result<Value> {
     match action {
+        Action::Restore { file, key, confirm } => {
+            let (snapshot, hash) = envelope::open(&file, &key)?;
+            ensure!(
+                hash.starts_with(&confirm) && confirm.len() == 16,
+                "请先检查文件并核对确认码"
+            );
+            restore::apply(pool, &snapshot, &hash).await?;
+            let mut details = snapshot.manifest();
+            details["restored"] = json!(true);
+            details["note"] = json!("未结束的旅程现为暂停；按需手动恢复。未恢复任何旧授权。");
+            Ok(details)
+        }
         Action::Seal { out, key } => {
             let snapshot = collect(pool).await?;
             envelope::seal(&out, &key, &snapshot)?;
