@@ -8,9 +8,7 @@
 
 use std::path::{Path, PathBuf};
 
-use chrono::{
-    DateTime, Datelike, Duration as ChronoDuration, FixedOffset, Offset, TimeZone, Utc, Weekday,
-};
+use chrono::{DateTime, Datelike, Duration as ChronoDuration, LocalResult, TimeZone, Utc, Weekday};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -128,16 +126,18 @@ pub fn normalize_repeat(raw: &str) -> Result<Option<&'static str>, String> {
 /// （23:30 的提醒变成 00:30）。这里取「本地墙钟时间 + 1 天」，
 /// 用户说的「每天九点」就是本地九点。
 ///
-/// `offset` 是这条提醒所在时区的固定偏移：生产用 [`Offset::fix`] 取
-/// `chrono::Local` 的当前偏移，测试传固定值保证结果确定。
-/// **已知残留**：真的跨过夏令时切换时，固定偏移不会跟着变，那一次钟点会偏一小时，
-/// 直到下一次投递重新取偏移 —— 记在 `docs/capability-gaps.md` 里，不假装解决。
-pub fn next_occurrence_after(
+/// `tz` 是这条提醒所在的时区（生产传 [`chrono::Local`]，测试可传固定偏移或
+/// `chrono_tz` 的具名时区）。按**目标那一天**的真实偏移解析：跨夏令时切换后
+/// 仍是本地同一钟点，而不是沿用「设提醒那一刻」的旧偏移。
+///
+/// 切换当天本地不存在的钟点（春季缺口）顺延到缺口后的第一分钟（常见时区是
+/// 03:00），不会让整条重复系列静默断掉；秋季重叠的同一钟点取较早的一次。
+pub fn next_occurrence_after<Tz: TimeZone>(
     scheduled: DateTime<Utc>,
     rule: &str,
-    offset: FixedOffset,
+    tz: &Tz,
 ) -> Option<DateTime<Utc>> {
-    let local = scheduled.with_timezone(&offset).naive_local();
+    let local = scheduled.with_timezone(tz).naive_local();
     let mut candidate = local;
     // 最多翻 8 天：weekdays 最坏也只是跳过周末，正常两天内必命中。
     for _ in 0..8 {
@@ -145,10 +145,20 @@ pub fn next_occurrence_after(
         if rule == "weekdays" && matches!(candidate.weekday(), Weekday::Sat | Weekday::Sun) {
             continue;
         }
-        return offset
-            .from_local_datetime(&candidate)
-            .single()
-            .map(|dt| dt.with_timezone(&Utc));
+        match tz.from_local_datetime(&candidate) {
+            LocalResult::Single(dt) => return Some(dt.with_timezone(&Utc)),
+            LocalResult::Ambiguous(earliest, _) => return Some(earliest.with_timezone(&Utc)),
+            LocalResult::None => {
+                // 夏令时缺口：这个钟点当天不存在。顺延到缺口之后的第一分钟，
+                // 而不是把这条每天 / 每个工作日的提醒从此停掉。
+                for minutes in 1..=180 {
+                    let shifted = candidate + ChronoDuration::minutes(minutes);
+                    if let Some(dt) = tz.from_local_datetime(&shifted).earliest() {
+                        return Some(dt.with_timezone(&Utc));
+                    }
+                }
+            }
+        }
     }
     None
 }
@@ -157,15 +167,15 @@ pub fn next_occurrence_after(
 ///
 /// 长期停机（关机一周再开）后不连发补课：错过的日子直接跳过，只留最近的一次
 /// 未来时刻。上限 366 次是为了规则写错时不死循环。
-pub fn next_due_after(
+pub fn next_due_after<Tz: TimeZone>(
     scheduled: DateTime<Utc>,
     rule: &str,
     now: DateTime<Utc>,
-    offset: FixedOffset,
+    tz: &Tz,
 ) -> Option<DateTime<Utc>> {
     let mut candidate = scheduled;
     for _ in 0..366 {
-        candidate = next_occurrence_after(candidate, rule, offset)?;
+        candidate = next_occurrence_after(candidate, rule, tz)?;
         if candidate > now {
             return Some(candidate);
         }
@@ -178,14 +188,14 @@ pub fn next_due_after(
 /// 用户上午十点说「每天早上九点提醒我吃药」——「九点」指的是明天九点，
 /// 不是「已经过去了，设不了」。一次性提醒仍然拒绝过去的时刻（那是真的写错了），
 /// 只有带重复规则的才往后滚，并且调用方要在答复里说清「从哪天开始」。
-pub fn align_repeat_due(
+pub fn align_repeat_due<Tz: TimeZone>(
     due_at: DateTime<Utc>,
     repeat_rule: Option<&str>,
     now: DateTime<Utc>,
-    offset: FixedOffset,
+    tz: &Tz,
 ) -> DateTime<Utc> {
     match repeat_rule {
-        Some(rule) if due_at <= now => next_due_after(due_at, rule, now, offset).unwrap_or(due_at),
+        Some(rule) if due_at <= now => next_due_after(due_at, rule, now, tz).unwrap_or(due_at),
         _ => due_at,
     }
 }
@@ -380,8 +390,8 @@ pub async fn flush_due_reminders(
     notices_dir: &Path,
     now: DateTime<Utc>,
 ) -> Result<usize, sqlx::Error> {
-    // 重复提醒的「下一次」按本地墙钟推（每天就是本地每天，不随夏令时漂一小时）。
-    let local_offset = chrono::Local::now().offset().fix();
+    // 重复提醒的「下一次」按本地墙钟推，并按目标那一天的真实偏移解析
+    //（跨夏令时切换后仍是本地同一钟点，不沿用旧偏移）。
 
     // 先收拾残局：上一轮（可能是别的进程）抢了却没投完的行放回队列。
     // 这一步失败不阻塞投递 —— 它只是「让卡住的重试」，不是投递的前提。
@@ -450,7 +460,7 @@ pub async fn flush_due_reminders(
             let rearmed = reminder
                 .repeat_rule
                 .as_deref()
-                .and_then(|rule| next_due_after(reminder.due_at, rule, now, local_offset));
+                .and_then(|rule| next_due_after(reminder.due_at, rule, now, &chrono::Local));
             let updated = match rearmed {
                 Some(next_due) => {
                     sqlx::query(
@@ -492,6 +502,7 @@ pub async fn flush_due_reminders(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::FixedOffset;
 
     #[test]
     fn parse_due_time_handles_relative_and_rfc3339() {
@@ -542,7 +553,7 @@ mod tests {
         let scheduled = DateTime::parse_from_rfc3339("2026-12-14T01:00:00Z")
             .unwrap()
             .with_timezone(&Utc);
-        let next = next_occurrence_after(scheduled, "daily", tz).expect("daily 应有下一次");
+        let next = next_occurrence_after(scheduled, "daily", &tz).expect("daily 应有下一次");
         assert_eq!(
             next.with_timezone(&tz).format("%Y-%m-%d %H:%M").to_string(),
             "2026-12-15 09:00"
@@ -552,10 +563,79 @@ mod tests {
         let friday = DateTime::parse_from_rfc3339("2026-12-18T01:00:00Z")
             .unwrap()
             .with_timezone(&Utc);
-        let next = next_occurrence_after(friday, "weekdays", tz).expect("weekdays 应有下一次");
+        let next = next_occurrence_after(friday, "weekdays", &tz).expect("weekdays 应有下一次");
         assert_eq!(
             next.with_timezone(&tz).format("%Y-%m-%d %H:%M").to_string(),
             "2026-12-21 09:00"
+        );
+    }
+
+    #[test]
+    fn next_occurrence_follows_daylight_saving_offset_changes() {
+        use chrono_tz::America::New_York;
+        // 2027-03-13 09:00 EST = 14:00Z。次日美国进入夏令时，本地 09:00 是 EDT
+        // = 13:00Z（间隔 23 小时）；旧实现沿用 -05:00 会偏成本地 10:00。
+        let scheduled = DateTime::parse_from_rfc3339("2027-03-13T14:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let next = next_occurrence_after(scheduled, "daily", &New_York).expect("daily 应有下一次");
+        assert_eq!(
+            next.with_timezone(&New_York)
+                .format("%Y-%m-%d %H:%M")
+                .to_string(),
+            "2027-03-14 09:00"
+        );
+        assert_eq!(
+            next,
+            DateTime::parse_from_rfc3339("2027-03-14T13:00:00Z")
+                .unwrap()
+                .with_timezone(&Utc)
+        );
+    }
+
+    #[test]
+    fn nonexistent_local_time_rolls_forward_instead_of_stopping_the_series() {
+        use chrono_tz::America::New_York;
+        // 2027-03-14 本地 02:00–03:00 不存在（春季缺口）。每天 02:30 的提醒
+        // 顺延到 03:00 EDT（07:00Z），下一次投递后系列继续，而不是返回 None
+        // 被当成「规则失效」直接收成 delivered。
+        let scheduled = DateTime::parse_from_rfc3339("2027-03-13T07:30:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let next = next_occurrence_after(scheduled, "daily", &New_York).expect("缺口日应顺延");
+        assert_eq!(
+            next.with_timezone(&New_York)
+                .format("%Y-%m-%d %H:%M")
+                .to_string(),
+            "2027-03-14 03:00"
+        );
+        assert_eq!(
+            next,
+            DateTime::parse_from_rfc3339("2027-03-14T07:00:00Z")
+                .unwrap()
+                .with_timezone(&Utc)
+        );
+    }
+
+    #[test]
+    fn ambiguous_local_time_picks_the_earlier_occurrence() {
+        use chrono_tz::America::New_York;
+        // 2027-11-07 本地 01:30 出现两次（EDT 05:30Z / EST 06:30Z），取较早的一次。
+        let scheduled = DateTime::parse_from_rfc3339("2027-11-06T05:30:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let next = next_occurrence_after(scheduled, "daily", &New_York).expect("应有下一次");
+        assert_eq!(
+            next,
+            DateTime::parse_from_rfc3339("2027-11-07T05:30:00Z")
+                .unwrap()
+                .with_timezone(&Utc)
+        );
+        assert_eq!(
+            next.with_timezone(&New_York)
+                .format("%Y-%m-%d %H:%M")
+                .to_string(),
+            "2027-11-07 01:30"
         );
     }
 
@@ -570,7 +650,7 @@ mod tests {
         let now = DateTime::parse_from_rfc3339("2026-12-14T00:00:00Z")
             .unwrap()
             .with_timezone(&Utc);
-        let next = next_due_after(scheduled, "daily", now, tz).expect("应有下一次");
+        let next = next_due_after(scheduled, "daily", now, &tz).expect("应有下一次");
         assert!(next > now, "下一次必须晚于现在");
         assert_eq!(
             next.with_timezone(&tz).format("%Y-%m-%d %H:%M").to_string(),
@@ -588,7 +668,7 @@ mod tests {
         let today_nine = DateTime::parse_from_rfc3339("2026-12-14T01:00:00Z")
             .unwrap()
             .with_timezone(&Utc);
-        let start = align_repeat_due(today_nine, Some("daily"), now, tz);
+        let start = align_repeat_due(today_nine, Some("daily"), now, &tz);
         assert_eq!(
             start
                 .with_timezone(&tz)
@@ -601,11 +681,11 @@ mod tests {
             .unwrap()
             .with_timezone(&Utc);
         assert_eq!(
-            align_repeat_due(tomorrow_nine, Some("daily"), now, tz),
+            align_repeat_due(tomorrow_nine, Some("daily"), now, &tz),
             tomorrow_nine
         );
         // 一次性提醒不滚：过去的时刻该由调用方拒绝（写错了就是写错了）。
-        assert_eq!(align_repeat_due(today_nine, None, now, tz), today_nine);
+        assert_eq!(align_repeat_due(today_nine, None, now, &tz), today_nine);
     }
 
     #[test]

@@ -58,6 +58,8 @@ CI 全绿，并且和仍在认领中的路径没有冲突，就可以合。云�
 
 ## 当前占用
 
+- 2026-12-14 02:25 起的 Lane A 占用（`patrol/reminder-dst`）：重复提醒的下一次按**目标那一天的真实本地偏移**解析——跨夏令时仍落在本地同一钟点（不再沿用设提醒那一刻的旧偏移），春季缺口日顺延到缺口之后的第一分钟（通常 03:00）而不是让整条系列静默断掉，秋季重叠取较早的一次；生产传 `chrono::Local`，测试用 `chrono_tz` 具名时区。只碰 `crates/yq-life/src/reminders.rs`、`crates/yq-life/Cargo.toml`、`Cargo.lock`、`crates/yq-cli/src/main.rs`、`crates/yq-cli/src/life_cli.rs`、`docs/capability-gaps.md`、`docs/upgrade-ledger.md` 与本文件。随本 PR 合入后释放。
+
 - 2026-12-13 09:40 起的 Lane A 占用（`patrol/tui-notice`）：主动性「即时推送」的另一半——TUI 宿主每 30 秒轮询通知收件箱，新通知以「通知」署名直接落进对话（`TuiEvent::Notice`，TUI 不碰文件系统，退出时随 worker 一起 abort，不打断正在进行的回答）。只碰 `crates/yq-tui/src/lib.rs`、`crates/yq-tui/src/app.rs`、`crates/yq-cli/src/main.rs`、本文件与 `docs/capability-gaps.md`。随本 PR 合入后释放。
 
 - 2026-12-13 08:55 起的 Lane A 占用（`patrol/desktop-notify`）：主动性「即时推送」——把通知收件箱接到系统通知中心：`yq notices --desktop` 弹一次，`--watch <秒>` 常驻轮询、新通知一到就弹；Linux 走 `notify-send`、macOS 走 `osascript`，不经过 shell、2 秒超时即收场、没有可用后端时如实说不支持（Windows 未做）。只碰 `crates/yq-cli/src/desktop_notify.rs`、`crates/yq-cli/src/main.rs`、本文件与 `docs/capability-gaps.md`。随本 PR 合入后释放。
@@ -69,7 +71,7 @@ CI 全绿，并且和仍在认领中的路径没有冲突，就可以合。云�
 
 | 代理 | 车道 | 分支 | 触及路径 | PR | 开始（Asia/Shanghai） |
 | --- | --- | --- | --- | --- | --- |
-| （空，待认领） | A | — | — | — | — |
+| 小云 | A | patrol/reminder-dst | `yq-life/src/reminders.rs`、`yq-life/Cargo.toml`、`yq-cli/src/{main,life_cli}.rs`、`docs/{capability-gaps,upgrade-ledger}.md` | [#161](https://github.com/abc123669/yunqiagent/pull/161) | 2026-12-14 02:25 |
 | （空，待云栖点名） | B | — | — | — | — |
 
 - 2026-12-13 05:45 起的 Lane A 占用（`patrol/probe-retry`）：构建可靠性——`registry::probe_path` 探测失败（启动错误 / 超时 / 非零退出）重试一次并把最后一次原因写进 debug 日志；起因是 PR #136 的 `fmt + clippy + test` 里 `adapters::agy::tests::agy_detect_and_recover_contract` 偶发失败（重跑即过）。只碰 `crates/yq-hub/src/registry.rs` 与本文件。随本 PR 合入后释放。

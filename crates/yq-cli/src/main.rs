@@ -2001,7 +2001,7 @@ pub(crate) fn remind_fn_for(pool: sqlx::PgPool) -> yq_core::tools::remind::Remin
                         parsed,
                         repeat_rule,
                         now,
-                        *chrono::Local::now().offset(),
+                        &chrono::Local,
                     );
                     // 一次性提醒过去的时刻设下去就永远不会响：当场说清楚，别静默躺着。
                     if due_at <= now {
