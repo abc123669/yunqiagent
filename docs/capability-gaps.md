@@ -56,7 +56,7 @@ schema 是编译期字面量，进固定区；新增只能追加在末尾（固�
 | 缺口 | 代码位置 | 影响 |
 |---|---|---|
 | ~~主动消息只能回到 QQ 会话~~（2026-12-13 部分补齐：`yq notices` 收件箱 + REPL 启动播报，读过的行不重复念，见 `crates/yq-cli/src/notices.rs`；同日再把收件箱接到桌面通知中心：`yq notices --desktop` 弹一次，`yq notices --watch <秒>` 常驻轮询、新通知一到就弹，Linux 走 `notify-send`、macOS 走 `osascript`，见 `crates/yq-cli/src/desktop_notify.rs`） | `crates/yq-cli/src/notify.rs:91`（注释里写着「预留给主动通知」） | ~~TUI 内弹窗~~（2026-12-13 已补：TUI 宿主每 30 秒轮询一次收件箱，新通知以「通知」署名直接落进对话，见 `crates/yq-cli/src/main.rs` 与 `crates/yq-tui/src/app.rs`）；剩 Windows 的系统通知（Windows 的气泡要 WinRT 或常驻进程托 `NotifyIcon`，没真机不做） |
-| ~~没有「到这个点提醒我」的语义~~（2026-12-12 已补：迁移 026 `life_reminders` + `yq life remind add/list/cancel` + 手动 `flush`；LifeLoop 每轮唤醒前轮询一次，到点按渠道投递——`local` 落盘 `~/.yunqiagent/notices/`、`qq` 走通知回调，见 `crates/yq-life/src/reminders.rs`） | `crates/yq-core/src/tools/todo.rs`（仍只有清单） | 剩「模型自己不会设提醒」：`remind` 还没有做成工具，只能由用户敲 `yq life remind add`；工具面追加第 13 号工具，是下一项 |
+| ~~没有「到这个点提醒我」的语义~~（2026-12-12 已补：迁移 026 `life_reminders` + `yq life remind add/list/cancel` + 手动 `flush`；LifeLoop 每轮唤醒前轮询一次，到点按渠道投递——`local` 落盘 `~/.yunqiagent/notices/`、`qq` 走通知回调，见 `crates/yq-life/src/reminders.rs`） | `crates/yq-core/src/tools/remind.rs`（索引 13 的 `remind` 工具） | ~~「模型自己不会设提醒」~~（2026-12-13 已补：`remind` 追加在工具索引 13，`add / list / cancel` 三个动作，时间解析、渠道规范化与落库复用 `yq_life::reminders`，与 `yq life remind add` 同一张表同一套校验；没有数据库池的路径不接线、调用即诚实失败，不会出现「说设好了、库里没有」。见 `crates/yq-core/src/tools/remind.rs` 与 `crates/yq-cli/src/main.rs` 的 `remind_fn_for`）。剩两处：远程聊天白名单（`REMOTE_CHAT_TOOLS`）里仍没有 `remind`，QQ / 官方通道只能敲命令；心迹没开时提醒到点不会自己响，前台投递是下一项 |
 | ~~主动性没有「人设」维度~~（2026-12-13 已补：人格里能确定的**称呼 / 语气 / 禁忌词**进 planner 的 user 消息，分享文案按「跟谁说话」起草；禁忌词同时进确定性门禁——命中文案即 `discard 'persona_taboo'`，不靠模型自觉；人格文件缺失或损坏时 prompt 与门禁逐字回到旧行为，见 `crates/yq-life/src/persona.rs`、`crates/yq-life/src/share.rs`） | `crates/yq-life/src/planner.rs` | ~~「关系远近」在主动分享这一侧只到称呼与语气~~（2026-12-13 已补：`crates/yq-life/src/relationship.rs` 把关系做成确定性判据——**累计用户发言**与**认识天数**两个维度各给一档、取更不熟的那一档（陌生 / 认识 / 熟 / 老朋友），渲染成 planner user 消息里的一行分寸提示；只读 `sessions` 里 `role='user'` 的发言、计数按窗口上限渲染成「400+ 句」，统计失败只少一行、不阻塞唤醒。固定区（system 前缀）字节不变） |
 
 ## 四、人格与语气
@@ -117,7 +117,9 @@ schema 是编译期字面量，进固定区；新增只能追加在末尾（固�
 
 18. ~~**开场记得上一场**：新会话第一轮带上「上次会话」的归档线索，而不是每次重开终端都像第一次见面。~~ 已完成（2026-12-13，`crates/yq-core/src/prompt/recall.rs`；判据写死——间隔 <30 分钟（刚关掉又打开）、>30 天（归档太旧）、归档时间在「现在」之后（时钟回拨）一律不提示；归档正文压成一行并截到 400 字符，只进动态区尾部，固定区字节不变；REPL 只在历史为空时读一次，`--continue` 不受影响）。
 
-19. **模型自己会设提醒**：把 `remind` 做成工具（追加工具索引 13），让「明天九点提醒我」在对话里就能落地，而不是只能敲 `yq life remind add`。待做。
+19. ~~**模型自己会设提醒**：把 `remind` 做成工具（追加工具索引 13），让「明天九点提醒我」在对话里就能落地，而不是只能敲 `yq life remind add`。~~ 已完成（2026-12-13，`crates/yq-core/src/tools/remind.rs`；`add / list / cancel` 三个动作，参数校验在工具内、时间解析与落库在接线方 `crates/yq-cli/src/main.rs::remind_fn_for`，过去的时刻当场拒绝；未接线时诚实失败，`fetch` 同一种回调接法）。
+
+20. **提醒要自己响**：心迹（LifeLoop）没开时，前台入口（repl / tui / `yq notices`）也要在到点把 pending 提醒投递成通知，而不是静静躺在库里。待做。
 
 判断标准不是「功能有没有」，而是：用户隔一天回来，它记不记得；用户说一句含糊的，
 它会不会问；用户没开口，它该不该说。这三条不达标，就还是助手，不是伙伴。

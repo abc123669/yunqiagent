@@ -1956,6 +1956,109 @@ pub(crate) fn fetcher_for(cfg: &AppConfig) -> Option<yq_core::tools::fetch::Fetc
     Some(Arc::new(caller) as FetchFn)
 }
 
+/// `remind` 工具的真实提醒后端（「明天九点提醒我」在对话里就能落地）。
+///
+/// 时间解析、渠道规范化与落库全部复用 `yq-cli life remind add` 那一套
+/// （`yq_life::reminders`），这里只负责把模型给的原样文本交给它，并把结果
+/// 渲染成本机时区的人话。
+///
+/// 没有数据库池的路径不接线：`remind` 保持诚实失败，不会出现「界面说设好了、
+/// 库里其实没有」这种假成功。
+pub(crate) fn remind_fn_for(pool: sqlx::PgPool) -> yq_core::tools::remind::RemindFn {
+    use std::sync::Arc;
+    use yq_core::tools::delegate::BoxFuture;
+    use yq_core::tools::remind::{RemindFn, RemindOp};
+
+    let caller = move |op: RemindOp| -> BoxFuture<'static, Result<String, String>> {
+        let pool = pool.clone();
+        Box::pin(async move {
+            match op {
+                RemindOp::Add {
+                    content,
+                    when,
+                    channel,
+                } => {
+                    let now = chrono::Utc::now();
+                    let due_at = yq_life::reminders::parse_due_time(&when, now)?;
+                    // 过去的时刻设下去就永远不会响：当场说清楚，别让它静默躺着。
+                    if due_at <= now {
+                        return Err(format!(
+                            "提醒时刻 `{when}` 已经过去了（本机现在 {}），要设在未来",
+                            now.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M")
+                        ));
+                    }
+                    let channel = yq_life::reminders::normalize_channel(&channel)?;
+                    let reminder =
+                        yq_life::reminders::create_reminder(&pool, None, channel, &content, due_at)
+                            .await
+                            .map_err(|error| {
+                                yq_redact::redact_secrets(&format!("写库失败: {error}"))
+                            })?;
+                    let deliver = match channel {
+                        "local" => "到点落进本地通知收件箱（yq notices / TUI 都能看到）",
+                        "qq" => "到点走远程通道推送，推不出去会降级落本地收件箱",
+                        _ => "到点本地收件箱与远程通道各投一份",
+                    };
+                    Ok(format!(
+                        "⏰ 已记下（id {}）：{}（本机时区）提醒「{}」，渠道 {channel} —— {deliver}",
+                        reminder.id,
+                        reminder
+                            .due_at
+                            .with_timezone(&chrono::Local)
+                            .format("%Y-%m-%d %H:%M"),
+                        reminder.content
+                    ))
+                }
+                RemindOp::List { all, limit } => {
+                    let rows = yq_life::reminders::list_reminders(&pool, all, limit)
+                        .await
+                        .map_err(|error| {
+                            yq_redact::redact_secrets(&format!("读库失败: {error}"))
+                        })?;
+                    if rows.is_empty() {
+                        return Ok(if all {
+                            "一条提醒都没有（含已送达、已取消）".to_string()
+                        } else {
+                            "现在没有未到点的提醒".to_string()
+                        });
+                    }
+                    let mut out = format!(
+                        "{} 条提醒（本机时区）：",
+                        if all { "全部" } else { "未到点" }
+                    );
+                    for r in rows {
+                        out.push_str(&format!(
+                            "\n- {} · {} · {} · id {}",
+                            r.due_at
+                                .with_timezone(&chrono::Local)
+                                .format("%Y-%m-%d %H:%M"),
+                            r.status,
+                            r.content,
+                            r.id
+                        ));
+                    }
+                    Ok(out)
+                }
+                RemindOp::Cancel { id } => {
+                    let uuid = uuid::Uuid::parse_str(id.trim())
+                        .map_err(|_| format!("`{id}` 不是合法的提醒 id（应为 UUID）"))?;
+                    let cancelled = yq_life::reminders::cancel_reminder(&pool, uuid)
+                        .await
+                        .map_err(|error| {
+                            yq_redact::redact_secrets(&format!("写库失败: {error}"))
+                        })?;
+                    Ok(if cancelled {
+                        format!("已撤销提醒 {uuid}")
+                    } else {
+                        format!("没有找到这条待触发提醒（{uuid} 可能已送达或已撤销），未改动")
+                    })
+                }
+            }
+        })
+    };
+    Arc::new(caller) as RemindFn
+}
+
 /// 构造 Agent（LLM 配置来自 ~/.yunqiagent/config.toml）。
 ///
 /// `memories` 透传给 `Agent::new`，使 `memory` 工具对模型可用

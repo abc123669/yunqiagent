@@ -1,0 +1,364 @@
+//! remind 工具 —— 让伙伴自己会记「到这个点提醒我」
+//!
+//! ## 它补的是什么缺口
+//!
+//! 2.0 的定时提醒早就有了：迁移 026 的 `life_reminders` 表、`yq life remind
+//! add/list/cancel` 命令、LifeLoop 每轮唤醒前的到点轮询、`local` 渠道落盘
+//! `~/.yunqiagent/notices/`。缺的是**模型侧入口**：用户在对话里说「明天九点
+//! 提醒我交报告」，模型只能让他自己另开一个终端去敲命令 —— 这正是清单里
+//! 「模型自己不会设提醒」那一条（工具索引 13）。
+//!
+//! ## 为什么用注入回调
+//!
+//! 提醒要落库，而 yq-core 不持有数据库池、也不能依赖 `yq-life`（会成环：
+//! `yq-life` 已经依赖 `yq-core`）。所以时间解析、渠道规范化、SQL 全由接线方
+//! 注入 [`RemindFn`] 完成，与 `fetch` / `delegate` 同一种接法。
+//!
+//! 分工写死，避免两边各说一套：
+//!   · **本工具**只做与后端无关的校验：内容非空且 ≤500 字符、`when` 非空、
+//!     渠道在 `local / qq / both` 里、`id` 非空、`limit` 落在 1..=50。
+//!   · **接线方**负责把 `when` 解析成时刻（`+15m` / `in 2h` / RFC3339）、
+//!     写库、以及把结果渲染成人话（含本地时区）。
+//!
+//! 未接线时（没有数据库池的路径、测试默认路径）保持**诚实失败**：宁可说
+//! 「这次提醒没有记下来」，也不假装已经设好 —— 设了不响比没设更伤人。
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use serde_json::Value;
+
+use super::delegate::BoxFuture;
+use super::{Tool, ToolDefinition};
+use crate::error::ToolError;
+
+/// 参数 JSON Schema —— 编译期字面量，直接进固定区。
+pub const REMIND_INPUT_SCHEMA: &str = r#"{"type":"object","properties":{"action":{"type":"string","enum":["add","list","cancel"],"description":"add=设一条提醒；list=看看还有哪些没到点；cancel=撤掉一条"},"content":{"type":"string","description":"到点要说的话（1..=500 字符），如「给妈妈打电话」"},"when":{"type":"string","description":"什么时候提醒：+15m / in 2h / 1d，或带时区偏移的 RFC3339（如 2026-12-14T09:00:00+08:00）。相对时长按本机当前时间算"},"channel":{"type":"string","enum":["local","qq","both"],"description":"投递渠道，缺省 local：落本地通知收件箱，yq notices / TUI 都能看到"},"id":{"type":"string","description":"cancel 要撤的提醒 id（UUID，从 list 结果里拿）"},"all":{"type":"boolean","description":"list 时是否连已送达、已取消的一起列，缺省只看未到点"},"limit":{"type":"integer","description":"list 条数上限 1..=50，缺省 10"}},"required":["action"]}"#;
+
+/// 未接线时的描述（诚实披露）。
+pub const REMIND_PLACEHOLDER_DESCRIPTION: &str =
+    "记录定时提醒（当前未接线提醒后端，调用会返回未接入错误，请勿当作已设好）";
+
+/// 固定区（system 前缀）里恒用的描述 —— **不带**接线状态。
+///
+/// ## 为什么不跟 `fetch` 一样在固定区写「未接线」
+///
+/// `fetch` 的占位文案里明说「当前未接线，请勿当作已读到内容」。那对取页是
+/// 提醒「别信内容」，对提醒却是劝退：模型读到「没接线」就不会去调它，
+/// 接好线的入口也一起哑掉。这里改成中性描述（只讲怎么用、到点去哪儿），
+/// 接线与否体现在**工具定义**（运行时值，本来就属重启边界）与真实调用结果上：
+/// 没接线时调用会明确报「没有记下来」，不会假装成功。
+///
+/// 另一个好处是固定区不随接线状态变字节，KV-cache 更稳。
+pub const REMIND_STATIC_DESCRIPTION: &str = "记录定时提醒：用户说「明天九点提醒我…」「半小时后叫我一下」时用它落地，不必让他另开终端敲命令。when 支持 +15m / in 2h / 1d 或带偏移的 RFC3339；到点按渠道投递（缺省 local 落本地通知收件箱）";
+
+/// 已接线时的描述。
+///
+/// 与 `fetch` 同理，`description` 是运行时值：接线前后固定区变一次字节，
+/// 属重启边界，会话内稳定。
+const ACTIVE_DESCRIPTION: &str = "记录定时提醒：用户说「明天九点提醒我…」「半小时后叫我一下」时用它落地，不必让他另开终端敲命令。when 支持 +15m / in 2h / 1d 或带偏移的 RFC3339；到点按渠道投递（缺省 local 落本地通知收件箱）";
+
+/// 内容长度上限：与 `yq life remind add` 的校验同值。
+pub const MAX_CONTENT_CHARS: usize = 500;
+
+/// list 的默认与上限条数。
+pub const DEFAULT_LIST_LIMIT: i64 = 10;
+pub const MAX_LIST_LIMIT: i64 = 50;
+
+/// 一次提醒后端调用。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemindOp {
+    /// 新建：`when` 是**原始**时间文本，解析交给接线方（它才懂 yq-life 的格式）。
+    Add {
+        content: String,
+        when: String,
+        channel: String,
+    },
+    /// 列出现有提醒。
+    List { all: bool, limit: i64 },
+    /// 撤销一条待触发提醒。
+    Cancel { id: String },
+}
+
+/// 提醒回调：`Ok(人话结果)` = 后端已落库；`Err(原因)` = 解析/写库失败。
+/// 错误串直接进工具结果（接线方负责脱敏，不得含连接串）。
+pub type RemindFn =
+    Arc<dyn Fn(RemindOp) -> BoxFuture<'static, Result<String, String>> + Send + Sync>;
+
+/// remind 工具。`scheduler == None` 时诚实失败。
+pub struct RemindTool {
+    scheduler: Option<RemindFn>,
+}
+
+impl RemindTool {
+    /// 构造。`None` = 未接线（诚实占位失败）。
+    pub fn new(scheduler: Option<RemindFn>) -> Self {
+        Self { scheduler }
+    }
+
+    fn description(&self) -> &'static str {
+        if self.scheduler.is_some() {
+            ACTIVE_DESCRIPTION
+        } else {
+            REMIND_PLACEHOLDER_DESCRIPTION
+        }
+    }
+}
+
+#[async_trait]
+impl Tool for RemindTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "remind",
+            description: self.description(),
+            input_schema: REMIND_INPUT_SCHEMA,
+        }
+    }
+
+    async fn execute(&self, args: Value) -> Result<String, ToolError> {
+        let op = parse_op(&args)?;
+        let Some(scheduler) = &self.scheduler else {
+            return Err(ToolError::Other(
+                "提醒后端未接线（这条路径没有数据库连接），这次提醒**没有**记下来；\
+                 请如实告诉用户提醒没设成，别当成已设好"
+                    .into(),
+            ));
+        };
+        scheduler(op)
+            .await
+            .map_err(|reason| ToolError::Other(format!("提醒没有记下来：{reason}")))
+    }
+}
+
+/// 把参数 JSON 校验并转成 [`RemindOp`]。纯函数，便于单测。
+pub fn parse_op(args: &Value) -> Result<RemindOp, ToolError> {
+    let action = args
+        .get("action")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or(ToolError::MissingArgument("action"))?;
+    match action {
+        "add" => {
+            let content = args
+                .get("content")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or(ToolError::MissingArgument("content"))?;
+            let chars = content.chars().count();
+            if chars > MAX_CONTENT_CHARS {
+                return Err(ToolError::InvalidArguments(format!(
+                    "提醒内容 {chars} 字，超过上限 {MAX_CONTENT_CHARS} 字，请压短"
+                )));
+            }
+            let when = args
+                .get("when")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or(ToolError::MissingArgument("when"))?;
+            let channel = match args.get("channel").and_then(Value::as_str) {
+                None => "local".to_string(),
+                Some(raw) => {
+                    let lowered = raw.trim().to_ascii_lowercase();
+                    match lowered.as_str() {
+                        "local" | "qq" | "both" => lowered,
+                        other => {
+                            return Err(ToolError::InvalidArguments(format!(
+                                "非法渠道 `{other}`（可选：local / qq / both）"
+                            )));
+                        }
+                    }
+                }
+            };
+            Ok(RemindOp::Add {
+                content: content.to_string(),
+                when: when.to_string(),
+                channel,
+            })
+        }
+        "list" => {
+            let all = args.get("all").and_then(Value::as_bool).unwrap_or(false);
+            let limit = match args.get("limit").and_then(Value::as_i64) {
+                None => DEFAULT_LIST_LIMIT,
+                Some(raw) if raw <= 0 => {
+                    return Err(ToolError::InvalidArguments(format!(
+                        "limit 必须为正数（1..={MAX_LIST_LIMIT}），收到 {raw}"
+                    )));
+                }
+                Some(raw) => raw.clamp(1, MAX_LIST_LIMIT),
+            };
+            Ok(RemindOp::List { all, limit })
+        }
+        "cancel" => {
+            let id = args
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or(ToolError::MissingArgument("id"))?;
+            Ok(RemindOp::Cancel { id: id.to_string() })
+        }
+        other => Err(ToolError::InvalidArguments(format!(
+            "未知 action `{other}`：可用 add / list / cancel"
+        ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::sync::Mutex;
+
+    fn recording_scheduler() -> (RemindFn, Arc<Mutex<Vec<RemindOp>>>) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        let f: RemindFn = Arc::new(move |op| {
+            let sink = Arc::clone(&sink);
+            Box::pin(async move {
+                sink.lock().unwrap().push(op);
+                Ok("好了".to_string())
+            })
+        });
+        (f, seen)
+    }
+
+    #[test]
+    fn add_defaults_to_local_channel_and_trims_content() {
+        let op = parse_op(&json!({"action": "add", "content": "  给妈妈打电话  ", "when": "+2h"}))
+            .expect("应解析成功");
+        assert_eq!(
+            op,
+            RemindOp::Add {
+                content: "给妈妈打电话".into(),
+                when: "+2h".into(),
+                channel: "local".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn add_rejects_empty_fields_and_bad_channel() {
+        assert!(matches!(
+            parse_op(&json!({"action": "add", "content": "   ", "when": "+2h"})),
+            Err(ToolError::MissingArgument("content"))
+        ));
+        assert!(matches!(
+            parse_op(&json!({"action": "add", "content": "喝水", "when": " "})),
+            Err(ToolError::MissingArgument("when"))
+        ));
+        assert!(matches!(
+            parse_op(&json!({"action": "add", "content": "喝水", "when": "+2h", "channel": "sms"})),
+            Err(ToolError::InvalidArguments(_))
+        ));
+    }
+
+    #[test]
+    fn add_rejects_overlong_content() {
+        let long = "字".repeat(MAX_CONTENT_CHARS + 1);
+        assert!(matches!(
+            parse_op(&json!({"action": "add", "content": long, "when": "+2h"})),
+            Err(ToolError::InvalidArguments(_))
+        ));
+        // 恰好 500 字仍然合法（边界不放宽也不收紧）
+        let exact = "字".repeat(MAX_CONTENT_CHARS);
+        assert!(parse_op(&json!({"action": "add", "content": exact, "when": "+2h"})).is_ok());
+    }
+
+    #[test]
+    fn list_limit_is_bounded_and_rejects_non_positive() {
+        assert_eq!(
+            parse_op(&json!({"action": "list"})).unwrap(),
+            RemindOp::List {
+                all: false,
+                limit: DEFAULT_LIST_LIMIT
+            }
+        );
+        assert_eq!(
+            parse_op(&json!({"action": "list", "limit": 999, "all": true})).unwrap(),
+            RemindOp::List {
+                all: true,
+                limit: MAX_LIST_LIMIT
+            }
+        );
+        assert!(matches!(
+            parse_op(&json!({"action": "list", "limit": 0})),
+            Err(ToolError::InvalidArguments(_))
+        ));
+    }
+
+    #[test]
+    fn cancel_requires_id_and_unknown_action_is_rejected() {
+        assert!(matches!(
+            parse_op(&json!({"action": "cancel"})),
+            Err(ToolError::MissingArgument("id"))
+        ));
+        assert!(matches!(
+            parse_op(&json!({"action": "snooze"})),
+            Err(ToolError::InvalidArguments(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn wired_tool_passes_validated_op_to_backend() {
+        let (scheduler, seen) = recording_scheduler();
+        let tool = RemindTool::new(Some(scheduler));
+        let out = tool
+            .execute(
+                json!({"action": "add", "content": "交报告", "when": "+30m", "channel": "both"}),
+            )
+            .await
+            .expect("接线后应成功");
+        assert_eq!(out, "好了");
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            &[RemindOp::Add {
+                content: "交报告".into(),
+                when: "+30m".into(),
+                channel: "both".into(),
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn unwired_tool_fails_honestly_without_claiming_success() {
+        let tool = RemindTool::new(None);
+        let err = tool
+            .execute(json!({"action": "add", "content": "交报告", "when": "+30m"}))
+            .await
+            .expect_err("未接线必须报错");
+        let text = err.to_string();
+        assert!(text.contains("没有"), "错误文案须说明没记下来: {text}");
+        // 描述也要如实披露未接线，避免模型以为已经设好
+        assert!(tool.definition().description.contains("未接线"));
+    }
+
+    #[tokio::test]
+    async fn backend_error_is_surfaced_verbatim() {
+        let f: RemindFn =
+            Arc::new(|_op| Box::pin(async { Err("无法解析提醒时间 `soon`".to_string()) }));
+        let tool = RemindTool::new(Some(f));
+        let err = tool
+            .execute(json!({"action": "add", "content": "交报告", "when": "soon"}))
+            .await
+            .expect_err("后端失败要冒泡");
+        assert!(err.to_string().contains("无法解析提醒时间"));
+    }
+
+    #[test]
+    fn schema_lists_three_actions_and_requires_action() {
+        let schema: Value =
+            serde_json::from_str(REMIND_INPUT_SCHEMA).expect("schema 必须合法 JSON");
+        assert_eq!(schema["required"], json!(["action"]));
+        assert_eq!(
+            schema["properties"]["action"]["enum"],
+            json!(["add", "list", "cancel"])
+        );
+        assert_eq!(
+            schema["properties"]["channel"]["enum"],
+            json!(["local", "qq", "both"])
+        );
+    }
+}
