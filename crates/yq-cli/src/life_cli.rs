@@ -262,12 +262,8 @@ async fn cmd_life_remind(action: RemindAction) -> Result<()> {
             let due_at =
                 yq_life::reminders::parse_due_time(&due, now).map_err(anyhow::Error::msg)?;
             // 重复提醒的钟点今天已经过去：从下一次开始（一次性提醒仍拒绝过去的时刻）。
-            let due_at = yq_life::reminders::align_repeat_due(
-                due_at,
-                repeat_rule,
-                now,
-                *chrono::Local::now().offset(),
-            );
+            let due_at =
+                yq_life::reminders::align_repeat_due(due_at, repeat_rule, now, &chrono::Local);
             anyhow::ensure!(due_at > now, "提醒时刻 `{due}` 已经过去了，要设在未来");
             let trimmed = content.trim();
             anyhow::ensure!(
