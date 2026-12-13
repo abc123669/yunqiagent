@@ -166,6 +166,11 @@ pub struct ToolRegistry {
     remind_remote: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// 当前会话键的句柄，与 `remind` 工具共享（到点回推原来那个会话）。
     remind_session: Option<std::sync::Arc<std::sync::Mutex<Option<String>>>>,
+    /// todo 清单的共享句柄（`None` = 这份注册表没有 `todo` 工具）。
+    ///
+    /// 清单本身仍是「本会话内」的，不落独立表；留句柄只为会话收尾时能
+    /// 只读地取一次「还没做完」的快照，写进会话归档（见 `unfinished_todos`）。
+    todo_items: Option<std::sync::Arc<std::sync::Mutex<Vec<todo::TodoItem>>>>,
 }
 
 impl ToolRegistry {
@@ -203,6 +208,7 @@ impl ToolRegistry {
             boundary,
             remind_remote: None,
             remind_session: None,
+            todo_items: None,
         }
     }
 
@@ -308,8 +314,12 @@ impl ToolRegistry {
     ) -> Self {
         let search_boundary = boundary.clone();
         let mut reg = Self::new_default_with_delegator(delegator, boundary);
+        let todo_items = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         reg.tools.push(Box::new(memory::MemoryTool::new(memories)));
-        reg.tools.push(Box::new(todo::TodoTool::new()));
+        reg.tools
+            .push(Box::new(todo::TodoTool::with_items(std::sync::Arc::clone(
+                &todo_items,
+            ))));
         reg.tools
             .push(Box::new(distributed_task::DistributedTaskTool::new(master)));
         reg.tools.push(Box::new(
@@ -330,6 +340,7 @@ impl ToolRegistry {
             )));
         reg.remind_remote = Some(remind_remote);
         reg.remind_session = Some(remind_session);
+        reg.todo_items = Some(todo_items);
         reg
     }
 
@@ -352,6 +363,31 @@ impl ToolRegistry {
             && let Ok(mut guard) = slot.lock()
         {
             *guard = Some(key.to_string());
+        }
+    }
+
+    /// 本会话清单里**还没收尾**的条目（`pending` / `in_progress`），最多 3 条。
+    ///
+    /// 只读快照，不改状态。没有 `todo` 工具（如远程通道 restrict 之后）或
+    /// 清单为空时返回空 `Vec` —— 调用方据此决定要不要往归档里加这一句。
+    pub fn unfinished_todos(&self) -> Vec<String> {
+        match &self.todo_items {
+            Some(items) => match items.lock() {
+                Ok(guard) => todo::unfinished_items(&guard),
+                Err(_) => Vec::new(),
+            },
+            None => Vec::new(),
+        }
+    }
+
+    /// 未收尾条目的总数（不受「最多 3 条」截断，供「另有 N 条」）。
+    pub fn unfinished_todo_count(&self) -> usize {
+        match &self.todo_items {
+            Some(items) => match items.lock() {
+                Ok(guard) => todo::unfinished_count(&guard),
+                Err(_) => 0,
+            },
+            None => 0,
         }
     }
 

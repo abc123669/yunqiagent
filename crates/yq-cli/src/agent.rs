@@ -585,6 +585,19 @@ impl Agent {
         self.tools.set_reminder_session_key(key);
     }
 
+    /// 本会话清单里**还没收尾**的条目（`pending` / `in_progress`，最多 3 条）。
+    ///
+    /// 会话收尾时写归档用：`/new`、EOF、退出都会调一次，让下一场开场
+    /// 能顺口提一句「上次还有两件没收尾」。只读，不改清单状态。
+    pub fn unfinished_todos(&self) -> Vec<String> {
+        self.tools.unfinished_todos()
+    }
+
+    /// 未收尾条目的总数（不受「最多 3 条」截断，供归档里的「另有 N 条」）。
+    pub fn unfinished_todo_count(&self) -> usize {
+        self.tools.unfinished_todo_count()
+    }
+
     /// 为本轮任务启用持久化检查点。
     ///
     /// 启用后，每次工具调用完成都会 fsync 一条检查点；进程崩溃后可从最后一条

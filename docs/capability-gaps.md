@@ -42,6 +42,7 @@ schema 是编译期字面量，进固定区；新增只能追加在末尾（固�
 | ~~REPL 每进程从空历史开始，不读回上次对话~~（2026-12-11 已补：`repl --session <uuid>` 用与桌面桥逐字相同的查询回读最近 40 条，见 `crates/yq-cli/src/main.rs` 的 `load_session_history`） | `crates/yq-cli/src/main.rs`（`cmd_repl`） | ~~「默认续上一场」~~（2026-12-12 已补：`repl --continue` 自动挑最近一次会话（`latest_session_id`），与 `--session` 同时给出时以 `--session` 为准；2026-12-13 起全新会话开场还会带一行「上次会话」的归档线索，见推进顺序第 18 条） |
 | ~~桌面桥反而会回读~~（2026-12-11 起 REPL 与桌面桥同一张表、同一条查询、同一映射回读，2026-12-12 再补 `--continue`；见 `crates/yq-cli/src/desktop.rs:127` 与 `load_session_history`） | — | ~~两条入口的连续性不一致~~（已对齐：两条入口都能接着聊） |
 | ~~没有会话归档闭环~~（2026-12-12 已补：`build_session_summary` 在退出、EOF 与 `/new` 时确定性写入 `session_summary`，零额外模型成本、不阻塞退出；上下文压缩时另写一版更长的，见 `crates/yq-cli/src/main.rs` 的 `archive_session_summary` 与压缩分支） | `crates/yq-memory/src/lib.rs:7`（`MemoryKind::SessionSummary`） | ~~摘要只是首尾轮次的裁剪拼接~~（2026-12-13 已补：`build_session_summary` 改为等距采样——不超过 6 条时逐条保留，更长时按 6 个等距点位取首、中、末，每条按剩余预算裁剪，中间轮次的关键结论不再整段丢失；见 `crates/yq-cli/src/main.rs`。仍是抽取式拼接，不是语义摘要，做不到替模型下判断） |
+| ~~归档只记得「聊了什么」，不记得「还剩什么没做完」~~（2026-12-14 已补：会话收尾（退出 / EOF / `/new`）时把本会话清单里没做完的条目并进归档，排在摘要**最前面**——开场线索只截前 400 字符，放末尾等于白写；条目仍不落独立表，注册表只留一份同锁句柄，见 `crates/yq-core/src/tools/todo.rs` 的 `unfinished_items`、`crates/yq-core/src/tools/mod.rs` 的 `unfinished_todos` 与 `crates/yq-cli/src/main.rs` 的 `unfinished_todos_prefix`） | `crates/yq-core/src/tools/todo.rs:72`（`unfinished_items`） | 下一场开场能顺口提一句「上次还有两件没收尾」，而不是只记得聊过什么 |
 | ~~记忆注入只有字符预算，没有「本轮最相关」的二次筛选~~（2026-12-12 已补：`select_for_injection` 先按内容去重（规范化后相同只留第一次出现），再按 `kind` 轮转，保证后面 kind 的条目不被饿死；渲染仍按相关度序，见 `crates/yq-core/src/tools/memory.rs`） | — | ~~剩「召回质量」：筛选只解决预算怎么分，不改检索本身的四路 RRF 打分~~（2026-12-13 已补子串路的词元稀有度加权：`token_idf` 按窗口内文档频率给每个查询词元折算权重，「设置」这类几乎每条都有的词元权重低、「暗色主题」这类稀有词元权重高；RRF 融合公式与四路权重本身未动，见 `crates/yq-memory/src/search.rs`） |
 
 ## 三、主动性
@@ -131,6 +132,8 @@ schema 是编译期字面量，进固定区；新增只能追加在末尾（固�
 24. ~~**召回质量：常见词元不该压过稀有词元**：查询里的「设置」「用户」几乎每条记忆都有，等权重叠率会把泛泛而谈的记录排到真正相关的那条前面。~~ 已完成（2026-12-13，子串路改按 `token_idf` 加权：先在窗口内数每个查询词元的文档频率，再 `Σ idf(命中) / Σ idf(查询)` 算重叠；窗口很小或权重表为空时逐字退化为旧打分。RRF 融合与四路权重未动）。
 
 26. ~~**重复提醒**：每天 / 每个工作日都要响的那条，现在只能响一次，「明天再设一遍」得用户自己记着。~~ 已完成（2026-12-14，迁移 029 加 `repeat_rule`（`NULL` / `daily` / `weekdays`，纯加法，老行行为逐字不变）；投递成功后把**同一行**推向下一次并退回 `pending`，条件 UPDATE 仍以 `delivering` 为栅栏（并发下只有一个入口能推一步）；「下一次」按本地墙钟推而不是 `due_at + 24h`，`weekdays` 跳过周六周日，停机错过的日子直接跳过、不连发补课；`remind` 工具与 `yq life remind add --repeat` 都开放，真库用例 `repeating_reminder_rearms_after_delivery_against_real_db` 接了 CI。**2026-12-14 补齐残留**：下一次时刻改按**目标那一天的真实本地偏移**解析（生产 `chrono::Local`，测试用 `chrono_tz` 具名时区），跨夏令时切换后仍落在本地同一钟点；春季切换当天不存在的钟点（如 02:30）顺延到缺口之后的第一分钟（通常 03:00），秋季重叠取较早的一次——不再沿用「设提醒那一刻」的旧偏移）。
+
+27. ~~**上次没收尾的事，下一场提一句**：会话归档只记了「聊了什么」，清单里没做完的条目随会话结束一起消失，隔一天回来像没发生过。~~ 已完成（2026-12-14，`TodoTool` 的清单改由 `Arc<Mutex<Vec<TodoItem>>>` 持有，注册表留同锁句柄；收尾时只读取最多 3 条未收尾条目（`pending` / `in_progress`），超出报「另有 N 条」，前缀写进归档最前面，摘要预算相应降到 240 字符，两者合起来仍落在开场线索的 400 字符内；清单仍不落独立表。见 `crates/yq-cli/src/main.rs` 的 `archive_session_summary`）。
 
 判断标准不是「功能有没有」，而是：用户隔一天回来，它记不记得；用户说一句含糊的，
 它会不会问；用户没开口，它该不该说。这三条不达标，就还是助手，不是伙伴。
