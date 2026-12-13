@@ -207,11 +207,15 @@ pub fn format_reminder_notice(reminder: &Reminder) -> String {
         Some("weekdays") => "，每个工作日",
         _ => "",
     };
+    // 时间一律按**本机时区**写，并带上明确偏移：通知是给人看的，
+    // 「计划 01:00 UTC」对东八区用户等于凭空多换算一次，还会误以为设错了。
+    // 偏移保留下来，跨时区或换机器后仍然能还原成绝对时刻，不会产生歧义。
+    let local = reminder.due_at.with_timezone(&chrono::Local);
     format!(
         "[提醒] {}{}（计划 {}）",
         reminder.content.trim(),
         repeat,
-        reminder.due_at.format("%Y-%m-%d %H:%M UTC")
+        local.format("%Y-%m-%d %H:%M %:z")
     )
 }
 
@@ -706,6 +710,36 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("[提醒] 检查 2.0 soak 报告"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reminder_notice_renders_local_time_with_offset() {
+        // 通知是给人看的：时间按本机时区写，并带明确偏移。
+        // 旧写法直接打 UTC（东八区 09:00 会显示成「01:00 UTC」），
+        // 用户要么多换算一次，要么以为设错了。
+        let due = DateTime::parse_from_rfc3339("2026-12-14T01:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let reminder = Reminder {
+            id: Uuid::new_v4(),
+            session_key: None,
+            channel: "local".into(),
+            content: "吃降压药".into(),
+            due_at: due,
+            status: "pending".into(),
+            delivered_at: None,
+            created_at: Utc::now(),
+            repeat_rule: Some("daily".into()),
+        };
+        let text = format_reminder_notice(&reminder);
+        let local = due.with_timezone(&chrono::Local);
+        let expected = format!("（计划 {}）", local.format("%Y-%m-%d %H:%M %:z"));
+        assert!(text.contains(&expected), "时间应按本机时区并带偏移：{text}");
+        assert!(text.contains("，每天"), "重复规则仍要在正文里：{text}");
+        assert!(
+            !text.contains("UTC"),
+            "不应再出现没人换算的 UTC 字样：{text}"
+        );
     }
 
     #[test]
