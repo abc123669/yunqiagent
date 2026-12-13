@@ -59,6 +59,66 @@ pub async fn inbox(pool: &PgPool) -> Result<Vec<Card>> {
     .await?)
 }
 
+/// Read through the live inbox, not the history table. Once stale, no old
+/// text can be recovered by guessing its card number.
+pub async fn explain(pool: &PgPool, id: i64) -> Result<String> {
+    use std::fmt::Write;
+    let c: Card = sqlx::query_as("SELECT * FROM companion_inbox WHERE id=$1")
+        .bind(id)
+        .fetch_optional(pool)
+        .await?
+        .context("这条跟进已失效、静音或已经回应")?;
+    let mut out = format!(
+        "#{} · {}（旅程 #{} v{}）\n{}\n依据：",
+        c.id,
+        c.topic,
+        c.path_id,
+        c.version,
+        c.prompt()
+    );
+    match c.kind.as_str() {
+        "withdrawal" => {
+            let _ = write!(
+                out,
+                "本人撤回，时间线 #{}：{}",
+                c.choice_turn.unwrap_or_default(),
+                c.choice_quote.as_deref().unwrap_or_default()
+            );
+        }
+        "promise" => {
+            let _ = write!(
+                out,
+                "时间线 #{} 仍是未闭合状态，并非定时送达凭证。",
+                c.loop_turn.unwrap_or_default()
+            );
+        }
+        "goal_complete" | "blocked_goal" => {
+            let _ = write!(
+                out,
+                "关联工程目标的当前状态为 {}。",
+                c.goal_status.as_deref().unwrap_or("?")
+            );
+        }
+        "deadline" | "next" => {
+            let _ = write!(out, "步骤 #{} 尚未结束。", c.step_id.unwrap_or_default());
+            if c.step_title.is_none() {
+                out.push_str("有新情况，旧方案已暂停推荐。");
+            }
+            if let Some(t) = c.due_at {
+                let _ = write!(out, "期限 {}。", t.to_rfc3339());
+            }
+        }
+        "milestone" => out.push_str("没有未处理的步骤，但还未由本人确认收官。"),
+        _ => out.push_str("记录了旅程目标，还没有安排下一步。"),
+    };
+    let _ = write!(
+        out,
+        "\n本地生成于 {}，没有对外发信或执行任务。",
+        c.created_at.to_rfc3339()
+    );
+    Ok(out)
+}
+
 pub fn render(cards: &[Card]) -> String {
     use std::fmt::Write;
     if cards.is_empty() {
@@ -68,6 +128,7 @@ pub fn render(cards: &[Card]) -> String {
     for c in cards.iter().take(5) {
         let _ = write!(out, "\n#{} · {}  {}", c.id, c.topic, c.prompt());
     }
+    out.push_str("\n用 /为什么 跟进号 核对依据。");
     out
 }
 

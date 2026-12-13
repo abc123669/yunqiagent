@@ -366,7 +366,7 @@ pub async fn detail(pool: &PgPool, id: i64) -> Result<serde_json::Value> {
 pub fn render(rows: &[Next]) -> String {
     use std::fmt::Write;
     if rows.is_empty() {
-        return "今天没有正在推进的旅程。用 companion start 开启第一条。".into();
+        return "今天没有正在推进的旅程。用 /同行 查看怎么开始。".into();
     }
     let mut out = String::from("今天，接着走");
     for row in rows.iter().take(8) {

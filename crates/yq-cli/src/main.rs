@@ -2964,7 +2964,7 @@ async fn cmd_tui(debug_cache_prefix: bool) -> Result<()> {
                 yq_tui::TuiCommand::Exit => break,
                 yq_tui::TuiCommand::Cancel => continue,
             };
-            if let Some(text) = continuity::inspect(&pool, true, &input).await {
+            if let Some(text) = continuity::inspect_local(&pool, &input).await {
                 let _ = worker_tx.send(yq_tui::TuiEvent::Done { text, tools: 0 });
                 continue;
             }
@@ -3413,7 +3413,7 @@ async fn cmd_repl(
     println!("  模型: {} @ {}", llm_cfg.model, llm_cfg.base_url);
     println!("  输入内容开始对话；输入 exit / quit 或 Ctrl-D 退出");
     // 让用户知道 REPL 也认这些命令（此前打了会被当普通消息喂给模型）
-    println!("  可用命令：/new /model /usage /compress /回忆 /今日 /跟进 /help");
+    println!("  可用命令：/new /model /usage /compress /回忆 /同行 /今日 /跟进 /接着 /help");
     if mode == InputMode::Pipe {
         // 管道里没有回车即发送的直觉，必须明说怎么分隔多条消息
         println!("  （管道输入：空行分隔多行消息）");
@@ -3491,7 +3491,7 @@ async fn cmd_repl(
         // 打 `/help` 会被当普通消息发给模型，让它即兴编一份帮助文本
         // （内容不可信，还可能漏掉真实命令）。文案一律取自 yq_qq 的共享
         // 构造函数，与 QQ serve 路径同一来源，绝不各写一份。
-        if let Some(text) = continuity::inspect(&pool, true, input).await {
+        if let Some(text) = continuity::inspect_local(&pool, input).await {
             println!("{text}");
             continue;
         }

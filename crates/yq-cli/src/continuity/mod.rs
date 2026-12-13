@@ -4,7 +4,9 @@
 //! executes no jobs and gives the model no new write authority. The original
 //! utterance is dynamic *user data*, never a system prompt or a rewritten fact.
 
+mod controls;
 mod journey;
+pub(crate) use controls::local as inspect_local;
 mod signals;
 
 use anyhow::{Context, Result};
@@ -103,6 +105,22 @@ pub fn eligible_welcome(text: &str) -> bool {
 pub async fn inspect(pool: &PgPool, owner: bool, input: &str) -> Option<String> {
     let input = input.trim();
     let (command, argument) = input.split_once(char::is_whitespace).unwrap_or((input, ""));
+    if controls::control(input) {
+        return Some("旅程写入仅限本机终端或桌面。".into());
+    }
+    if matches!(command, "/为什么" | "/why") {
+        if !owner || !enabled() {
+            return Some("这个入口未启用个人时间线。".into());
+        }
+        return Some(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                controls::explain(pool, argument),
+            )
+            .await
+            .unwrap_or_else(|_| "暂时读不到跟进依据。".into()),
+        );
+    }
     if matches!(command, "/接着" | "/pickup") {
         if !owner || !enabled() {
             return Some("这个入口未启用个人时间线。".into());

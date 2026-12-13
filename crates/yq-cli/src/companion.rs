@@ -30,6 +30,8 @@ pub enum Action {
     },
     /// 查看尚有效的本地回顾；不标记送达
     Inbox,
+    /// 为什么此时提出这条跟进？
+    Why { card: i64 },
     /// 这条有用，此旅程以后可以更常回顾
     Useful { card: i64 },
     /// 这次没有帮助；不再重复同一依据，放慢节奏
@@ -129,6 +131,14 @@ pub async fn run(action: Option<Action>, json: bool, version: Option<i64>) -> Re
                 return Ok(());
             }
             to_value(cards)?
+        }
+        Action::Why { card } => {
+            let text = review::explain(&pool, card).await?;
+            if !json {
+                println!("{text}");
+                return Ok(());
+            }
+            to_value(text)?
         }
         Action::Useful { card } => {
             to_value(review::feedback(&pool, card, Feedback::Useful).await?)?

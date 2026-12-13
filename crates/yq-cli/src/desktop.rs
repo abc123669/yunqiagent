@@ -108,7 +108,7 @@ async fn request() -> Result<()> {
         "消息为空或超过 64 KiB"
     );
     let session = uuid::Uuid::parse_str(&req.session.context("缺少 session")?)?;
-    if let Some(text) = crate::continuity::inspect(&pool, true, &input).await {
+    if let Some(text) = crate::continuity::inspect_local(&pool, &input).await {
         let prefix = crate::build_static_prefix_for(cfg.hub.enabled);
         emit(json!({"type":"delta","text":text}));
         emit(json!({"type":"done","text":text,"tools":0,"prefix":prefix.sha256(),"stopped":false}));
