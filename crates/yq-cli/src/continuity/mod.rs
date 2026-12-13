@@ -6,6 +6,7 @@
 
 mod controls;
 mod journey;
+pub(crate) mod note;
 pub(crate) use controls::local as inspect_local;
 mod signals;
 mod tuning;

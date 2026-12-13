@@ -39,6 +39,18 @@ def main():
             get_until('纸帆小队')
             os.write(m, b'\x1bOQ')
             get_until('输入')
+
+            def submit(line, expected):
+                os.write(m, b'\x1b[200~' + line.encode() + b'\x1b[201~\r')
+                get_until(expected)
+            submit('/记下 关于离线灯塔，我还要核对潮汐。', '已记下原话')
+            row, = c('checkin', 'candidates')
+            assert row['origin'] == '手记/desk' and '核对潮汐' in row['quote']
+            submit(f"/回访 约 {row['turn_no']} 2h", '不会向外发消息')
+            assert len(c('checkin', 'list', '--all')) == 1
+            submit(f"/记下 #{row['turn_no']} 关于离线灯塔，已完成。", '旧回访不再显示')
+            assert not c('checkin', 'list', '--all')
+            assert r.sql('SELECT count(*) FROM sessions') == '0'
             os.write(m, b'\x11')
             assert p.wait(timeout=3) == 0
         finally:
@@ -48,6 +60,6 @@ def main():
             os.close(m)
             os.close(s)
         assert not r.server.captured
-        print('PASS terminal PTY: no provider configured, default privacy, F2 open/close, clean quit')
+        print('PASS terminal PTY: no provider configured, default privacy, F2 open/close, note to check-in to closure, clean quit')
 if __name__ == '__main__':
     main()

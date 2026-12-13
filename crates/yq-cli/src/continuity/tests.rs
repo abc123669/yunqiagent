@@ -222,7 +222,13 @@ async fn denied_surfaces_do_not_contact_storage() {
             .contains("未启用")
     );
     for owner in [false, true] {
-        for command in ["/回访", "/回访 约 1 2h", "/回访 收起 1"] {
+        for command in [
+            "/记下 关于小舟，我还要写字",
+            "/记下查",
+            "/回访",
+            "/回访 约 1 2h",
+            "/回访 收起 1",
+        ] {
             assert!(
                 inspect(&pool, owner, command)
                     .await

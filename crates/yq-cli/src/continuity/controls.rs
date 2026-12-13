@@ -14,7 +14,7 @@ const GUIDE: &str = "同行 · 这些动作只更新本地旅程，不授权执�
 /同行 改成 步骤号 新描述
 /同行 接力 旅程号 · /接着 · /同行 取消接力
 /习惯 · /今日 · /跟进 · /为什么 跟进号
-/回访 候选 · /回访 约 原话号 时间 · /回访 帮助
+/记下 帮助 · /回访 候选 · /回访 约 原话号 时间 · /回访 帮助
 /年轮 年份 · /年轮 联系 · /年轮 关联|分开 联系号 · /年轮 隐去|恢复 记录号
 /跟进 有用|少点 跟进号 · /跟进 稍后 跟进号 小时数";
 
@@ -40,11 +40,13 @@ fn number(s: &str) -> Result<i64> {
 /// the agenda. Invalid control syntax must never fall through to the model.
 pub(super) fn control(text: &str) -> bool {
     let (cmd, rest) = split(text);
-    matches!(cmd, "/同行" | "/年轮" | "/回访")
+    matches!(cmd, "/同行" | "/年轮")
+        || cmd.starts_with("/记下")
+        || cmd.starts_with("/回访")
         || matches!(cmd, "/跟进" | "/inbox") && !rest.is_empty()
 }
 
-pub(crate) async fn local(pool: &PgPool, input: &str) -> Option<String> {
+pub(crate) async fn local(pool: &PgPool, origin: &'static str, input: &str) -> Option<String> {
     if !control(input) {
         return super::inspect_scoped(pool, true, input, true).await;
     }
@@ -57,8 +59,12 @@ pub(crate) async fn local(pool: &PgPool, input: &str) -> Option<String> {
     let (cmd, rest) = split(input);
     let result = if cmd == "/同行" {
         manage(pool, rest).await
+    } else if cmd == "/记下" {
+        super::note::local(pool, origin, rest).await
     } else if cmd == "/回访" {
         crate::companion::checkin::local(pool, rest).await
+    } else if cmd.starts_with("/记下") || cmd.starts_with("/回访") {
+        return Some("请在手记命令与内容之间加一个空格。".into());
     } else if cmd == "/年轮" {
         almanac(pool, rest).await
     } else {
@@ -67,8 +73,9 @@ pub(crate) async fn local(pool: &PgPool, input: &str) -> Option<String> {
     Some(match result {
         Ok(text) => text,
         Err(e) if e.downcast_ref::<sqlx::Error>().is_some() => {
-            "操作未确认，请先刷新旅程状态再决定是否重试。".into()
+            "操作未确认，请先刷新手帐状态再决定是否重试。".into()
         }
+        Err(e) if cmd == "/记下" => format!("{}。用 /记下 帮助 看用法。", e),
         Err(e) if cmd == "/回访" => format!("{}。用 /回访 帮助 看用法。", e),
         Err(e) => format!("{}。用 /同行 看用法。", e),
     })

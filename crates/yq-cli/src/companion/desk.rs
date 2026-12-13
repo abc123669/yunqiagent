@@ -77,7 +77,7 @@ pub async fn offline(pool: PgPool) -> Result<()> {
         while let Some(msg) = rx.recv().await {
             match msg {
                 TuiCommand::Submit(input) => {
-                    let text = crate::continuity::inspect_local(&pool, &input)
+                    let text = crate::continuity::inspect_local(&pool, "desk", &input)
                         .await
                         .unwrap_or_else(|| {
                             "离线手帐不向模型发送消息。用 /同行 查看本地操作，或运行 tui 进入聊天。"

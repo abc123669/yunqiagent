@@ -33,7 +33,7 @@ pub struct Booking {
 
 pub async fn candidates(pool: &PgPool) -> Result<Vec<Candidate>> {
     Ok(sqlx::query_as(
-        "SELECT s.* FROM companion_checkin_sources s
+        "SELECT s.* FROM companion_checkin_scope s
          WHERE NOT EXISTS (SELECT FROM companion_checkins c WHERE c.turn_no=s.turn_no)
          ORDER BY s.turn_no DESC LIMIT 32",
     )
@@ -67,6 +67,22 @@ async fn lock_source(tx: &mut Transaction<'_, Postgres>, turn: i64) -> Result<()
     sqlx::query("LOCK TABLE companion_muted IN SHARE MODE")
         .execute(&mut **tx)
         .await?;
+    if sqlx::query(
+        "SELECT FROM companion_events e JOIN companion_notes n ON n.id=e.note_id
+         WHERE e.turn_no=$1 AND e.state='open' FOR SHARE OF n",
+    )
+    .bind(turn)
+    .fetch_optional(&mut **tx)
+    .await?
+    .is_some()
+    {
+        sqlx::query("SELECT FROM companion_note_heads WHERE turn_no=$1 FOR SHARE")
+            .bind(turn)
+            .fetch_optional(&mut **tx)
+            .await?
+            .context(STALE)?;
+        return Ok(());
+    }
     sqlx::query(
         "SELECT FROM companion_events e JOIN sessions u ON u.id=e.source_id
          WHERE e.turn_no=$1 AND e.lane='loop' AND e.state='open' FOR SHARE OF u",
@@ -88,7 +104,7 @@ pub async fn plan(pool: &PgPool, turn: i64, due: DateTime<Utc>) -> Result<Bookin
     lock_source(&mut tx, turn).await?;
     let result = sqlx::query_as(
         "INSERT INTO companion_checkins(turn_no,due_at)
-         SELECT turn_no,$2 FROM companion_checkin_sources
+         SELECT turn_no,$2 FROM companion_checkin_scope
          WHERE turn_no=$1 AND $2>clock_timestamp()
            AND $2<=clock_timestamp()+interval '8760 hours'
          ON CONFLICT(turn_no) DO NOTHING RETURNING ticket,turn_no,due_at",
@@ -121,7 +137,7 @@ pub async fn respond(
                 "UPDATE companion_checkins c SET ticket=DEFAULT,planned_at=now(),due_at=$2
              WHERE c.ticket=$1 AND c.state='pending' AND $2>clock_timestamp()
                AND $2>c.due_at AND $2<=clock_timestamp()+interval '8760 hours'
-               AND EXISTS (SELECT FROM companion_checkin_sources s WHERE s.turn_no=c.turn_no)
+               AND EXISTS (SELECT FROM companion_checkin_scope s WHERE s.turn_no=c.turn_no)
              RETURNING ticket,turn_no,due_at",
             )
             .bind(ticket)
@@ -134,7 +150,7 @@ pub async fn respond(
         let n = sqlx::query(
             "UPDATE companion_checkins c SET state='dismissed'
              WHERE c.ticket=$1 AND c.state='pending'
-               AND EXISTS (SELECT FROM companion_checkin_sources s WHERE s.turn_no=c.turn_no)",
+               AND EXISTS (SELECT FROM companion_checkin_scope s WHERE s.turn_no=c.turn_no)",
         )
         .bind(ticket)
         .execute(&mut *tx)

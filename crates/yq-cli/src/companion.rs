@@ -39,6 +39,8 @@ pub enum Action {
     Desk,
     /// 个人手帐：称呼、接力、待核对的变化、可做的下一步与作品
     Home,
+    /// 从标准输入读取一条本人手记或「查 话题」。不向模型发送、不创建定时通知
+    Note,
     /// 预约有原话的本地回访，不投递消息、不调用模型
     Checkin {
         #[command(subcommand)]
@@ -190,6 +192,7 @@ pub async fn run(action: Option<Action>, json: bool, version: Option<i64>) -> Re
             yq_companion::almanac::veil(&pool, moment, false).await?;
             serde_json::json!({"visible":moment})
         }
+        Action::Note => return crate::continuity::note::command(&pool, json).await,
         Action::Checkin { action } => return checkin::command(&pool, action, json).await,
         Action::Desk => return desk::offline(pool).await,
         Action::Home => {

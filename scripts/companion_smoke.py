@@ -161,6 +161,132 @@ def controls(r, c):
     print('PASS owner controls, explanation and feedback across two surfaces, rejected multiline, zero model calls')
 
 
+def notes(r, c):
+    """Model-free from the first statement through the last check-in."""
+    def note(body):
+        return json.loads(r.command('companion', '--json', 'note', data=body + '\n'))
+
+    settings = {k: r.env.pop(k) for k in list(r.env) if k.startswith('YQ_LLM_')}
+    statement = '关于潮汐手记，我还要核对蓝色票根。'
+    r.inspect('desktop', '/记下 ' + statement, ['已记下原话 #1', '没有调用模型'])
+    assert note(statement) == dict(turn_no=1, state='open', unchanged=True)
+    assert r.sql('SELECT count(*) FROM companion_notes') == '1'
+    first = note('查 潮汐手记')
+    assert first['origin'] == '手记/desktop' and first['quote'] == statement
+    row, = c('checkin', 'candidates')
+    assert row['turn_no'] == 1 and row['quote'] == statement
+    book = c('checkin', 'plan', 1, '2h')
+    assert r.sql("SELECT count(*) FROM sessions") == '0'
+    assert c('home')['recorded_days'] == 0
+    assert not r.sql("SELECT turn_no FROM companion_sources UNION SELECT turn_no FROM companion_heads")
+    assert not r.sql("SELECT id::text FROM life_reminders UNION SELECT id::text FROM companion_tickets")
+    assert not r.server.captured
+    r.inspect('desktop', '/记下 关于潮汐手记，我还得核对绿色票根。', ['没有匹配'])
+    r.inspect('desktop', '/记下 #1 关于潮汐手记，我还得核对绿色票根。', ['已记下原话 #2'])
+    assert not c('checkin', 'list', '--all')
+    r.inspect('desktop', f"/回访 收起 {book['ticket']}", ['已失效'])
+    r.inspect('desktop', '/记下 #1 关于潮汐手记，已完成。', ['没有匹配'])
+    second = c('checkin', 'plan', 2, '1d')
+    assert note('#2 关于潮汐手记，已完成。')['state'] == 'done'
+    assert not c('checkin', 'list', '--all') and not c('checkin','candidates')
+    assert not r.server.captured
+    r.inspect('desktop', '/记下 ' + statement, ['没有匹配'])
+    r.inspect('desktop', '/记下 查 潮汐手记', ['已完成', '手记/cli'], ['蓝色票根'])
+    assert not r.sql('SELECT id FROM sessions')
+    assert second['ticket'] != book['ticket']
+    r.env.update(settings)
+    r.inspect('repl', '/记下 关于银杏手记，我还要看紫色明信片。', ['已记下原话'])
+    assert note('查 银杏手记')['origin'] == '手记/repl'
+    r.inspect('desktop', '/回忆 待办', ['没有可核对'], ['紫色明信片', '蓝色票根'])
+    r.probe('offline notes are not model evidence', '银杏手记还有什么待办？', [], ['紫色明信片', '蓝色票根'])
+    assert r.checks[-1]['passed'], r.checks
+    r.command('repl', '--continue', data='今天好啊。\n\nquit\n')
+    assert all('紫色明信片' not in repr(req) and '蓝色票根' not in repr(req)
+               for req in r.server.captured)
+    r.env['YQ_NEXUS_DATABASE_URL'] = r.env['DATABASE_URL']
+    for scope in ('home', 'today', 'inbox', 'pickup', 'manner'):
+        request = json.dumps(dict(kind='read', scope=scope)) + '\n'
+        frame = json.loads(r.command('nexus-stdio', data=request))
+        assert frame['kind'] == 'read' and '银杏手记' not in frame['reply'] and '紫色明信片' not in frame['reply']
+    assert c('vault', 'key', 'notes.yqvault-key')['key_created']
+    receipt = c('vault', 'seal', 'copy.yqvault', '--key', 'notes.yqvault-key')
+    assert receipt['records'] == 0, receipt
+    print('PASS offline note, exact origin, replay, CAS correction and closure, no relationship, model, Nexus, LIFE or vault carry-over')
+
+
+def note_guards(r, c):
+    def note(body):
+        return json.loads(r.command('companion', '--json', 'note', data=body + '\n'))
+
+    def reject(body):
+        try:
+            note(body)
+        except RuntimeError as e:
+            assert body not in str(e)
+            return
+        raise AssertionError('expected a rejected note')
+    for bad in ['今天随便聊聊。', '关于小船，我决定用红色。', '关于小船，已完成。',
+                '关于小船，我还要核对密码。', '关于小船，我还要检查木板。\n关于大船，我还要写字。']:
+        reject(bad)
+    r.inspect('desktop', '/记下关于小船，我还要核对。', ['空格'])
+    r.inspect('desktop', '/记下 关于小船，我还要核对。\n/同行 暂停 1', ['必须是单行'])
+    r.env['YQ_CONTINUITY'] = 'off'
+    reject('关于小船，我还要核对木板。')
+    del r.env['YQ_CONTINUITY']
+    r.command('continuity', 'mute', '小船')
+    reject('关于小船，我还要核对木板。')
+    reject('关于海港，我还要核对小船。')
+    r.command('continuity', 'unmute', '小船')
+    path = c('start', '灯塔', '画一张地图')
+    reject('关于灯塔，我还要核对木板。')
+    assert c('show', path['id'])['path']['version'] == 1
+    assert not r.sql('SELECT id FROM companion_notes')
+    assert not r.server.captured
+    r.chat('关于老相册，我还要整理封面。')
+    reject('关于老相册，我还要补一张插画。')
+    assert not r.sql('SELECT id FROM companion_notes')
+    i = note('关于小船，我还要核对木板。')['turn_no']
+    c('checkin','plan',i,'2h')
+    r.command('continuity', 'mute', '小船')
+    assert note('查 小船') is None
+    r.command('continuity', 'unmute', '小船')
+    assert not c('checkin','list','--all')
+    assert note(f'#{i} 关于小船，取消跟进。')['state'] == 'cancelled'
+    i = note('关于小屋，我还要核对房顶。')['turn_no']
+    c('checkin','plan',i,'2h')
+    r.sql(f'DELETE FROM companion_notes WHERE id=(SELECT note_id FROM companion_events WHERE turn_no={i})')
+    assert not c('checkin','list','--all') and not note('查 小屋')
+    j = note('关于新画册，我还要整理封面。')['turn_no']
+    c('checkin', 'plan', j, '2h')
+    r.chat('关于新画册，我决定采用小开本。')
+    assert not c('checkin', 'list', '--all') and not note('查 新画册')
+    print('PASS invalid syntax and mixed statements, off switch, mute, journey and chat isolation, deleted source, changed evidence')
+
+
+def note_concurrency(r, c):
+    def submit(body):
+        try:
+            return json.loads(r.command('companion','--json','note', data=body+'\n'))
+        except RuntimeError as e:
+            assert '没有匹配' in str(e), e
+            return None
+    with ThreadPoolExecutor(max_workers=4) as workers:
+        booked = list(filter(None, workers.map(submit, [
+            f'关于江南手记，我还要核对第{i}张照片。' for i in range(4)
+        ])))
+        assert len(booked)==1, booked
+        turn = booked[0]['turn_no']
+        c('checkin','plan',turn,'2h')
+        closed = list(filter(None, workers.map(submit, [
+            f'#{turn} 关于江南手记，已完成。', f'#{turn} 关于江南手记，取消跟进。'
+        ])))
+        assert len(closed)==1, closed
+    assert r.sql('SELECT count(*) FROM companion_notes') == '2'
+    assert r.sql('SELECT count(*) FROM companion_events WHERE note_id IS NOT NULL') == '2'
+    assert not c('checkin','list','--all') and not r.server.captured
+    print('PASS simultaneous authors and competing dispositions: one winner each, rollback leaves no orphan notes')
+
+
 def checkins(r, c):
     def k(*a):
         return c('checkin', *a)
@@ -672,7 +798,7 @@ def privacy(r, c):
     print('PASS exact-session private cutoff, no orphan replies, next safe exchange resumes, missing-column fallback')
 
 
-CASES = {case.__name__:case for case in (journey, attention, handoff, changes, controls, checkins, checkin_guards, checkin_concurrency, concurrency, tuning, studio, tickets, home, almanac, vault, restore, privacy,)}
+CASES = {case.__name__:case for case in (journey, attention, handoff, changes, controls, notes, note_guards, note_concurrency, checkins, checkin_guards, checkin_concurrency, concurrency, tuning, studio, tickets, home, almanac, vault, restore, privacy,)}
 
 
 def main():

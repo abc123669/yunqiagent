@@ -2976,7 +2976,7 @@ async fn cmd_tui(debug_cache_prefix: bool) -> Result<()> {
                 yq_tui::TuiCommand::Exit => break,
                 yq_tui::TuiCommand::Cancel => continue,
             };
-            if let Some(text) = continuity::inspect_local(&pool, &input).await {
+            if let Some(text) = continuity::inspect_local(&pool, "tui", &input).await {
                 let _ = worker_tx.send(yq_tui::TuiEvent::Done { text, tools: 0 });
                 refresh.notify_one();
                 continue;
@@ -3531,7 +3531,7 @@ async fn cmd_repl(
         // 打 `/help` 会被当普通消息发给模型，让它即兴编一份帮助文本
         // （内容不可信，还可能漏掉真实命令）。文案一律取自 yq_qq 的共享
         // 构造函数，与 QQ serve 路径同一来源，绝不各写一份。
-        if let Some(text) = continuity::inspect_local(&pool, input).await {
+        if let Some(text) = continuity::inspect_local(&pool, "repl", input).await {
             println!("{text}");
             continue;
         }
