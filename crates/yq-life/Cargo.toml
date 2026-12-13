@@ -40,6 +40,7 @@ yq-llm      = { path = "../yq-llm" }
 yq-core     = { workspace = true }
 
 yq-memory      = { workspace = true }
+yq-companion   = { workspace = true }
 yq-distributed = { workspace = true }
 
 [dev-dependencies]

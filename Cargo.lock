@@ -4458,6 +4458,7 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
+ "yq-companion",
  "yq-core",
  "yq-db",
  "yq-distributed",

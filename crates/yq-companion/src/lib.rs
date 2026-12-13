@@ -2,6 +2,7 @@
 //! Writes are explicit owner actions. No tool dispatch or goal mutation here.
 
 pub mod paths;
+pub mod review;
 
 use anyhow::{Result, ensure};
 
@@ -38,4 +39,13 @@ pub fn topic(input: &str) -> Result<String> {
         "话题须为 2–80 个字符的明确名称"
     );
     Ok(t)
+}
+
+pub fn enabled() -> bool {
+    std::env::var("YQ_CONTINUITY").map_or(true, |s| {
+        matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "on" | "true" | "1" | "yes"
+        )
+    })
 }

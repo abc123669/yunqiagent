@@ -945,6 +945,23 @@ async fn run_once_core(
             ActivityOutcome::Ok,
         ));
     }
+    // 同行回顾只在本人本地收件箱里准备，不外发，不读模型密钥，也
+    // 不占用模型调用额度。忙时略过；下一次调度会从持久游标继续。
+    if cfg.enabled
+        && matches!(mode, LifeMode::Full)
+        && !quiet.is_some_and(|q| q.contains(input.minute_of_day))
+        && yq_companion::enabled()
+    {
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            yq_companion::review::pulse(store.pool(), 8),
+        )
+        .await
+        {
+            Ok(Ok(report)) => tracing::debug!(created = report.created, "已回顾个人旅程"),
+            _ => tracing::warn!("个人旅程本轮未能回顾，稍后重试"),
+        }
+    }
     // 模型预算耗尽或暂时不可用，不应吞掉已经读到的明确订阅。
     // 唤醒总开关、勿扰和暂停仍然优先；发送前另读最新的订阅、静音及分享额度。
     let mut followed_id = None;

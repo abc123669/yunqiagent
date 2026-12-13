@@ -85,14 +85,7 @@ pub fn private_origin(
     }
 }
 
-pub fn enabled() -> bool {
-    std::env::var("YQ_CONTINUITY").map_or(true, |s| {
-        matches!(
-            s.trim().to_ascii_lowercase().as_str(),
-            "on" | "true" | "1" | "yes"
-        )
-    })
-}
+pub use yq_companion::enabled;
 
 /// The user's question alone is not proof of a shared memory. On a miss
 /// protect against false familiarity, without claiming the event never happened.
@@ -109,6 +102,20 @@ pub fn eligible_welcome(text: &str) -> bool {
 pub async fn inspect(pool: &PgPool, owner: bool, input: &str) -> Option<String> {
     let input = input.trim();
     let (command, argument) = input.split_once(char::is_whitespace).unwrap_or((input, ""));
+    if matches!(command, "/跟进" | "/inbox") {
+        if !owner || !enabled() {
+            return Some("这个入口未启用个人时间线。".into());
+        }
+        let cards = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            yq_companion::review::inbox(pool),
+        )
+        .await;
+        return Some(match cards {
+            Ok(Ok(rows)) => yq_companion::review::render(&rows),
+            _ => "暂时无法读取跟进，请检查数据库和迁移。".into(),
+        });
+    }
     if matches!(command, "/今日" | "/today") {
         if !owner || !enabled() {
             return Some("这个入口未启用个人时间线。".into());
