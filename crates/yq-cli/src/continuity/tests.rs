@@ -225,6 +225,9 @@ async fn denied_surfaces_do_not_contact_storage() {
         for command in [
             "/记下 关于小舟，我还要写字",
             "/记下查",
+            "/回来",
+            "/回来昨天",
+            "/回来 2026-12-14T00:00:00+08:00",
             "/回访",
             "/回访 约 1 2h",
             "/回访 收起 1",

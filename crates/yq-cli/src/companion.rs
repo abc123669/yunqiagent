@@ -1,6 +1,7 @@
 //! Owner controls for the companion kernel. None is registered as a model tool.
 pub(crate) mod checkin;
 pub(crate) mod desk;
+pub(crate) mod returning;
 mod studio;
 mod vault;
 use anyhow::Result;
@@ -39,6 +40,12 @@ pub enum Action {
     Desk,
     /// 个人手帐：称呼、接力、待核对的变化、可做的下一步与作品
     Home,
+    /// 只看本机当前待办；--since 指定本人离开时刻，回顾至今可核对的变化
+    Return {
+        /// 带时区的 RFC3339，例如 2026-12-14T00:00:00+08:00
+        #[arg(long)]
+        since: Option<String>,
+    },
     /// 从标准输入读取一条本人手记或「查 话题」。不向模型发送、不创建定时通知
     Note,
     /// 预约有原话的本地回访，不投递消息、不调用模型
@@ -147,7 +154,10 @@ pub async fn run(action: Option<Action>, json: bool, version: Option<i64>) -> Re
         return Ok(());
     }
     let pool = crate::pool().await?;
-    yq_db::run_migrations(&pool).await?;
+    // A return is a read, even when migrations are pending or the role is SELECT-only.
+    if !matches!(action, Some(Action::Return { .. })) {
+        yq_db::run_migrations(&pool).await?;
+    }
     let value = match action.unwrap_or(Action::Today) {
         Action::Vault { action } => vault::run(&pool, action).await?,
         Action::Studio { action } => studio::run(&pool, action).await?,
@@ -192,6 +202,7 @@ pub async fn run(action: Option<Action>, json: bool, version: Option<i64>) -> Re
             yq_companion::almanac::veil(&pool, moment, false).await?;
             serde_json::json!({"visible":moment})
         }
+        Action::Return { since } => return returning::command(&pool, since.as_deref(), json).await,
         Action::Note => return crate::continuity::note::command(&pool, json).await,
         Action::Checkin { action } => return checkin::command(&pool, action, json).await,
         Action::Desk => return desk::offline(pool).await,

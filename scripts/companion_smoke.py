@@ -405,6 +405,128 @@ def checkin_guards(r, c):
     print('PASS mute, edit and restoration, erase, close, change, cancel, replace, journey, alias provenance, import')
 
 
+def returning(r, c):
+    def note(topic):
+        raw = r.command('companion', '--json', 'note', data=f'关于{topic}，我还要检查未公开细节。\n')
+        c('checkin', 'plan', json.loads(raw)['turn_no'], '2h')
+
+    def fingerprint():
+        tables = ['sessions', 'companion_paths', 'companion_path_log', 'companion_reviews',
+                  'companion_notes', 'companion_checkins', 'companion_drafts', 'life_reminders']
+        return [r.sql(f"SELECT md5(jsonb_agg(to_jsonb(t) ORDER BY to_jsonb(t)::text)::text) FROM {t} t")
+                for t in tables]
+
+    # One year-independent window; old open work must not be called new work.
+    since = r.sql("""SELECT to_char((now()-interval '1 day') AT TIME ZONE 'UTC',
+                     'YYYY-MM-DD"T"HH24:MI:SS"Z"')""")
+    note('旧船票')
+    note('新船票')
+    r.sql("""UPDATE companion_checkins SET planned_at=now()-interval '5 days',
+        due_at=now()-CASE ticket WHEN 1 THEN interval '3 days' ELSE interval '2 hours' END""")
+    old = c('start','旧地图','保留这段记录')['id']
+    c('add',old,'不要复述旧路线','--due','2000-01-01T03:00:00Z')
+    r.sql("UPDATE companion_path_log SET occurred_at=now()-interval '1 week'")
+    closed = c('start','蓝色港湾','已收官不再提醒')['id']
+    c('complete',closed)
+    draft = c('start','灯塔画册','草稿不是发布')['id']
+    r.sql(f"""INSERT INTO companion_drafts(path_id,version,basis,route,state,origin,payload)
+        SELECT path_id,version,basis,repeat('1',64),'ready','manual',
+               jsonb_build_object('title','不要复述草稿')
+        FROM companion_brief WHERE path_id={draft}""")
+    r.sql("""INSERT INTO life_reminders(channel,content,due_at,local_state,local_attempt,
+                   local_attempted_at,qq_state,qq_attempted_at)
+        SELECT dest,'不要复述投递正文',now()-interval '1 day',state,
+            CASE WHEN state='attempting' THEN gen_random_uuid() END,
+            CASE WHEN state IS NOT NULL THEN now()-age END,
+            CASE WHEN dest='qq' THEN 'unconfirmed' END,CASE WHEN dest='qq' THEN now() END
+        FROM (VALUES ('local','unconfirmed',interval '1 hour'),
+                     ('both','attempting',interval '3 minutes'),
+                     ('local','attempting',interval '1 second'),
+                     ('local','failed',interval '20 seconds'),
+                     ('qq',NULL,NULL)) AS v(dest,state,age)""")
+    before = fingerprint()
+    recent = c('return','--since',since)
+    curr, hist = recent['current'], recent['changes']
+    assert curr['life_local_unknown'] == 2
+    assert curr['checkins'] == 2 and hist['still_due'] == 1
+    assert curr['paths'] == 1 and curr['path_examples'][0]['reason'] == 'overdue'
+    assert hist['paths'] == 2 and {e['topic']:e['current_status'] for e in hist['examples']} == {
+        '蓝色港湾':'done','灯塔画册':'active'}
+    assert curr['drafts'] == hist['still_reviewable_started'] == 1
+    assert c('return')['changes'] is None and c('return')['current'] == curr
+    omitted = ['未公开细节','不要复述','已收官不再提醒','草稿不是发布']
+    assert not any(x in json.dumps(recent,ensure_ascii=False) for x in omitted)
+    r.inspect('desktop',f'/回来 {since}',['你指定的','蓝色港湾','当前已收官',
+        '本地投递结果未知 2 条','回访到期 2 条','下一步已到期','待审作品 1 份'],omitted)
+    r.inspect('repl','/回来',['未指定离开时间','旧地图','灯塔画册'],omitted+['蓝色港湾'])
+    assert fingerprint() == before and not r.server.captured
+    c('checkin','dismiss',2)
+    c('finish',1)
+    r.sql("UPDATE companion_drafts SET expires_at=now()-interval '5 minutes'")
+    newer = c('return','--since',since)
+    assert newer['current']['drafts'] == newer['current']['paths'] == newer['changes']['still_due'] == 0
+    assert newer['current']['checkins'] == 1
+    # A pure read works without migrating, even with new sessions read-only.
+    r.sql(f'ALTER DATABASE {r.db} SET default_transaction_read_only = on')
+    assert r.sql('SHOW transaction_read_only') == 'on'
+    assert c('return','--since',since)['current'] == newer['current']
+    print('PASS explicit return window vs backlog, current and historical state, unknown local LIFE only, read-only resumption')
+
+
+def return_guards(r, c):
+    def denied(*args):
+        try:
+            c('return', *args)
+        except RuntimeError:
+            return
+        raise AssertionError(args)
+
+    since = '2000-01-01T08:00:00+08:00'
+    r.chat('以后我说小屿，指的是北岛画册。')
+    c('start','小屿','画几幅图')
+    c('start','灯塔照片','这里也有北岛画册')
+    r.command('continuity','mute','北岛画册')
+    c('pause', c('start','暂停内容','未恢复')['id'])
+    paused = c('start','稍后查看','还在休息')['id']
+    r.sql(f"UPDATE companion_paths SET rest_until=now()+interval '1 day' WHERE id={paused}")
+    goal = str(uuid.uuid4())
+    r.sql(f"""INSERT INTO agent_goals(id,title,completion_condition,priority,status)
+        VALUES ('{goal}','不要复述目标','机内状态不等于外部结果',15,'active')""")
+    i = c('start','夏日画展','再核对一次','--goal',goal)['id']
+    c('add',i,'已经失效的方向','--due','2000-02-01T03:00:00Z')
+    c('pulse')
+    r.chat('关于夏日画展，我决定改用蓝色。')
+    seen = len(r.server.captured)
+    one = c('return','--since',since)
+    row, = one['current']['path_examples']
+    record, = one['changes']['examples']
+    assert row['reason']=='verify' and row['due_at'] is None and row['review_id'] is None
+    assert record['owner_edit'] and record['goal_record'] and record['current_evidence']
+    assert one['changes']['owner_since']=='2000-01-01T00:00:00Z'
+    hidden = ['小屿','灯塔照片','北岛画册','暂停内容','稍后查看','已经失效的方向','蓝色','不要复述目标']
+    assert not any(x in json.dumps(one,ensure_ascii=False) for x in hidden)
+    r.inspect('desktop',f'/回来 {since}',['先复核','关联目标记录更新'],hidden)
+    r.sql("DELETE FROM sessions WHERE content LIKE '%夏日画展%'")
+    assert not c('return','--since',since)['changes']['examples'][0]['current_evidence']
+    for bad in ['72h','2026-01-01','2099-01-01T00:00:00Z']:
+        denied('--since',bad)
+    r.inspect('desktop','/回来昨天',['请在 /回来'],hidden)
+    r.inspect('desktop','/回来\n/同行',['必须是单行'],hidden)
+    r.inspect('desktop','/回来 2099-01-01T00:00:00Z',['起点不能晚于'],hidden)
+    r.env['YQ_CONTINUITY']='off'
+    r.inspect('repl','/回来',['未启用'],hidden+['夏日画展'])
+    denied()
+    del r.env['YQ_CONTINUITY']
+    r.env['YQ_NEXUS_DATABASE_URL']=r.env['DATABASE_URL']
+    remote = json.loads(r.command('nexus-stdio', data='{"kind":"read","scope":"return"}\n'))
+    assert remote['kind']=='error'
+    r.sql('ALTER VIEW companion_pending_checkins RENAME TO unavailable_for_fixture')
+    denied()
+    r.inspect('desktop','/回来',['无法完整核实','结果未知'],hidden+['回访到期 0 条','夏日画展'])
+    assert len(r.server.captured)==seen
+    print('PASS muted alias, snooze, pause, obsolete step, revoked evidence, bad timestamps, disabled, remote and incomplete schema')
+
+
 def checkin_concurrency(r, c):
     r.chat('关于长河摄影，我还要去核对明信片原稿。')
     turn = c('checkin', 'candidates')[0]['turn_no']
@@ -798,7 +920,7 @@ def privacy(r, c):
     print('PASS exact-session private cutoff, no orphan replies, next safe exchange resumes, missing-column fallback')
 
 
-CASES = {case.__name__:case for case in (journey, attention, handoff, changes, controls, notes, note_guards, note_concurrency, checkins, checkin_guards, checkin_concurrency, concurrency, tuning, studio, tickets, home, almanac, vault, restore, privacy,)}
+CASES = {case.__name__:case for case in (journey, attention, handoff, changes, controls, returning, return_guards, notes, note_guards, note_concurrency, checkins, checkin_guards, checkin_concurrency, concurrency, tuning, studio, tickets, home, almanac, vault, restore, privacy,)}
 
 
 def main():

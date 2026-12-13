@@ -50,6 +50,7 @@ def main():
             assert len(c('checkin', 'list', '--all')) == 1
             submit(f"/记下 #{row['turn_no']} 关于离线灯塔，已完成。", '旧回访不再显示')
             assert not c('checkin', 'list', '--all')
+            submit('/回来', '未指定离开时间')
             assert r.sql('SELECT count(*) FROM sessions') == '0'
             os.write(m, b'\x11')
             assert p.wait(timeout=3) == 0

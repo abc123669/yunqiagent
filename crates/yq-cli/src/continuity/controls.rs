@@ -14,6 +14,7 @@ const GUIDE: &str = "同行 · 这些动作只更新本地旅程，不授权执�
 /同行 改成 步骤号 新描述
 /同行 接力 旅程号 · /接着 · /同行 取消接力
 /习惯 · /今日 · /跟进 · /为什么 跟进号
+/回来 · /回来 帮助
 /记下 帮助 · /回访 候选 · /回访 约 原话号 时间 · /回访 帮助
 /年轮 年份 · /年轮 联系 · /年轮 关联|分开 联系号 · /年轮 隐去|恢复 记录号
 /跟进 有用|少点 跟进号 · /跟进 稍后 跟进号 小时数";
@@ -43,6 +44,7 @@ pub(super) fn control(text: &str) -> bool {
     matches!(cmd, "/同行" | "/年轮")
         || cmd.starts_with("/记下")
         || cmd.starts_with("/回访")
+        || cmd.starts_with("/回来")
         || matches!(cmd, "/跟进" | "/inbox") && !rest.is_empty()
 }
 
@@ -63,6 +65,10 @@ pub(crate) async fn local(pool: &PgPool, origin: &'static str, input: &str) -> O
         super::note::local(pool, origin, rest).await
     } else if cmd == "/回访" {
         crate::companion::checkin::local(pool, rest).await
+    } else if cmd == "/回来" {
+        crate::companion::returning::local(pool, rest).await
+    } else if cmd.starts_with("/回来") {
+        return Some("请在 /回来 与起点之间加空格，或用 /回来 帮助。".into());
     } else if cmd.starts_with("/记下") || cmd.starts_with("/回访") {
         return Some("请在手记命令与内容之间加一个空格。".into());
     } else if cmd == "/年轮" {
@@ -75,6 +81,7 @@ pub(crate) async fn local(pool: &PgPool, origin: &'static str, input: &str) -> O
         Err(e) if e.downcast_ref::<sqlx::Error>().is_some() => {
             "操作未确认，请先刷新手帐状态再决定是否重试。".into()
         }
+        Err(e) if cmd == "/回来" => format!("{}。用 /回来 帮助 看用法。", e),
         Err(e) if cmd == "/记下" => format!("{}。用 /记下 帮助 看用法。", e),
         Err(e) if cmd == "/回访" => format!("{}。用 /回访 帮助 看用法。", e),
         Err(e) => format!("{}。用 /同行 看用法。", e),
@@ -261,6 +268,8 @@ mod tests {
         }
         for s in [
             "/同行",
+            "/回来",
+            "/回来 2026-12-14T00:00:00+08:00",
             "/回访",
             "/回访 约 2 1h",
             " /跟进 有用 #123",
