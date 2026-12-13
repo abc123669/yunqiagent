@@ -11,6 +11,8 @@
 
 pub mod anti_ooc;
 pub mod dramatic_memory;
+pub mod presence;
+pub mod relationship;
 pub mod rhythm;
 pub mod router;
 pub mod state_machine;
@@ -18,13 +20,21 @@ pub mod style_memory;
 pub mod timing_gate;
 
 pub use anti_ooc::{FaultKind, classify_error_message, render_in_character};
-pub use dramatic_memory::{AnchorKind, MemoryAnchor, render_callback_cue, select_callback_anchor};
+pub use dramatic_memory::{
+    AnchorKind, ExtractedAnchor, MemoryAnchor, extract_partner_anchors, list_due_open_loops,
+    load_active_anchors, mark_anchor_mentioned, render_callback_cue, resolve_anchor,
+    select_callback_anchor, upsert_anchor, upsert_partner_anchor,
+};
+pub use presence::{GapBucket, ReplyPacing, RoomReading, read_the_room};
+pub use relationship::{
+    RelationshipState, detect_agreement_or_pref, load_relationship, upsert_relationship,
+};
 pub use rhythm::{Bubble, deformat_casual_reply, split_into_bubbles};
 pub use router::{
     RouteDecision, Track, WorkerOutputKind, classify_worker_output, compose_dual_track_output,
     route_input,
 };
-pub use state_machine::{ActorState, advance_state, render_stage_direction};
+pub use state_machine::{ActorState, advance_state, load_state, render_stage_direction, upsert_state};
 pub use style_memory::{
     ExpressionSample, extract_candidate_expressions, render_style_hint, select_style_samples,
 };
@@ -46,6 +56,37 @@ pub fn assemble_actor_dynamic_context(
         sections.push(t.to_string());
     }
     for opt in [stage_direction, style_hint, callback_cue] {
+        if let Some(s) = opt.map(str::trim).filter(|s| !s.is_empty()) {
+            sections.push(s.to_string());
+        }
+    }
+    sections.join("\n\n")
+}
+
+/// 伙伴级完整动态区上下文拼装（严格只进动态区末尾，绝不触碰固定区）：
+/// 时间感知 + 读空气与间隔感知 + 舞台调度 + 长期相处默契 + 近期后台活动（「同一个我」）+ 风格样本 + 记忆回调线索。
+pub fn assemble_partner_dynamic_context(
+    time_notice: &str,
+    room_hint: Option<&str>,
+    stage_direction: Option<&str>,
+    relationship_tail: Option<&str>,
+    background_self: Option<&str>,
+    style_hint: Option<&str>,
+    callback_cue: Option<&str>,
+) -> String {
+    let mut sections = Vec::new();
+    let t = time_notice.trim();
+    if !t.is_empty() {
+        sections.push(t.to_string());
+    }
+    for opt in [
+        room_hint,
+        stage_direction,
+        relationship_tail,
+        background_self,
+        style_hint,
+        callback_cue,
+    ] {
         if let Some(s) = opt.map(str::trim).filter(|s| !s.is_empty()) {
             sections.push(s.to_string());
         }

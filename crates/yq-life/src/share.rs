@@ -203,6 +203,94 @@ pub fn gate(c: &CandidateFacts, s: &GateSnapshot) -> ShareVerdict {
     ShareVerdict::Sent
 }
 
+/// 有温度的分享口吻改写（纯函数，零模型成本）：
+/// 把后台探索产出的生硬摘要/新闻腔改写成熟人自然随口分享的口吻，
+/// 如果与用户近期关注项目或偏好有词面重合，顺势关联起来。
+pub fn rewrite_warm_share(
+    raw_draft: &str,
+    recent_interests: &[String],
+    user_address: &str,
+) -> String {
+    let mut cleaned = raw_draft.trim().to_string();
+    if cleaned.is_empty() {
+        return cleaned;
+    }
+
+    // 剥离生硬的播报/摘要/新闻头与 Markdown 列表符号
+    const STIFF_PREFIXES: &[&str] = &[
+        "【摘要】",
+        "【资讯】",
+        "【新闻】",
+        "【探索发现】",
+        "【分享】",
+        "[摘要]",
+        "[资讯]",
+        "新闻速报：",
+        "资讯速递：",
+        "本次探索发现：",
+        "探索摘要：",
+        "摘要：",
+        "### ",
+        "## ",
+        "# ",
+        "- ",
+    ];
+    loop {
+        let next = STIFF_PREFIXES
+            .iter()
+            .find_map(|p| cleaned.trim_start().strip_prefix(p))
+            .map(|rest| rest.trim_start().to_string());
+        if let Some(updated) = next {
+            cleaned = updated;
+        } else {
+            cleaned = cleaned.trim_start().to_string();
+            break;
+        }
+    }
+    cleaned = cleaned.replace("**", "").replace("__", "");
+
+    // 如果本来就已经是自然熟人口吻，不再重复加前缀
+    const NATURAL_OPENERS: &[&str] = &[
+        "刚顺手", "刚才", "对了", "话说", "突然看到", "顺手翻到", "想到你", "你之前",
+    ];
+    if NATURAL_OPENERS.iter().any(|op| cleaned.starts_with(op)) {
+        return cleaned;
+    }
+
+    // 找一条与分享正文最相关的用户近期兴趣/项目，做自然关联
+    let draft_grams: BTreeSet<String> = bigrams(&cleaned).into_iter().collect();
+    let matched_topic = recent_interests
+        .iter()
+        .filter_map(|topic| {
+            let t_grams: BTreeSet<String> = bigrams(topic).into_iter().collect();
+            if t_grams.is_empty() {
+                return None;
+            }
+            let hits = draft_grams.intersection(&t_grams).count();
+            if hits >= 2 {
+                Some((hits, topic.trim()))
+            } else {
+                None
+            }
+        })
+        .max_by_key(|(hits, _)| *hits)
+        .map(|(_, topic)| topic);
+
+    let addr = user_address.trim();
+    let callout = if addr.is_empty() || addr == "用户" || addr == "你" {
+        String::new()
+    } else {
+        format!("{addr}，")
+    };
+
+    if let Some(topic) = matched_topic {
+        let short_topic: String = topic.chars().take(24).collect();
+        format!("{callout}刚顺手翻到个和你最近关注的「{short_topic}」挺沾边的：{cleaned}")
+    } else {
+        format!("{callout}刚顺手看到个挺有意思的，随手发你瞄一眼：{cleaned}")
+    }
+}
+
 // ───────────────────────────── bigram（复制自 yq-memory/src/search.rs） ─────────────────────────────
 
 /// 判断是否 CJK（含扩展 A/B、兼容表意文字、日文假名）。
@@ -594,5 +682,22 @@ mod tests {
             quiet_end_from(now, q, 1410),
             now + ChronoDuration::minutes(450)
         );
+    }
+
+    #[test]
+    fn warm_share_rewrites_stiff_news_summary_and_links_user_interest() {
+        let rewritten = rewrite_warm_share(
+            "【资讯】**PostgreSQL 17 索引优化**发布新基准报告，查询延迟下降 30%。",
+            &["最近在重构 PostgreSQL 记忆索引".to_string()],
+            "阿云",
+        );
+        assert!(!rewritten.contains("【资讯】"));
+        assert!(!rewritten.contains("**"));
+        assert!(rewritten.contains("阿云"));
+        assert!(rewritten.contains("PostgreSQL 记忆索引"));
+
+        // 已经是自然口吻的不重复包裹
+        let natural = "刚顺手看到一篇讲异步调度的文章，挺合你胃口。";
+        assert_eq!(rewrite_warm_share(natural, &[], "阿云"), natural);
     }
 }

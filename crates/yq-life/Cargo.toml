@@ -41,6 +41,7 @@ yq-core     = { workspace = true }
 
 yq-memory      = { workspace = true }
 yq-distributed = { workspace = true }
+yq-actor       = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true }

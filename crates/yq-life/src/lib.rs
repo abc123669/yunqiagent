@@ -48,10 +48,13 @@ use yq_llm::LlmClient;
 pub mod capabilities;
 pub mod cognition;
 pub mod config;
+pub mod consolidation;
 pub mod delegation;
 pub mod eval;
 pub mod experience;
 pub mod explore;
+pub mod interruptibility;
+pub mod outbox;
 pub mod planner;
 pub mod reminders;
 pub mod scheduler;
@@ -533,7 +536,88 @@ async fn retry_due_candidates(
         };
         match share_gate(&facts, &snap) {
             ShareVerdict::Sent => {
-                deliver_candidate(store, candidate.id, candidate.draft_text, sink, day).await?;
+                // 打扰成本二次评估（作息画像 + 当日主动次数，宁可克制也不烦人）
+                let profile = interruptibility::load_circadian_profile(store.pool())
+                    .await
+                    .unwrap_or_default();
+                let sent_today = interruptibility::proactive_sent_today(store.pool())
+                    .await
+                    .unwrap_or(budget.shares_sent);
+                let local_hour = (minute_of_day / 60).min(23);
+                let int_decision =
+                    interruptibility::evaluate_interruptibility(&interruptibility::InterruptibilityInput {
+                        kind: interruptibility::ProactiveKind::Share,
+                        urgency: interruptibility::Urgency::Normal,
+                        local_hour,
+                        minute_of_day,
+                        quiet_hours: quiet,
+                        profile,
+                        now,
+                        proactive_sent_today: sent_today,
+                        daily_soft_cap: budget.cap_shares.unwrap_or(cfg.caps.shares).max(1),
+                    });
+                let route = outbox::resolve_smart_route(store.pool(), &[], now)
+                    .await
+                    .unwrap_or(outbox::DeliveryRoute {
+                        channel: "local".into(),
+                        target: "local".into(),
+                        reason: "fallback".into(),
+                    });
+                let _ = interruptibility::record_proactive_decision(
+                    store.pool(),
+                    interruptibility::ProactiveKind::Share,
+                    interruptibility::Urgency::Normal,
+                    &int_decision,
+                    Some(&route.channel),
+                )
+                .await;
+
+                match int_decision {
+                    interruptibility::InterruptibilityDecision::Defer { defer_minutes, .. } => {
+                        store
+                            .mark_candidate(
+                                candidate.id,
+                                types::ShareStatus::Deferred,
+                                Some(now + chrono::Duration::minutes(defer_minutes.max(15))),
+                                Some("interruptibility_defer"),
+                                None,
+                            )
+                            .await?;
+                    }
+                    interruptibility::InterruptibilityDecision::Suppress { .. } => {
+                        store
+                            .mark_candidate(
+                                candidate.id,
+                                types::ShareStatus::Deferred,
+                                Some(now + chrono::Duration::hours(4)),
+                                Some("interruptibility_suppress"),
+                                None,
+                            )
+                            .await?;
+                    }
+                    interruptibility::InterruptibilityDecision::Send { .. } => {
+                        // 结合用户近期关注话题做有温度的熟人口吻改写
+                        let interest_topics: Vec<String> = store
+                            .top_interests(8)
+                            .await
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|i| i.topic)
+                            .collect();
+                        let warm_text =
+                            share::rewrite_warm_share(&candidate.draft_text, &interest_topics, "");
+                        // 同时写入跨进程多端智能投递 Outbox（持有对应活跃渠道的进程可领取；兜底 local）
+                        let _ = outbox::enqueue_outbox(
+                            store.pool(),
+                            &route,
+                            interruptibility::ProactiveKind::Share,
+                            &warm_text,
+                            None,
+                        )
+                        .await;
+                        deliver_candidate(store, candidate.id, warm_text, sink, day).await?;
+                    }
+                }
             }
             ShareVerdict::Defer { until } => {
                 store
@@ -703,6 +787,20 @@ impl LifeLoop {
                             ).await {
                                 tracing::warn!(%error, "life reminders poll failed");
                             }
+                            // 跨端 Outbox 超时改道（原活跃渠道离线超过 15 分钟自动改道 local 落盘，防丢失）
+                            if let Ok(rerouted) = outbox::reroute_stale_outbox(inner.store.pool(), 900, "local").await {
+                                if rerouted > 0 {
+                                    tracing::info!(rerouted, "stale partner_outbox messages rerouted to local");
+                                }
+                            }
+                            if let Ok(local_msgs) = outbox::claim_outbox_for_channel(inner.store.pool(), "local", 5).await {
+                                for m in local_msgs {
+                                    match reminders::write_raw_local_notice(&notices_dir, &m.kind, m.id, &m.body) {
+                                        Ok(_) => { let _ = outbox::mark_outbox_delivered(inner.store.pool(), m.id).await; }
+                                        Err(err) => { let _ = outbox::mark_outbox_failed(inner.store.pool(), m.id, &err.to_string()).await; }
+                                    }
+                                }
+                            }
                             if inner.foreground_busy.as_ref().is_some_and(|busy| busy()) { continue; }
                             match inner.store.all_rhythm().await {
                                 Ok(rhythm) => {
@@ -725,6 +823,31 @@ impl LifeLoop {
                 }
                 let planned = scheduler::floor_minute(chrono::Utc::now());
                 let wake_id = wake_id_for(planned);
+                // 周期性后台记忆睡眠整理 + 关心线索自动收割（零模型成本，默认每 12 小时执行一次）
+                match consolidation::run_sleep_consolidation(
+                    inner.store.pool(),
+                    &yq_memory::ConsolidationPolicy::default(),
+                    Utc::now(),
+                    12,
+                    false,
+                    false,
+                )
+                .await
+                {
+                    Ok(out) if out.ran => {
+                        tracing::info!(
+                            scanned = out.consolidation.scanned,
+                            distilled = out.consolidation.distilled,
+                            merged = out.consolidation.merged,
+                            superseded = out.consolidation.superseded,
+                            forgotten = out.consolidation.forgotten,
+                            care_cues = out.care_cues_added,
+                            "background sleep consolidation completed"
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(e) => tracing::warn!("background sleep consolidation failed: {e}"),
+                }
                 match run_scheduled_wake(
                     &inner.store,
                     &inner.llm,

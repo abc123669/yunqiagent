@@ -115,6 +115,30 @@ pub fn write_local_notice(dir: &Path, reminder: &Reminder) -> std::io::Result<Pa
     Ok(path)
 }
 
+/// 将任意主动通知（跨端 Outbox 兜底 / 关心 / 分享）追加落盘到本地通知目录。
+pub fn write_raw_local_notice(
+    dir: &Path,
+    kind: &str,
+    id: i64,
+    body: &str,
+) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(dir)?;
+    let filename = format!("notices-{}.md", Utc::now().format("%Y-%m-%d"));
+    let path = dir.join(filename);
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)?;
+    writeln!(
+        file,
+        "- [{}] ({kind} #{id}) {}",
+        Utc::now().format("%H:%M UTC"),
+        body.replace('\n', " ")
+    )?;
+    Ok(path)
+}
+
 /// 创建一条定时提醒。
 pub async fn create_reminder(
     pool: &PgPool,
