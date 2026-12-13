@@ -169,29 +169,53 @@ pub async fn status(pool: &PgPool, id: i64) -> Result<Vec<serde_json::Value>> {
     .await?)
 }
 
-/// Claim only the currently unblocked step; no network call in this transaction.
-pub async fn claim(pool: &PgPool, route: &str) -> Result<Option<Reservation>> {
-    let mut tx = pool.begin().await?;
-    let eligible = sqlx::query_as::<_, (i64, i64, String)>(
-        "SELECT t.id,p.id,t.input_hash FROM companion_tickets t
+#[derive(sqlx::FromRow)]
+struct Eligible {
+    ticket: i64,
+    input_hash: String,
+    #[sqlx(flatten)]
+    brief: Brief,
+}
+
+async fn eligible(
+    tx: &mut Transaction<'_, Postgres>,
+    route: &str,
+    ticket: Option<i64>,
+) -> Result<Option<Eligible>> {
+    Ok(sqlx::query_as(
+        "SELECT t.id AS ticket,t.input_hash,b.* FROM companion_tickets t
          JOIN companion_paths p ON p.id=t.path_id AND t.epoch=p.planning_epoch
          JOIN companion_brief b ON b.path_id=p.id
          LEFT JOIN companion_next_step s ON s.path_id=p.id
-         WHERE t.route=$1 AND t.step_id IS NOT DISTINCT FROM s.id
-         AND t.revoked_at IS NULL AND t.draft_id IS NULL AND t.expires_at>now()
+         WHERE t.route=$1 AND ($2::bigint IS NULL OR t.id=$2)
+         AND t.step_id IS NOT DISTINCT FROM s.id
+         AND t.revoked_at IS NULL AND t.draft_id IS NULL AND t.expires_at>clock_timestamp()
          AND NOT EXISTS(SELECT FROM companion_drafts d WHERE d.path_id=p.id AND d.basis=b.basis)
-         ORDER BY t.id LIMIT 1 FOR UPDATE OF p SKIP LOCKED",
+         ORDER BY t.id LIMIT 1 FOR UPDATE OF p,t SKIP LOCKED",
     )
     .bind(route)
-    .fetch_optional(&mut *tx)
-    .await?;
-    let Some((ticket, id, hash)) = eligible else {
+    .bind(ticket)
+    .fetch_optional(&mut **tx)
+    .await?)
+}
+
+/// Claim only the currently unblocked step; no network call in this transaction.
+pub async fn claim(pool: &PgPool, route: &str) -> Result<Option<Reservation>> {
+    let mut tx = pool.begin().await?;
+    let Some(candidate) = eligible(&mut tx, route, None).await? else {
         return Ok(None);
     };
-    let b: Brief = sqlx::query_as("SELECT * FROM companion_brief WHERE path_id=$1")
-        .bind(id)
-        .fetch_one(&mut *tx)
-        .await?;
+    // SKIP LOCKED does not refresh a statement snapshot. A peer may have
+    // committed a draft after discovery but before we acquired the path.
+    // Recheck the same ticket, including manual drafts, under both locks.
+    let Some(Eligible {
+        ticket,
+        input_hash: hash,
+        brief: b,
+    }) = eligible(&mut tx, route, Some(candidate.ticket)).await?
+    else {
+        return Ok(None);
+    };
     if digest(&serde_json::to_vec(&serde_json::to_value(&b)?)?) != hash {
         sqlx::query("UPDATE companion_tickets SET revoked_at=now() WHERE id=$1")
             .bind(ticket)
@@ -210,7 +234,12 @@ pub async fn claim(pool: &PgPool, route: &str) -> Result<Option<Reservation>> {
     .bind(r.id)
     .execute(&mut *tx)
     .await?;
-    ensure!(n.rows_affected() == 1, "委托已变化");
+    if n.rows_affected() != 1 {
+        // The ticket may have expired while reserving. Leave no draft and
+        // do not report an expected lost claim as an operation failure.
+        tx.rollback().await?;
+        return Ok(None);
+    }
     tx.commit().await?;
     Ok(Some(r))
 }

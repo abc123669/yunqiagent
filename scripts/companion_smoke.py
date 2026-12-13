@@ -788,6 +788,82 @@ def tickets(r, c):
     print('PASS one ticket per previewed step, parallel claim, route/expiry binding, edited/new material blocked, inflight revocation')
 
 
+def ticket_race(r, c):
+    from threading import Barrier
+
+    def studio(*args):
+        return c("studio", *args)
+
+    r.server.reply = json.dumps({
+        "title": "观潮手帐", "paragraphs": ["找出照片中同一块石头，标出两次的水线。"],
+        "based_on": ["purpose"], "steps": [{"title": "选择两张照片", "done_when": "都能看到同一处记号"}],
+    }, ensure_ascii=False)
+    r.server.usage = {"prompt_tokens": 12, "completion_tokens": 17, "total_tokens": 29}
+
+    for n in range(6):
+        path = c("start", f"潮汐手帐{n}号", "写一段观潮说明")["id"]
+        c("add", path, "标出水线")
+        series = studio("series", path)["series"]
+        studio("grant", path, "--confirm", series["confirm"])
+        seal = studio("preview", path)["confirm"]
+        gate = Barrier(4)
+
+        def race(client):
+            gate.wait(timeout=10)
+            if n < 3 or client != 0:
+                return studio("tick")["status"]
+            try:
+                return studio("prepare", path, "--confirm", seal)["status"]
+            except RuntimeError as err:
+                # Only the explicit manual request should report a duplicate.
+                assert "这份依据已有草稿或正在准备" in str(err), str(err)[:180]
+                return "duplicate"
+
+        with ThreadPoolExecutor(max_workers=4) as clients:
+            states = list(clients.map(race, range(4)))
+        manual = n >= 3 and states[0] == "ready"
+        assert states.count("ready") == 1, states
+        assert states.count("idle") == (3 if manual or n < 3 else 2), states
+        ticket, = studio("status", path)
+        assert ticket["status"] == ("open" if manual else "spent")
+        record, = studio("list")
+        assert record["origin"] == ("manual" if manual else "standing")
+        assert r.sql(f"SELECT count(*),sum(tokens) FROM companion_drafts WHERE path_id={path}") == "1|29"
+        assert json.loads(r.server.captured[-1]["messages"][1]["content"]) == series["items"][0]["input"]
+        studio("dismiss", record["id"])
+        assert studio("tick")["status"] == "idle" and len(r.server.captured) == n + 1
+    print("PASS six four-client races, including manual vs scheduled, one request and charge per brief, dismissal held")
+
+    def expire(path):
+        r.sql(f"""UPDATE companion_tickets SET issued_at=now()-interval '2 hours',
+                expires_at=now()-interval '1 hour' WHERE path_id={path}""")
+
+    for inflight in (False, True):
+        path = c("start", "起草途中到期" if inflight else "检查前已到期", "写一段观潮说明")["id"]
+        series = studio("series", path)["series"]
+        studio("grant", path, "--confirm", series["confirm"])
+        if inflight:
+            r.server.on_request = lambda: expire(path)
+            try:
+                studio("tick")
+            except RuntimeError as err:
+                assert "生成期间依据发生变化" in str(err)
+            else:
+                raise AssertionError("accepted a response after expiry")
+            finally:
+                r.server.on_request = None
+            assert r.sql(f"""SELECT state,tokens,payload IS NULL FROM companion_drafts
+                             WHERE path_id={path}""") == "obsolete|29|t"
+        else:
+            expire(path)
+            assert studio("status", path)[0]["status"] == "expired"
+            assert r.sql(f"SELECT count(*) FROM companion_drafts WHERE path_id={path}") == "0"
+        assert studio("tick")["status"] == "idle" and not studio("list")
+        assert len(r.server.captured) == 6 + int(inflight)
+    print("PASS pre-expired ticket never sent, inflight expiry retained usage without content or retry")
+
+
+
 def home(r, c):
     assert c('home')['recorded_days'] == 0
     r.chat('以后叫我南风。', 'repl')
@@ -994,7 +1070,7 @@ def privacy(r, c):
     print('PASS exact-session private cutoff, no orphan replies, next safe exchange resumes, missing-column fallback')
 
 
-CASES = {case.__name__:case for case in (journey, attention, handoff, changes, controls, receipt_recovery, receipt_lock, returning, return_guards, notes, note_guards, note_concurrency, checkins, checkin_guards, checkin_concurrency, concurrency, tuning, studio, tickets, home, almanac, vault, restore, privacy,)}
+CASES = {case.__name__:case for case in (journey, attention, handoff, changes, controls, receipt_recovery, receipt_lock, returning, return_guards, notes, note_guards, note_concurrency, checkins, checkin_guards, checkin_concurrency, concurrency, tuning, studio, tickets, ticket_race, home, almanac, vault, restore, privacy,)}
 
 
 def main():
