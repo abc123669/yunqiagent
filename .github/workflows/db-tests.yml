@@ -82,7 +82,7 @@ jobs:
         run: |
           for db in yq_upgrade_011 yq_provider_failover yq_hub_terminal yq_master_steer yq_hub_capacity \
                     yq_hub_store yq_hub_boot yq_hub_routing yq_hub_wait_cli \
-                    yq_life_share_claim yq_life_notify_retry; do
+                    yq_life_share_claim yq_life_notify_retry yq_life_reminders; do
             psql -h 127.0.0.1 -U postgres -d postgres -c "CREATE DATABASE $db;"
           done
 
@@ -155,6 +155,13 @@ jobs:
         env:
           YQ_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/yq_life_notify_retry
         run: cargo test --locked -p yq-life --lib -- --ignored --exact tests::notification_failure_retry_and_restart_claim_against_real_db --nocapture --test-threads=1
+
+      # 定时提醒到点投递：真库上 pending → 本地收件箱落一行 + 标 delivered，
+      # 且再 flush 一次不重复投递（前台入口与 `life remind flush` 共用这条路径）
+      - name: due_reminders_deliver_once_against_real_db（到点提醒只投一次）
+        env:
+          YQ_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/yq_life_reminders
+        run: cargo test --locked -p yq-life --lib -- --ignored --exact tests::due_reminders_deliver_once_against_real_db --nocapture --test-threads=1
 
       # 路由决策读的是 hub_executors / hub_executions / hub_tasks 的真库快照
       - name: decide_executor_reads_real_store_snapshots（路由读真库快照）

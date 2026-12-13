@@ -33,6 +33,7 @@ mod life_cli;
 mod notices;
 mod notify;
 mod persona_cli;
+mod reminder_tick;
 mod shared;
 mod state;
 mod stop;
@@ -574,6 +575,10 @@ async fn cmd_notices(limit: usize, desktop: bool, watch: Option<u64>) -> Result<
     let inbox = notices::Inbox::default_inbox();
     let backend = desktop_notify::detect();
 
+    // 到点提醒先落成通知，再念给用户：心迹（LifeLoop）没开也照样响。
+    // 连不上库时安静跳过 —— 通知面板离线可用，不因为数据库没起来就卡住。
+    reminder_tick::flush_due_from_config().await;
+
     if let Some(secs) = watch {
         let every = std::time::Duration::from_secs(secs.clamp(5, 3600));
         if let desktop_notify::Backend::Unsupported(why) = &backend {
@@ -586,6 +591,8 @@ async fn cmd_notices(limit: usize, desktop: bool, watch: Option<u64>) -> Result<
         );
         let mut warned = false;
         loop {
+            // 常驻盯着的时候也负责投递：设了提醒就该在这一轮弹出来，而不是等心迹。
+            reminder_tick::flush_due_from_config().await;
             for line in inbox.take_unseen(limit)? {
                 println!("  {line}");
                 if let Err(err) =
@@ -2932,6 +2939,9 @@ async fn cmd_tui(debug_cache_prefix: bool) -> Result<()> {
     let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();
     let worker_tx = event_tx.clone();
 
+    // 提醒投递要在 worker 拿走 `pool` 之前先留一份句柄：同一个连接池，
+    // 只是多一个引用，TUI 轮询靠它把到点提醒投出来。
+    let reminder_pool = pool.clone();
     let worker = tokio::spawn(async move {
         let mut history = Vec::<Message>::new();
         while let Some(command) = command_rx.recv().await {
@@ -3019,9 +3029,12 @@ async fn cmd_tui(debug_cache_prefix: bool) -> Result<()> {
     // 收件箱轮到 TUI：它想说的话直接进对话，不必让人再跑一次 `yq notices`。
     // 30 秒一次 —— 与 Life 循环的小时级节奏比足够快，又不至于空转。
     let notice_tx = event_tx.clone();
+    // 到点提醒的投递也挂在同一个轮询里：TUI 是常驻前台入口，最该「到点就响」。
+    let reminder_notices_dir = yq_life::reminders::default_notices_dir();
     let notice_poller = tokio::spawn(async move {
         let inbox = notices::Inbox::default_inbox();
         loop {
+            reminder_tick::flush_due(&reminder_pool, &reminder_notices_dir).await;
             match inbox.take_unseen(10) {
                 Ok(lines) => {
                     for line in lines {
@@ -3399,6 +3412,10 @@ async fn cmd_repl(
     };
 
     loop {
+        // 到点提醒：先投递成通知，再念出来。心迹没开时这是唯一的响铃路径，
+        // 所以放在每轮开头 —— 正在聊天就一定看得见，空转时也至少落了收件箱。
+        reminder_tick::flush_due(&pool, &yq_life::reminders::default_notices_dir()).await;
+        show_unseen_notices(10);
         print!("> ");
         io::stdout().flush().ok();
 

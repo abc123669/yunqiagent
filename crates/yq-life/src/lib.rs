@@ -2011,4 +2011,55 @@ mod tests {
         let json = serde_json::to_string(&r).unwrap();
         assert!(json.contains("skipped_disabled"));
     }
+
+    /// 到点提醒的真库投递：`pending` 到点后落一行本地收件箱并标 `delivered`，
+    /// 再 flush 一次不得重复投递（`yq life remind flush` 与前台入口共用这条路径）。
+    #[tokio::test]
+    #[ignore = "requires YQ_TEST_DATABASE_URL pointing at a disposable PostgreSQL database"]
+    async fn due_reminders_deliver_once_against_real_db() {
+        let _db_test_guard = serialize_real_db_test().await;
+        let url = std::env::var("YQ_TEST_DATABASE_URL").expect("set YQ_TEST_DATABASE_URL");
+        let pool = yq_db::connect(&url).await.expect("connect");
+        yq_db::run_migrations(&pool).await.expect("migrations");
+        let dir = std::env::temp_dir().join(format!("yq-remind-db-{}", Uuid::new_v4()));
+        let now = chrono::Utc::now();
+        let reminder = reminders::create_reminder(
+            &pool,
+            None,
+            "local",
+            "真库到点投递",
+            now - chrono::Duration::minutes(1),
+        )
+        .await
+        .expect("insert reminder");
+
+        let delivered = reminders::flush_due_reminders(&pool, None, &dir, now)
+            .await
+            .expect("first flush");
+        assert_eq!(delivered, 1, "到点提醒应当只投递这一条");
+
+        let file = std::fs::read_dir(&dir)
+            .expect("notices dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .find(|path| path.extension().and_then(|ext| ext.to_str()) == Some("md"))
+            .expect("应当落一个本地通知文件");
+        let text = std::fs::read_to_string(&file).expect("read notice");
+        assert!(text.contains("[提醒] 真库到点投递"), "通知正文: {text}");
+
+        let status: String = sqlx::query_scalar("SELECT status FROM life_reminders WHERE id = $1")
+            .bind(reminder.id)
+            .fetch_one(&pool)
+            .await
+            .expect("read status");
+        assert_eq!(status, "delivered");
+
+        let again = reminders::flush_due_reminders(&pool, None, &dir, now)
+            .await
+            .expect("second flush");
+        assert_eq!(again, 0, "已投递的提醒不得重复投递");
+
+        let _ = std::fs::remove_dir_all(&dir);
+        pool.close().await;
+    }
 }
