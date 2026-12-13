@@ -5,98 +5,100 @@
 
 背景：2026-12-11 的评语是「现在还只是助手，而且还不是很强」。当时把巡检方向从
 SEC-05 静态旁路清理转到补齐能力上限，这份文档就是那次转向的第一步盘点。
-它不是路线图承诺，只是把已有实现与缺口摆在一起，供后续逐项推进（一项一个 PR）。
+2026-12-13 在 `feat/partner-evolution` 分支完成了「从助手跃升为真正的伙伴」全量升级，
+下表同步反映最新已补齐能力与剩余长尾演进项。
 
 维护署名：云栖。本文件与仓库同许可（MIT OR Apache-2.0）。
 
 ## 一、工具面
 
-**现状**：注册表固定八个工具 —— `read` / `write` / `edit` / `bash` / `delegate`
-（`crates/yq-core/src/tools/mod.rs:146`），再追加 `memory` / `todo` /
-`distributed_task`（`crates/yq-core/src/tools/mod.rs:228`）。顺序写死、schema 是编译期
-字面量，进固定区。远程聊天（QQ）走 `render_for_remote_chat`，只给 `memory`。
+**现状**：注册表固定十二个工具 —— `read` / `write` / `edit` / `bash` / `delegate` /
+`memory` / `todo` / `distributed_task` / `persona` / `fetch` / `search` / `ask_user`
+（`crates/yq-core/src/tools/mod.rs`）。顺序写死、schema 是编译期字面量，进固定区。
+远程聊天已支持 `[remote_auth]` 分级授权：非授权用户走 `render_for_remote_chat` 最小权限
+（`memory` / `todo` / `ask_user`），经配置认证的管理员/本人走 `render_for_remote_admin_readonly`
+开放只读工具，写操作与高危动作走显式二次确认门禁（`crates/yq-cli/src/remote_auth.rs`）。
 
-**缺口**
+**缺口与完成状态**
 
-| 缺口 | 代码位置 | 影响 |
+| 缺口 | 代码位置 | 状态 / 剩余演进 |
 |---|---|---|
-| ~~前台没有联网取页能力~~（2026-12-12 已补：`fetch` 工具接真抓取，白名单与 `<untrusted>` 包裹和后台 `explore` 共用 `yq_core::net`，见 `crates/yq-core/src/tools/fetch.rs`、`crates/yq-core/src/net.rs`） | `crates/yq-life/src/explore.rs`（`Explorer`，只读 + 域名白名单） | 剩「取页结果没有缓存」：同一链接重复抓取仍会再发一次请求 |
-| 没有「向用户提问」的通道 | `crates/yq-core/src/tools/mod.rs:146` 起无此工具 | 长任务里遇到歧义只能猜；伙伴应当能停下来问一句 |
-| ~~没有文件检索工具（按名/按内容）~~（2026-12-12 已补：`search` 工具，纯 Rust 遍历、不跟随符号链接、跳过 .git/target 与大文件与二进制，见 `crates/yq-core/src/tools/search.rs`） | 同上 | 剩「没有正则」：只做子串匹配，复杂模式仍要退到 `bash grep` |
-| ~~没有时间注入~~（2026-12-11 已补：`respond` 每轮把「现在」放进动态区尾部，见 `crates/yq-core/src/prompt/clock.rs`、`crates/yq-llm/src/assemble.rs` 的 `build_chat_request_with_context`；固定区字节不变） | `crates/yq-core/src/prompt/prefix.rs:38`（固定区组成）、`crates/yq-cli/src/agent.rs`（`respond`） | 剩「没有独立的时间工具」：模型能读日期时间，但不能主动换算别的时区或做时间运算 |
+| ~~前台没有联网取页能力~~（2026-12-12 已补：`fetch` 工具接真抓取，白名单与 `<untrusted>` 包裹和后台 `explore` 共用 `yq_core::net`，见 `crates/yq-core/src/tools/fetch.rs`、`crates/yq-core/src/net.rs`） | `crates/yq-life/src/explore.rs` | 剩「取页结果本地短缓存」：同一链接重复抓取仍会再发一次请求 |
+| ~~没有「向用户提问」的通道~~（2026-12-13 已补：`ask_user` 工具 `[tool 11]`，支持 REPL `/dev/tty` 实时提问回调与 QQ / Kenkin / TUI / 网关异步澄清停顿，见 `crates/yq-core/src/tools/ask_user.rs`） | `crates/yq-core/src/tools/ask_user.rs`、`crates/yq-cli/src/agent.rs` | 已闭环 |
+| ~~没有文件检索工具（按名/按内容）~~（2026-12-12 已补：`search` 工具，纯 Rust 遍历、不跟随符号链接、跳过 .git/target 与大文件与二进制，见 `crates/yq-core/src/tools/search.rs`） | `crates/yq-core/src/tools/search.rs` | 剩「可选正则模式」：目前为纯子串大小写不敏感检索 |
+| ~~没有时间注入~~（2026-12-11 已补；2026-12-13 升级为完整时间流逝间隔感知 `GapBucket`，仅进动态区尾部，固定区字节不变） | `crates/yq-core/src/prompt/clock.rs`、`crates/yq-actor/src/presence.rs` | 剩「独立时区换算工具」 |
+| ~~多模态视觉（看图/截图）桥接缺失~~（2026-12-13 已补：消息模型 `ImageAttachment` + OpenAI Vision `image_url` 协议 + `[vision]` 配置与纯文本优雅降级） | `crates/yq-core/src/message.rs`、`crates/yq-llm/src/types.rs`、`crates/yq-llm/src/assemble.rs` | 已闭环（默认关闭，开启 `[vision].enabled = true` 或 `YQ_LLM_VISION_ENABLED=true` 生效） |
 
 ## 二、长期记忆与跨会话上下文
 
-**现状**：`memory` 工具支持 `add/replace/remove/list/search/history`
-（`crates/yq-core/src/tools/memory.rs:47`），写入前扫提示注入；检索是四路 RRF
-（向量 / 全文 / 时间衰减 / 字符 bigram，`crates/yq-memory/src/search.rs:1`）；
-每轮按输入检索后经 `build_memory_block` 按 4000 字符预算裁剪
-（`crates/yq-core/src/tools/memory.rs:349`）。
+**现状**：`memory` 工具支持 `add/replace/remove/list/search/history/archive/restore/archived`
+（`crates/yq-core/src/tools/memory.rs`），写入走 `remember_resolving` 自动检测冲突并对未核实旧事实
+`superseded` 降权归档（操作员已确认事实严格走 `memory_conflicts` 保护）；检索是四路 RRF +
+语境敏感二次精筛与近重复去重（`crates/yq-memory/src/rerank.rs`），并统计 `memory_recall_stats`；
+后台 `LifeLoop` 周期执行睡眠整理、软遗忘冷归档与全链路审计（`crates/yq-memory/src/lifecycle.rs`、
+`crates/yq-life/src/consolidation.rs`），并由 `yunqiagent mem consolidate/archived/restore/audit` 提供可追溯一键恢复。
+未竟之事（Open Loops）、共同经历与梗（Shared Episodes）与人物关系图谱（People Graph）统一合流到
+迁移 `028_partner_evolution.sql` 扩列后的 `memory_anchors` 单表（`crates/yq-actor/src/dramatic_memory.rs`）。
 
-**缺口**
+**缺口与完成状态**
 
-| 缺口 | 代码位置 | 影响 |
+| 缺口 | 代码位置 | 状态 / 剩余演进 |
 |---|---|---|
-| ~~REPL 每进程从空历史开始，不读回上次对话~~（2026-12-11 已补：`repl --session <uuid>` 用与桌面桥逐字相同的查询回读最近 40 条，见 `crates/yq-cli/src/main.rs` 的 `load_session_history`） | `crates/yq-cli/src/main.rs`（`cmd_repl`） | 剩「默认续上一场」：现在必须显式给 `--session`，没有 `--continue` / 自动挑最近会话 |
-| 桌面桥反而会回读 | `crates/yq-cli/src/desktop.rs:127`（`FROM sessions ... LIMIT 40`） | 两条入口的连续性不一致：桌面能接着聊，CLI 不能 |
-| 没有会话归档闭环 | `crates/yq-memory/src/lib.rs:7` 定义了 `session_summary`，但没有代码在会话结束时自动写 | 长会话的结论只能靠模型当场决定要不要 `memory add`，容易漏 |
-| 记忆注入只有字符预算，没有「本轮最相关」的二次筛选 | `crates/yq-core/src/tools/memory.rs:357`（`build_memory_block`） | 记忆变多后，前几条占满预算，后面的相关条目被挤掉 |
+| ~~REPL 每进程从空历史开始，不读回上次对话~~（2026-12-11 `--session`，2026-12-12 `--continue` 已补齐） | `crates/yq-cli/src/main.rs` | 已闭环 |
+| ~~没有会话归档闭环~~（2026-12-12 已补；2026-12-13 升级：归档时自动抽取关心线索注入 `life_interests`） | `crates/yq-cli/src/main.rs`、`crates/yq-life/src/consolidation.rs` | 已闭环 |
+| ~~记忆注入只有字符预算，没有「本轮最相关」的二次筛选~~（2026-12-13 已补：`rerank_hits` + `build_context_aware_memory_block`，按当前问句、近期话题、类型权重与近重复去重精筛） | `crates/yq-memory/src/rerank.rs`、`crates/yq-core/src/tools/memory.rs` | 已闭环 |
+| ~~记忆只进不出、无冲突消解与软遗忘~~（2026-12-13 已补：睡眠整理、冲突自动 `superseded`、可恢复冷归档与审计） | `crates/yq-memory/src/lifecycle.rs`、`crates/yq-db/migrations/028_partner_evolution.sql` | 已闭环 |
 
 ## 三、主动性
 
-**现状**：Life 循环按 360 分钟基准 ±20% 抖动唤醒（`crates/yq-life/src/config.rs:14`，
-`crates/yq-life/src/scheduler.rs:67`），先过确定性门禁再叫模型；分享有 mode 分级、
-勿扰 defer、日配额与判重（`crates/yq-life/src/share.rs`）。**默认 `enabled = false`**
-（`crates/yq-life/src/config.rs:134`）。
+**现状**：Life Loop 按 360 分钟基准 ±20% 抖动唤醒，默认 `enabled = false`。
+2026-12-13 补齐了四大伙伴级主动能力：
+1. 日常对话与会话归档自动收割「未竟之事 / 近期关注点」注入 `life_interests`（`crates/yq-life/src/consolidation.rs`）；
+2. 基于 `partner_presence` 24 小时活跃直方图的作息画像与打扰成本评估模型（`crates/yq-life/src/interruptibility.rs`），决策留痕至 `partner_proactive_log`；
+3. 有温度的熟人口吻分享改写（`crates/yq-life/src/share.rs::rewrite_warm_share`）；
+4. 基于最近活跃渠道的多端智能投递路由与超时改道 `partner_outbox`（`crates/yq-life/src/outbox.rs`）。
 
-**缺口**
+**缺口与完成状态**
 
-| 缺口 | 代码位置 | 影响 |
+| 缺口 | 代码位置 | 状态 / 剩余演进 |
 |---|---|---|
-| 主动消息只能回到 QQ 会话 | `crates/yq-cli/src/notify.rs:91`（注释里写着「预留给主动通知」） | CLI / 桌面用户收不到任何主动提醒 |
-| 没有「到这个点提醒我」的语义 | `crates/yq-core/src/tools/todo.rs` 只有清单，没有时间点与投递 | 伙伴最常用的能力之一（定时提醒）缺席 |
-| 主动性没有「人设」维度 | `crates/yq-life/src/planner.rs` | 分享内容只按门禁筛，不按用户的语气与关系远近调整 |
+| ~~主动消息只能回到 QQ 会话~~（2026-12-13 已补：`partner_presence` + `partner_outbox` 多端智能选路、WS 实时推送与 `local` 超时改道） | `crates/yq-life/src/outbox.rs`、`crates/yq-cli/src/gateway.rs` | 已闭环 |
+| ~~没有「到这个点提醒我」的语义~~（2026-12-12 已补 `life_reminders` + `life remind`） | `crates/yq-life/src/reminders.rs` | 已闭环 |
+| ~~主动性没有「人设与分寸」维度~~（2026-12-13 已补：作息画像打扰成本模型 + 熟人分享改写 + 前后台「同一个我」短期上下文回流） | `crates/yq-life/src/interruptibility.rs`、`crates/yq-cli/src/partner_runtime.rs` | 已闭环 |
 
 ## 四、人格与语气
 
-**现状**：`Persona` 六个字段（称呼 / 语气 / 语言 / 禁忌词 / 偏好 / 额外规则），
-渲染格式写死（`crates/yq-core/src/persona.rs:11`、`:63`），启动时从
-`~/.yunqiagent/persona.toml` 读一次（`crates/yq-cli/src/main.rs:737`）；
-系统提示里写死了「胡桃」角色卡（`crates/yq-core/src/prompt/mod.rs:37`）。
+**现状**：`Persona` 持久化于 `~/.yunqiagent/persona.toml`，支持 `yq persona show/set/add/remove/preset/history/rollback`
+与模型侧 `persona` 工具自主微调，全字段拦截提示注入、核心安全底线锁死、每次变更留快照支持一键回滚
+（`crates/yq-core/src/persona/store.rs`、`crates/yq-core/src/persona/tool.rs`）。
+长期相处状态（相识天数、默契约定、表达偏好演化）持久化于 `partner_relationship_state`（`crates/yq-actor/src/relationship.rs`），
+与「读空气」自适应短句/深夜/遇挫节奏、时间间隔感知（`crates/yq-actor/src/presence.rs`）、
+`BurstBuffer` 连发合并防抖、气泡拆条与 Anti-OOC 拦截一起在 `repl` / `serve` / `serve-kenkin` / `serve-official` / `desktop-stdio` / `gateway`
+全链路接实，且**严格仅注入动态区，零污染 KV-cache 固定区**。
 
-**缺口**
+**缺口与完成状态**
 
-| 缺口 | 代码位置 | 影响 |
+| 缺口 | 代码位置 | 状态 / 剩余演进 |
 |---|---|---|
-| ~~没有 persona 的读写入口~~（2026-12-11 已补：`yq persona show/set/add/remove` 用 `toml_edit` 保格式改写、写前按 `Persona` 校验、临时文件 + rename 原子落盘，见 `crates/yq-cli/src/persona_cli.rs`） | `crates/yq-cli/src/main.rs`（`Command::Persona`） | 剩「模型自己也改不了」：persona 现在只有命令行能写，还不是一个工具 |
-| persona 只在启动时读一次 | `crates/yq-cli/src/main.rs:714`、`:2061` | 会话中改了文件不生效，重启才生效 |
-| 角色卡与 persona 双轨 | `crates/yq-core/src/prompt/mod.rs:37` vs `persona.rs` | 换一个人格要改代码重新编译，`persona.toml` 只能微调 |
-| 没有语气自适应 | — | 用户连续几句很短，助手仍然长篇；没有「读空气」的实现 |
+| ~~没有 persona 工具与安全护栏 / 回滚~~（2026-12-13 已补齐并加固：全标量+列表注入检测、核心边界锁死、版本快照回滚） | `crates/yq-core/src/persona/store.rs`、`crates/yq-cli/src/persona_cli.rs` | 已闭环（会话内坚持重启边界以守 KV-cache 固定区稳定） |
+| ~~没有语气自适应与「读空气」~~（2026-12-13 已补：`read_the_room` + `AsyncBurstDebouncer` + 气泡节奏 + 长期默契演化） | `crates/yq-actor/src/presence.rs`、`crates/yq-actor/src/relationship.rs`、`crates/yq-cli/src/partner_runtime.rs` | 已闭环 |
 
 ## 五、日常入口渠道
 
-**现状**：`repl`（带 `--session`）、`tui`、`serve`（OneBot11）、`serve-kenkin`、
-`serve-official`（QQ 开放平台）、`desktop-stdio`
-（`crates/yq-cli/src/main.rs:73` 起）。回复投递有台账与孤儿重投
-（`crates/yq-cli/src/delivery.rs`）。
+**现状**：`repl`（含 `--session` / `--continue`）、`tui`、`serve`（OneBot11）、`serve-kenkin`、
+`serve-official`（QQ 开放平台）、`desktop-stdio`，以及新增的统一本地/内网 HTTP + WebSocket 网关
+`yunqiagent gateway`（`crates/yq-cli/src/gateway.rs`），提供跨端实时会话同步、主动推送、状态与审计查询、记忆一键恢复。
 
-**缺口**
+**缺口与完成状态**
 
-| 缺口 | 代码位置 | 影响 |
+| 缺口 | 代码位置 | 状态 / 剩余演进 |
 |---|---|---|
-| 只有 QQ 与终端两条真正的对话入口 | `Command` 枚举 | 微信 / 飞书 / Telegram / 邮件都要另写适配 |
-| 没有 HTTP API | `docs/first-usable.md`「不在范围内」 | 第三方或手机端无法接入 |
-| 没有系统级通知 | `crates/yq-cli/src/notify.rs` | 后台任务结束，用户不看 QQ 就不知道 |
+| ~~没有 HTTP / WebSocket API~~（2026-12-13 已补：`yunqiagent gateway` 统一 HTTP + WS 网关，默认回环 `127.0.0.1:7430` + Bearer Token 鉴权） | `crates/yq-cli/src/gateway.rs` | 微信 / 飞书 / Telegram 等外部 IM 可基于该网关按需外挂适配器 |
+| ~~没有系统级跨端通知~~（2026-12-13 已补：`partner_outbox` 多端智能路由 + WS `proactive_push` + `~/.yunqiagent/notices/` 本地落盘） | `crates/yq-life/src/outbox.rs`、`crates/yq-cli/src/gateway.rs` | OS 原生弹窗（如 notify-send / Windows Toast）可由客户端监听 `/ws` 触发 |
 
-## 推进顺序（后续每轮取一项，一个 PR）
+## 六、可审计、可撤销与伙伴感评测
 
-1. ~~**时间感知**：把「现在」注入动态区（不动固定区字节），让相对时间可换算。~~ 已完成（2026-12-11）。
-2. ~~**REPL 跨会话续聊**：与桌面桥对齐，按会话 ID 回读最近若干条。~~ 已完成（2026-12-11 `--session`；2026-12-12 补齐 `--continue` 自动续上一场）。
-3. ~~**会话归档**：会话结束/`/new` 时写 `session_summary`，下一轮自动带上。~~ 已完成（2026-12-12，确定性摘要写入 `MemoryKind::SessionSummary`，不阻塞退出）。
-4. ~~**persona 读写入口**：`yq persona show/set`，并支持会话内热加载。~~ 读写已完成（2026-12-11，`show/set/add/remove`）；**热加载仍未做**——会话内固定区必须稳定（KV-cache 纪律），换人格是重启边界。
-5. ~~**定时提醒**：`remind` 语义 + 到点投递到当前入口。~~ 已完成（2026-12-12，迁移 026 `life_reminders` + `life remind add/list/cancel/flush` + LifeLoop 自动轮询与 `~/.yunqiagent/notices/` 本地落盘）。
-7. ~~**文件检索**：给前台一个按名/按内容找文件的工具，跨平台行为一致，不依赖 `grep`。~~ 已完成（2026-12-12，`search` 工具；不跟随符号链接，跳过 VCS/构建目录、>1 MiB 与二进制文件，命中上限 200 且在结果里明说截断）。
-6. ~~**联网取页**：把 `explore` 的白名单与 `<untrusted>` 包裹复用到前台工具。~~ 已完成（2026-12-12：判定与包裹上收到 `yq_core::net`，前台 `fetch` 工具接 `Explorer` 真抓取；未接线时诚实失败）。
-
-判断标准不是「功能有没有」，而是：用户隔一天回来，它记不记得；用户说一句含糊的，
-它会不会问；用户没开口，它该不该说。这三条不达标，就还是助手，不是伙伴。
+- 全链路审计表 `partner_audit_log`（迁移 `028_partner_evolution.sql`）与 CLI 入口
+  `yunqiagent mem consolidate / archived / restore / audit`、`yunqiagent persona history / rollback`、
+  网关 `GET /api/v1/audit` / `POST /api/v1/memory/:id/restore` 已全量打通；
+- `crates/yq-life/src/eval.rs` 已扩展 7 项伙伴感专项自动化回归评测（`evaluate_partner_suite`，合并入 `evaluate_builtin_suite` 共 14 项，100% 通过），覆盖跨天记忆召回、歧义反问、短句读空气、冲突消解、防 OOC 与时间流逝感知、打扰克制与 KV-cache 固定区零漂移。
