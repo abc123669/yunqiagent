@@ -27,6 +27,7 @@ dotenvy            = { workspace = true }
 futures-util       = "0.3"
 chrono             = { workspace = true }
 uuid               = { workspace = true }
+url                = { workspace = true }
 yq-db              = { workspace = true }
 yq-memory          = { workspace = true }
 yq-companion       = { workspace = true }

@@ -208,7 +208,63 @@ def tuning(r, c):
     print('PASS multi-day tendencies, conflicting feedback, explicit and topic choices, reset and deleted-source tombstone')
 
 
-CASES = {case.__name__:case for case in (journey, attention, handoff, changes, controls, concurrency, tuning,)}
+def studio(r, c):
+    i = c('start', '潮汐放映室', '写一段适合小朋友的观潮说明')['id']
+    sample = {'title': '小小观潮员', 'paragraphs': ['海边的石阶像一把尺子。站在安全位置，你数数有几级露在水面上？', '比较两张照片时，找同一块石头当作记号。'], 'based_on': ['purpose'], 'question': '有一对在同一地点拍的照片吗？', 'steps': [{'title': '选两张照片', 'done_when': '两张照片看得到同一处记号', 'after': None}, {'title': '圈出相同记号', 'done_when': '两张图的圆圈都指向同一块石头', 'after': 1}]}
+
+    def studio(*args):
+        return c('studio', *args)
+
+    def denied(*args):
+        try:
+            studio(*args)
+        except RuntimeError:
+            return
+        raise AssertionError(args)
+    r.chat('关于纸船计划，我决定采用银灰色。')
+    before = len(r.server.captured)
+    v = studio('preview', i)
+    assert len(r.server.captured) == before
+    denied('prepare', i, '--confirm', 'wrong')
+    assert len(r.server.captured) == before
+    r.server.reply = json.dumps(sample, ensure_ascii=False)
+    d = studio('prepare', i, '--confirm', v['confirm'])['id']
+    assert len(r.server.captured) == before + 1
+    req = r.server.captured[-1]
+    assert not req.get('tools') and len(req['messages']) == 2
+    assert json.loads(req['messages'][1]['content']) == v['sends_only'] == {'topic': '潮汐放映室', 'purpose': '写一段适合小朋友的观潮说明'}
+    assert '银灰色' not in json.dumps(req, ensure_ascii=False)
+    a = studio('show', d)
+    assert a['payload'] == sample
+    assert c('today')[0]['waiting'] == 0
+    denied('adopt', d, '--review', 'wrong')
+    denied('prepare', i, '--confirm', v['confirm'])
+    assert len(r.server.captured) == before + 1
+    s = studio('adopt', d, '--review', a['review'])
+    assert s[0]['id'] == s[1]['after_id'] and s[1]['draft_id'] == d and (s[1]['done_when'] == sample['steps'][1]['done_when'])
+    denied('adopt', d, '--review', a['review'])
+    assert c('today')[0]['waiting'] == 2 and (not studio('list'))
+    assert r.sql('SELECT count(*) FROM agent_goals') == '0'
+    c('finish', s[0]['id'])
+    v = studio('preview', i)
+    r.server.reply = json.dumps(dict(sample, based_on=['purpose', 'unseen_source']))
+    denied('prepare', i, '--confirm', v['confirm'])
+    r.server.reply = json.dumps(dict(sample, steps=[dict(sample['steps'][0], after=1)]))
+    denied('prepare', i, '--confirm', v['confirm'])
+    assert not studio('list')
+    assert r.sql("SELECT count(*) FROM companion_drafts WHERE state='failed' AND payload IS NULL") == '2'
+    r.server.reply = json.dumps(sample)
+    d = studio('prepare', i, '--confirm', v['confirm'])['id']
+    a = studio('show', d)
+    r.chat('关于潮汐放映室，我决定采用双语说明。')
+    denied('show', d)
+    denied('adopt', d, '--review', a['review'])
+    denied('prepare', i, '--confirm', v['confirm'])
+    assert c('today')[0]['waiting'] == 1
+    print('PASS exact projection, no tools, proof-bound DAG, duplicate/stale refusal, invalid evidence and forward edge')
+
+
+CASES = {case.__name__:case for case in (journey, attention, handoff, changes, controls, concurrency, tuning, studio,)}
 
 
 def main():

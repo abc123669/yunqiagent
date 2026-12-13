@@ -24,6 +24,8 @@ pub struct Step {
     pub id: i64,
     pub path_id: i64,
     pub confirmed_epoch: i64,
+    pub draft_id: Option<i64>,
+    pub done_when: Option<String>,
     pub title: String,
     pub after_id: Option<i64>,
     pub due_at: Option<DateTime<Utc>>,
@@ -194,6 +196,7 @@ pub async fn revise(
     let step = sqlx::query_as::<_, Step>(
         "UPDATE companion_steps s SET
          title=COALESCE($2,s.title),
+         done_when=CASE WHEN $2 IS NULL THEN s.done_when END,
          due_at=CASE WHEN $4 THEN NULL ELSE COALESCE($3,s.due_at) END,
          confirmed_epoch=CASE WHEN $5 THEN p.planning_epoch ELSE s.confirmed_epoch END
          FROM companion_paths p WHERE s.path_id=p.id AND s.id=$1 AND s.status='waiting'
