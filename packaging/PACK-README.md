@@ -1,18 +1,15 @@
-# YunqiAgent 第一版可用二进制包
+# YunqiAgent 3.0 · 同行验证包
 
-这是命令行和 Worker，不是安装器，也不是 2.0 正式版。解压后两个程序放在同一目录，要一起用、一起换。不要拿这个包去切换生产。
+本包标识 `__PACK_TAG__`，不是生产发布或安装器。CLI 与 Worker 需来自同一次构建，编译目标和构建模式见 `BUILD.txt`。`profile=dev` 是本机调试包，仅供内部检查，不要对外分发。长时驻留和跨物理机故障仍待验收。
 
-工作区版本号是 `0.1.0`。这一包的标记是 `__PACK_TAG__`，用来和旧桌面安装包 `v0.2.18`、源码预发布 `v2.0.0-dev` 分开。DIST-04 的长时间 soak、跨机和断电都还没有验收。
-
-发布页：<https://github.com/abc123669/yunqiagent/releases/tag/__PACK_TAG__>
-
-上面的标签名和发布链接由打包脚本按 `--version` 或环境变量 `PACK_VERSION` 填入；缺省是 `v0.1.0-first-usable`。
+在本机隔离 PostgreSQL + pgvector 上设置 `DATABASE_URL` 后运行 `./yunqiagent migrate`，再运行 `./yunqiagent companion desk`。按 F2 打开手帐。此入口不依赖模型和外部 Worker；聊天配置另见下方。请先阅读 [同行手册](docs/companion-3.md) 和 [验证记录](docs/companion-3-evidence.md)。
 
 ## 里面有什么
 
 - `yunqiagent`（Windows 上是 `yunqiagent.exe`）：主程序。迁移、配置、Hub、Master 都在这里。Master 是子命令 `master`，不是第三个文件。
 - `yunqiagent-worker`：本机执行器。连上 Master 之后跑任务。必须和主程序来自同一次发布。
 - `LICENSE-MIT`、`LICENSE-APACHE`：双许可。
+- `docs/companion-*.md`：同行手册、时间线和验证记录；其中的测试脚本在对应版本源码中。
 - `docs/quickstart.md`：**最快上手**——三条命令开始对话。想马上聊，读这一页。
 - `scripts/quickstart.sh`（Linux）、`scripts/quickstart.ps1`（Windows）：一条命令起库、迁移、进 REPL。
 - `docs/first-usable.md`：迁移、Hub、Worker、Master 与冒烟的完整口径。
@@ -49,7 +46,7 @@ powershell -ExecutionPolicy Bypass -File scripts\quickstart.ps1   # Windows
 
 配置在家目录的 `.yunqiagent/config.toml`。Windows 上请先设置 `HOME`，指向你要放配置的用户目录。没有 `HOME` 时，主程序会把配置写到当前目录的 `.yunqiagent`，Worker 还会看 `USERPROFILE`，两边可能不是同一个地方。
 
-Linux 包在 GitHub 的 `ubuntu-24.04` 上用 `x86_64-unknown-linux-gnu` 编译，需要 glibc 2.39 或更新（Ubuntu 24.04 这一代）。更旧的系统会无法启动。Windows 包用 MSVC。若提示缺少 `VCRUNTIME140.dll`，安装微软 Visual C++ 2015–2022 可再发行组件。
+若 Linux 包在 GitHub 的 `ubuntu-24.04` 上用 `x86_64-unknown-linux-gnu` 编译，按该环境准备 glibc 2.39 或更新（Ubuntu 24.04 这一代）。更旧的系统会无法启动。Windows 包用 MSVC。若提示缺少 `VCRUNTIME140.dll`，安装微软 Visual C++ 2015–2022 可再发行组件。
 
 数据库和冒烟按 `docs/first-usable.md` 做。不要运行 `systemd/install-official.sh`。密钥只留在本机，不要把 `config.toml` 或 `.env` 打进压缩包。
 
