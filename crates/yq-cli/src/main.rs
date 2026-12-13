@@ -3360,14 +3360,56 @@ fn build_session_summary(history: &[Message], max_chars: usize) -> Option<String
     Some(clipped)
 }
 
-async fn archive_session_summary(memories: &Memories, session_id: Uuid, history: &[Message]) {
-    let Some(summary) = build_session_summary(history, 420) else {
-        return;
+/// 归档摘要的「未收尾」开头：把本会话清单里没做完的几条放在**最前面**。
+///
+/// 为什么放最前：`welcome_back_hint` 只取归档正文前 400 字符压成一行，
+/// 放末尾等于白写。空清单返回 `None`，归档正文与旧行为逐字相同。
+fn unfinished_todos_prefix(
+    unfinished: &[String],
+    total: usize,
+    max_chars: usize,
+) -> Option<String> {
+    if unfinished.is_empty() || max_chars < 16 {
+        return None;
+    }
+    let mut line = format!("未收尾：{}", unfinished.join("；"));
+    if total > unfinished.len() {
+        line.push_str(&format!("（另有 {} 条）", total - unfinished.len()));
+    }
+    if line.chars().count() > max_chars {
+        let mut clipped: String = line.chars().take(max_chars.saturating_sub(1)).collect();
+        clipped.push('…');
+        line = clipped;
+    }
+    Some(line)
+}
+
+/// 会话收尾：把「上次聊到哪儿」与「还有什么没做完」一起写进归档。
+///
+/// `unfinished` 是本会话清单里还没收尾的条目（最多 3 条），`unfinished_total`
+/// 是未收尾总数。两者都空时归档正文与旧行为逐字相同；有内容时它排在摘要**最前面**，
+/// 因为开场线索只截前 400 字符。
+async fn archive_session_summary(
+    memories: &Memories,
+    session_id: Uuid,
+    history: &[Message],
+    unfinished: &[String],
+    unfinished_total: usize,
+) {
+    let prefix = unfinished_todos_prefix(unfinished, unfinished_total, 160);
+    // 有前缀时给摘要让出预算：两者合起来仍落在开场线索的 400 字符里。
+    let summary_budget = if prefix.is_some() { 240 } else { 420 };
+    let summary = build_session_summary(history, summary_budget);
+    let archive = match (prefix, summary) {
+        (None, None) => return,
+        (Some(prefix), None) => prefix,
+        (None, Some(summary)) => summary,
+        (Some(prefix), Some(summary)) => format!("{prefix} {summary}"),
     };
     let scope = format!("repl:{session_id}");
     let scoped = memories.for_conversation(&scope);
     if let Err(e) = scoped
-        .remember(yq_memory::MemoryKind::SessionSummary, &summary, 0.6)
+        .remember(yq_memory::MemoryKind::SessionSummary, &archive, 0.6)
         .await
     {
         tracing::warn!("写入会话归档摘要失败（已忽略）: {}", e);
@@ -3485,7 +3527,14 @@ async fn cmd_repl(
         let input = match input_src.next_message() {
             Ok(NextInput::Message(m)) => m,
             Ok(NextInput::Quit) => {
-                archive_session_summary(&memories, session_id, &history).await;
+                archive_session_summary(
+                    &memories,
+                    session_id,
+                    &history,
+                    &agent.unfinished_todos(),
+                    agent.unfinished_todo_count(),
+                )
+                .await;
                 println!(
                     "👋 {} {}先告退啦，{}～",
                     persona.greeting, persona.self_claim, persona.address
@@ -3493,7 +3542,14 @@ async fn cmd_repl(
                 break;
             }
             Ok(NextInput::Eof) => {
-                archive_session_summary(&memories, session_id, &history).await;
+                archive_session_summary(
+                    &memories,
+                    session_id,
+                    &history,
+                    &agent.unfinished_todos(),
+                    agent.unfinished_todo_count(),
+                )
+                .await;
                 println!("\n（输入结束，退出）");
                 break;
             }
@@ -3516,7 +3572,14 @@ async fn cmd_repl(
                 continue;
             }
             ReplCommand::ResetHistory(text) => {
-                archive_session_summary(&memories, session_id, &history).await;
+                archive_session_summary(
+                    &memories,
+                    session_id,
+                    &history,
+                    &agent.unfinished_todos(),
+                    agent.unfinished_todo_count(),
+                )
+                .await;
                 history.clear();
                 println!("{}", text);
                 continue;
@@ -5859,6 +5922,32 @@ mod tests {
         for text in ["一", "二", "三"] {
             assert!(summary.contains(text), "三条以内应逐条保留：{summary}");
         }
+    }
+
+    #[test]
+    fn session_summary_leads_with_unfinished_todos() {
+        // 清单里没做完的条目要排在归档**最前面**：开场线索只截前 400 字符。
+        let pending = vec!["重跑真库用例".to_string(), "写发布说明".to_string()];
+        let prefix = unfinished_todos_prefix(&pending, 4, 160).expect("有未收尾就该有前缀");
+        assert!(prefix.starts_with("未收尾：重跑真库用例；写发布说明"));
+        assert!(prefix.contains("另有 2 条"), "超出预览的要报总数：{prefix}");
+        assert!(prefix.chars().count() <= 160);
+
+        // 空清单不加任何字样：归档正文与旧行为逐字相同。
+        assert!(unfinished_todos_prefix(&[], 0, 160).is_none());
+
+        // 预算不够时不硬塞：宁可不提，也不生成一条被截成半句的线索。
+        assert!(unfinished_todos_prefix(&pending, 2, 8).is_none());
+
+        // 前缀与摘要合起来仍要落在开场线索的 400 字符预算内：
+        // 有前缀时摘要预算降到 240（与 `archive_session_summary` 同一口径）。
+        let long = "字".repeat(120);
+        let history = vec![Message::user(long.clone()), Message::assistant(long)];
+        let prefix = unfinished_todos_prefix(&pending, 2, 160).unwrap();
+        let summary = build_session_summary(&history, 240).expect("非空历史应产出摘要");
+        let merged = format!("{prefix} {summary}");
+        assert!(merged.chars().count() <= 400, "归档总长应留在 400 以内");
+        assert!(merged.starts_with("未收尾："), "未收尾必须在前：{merged}");
     }
 
     // ══════════════════════════════════════════════════════════
