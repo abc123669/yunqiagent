@@ -1084,10 +1084,19 @@ pub struct LlmClient {
 /// 走**完全相同**的构造路径 —— 连接池大小、超时、CA 信任链都一致，
 /// 不会因为共享而改变任何网络行为。
 fn build_http_client(config: &LlmConfig) -> Result<reqwest::Client, LlmError> {
+    http_transport(config, false)
+}
+
+fn http_transport(config: &LlmConfig, pinned: bool) -> Result<reqwest::Client, LlmError> {
     let mut builder = reqwest::Client::builder()
         // Connect deadline only. A total reqwest timeout would terminate a
         // healthy long stream even while tokens continue to arrive.
         .connect_timeout(config.timeout());
+    if pinned {
+        builder = builder
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never());
+    }
     if let Some(path) = &config.ca_bundle {
         let pem = fs::read(path).map_err(|error| {
             LlmError::Config(format!("无法读取 ca_bundle {}: {error}", path.display()))
@@ -1108,6 +1117,79 @@ fn build_http_client(config: &LlmConfig) -> Result<reqwest::Client, LlmError> {
 }
 
 impl LlmClient {
+    /// A one-shot text boundary for a consented background draft. No chat
+    /// history, tool definitions, redirects, transport retries, route fallback,
+    /// shared mutable model or raw provider diagnostics can cross this API.
+    pub async fn draft_once(
+        mut config: LlmConfig,
+        instructions: &'static str,
+        data: String,
+    ) -> Result<(String, Option<crate::types::Usage>), LlmError> {
+        config.fallback.clear();
+        config.validate()?;
+        let url = reqwest::Url::parse(&config.base_url)
+            .map_err(|_| LlmError::Config("无效的草稿模型地址".into()))?;
+        let loopback = url.host_str().is_some_and(|h| {
+            h.trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+        });
+        if url.scheme() != "https" && !loopback {
+            return Err(LlmError::Config("草稿仅可使用 HTTPS 或回环地址".into()));
+        }
+        if data.len() > 8192 || instructions.len() > 4096 {
+            return Err(LlmError::Config("草稿输入超限".into()));
+        }
+        let body = ChatRequest {
+            model: config.model.clone(),
+            messages: vec![
+                crate::types::ChatMessage::system(instructions),
+                crate::types::ChatMessage::user(data),
+            ],
+            temperature: Some(0.4),
+            max_tokens: Some(config.max_tokens.min(1800)),
+            stream: Some(false),
+            stream_options: None,
+            tools: Vec::new(),
+            tool_choice: None,
+        };
+        let client = http_transport(&config, true)?;
+        let deadline = config.timeout().min(Duration::from_secs(75));
+        timeout(deadline, async {
+            let res = client
+                .post(config.completions_endpoint())
+                .bearer_auth(&config.api_key)
+                .json(&body)
+                .send()
+                .await
+                .map_err(|_| LlmError::Parse("草稿请求未成功".into()))?;
+            if !res.status().is_success() {
+                return Err(LlmError::Status {
+                    status: res.status().as_u16(),
+                    body: "草稿请求未获接受".into(),
+                });
+            }
+            let reply = parse_chat_response(res, deadline)
+                .await
+                .map_err(|_| LlmError::Parse("无效的草稿响应".into()))?;
+            if reply.choices.len() != 1
+                || reply.finish_reason().as_deref() != Some("stop")
+                || !reply.first_tool_calls().is_empty()
+                || reply.choices[0].message.as_ref().is_none_or(|m| {
+                    m.role != "assistant"
+                        || m.content.len() > 16384
+                        || m.content.trim().is_empty()
+                        || m.tool_call_id.is_some()
+                })
+            {
+                return Err(LlmError::Parse("草稿必须为完整、单一的文本响应".into()));
+            }
+            Ok((reply.first_text().unwrap_or_default(), reply.usage))
+        })
+        .await
+        .map_err(|_| LlmError::Timeout)?
+    }
+
     /// 创建客户端（校验配置）。
     pub fn new(config: LlmConfig) -> Result<Self, LlmError> {
         config.validate()?;
@@ -2828,6 +2910,60 @@ mod fallback_tests {
             status: code,
             body: body.to_string(),
         }
+    }
+
+    #[tokio::test]
+    async fn draft_boundary_pins_a_single_attempt_and_refuses_actions() {
+        let primary =
+            MockHttpServer::start(503, "application/json", "do-not-log-provider-body", None);
+        let backup = MockHttpServer::start(
+            200,
+            "application/json",
+            r#"{"choices":[{"message":{"role":"assistant","content":"work"},"finish_reason":"stop"}]}"#,
+            None,
+        );
+        let mut config = LlmConfig {
+            base_url: primary.base_url.clone(),
+            api_key: "fixture".into(),
+            fallback: vec![FallbackEntry {
+                base_url: Some(backup.base_url.clone()),
+                model: "other".into(),
+                api_key: None,
+            }],
+            ..Default::default()
+        };
+        let err = LlmClient::draft_once(config.clone(), "draft", "{}".into())
+            .await
+            .unwrap_err();
+        assert!(!err.to_string().contains("do-not-log-provider-body"));
+        assert_eq!(primary.request_count(), 1);
+        assert_eq!(backup.request_count(), 0);
+        config.base_url = backup.base_url.clone();
+        assert_eq!(
+            LlmClient::draft_once(config.clone(), "draft", "{}".into())
+                .await
+                .unwrap()
+                .0,
+            "work"
+        );
+        let tools = MockHttpServer::start(
+            200,
+            "application/json",
+            r#"{"choices":[{"message":{"role":"assistant","content":"ignored","tool_calls":[{"id":"ignored","type":"function","function":{"name":"none","arguments":"{}"}}]},"finish_reason":"stop"}]}"#,
+            None,
+        );
+        config.base_url = tools.base_url.clone();
+        assert!(
+            LlmClient::draft_once(config.clone(), "draft", "{}".into())
+                .await
+                .is_err()
+        );
+        assert_eq!(tools.request_count(), 1);
+        config.base_url = "http://external.invalid/v1".into();
+        assert!(matches!(
+            LlmClient::draft_once(config, "draft", "{}".into()).await,
+            Err(LlmError::Config(_))
+        ));
     }
 
     #[test]
