@@ -103,15 +103,27 @@ pub fn default_notices_dir() -> PathBuf {
 
 /// 将提醒追加落盘到本地通知文件（CLI / 桌面用户离线可查）。
 pub fn write_local_notice(dir: &Path, reminder: &Reminder) -> std::io::Result<PathBuf> {
+    append_notice_line(dir, &format_reminder_notice(reminder))
+}
+
+/// 把**任意一行**通知追加到本地收件箱（`yq notices` 读的同一个文件）。
+///
+/// 主动分享等非提醒类消息复用它：没有远程通道时，至少让终端用户看得到。
+/// 换行会被压成空格——收件箱按行消费，写进半行会把后面的读卡住。
+pub fn append_notice_line(dir: &Path, line: &str) -> std::io::Result<PathBuf> {
     std::fs::create_dir_all(dir)?;
     let filename = format!("reminders-{}.md", Utc::now().format("%Y-%m-%d"));
     let path = dir.join(filename);
+    let single: String = line
+        .chars()
+        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+        .collect();
     use std::io::Write;
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(&path)?;
-    writeln!(file, "- {}", format_reminder_notice(reminder))?;
+    writeln!(file, "- {}", single.trim_end())?;
     Ok(path)
 }
 
@@ -297,6 +309,15 @@ mod tests {
         let path = write_local_notice(&dir, &reminder).expect("应能写入本地提醒文件");
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("[提醒] 检查 2.0 soak 报告"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn append_notice_line_flattens_newlines() {
+        let dir = std::env::temp_dir().join(format!("yq-notice-test-{}", Uuid::new_v4()));
+        let path = append_notice_line(&dir, "[分享] 第一行\n第二行").expect("应能写入");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text, "- [分享] 第一行 第二行\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

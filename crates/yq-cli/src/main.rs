@@ -4111,14 +4111,18 @@ async fn cmd_serve_official(probe: bool) -> Result<()> {
     //
     // 关闭态返回 None：零 DB IO、零 task，与 spawn_hub_boot 同一纪律。
     let life_recipient = configured_openid("YQ_LIFE_OFFICIAL_C2C_OPENID");
-    let life_notifier =
-        life_recipient
-            .clone()
-            .map(|user_openid| life_cli::LifeNotifier::Official {
-                api: api.clone(),
-                user_openid,
-            });
-    let life_loop = life_cli::wire_life_on_serve(&app_cfg, &pool, life_notifier);
+    let life_notifier = match life_recipient.clone() {
+        Some(user_openid) => life_cli::LifeNotifier::Official {
+            api: api.clone(),
+            user_openid,
+        },
+        // 没配私聊收件人：分享改投本地收件箱（`yq notices` 看得到），
+        // 不让「它想说的话」因为少配一个 openid 就彻底消失。
+        None => life_cli::LifeNotifier::Local {
+            dir: yq_life::reminders::default_notices_dir(),
+        },
+    };
+    let life_loop = life_cli::wire_life_on_serve(&app_cfg, &pool, Some(life_notifier));
 
     // ── 补发上次进程遗留的未投递回复 ──
     //

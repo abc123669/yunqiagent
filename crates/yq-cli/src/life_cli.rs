@@ -615,8 +615,10 @@ async fn cmd_life_run_once(verbose: bool) -> Result<()> {
 ///   · `serve-official`（官方机器人）→ `OfficialApi` + 最近一次会话的
 ///     scene/openid：真实 HTTP，内部 spawn，sink 立刻返回。
 ///
-/// 两者都没有时传 `None`：`notify_sink=None` 在 yq-life 里记 `outcome=logged`，
-/// 候选收成 `logged_only`，不计分享配额，也不当成已经送达。
+/// 两者都没有时传 `Local`：写进本机通知收件箱（`yq notices` 可见）。
+/// 传 `None` 只用于查询态（`life run` 之类无副作用入口）：`notify_sink=None`
+/// 在 yq-life 里记 `outcome=logged`，候选收成 `logged_only`，不计分享配额，
+/// 也不当成已经送达。
 #[derive(Clone)]
 pub enum LifeNotifier {
     /// OneBot11 出站队列（目标群沿用既有缺省 `YQ_HEARTBEAT_GROUP`）。
@@ -626,6 +628,10 @@ pub enum LifeNotifier {
         api: yq_qqofficial::api::OfficialApi,
         user_openid: String,
     },
+    /// 没有远程通道时的兜底：写进本机通知收件箱（`yq notices` 可见）。
+    ///
+    /// 目录由调用方给（生产是 `~/.yunqiagent/notices`），测试才能用临时目录。
+    Local { dir: std::path::PathBuf },
 }
 
 /// 按顺序发送分片。第 0 片失败时错误保持原样，整段还可以重试。
@@ -653,8 +659,10 @@ impl LifeNotifier {
         match self {
             Self::Onebot(actions) => {
                 let Some(gid) = crate::events_group_cache() else {
-                    tracing::debug!("心迹分享未投递（未配置 YQ_HEARTBEAT_GROUP），仅落库");
-                    return Err("未配置 YQ_HEARTBEAT_GROUP".into());
+                    // 没有目标群时至少落到本地收件箱：终端用户不该因为没配群就
+                    // 永远看不到它想说的话。
+                    tracing::debug!("心迹分享未投递（未配置 YQ_HEARTBEAT_GROUP），改投本地收件箱");
+                    return spill_to_local_inbox(&text);
                 };
                 let parts = yq_qq::format_reply(&text);
                 send_parts(&parts, |part| {
@@ -681,8 +689,26 @@ impl LifeNotifier {
                 })
                 .await
             }
+            Self::Local { dir } => {
+                let line = format!("[分享] {text}");
+                yq_life::reminders::append_notice_line(dir, &line)
+                    .map(|_| ())
+                    .map_err(|e| format!("写本地通知失败: {e}"))
+            }
         }
     }
+}
+
+/// 远程通道不可用时的兜底：把这一行写进默认本地收件箱。
+///
+/// 写成功即视为送达（收件箱就是终端用户的入口）；写失败如实返回错误，
+/// 由 LifeLoop 记 `logged_only`，不会把没送到的消息当成已送达。
+fn spill_to_local_inbox(text: &str) -> Result<(), String> {
+    let dir = yq_life::reminders::default_notices_dir();
+    let line = format!("[分享] {text}");
+    yq_life::reminders::append_notice_line(&dir, &line)
+        .map(|_| ())
+        .map_err(|e| format!("写本地通知失败: {e}"))
 }
 
 /// LLM 客户端构造（失败时降级为"注定调用失败"的客户端，绝不 panic）。
@@ -1264,6 +1290,23 @@ shares = 2
         assert!(!cfg.life_enabled());
         let pool = lazy_pool();
         assert!(wire_life_on_serve(&cfg, &pool, None).is_none());
+    }
+
+    #[tokio::test]
+    async fn local_notifier_writes_one_line_into_the_inbox() {
+        let dir = std::env::temp_dir().join(format!("yq-life-local-{}", uuid::Uuid::new_v4()));
+        let notifier = LifeNotifier::Local { dir: dir.clone() };
+        notifier
+            .deliver("第一行\n第二行".to_string())
+            .await
+            .expect("写本地收件箱应成功");
+        let text = std::fs::read_to_string(dir.join(format!(
+            "reminders-{}.md",
+            chrono::Utc::now().format("%Y-%m-%d")
+        )))
+        .expect("收件箱文件应存在");
+        assert_eq!(text, "- [分享] 第一行 第二行\n");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
