@@ -3249,7 +3249,10 @@ async fn last_session_summary(
             ORDER BY created_at DESC,id DESC LIMIT 1)
          SELECT recent.created_at,s.content FROM recent JOIN sessions s ON s.session_id=recent.sid
          WHERE s.role='user' AND s.companion_origin='repl'
+           AND s.companion_import IS NULL
            AND s.content IS NOT NULL AND s.created_at<=recent.created_at
+           AND NOT EXISTS(SELECT FROM companion_events e JOIN companion_veiled v USING(turn_no)
+                          WHERE e.source_id=s.id)
            AND NOT EXISTS(SELECT FROM companion_muted m WHERE strpos(lower(s.content),m.topic)>0)
          ORDER BY s.id DESC LIMIT 1"
     } else {
@@ -3365,10 +3368,9 @@ async fn latest_session_id(pool: &sqlx::PgPool) -> Option<Uuid> {
     sqlx::query_scalar::<_, Uuid>(
         "SELECT session_id FROM sessions
         WHERE role='user' AND companion_import IS NULL AND
-        (NOT $1 OR companion_origin IN ('repl','desktop','tui'))
+        companion_origin IN ('repl','desktop','tui')
         ORDER BY id DESC LIMIT 1",
     )
-    .bind(continuity::enabled())
     .fetch_optional(pool)
     .await
     .ok()

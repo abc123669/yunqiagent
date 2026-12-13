@@ -491,7 +491,21 @@ def restore(r, c):
     print('PASS fresh second DB, chronological corrections, no jobs/grants/unattributed chats, paused DAG, no overwrite')
 
 
-CASES = {case.__name__:case for case in (journey, attention, handoff, changes, controls, concurrency, tuning, studio, tickets, home, almanac, vault, restore,)}
+def privacy(r, c):
+    r.chat('以后我说小屿，指的是北岛画册。')
+    r.sql("INSERT INTO memories(kind,content,importance) VALUES('user','北岛画册的图案是白羽标记',1),('user','小屿的设计是双叶标记',1)")
+    r.probe('control-before-mute', '北岛画册和小屿的图案是什么？', ['白羽标记', '双叶标记'])
+    r.command('continuity', 'mute', '北岛画册')
+    r.probe('muted-copy-and-alias', '北岛画册和小屿的图案是什么？', [], ['白羽标记', '双叶标记'])
+    assert all((x['passed'] for x in r.checks)), r.checks
+    sid = str(uuid.uuid4())
+    r.sql("INSERT INTO sessions(session_id,role,content) VALUES ('" + sid + "','user','未归属会话标记')")
+    r.command('repl', '--continue', data='今天好啊。\n\nquit\n')
+    assert not any(('未归属会话标记' in m['content'] for m in r.server.captured[-1]['messages']))
+    print('PASS muted legacy copies and aliases excluded, no implicit continuation of unidentified sessions')
+
+
+CASES = {case.__name__:case for case in (journey, attention, handoff, changes, controls, concurrency, tuning, studio, tickets, home, almanac, vault, restore, privacy,)}
 
 
 def main():

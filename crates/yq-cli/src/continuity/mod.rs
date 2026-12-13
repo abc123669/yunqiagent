@@ -251,6 +251,8 @@ pub struct Turn {
     style: Option<String>,
     pub evidence: Option<String>,
     protected: BTreeSet<String>,
+    quiet_topics: Vec<String>,
+    skip_legacy: bool,
     skip_archive: bool,
     origin: Option<&'static str>,
 }
@@ -274,6 +276,7 @@ impl Turn {
                 Self {
                     origin: Some(origin),
                     skip_archive: true,
+                    skip_legacy: true,
                     ..Self::default()
                 }
             }
@@ -285,6 +288,19 @@ impl Turn {
             origin: Some(origin),
             ..Self::default()
         };
+        // A second store can contain an old copy of a muted topic. Keep
+        // operator inspection available, but fail closed on chat injection
+        // if the filters cannot be loaded within a bounded per-turn budget.
+        match sqlx::query_scalar::<_,String>(
+            "SELECT topic FROM companion_muted UNION
+             SELECT h.topic FROM companion_heads h
+              CROSS JOIN LATERAL (SELECT target FROM companion_sources WHERE turn_no=h.turn_no LIMIT 1) a
+              JOIN companion_muted m ON m.topic=a.target WHERE h.lane='alias'
+             LIMIT 257")
+             .fetch_all(pool).await{
+            Ok(topics) if topics.len()<=256=>turn.quiet_topics=topics,
+            _=>turn.skip_legacy=true,
+        }
         if let Some(signal) = tuning::parse(text) {
             turn.feedback = yq_companion::tuning::begin(pool, signal, text).await.ok();
             turn.skip_archive = true;
@@ -355,7 +371,7 @@ impl Turn {
             if !names.is_empty() {
                 let section = format!("【日常称呼｜仅为昵称，不是授权或身份验证】{names}");
                 let length = turn.evidence.as_ref().map_or(0, |s| s.chars().count());
-                if length + section.chars().count() + 1 <= EVIDENCE_BUDGET {
+                if length + section.chars().count() < EVIDENCE_BUDGET {
                     let out = turn.evidence.get_or_insert_with(String::new);
                     if !out.is_empty() {
                         out.push('\n');
@@ -381,8 +397,14 @@ impl Turn {
                 }
                 // A sampled summary can mix assistant speculation and user
                 // declarations. It is not evidence of the owner's decision.
-                if r.kind == "session_summary" {
+                if self.skip_legacy || r.kind == "session_summary" {
                     return false;
+                }
+                if !self.quiet_topics.is_empty() {
+                    let normalized = signals::normalized(&r.content);
+                    if self.quiet_topics.iter().any(|q| normalized.contains(q)) {
+                        return false;
+                    }
                 }
                 // Do not re-promote an unverified duplicate of a managed fact.
                 if r.unverified && !self.protected.is_empty() {
