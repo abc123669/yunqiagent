@@ -4,7 +4,6 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::io::Write;
 use tokio::io::{AsyncBufReadExt, BufReader};
-use yq_core::message::Message;
 use yq_memory::Memories;
 
 #[derive(Deserialize)]
@@ -101,6 +100,7 @@ async fn request() -> Result<()> {
     let boundary = crate::interactive_boundary(&cfg)?;
     // 抓取回调要在 `cfg.llm` 被部分移动之前构造。
     let fetcher = crate::fetcher_for(&cfg);
+    let compaction_cfg = cfg.compaction.clone();
     let agent = crate::agent::Agent::new(
         cfg.llm,
         crate::build_static_prefix_for(hub_enabled),
@@ -108,6 +108,7 @@ async fn request() -> Result<()> {
         crate::agent::AgentConfig {
             streaming: true,
             tool_protocol: yq_llm::ToolProtocol::Text,
+            compaction: compaction_cfg,
             ..crate::agent::AgentConfig::default()
         },
         Some(pool.clone()),
@@ -126,23 +127,10 @@ async fn request() -> Result<()> {
             format!("desktop:{session}"),
         ));
     }
-    let rows = sqlx::query_as::<_, (String, String, Option<Value>)>(
-        "SELECT role, COALESCE(content, ''), tool_calls FROM (SELECT id, role, content, tool_calls FROM sessions WHERE session_id=$1 ORDER BY id DESC LIMIT 40) recent ORDER BY id",
-    )
-    .bind(session)
-    .fetch_all(&pool)
-    .await?;
-    let history: Vec<Message> = rows
-        .into_iter()
-        .filter_map(|(role, content, evidence)| match role.as_str() {
-            "user" => Some(Message::user(content)),
-            "assistant" => Some(Message::assistant(history_with_tool_trace(
-                content,
-                evidence.as_ref(),
-            ))),
-            _ => None,
-        })
-        .collect();
+    let prior_max_row_id = yq_db::compaction::latest_session_row_id(&pool, session)
+        .await
+        .unwrap_or(0);
+    let history = crate::agent::load_resumable_session_history(&pool, session, 80).await;
     let persona = crate::load_persona();
     let scope = format!("desktop:{session}");
     let prep = crate::partner_runtime::prepare_partner_turn(
@@ -188,6 +176,10 @@ async fn request() -> Result<()> {
             response.await
         }
     }?;
+    if let Some(ref cp) = reply.compaction_checkpoint {
+        crate::agent::persist_compaction_checkpoint(&pool, session, "desktop", cp, prior_max_row_id)
+            .await;
+    }
     // Store a completed turn together. Retrying a failed request does not duplicate its user message.
     let mut tx = pool.begin().await?;
     for (role, text, evidence) in [

@@ -1924,7 +1924,15 @@ fn build_agent(
     // 前台联网取页：repl / tui 这条线也接真抓取（白名单来自 `[life]`）。
     let fetcher = fetcher_for(&cfg);
     let agent = build_agent_from(
-        cfg.llm, prefix, memories, pool, None, fetcher, None, boundary,
+        cfg.llm,
+        prefix,
+        memories,
+        pool,
+        None,
+        fetcher,
+        None,
+        boundary,
+        cfg.compaction,
     )?;
 
     // P0 持久化检查点：设置 `YQ_CHECKPOINT_DIR` 即启用。
@@ -1961,6 +1969,7 @@ fn build_agent(
 ///
 /// `shared` 是进程级共享资源（LLM 连接池 + 备份队列）；serve 路径传
 /// `Some`，单会话路径传 `None`。
+#[allow(clippy::too_many_arguments)]
 fn build_agent_from(
     llm_config: yq_llm::LlmConfig,
     prefix: Arc<StaticPrefix>,
@@ -1970,12 +1979,16 @@ fn build_agent_from(
     fetcher: Option<yq_core::tools::fetch::FetchFn>,
     shared: Option<crate::shared::SharedResources>,
     boundary: Option<yq_core::tools::WorkspaceBoundary>,
+    compaction: yq_core::compaction::CompactionConfig,
 ) -> Result<Agent> {
     Ok(Agent::new(
         llm_config,
         prefix,
         memories,
-        AgentConfig::default(),
+        AgentConfig {
+            compaction,
+            ..AgentConfig::default()
+        },
         pool,
         delegator,
         fetcher,
@@ -2192,6 +2205,8 @@ struct SessionStore {
     remote_admin_prefix: Arc<StaticPrefix>,
     /// 远程分级授权配置（`[remote_auth]`）。
     remote_auth: crate::config::RemoteAuthConfig,
+    /// 上下文压缩配置（`[compaction]`，按会话透传给 Agent）。
+    compaction: yq_core::compaction::CompactionConfig,
 }
 
 impl SessionStore {
@@ -2237,6 +2252,7 @@ impl SessionStore {
                 ))
             },
             remote_auth: crate::config::RemoteAuthConfig::default(),
+            compaction: yq_core::compaction::CompactionConfig::from_env(),
             trusted_private_session: None,
             shared,
             delegator,
@@ -2283,6 +2299,12 @@ impl SessionStore {
         self
     }
 
+    /// 注入 `[compaction]` 长上下文两阶段压缩配置。
+    fn with_compaction(mut self, cfg: yq_core::compaction::CompactionConfig) -> Self {
+        self.compaction = cfg;
+        self
+    }
+
     /// 取（或按会话键新建）该会话的 Agent 实例（R18 核心）。
     fn agent_for(&mut self, key: &str) -> Result<Arc<Agent>> {
         if let Some(a) = self.agents.get(key).cloned() {
@@ -2320,6 +2342,7 @@ impl SessionStore {
             // 重资源全进程一份，但 Agent 的 journal/todo/usage 仍按会话独立。
             Some((*self.shared).clone()),
             boundary,
+            self.compaction.clone(),
         )?;
         match tier {
             crate::remote_auth::RemoteTier::TrustedOwner => {}
@@ -2859,12 +2882,14 @@ async fn cmd_tui(debug_cache_prefix: bool) -> Result<()> {
     let memories = Memories::new(pool.clone());
     // 抓取回调要在 `cfg.llm` 被部分移动之前构造。
     let fetcher = fetcher_for(&cfg);
+    let compaction_cfg = cfg.compaction.clone();
     let agent = Agent::new(
         cfg.llm,
         prefix.clone(),
         memories.clone(),
         AgentConfig {
             streaming: true,
+            compaction: compaction_cfg,
             ..AgentConfig::default()
         },
         Some(pool.clone()),
@@ -2922,6 +2947,9 @@ async fn cmd_tui(debug_cache_prefix: bool) -> Result<()> {
                     Vec::new()
                 }
             };
+            let prior_max_row_id = yq_db::compaction::latest_session_row_id(&pool, session_id)
+                .await
+                .unwrap_or(0);
             let stop = crate::stop::StopSignal::new();
             let outcome = {
                 let response = agent.respond(
@@ -2951,6 +2979,16 @@ async fn cmd_tui(debug_cache_prefix: bool) -> Result<()> {
             };
             match outcome {
                 Ok(reply) => {
+                    if let Some(ref cp) = reply.compaction_checkpoint {
+                        crate::agent::persist_compaction_checkpoint(
+                            &pool,
+                            session_id,
+                            "tui",
+                            cp,
+                            prior_max_row_id,
+                        )
+                        .await;
+                    }
                     let evidence = serde_json::json!({"tool_trace": reply.tool_trace.clone()});
                     let _ = sqlx::query("INSERT INTO sessions (session_id, role, content, tool_calls) VALUES ($1, 'user', $2, NULL), ($1, 'assistant', $3, $4)")
                         .bind(session_id).bind(&input).bind(&reply.text).bind(evidence).execute(&pool).await;
@@ -3116,29 +3154,17 @@ where
 }
 
 /// `sessions` 表里一条历史行：角色、正文、工具证据（JSON）。
+#[cfg(test)]
 type HistoryRow = (String, String, Option<serde_json::Value>);
 
-/// 回读某个会话的最近 40 条历史。
-///
-/// 查询与桌面桥（`desktop.rs`）逐字一致：先按 id 倒序取最近 40 条，再正序还原
-/// 对话顺序。回读失败只记日志并返回空历史 —— 续不上话不该让 REPL 起不来。
+/// 回读某个会话的可续聊历史：优先加载最新持久化 Epoch 压缩摘要 + 其后全部增量消息，
+/// 彻底取代硬编码 `LIMIT 40` 导致的跨重启摘要断档。
 async fn load_session_history(pool: &sqlx::PgPool, session_id: Uuid) -> Vec<Message> {
-    let rows = sqlx::query_as::<_, HistoryRow>(
-        "SELECT role, COALESCE(content, ''), tool_calls FROM (SELECT id, role, content, tool_calls FROM sessions WHERE session_id=$1 ORDER BY id DESC LIMIT 40) recent ORDER BY id",
-    )
-    .bind(session_id)
-    .fetch_all(pool)
-    .await;
-    match rows {
-        Ok(rows) => messages_from_history_rows(rows),
-        Err(e) => {
-            tracing::warn!("回读会话历史失败（按新会话继续）: {}", e);
-            Vec::new()
-        }
-    }
+    crate::agent::load_resumable_session_history(pool, session_id, 80).await
 }
 
 /// 把历史行映射成消息：只保留 user / assistant（工具结果行由 Agent 自己重建）。
+#[cfg(test)]
 fn messages_from_history_rows(rows: Vec<HistoryRow>) -> Vec<Message> {
     rows.into_iter()
         .filter_map(|(role, content, evidence)| match role.as_str() {
@@ -3358,6 +3384,11 @@ async fn cmd_repl(
             ReplCommand::PassThrough => {}
         }
 
+        // 0) 记录本回合入库前的最大会话行游标（供压缩检查点精确反推覆盖边界）
+        let prior_max_row_id = yq_db::compaction::latest_session_row_id(&pool, session_id)
+            .await
+            .unwrap_or(0);
+
         // 1) 写入用户消息（原始会话归档）
         if let Err(e) =
             sqlx::query("INSERT INTO sessions (session_id, role, content) VALUES ($1, 'user', $2)")
@@ -3445,12 +3476,24 @@ async fn cmd_repl(
             );
         }
 
-        // 4) 写入助手消息
+        // 4) 写入助手消息 + 持久化 Epoch 检查点（如有）
+        if let Some(ref cp) = reply.compaction_checkpoint {
+            crate::agent::persist_compaction_checkpoint(
+                &pool,
+                session_id,
+                "repl",
+                cp,
+                prior_max_row_id,
+            )
+            .await;
+        }
+        let evidence = serde_json::json!({"tool_trace": reply.tool_trace});
         if let Err(e) = sqlx::query(
-            "INSERT INTO sessions (session_id, role, content) VALUES ($1, 'assistant', $2)",
+            "INSERT INTO sessions (session_id, role, content, tool_calls) VALUES ($1, 'assistant', $2, $3)",
         )
         .bind(session_id)
         .bind(&reply.text)
+        .bind(evidence)
         .execute(&pool)
         .await
         {
@@ -3578,7 +3621,9 @@ async fn cmd_serve(
     // 前台联网取页：白名单与正文上限取 `[life]`。
     .with_fetcher(fetcher_for(&app_cfg))
     // 远程聊天本人分级授权（`[remote_auth]`）
-    .with_remote_auth(app_cfg.remote_auth.clone());
+    .with_remote_auth(app_cfg.remote_auth.clone())
+    // 长上下文两阶段自适应压缩配置（`[compaction]`）
+    .with_compaction(app_cfg.compaction.clone());
     let trusted_gateway = mode_str == "forward"
         && (endpoint.starts_with("wss://")
             || endpoint.strip_prefix("ws://").is_some_and(|rest| {
@@ -3943,8 +3988,22 @@ async fn cmd_serve(
                     (agent, signal)
                 };
 
-                // 5a) 取该会话历史（锁内只读，respond 在锁外跑）
-                let history = { store.lock().await.history_of(&key_owned) };
+                // 5a) 取该会话历史（锁内只读；冷启动/重启后内存为空时自动从 DB 恢复 Epoch 摘要 + 增量历史）
+                let prior_max_row_id = yq_db::compaction::latest_session_row_id(&pool, session_id)
+                    .await
+                    .unwrap_or(0);
+                let mut history = { store.lock().await.history_of(&key_owned) };
+                if history.is_empty() && prior_max_row_id > 0 {
+                    let restored =
+                        crate::agent::load_resumable_session_history(&pool, session_id, 80).await;
+                    if !restored.is_empty() {
+                        store
+                            .lock()
+                            .await
+                            .apply_compacted_history(&key_owned, restored.clone());
+                        history = restored;
+                    }
+                }
 
                 // 5b) 伙伴动态上下文（读空气 + 记忆二次精筛 + 默契 + 前后台同一个我 + 记忆回调）
                 let target_id = match msg_owned.kind {
@@ -4043,7 +4102,17 @@ async fn cmd_serve(
                     }
                 };
 
-                // 5d) 归档会话消息
+                // 5d) 持久化压缩检查点（如有）并归档会话消息
+                if let Some(ref cp) = reply.compaction_checkpoint {
+                    crate::agent::persist_compaction_checkpoint(
+                        &pool,
+                        session_id,
+                        channel_label,
+                        cp,
+                        prior_max_row_id,
+                    )
+                    .await;
+                }
                 let _ = sqlx::query(
                     "INSERT INTO sessions (session_id, role, content) VALUES ($1, 'user', $2)",
                 )
@@ -4051,11 +4120,13 @@ async fn cmd_serve(
                 .bind(&merged_text)
                 .execute(&pool)
                 .await;
+                let evidence = serde_json::json!({"tool_trace": reply.tool_trace});
                 let _ = sqlx::query(
-                    "INSERT INTO sessions (session_id, role, content) VALUES ($1, 'assistant', $2)",
+                    "INSERT INTO sessions (session_id, role, content, tool_calls) VALUES ($1, 'assistant', $2, $3)",
                 )
                 .bind(session_id)
                 .bind(&reply.text)
+                .bind(evidence)
                 .execute(&pool)
                 .await;
 
@@ -4201,7 +4272,9 @@ async fn cmd_serve_official(probe: bool) -> Result<()> {
         // 前台联网取页：与 serve 路径同一份只读 Explorer。
         .with_fetcher(fetcher_for(&app_cfg))
         // 远程聊天本人分级授权（`[remote_auth]`）
-        .with_remote_auth(app_cfg.remote_auth.clone());
+        .with_remote_auth(app_cfg.remote_auth.clone())
+        // 长上下文两阶段自适应压缩配置（`[compaction]`）
+        .with_compaction(app_cfg.compaction.clone());
     // P4 采集：与 serve 路径同一开关（scope 前缀区分官方通道）
     if app_cfg.usage_enabled() {
         store = store.with_usage_wire(pool.clone(), "serve-official".to_string());
@@ -4628,12 +4701,25 @@ async fn handle_official_message(
         seq_counter.clone(),
     );
 
-    // 会话 + 历史（读）
-    let (session_id, history) = {
+    // 会话 + 历史（读；冷启动/重启后内存为空时自动从 DB 恢复 Epoch 检查点 + 增量历史）
+    let (session_id, mut history) = {
         let mut sess = sessions.lock().await;
         let s = store.lock().await;
         (sess.get_or_create(&key), s.history_of(&key))
     };
+    let prior_max_row_id = yq_db::compaction::latest_session_row_id(&pool, session_id)
+        .await
+        .unwrap_or(0);
+    if history.is_empty() && prior_max_row_id > 0 {
+        let restored = crate::agent::load_resumable_session_history(&pool, session_id, 80).await;
+        if !restored.is_empty() {
+            store
+                .lock()
+                .await
+                .apply_compacted_history(&key, restored.clone());
+            history = restored;
+        }
+    }
     // 守卫确保随任务存活（即便上面提前 return 也随函数 Drop 解除保护）
     let _ = &active_guard;
 
@@ -4785,6 +4871,17 @@ async fn handle_official_message(
         }
     };
 
+    if let Some(ref cp) = reply.compaction_checkpoint {
+        crate::agent::persist_compaction_checkpoint(
+            &pool,
+            session_id,
+            "qq_official",
+            cp,
+            prior_max_row_id,
+        )
+        .await;
+    }
+
     // 归档（失败时告知——否则用户以为对话被记录了，实际没有）
     if let Err(e) =
         sqlx::query("INSERT INTO sessions (session_id, role, content) VALUES ($1, 'user', $2)")
@@ -4800,12 +4897,15 @@ async fn handle_official_message(
             .await;
     }
 
-    if let Err(e) =
-        sqlx::query("INSERT INTO sessions (session_id, role, content) VALUES ($1, 'assistant', $2)")
-            .bind(session_id)
-            .bind(&reply.text)
-            .execute(&pool)
-            .await
+    let evidence = serde_json::json!({"tool_trace": reply.tool_trace});
+    if let Err(e) = sqlx::query(
+        "INSERT INTO sessions (session_id, role, content, tool_calls) VALUES ($1, 'assistant', $2, $3)",
+    )
+    .bind(session_id)
+    .bind(&reply.text)
+    .bind(evidence)
+    .execute(&pool)
+    .await
     {
         tracing::warn!("助手回复归档失败: {}", e);
     }

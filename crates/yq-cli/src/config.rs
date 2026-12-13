@@ -285,6 +285,9 @@ pub struct AppConfig {
     /// 多模态视觉桥接（`[vision]` 段）
     #[serde(default)]
     pub vision: VisionConfig,
+    /// 长上下文自动压缩配置（`[compaction]` 段，全字段 `#[serde(default)]`）
+    #[serde(default)]
+    pub compaction: yq_core::compaction::CompactionConfig,
 }
 
 impl AppConfig {
@@ -487,6 +490,7 @@ impl AppConfig {
                 self.gateway.auth_token = tok.trim().to_string();
             }
         }
+        self.compaction.apply_env_overrides();
     }
 
     /// 校验配置可用性。
@@ -694,5 +698,44 @@ timeout_secs = 120
         let text = cfg.to_toml_string();
         let parsed: AppConfig = toml::from_str(&text).expect("应能解析回来");
         assert!(!parsed.usage.enabled);
+    }
+
+    #[test]
+    fn compaction_config_defaults_and_roundtrips_through_toml() {
+        let legacy = r#"
+[database]
+url = "postgres://u:p@127.0.0.1:5432/db"
+
+[llm]
+base_url = "http://127.0.0.1:3000/v1"
+api_key = "k"
+model = "deepseek-chat"
+temperature = 0.7
+max_tokens = 16384
+timeout_secs = 120
+"#;
+        let parsed_legacy: AppConfig =
+            toml::from_str(legacy).expect("老配置缺 [compaction] 必须向后兼容");
+        assert!(parsed_legacy.compaction.enabled);
+        assert!(parsed_legacy.compaction.pre_compaction_flush);
+        assert!(parsed_legacy.compaction.spill_masked_outputs);
+
+        let mut cfg = AppConfig::default();
+        cfg.compaction.context_window = Some(131_072);
+        cfg.compaction.trigger_ratio = 0.75;
+        cfg.compaction
+            .model_windows
+            .insert("corp-model".to_string(), 96_000);
+        let toml_text = cfg.to_toml_string();
+        assert!(
+            !toml_text.is_empty(),
+            "AppConfig 含 [compaction] 与 model_windows 必须可正常序列化为 TOML"
+        );
+        let roundtrip: AppConfig = toml::from_str(&toml_text).expect("应能无损反序列化");
+        assert_eq!(roundtrip.compaction.context_window, Some(131_072));
+        assert_eq!(
+            roundtrip.compaction.model_windows.get("corp-model"),
+            Some(&96_000)
+        );
     }
 }

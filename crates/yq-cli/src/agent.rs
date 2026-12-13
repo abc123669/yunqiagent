@@ -117,6 +117,23 @@ impl Default for AgentConfig {
     }
 }
 
+/// 本回合产生的上下文压缩检查点持久化载荷（供五端统一落库到 `compaction_checkpoints`）。
+#[derive(Debug, Clone)]
+pub struct CompactionCheckpointPayload {
+    pub epoch: u32,
+    pub summary_text: String,
+    pub structured_summary: yq_core::compaction::StructuredSummary,
+    pub evicted_count: usize,
+    pub retained_persisted_count: usize,
+    pub previous_cursor_row_id: Option<i64>,
+    pub before_tokens: usize,
+    pub after_tokens: usize,
+    pub masked_count: usize,
+    pub flushed_memories: usize,
+    pub used_llm: bool,
+    pub model_name: String,
+}
+
 /// 一次响应的产出。
 #[derive(Debug, Clone)]
 pub struct AgentReply {
@@ -142,6 +159,8 @@ pub struct AgentReply {
     pub compacted_history: Option<Vec<Message>>,
     /// 压缩说明（如 `Epoch 1 · 压缩 14 条（约 26100 → 7400 tokens，语义压缩）`）。
     pub compaction_note: Option<String>,
+    /// 本回合若产出了新的 Epoch 压缩摘要，携带供持久化至 PostgreSQL 的检查点载荷。
+    pub compaction_checkpoint: Option<CompactionCheckpointPayload>,
 }
 
 impl AgentReply {
@@ -158,6 +177,152 @@ impl AgentReply {
         } else {
             format!("{}\n{}", self.text, self.tool_trace)
         }
+    }
+}
+
+/// 纯函数：将 `compaction_checkpoints` 检查点与增量 `sessions` 行统一重建为合法的对话历史。
+///
+/// 五端（REPL / QQ Official / Kenkin / Desktop / Gateway）共用此函数，确保跨重启语义一致。
+pub fn reconstruct_session_from_checkpoint_rows(
+    checkpoint: Option<&yq_db::compaction::CompactionCheckpointRecord>,
+    rows: Vec<yq_db::compaction::SessionHistoryRow>,
+) -> Vec<Message> {
+    let incremental: Vec<Message> = rows
+        .into_iter()
+        .filter_map(|row| match row.role.as_str() {
+            "user" => Some(Message::user(row.content)),
+            "assistant" => Some(Message::assistant(crate::desktop::history_with_tool_trace(
+                row.content,
+                row.tool_calls.as_ref(),
+            ))),
+            _ => None,
+        })
+        .collect();
+
+    let Some(cp) = checkpoint else {
+        return incremental;
+    };
+    let meta = yq_core::compaction::EpochMetadata {
+        version: 2,
+        epoch: cp.epoch.max(1) as u32,
+        evicted_total: cp.evicted_count.max(0) as usize,
+        last_session_row_id: Some(cp.last_session_row_id),
+        used_llm: cp.used_llm,
+    };
+    yq_core::compaction::reconstruct_history_with_checkpoint(
+        Some(meta),
+        Some(cp.summary_text.as_str()),
+        incremental,
+    )
+}
+
+/// 五端统一会话历史恢复入口：自动加载最新持久化 Epoch 摘要 + 其后增量消息，
+/// 彻底取代硬编码 `LIMIT 40` 导致的跨重启摘要断档。
+///
+/// 失败降级为只打日志并返回空历史，绝不阻断服务或终端启动。
+pub async fn load_resumable_session_history(
+    pool: &sqlx::PgPool,
+    session_id: uuid::Uuid,
+    fallback_limit: i64,
+) -> Vec<Message> {
+    let checkpoint = match yq_db::compaction::load_latest_checkpoint(pool, session_id).await {
+        Ok(cp) => cp,
+        Err(e) => {
+            tracing::warn!(
+                session = %session_id,
+                "读取压缩检查点失败（将回退仅加载原始历史）: {e}"
+            );
+            None
+        }
+    };
+    let after_id = checkpoint
+        .as_ref()
+        .map(|cp| cp.last_session_row_id)
+        .unwrap_or(0);
+    let fetch_limit = if after_id > 0 {
+        fallback_limit.max(200)
+    } else {
+        fallback_limit.max(40)
+    };
+    let rows = match yq_db::compaction::load_session_rows_after(
+        pool,
+        session_id,
+        after_id,
+        fetch_limit,
+    )
+    .await
+    {
+        Ok(rows) => rows,
+        Err(e) => {
+            tracing::warn!(session = %session_id, "回读会话增量历史失败: {e}");
+            Vec::new()
+        }
+    };
+    reconstruct_session_from_checkpoint_rows(checkpoint.as_ref(), rows)
+}
+
+/// 五端统一压缩检查点持久化入口：根据压缩前 `sessions` 最新行 id 与保留尾部条数，
+/// 精确计算覆盖游标 `last_session_row_id` 并幂等落库到 `compaction_checkpoints`。
+///
+/// 失败只 warn，绝不中断主对话链路。
+pub async fn persist_compaction_checkpoint(
+    pool: &sqlx::PgPool,
+    session_id: uuid::Uuid,
+    surface: &str,
+    payload: &CompactionCheckpointPayload,
+    prior_max_row_id: i64,
+) {
+    let resolved_cursor = match yq_db::compaction::resolve_compaction_cursor(
+        pool,
+        session_id,
+        prior_max_row_id,
+        payload.retained_persisted_count,
+    )
+    .await
+    {
+        Ok(cursor) if cursor > 0 => cursor,
+        Ok(_) => payload.previous_cursor_row_id.unwrap_or(0),
+        Err(e) => {
+            tracing::warn!(session = %session_id, "计算压缩检查点游标失败: {e}");
+            payload.previous_cursor_row_id.unwrap_or(0)
+        }
+    };
+
+    let summary_json = serde_json::to_value(&payload.structured_summary)
+        .unwrap_or_else(|_| serde_json::json!({}));
+
+    let record = yq_db::compaction::NewCompactionCheckpoint {
+        session_id,
+        surface: surface.to_string(),
+        epoch: payload.epoch as i32,
+        summary_text: payload.summary_text.clone(),
+        summary_json,
+        last_session_row_id: resolved_cursor,
+        evicted_count: payload.evicted_count as i32,
+        before_tokens: payload.before_tokens as i32,
+        after_tokens: payload.after_tokens as i32,
+        masked_count: payload.masked_count as i32,
+        flushed_memories: payload.flushed_memories as i32,
+        used_llm: payload.used_llm,
+        model_name: payload.model_name.clone(),
+    };
+
+    if let Err(e) = yq_db::compaction::save_checkpoint(pool, &record).await {
+        tracing::warn!(
+            session = %session_id,
+            surface,
+            epoch = payload.epoch,
+            "持久化压缩检查点失败（已忽略，不影响当前对话）: {e}"
+        );
+    } else {
+        tracing::info!(
+            session = %session_id,
+            surface,
+            epoch = payload.epoch,
+            cursor = resolved_cursor,
+            flushed = payload.flushed_memories,
+            "已持久化上下文压缩 Epoch 检查点"
+        );
     }
 }
 
@@ -335,6 +500,8 @@ pub struct Agent {
     /// **可选**是有意为之：`repl` / `tui` 等路径可能没有池，
     /// 此时审计降级为「只打日志」，不影响 Agent 其余行为。
     pool: Option<sqlx::PgPool>,
+    /// 当前会话对应的长期记忆仓储（供压缩前记忆外溢 Pre-Compaction Memory Flush 复用）。
+    memories: yq_memory::Memories,
     /// 原生协议的 tools 数组（工具注册后固定，构建一次缓存于此）。
     ///
     /// Text 模式不使用它；Native / Auto 模式每次请求原样携带。
@@ -527,7 +694,11 @@ impl Agent {
             .map(|pool| yq_master::MasterStore::new(pool.clone()));
 
         let tools = ToolRegistry::with_memory_todo_master_boundary_and_fetcher(
-            memories, master, delegator, boundary, fetcher,
+            memories.clone(),
+            master,
+            delegator,
+            boundary,
+            fetcher,
         );
         // 工具注册后固定，原生协议的 tools 数组构建一次即可
         let native_tools = build_tools_array(&tools.definitions());
@@ -547,6 +718,7 @@ impl Agent {
             journal: Arc::new(std::sync::Mutex::new(crate::stop::OpJournal::new())),
             backup_enabled: true,
             pool,
+            memories,
             native_tools,
             checkpoint: Arc::new(std::sync::Mutex::new(None)),
             usage_recorder: std::sync::Mutex::new(None),
@@ -808,15 +980,69 @@ impl Agent {
         self.usage.lock().map(|u| u.clone()).unwrap_or_default()
     }
 
-    /// 执行一次长上下文压缩：优先尝试低成本语义摘要，任何失败/超时无缝降级为确定性摘要。
+    /// 压缩前持久记忆外溢：从即将被挤出的旧消息中提取高价值持久事实/偏好/架构决策/未竟事项，
+    /// 经防注入过滤与去重后走 `yq_memory::Memories::flush_compaction_facts`（复用冲突消解与审计）。
+    /// 失败只 warn，绝不阻断主对话。
+    async fn flush_memories_before_compaction(&self, evicted: &[Message]) -> usize {
+        if !self.config.compaction.pre_compaction_flush || evicted.is_empty() {
+            return 0;
+        }
+        let candidates = yq_core::compaction::extract_pre_compaction_memories(evicted);
+        if candidates.is_empty() {
+            return 0;
+        }
+        let facts: Vec<yq_memory::DistilledFact> = candidates
+            .into_iter()
+            .map(|c| yq_memory::DistilledFact {
+                kind: c.kind,
+                content: c.content,
+                importance: c.importance,
+            })
+            .collect();
+        match self
+            .memories
+            .flush_compaction_facts(&facts, "pre_compaction_flush")
+            .await
+        {
+            Ok(report) => {
+                if report.created > 0 || report.superseded > 0 {
+                    tracing::info!(
+                        created = report.created,
+                        dedup = report.deduplicated,
+                        superseded = report.superseded,
+                        conflicts = report.pending_conflicts,
+                        "压缩前记忆外溢完成"
+                    );
+                }
+                report.created
+            }
+            Err(e) => {
+                tracing::warn!("压缩前记忆外溢失败（已降级忽略）: {e}");
+                0
+            }
+        }
+    }
+
+    /// 执行一次 Stage 2 滚动压缩：先外溢持久记忆，再尝试低成本语义摘要，任何失败/超时无缝降级为结构化六槽位确定性摘要。
     async fn compact_with_fallback(
         &self,
         plan: yq_core::compaction::CompactionPlan,
         prefix_tokens: usize,
         memories_tokens: usize,
         provider_budget: &mut yq_llm::client::RequestBudget,
-    ) -> yq_core::compaction::CompactedHistory {
+    ) -> (
+        yq_core::compaction::CompactedHistory,
+        CompactionCheckpointPayload,
+    ) {
+        let flushed_memories = self
+            .flush_memories_before_compaction(&plan.evicted_messages)
+            .await;
         let max_chars = self.config.compaction.max_summary_chars;
+        let prev_cursor = plan
+            .previous_epoch_meta
+            .as_ref()
+            .and_then(|m| m.last_session_row_id);
+        let model_name = plan.model_name.clone();
         let (sys_prompt, user_prompt) =
             yq_core::compaction::build_compaction_prompt(&plan, max_chars);
 
@@ -833,7 +1059,7 @@ impl Agent {
                     yq_llm::types::ChatMessage::user(user_prompt),
                 ],
                 temperature: Some(0.2),
-                max_tokens: Some(900),
+                max_tokens: Some(1100),
                 stream: None,
                 stream_options: None,
                 tools: Vec::new(),
@@ -855,12 +1081,12 @@ impl Agent {
                 }
                 Ok(Err(e)) => {
                     tracing::warn!(
-                        "长上下文语义压缩请求失败，无缝降级为确定性压缩: {}",
+                        "长上下文语义压缩请求失败，无缝降级为结构化确定性压缩: {}",
                         yq_redact::redact_secrets(&e.to_string())
                     );
                 }
                 Err(_) => {
-                    tracing::warn!("长上下文语义压缩超时，无缝降级为确定性压缩");
+                    tracing::warn!("长上下文语义压缩超时，无缝降级为结构化确定性压缩");
                 }
             }
         }
@@ -868,14 +1094,29 @@ impl Agent {
         let summary_body = llm_summary.unwrap_or_else(|| {
             yq_core::compaction::deterministic_fallback_compact(&plan, max_chars)
         });
-        yq_core::compaction::apply_compaction_result(
+        let compacted = yq_core::compaction::apply_compaction_result(
             plan,
             summary_body,
             prefix_tokens,
             memories_tokens,
             max_chars,
             used_llm,
-        )
+        );
+        let payload = CompactionCheckpointPayload {
+            epoch: compacted.epoch,
+            summary_text: compacted.summary_text.clone(),
+            structured_summary: compacted.structured_summary.clone(),
+            evicted_count: compacted.evicted_count,
+            retained_persisted_count: compacted.retained_persisted_count,
+            previous_cursor_row_id: prev_cursor,
+            before_tokens: compacted.before_tokens,
+            after_tokens: compacted.after_tokens,
+            masked_count: compacted.masked_count,
+            flushed_memories,
+            used_llm: compacted.used_llm,
+            model_name,
+        };
+        (compacted, payload)
     }
 
     /// 处理一条用户消息，返回最终答复。
@@ -951,33 +1192,62 @@ impl Agent {
             .map(|m| yq_core::compaction::estimate_text_tokens(m))
             .sum();
 
-        // ── 阶段 A：滞回主动长上下文压缩（超触发线一次压至低水位，后续多轮稳定命中 KV-cache）──
+        // ── 阶段 A：两阶段模型窗口自适应压缩（Stage 1 观测遮罩 → Stage 2 记忆外溢 + 语义滚动摘要）──
+        let active_model = self.model();
         let mut compacted_base: Option<Vec<Message>> = None;
         let mut compaction_note: Option<String> = None;
-        if let Some(plan) = yq_core::compaction::plan_compaction(
+        let mut compaction_checkpoint: Option<CompactionCheckpointPayload> = None;
+        match yq_core::compaction::prepare_compaction_pipeline(
             &prior_history,
             prefix_tokens,
             memories_tokens,
+            &active_model,
             &self.config.compaction,
             false,
         ) {
-            let compacted = self
-                .compact_with_fallback(plan, prefix_tokens, memories_tokens, &mut provider_budget)
-                .await;
-            compaction_note = Some(format!(
-                "Epoch {} · 压缩 {} 条（约 {} → {} tokens，{}）",
-                compacted.epoch,
-                compacted.evicted_count,
-                compacted.before_tokens,
-                compacted.after_tokens,
-                if compacted.used_llm {
-                    "语义压缩"
+            yq_core::compaction::CompactionDecision::NoOp { .. } => {}
+            yq_core::compaction::CompactionDecision::MaskedOnly { report, .. } => {
+                let pct = report.masked_entries_reduction_ratio() * 100.0;
+                compaction_note = Some(format!(
+                    "Stage 1 观测遮罩 · 折叠 {} 条旧工具输出（约 {} → {} tokens，工具负载削减 {:.0}%，零模型成本）",
+                    report.masked_count, report.before_tokens, report.after_tokens, pct
+                ));
+                compacted_base = Some(report.messages.clone());
+                prior_history = report.messages;
+            }
+            yq_core::compaction::CompactionDecision::NeedsSemanticCompaction {
+                masking,
+                plan,
+                ..
+            } => {
+                let masked_prefix = masking
+                    .as_ref()
+                    .map(|m| format!("先遮罩 {} 条，再", m.masked_count))
+                    .unwrap_or_default();
+                let (compacted, payload) = self
+                    .compact_with_fallback(plan, prefix_tokens, memories_tokens, &mut provider_budget)
+                    .await;
+                let flush_suffix = if payload.flushed_memories > 0 {
+                    format!("，外溢 {} 条长期记忆", payload.flushed_memories)
                 } else {
-                    "确定性压缩"
-                }
-            ));
-            compacted_base = Some(compacted.messages.clone());
-            prior_history = compacted.messages;
+                    String::new()
+                };
+                compaction_note = Some(format!(
+                    "Epoch {} · {masked_prefix}压缩 {} 条（约 {} → {} tokens，{}{flush_suffix}）",
+                    compacted.epoch,
+                    compacted.evicted_count,
+                    compacted.before_tokens,
+                    compacted.after_tokens,
+                    if compacted.used_llm {
+                        "语义压缩"
+                    } else {
+                        "结构化确定性压缩"
+                    }
+                ));
+                compacted_base = Some(compacted.messages.clone());
+                compaction_checkpoint = Some(payload);
+                prior_history = compacted.messages;
+            }
         }
 
         let mut working_history: Vec<Message> = prior_history;
@@ -1153,6 +1423,7 @@ impl Agent {
                                     mem_tokens_now,
                                     &mut compacted_base,
                                     &mut compaction_note,
+                                    &mut compaction_checkpoint,
                                     &mut provider_budget,
                                 )
                                 .await
@@ -1212,6 +1483,7 @@ impl Agent {
                                     mem_tokens_now,
                                     &mut compacted_base,
                                     &mut compaction_note,
+                                    &mut compaction_checkpoint,
                                     &mut provider_budget,
                                 )
                                 .await
@@ -1767,6 +2039,7 @@ impl Agent {
             tool_trace: assemble_tool_trace(&trace_entries),
             compacted_history: compacted_base,
             compaction_note,
+            compaction_checkpoint,
         })
     }
 
@@ -1780,35 +2053,56 @@ impl Agent {
         memories_tokens: usize,
         compacted_base: &mut Option<Vec<Message>>,
         compaction_note: &mut Option<String>,
+        compaction_checkpoint: &mut Option<CompactionCheckpointPayload>,
         provider_budget: &mut yq_llm::client::RequestBudget,
     ) -> bool {
+        let active_model = self.model();
         // 优先压缩进入本轮前的历史（task_anchor 之前），保证调用方写回历史干净可复现；
         // 若前置历史太短（单轮工具循环撑爆），再压缩整段 working_history 并清空注入记忆兜底。
-        if *task_anchor >= 5
-            && let Some(plan) = yq_core::compaction::plan_compaction(
+        if *task_anchor >= 5 {
+            match yq_core::compaction::prepare_compaction_pipeline(
                 &working_history[..*task_anchor],
                 prefix_tokens,
                 memories_tokens,
+                &active_model,
                 &self.config.compaction,
                 true,
-            )
-        {
-            let compacted = self
-                .compact_with_fallback(plan, prefix_tokens, memories_tokens, provider_budget)
-                .await;
-            let suffix = working_history[*task_anchor..].to_vec();
-            *compaction_note = Some(format!(
-                "Epoch {} · 紧急压缩 {} 条（约 {} → {} tokens）",
-                compacted.epoch,
-                compacted.evicted_count,
-                compacted.before_tokens,
-                compacted.after_tokens
-            ));
-            *compacted_base = Some(compacted.messages.clone());
-            *working_history = compacted.messages;
-            *task_anchor = working_history.len();
-            working_history.extend(suffix);
-            return true;
+            ) {
+                yq_core::compaction::CompactionDecision::NeedsSemanticCompaction {
+                    plan, ..
+                } => {
+                    let (compacted, payload) = self
+                        .compact_with_fallback(plan, prefix_tokens, memories_tokens, provider_budget)
+                        .await;
+                    let suffix = working_history[*task_anchor..].to_vec();
+                    *compaction_note = Some(format!(
+                        "Epoch {} · 紧急压缩 {} 条（约 {} → {} tokens）",
+                        compacted.epoch,
+                        compacted.evicted_count,
+                        compacted.before_tokens,
+                        compacted.after_tokens
+                    ));
+                    *compacted_base = Some(compacted.messages.clone());
+                    *compaction_checkpoint = Some(payload);
+                    *working_history = compacted.messages;
+                    *task_anchor = working_history.len();
+                    working_history.extend(suffix);
+                    return true;
+                }
+                yq_core::compaction::CompactionDecision::MaskedOnly { report, .. } => {
+                    let suffix = working_history[*task_anchor..].to_vec();
+                    *compaction_note = Some(format!(
+                        "Stage 1 紧急观测遮罩 · 折叠 {} 条旧工具输出（约 {} → {} tokens）",
+                        report.masked_count, report.before_tokens, report.after_tokens
+                    ));
+                    *compacted_base = Some(report.messages.clone());
+                    *working_history = report.messages;
+                    *task_anchor = working_history.len();
+                    working_history.extend(suffix);
+                    return true;
+                }
+                yq_core::compaction::CompactionDecision::NoOp { .. } => {}
+            }
         }
 
         let mut changed = false;
@@ -1816,26 +2110,38 @@ impl Agent {
             active_memories.clear();
             changed = true;
         }
-        if let Some(plan) = yq_core::compaction::plan_compaction(
+        match yq_core::compaction::prepare_compaction_pipeline(
             working_history,
             prefix_tokens,
             0,
+            &active_model,
             &self.config.compaction,
             true,
         ) {
-            let compacted = self
-                .compact_with_fallback(plan, prefix_tokens, 0, provider_budget)
-                .await;
-            *compaction_note = Some(format!(
-                "Epoch {} · 工具循环紧急压缩 {} 条（约 {} → {} tokens）",
-                compacted.epoch,
-                compacted.evicted_count,
-                compacted.before_tokens,
-                compacted.after_tokens
-            ));
-            *working_history = compacted.messages;
-            *task_anchor = 0;
-            changed = true;
+            yq_core::compaction::CompactionDecision::NeedsSemanticCompaction { plan, .. } => {
+                let (compacted, _payload) = self
+                    .compact_with_fallback(plan, prefix_tokens, 0, provider_budget)
+                    .await;
+                *compaction_note = Some(format!(
+                    "Epoch {} · 工具循环紧急压缩 {} 条（约 {} → {} tokens）",
+                    compacted.epoch,
+                    compacted.evicted_count,
+                    compacted.before_tokens,
+                    compacted.after_tokens
+                ));
+                *working_history = compacted.messages;
+                *task_anchor = 0;
+                changed = true;
+            }
+            yq_core::compaction::CompactionDecision::MaskedOnly { report, .. } => {
+                *compaction_note = Some(format!(
+                    "Stage 1 工具循环紧急遮罩 · 折叠 {} 条输出（约 {} → {} tokens）",
+                    report.masked_count, report.before_tokens, report.after_tokens
+                ));
+                *working_history = report.messages;
+                changed = true;
+            }
+            yq_core::compaction::CompactionDecision::NoOp { .. } => {}
         }
         changed
     }
@@ -4697,6 +5003,7 @@ mod tests {
             tool_trace: "[TOOL_TRACE] bash(cargo test)\u{2713}".to_string(),
             compacted_history: None,
             compaction_note: None,
+            compaction_checkpoint: None,
         };
         assert_eq!(
             r.history_text(),
@@ -4713,6 +5020,7 @@ mod tests {
             tool_trace: String::new(),
             compacted_history: None,
             compaction_note: None,
+            compaction_checkpoint: None,
         };
         assert_eq!(r2.history_text(), "你好");
     }
@@ -4727,6 +5035,54 @@ mod tests {
             body: "maximum context length exceeded".into(),
         });
         assert!(is_context_length_anyhow(&ctx_err));
+    }
+
+    #[test]
+    fn cross_restart_checkpoint_reconstruction_matches_in_memory_compacted_history() {
+        let session_id = uuid::Uuid::new_v4();
+        let cp = yq_db::compaction::CompactionCheckpointRecord {
+            id: 1,
+            session_id,
+            surface: "repl".into(),
+            epoch: 2,
+            summary_text: "### 核心结论与决策\n- 采用两阶段压缩".into(),
+            summary_json: serde_json::json!({}),
+            last_session_row_id: 132,
+            evicted_count: 32,
+            before_tokens: 28_000,
+            after_tokens: 9_500,
+            masked_count: 6,
+            flushed_memories: 4,
+            used_llm: true,
+            model_name: "deepseek-chat".into(),
+            created_at: chrono::Utc::now(),
+        };
+        let rows = vec![
+            yq_db::compaction::SessionHistoryRow {
+                id: 133,
+                role: "user".into(),
+                content: "检查 gateway 恢复逻辑".into(),
+                tool_calls: None,
+            },
+            yq_db::compaction::SessionHistoryRow {
+                id: 134,
+                role: "assistant".into(),
+                content: "已验证通过".into(),
+                tool_calls: Some(serde_json::json!({"tool_trace": "[TOOL_TRACE] bash(cargo test)✓"})),
+            },
+        ];
+
+        let restored = reconstruct_session_from_checkpoint_rows(Some(&cp), rows);
+        assert_eq!(restored.len(), 4);
+        let (meta, body, header_len) =
+            yq_core::compaction::parse_existing_epoch_meta(&restored).expect("必须恢复结构化 Epoch 头");
+        assert_eq!(header_len, 2);
+        assert_eq!(meta.epoch, 2);
+        assert_eq!(meta.last_session_row_id, Some(132));
+        assert!(meta.used_llm);
+        assert!(body.contains("采用两阶段压缩"));
+        assert_eq!(restored[2].content, "检查 gateway 恢复逻辑");
+        assert!(restored[3].content.contains("[TOOL_TRACE] bash(cargo test)✓"));
     }
 
     // ── 截断场景：部分解析救回完整调用（2026-10-11 线上事故回归测试）──

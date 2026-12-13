@@ -34,7 +34,7 @@ use tokio_tungstenite::tungstenite::{
     http::{Response, StatusCode},
 };
 use uuid::Uuid;
-use yq_core::message::{ImageAttachment, Message};
+use yq_core::message::ImageAttachment;
 use yq_memory::Memories;
 
 use crate::agent::Agent;
@@ -544,23 +544,10 @@ async fn execute_gateway_chat(state: &GatewayState, req: GatewayChatRequest) -> 
     let memories = Memories::new(pool.clone()).for_conversation(&scope);
     let persona = crate::load_persona();
 
-    let history_rows: Vec<(String, String)> = sqlx::query_as(
-        "SELECT role, COALESCE(content, '')
-         FROM (SELECT id, role, content FROM sessions WHERE session_id = $1 ORDER BY id DESC LIMIT 40) t
-         ORDER BY id ASC",
-    )
-    .bind(session_id)
-    .fetch_all(pool)
-    .await
-    .unwrap_or_default();
-    let history: Vec<Message> = history_rows
-        .into_iter()
-        .filter_map(|(r, c)| match r.as_str() {
-            "user" => Some(Message::user(c)),
-            "assistant" => Some(Message::assistant(c)),
-            _ => None,
-        })
-        .collect();
+    let prior_max_row_id = yq_db::compaction::latest_session_row_id(pool, session_id)
+        .await
+        .unwrap_or(0);
+    let history = crate::agent::load_resumable_session_history(pool, session_id, 80).await;
 
     // 拼装多模态图片引用（若调用方通过 `images` 数组传入 URL 或 data URI）
     let mut effective_input = req.text.clone();
@@ -617,17 +604,31 @@ async fn execute_gateway_chat(state: &GatewayState, req: GatewayChatRequest) -> 
         }
     };
 
+    if let Some(ref cp) = reply.compaction_checkpoint {
+        crate::agent::persist_compaction_checkpoint(
+            pool,
+            session_id,
+            "gateway",
+            cp,
+            prior_max_row_id,
+        )
+        .await;
+    }
+
     let _ = sqlx::query("INSERT INTO sessions (session_id, role, content) VALUES ($1, 'user', $2)")
         .bind(session_id)
         .bind(&req.text)
         .execute(pool)
         .await;
-    let _ =
-        sqlx::query("INSERT INTO sessions (session_id, role, content) VALUES ($1, 'assistant', $2)")
-            .bind(session_id)
-            .bind(&reply.text)
-            .execute(pool)
-            .await;
+    let evidence = json!({"tool_trace": reply.tool_trace});
+    let _ = sqlx::query(
+        "INSERT INTO sessions (session_id, role, content, tool_calls) VALUES ($1, 'assistant', $2, $3)",
+    )
+    .bind(session_id)
+    .bind(&reply.text)
+    .bind(evidence)
+    .execute(pool)
+    .await;
 
     // 广播跨端实时会话同步事件
     let sync = GatewayPushEvent {
