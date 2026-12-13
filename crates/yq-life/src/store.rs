@@ -279,28 +279,32 @@ impl LifeStore {
     /// `created_at` 列可空，NULL 行直接排除，避免解码失败把整轮唤醒拖垮。
     pub async fn relationship_turns(&self) -> Result<(Option<DateTime<Utc>>, Vec<DateTime<Utc>>)> {
         // 时间线迁移可独立安装；没有归属列时宁可不推断，不能退回全库计数。
-        let origin = sqlx::query(
-            "SELECT attname FROM pg_attribute WHERE attrelid='sessions'::regclass
-             AND attname='companion_origin' AND NOT attisdropped",
+        let columns: Vec<String> = sqlx::query_scalar(
+            "SELECT attname::text FROM pg_attribute WHERE attrelid='sessions'::regclass
+             AND attname IN ('companion_origin','companion_import') AND NOT attisdropped",
         )
-        .fetch_optional(&self.pool)
+        .fetch_all(&self.pool)
         .await?;
-        if origin.is_none() {
+        if !columns.iter().any(|s| s == "companion_origin") {
             return Ok((None, Vec::new()));
         }
-        let first: Option<DateTime<Utc>> = sqlx::query_scalar(
-            "SELECT created_at FROM sessions \
-             WHERE role = 'user' AND companion_origin IS NOT NULL AND created_at IS NOT NULL \
-             ORDER BY created_at ASC, id ASC LIMIT 1",
-        )
-        .fetch_optional(&self.pool)
-        .await?;
+        // 一次迁移能导入同一轮的多个事实片段。不能把它们算成多次互动，
+        // 更不能凭一份旧档案把新设备上的主动分享直接拉到熟人档。
+        let live = if columns.iter().any(|s| s == "companion_import") {
+            "AND companion_import IS NULL"
+        } else {
+            ""
+        };
+        let base = format!("SELECT created_at FROM sessions
+             WHERE role = 'user' AND companion_origin IS NOT NULL AND created_at IS NOT NULL {live}");
+        let first: Option<DateTime<Utc>> =
+            sqlx::query_scalar(&format!("{base} ORDER BY created_at ASC, id ASC LIMIT 1"))
+                .fetch_optional(&self.pool)
+                .await?;
 
-        let recent: Vec<DateTime<Utc>> = sqlx::query_scalar(
-            "SELECT created_at FROM sessions \
-             WHERE role = 'user' AND companion_origin IS NOT NULL AND created_at IS NOT NULL \
-             ORDER BY created_at DESC, id DESC LIMIT $1",
-        )
+        let recent: Vec<DateTime<Utc>> = sqlx::query_scalar(&format!(
+            "{base} ORDER BY created_at DESC, id DESC LIMIT $1"
+        ))
         .bind(crate::relationship::TURN_WINDOW as i64)
         .fetch_all(&self.pool)
         .await?;

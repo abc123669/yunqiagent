@@ -630,3 +630,90 @@ async fn group_traffic_cannot_turn_a_new_owner_into_an_old_friend() {
     assert_eq!(turns.len(), 2);
     assert!(since.unwrap() > Utc::now() - Duration::minutes(1));
 }
+
+#[tokio::test]
+#[ignore = "requires YQ_TEST_DATABASE_URL pointing at a fresh disposable PostgreSQL database"]
+async fn upgrade_028_preserves_claims_and_does_not_count_imports() {
+    let pool = yq_db::connect(&std::env::var("YQ_TEST_DATABASE_URL").unwrap())
+        .await
+        .unwrap();
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT to_regclass('sessions') IS NULL
+        AND to_regclass('_sqlx_migrations') IS NULL"
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap(),
+        "migration test requires a new database"
+    );
+    let store = LifeStore::new(pool.clone());
+    for end in [28, 29] {
+        // Use the real embedded SQL files/checksums, not test doubles for the schema.
+        let count = yq_db::MIGRATOR
+            .iter()
+            .take_while(|m| m.version <= end)
+            .count();
+        assert_eq!(yq_db::MIGRATOR.migrations[count - 1].version, end);
+        sqlx::migrate::Migrator {
+            migrations: std::borrow::Cow::Borrowed(&yq_db::MIGRATOR.migrations[..count]),
+            ..sqlx::migrate::Migrator::DEFAULT
+        }
+        .run(&pool)
+        .await
+        .unwrap();
+        if end == 28 {
+            sqlx::query(
+                "INSERT INTO sessions(session_id,role,content,created_at)
+                VALUES(gen_random_uuid(),'user','未标明入口的历史',now()-interval '15 years')",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO life_reminders(channel,content,due_at,status,claimed_at)
+                VALUES('qq','待确认投递',now(),'delivering',now()),
+                      ('both','旧版完成',now(),'delivered',NULL)",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            assert!(store.relationship_turns().await.unwrap().1.is_empty());
+        } else {
+            sqlx::query(
+                "INSERT INTO sessions(session_id,role,content,companion_origin)
+                VALUES(gen_random_uuid(),'user','本地新对话','desktop')",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            assert_eq!(store.relationship_turns().await.unwrap().1.len(), 1);
+        }
+    }
+    yq_db::run_migrations(&pool).await.unwrap();
+    yq_db::run_migrations(&pool).await.unwrap();
+    sqlx::query(
+        "WITH imported AS (
+        INSERT INTO companion_imports(id,digest,format,recorded_at)
+        VALUES(gen_random_uuid(),repeat('0',64),'synthetic',now()) RETURNING id)
+        INSERT INTO sessions(session_id,role,content,companion_origin,companion_import,created_at)
+        SELECT gen_random_uuid(),'user','转移的片段','repl',imported.id,now()-interval '20 years'
+        FROM imported,generate_series(1,200)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (first, turns) = store.relationship_turns().await.unwrap();
+    assert_eq!(turns.len(), 1);
+    assert_eq!(first, turns.first().copied());
+    assert!(first.unwrap() > Utc::now() - Duration::minutes(2));
+    let receipts: Vec<String> = sqlx::query_scalar(
+        "SELECT status FROM life_reminders
+        WHERE ((status='delivering' AND claimed_at IS NOT NULL) OR status='delivered')
+        AND local_state IS NULL AND qq_state IS NULL ORDER BY status",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(receipts, ["delivered", "delivering"]);
+}

@@ -88,7 +88,7 @@ def main():
         with cluster(root, "A", recorder, args.before) as first:
             first.command("migrate")
             report["before_schema"] = version(first)
-            assert version(first) == 27
+            assert version(first) in (27, 28)
             report["postgres"] = first.sql("SHOW server_version;")
             report["vector"] = first.sql("SELECT extversion FROM pg_extension WHERE extname='vector';")
             source = first.sql("SELECT system_identifier FROM pg_control_system();")
