@@ -26,6 +26,7 @@ mod desktop;
 mod desktop_notify;
 mod gate;
 mod life_cli;
+mod nexus;
 mod notices;
 mod notify;
 mod persona_cli;
@@ -74,6 +75,8 @@ struct Cli {
 enum Command {
     /// Windows 桌面客户端使用的 SSH / NDJSON 桥接（日志输出到 stderr）。
     DesktopStdio,
+    /// Yunqi Nexus 专用单帧桥接：只读手帐或无工具聊天，不加载桌面配置。
+    NexusStdio,
     /// 运行数据库迁移
     Migrate,
 
@@ -481,12 +484,19 @@ async fn main() -> Result<()> {
         .with_writer(std::io::stderr)
         .init();
 
-    // 尝试加载 .env（缺失不报错；主要用于 CI / 临时调试）
-    let _ = dotenvy::dotenv();
-
+    // Keep dotenv before clap for normal commands (e.g. YQ_MASTER_BIND),
+    // but never discover working-directory credentials for Nexus.
+    let restricted = std::env::args_os()
+        .skip(1)
+        .find(|arg| !arg.to_string_lossy().starts_with('-'))
+        .is_some_and(|cmd| cmd == "nexus-stdio");
+    if !restricted {
+        let _ = dotenvy::dotenv();
+    }
     let cli = Cli::parse();
 
     match cli.command {
+        Command::NexusStdio => nexus::run().await,
         Command::DesktopStdio => desktop::run().await,
         Command::Migrate => cmd_migrate().await,
         Command::Master { bind, local_only } => cmd_master(bind, local_only).await,

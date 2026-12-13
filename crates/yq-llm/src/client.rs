@@ -1121,11 +1121,31 @@ impl LlmClient {
     /// history, tool definitions, redirects, transport retries, route fallback,
     /// shared mutable model or raw provider diagnostics can cross this API.
     pub async fn draft_once(
-        mut config: LlmConfig,
+        config: LlmConfig,
         instructions: &'static str,
         data: String,
     ) -> Result<(String, Option<crate::types::Usage>), LlmError> {
+        if data.len() > 8192 || config.api_key.trim().is_empty() {
+            return Err(LlmError::Config("草稿输入超限或缺少配置".into()));
+        }
+        Self::conversation_once(config, instructions, Vec::new(), data).await
+    }
+
+    /// Text-only owner chat. A caller cannot introduce a system role via
+    /// history, dispatch tools, select a fallback, retry or follow redirects.
+    pub async fn conversation_once(
+        mut config: LlmConfig,
+        instructions: &'static str,
+        prior: Vec<(String, String)>,
+        data: String,
+    ) -> Result<(String, Option<crate::types::Usage>), LlmError> {
         config.fallback.clear();
+        let anonymous = config.api_key.is_empty();
+        if anonymous {
+            // Validation also applies to anonymous loopback model servers;
+            // the placeholder is never transmitted in an HTTP header.
+            config.api_key = "anonymous".into();
+        }
         config.validate()?;
         let url = reqwest::Url::parse(&config.base_url)
             .map_err(|_| LlmError::Config("无效的草稿模型地址".into()))?;
@@ -1137,15 +1157,21 @@ impl LlmClient {
         if url.scheme() != "https" && !loopback {
             return Err(LlmError::Config("草稿仅可使用 HTTPS 或回环地址".into()));
         }
-        if data.len() > 8192 || instructions.len() > 4096 {
-            return Err(LlmError::Config("草稿输入超限".into()));
+        if prior.len() > 4
+            || data.len() + prior.iter().map(|(a, b)| a.len() + b.len()).sum::<usize>() > 65536
+            || instructions.len() > 4096
+        {
+            return Err(LlmError::Config("单次文本输入超限".into()));
         }
+        let mut messages = vec![crate::types::ChatMessage::system(instructions)];
+        for (user, assistant) in prior {
+            messages.push(crate::types::ChatMessage::user(user));
+            messages.push(crate::types::ChatMessage::assistant(assistant));
+        }
+        messages.push(crate::types::ChatMessage::user(data));
         let body = ChatRequest {
             model: config.model.clone(),
-            messages: vec![
-                crate::types::ChatMessage::system(instructions),
-                crate::types::ChatMessage::user(data),
-            ],
+            messages,
             temperature: Some(0.4),
             max_tokens: Some(config.max_tokens.min(1800)),
             stream: Some(false),
@@ -1156,10 +1182,11 @@ impl LlmClient {
         let client = http_transport(&config, true)?;
         let deadline = config.timeout().min(Duration::from_secs(75));
         timeout(deadline, async {
-            let res = client
-                .post(config.completions_endpoint())
-                .bearer_auth(&config.api_key)
-                .json(&body)
+            let mut sender = client.post(config.completions_endpoint()).json(&body);
+            if !anonymous {
+                sender = sender.bearer_auth(&config.api_key);
+            }
+            let res = sender
                 .send()
                 .await
                 .map_err(|_| LlmError::Parse("草稿请求未成功".into()))?;
