@@ -2072,6 +2072,7 @@ mod tests {
             "local",
             "真库到点投递",
             now - chrono::Duration::minutes(1),
+            None,
         )
         .await
         .expect("insert reminder");
@@ -2129,6 +2130,7 @@ mod tests {
                 "both",
                 label,
                 now - chrono::Duration::minutes(1),
+                None,
             )
             .await
             .expect("insert reminder");
@@ -2197,6 +2199,7 @@ mod tests {
             "qq",
             "在哪儿设的就回哪儿",
             now - chrono::Duration::minutes(1),
+            None,
         )
         .await
         .expect("insert reminder");
@@ -2251,6 +2254,7 @@ mod tests {
             "local",
             "崩溃后要能重来",
             now - chrono::Duration::minutes(1),
+            None,
         )
         .await
         .expect("insert reminder");
@@ -2277,6 +2281,76 @@ mod tests {
             .await
             .expect("read status");
         assert_eq!(status, "delivered");
+
+        let _ = std::fs::remove_dir_all(&dir);
+        pool.close().await;
+    }
+
+    /// 重复提醒：响完之后**同一行**推向下一次并退回 `pending`，
+    /// 不重设、不重复投递，也不会因为停机错过几天就连发补课。
+    ///
+    /// 真实现场：用户说「每天早上九点提醒我吃药」，而提醒只能响一次 ——
+    /// 第二天得自己再设一遍。重复规则落在 `repeat_rule` 列（迁移 029）。
+    #[tokio::test]
+    #[ignore = "requires YQ_TEST_DATABASE_URL pointing at a disposable PostgreSQL database"]
+    async fn repeating_reminder_rearms_after_delivery_against_real_db() {
+        let _db_test_guard = serialize_real_db_test().await;
+        let url = std::env::var("YQ_TEST_DATABASE_URL").expect("set YQ_TEST_DATABASE_URL");
+        let pool = yq_db::connect(&url).await.expect("connect");
+        yq_db::run_migrations(&pool).await.expect("migrations");
+
+        let now = chrono::Utc::now();
+        let reminder = reminders::create_reminder(
+            &pool,
+            None,
+            "local",
+            "每天九点吃药",
+            now - chrono::Duration::minutes(1),
+            Some("daily"),
+        )
+        .await
+        .expect("insert reminder");
+        assert_eq!(reminder.repeat_rule.as_deref(), Some("daily"));
+
+        let dir = std::env::temp_dir().join(format!("yq-remind-repeat-{}", Uuid::new_v4()));
+        let delivered = reminders::flush_due_reminders(&pool, None, &dir, now)
+            .await
+            .expect("first flush");
+        assert_eq!(delivered, 1, "到点的重复提醒应当投递一次");
+
+        // 投完不是 delivered，而是推向下一次的 pending。
+        let (status, next_due, repeat_rule): (
+            String,
+            chrono::DateTime<chrono::Utc>,
+            Option<String>,
+        ) = sqlx::query_as("SELECT status, due_at, repeat_rule FROM life_reminders WHERE id = $1")
+            .bind(reminder.id)
+            .fetch_one(&pool)
+            .await
+            .expect("read rearmed reminder");
+        assert_eq!(status, "pending", "重复提醒投完要回到 pending 等下轮");
+        assert_eq!(repeat_rule.as_deref(), Some("daily"));
+        assert!(next_due > now, "下一次必须晚于现在（实际 {next_due}）");
+        let gap = next_due - reminder.due_at;
+        assert!(
+            gap >= chrono::Duration::hours(23) && gap <= chrono::Duration::hours(25),
+            "每天重复的间隔应在 24 小时上下（实际 {gap}）"
+        );
+
+        // 同一个「现在」再 flush 一次：还没到点，不能重发。
+        let again = reminders::flush_due_reminders(&pool, None, &dir, now)
+            .await
+            .expect("second flush");
+        assert_eq!(again, 0, "推向下一次的提醒不该在同一个 now 重发");
+
+        // 收件箱里只有一行。
+        let lines: usize = std::fs::read_dir(&dir)
+            .expect("notices dir")
+            .filter_map(Result::ok)
+            .map(|entry| std::fs::read_to_string(entry.path()).unwrap_or_default())
+            .map(|text| text.lines().count())
+            .sum();
+        assert_eq!(lines, 1, "重复提醒只该落一行通知");
 
         let _ = std::fs::remove_dir_all(&dir);
         pool.close().await;

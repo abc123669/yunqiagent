@@ -8,7 +8,9 @@
 
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use chrono::{
+    DateTime, Datelike, Duration as ChronoDuration, FixedOffset, Offset, TimeZone, Utc, Weekday,
+};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -34,6 +36,11 @@ pub struct Reminder {
     pub status: String,
     pub delivered_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
+    /// 重复规则：`None` = 一次性（与 026 逐字一致），`daily` / `weekdays` = 响完再推下一次。
+    ///
+    /// 存的是**规则**不是「第几次」：下一次时刻由投递方从 `due_at` 按本地日历推，
+    /// 长期停机后不会连发补课（见 [`next_due_after`]）。
+    pub repeat_rule: Option<String>,
 }
 
 /// 解析提醒时间：支持 RFC3339（如 `2026-12-13T09:00:00+08:00`）以及相对偏移
@@ -98,11 +105,85 @@ pub fn normalize_channel(raw: &str) -> Result<&'static str, String> {
     }
 }
 
+/// 校验并规范化重复规则。
+///
+/// 接受英文语义名（`daily` / `weekdays`）与几常见的中文说法（`每天` / `每个工作日`），
+/// 空串、`none`、`once` 都表示「只响一次」—— 与迁移 026 的 `NULL` 同义，
+/// 老数据不需要回填。
+pub fn normalize_repeat(raw: &str) -> Result<Option<&'static str>, String> {
+    let lowered = raw.trim().to_ascii_lowercase();
+    match lowered.as_str() {
+        "" | "none" | "once" | "一次" | "不重复" => Ok(None),
+        "daily" | "day" | "每天" | "每日" => Ok(Some("daily")),
+        "weekdays" | "weekday" | "工作日" | "每个工作日" => Ok(Some("weekdays")),
+        other => Err(format!(
+            "不支持的重复规则 `{other}`（可选：daily / weekdays，留空即只响一次）"
+        )),
+    }
+}
+
+/// 推下一次触发时刻：**保持同一个钟点**，按本地日历往后翻一天。
+///
+/// 为什么不是 `due_at + 24h`：跨夏令时那一晚加 24 小时会偏一小时
+/// （23:30 的提醒变成 00:30）。这里取「本地墙钟时间 + 1 天」，
+/// 用户说的「每天九点」就是本地九点。
+///
+/// `offset` 是这条提醒所在时区的固定偏移：生产用 [`Offset::fix`] 取
+/// `chrono::Local` 的当前偏移，测试传固定值保证结果确定。
+/// **已知残留**：真的跨过夏令时切换时，固定偏移不会跟着变，那一次钟点会偏一小时，
+/// 直到下一次投递重新取偏移 —— 记在 `docs/capability-gaps.md` 里，不假装解决。
+pub fn next_occurrence_after(
+    scheduled: DateTime<Utc>,
+    rule: &str,
+    offset: FixedOffset,
+) -> Option<DateTime<Utc>> {
+    let local = scheduled.with_timezone(&offset).naive_local();
+    let mut candidate = local;
+    // 最多翻 8 天：weekdays 最坏也只是跳过周末，正常两天内必命中。
+    for _ in 0..8 {
+        candidate += ChronoDuration::days(1);
+        if rule == "weekdays" && matches!(candidate.weekday(), Weekday::Sat | Weekday::Sun) {
+            continue;
+        }
+        return offset
+            .from_local_datetime(&candidate)
+            .single()
+            .map(|dt| dt.with_timezone(&Utc));
+    }
+    None
+}
+
+/// 算「下一次该响」：从 `scheduled` 起按规则往后翻，直到晚于 `now`。
+///
+/// 长期停机（关机一周再开）后不连发补课：错过的日子直接跳过，只留最近的一次
+/// 未来时刻。上限 366 次是为了规则写错时不死循环。
+pub fn next_due_after(
+    scheduled: DateTime<Utc>,
+    rule: &str,
+    now: DateTime<Utc>,
+    offset: FixedOffset,
+) -> Option<DateTime<Utc>> {
+    let mut candidate = scheduled;
+    for _ in 0..366 {
+        candidate = next_occurrence_after(candidate, rule, offset)?;
+        if candidate > now {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 /// 格式化单条提醒展示文本。
 pub fn format_reminder_notice(reminder: &Reminder) -> String {
+    let repeat = match reminder.repeat_rule.as_deref() {
+        Some("daily") => "，每天",
+        Some("weekdays") => "，每个工作日",
+        _ => "",
+    };
     format!(
-        "[提醒] {}（计划 {}）",
+        "[提醒] {}{}（计划 {}）",
         reminder.content.trim(),
+        repeat,
         reminder.due_at.format("%Y-%m-%d %H:%M UTC")
     )
 }
@@ -149,18 +230,21 @@ pub async fn create_reminder(
     channel: &str,
     content: &str,
     due_at: DateTime<Utc>,
+    repeat_rule: Option<&str>,
 ) -> Result<Reminder, sqlx::Error> {
     let id = Uuid::new_v4();
     sqlx::query_as::<_, Reminder>(
-        "INSERT INTO life_reminders (id, session_key, channel, content, due_at)
-         VALUES ($1, $2, $3, $4, $5)
-         RETURNING id, session_key, channel, content, due_at, status, delivered_at, created_at",
+        "INSERT INTO life_reminders (id, session_key, channel, content, due_at, repeat_rule)
+         VALUES ($1, $2, $3, $4, $5, $6)
+         RETURNING id, session_key, channel, content, due_at, status, delivered_at, created_at,
+                   repeat_rule",
     )
     .bind(id)
     .bind(session_key)
     .bind(channel)
     .bind(content.trim())
     .bind(due_at)
+    .bind(repeat_rule)
     .fetch_one(pool)
     .await
 }
@@ -174,7 +258,8 @@ pub async fn list_reminders(
     let limit = limit.clamp(1, 100);
     if include_all {
         sqlx::query_as::<_, Reminder>(
-            "SELECT id, session_key, channel, content, due_at, status, delivered_at, created_at
+            "SELECT id, session_key, channel, content, due_at, status, delivered_at, created_at,
+                   repeat_rule
              FROM life_reminders
              ORDER BY due_at ASC
              LIMIT $1",
@@ -184,7 +269,8 @@ pub async fn list_reminders(
         .await
     } else {
         sqlx::query_as::<_, Reminder>(
-            "SELECT id, session_key, channel, content, due_at, status, delivered_at, created_at
+            "SELECT id, session_key, channel, content, due_at, status, delivered_at, created_at,
+                   repeat_rule
              FROM life_reminders
              WHERE status = 'pending'
              ORDER BY due_at ASC
@@ -277,6 +363,9 @@ pub async fn flush_due_reminders(
     notices_dir: &Path,
     now: DateTime<Utc>,
 ) -> Result<usize, sqlx::Error> {
+    // 重复提醒的「下一次」按本地墙钟推（每天就是本地每天，不随夏令时漂一小时）。
+    let local_offset = chrono::Local::now().offset().fix();
+
     // 先收拾残局：上一轮（可能是别的进程）抢了却没投完的行放回队列。
     // 这一步失败不阻塞投递 —— 它只是「让卡住的重试」，不是投递的前提。
     if let Err(error) =
@@ -286,7 +375,8 @@ pub async fn flush_due_reminders(
     }
 
     let due = sqlx::query_as::<_, Reminder>(
-        "SELECT id, session_key, channel, content, due_at, status, delivered_at, created_at
+        "SELECT id, session_key, channel, content, due_at, status, delivered_at, created_at,
+                   repeat_rule
          FROM life_reminders
          WHERE status = 'pending' AND due_at <= $1
          ORDER BY due_at ASC
@@ -334,15 +424,41 @@ pub async fn flush_due_reminders(
         }
 
         if ok {
-            let updated = sqlx::query(
-                "UPDATE life_reminders
-                 SET status = 'delivered', delivered_at = now(), claimed_at = NULL
-                 WHERE id = $1 AND status = 'delivering'",
-            )
-            .bind(reminder.id)
-            .execute(pool)
-            .await?
-            .rows_affected();
+            // 重复提醒：投完把**同一行**推向「下一次」并退回 `pending`，
+            // 下一轮 flush 到点再响。条件 UPDATE 仍以 `delivering` 为栅栏，
+            // 并发下只有一个入口能把它往前推一步，不会重复投、也不会把下一次顶掉。
+            //
+            // 推算基准是「现在」而不是 `due_at + 24h`：停机一周再开机时，
+            // 错过的那些天直接跳过，只从最近的一次未来时刻接着响（不连发补课）。
+            let rearmed = reminder
+                .repeat_rule
+                .as_deref()
+                .and_then(|rule| next_due_after(reminder.due_at, rule, now, local_offset));
+            let updated = match rearmed {
+                Some(next_due) => {
+                    sqlx::query(
+                        "UPDATE life_reminders
+                         SET status = 'pending', due_at = $2, delivered_at = now(), claimed_at = NULL
+                         WHERE id = $1 AND status = 'delivering'",
+                    )
+                    .bind(reminder.id)
+                    .bind(next_due)
+                    .execute(pool)
+                    .await?
+                    .rows_affected()
+                }
+                None => {
+                    sqlx::query(
+                        "UPDATE life_reminders
+                         SET status = 'delivered', delivered_at = now(), claimed_at = NULL
+                         WHERE id = $1 AND status = 'delivering'",
+                    )
+                    .bind(reminder.id)
+                    .execute(pool)
+                    .await?
+                    .rows_affected()
+                }
+            };
             if updated == 1 {
                 delivered += 1;
             }
@@ -390,6 +506,62 @@ mod tests {
     }
 
     #[test]
+    fn normalize_repeat_accepts_semantics_and_rejects_the_rest() {
+        assert_eq!(normalize_repeat("").unwrap(), None);
+        assert_eq!(normalize_repeat("  none ").unwrap(), None);
+        assert_eq!(normalize_repeat("once").unwrap(), None);
+        assert_eq!(normalize_repeat("Daily").unwrap(), Some("daily"));
+        assert_eq!(normalize_repeat("每天").unwrap(), Some("daily"));
+        assert_eq!(normalize_repeat("WEEKDAYS").unwrap(), Some("weekdays"));
+        assert_eq!(normalize_repeat("每个工作日").unwrap(), Some("weekdays"));
+        assert!(normalize_repeat("hourly").is_err());
+        assert!(normalize_repeat("每两小时").is_err());
+    }
+
+    #[test]
+    fn next_occurrence_keeps_the_local_wall_clock() {
+        let tz = FixedOffset::east_opt(8 * 3600).unwrap();
+        // 2026-12-14 09:00 +08:00 → 明天还是本地 09:00（不是「+24 小时」的另一种写法）
+        let scheduled = DateTime::parse_from_rfc3339("2026-12-14T01:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let next = next_occurrence_after(scheduled, "daily", tz).expect("daily 应有下一次");
+        assert_eq!(
+            next.with_timezone(&tz).format("%Y-%m-%d %H:%M").to_string(),
+            "2026-12-15 09:00"
+        );
+
+        // weekdays：周五之后是周一（跳过周六周日），钟点不变。
+        let friday = DateTime::parse_from_rfc3339("2026-12-18T01:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let next = next_occurrence_after(friday, "weekdays", tz).expect("weekdays 应有下一次");
+        assert_eq!(
+            next.with_timezone(&tz).format("%Y-%m-%d %H:%M").to_string(),
+            "2026-12-21 09:00"
+        );
+    }
+
+    #[test]
+    fn next_due_skips_days_missed_while_asleep() {
+        let tz = FixedOffset::east_opt(8 * 3600).unwrap();
+        // 12-01 设的每天九点，12-14 早上 08:00 开机：不该连发 13 条补课，
+        // 只推最近的一次未来时刻（当天 09:00）。
+        let scheduled = DateTime::parse_from_rfc3339("2026-12-01T01:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let now = DateTime::parse_from_rfc3339("2026-12-14T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let next = next_due_after(scheduled, "daily", now, tz).expect("应有下一次");
+        assert!(next > now, "下一次必须晚于现在");
+        assert_eq!(
+            next.with_timezone(&tz).format("%Y-%m-%d %H:%M").to_string(),
+            "2026-12-14 09:00"
+        );
+    }
+
+    #[test]
     fn write_local_notice_appends_formatted_line() {
         let dir = std::env::temp_dir().join(format!("yq-remind-test-{}", Uuid::new_v4()));
         let reminder = Reminder {
@@ -401,6 +573,7 @@ mod tests {
             status: "pending".into(),
             delivered_at: None,
             created_at: Utc::now(),
+            repeat_rule: None,
         };
         let path = write_local_notice(&dir, &reminder).expect("应能写入本地提醒文件");
         let text = std::fs::read_to_string(&path).unwrap();

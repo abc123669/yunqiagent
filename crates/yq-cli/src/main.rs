@@ -1984,6 +1984,7 @@ pub(crate) fn remind_fn_for(pool: sqlx::PgPool) -> yq_core::tools::remind::Remin
                     content,
                     when,
                     channel,
+                    repeat,
                     session_key,
                 } => {
                     let now = chrono::Utc::now();
@@ -1996,6 +1997,11 @@ pub(crate) fn remind_fn_for(pool: sqlx::PgPool) -> yq_core::tools::remind::Remin
                         ));
                     }
                     let channel = yq_life::reminders::normalize_channel(&channel)?;
+                    let repeat_rule = repeat
+                        .as_deref()
+                        .map(yq_life::reminders::normalize_repeat)
+                        .transpose()?
+                        .flatten();
                     // 会话键随提醒落库：到点回推「设它的那个会话」，而不是
                     // 跟着最近活跃的会话走。终端入口这里通常是 None（落本地收件箱）。
                     let reminder = yq_life::reminders::create_reminder(
@@ -2004,6 +2010,7 @@ pub(crate) fn remind_fn_for(pool: sqlx::PgPool) -> yq_core::tools::remind::Remin
                         channel,
                         &content,
                         due_at,
+                        repeat_rule,
                     )
                     .await
                     .map_err(|error| yq_redact::redact_secrets(&format!("写库失败: {error}")))?;
@@ -2012,8 +2019,14 @@ pub(crate) fn remind_fn_for(pool: sqlx::PgPool) -> yq_core::tools::remind::Remin
                         "qq" => "到点走远程通道推送，推不出去会降级落本地收件箱",
                         _ => "到点本地收件箱与远程通道各投一份",
                     };
+                    let repeat_note = match repeat_rule {
+                        None => String::new(),
+                        Some("daily") => "，每天重复".to_string(),
+                        Some("weekdays") => "，每个工作日重复".to_string(),
+                        Some(other) => format!("，重复规则 {other}"),
+                    };
                     Ok(format!(
-                        "⏰ 已记下（id {}）：{}（本机时区）提醒「{}」，渠道 {channel} —— {deliver}",
+                        "⏰ 已记下（id {}）：{}（本机时区）提醒「{}」，渠道 {channel}{repeat_note} —— {deliver}",
                         reminder.id,
                         reminder
                             .due_at
@@ -2040,12 +2053,19 @@ pub(crate) fn remind_fn_for(pool: sqlx::PgPool) -> yq_core::tools::remind::Remin
                         if all { "全部" } else { "未到点" }
                     );
                     for r in rows {
+                        // 重复规则跟状态一起列出来：用户一眼能看出哪条是每天响的。
+                        let repeat = match r.repeat_rule.as_deref() {
+                            Some("daily") => " · 每天",
+                            Some("weekdays") => " · 每个工作日",
+                            _ => "",
+                        };
                         out.push_str(&format!(
-                            "\n- {} · {} · {} · id {}",
+                            "\n- {} · {}{} · {} · id {}",
                             r.due_at
                                 .with_timezone(&chrono::Local)
                                 .format("%Y-%m-%d %H:%M"),
                             r.status,
+                            repeat,
                             r.content,
                             r.id
                         ));
