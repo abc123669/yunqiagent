@@ -30,7 +30,18 @@ pub enum TuiCommand {
 }
 
 #[derive(Debug, Clone)]
+pub struct Desk {
+    pub days: i64,
+    pub journeys: usize,
+    pub reviews: usize,
+    pub drafts: usize,
+    pub partner: Option<String>,
+    pub pages: [String; 3],
+}
+
+#[derive(Debug, Clone)]
 pub enum TuiEvent {
+    Desk(Option<Desk>),
     Delta(String),
     Progress(String),
     Done {
@@ -93,9 +104,9 @@ async fn run_loop(
                 Event::Key(key) if key.kind != KeyEventKind::Release => {
                     handle_key(&mut app, key, &commands).await
                 }
-                Event::Paste(text) => {
-                    app.input.push_str(&text);
-                    app.cursor = app.input.len();
+                Event::Paste(text) if !app.reading && !app.streaming => {
+                    app.input.insert_str(app.cursor, &text);
+                    app.cursor += text.len();
                 }
                 _ => {}
             }
@@ -128,6 +139,29 @@ async fn handle_key(
         }
         return;
     }
+    if key.code == KeyCode::F(2) {
+        app.reading = !app.reading;
+        app.page_scroll = 0;
+        return;
+    }
+    if app.reading {
+        match key.code {
+            KeyCode::Esc => app.reading = false,
+            KeyCode::Right | KeyCode::Tab => {
+                app.page = (app.page + 1) % 4;
+                app.page_scroll = 0;
+            }
+            KeyCode::Left | KeyCode::BackTab => {
+                app.page = (app.page + 3) % 4;
+                app.page_scroll = 0;
+            }
+            KeyCode::Up => app.page_scroll = app.page_scroll.saturating_sub(2),
+            KeyCode::Down => app.page_scroll = app.page_scroll.saturating_add(2),
+            KeyCode::Home => app.page_scroll = 0,
+            _ => {}
+        }
+        return;
+    }
     match key.code {
         KeyCode::Esc if app.streaming => {
             let _ = commands.send(TuiCommand::Cancel).await;
@@ -148,10 +182,8 @@ async fn handle_key(
             if input == "/help" {
                 app.input.clear();
                 app.cursor = 0;
-                app.notice = Some(
-                    "/help 帮助 · /同行 /回忆 /今日 /跟进 /接着 /习惯 · /clear 清空对话 · /quit 退出 · Esc/Ctrl+C 中断 · Alt+Enter 换行"
-                        .into(),
-                );
+                app.notice =
+                    Some("F2 同行手帐 · /我们 /同行 /回忆 · /clear 清屏 · /quit 退出".into());
                 return;
             }
             if input == "/clear" {
@@ -270,6 +302,21 @@ fn move_vertical(input: &str, cursor: usize, down: bool) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::move_vertical;
+    #[tokio::test]
+    async fn deck_never_sends_or_drops_unsent_input() {
+        let (tx, mut rx) = super::mpsc::channel(4);
+        let mut app = super::AppState::new(String::new());
+        app.input = "/同行 完成 3".into();
+        app.cursor = app.input.len();
+        use super::KeyCode::*;
+        for code in [F(2), Right, Enter, Down, Esc] {
+            super::handle_key(&mut app, crossterm::event::KeyEvent::from(code), &tx).await;
+        }
+        assert!(!app.should_quit && !app.reading);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(app.input, "/同行 完成 3");
+        assert_eq!(app.page, 1);
+    }
 
     #[test]
     fn vertical_cursor_navigation_preserves_column_for_multiline_unicode() {

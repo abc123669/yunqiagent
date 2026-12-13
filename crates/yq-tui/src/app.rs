@@ -14,6 +14,10 @@ pub struct AppState {
     pub scroll: u16,
     pub notice: Option<String>,
     pub should_quit: bool,
+    pub desk: Option<crate::Desk>,
+    pub reading: bool,
+    pub page: usize,
+    pub page_scroll: usize,
 }
 
 impl AppState {
@@ -29,9 +33,20 @@ impl AppState {
             scroll: 0,
             notice: None,
             should_quit: false,
+            desk: None,
+            reading: false,
+            page: 0,
+            page_scroll: 0,
         }
     }
+    pub fn partner(&self) -> &str {
+        self.desk
+            .as_ref()
+            .and_then(|d| d.partner.as_deref())
+            .unwrap_or("云栖")
+    }
     pub fn begin_response(&mut self) {
+        self.scroll = 0;
         self.streaming = true;
         self.stream_buffer.clear();
         self.tool_status.clear();
@@ -39,11 +54,12 @@ impl AppState {
     }
     pub fn handle_event(&mut self, event: TuiEvent) {
         match event {
+            TuiEvent::Desk(state) => self.desk = state,
             TuiEvent::Delta(text) => self.stream_buffer.push_str(&text),
             TuiEvent::Progress(text) => self.tool_status.push(text),
             TuiEvent::Done { text, tools } => {
                 if !text.is_empty() {
-                    self.messages.push(("云栖".into(), text));
+                    self.messages.push((self.partner().into(), text));
                 }
                 self.streaming = false;
                 self.stream_buffer.clear();

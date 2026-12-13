@@ -2952,6 +2952,8 @@ async fn cmd_tui(debug_cache_prefix: bool) -> Result<()> {
     let (command_tx, mut command_rx) = tokio::sync::mpsc::channel(8);
     let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();
     let worker_tx = event_tx.clone();
+    let refresh = Arc::new(tokio::sync::Notify::new());
+    let dashboard = companion::desk::refresh(pool.clone(), event_tx.clone(), refresh.clone());
 
     // 提醒投递要在 worker 拿走 `pool` 之前先留一份句柄：同一个连接池，
     // 只是多一个引用，TUI 轮询靠它把到点提醒投出来。
@@ -2966,6 +2968,7 @@ async fn cmd_tui(debug_cache_prefix: bool) -> Result<()> {
             };
             if let Some(text) = continuity::inspect_local(&pool, &input).await {
                 let _ = worker_tx.send(yq_tui::TuiEvent::Done { text, tools: 0 });
+                refresh.notify_one();
                 continue;
             }
             let turn = continuity::Turn::prepare(&pool, Some("tui"), &input).await;
@@ -3017,6 +3020,7 @@ async fn cmd_tui(debug_cache_prefix: bool) -> Result<()> {
                     {
                         tracing::warn!("TUI 会话归档失败: {e}");
                     }
+                    refresh.notify_one();
                     let assistant_msg = Message::assistant(reply.history_text());
                     if let Some(compacted) = reply.compacted_history {
                         history = compacted;
@@ -3062,6 +3066,7 @@ async fn cmd_tui(debug_cache_prefix: bool) -> Result<()> {
     let ui_result = yq_tui::run_tui(prefix.sha256().to_string(), command_tx, event_rx).await;
     worker.abort();
     notice_poller.abort();
+    dashboard.abort();
     ui_result
 }
 

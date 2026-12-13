@@ -1,4 +1,5 @@
 //! Owner controls for the companion kernel. None is registered as a model tool.
+pub(crate) mod desk;
 mod studio;
 use anyhow::Result;
 use chrono::{DateTime, Utc};
@@ -10,6 +11,8 @@ use yq_companion::review::{self, Feedback};
 
 #[derive(Debug, Subcommand)]
 pub enum Action {
+    /// 无需模型配置的全屏离线手帐，F2 打开
+    Desk,
     /// 个人手帐：称呼、接力、待核对的变化、可做的下一步与作品
     Home,
     /// 同行工作室：预览、单次草拟、核对并采纳本地作品
@@ -105,6 +108,7 @@ pub async fn run(action: Option<Action>, json: bool, version: Option<i64>) -> Re
     yq_db::run_migrations(&pool).await?;
     let value = match action.unwrap_or(Action::Today) {
         Action::Studio { action } => studio::run(&pool, action).await?,
+        Action::Desk => return desk::offline(pool).await,
         Action::Home => {
             let home = yq_companion::home::home(&pool).await?;
             if !json {
