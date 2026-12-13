@@ -5,6 +5,7 @@ pub mod almanac;
 pub mod checkins;
 pub mod home;
 pub mod identity;
+pub mod nexus;
 pub mod notes;
 pub mod paths;
 pub mod relay;

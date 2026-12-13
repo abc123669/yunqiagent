@@ -73,7 +73,7 @@ pub struct Preference {
     pub last_at: DateTime<Utc>,
 }
 
-fn guidance(axis: &str, value: i16) -> Option<&'static str> {
+pub(crate) fn guidance(axis: &str, value: i16) -> Option<&'static str> {
     Some(match (axis, value) {
         ("depth", -1) => "先给结论，保留必要理由，尽量简短。",
         ("depth", 1) => "适当展开，把理由和关键细节说清楚。",

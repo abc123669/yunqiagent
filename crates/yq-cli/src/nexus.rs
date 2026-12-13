@@ -4,7 +4,7 @@
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{env, io::Read, time::Duration};
-use yq_companion::{home, paths, relay, review, tuning};
+use yq_companion::nexus as views;
 use yq_llm::{LlmClient, LlmConfig};
 
 const PROTOCOL: &str = "yunqi.nexus/1";
@@ -64,6 +64,7 @@ async fn read(scope: Scope) -> anyhow::Result<String> {
                 sqlx::query("SET statement_timeout = '3s'")
                     .execute(&mut *conn)
                     .await?;
+                sqlx::query("SET jit = off").execute(&mut *conn).await?;
                 sqlx::query("SET search_path = pg_catalog, public")
                     .execute(&mut *conn)
                     .await?;
@@ -76,16 +77,14 @@ async fn read(scope: Scope) -> anyhow::Result<String> {
         .fetch_one(&pool)
         .await?;
     anyhow::ensure!(mode == "on", "read-only");
-    // These projections are the same live views used by the local desk.
-    // There is deliberately no free-form SQL, topic lookup, or transcript read.
+    // One fixed projection per grant. Missing migrations or scope grants
+    // fail closed, even if the supplied role has legacy table privileges.
     let reply = match scope {
-        Scope::Home => home::home(&pool).await?.render(),
-        Scope::Today => paths::render(&paths::today(&pool).await?),
-        Scope::Inbox => review::render(&review::inbox(&pool).await?),
-        Scope::Pickup => relay::pickup(&pool)
-            .await?
-            .map_or_else(|| "没有可用的接力点。".to_owned(), |s| s.render()),
-        Scope::Manner => tuning::render(&tuning::active(&pool, None).await?),
+        Scope::Home => views::home(&pool).await?,
+        Scope::Today => views::today(&pool).await?,
+        Scope::Inbox => views::inbox(&pool).await?,
+        Scope::Pickup => views::pickup(&pool).await?,
+        Scope::Manner => views::manner(&pool).await?,
     };
     pool.close().await;
     Ok(reply)
