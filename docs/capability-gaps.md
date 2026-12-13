@@ -55,7 +55,7 @@ schema 是编译期字面量，进固定区；新增只能追加在末尾（固�
 
 | 缺口 | 代码位置 | 影响 |
 |---|---|---|
-| ~~主动消息只能回到 QQ 会话~~（2026-12-13 部分补齐：`yq notices` 收件箱 + REPL 启动播报，读过的行不重复念，见 `crates/yq-cli/src/notices.rs`；同日再把收件箱接到桌面通知中心：`yq notices --desktop` 弹一次，`yq notices --watch <秒>` 常驻轮询、新通知一到就弹，Linux 走 `notify-send`、macOS 走 `osascript`，见 `crates/yq-cli/src/desktop_notify.rs`） | `crates/yq-cli/src/notify.rs:91`（注释里写着「预留给主动通知」） | 剩「TUI 内弹窗」与 Windows 的系统通知（Windows 的气泡要 WinRT 或常驻进程托 `NotifyIcon`，没真机不做）；其余入口仍要用户主动跑一次命令才看得到 |
+| ~~主动消息只能回到 QQ 会话~~（2026-12-13 部分补齐：`yq notices` 收件箱 + REPL 启动播报，读过的行不重复念，见 `crates/yq-cli/src/notices.rs`；同日再把收件箱接到桌面通知中心：`yq notices --desktop` 弹一次，`yq notices --watch <秒>` 常驻轮询、新通知一到就弹，Linux 走 `notify-send`、macOS 走 `osascript`，见 `crates/yq-cli/src/desktop_notify.rs`） | `crates/yq-cli/src/notify.rs:91`（注释里写着「预留给主动通知」） | ~~TUI 内弹窗~~（2026-12-13 已补：TUI 宿主每 30 秒轮询一次收件箱，新通知以「通知」署名直接落进对话，见 `crates/yq-cli/src/main.rs` 与 `crates/yq-tui/src/app.rs`）；剩 Windows 的系统通知（Windows 的气泡要 WinRT 或常驻进程托 `NotifyIcon`，没真机不做） |
 | 没有「到这个点提醒我」的语义 | `crates/yq-core/src/tools/todo.rs` 只有清单，没有时间点与投递 | 伙伴最常用的能力之一（定时提醒）缺席 |
 | 主动性没有「人设」维度 | `crates/yq-life/src/planner.rs` | 分享内容只按门禁筛，不按用户的语气与关系远近调整 |
 
@@ -107,7 +107,7 @@ schema 是编译期字面量，进固定区；新增只能追加在末尾（固�
 8. ~~**记忆注入二次筛选**：去重 + 按 kind 轮转，别让一种记忆吃满预算。~~ 已完成（2026-12-12，`select_for_injection`）。
 9. ~~**取页缓存**：同一链接短时间内复用上次结果，不重复发请求。~~ 已完成（2026-12-12，`FetchTool` 内 300 秒 TTL 缓存）。
 10. ~~**独立时间工具**：时区换算、加减时长、算时间差，跨夏令时不靠心算。~~ 已完成（2026-12-13，`time` 工具，追加在工具索引 11；`add` 按绝对时长语义并在结果里写明）。
-11. ~~**通知回到前台**：把 `~/.yunqiagent/notices/` 落盘的通知做成收件箱，REPL 启动播报未读、`yq notices` 可查。~~ 部分完成（2026-12-13，`crates/yq-cli/src/notices.rs`，已读偏移落盘、不重复念）。~~**桌面推送**：收件箱接系统通知中心，`--desktop` 弹一次、`--watch` 常驻轮询。~~ 已完成（2026-12-13，`crates/yq-cli/src/desktop_notify.rs`；Linux `notify-send`、macOS `osascript`，正文单行化并截断，2 秒超时杀子进程，`YQ_NOTIFY_BACKEND` 可强制指定或关掉；Windows 与 TUI 内弹窗仍未做）。
+11. ~~**通知回到前台**：把 `~/.yunqiagent/notices/` 落盘的通知做成收件箱，REPL 启动播报未读、`yq notices` 可查。~~ 部分完成（2026-12-13，`crates/yq-cli/src/notices.rs`，已读偏移落盘、不重复念）。~~**桌面推送**：收件箱接系统通知中心，`--desktop` 弹一次、`--watch` 常驻轮询。~~ 已完成（2026-12-13，`crates/yq-cli/src/desktop_notify.rs`；Linux `notify-send`、macOS `osascript`，正文单行化并截断，2 秒超时杀子进程，`YQ_NOTIFY_BACKEND` 可强制指定或关掉；Windows 仍未做）。~~**TUI 内看到**：TUI 宿主轮询收件箱，新通知直接进对话。~~ 已完成（2026-12-13，`TuiEvent::Notice`，不碰文件系统、退出时随 worker 一起 abort）。
 12. ~~**语气自适应（句长 + 场合）**：用户连续几条都很短时压短回复；深夜时收敛主动性。~~ 部分完成（2026-12-13，`brevity_hint` 与 `scene_hint` 都只进动态区；情绪与关系远近仍不感知）。
 13. ~~**向用户提问**：遇到歧义能停住问一句，而不是猜。~~ 已完成（2026-12-13，`ask` 工具追加在工具索引 12；暂停由 Agent 循环负责，`run` / REPL / serve 行为一致：问题即本轮答复，回答走下一条消息）。
 14. ~~**检索正则**：`search` 支持正则，复杂模式不必退到 `bash grep`。~~ 已完成（2026-12-13，`regex=true` 走 `RegexBuilder`，大小写不敏感、编译程序上限 1 MiB、非法模式如实报错；默认子串语义逐字不变）。
