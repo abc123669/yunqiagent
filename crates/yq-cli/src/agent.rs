@@ -570,6 +570,8 @@ impl Agent {
     /// 白名单来自 `yq_core::tools::REMOTE_CHAT_TOOLS` —— 与固定区前缀
     /// `render_for_remote_chat()` 同源，避免「前缀列了、运行时没有」的漂移。
     pub fn restrict_remote_tools(&mut self) {
+        // 远程会话看不到服务器的本地收件箱：提醒缺省回推当前通道，否则「设了不响」。
+        self.tools.set_remote_reminder_channel();
         self.tools.retain(yq_core::tools::REMOTE_CHAT_TOOLS);
         self.native_tools = build_tools_array(&self.tools.definitions());
     }
