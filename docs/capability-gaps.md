@@ -93,7 +93,7 @@ schema 是编译期字面量，进固定区；新增只能追加在末尾（固�
 |---|---|---|
 | 只有 QQ 与终端两条真正的对话入口 | `Command` 枚举 | 微信 / 飞书 / Telegram / 邮件都要另写适配 |
 | 没有 HTTP API | `docs/first-usable.md`「不在范围内」 | 第三方或手机端无法接入 |
-| ~~没有系统级通知~~（2026-12-13 部分补齐：`crates/yq-cli/src/desktop_notify.rs` 接系统通知中心，`yq notices --desktop` / `--watch` 可用；不经过 shell、2 秒超时即收场、没有可用后端时如实说不支持） | `crates/yq-cli/src/notify.rs` | 后台任务结束仍不会自动弹窗——需要用户开着 `yq notices --watch`（或后续做成随 Life 循环自动推） |
+| ~~没有系统级通知~~（2026-12-13 部分补齐：`crates/yq-cli/src/desktop_notify.rs` 接系统通知中心，`yq notices --desktop` / `--watch` 可用；不经过 shell、2 秒超时即收场、没有可用后端时如实说不支持） | `crates/yq-cli/src/notify.rs` | ~~后台任务结束仍不会自动弹窗~~（2026-12-13 已补：Life 循环的**主动分享**在没有远程通道（未配 OneBot 目标群 / 未配官方私聊 openid）时改投本地收件箱，`yq notices`、`--watch` 与 TUI 轮询都能看到，不再因为少配一个通道就彻底消失；见 `crates/yq-cli/src/life_cli.rs` 的 `LifeNotifier::Local` 与 `yq_life::reminders::append_notice_line`）。仍需要用户开着 `yq notices --watch` 才会弹系统通知——自动弹窗要常驻进程，未做 |
 
 ## 推进顺序（后续每轮取一项，一个 PR）
 
