@@ -31,6 +31,7 @@ use std::time::Duration;
 use sqlx::postgres::{PgPool, PgPoolOptions};
 
 pub mod audit;
+pub mod lineage;
 
 /// yq-db 统一错误类型。
 #[derive(Debug, thiserror::Error)]
@@ -42,6 +43,9 @@ pub enum DbError {
     /// 迁移执行失败
     #[error("执行数据库迁移失败: {0}")]
     Migrate(#[from] sqlx::migrate::MigrateError),
+
+    #[error("迁移预检已阻止写入：{0}")]
+    Incompatible(lineage::Report),
 
     /// 缺少 DATABASE_URL 环境变量
     #[error("未找到环境变量 DATABASE_URL，请检查 .env 或部署配置")]
@@ -121,7 +125,9 @@ pub async fn connect_from_env() -> Result<PgPool, DbError> {
 /// 迁移文件位于 `crates/yq-db/migrations/`，随二进制编译内嵌，
 /// 部署时无须携带 SQL 文件。
 pub async fn run_migrations(pool: &PgPool) -> Result<(), DbError> {
-    MIGRATOR.run(pool).await?;
+    let mut conn = pool.acquire().await?;
+    lineage::guard(&mut conn).await?;
+    MIGRATOR.run_direct(&mut *conn).await?;
     tracing::info!("数据库迁移已执行完毕");
     Ok(())
 }

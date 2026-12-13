@@ -1,7 +1,7 @@
 //! yq-cli —— yunqiagent 主二进制
 //!
 //! 命令：
-//!   migrate                    运行数据库迁移
+//!   migrate [--check]          运行迁移，或只读核对迁移历史
 //!   repl                       交互式 REPL（已接入真实 LLM）
 //!   tui                        全屏 TUI（ratatui 流式界面）
 //!   serve                      启动 QQ 服务（OneBot11 正向/反向 WS + 心跳）
@@ -77,8 +77,15 @@ enum Command {
     DesktopStdio,
     /// Yunqi Nexus 专用单帧桥接：只读手帐或无工具聊天，不加载桌面配置。
     NexusStdio,
-    /// 运行数据库迁移
-    Migrate,
+    /// 运行数据库迁移。先用 --check 只读确认，不要混用 main 与 3.0 的 029
+    Migrate {
+        /// 只核对迁移记录与关键结构标记，不写库
+        #[arg(long)]
+        check: bool,
+        /// 机器可读的预检结果。与 --check 一起使用
+        #[arg(long, requires = "check")]
+        json: bool,
+    },
 
     /// 在指定的 Tailnet 地址启动分布式 Master
     Master {
@@ -498,7 +505,8 @@ async fn main() -> Result<()> {
     match cli.command {
         Command::NexusStdio => nexus::run().await,
         Command::DesktopStdio => desktop::run().await,
-        Command::Migrate => cmd_migrate().await,
+        Command::Migrate { check: true, json } => cmd_check_migrations(json).await,
+        Command::Migrate { check: false, .. } => cmd_migrate().await,
         Command::Master { bind, local_only } => cmd_master(bind, local_only).await,
         Command::ProvisionWorker { name } => cmd_provision_worker(&name).await,
         Command::Workers => cmd_workers().await,
@@ -900,8 +908,19 @@ fn print_cache_prefix(prefix: &StaticPrefix) {
     println!("[cache-prefix] SHA256={}", prefix.sha256());
 }
 
-/// 建立连接池（配置来自 ~/.yunqiagent/config.toml，回退环境变量）。
+/// Some local clients use application tables directly without running the
+/// migrator. Do not let them start against a conflicting schema either.
 pub(crate) async fn pool() -> Result<sqlx::PgPool> {
+    let pool = pool_for_schema_check().await?;
+    {
+        let mut conn = pool.acquire().await?;
+        yq_db::lineage::guard(&mut conn).await?;
+    }
+    Ok(pool)
+}
+
+/// Only for preflight or the migrator, which checks the same connection.
+async fn pool_for_schema_check() -> Result<sqlx::PgPool> {
     let cfg = AppConfig::load();
     let pool = yq_db::connect(&cfg.database.url).await.context(
         "无法连接数据库，请检查 DATABASE_URL 或 ~/.yunqiagent/config.toml 的 [database].url",
@@ -2730,6 +2749,49 @@ mod maintenance_tests {
     }
 }
 
+/// Strictly read-only: do not run SQLx's migrator just to find out whether
+/// its ledger exists. No connection details, SQL or user data in this report.
+async fn cmd_check_migrations(json: bool) -> Result<()> {
+    let result: Result<yq_db::lineage::Report> = async {
+        let pool = pool_for_schema_check().await?;
+        let mut conn = pool.acquire().await?;
+        Ok(yq_db::lineage::inspect(&mut conn).await?)
+    }
+    .await;
+    let Ok(report) = result else {
+        let message = "无法只读核对数据库，状态未知。请检查连接、目标模式及迁移表读取权限。";
+        if json {
+            println!(
+                "{}",
+                serde_json::json!({"state":"unavailable","compatible":false,
+                "read_only":true,"message":message})
+            );
+        }
+        anyhow::bail!(message);
+    };
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "state":report.state.code(), "compatible":report.compatible(), "read_only":true,
+                "verified_through":report.verified_through, "conflict_at":report.conflict_at,
+                "next":report.next, "target":report.target, "message":report.state.message(),
+            })
+        );
+    } else {
+        println!("数据库迁移预检 · 只读 · 目标 {:03}", report.target);
+        println!("{report}");
+        if let Some(n) = report.verified_through {
+            println!("连续校验通过至 {n:03}。");
+        }
+        if let Some(n) = report.next {
+            println!("下一项 {n:03}，本次未执行。");
+        }
+    }
+    anyhow::ensure!(report.compatible(), "预检未通过，未执行迁移");
+    Ok(())
+}
+
 /// `migrate`：执行迁移，并在同一条命令里自检「二进制内嵌了哪些迁移」。
 ///
 /// 为什么要在同一条命令里自检：二进制包和数据库是分开升级的，部署后
@@ -2741,7 +2803,7 @@ async fn cmd_migrate() -> Result<()> {
     let embedded = embedded_migration_summary();
     println!("{embedded}");
 
-    let pool = pool().await?;
+    let pool = pool_for_schema_check().await?;
     yq_db::run_migrations(&pool).await?;
 
     let applied: Option<(Option<i64>, i64)> = sqlx::query_as(

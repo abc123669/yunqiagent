@@ -6,13 +6,13 @@
 
 ## 从一件小事开始
 
-用仓库固定工具链构建，按 [快速开始](quickstart.md) 配好专用测试库的 `DATABASE_URL`。数据库角色需能建表、创建或使用 vector 扩展。已拿到这一版本二进制时，直接从 `migrate` 开始。
+用仓库固定工具链构建，按 [快速开始](quickstart.md) 配好专用测试库的 `DATABASE_URL`。数据库角色需能建表、创建或使用 vector 扩展。已有本版本二进制时，先读 [迁移分支说明](migration-lineage.md) 并运行 `migrate --check`。main 的重复提醒 029 不能与这里的时间线 029 混迁。
 
 ```bash
 cargo build --locked -p yq-cli -p yq-worker
 export PATH="$PWD/target/debug:$PATH"
 yunqiagent --version
-yunqiagent migrate
+yunqiagent migrate --check && yunqiagent migrate
 yunqiagent companion desk
 ```
 

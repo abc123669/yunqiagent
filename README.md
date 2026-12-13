@@ -25,12 +25,12 @@
 
 第一次想做一本相册，你告诉它“黑白”，后来改成了“彩色”。下次换设备时，应该接上的是新决定、还没做的那一步，以及你同意它替你准备的那一页。它不该把黑白又说成现状，更不该擅自把照片发出去。
 
-**[从离线手帐开始](docs/companion-3.md)** · [3.0 验证记录与反例](docs/companion-3-evidence.md) · [原话与记忆边界](docs/companion-continuity.md)
+**[从离线手帐开始](docs/companion-3.md)** · [先检查 029 迁移分支](docs/migration-lineage.md) · [3.0 验证记录与反例](docs/companion-3-evidence.md) · [原话与记忆边界](docs/companion-continuity.md)
 
 ```bash
 # 在已配置 DATABASE_URL 的专用 PostgreSQL + pgvector 测试库上
 cargo build --locked -p yq-cli
-./target/debug/yunqiagent migrate
+./target/debug/yunqiagent migrate --check && ./target/debug/yunqiagent migrate
 ./target/debug/yunqiagent companion desk
 ```
 
