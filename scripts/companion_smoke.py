@@ -180,7 +180,35 @@ def concurrency(r, c):
     print('PASS parallel pulses and stale concurrent owner edits')
 
 
-CASES = {case.__name__:case for case in (journey, attention, handoff, changes, controls, concurrency,)}
+def tuning(r, c):
+    r.chat('这次请回答简洁一点。')
+    r.chat('有人说以后回答简洁一点。')
+    assert c('manner') == []
+    r.chat('回答太长了。')
+    assert c('manner') == []
+    r.sql("UPDATE companion_tuning SET noticed_at=now()-interval '2 days'")
+    r.chat('回答太长了。')
+    p = c('manner')
+    assert len(p) == 1 and (not p[0]['explicit']) and (len(p[0]['sources']) == 2), p
+    r.probe('learned across sessions', '讲讲地平线。', ['先给结论，保留必要理由'])
+    r.inspect('desktop', '/习惯', ['多日反馈'])
+    r.chat('回答太简略了。')
+    assert c('manner') == []
+    r.chat('以后请回答简洁一点。', 'repl')
+    r.chat('以后聊到线性代数时，回答详细一点。')
+    r.probe('topic-specific override', '线性代数从什么地方开始学？', ['适当展开'], ['先给结论，保留必要理由'])
+    r.probe('general setting', '下一本书看什么？', ['先给结论，保留必要理由'], ['适当展开'])
+    r.probe('one-off override', '这次把所有细节讲清楚。', [], ['先给结论，保留必要理由'])
+    r.chat('以后请回答详细一点。')
+    r.sql('DELETE FROM sessions WHERE id=(SELECT source_id FROM companion_tuning ORDER BY turn_no DESC LIMIT 1)')
+    assert not any((x for x in c('manner') if not x['scope']))
+    r.chat('聊到线性代数时，恢复默认回答长度。')
+    assert c('manner') == []
+    assert all((x['passed'] for x in r.checks)), r.checks
+    print('PASS multi-day tendencies, conflicting feedback, explicit and topic choices, reset and deleted-source tombstone')
+
+
+CASES = {case.__name__:case for case in (journey, attention, handoff, changes, controls, concurrency, tuning,)}
 
 
 def main():

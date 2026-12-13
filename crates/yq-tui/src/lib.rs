@@ -149,7 +149,7 @@ async fn handle_key(
                 app.input.clear();
                 app.cursor = 0;
                 app.notice = Some(
-                    "/help 帮助 · /同行 /回忆 /今日 /跟进 /接着 · /clear 清空对话 · /quit 退出 · Esc/Ctrl+C 中断 · Alt+Enter 换行"
+                    "/help 帮助 · /同行 /回忆 /今日 /跟进 /接着 /习惯 · /clear 清空对话 · /quit 退出 · Esc/Ctrl+C 中断 · Alt+Enter 换行"
                         .into(),
                 );
                 return;

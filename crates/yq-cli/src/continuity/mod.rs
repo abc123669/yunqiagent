@@ -8,6 +8,7 @@ mod controls;
 mod journey;
 pub(crate) use controls::local as inspect_local;
 mod signals;
+mod tuning;
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
@@ -105,6 +106,22 @@ pub fn eligible_welcome(text: &str) -> bool {
 pub async fn inspect(pool: &PgPool, owner: bool, input: &str) -> Option<String> {
     let input = input.trim();
     let (command, argument) = input.split_once(char::is_whitespace).unwrap_or((input, ""));
+    if matches!(command, "/习惯" | "/manner") {
+        if !owner || !enabled() {
+            return Some("这个入口未启用个人时间线。".into());
+        }
+        return Some(
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                yq_companion::tuning::active(pool, None),
+            )
+            .await
+            {
+                Ok(Ok(rows)) => yq_companion::tuning::render(&rows),
+                _ => "暂时无法核对沟通偏好。".into(),
+            },
+        );
+    }
     if controls::control(input) {
         return Some("旅程写入仅限本机终端或桌面。".into());
     }
@@ -206,6 +223,8 @@ pub async fn inspect(pool: &PgPool, owner: bool, input: &str) -> Option<String> 
 #[derive(Default)]
 pub struct Turn {
     pending: Vec<Pending>,
+    feedback: Option<yq_companion::tuning::Pending>,
+    style: Option<String>,
     pub evidence: Option<String>,
     protected: BTreeSet<String>,
     skip_archive: bool,
@@ -242,6 +261,12 @@ impl Turn {
             origin: Some(origin),
             ..Self::default()
         };
+        if let Some(signal) = tuning::parse(text) {
+            turn.feedback = yq_companion::tuning::begin(pool, signal, text).await.ok();
+            turn.skip_archive = true;
+            return turn;
+        }
+        turn.style = tuning::guidance(pool, text).await;
         let changes = signals::extract(text);
         if !changes.is_empty() {
             turn.skip_archive = true;
@@ -337,12 +362,15 @@ impl Turn {
     pub fn block(&self, items: &[(String, String)]) -> Vec<String> {
         let left = INJECTION_CHAR_BUDGET
             .saturating_sub(self.evidence.as_deref().map_or(0, |s| s.chars().count()));
+        // Only fixed host text can appear here. Quotes and journey details
+        // remain in the ephemeral *user* frame, not this system block.
+        let left = left.saturating_sub(self.style.as_ref().map_or(0, |s| s.chars().count()));
         let (block, _) = build_memory_block(items, left);
-        if block.is_empty() {
-            Vec::new()
-        } else {
-            vec![block]
-        }
+        self.style
+            .clone()
+            .into_iter()
+            .chain((!block.is_empty()).then_some(block))
+            .collect()
     }
 
     /// Isolate the optional index in a savepoint. Old databases or a failed
@@ -369,6 +397,15 @@ impl Turn {
                 tracing::warn!("本人来源未能确认，跳过时间线；请检查迁移 029");
                 return savepoint.rollback().await;
             }
+        }
+        if let Some(pending) = &self.feedback
+            && !matches!(
+                yq_companion::tuning::record(&mut savepoint, pending, id).await,
+                Ok(true)
+            )
+        {
+            tracing::warn!("沟通偏好未写入，保留原始消息");
+            return savepoint.rollback().await;
         }
         for pending in &self.pending {
             match ledger::record(&mut savepoint, pending, id).await {

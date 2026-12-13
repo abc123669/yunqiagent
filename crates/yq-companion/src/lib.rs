@@ -4,6 +4,7 @@
 pub mod paths;
 pub mod relay;
 pub mod review;
+pub mod tuning;
 
 use anyhow::{Result, ensure};
 

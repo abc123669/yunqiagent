@@ -9,6 +9,8 @@ use yq_companion::review::{self, Feedback};
 
 #[derive(Debug, Subcommand)]
 pub enum Action {
+    /// 沟通偏好的依据、时效与明确程度
+    Manner,
     /// 当前可做的一步，跳过暂停、静音或依赖未满足的事项
     Today,
     /// 为下一个受信客户端留下明确接力点；不复制聊天原文
@@ -92,6 +94,14 @@ pub async fn run(action: Option<Action>, json: bool, version: Option<i64>) -> Re
     let pool = crate::pool().await?;
     yq_db::run_migrations(&pool).await?;
     let value = match action.unwrap_or(Action::Today) {
+        Action::Manner => {
+            let profile = yq_companion::tuning::active(&pool, None).await?;
+            if !json {
+                println!("{}", yq_companion::tuning::render(&profile));
+                return Ok(());
+            }
+            to_value(profile)?
+        }
         Action::Handoff { id, hours } => {
             to_value(yq_companion::relay::handoff(&pool, id, hours, version).await?)?
         }
