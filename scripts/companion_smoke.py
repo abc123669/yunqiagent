@@ -161,6 +161,149 @@ def controls(r, c):
     print('PASS owner controls, explanation and feedback across two surfaces, rejected multiline, zero model calls')
 
 
+def checkins(r, c):
+    def k(*a):
+        return c('checkin', *a)
+
+    r.sql("INSERT INTO life_reminders(content,channel,due_at) VALUES('独立提醒','local',now()+interval '1 day')")
+    r.chat('关于潮汐手记，我还要核对蓝色票根。')
+    candidate, = k('candidates')
+    assert candidate['origin'] == 'desktop' and candidate['turn_no'] == 1
+    r.inspect('repl', '/回访 候选', ['原话 #1', '蓝色票根', 'desktop #1'])
+    r.inspect('desktop', '/回访 约 1 2h\n/回访 约 1 3h', ['必须是单行'])
+    r.inspect('repl', '/回访 约 #1 2小时后', ['回访 #1', '不会向外发消息'])
+    r.inspect('desktop', '/回访', ['目前没有'], ['蓝色票根'])
+    assert k('candidates') == [] and k('list') == []
+    assert c('home')['due_checkins'] == 0
+    initial, = k('list', '--all')
+    assert not initial['due'] and initial['source'] == candidate
+    assert len(r.server.captured) == 1
+    r.probe('reserved check-in stays off the model', '聊聊潮汐手记吧。', [], ['蓝色票根'])
+    assert r.checks[-1]['passed'], r.checks
+    # Simulate an absence. No watcher, tick, model call or notification.
+    r.sql("""UPDATE companion_checkins SET planned_at=now()-interval '3 days',
+             due_at=now()-interval '1 day'""")
+    r.command('migrate')
+    assert c('home')['due_checkins'] == 1
+    r.inspect('desktop', '/我们', ['1 条本地回访到期'], ['蓝色票根'])
+    r.inspect('repl', '/回访', ['回访 #1', '已到期', '蓝色票根'])
+    assert k('list') == k('list') and k('list')[0]['due']
+    # Nexus home is intentionally narrower than the local owner desk.
+    r.env['YQ_NEXUS_DATABASE_URL'] = r.env['DATABASE_URL']
+    remote = json.loads(r.command('nexus-stdio', data='{"kind":"read","scope":"home"}\n'))
+    assert remote['kind'] == 'read' and '回访' not in remote['reply'] and '蓝色票根' not in remote['reply']
+    r.env['YQ_CONTINUITY'] = 'off'
+    r.inspect('desktop', '/回访 全部', ['未启用'], ['蓝色票根'])
+    assert 'due_checkins' not in c('home')
+    del r.env['YQ_CONTINUITY']
+    r.inspect('desktop', '/回访 稍后 #1 +4h', ['回访 #2'])
+    r.inspect('repl', '/回访 收起 1', ['已失效'])
+    assert not k('list') and k('list', '--all')[0]['ticket'] == 2
+    r.inspect('repl', '/回访 稍后 #2 1h', ['不晚于'])
+    r.inspect('desktop', '/回访 收起 2', ['没有标为完成'])
+    r.inspect('repl', '/回访 约 1 2h', ['已失效'])
+    r.inspect('desktop', '/回忆 待办', ['蓝色票根', '有待跟进'])
+    assert not k('list', '--all') and not k('candidates')
+    assert len(r.server.captured) == 2
+    assert r.sql("SELECT channel,content,status FROM life_reminders") == 'local|独立提醒|pending'
+    assert not r.sql('SELECT id FROM companion_paths UNION SELECT id FROM companion_tickets')
+    print('PASS owner-only source, cross-process booking, due without polling, no unsolicited chat, stale ticket, LIFE untouched')
+
+
+def checkin_guards(r, c):
+    def k(*a):
+        return c('checkin', *a)
+
+    def book(topic):
+        r.chat(f'关于{topic}，我还要核对海边旧照片。', 'repl')
+        row = k('candidates')[0]
+        assert row['topic'] == topic
+        return k('plan', row['turn_no'], '1d')['ticket'], row['source_id']
+
+    def retired(ticket):
+        assert all(row['ticket'] != ticket for row in k('list', '--all'))
+        r.inspect('desktop', f'/回访 收起 {ticket}', ['已失效'], ['海边旧照片'])
+
+    ticket, _ = book('春灯小册')
+    r.command('continuity', 'mute', '春灯小册')
+    retired(ticket)
+    r.command('continuity', 'unmute', '春灯小册')
+    retired(ticket)
+    ticket, sid = book('夏至小册')
+    r.sql(f"UPDATE sessions SET content=content || '！' WHERE id={sid}")
+    retired(ticket)
+    r.sql(f"UPDATE sessions SET content=left(content,-1) WHERE id={sid}")
+    retired(ticket)
+    ticket, sid = book('秋云小册')
+    r.sql(f'DELETE FROM sessions WHERE id={sid}')
+    retired(ticket)
+    ticket, _ = book('冬雪小册')
+    r.chat('关于冬雪小册，已完成。')
+    retired(ticket)
+    ticket, _ = book('桃花日记')
+    r.chat('关于桃花日记，我决定改用插画。')
+    retired(ticket)
+    ticket, _ = book('雪松日记')
+    r.chat('关于雪松日记，取消跟进。')
+    retired(ticket)
+    ticket, _ = book('北海日记')
+    r.chat('关于北海日记，我还要写入新的文字。')
+    retired(ticket)
+    assert k('candidates')[0]['quote'].endswith('新的文字')
+    c('start', '北海日记', '把此事纳入旅程')
+    assert not k('candidates')
+    r.chat('以后我说小屿，指的是北岛画册。')
+    r.chat('关于小屿，我还得再写一篇。')
+    alias, = k('candidates')
+    assert alias['topic'] == '北岛画册'
+    ticket = k('plan', alias['turn_no'], '1d')['ticket']
+    r.chat('以后我说小屿，指的是南岛画册。')
+    retired(ticket)
+    r.chat('以后我说小屿，指的是北岛画册。')
+    retired(ticket)
+    r.chat('关于小屿，我还得挑一张照片。')
+    fresh, = k('candidates')
+    ticket = k('plan', fresh['turn_no'], '1d')['ticket']
+    r.sql("DELETE FROM sessions WHERE id=(SELECT s.source_id FROM companion_sources s JOIN companion_heads h USING(turn_no) WHERE h.lane='alias' AND h.topic='小屿')")
+    retired(ticket)
+    # A restored copy cannot silently create a second schedule.
+    r.chat('关于南海日记，我还得再写一篇。')
+    row = k('candidates')[0]
+    r.sql(f"""WITH copy AS (
+        INSERT INTO companion_imports(id,digest,format,recorded_at)
+        VALUES(gen_random_uuid(),repeat('a',64),'fixture',now()) RETURNING id)
+        UPDATE sessions SET companion_import=copy.id FROM copy WHERE sessions.id={row['source_id']}""")
+    assert not k('candidates')
+    r.inspect('desktop', f"/回访 约 {row['turn_no']} 1d", ['已失效'])
+    assert not k('list', '--all')
+    print('PASS mute, edit and restoration, erase, close, change, cancel, replace, journey, alias provenance, import')
+
+
+def checkin_concurrency(r, c):
+    r.chat('关于长河摄影，我还要去核对明信片原稿。')
+    turn = c('checkin', 'candidates')[0]['turn_no']
+
+    def attempt(args):
+        try:
+            return c('checkin', *args)
+        except RuntimeError as e:
+            assert '已失效' in str(e) or '回访不可用' in str(e), e
+            return None
+    with ThreadPoolExecutor(max_workers=4) as workers:
+        booked = list(filter(None, workers.map(attempt, [('plan', turn, '2h')] * 4)))
+        assert len(booked) == 1, booked
+        first = booked[0]['ticket']
+        later = list(filter(None, workers.map(attempt, [('later', first, '4h')] * 4)))
+        assert len(later) == 1 and later[0]['ticket'] != first, later
+        ticket = later[0]['ticket']
+        final = list(filter(None, workers.map(attempt, [('later', ticket, '6h'), ('dismiss', ticket)])))
+        assert len(final) == 1, final
+    assert r.sql('SELECT count(*) FROM companion_checkins') == '1'
+    assert len(c('checkin', 'list', '--all')) == int('ticket' in final[0])
+    assert not r.sql('SELECT id FROM life_reminders')
+    print('PASS concurrent plan, deferral and competing close yield one winner per revision')
+
+
 def concurrency(r, c):
     i = c('start', '潮汐周报', '每周分享一张照片')['id']
     with ThreadPoolExecutor(max_workers=4) as workers:
@@ -529,7 +672,7 @@ def privacy(r, c):
     print('PASS exact-session private cutoff, no orphan replies, next safe exchange resumes, missing-column fallback')
 
 
-CASES = {case.__name__:case for case in (journey, attention, handoff, changes, controls, concurrency, tuning, studio, tickets, home, almanac, vault, restore, privacy,)}
+CASES = {case.__name__:case for case in (journey, attention, handoff, changes, controls, checkins, checkin_guards, checkin_concurrency, concurrency, tuning, studio, tickets, home, almanac, vault, restore, privacy,)}
 
 
 def main():

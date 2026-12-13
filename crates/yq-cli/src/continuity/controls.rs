@@ -14,6 +14,7 @@ const GUIDE: &str = "同行 · 这些动作只更新本地旅程，不授权执�
 /同行 改成 步骤号 新描述
 /同行 接力 旅程号 · /接着 · /同行 取消接力
 /习惯 · /今日 · /跟进 · /为什么 跟进号
+/回访 候选 · /回访 约 原话号 时间 · /回访 帮助
 /年轮 年份 · /年轮 联系 · /年轮 关联|分开 联系号 · /年轮 隐去|恢复 记录号
 /跟进 有用|少点 跟进号 · /跟进 稍后 跟进号 小时数";
 
@@ -39,12 +40,13 @@ fn number(s: &str) -> Result<i64> {
 /// the agenda. Invalid control syntax must never fall through to the model.
 pub(super) fn control(text: &str) -> bool {
     let (cmd, rest) = split(text);
-    matches!(cmd, "/同行" | "/年轮") || matches!(cmd, "/跟进" | "/inbox") && !rest.is_empty()
+    matches!(cmd, "/同行" | "/年轮" | "/回访")
+        || matches!(cmd, "/跟进" | "/inbox") && !rest.is_empty()
 }
 
 pub(crate) async fn local(pool: &PgPool, input: &str) -> Option<String> {
     if !control(input) {
-        return super::inspect(pool, true, input).await;
+        return super::inspect_scoped(pool, true, input, true).await;
     }
     if !super::enabled() {
         return Some("这个入口未启用个人时间线。".into());
@@ -55,6 +57,8 @@ pub(crate) async fn local(pool: &PgPool, input: &str) -> Option<String> {
     let (cmd, rest) = split(input);
     let result = if cmd == "/同行" {
         manage(pool, rest).await
+    } else if cmd == "/回访" {
+        crate::companion::checkin::local(pool, rest).await
     } else if cmd == "/年轮" {
         almanac(pool, rest).await
     } else {
@@ -65,6 +69,7 @@ pub(crate) async fn local(pool: &PgPool, input: &str) -> Option<String> {
         Err(e) if e.downcast_ref::<sqlx::Error>().is_some() => {
             "操作未确认，请先刷新旅程状态再决定是否重试。".into()
         }
+        Err(e) if cmd == "/回访" => format!("{}。用 /回访 帮助 看用法。", e),
         Err(e) => format!("{}。用 /同行 看用法。", e),
     })
 }
@@ -249,6 +254,8 @@ mod tests {
         }
         for s in [
             "/同行",
+            "/回访",
+            "/回访 约 2 1h",
             " /跟进 有用 #123",
             "/inbox 未知 1",
             "/同行 暂停 1\n/同行 继续 1",

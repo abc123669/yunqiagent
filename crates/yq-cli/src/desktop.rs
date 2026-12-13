@@ -74,7 +74,7 @@ async fn request() -> Result<()> {
         anyhow::ensure!(yq_companion::enabled(), "个人时间线已关闭");
     }
     if req.kind == "home" {
-        let home = yq_companion::home::home(&pool).await?;
+        let home = yq_companion::home::local(&pool).await?;
         emit(json!({"type":"home","item":home}));
         return Ok(());
     }

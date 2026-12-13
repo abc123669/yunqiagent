@@ -112,6 +112,10 @@ pub fn eligible_welcome(text: &str) -> bool {
 /// Read-only escape hatch for factual questions even on a weak/offline
 /// model. No completion, embedding, history append, or cue reservation.
 pub async fn inspect(pool: &PgPool, owner: bool, input: &str) -> Option<String> {
+    inspect_scoped(pool, owner, input, false).await
+}
+
+async fn inspect_scoped(pool: &PgPool, owner: bool, input: &str, local: bool) -> Option<String> {
     let input = input.trim();
     let (command, argument) = input.split_once(char::is_whitespace).unwrap_or((input, ""));
     if matches!(command, "/我们" | "/home") {
@@ -119,10 +123,13 @@ pub async fn inspect(pool: &PgPool, owner: bool, input: &str) -> Option<String> 
             return Some("这个入口未启用个人时间线。".into());
         }
         return Some(
-            match tokio::time::timeout(
-                std::time::Duration::from_secs(2),
-                yq_companion::home::home(pool),
-            )
+            match tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                if local {
+                    yq_companion::home::local(pool).await
+                } else {
+                    yq_companion::home::home(pool).await
+                }
+            })
             .await
             {
                 Ok(Ok(board)) => board.render(),
@@ -147,7 +154,7 @@ pub async fn inspect(pool: &PgPool, owner: bool, input: &str) -> Option<String> 
         );
     }
     if controls::control(input) {
-        return Some("旅程写入仅限本机终端或桌面。".into());
+        return Some("这项手帐操作仅限本机终端或桌面。".into());
     }
     if matches!(command, "/为什么" | "/why") {
         if !owner || !enabled() {

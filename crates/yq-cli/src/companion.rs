@@ -1,4 +1,5 @@
 //! Owner controls for the companion kernel. None is registered as a model tool.
+pub(crate) mod checkin;
 pub(crate) mod desk;
 mod studio;
 mod vault;
@@ -38,6 +39,11 @@ pub enum Action {
     Desk,
     /// 个人手帐：称呼、接力、待核对的变化、可做的下一步与作品
     Home,
+    /// 预约有原话的本地回访，不投递消息、不调用模型
+    Checkin {
+        #[command(subcommand)]
+        action: checkin::Action,
+    },
     /// 加密个人手帐，只携带有依据的个人资料，不转移执行权限
     Vault {
         #[command(subcommand)]
@@ -184,9 +190,10 @@ pub async fn run(action: Option<Action>, json: bool, version: Option<i64>) -> Re
             yq_companion::almanac::veil(&pool, moment, false).await?;
             serde_json::json!({"visible":moment})
         }
+        Action::Checkin { action } => return checkin::command(&pool, action, json).await,
         Action::Desk => return desk::offline(pool).await,
         Action::Home => {
-            let home = yq_companion::home::home(&pool).await?;
+            let home = yq_companion::home::local(&pool).await?;
             if !json {
                 println!("{}", home.render());
                 return Ok(());

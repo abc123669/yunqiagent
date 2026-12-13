@@ -46,7 +46,7 @@ pub fn refresh(
     tokio::spawn(async move {
         while yq_companion::enabled() {
             let state =
-                tokio::time::timeout(Duration::from_secs(2), yq_companion::home::home(&pool))
+                tokio::time::timeout(Duration::from_secs(2), yq_companion::home::local(&pool))
                     .await
                     .ok()
                     .and_then(Result::ok)
