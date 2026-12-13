@@ -9,6 +9,7 @@
 //!
 //! 阶段一提供：写入、按 kind/scope 过滤查询。检索（RRF 融合）见 `search` 模块。
 
+pub mod continuity;
 pub mod embedding;
 pub mod search;
 
@@ -149,10 +150,32 @@ impl Memories {
         query: &str,
         limit: usize,
     ) -> Result<Vec<search::SearchHit>, MemoryError> {
+        self.retrieve_inner(query, limit, false).await
+    }
+
+    /// Automatic local-chat retrieval must not scoop up group/private records
+    /// via the unscoped operator search. Explicit operator inspection is unchanged.
+    pub async fn retrieve_for_chat(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<search::SearchHit>, MemoryError> {
+        self.retrieve_inner(query, limit, self.scope.is_none())
+            .await
+    }
+
+    async fn retrieve_inner(
+        &self,
+        query: &str,
+        limit: usize,
+        local_chat: bool,
+    ) -> Result<Vec<search::SearchHit>, MemoryError> {
         if query.trim().is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
-        let mut searcher = search::Searcher::new(self.pool.clone()).with_scope(self.scope.clone());
+        let mut searcher = search::Searcher::new(self.pool.clone())
+            .with_scope(self.scope.clone())
+            .local_chat(local_chat);
         let mut vector = None;
         if let Some(provider) = embedding::EmbeddingClient::configured(self.scope.as_deref()) {
             let input = [query.chars().take(1000).collect()];

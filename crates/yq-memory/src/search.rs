@@ -408,6 +408,7 @@ pub struct Searcher {
     weights: RouteWeights,
     scope: Option<String>,
     embedding_model: Option<String>,
+    local_chat: bool,
 }
 
 impl Searcher {
@@ -418,7 +419,13 @@ impl Searcher {
             weights: RouteWeights::default(),
             scope: None,
             embedding_model: None,
+            local_chat: false,
         }
+    }
+
+    pub(crate) fn local_chat(mut self, enabled: bool) -> Self {
+        self.local_chat = enabled;
+        self
     }
 
     pub(crate) fn with_scope(mut self, scope: Option<String>) -> Self {
@@ -455,14 +462,20 @@ impl Searcher {
         // 行号用窗口函数生成 int8 —— 规避 aarch64 pgvector 镜像的缺陷。
         let rows = sqlx::query_as::<_, SearchRow>(
             r#"
-            WITH vec AS (
+            WITH eligible AS NOT MATERIALIZED (
+                -- Filter *before* each route's LIMIT. Mixed assistant/user archives
+                -- must not crowd out the owner's actual memories in automatic chat.
+                SELECT * FROM memories
+                WHERE (expires_at IS NULL OR expires_at > now())
+                  AND ($5::text IS NULL OR scope = $5)
+                  AND (NOT $7::boolean OR (kind <> 'session_summary'
+                       AND (scope IS NULL OR scope NOT LIKE 'conversation:%' OR scope LIKE 'conversation:repl:%')))
+            ), vec AS (
                 SELECT id, kind, content, COALESCE(importance, 0.5) AS importance, created_at,
                        COALESCE(meta->>'verification' = 'unverified', FALSE) AS unverified, 0 AS route,
                        row_number() OVER (ORDER BY embedding <=> CAST($2::text AS vector)) AS route_rank
-                FROM memories
+                FROM eligible
                 WHERE CAST($2::text AS vector) IS NOT NULL AND embedding IS NOT NULL
-                  AND (expires_at IS NULL OR expires_at > now())
-                  AND ($5::text IS NULL OR scope = $5)
                   AND ($6::text IS NULL OR embedding_model=$6)
                   AND (embedding <=> CAST($2::text AS vector)) <= 0.60
                 ORDER BY embedding <=> CAST($2::text AS vector)
@@ -472,10 +485,8 @@ impl Searcher {
                 SELECT id, kind, content, COALESCE(importance, 0.5) AS importance, created_at,
                        COALESCE(meta->>'verification' = 'unverified', FALSE) AS unverified, 1 AS route,
                        row_number() OVER (ORDER BY ts_rank(fts, plainto_tsquery('simple', $1)) DESC) AS route_rank
-                FROM memories
+                FROM eligible
                 WHERE fts @@ plainto_tsquery('simple', $1)
-                  AND (expires_at IS NULL OR expires_at > now())
-                  AND ($5::text IS NULL OR scope = $5)
                 ORDER BY ts_rank(fts, plainto_tsquery('simple', $1)) DESC
                 LIMIT $3
             ),
@@ -483,9 +494,7 @@ impl Searcher {
                 SELECT id, kind, content, COALESCE(importance, 0.5) AS importance, created_at,
                        COALESCE(meta->>'verification' = 'unverified', FALSE) AS unverified, 2 AS route,
                        row_number() OVER (ORDER BY created_at DESC, importance DESC) AS route_rank
-                FROM memories
-                WHERE (expires_at IS NULL OR expires_at > now())
-                  AND ($5::text IS NULL OR scope = $5)
+                FROM eligible
                 ORDER BY created_at DESC, importance DESC
                 LIMIT $3
             ),
@@ -496,9 +505,7 @@ impl Searcher {
                 SELECT id, kind, content, COALESCE(importance, 0.5) AS importance, created_at,
                        COALESCE(meta->>'verification' = 'unverified', FALSE) AS unverified, 3 AS route,
                        row_number() OVER (ORDER BY id DESC) AS route_rank
-                FROM memories
-                WHERE (expires_at IS NULL OR expires_at > now())
-                  AND ($5::text IS NULL OR scope = $5)
+                FROM eligible
                 ORDER BY id DESC
                 LIMIT $4
             )
@@ -520,6 +527,7 @@ impl Searcher {
         .bind(CJK_SUBSTRING_WINDOW)
         .bind(self.scope.as_deref())
         .bind(self.embedding_model.as_deref())
+        .bind(self.local_chat)
         .fetch_all(&self.pool)
         .await?;
 

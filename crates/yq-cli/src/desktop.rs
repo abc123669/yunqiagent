@@ -90,6 +90,12 @@ async fn request() -> Result<()> {
         "消息为空或超过 64 KiB"
     );
     let session = uuid::Uuid::parse_str(&req.session.context("缺少 session")?)?;
+    if let Some(text) = crate::continuity::inspect(&pool, true, &input).await {
+        let prefix = crate::build_static_prefix_for(cfg.hub.enabled);
+        emit(json!({"type":"delta","text":text}));
+        emit(json!({"type":"done","text":text,"tools":0,"prefix":prefix.sha256(),"stopped":false}));
+        return Ok(());
+    }
     cfg.validate()?;
     // Desktop is an explicit user surface: when Hub is enabled, expose real
     // asynchronous delegation instead of the legacy placeholder.
@@ -126,12 +132,13 @@ async fn request() -> Result<()> {
             format!("desktop:{session}"),
         ));
     }
-    let (rows, memory_rows) = tokio::join!(
+    let (rows, memory_rows, turn) = tokio::join!(
         sqlx::query_as::<_, (String, String, Option<Value>)>(
             "SELECT role, COALESCE(content, ''), tool_calls FROM (SELECT id, role, content, tool_calls FROM sessions WHERE session_id=$1 ORDER BY id DESC LIMIT 40) recent ORDER BY id"
         )
         .bind(session).fetch_all(&pool),
-        memories.retrieve(&input, 20),
+        memories.retrieve_for_chat(&input, 20),
+        crate::continuity::Turn::prepare(&pool,Some("desktop"),&input),
     );
     let rows = rows?;
     let history: Vec<Message> = rows
@@ -146,30 +153,18 @@ async fn request() -> Result<()> {
         })
         .collect();
     let injected = match memory_rows {
-        Ok(rows) => {
-            let items: Vec<(String, String)> = rows
-                .into_iter()
-                .map(|m| (m.prompt_kind(), m.content))
-                .collect();
-            let (block, _) = yq_core::tools::memory::build_memory_block(
-                &items,
-                yq_core::tools::memory::INJECTION_CHAR_BUDGET,
-            );
-            if block.is_empty() {
-                vec![]
-            } else {
-                vec![block]
-            }
-        }
+        Ok(rows) => turn.block(&turn.items(rows)),
         Err(e) => {
             tracing::warn!("desktop memory retrieval: {e}");
             vec![]
         }
     };
     let stop = crate::stop::StopSignal::new();
-    let response = agent.respond(
+    let response = agent.respond_with_context(
         &history,
         &injected,
+        turn.evidence.as_deref(),
+        None,
         &input,
         |text| emit(json!({"type":"delta", "text":text})),
         |p| {
@@ -191,26 +186,14 @@ async fn request() -> Result<()> {
         }
     }?;
     // Store a completed turn together. Retrying a failed request does not duplicate its user message.
-    let mut tx = pool.begin().await?;
-    for (role, text, evidence) in [
-        ("user", input.as_str(), None),
-        (
-            "assistant",
-            reply.text.as_str(),
-            Some(json!({"tool_trace":reply.tool_trace})),
-        ),
-    ] {
-        sqlx::query(
-            "INSERT INTO sessions (session_id, role, content, tool_calls) VALUES ($1,$2,$3,$4)",
-        )
-        .bind(session)
-        .bind(role)
-        .bind(text)
-        .bind(evidence)
-        .execute(&mut *tx)
-        .await?;
-    }
-    tx.commit().await?;
+    turn.archive_pair(
+        &pool,
+        session,
+        &input,
+        &reply.text,
+        json!({"tool_trace":reply.tool_trace}),
+    )
+    .await?;
     emit(
         json!({"type":"done", "text":reply.text, "tools":reply.tool_invocations,
         "prefix":reply.prefix_sha256, "stopped":stop.is_stopped()}),

@@ -25,6 +25,7 @@
 mod agent;
 mod checkpoint;
 mod config;
+mod continuity;
 mod delivery;
 mod desktop;
 mod desktop_notify;
@@ -229,6 +230,12 @@ enum Command {
     State {
         #[command(subcommand)]
         action: state::StateAction,
+    },
+
+    /// 个人时间线：核对原话、决策变迁与尚未办完的事
+    Continuity {
+        #[command(subcommand)]
+        action: continuity::Action,
     },
 
     /// 记忆相关操作
@@ -547,6 +554,7 @@ async fn main() -> Result<()> {
         }
         Command::State { action } => state::run(action).await,
         Command::Mem { action } => cmd_mem(action).await,
+        Command::Continuity { action } => continuity::run(action).await,
         Command::Hub { action } => cmd_hub(action).await,
         Command::Life { action } => life_cli::cmd_life(action).await,
         Command::Notices {
@@ -2411,6 +2419,14 @@ impl SessionStore {
         self
     }
 
+    fn continuity_origin(&self, key: &str) -> Option<&'static str> {
+        continuity::private_origin(
+            key,
+            self.trusted_private_session.as_deref(),
+            std::env::var("YQ_CONTINUITY_BRIDGE").ok().as_deref(),
+        )
+    }
+
     fn with_trusted_private_session(mut self, key: Option<String>) -> Self {
         self.trusted_private_session = key;
         self
@@ -2950,25 +2966,16 @@ async fn cmd_tui(debug_cache_prefix: bool) -> Result<()> {
                 yq_tui::TuiCommand::Exit => break,
                 yq_tui::TuiCommand::Cancel => continue,
             };
+            if let Some(text) = continuity::inspect(&pool, true, &input).await {
+                let _ = worker_tx.send(yq_tui::TuiEvent::Done { text, tools: 0 });
+                continue;
+            }
+            let turn = continuity::Turn::prepare(&pool, Some("tui"), &input).await;
             let injected = match memories_repo
-                .retrieve(&input, AgentConfig::default().memory_limit as usize)
+                .retrieve_for_chat(&input, AgentConfig::default().memory_limit as usize)
                 .await
             {
-                Ok(rows) => {
-                    let items = rows
-                        .iter()
-                        .map(|m| (m.prompt_kind(), m.content.clone()))
-                        .collect::<Vec<_>>();
-                    let (block, _) = yq_core::tools::memory::build_memory_block(
-                        &items,
-                        yq_core::tools::memory::INJECTION_CHAR_BUDGET,
-                    );
-                    if block.is_empty() {
-                        Vec::new()
-                    } else {
-                        vec![block]
-                    }
-                }
+                Ok(rows) => turn.block(&turn.items(rows)),
                 Err(error) => {
                     tracing::warn!("TUI 记忆检索失败，跳过注入: {error}");
                     Vec::new()
@@ -2976,9 +2983,11 @@ async fn cmd_tui(debug_cache_prefix: bool) -> Result<()> {
             };
             let stop = crate::stop::StopSignal::new();
             let outcome = {
-                let response = agent.respond(
+                let response = agent.respond_with_context(
                     &history,
                     &injected,
+                    turn.evidence.as_deref(),
+                    None,
                     &input,
                     |delta| {
                         let _ = worker_tx.send(yq_tui::TuiEvent::Delta(delta.to_string()));
@@ -3004,8 +3013,12 @@ async fn cmd_tui(debug_cache_prefix: bool) -> Result<()> {
             match outcome {
                 Ok(reply) => {
                     let evidence = serde_json::json!({"tool_trace": reply.tool_trace.clone()});
-                    let _ = sqlx::query("INSERT INTO sessions (session_id, role, content, tool_calls) VALUES ($1, 'user', $2, NULL), ($1, 'assistant', $3, $4)")
-                        .bind(session_id).bind(&input).bind(&reply.text).bind(evidence).execute(&pool).await;
+                    if let Err(e) = turn
+                        .archive_pair(&pool, session_id, &input, &reply.text, evidence)
+                        .await
+                    {
+                        tracing::warn!("TUI 会话归档失败: {e}");
+                    }
                     let assistant_msg = Message::assistant(reply.history_text());
                     if let Some(compacted) = reply.compacted_history {
                         history = compacted;
@@ -3222,14 +3235,28 @@ async fn last_session_summary(
     current: Uuid,
 ) -> Option<(chrono::DateTime<chrono::Utc>, String)> {
     let scope = format!("conversation:repl:{current}");
-    let row = sqlx::query_as::<_, (chrono::DateTime<chrono::Utc>, String)>(
-        "SELECT created_at, content FROM memories \
-         WHERE kind = 'session_summary' AND COALESCE(scope, '') <> $1 \
-         ORDER BY created_at DESC, id DESC LIMIT 1",
-    )
-    .bind(scope)
-    .fetch_optional(pool)
-    .await;
+    // Old archives may contain assistant speculation. Use an actual user
+    // turn of a known REPL session, never the assistant half of a summary.
+    let statement = if continuity::enabled() {
+        "WITH recent AS (
+            SELECT created_at, split_part(scope,':',3)::uuid AS sid
+            FROM memories WHERE kind='session_summary' AND scope<>$1
+              AND scope ~ '^conversation:repl:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+              AND (expires_at IS NULL OR expires_at>now())
+            ORDER BY created_at DESC,id DESC LIMIT 1)
+         SELECT recent.created_at,s.content FROM recent JOIN sessions s ON s.session_id=recent.sid
+         WHERE s.role='user' AND s.companion_origin='repl'
+           AND s.content IS NOT NULL AND s.created_at<=recent.created_at
+         ORDER BY s.id DESC LIMIT 1"
+    } else {
+        "SELECT created_at,content FROM memories WHERE kind='session_summary'
+        AND scope LIKE 'conversation:repl:%' AND scope<>$1 AND (expires_at IS NULL OR expires_at>now())
+        ORDER BY created_at DESC,id DESC LIMIT 1"
+    };
+    let row = sqlx::query_as::<_, (chrono::DateTime<chrono::Utc>, String)>(statement)
+        .bind(scope)
+        .fetch_optional(pool)
+        .await;
     match row {
         Ok(row) => row,
         Err(e) => {
@@ -3388,7 +3415,7 @@ async fn cmd_repl(
     println!("  模型: {} @ {}", llm_cfg.model, llm_cfg.base_url);
     println!("  输入内容开始对话；输入 exit / quit 或 Ctrl-D 退出");
     // 让用户知道 REPL 也认这些命令（此前打了会被当普通消息喂给模型）
-    println!("  可用命令：/new /model /usage /compress /help");
+    println!("  可用命令：/new /model /usage /compress /回忆 /help");
     if mode == InputMode::Pipe {
         // 管道里没有回车即发送的直觉，必须明说怎么分隔多条消息
         println!("  （管道输入：空行分隔多行消息）");
@@ -3420,10 +3447,10 @@ async fn cmd_repl(
     // 提示就不会出现 —— 判据在 `yq_core::prompt::recall`，这里不做二次判断。
     let mut welcome = if history.is_empty() {
         match last_session_summary(&pool, session_id).await {
-            Some((archived_at, summary)) => {
+            Some((archived_at, summary)) if continuity::eligible_welcome(&summary) => {
                 yq_core::prompt::welcome_back_hint(chrono::Utc::now(), archived_at, &summary)
             }
-            None => None,
+            _ => None,
         }
     } else {
         None
@@ -3466,6 +3493,10 @@ async fn cmd_repl(
         // 打 `/help` 会被当普通消息发给模型，让它即兴编一份帮助文本
         // （内容不可信，还可能漏掉真实命令）。文案一律取自 yq_qq 的共享
         // 构造函数，与 QQ serve 路径同一来源，绝不各写一份。
+        if let Some(text) = continuity::inspect(&pool, true, input).await {
+            println!("{text}");
+            continue;
+        }
         match handle_repl_command(input, &agent) {
             ReplCommand::Handled(text) => {
                 println!("{}", text);
@@ -3485,14 +3516,11 @@ async fn cmd_repl(
             ReplCommand::PassThrough => {}
         }
 
-        // 1) 写入用户消息（原始会话归档）
-        if let Err(e) =
-            sqlx::query("INSERT INTO sessions (session_id, role, content) VALUES ($1, 'user', $2)")
-                .bind(session_id)
-                .bind(input)
-                .execute(&pool)
-                .await
-        {
+        // 1) 写入用户原话，先于模型生成固定时序。
+        let mut turn = continuity::Turn::prepare(&pool, Some("repl"), input).await;
+        // 只给第一轮。上一场的发言属于历史用户资料，不能放在 system 消息里。
+        turn.attach_welcome(welcome.take());
+        if let Err(e) = turn.archive_user(&pool, session_id, input).await {
             tracing::warn!("写入用户消息失败: {}", e);
         }
 
@@ -3501,27 +3529,10 @@ async fn cmd_repl(
         // 用 build_memory_block 做**字符预算裁剪**：记忆条数会随使用增长，
         // 全量注入迟早吃爆 context。这里只把预算内的条目拼成一段文本。
         let injected: Vec<String> = match memories
-            .retrieve(input, agent_config_memory_limit() as usize)
+            .retrieve_for_chat(input, agent_config_memory_limit() as usize)
             .await
         {
-            Ok(rows) => {
-                let items: Vec<(String, String)> = rows
-                    .iter()
-                    .map(|m| (m.prompt_kind(), m.content.clone()))
-                    .collect();
-                let (block, taken) = yq_core::tools::memory::build_memory_block(
-                    &items,
-                    yq_core::tools::memory::INJECTION_CHAR_BUDGET,
-                );
-                if taken < rows.len() {
-                    tracing::debug!("记忆注入裁剪：{} 条中纳入 {} 条", rows.len(), taken);
-                }
-                if block.trim().is_empty() {
-                    Vec::new()
-                } else {
-                    vec![block]
-                }
-            }
+            Ok(rows) => turn.block(&turn.items(rows)),
             Err(e) => {
                 tracing::warn!("记忆检索失败（已跳过注入）: {}", e);
                 Vec::new()
@@ -3543,16 +3554,6 @@ async fn cmd_repl(
             None
         };
 
-        // 「上次聊到哪儿」只给第一轮：说过一次就够，之后靠对话历史自然承接。
-        // 与舞台调度同处动态区尾部，固定区字节不变。
-        let extra_context = match welcome.take() {
-            Some(hint) => Some(match stage_context {
-                Some(stage) => format!("{hint}\n\n{stage}"),
-                None => hint,
-            }),
-            None => stage_context,
-        };
-
         // 4) 调用 Agent（流式回调直接打印）
         print!("🤖 ");
         io::stdout().flush().ok();
@@ -3561,7 +3562,8 @@ async fn cmd_repl(
             .respond_with_context(
                 &history,
                 &injected,
-                extra_context.as_deref(),
+                turn.evidence.as_deref(),
+                stage_context.as_deref(),
                 input,
                 |delta| {
                     print!("{}", delta);
@@ -4016,29 +4018,26 @@ async fn cmd_serve(
                 let _message_permit = message_permit;
                 let _ = &active_guard; // 守卫随任务存活，Drop 时解除逐出保护
 
+                let origin = store.lock().await.continuity_origin(&key);
+                if let Some(text) = continuity::inspect(&pool, origin.is_some(), &msg.text).await {
+                    let action = match msg.kind {
+                        yq_qq::MessageKind::Private => {
+                            yq_onebot::Action::send_private_msg(msg.user_id, text)
+                        }
+                        yq_qq::MessageKind::Group => {
+                            yq_onebot::Action::send_group_msg(msg.group_id.unwrap_or(0), text)
+                        }
+                    };
+                    let _ = actions.send(action).await;
+                    return;
+                }
+                let turn = continuity::Turn::prepare(&pool, origin, &msg.text).await;
                 // 5a) 检索记忆注入（按字符预算裁剪，避免长会话吃爆 context）
                 let injected: Vec<String> = match memories
                     .retrieve(&msg.text, agent_config_memory_limit() as usize)
                     .await
                 {
-                    Ok(rows) => {
-                        let items: Vec<(String, String)> = rows
-                            .iter()
-                            .map(|m| (m.prompt_kind(), m.content.clone()))
-                            .collect();
-                        let (block, taken) = yq_core::tools::memory::build_memory_block(
-                            &items,
-                            yq_core::tools::memory::INJECTION_CHAR_BUDGET,
-                        );
-                        if taken < items.len() {
-                            tracing::debug!("记忆注入裁剪：{} 条中纳入 {} 条", items.len(), taken);
-                        }
-                        if block.trim().is_empty() {
-                            Vec::new()
-                        } else {
-                            vec![block]
-                        }
-                    }
+                    Ok(rows) => turn.block(&turn.items(rows)),
                     Err(e) => {
                         tracing::warn!("记忆检索失败（已跳过注入）: {}", e);
                         Vec::new()
@@ -4050,9 +4049,11 @@ async fn cmd_serve(
 
                 // 5c) 调 Agent（传入**该会话的** StopSignal，/stop 才能打断它）
                 let reply = match agent
-                    .respond(
+                    .respond_with_context(
                         &history,
                         &injected,
+                        turn.evidence.as_deref(),
+                        None,
                         &msg.text,
                         |_| {},
                         |progress| {
@@ -4087,13 +4088,9 @@ async fn cmd_serve(
                 };
 
                 // 5d) 归档会话消息
-                let _ = sqlx::query(
-                    "INSERT INTO sessions (session_id, role, content) VALUES ($1, 'user', $2)",
-                )
-                .bind(session_id)
-                .bind(&msg.text)
-                .execute(&pool)
-                .await;
+                if let Err(e) = turn.archive_user(&pool, session_id, &msg.text).await {
+                    tracing::warn!("OneBot 用户消息归档失败: {e}");
+                }
                 let _ = sqlx::query(
                     "INSERT INTO sessions (session_id, role, content) VALUES ($1, 'assistant', $2)",
                 )
@@ -4449,8 +4446,13 @@ async fn cmd_serve_official(probe: bool) -> Result<()> {
         if yq_qq::looks_like_command(&text) {
             // P0：`/compress` 在锁外跑 LLM（见 handle_official_command）。
             // 其余命令在两把锁内一次性完成。
-            let response =
-                handle_official_command(&text, &key, &store, &sessions, &official_verbose).await;
+            let owner = store.lock().await.continuity_origin(&key).is_some();
+            let response = match continuity::inspect(&pool, owner, &text).await {
+                Some(reply) => reply,
+                None => {
+                    handle_official_command(&text, &key, &store, &sessions, &official_verbose).await
+                }
+            };
 
             let plain = yq_qq::markdown_to_plain(&response);
             let parts = yq_qq::format_reply_with_limit(&plain, yq_qq::QQ_OFFICIAL_MAX_CHARS);
@@ -4676,30 +4678,18 @@ async fn handle_official_message(
     // 记忆注入（失败时降级但不静默）
     //
     // 按字符预算裁剪后再注入：官方 QQ 通道上下文更紧，全量记忆尤其危险。
+    let origin = store.lock().await.continuity_origin(&key);
+    let turn = continuity::Turn::prepare(&pool, origin, &text).await;
     let injected: Vec<String> = match memories
         .retrieve(&text, agent_config_memory_limit() as usize)
         .await
     {
         Ok(rows) => {
-            let items: Vec<(String, String)> = rows
-                .iter()
-                .map(|m| (m.prompt_kind(), m.content.clone()))
-                .collect();
+            let items = turn.items(rows);
             // 心迹开启时并入"今天做了什么"（同一份字符预算，
             // 心迹条目排最后：预算紧张先裁它，不裁既定事实）
             let items = life_cli::items_with_today(items, life.as_ref()).await;
-            let (block, taken) = yq_core::tools::memory::build_memory_block(
-                &items,
-                yq_core::tools::memory::INJECTION_CHAR_BUDGET,
-            );
-            if taken < items.len() {
-                tracing::debug!("记忆注入裁剪：{} 条中纳入 {} 条", items.len(), taken);
-            }
-            if block.trim().is_empty() {
-                Vec::new()
-            } else {
-                vec![block]
-            }
+            turn.block(&items)
         }
         Err(e) => {
             notifier
@@ -4760,9 +4750,11 @@ async fn handle_official_message(
     let verbose = verbose_flag.load(std::sync::atomic::Ordering::Relaxed);
 
     let result = agent
-        .respond(
+        .respond_with_context(
             &history,
             &injected,
+            turn.evidence.as_deref(),
+            None,
             &text,
             |_| {},
             |progress| {
@@ -4807,13 +4799,7 @@ async fn handle_official_message(
     };
 
     // 归档（失败时告知——否则用户以为对话被记录了，实际没有）
-    if let Err(e) =
-        sqlx::query("INSERT INTO sessions (session_id, role, content) VALUES ($1, 'user', $2)")
-            .bind(session_id)
-            .bind(&text)
-            .execute(&pool)
-            .await
-    {
+    if let Err(e) = turn.archive_user(&pool, session_id, &text).await {
         notifier
             .warn(&format!(
                 "用户消息归档失败（不影响本次回答，但历史会缺这条）\n原因：{e}"

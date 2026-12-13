@@ -84,7 +84,26 @@ pub fn build_chat_request_with_context(
     stream: bool,
     tools: Vec<ToolSpec>,
 ) -> AssembledRequest {
-    let mut messages: Vec<ChatMessage> = Vec::with_capacity(2 + history.len());
+    build_chat_request_with_evidence(
+        prefix, memories, None, context, history, user, config, stream, tools,
+    )
+}
+
+/// Historical first-person quotations are never system instructions. Keep
+/// them ephemeral, separate from both live user input and persistent history.
+#[allow(clippy::too_many_arguments)]
+pub fn build_chat_request_with_evidence(
+    prefix: &StaticPrefix,
+    memories: &[String],
+    evidence: Option<&str>,
+    context: Option<&str>,
+    history: &[Message],
+    user: &str,
+    config: &LlmConfig,
+    stream: bool,
+    tools: Vec<ToolSpec>,
+) -> AssembledRequest {
+    let mut messages: Vec<ChatMessage> = Vec::with_capacity(3 + history.len());
 
     // ── messages[0]：固定区全文。字节级固定，绝不掺入动态内容。 ──
     messages.push(ChatMessage::system(prefix.text()));
@@ -102,6 +121,9 @@ pub fn build_chat_request_with_context(
     }
 
     // ── 动态区：历史对话（顺序保持） ──
+    if let Some(data) = evidence.filter(|s| !s.trim().is_empty()) {
+        messages.push(ChatMessage::user(data));
+    }
     for h in history {
         // 原生协议：把 yq-core 消息里的工具调用 / 工具结果映射成 OpenAI 结构。
         // 文本协议下这些字段为空，映射产物与旧版字节一致。
