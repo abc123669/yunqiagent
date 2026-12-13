@@ -255,11 +255,13 @@ pub async fn episodes(pool: &PgPool, terms: &[String]) -> Result<Vec<Source>, sq
 }
 
 /// Reserve a *prompt opportunity*, not a delivery receipt. Explicit questions
-/// bypass the cooldown. Replacement heads start with a fresh chance.
+/// bypass the cooldown. A commitment explicitly routed to the local check-in
+/// desk is never also volunteered in chat. New heads start with a fresh chance.
 pub async fn offer(pool: &PgPool, row: &Source) -> Result<bool, sqlx::Error> {
     let result = sqlx::query(
         "UPDATE companion_heads h SET offered_at=clock_timestamp()
          WHERE topic=$1 AND lane='loop' AND turn_no=$2
+           AND NOT EXISTS (SELECT FROM companion_checkins c WHERE c.turn_no=h.turn_no)
            AND (offered_at IS NULL OR offered_at<now()-interval '24 hours')
            AND EXISTS (SELECT FROM companion_sources s WHERE s.turn_no=$2 AND s.state='open')
            AND NOT EXISTS (SELECT FROM companion_muted m WHERE m.topic=h.topic)",

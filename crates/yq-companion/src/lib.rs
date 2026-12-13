@@ -2,6 +2,7 @@
 //! Writes are explicit owner actions. No tool dispatch or goal mutation here.
 
 pub mod almanac;
+pub mod checkins;
 pub mod home;
 pub mod identity;
 pub mod paths;
