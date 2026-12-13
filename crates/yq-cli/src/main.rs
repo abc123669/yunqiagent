@@ -3097,6 +3097,32 @@ async fn load_session_history(pool: &sqlx::PgPool, session_id: Uuid) -> Vec<Mess
     }
 }
 
+/// 最近一份会话归档（`session_summary`），排除当前会话自己写的那一条。
+///
+/// 开场时读一次就够：只取一条、只 SELECT 两个普通列（`created_at` 与
+/// `content`），失败就当作「没有上次」—— 记不起上次不该让 REPL 开不了场。
+async fn last_session_summary(
+    pool: &sqlx::PgPool,
+    current: Uuid,
+) -> Option<(chrono::DateTime<chrono::Utc>, String)> {
+    let scope = format!("conversation:repl:{current}");
+    let row = sqlx::query_as::<_, (chrono::DateTime<chrono::Utc>, String)>(
+        "SELECT created_at, content FROM memories \
+         WHERE kind = 'session_summary' AND COALESCE(scope, '') <> $1 \
+         ORDER BY created_at DESC, id DESC LIMIT 1",
+    )
+    .bind(scope)
+    .fetch_optional(pool)
+    .await;
+    match row {
+        Ok(row) => row,
+        Err(e) => {
+            tracing::debug!("读取上次会话归档失败（按初次见面继续）: {}", e);
+            None
+        }
+    }
+}
+
 /// 把历史行映射成消息：只保留 user / assistant（工具结果行由 Agent 自己重建）。
 fn messages_from_history_rows(rows: Vec<HistoryRow>) -> Vec<Message> {
     rows.into_iter()
@@ -3255,6 +3281,20 @@ async fn cmd_repl(
         println!("  已接续会话 {session_id} 的最近 {} 条历史", history.len());
     }
 
+    // 「上次聊到哪儿」：只有全新会话（历史为空）才有这一行。
+    // 刚关掉又打开（<30 分钟）或归档太旧（>30 天）时函数自己返回 None，
+    // 提示就不会出现 —— 判据在 `yq_core::prompt::recall`，这里不做二次判断。
+    let mut welcome = if history.is_empty() {
+        match last_session_summary(&pool, session_id).await {
+            Some((archived_at, summary)) => {
+                yq_core::prompt::welcome_back_hint(chrono::Utc::now(), archived_at, &summary)
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
+
     loop {
         print!("> ");
         io::stdout().flush().ok();
@@ -3365,6 +3405,16 @@ async fn cmd_repl(
             None
         };
 
+        // 「上次聊到哪儿」只给第一轮：说过一次就够，之后靠对话历史自然承接。
+        // 与舞台调度同处动态区尾部，固定区字节不变。
+        let extra_context = match welcome.take() {
+            Some(hint) => Some(match stage_context {
+                Some(stage) => format!("{hint}\n\n{stage}"),
+                None => hint,
+            }),
+            None => stage_context,
+        };
+
         // 4) 调用 Agent（流式回调直接打印）
         print!("🤖 ");
         io::stdout().flush().ok();
@@ -3373,7 +3423,7 @@ async fn cmd_repl(
             .respond_with_context(
                 &history,
                 &injected,
-                stage_context.as_deref(),
+                extra_context.as_deref(),
                 input,
                 |delta| {
                     print!("{}", delta);
