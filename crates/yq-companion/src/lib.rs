@@ -1,6 +1,7 @@
 //! A personal agenda independent of whichever model, client or gateway is live.
 //! Writes are explicit owner actions. No tool dispatch or goal mutation here.
 
+pub mod almanac;
 pub mod home;
 pub mod identity;
 pub mod paths;

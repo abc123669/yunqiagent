@@ -597,6 +597,18 @@ async fn recall(pool: &PgPool, text: &str, offer: bool) -> Result<Vec<Source>, s
                     break;
                 }
             }
+            if let Some(match_row) = out.first() {
+                let related = yq_companion::almanac::related(pool, match_row.turn_no).await?;
+                for row in related {
+                    if signals::safe(&row.quote)
+                        && !out.iter().any(|r| r.turn_no == row.turn_no)
+                        && fits(&out, &row)
+                    {
+                        out.push(row);
+                        break;
+                    }
+                }
+            }
         }
     }
     Ok(out)
@@ -636,6 +648,9 @@ fn line(row: &Source) -> String {
         (_, "open") => "有待跟进（无定时送达凭证）",
         (_, "cancelled") => "已取消，不再提醒",
         (_, "done") => "已完成，无需跟进",
+        _ if row.lane == "episode" && !row.matched.is_empty() => {
+            "本人确认有关联的另一段经历（不要推断因果）"
+        }
         _ => "共同经历（不代表当前状态）",
     };
     let facet = if row.facet.is_empty() {
@@ -643,7 +658,7 @@ fn line(row: &Source) -> String {
     } else {
         format!("·{}", row.facet)
     };
-    let nickname = if row.matched == row.topic {
+    let nickname = if row.lane == "episode" || row.matched == row.topic {
         String::new()
     } else {
         format!("（也称{}）", row.matched)

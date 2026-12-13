@@ -137,6 +137,7 @@ pub struct Pulse {
     pub checked: usize,
     pub created: usize,
     pub retired: u64,
+    pub connections: u64,
 }
 
 /// The user's chosen cadence is the neutral interval. Repeated explicit
@@ -221,6 +222,7 @@ pub async fn pulse(pool: &PgPool, limit: i64) -> Result<Pulse> {
         .execute(&mut *tx)
         .await?;
     }
+    report.connections = crate::almanac::unfold(&mut tx, limit).await?;
     tx.commit().await?;
     Ok(report)
 }

@@ -11,6 +11,28 @@ use yq_companion::review::{self, Feedback};
 
 #[derive(Debug, Subcommand)]
 pub enum Action {
+    /// 由本人直接讲述的经历；年份为记录日 UTC
+    Moments {
+        #[arg(long)]
+        year: Option<i32>,
+        #[arg(long)]
+        before: Option<i64>,
+        #[arg(long, default_value_t = 12)]
+        limit: i64,
+    },
+    /// 查阅后台找出的跨时间线索，--kept 查看已认可的联系
+    Links {
+        #[arg(long)]
+        kept: bool,
+    },
+    /// 本人确认两条经历有关，允许在问及往事时带回另一条
+    Connect { link: i64 },
+    /// 拒绝或解除联系
+    Separate { link: i64 },
+    /// 不再回想某一段经历（不删除原始会话）
+    Hide { moment: i64 },
+    /// 恢复某一段经历
+    Reveal { moment: i64 },
     /// 无需模型配置的全屏离线手帐，F2 打开
     Desk,
     /// 个人手帐：称呼、接力、待核对的变化、可做的下一步与作品
@@ -108,6 +130,47 @@ pub async fn run(action: Option<Action>, json: bool, version: Option<i64>) -> Re
     yq_db::run_migrations(&pool).await?;
     let value = match action.unwrap_or(Action::Today) {
         Action::Studio { action } => studio::run(&pool, action).await?,
+        Action::Moments {
+            year,
+            before,
+            limit,
+        } => {
+            let rows = yq_companion::almanac::list(&pool, year, before, limit).await?;
+            if !json {
+                println!("{}", yq_companion::almanac::render(&rows));
+                return Ok(());
+            }
+            to_value(rows)?
+        }
+        Action::Links { kept } => {
+            let rows = yq_companion::almanac::links(&pool, kept, 12).await?;
+            if !json {
+                if rows.is_empty() {
+                    println!("暂无可见联系。")
+                }
+                for item in rows {
+                    println!("{}", item.render());
+                }
+                return Ok(());
+            }
+            to_value(rows)?
+        }
+        Action::Connect { link } => {
+            yq_companion::almanac::decide(&pool, link, true).await?;
+            serde_json::json!({"kept":link})
+        }
+        Action::Separate { link } => {
+            yq_companion::almanac::decide(&pool, link, false).await?;
+            serde_json::json!({"dismissed":link})
+        }
+        Action::Hide { moment } => {
+            yq_companion::almanac::veil(&pool, moment, true).await?;
+            serde_json::json!({"hidden":moment,"session_deleted":false})
+        }
+        Action::Reveal { moment } => {
+            yq_companion::almanac::veil(&pool, moment, false).await?;
+            serde_json::json!({"visible":moment})
+        }
         Action::Desk => return desk::offline(pool).await,
         Action::Home => {
             let home = yq_companion::home::home(&pool).await?;
@@ -151,7 +214,7 @@ pub async fn run(action: Option<Action>, json: bool, version: Option<i64>) -> Re
                     res=tokio::signal::ctrl_c()=>{res?;return Ok(())}
                     _=tick.tick()=>{
                         match review::pulse(&pool,16).await{
-                           Ok(report) if report.created>0=>println!("{}", serde_json::to_string(&report)?),
+                           Ok(report) if report.created>0 || report.connections>0=>println!("{}", serde_json::to_string(&report)?),
                            Ok(_)=>{},
                            Err(_)=>tracing::warn!("本轮回顾失败；保留进度，等待下一个周期"),
                         }

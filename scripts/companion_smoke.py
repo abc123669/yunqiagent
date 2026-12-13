@@ -339,7 +339,35 @@ def home(r, c):
     print('PASS participant labels, dynamic input only, reset, third-party and mute boundaries')
 
 
-CASES = {case.__name__:case for case in (journey, attention, handoff, changes, controls, concurrency, tuning, studio, tickets, home,)}
+def almanac(r, c):
+    r.chat('我第一次去了雾港天文台，带着一枚木船票。', 'repl')
+    assert len(c('moments')) == 1
+    r.sql("UPDATE companion_events SET noticed_at='2004-11-02T11:00:00Z' WHERE lane='episode'")
+    r.chat('我和姐姐回到雾港天文台，在屋顶看到了银河。')
+    assert len(c('moments', '--year', 2004)) == 1
+    assert c('pulse')['connections'] == 1
+    assert c('pulse')['connections'] == 0
+    edge = c('links')[0]
+    r.inspect('desktop', '/年轮 联系', ['目前只是线索', '木船票', '银河'])
+    r.probe('suggestion-is-not-proof', '还记得那次木船票的事情吗？', ['木船票'], ['银河'])
+    r.inspect('repl', '/年轮 关联 ' + str(edge['id']), ['带回相关经历'])
+    r.probe('kept-has-one-hop', '还记得那次木船票的事情吗？', ['木船票', '银河', '不要推断因果'])
+    r.probe('present-not-biography', '木船票值多少钱？', [], ['银河', '天文台'])
+    c('hide', edge['later'])
+    assert c('links', '--kept') == []
+    r.probe('hidden-stays-out', '还记得那次木船票的事情吗？', ['木船票'], ['银河'])
+    c('reveal', edge['later'])
+    assert len(c('links', '--kept')) == 1
+    r.command('continuity', 'mute', '银河')
+    assert c('links', '--kept') == []
+    r.command('continuity', 'unmute', '银河')
+    c('separate', edge['id'])
+    assert not c('links', '--kept') and (not c('links'))
+    assert all((x['passed'] for x in r.checks)), r.checks
+    print('PASS decades-apart synthetic dates, unconfirmed/confirmed one-hop recall, no present inference, hide and unlink')
+
+
+CASES = {case.__name__:case for case in (journey, attention, handoff, changes, controls, concurrency, tuning, studio, tickets, home, almanac,)}
 
 
 def main():

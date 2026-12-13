@@ -14,6 +14,7 @@ const GUIDE: &str = "同行 · 这些动作只更新本地旅程，不授权执�
 /同行 改成 步骤号 新描述
 /同行 接力 旅程号 · /接着 · /同行 取消接力
 /习惯 · /今日 · /跟进 · /为什么 跟进号
+/年轮 年份 · /年轮 联系 · /年轮 关联|分开 联系号 · /年轮 隐去|恢复 记录号
 /跟进 有用|少点 跟进号 · /跟进 稍后 跟进号 小时数";
 
 fn split(s: &str) -> (&str, &str) {
@@ -38,7 +39,7 @@ fn number(s: &str) -> Result<i64> {
 /// the agenda. Invalid control syntax must never fall through to the model.
 pub(super) fn control(text: &str) -> bool {
     let (cmd, rest) = split(text);
-    cmd == "/同行" || matches!(cmd, "/跟进" | "/inbox") && !rest.is_empty()
+    matches!(cmd, "/同行" | "/年轮") || matches!(cmd, "/跟进" | "/inbox") && !rest.is_empty()
 }
 
 pub(crate) async fn local(pool: &PgPool, input: &str) -> Option<String> {
@@ -54,6 +55,8 @@ pub(crate) async fn local(pool: &PgPool, input: &str) -> Option<String> {
     let (cmd, rest) = split(input);
     let result = if cmd == "/同行" {
         manage(pool, rest).await
+    } else if cmd == "/年轮" {
+        almanac(pool, rest).await
     } else {
         feedback(pool, rest).await
     };
@@ -63,6 +66,48 @@ pub(crate) async fn local(pool: &PgPool, input: &str) -> Option<String> {
             "操作未确认，请先刷新旅程状态再决定是否重试。".into()
         }
         Err(e) => format!("{}。用 /同行 看用法。", e),
+    })
+}
+
+async fn almanac(pool: &PgPool, rest: &str) -> Result<String> {
+    use yq_companion::almanac as book;
+    let (op, body) = split(rest);
+    Ok(match op {
+        "联系" | "已关联" if body.is_empty() => {
+            let rows = book::links(pool, op == "已关联", 4).await?;
+            if rows.is_empty() {
+                "暂时没有可核对的联系。".into()
+            } else {
+                rows.iter()
+                    .map(|r| r.render())
+                    .collect::<Vec<_>>()
+                    .join("\n\n")
+            }
+        }
+        "关联" | "分开" => {
+            book::decide(pool, number(body)?, op == "关联").await?;
+            if op == "关联" {
+                "以后问到这段往事时，可以带回相关经历。".into()
+            } else {
+                "这两段不再关联。".into()
+            }
+        }
+        "隐去" | "恢复" => {
+            book::veil(pool, number(body)?, op == "隐去").await?;
+            if op == "隐去" {
+                "此经历已从年轮和相伴回想中隐去。原始对话仍保留。".into()
+            } else {
+                "此经历已恢复。".into()
+            }
+        }
+        _ => {
+            let year = if rest.is_empty() {
+                None
+            } else {
+                Some(rest.parse::<i32>().context("请输入年份")?)
+            };
+            book::render(&book::list(pool, year, None, 6).await?)
+        }
     })
 }
 

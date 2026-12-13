@@ -239,8 +239,7 @@ pub async fn episodes(pool: &PgPool, terms: &[String]) -> Result<Vec<Source>, sq
            HAVING count(*)>=2 OR bool_or(q.term = ANY($2::text[]))
          )
          SELECT s.*,'' AS matched FROM hits h
-         CROSS JOIN LATERAL (SELECT * FROM companion_sources WHERE turn_no=h.turn_no LIMIT 1) s
-         WHERE NOT EXISTS (SELECT FROM companion_muted m WHERE strpos(lower(s.quote),m.topic)>0)
+         CROSS JOIN LATERAL (SELECT * FROM companion_moments WHERE turn_no=h.turn_no LIMIT 1) s
          ORDER BY h.hits DESC, s.turn_no DESC LIMIT 24",
     )
     .bind(terms)

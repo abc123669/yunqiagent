@@ -17,6 +17,7 @@ pub struct Home {
     pub today: Vec<paths::Next>,
     pub inbox: Vec<review::Card>,
     pub drafts: Vec<studio::Summary>,
+    pub has_connection: bool,
 }
 
 pub async fn home(pool: &PgPool) -> Result<Home> {
@@ -35,6 +36,7 @@ pub async fn home(pool: &PgPool) -> Result<Home> {
         today: paths::today(pool).await?,
         inbox: review::inbox(pool).await?,
         drafts: studio::list(pool).await?,
+        has_connection: !crate::almanac::links(pool, false, 1).await?.is_empty(),
     })
 }
 
@@ -75,6 +77,9 @@ impl Home {
             for d in self.drafts.iter().take(4) {
                 let _ = write!(out, "\n#{} {} · {}", d.id, d.topic, d.title);
             }
+        }
+        if self.has_connection {
+            out.push_str("\n\n年轮 · 有两段往事或许有关。用 /年轮 联系 核对。");
         }
         out.push_str("\n\n/同行 管理旅程 · /习惯 核对偏好 · /回忆 查原话");
         out
