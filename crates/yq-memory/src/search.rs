@@ -400,6 +400,7 @@ struct SearchRow {
     route: i32,
     route_rank: i64,
     unverified: bool,
+    superseded: bool,
 }
 
 #[derive(Clone)]
@@ -457,7 +458,8 @@ impl Searcher {
             r#"
             WITH vec AS (
                 SELECT id, kind, content, COALESCE(importance, 0.5) AS importance, created_at,
-                       COALESCE(meta->>'verification' = 'unverified', FALSE) AS unverified, 0 AS route,
+                       COALESCE(meta->>'verification' = 'unverified', FALSE) AS unverified,
+                       COALESCE(meta->>'lifecycle' = 'superseded', FALSE) AS superseded, 0 AS route,
                        row_number() OVER (ORDER BY embedding <=> CAST($2::text AS vector)) AS route_rank
                 FROM memories
                 WHERE CAST($2::text AS vector) IS NOT NULL AND embedding IS NOT NULL
@@ -470,7 +472,8 @@ impl Searcher {
             ),
             ft AS (
                 SELECT id, kind, content, COALESCE(importance, 0.5) AS importance, created_at,
-                       COALESCE(meta->>'verification' = 'unverified', FALSE) AS unverified, 1 AS route,
+                       COALESCE(meta->>'verification' = 'unverified', FALSE) AS unverified,
+                       COALESCE(meta->>'lifecycle' = 'superseded', FALSE) AS superseded, 1 AS route,
                        row_number() OVER (ORDER BY ts_rank(fts, plainto_tsquery('simple', $1)) DESC) AS route_rank
                 FROM memories
                 WHERE fts @@ plainto_tsquery('simple', $1)
@@ -481,7 +484,8 @@ impl Searcher {
             ),
             rec AS (
                 SELECT id, kind, content, COALESCE(importance, 0.5) AS importance, created_at,
-                       COALESCE(meta->>'verification' = 'unverified', FALSE) AS unverified, 2 AS route,
+                       COALESCE(meta->>'verification' = 'unverified', FALSE) AS unverified,
+                       COALESCE(meta->>'lifecycle' = 'superseded', FALSE) AS superseded, 2 AS route,
                        row_number() OVER (ORDER BY created_at DESC, importance DESC) AS route_rank
                 FROM memories
                 WHERE (expires_at IS NULL OR expires_at > now())
@@ -494,7 +498,8 @@ impl Searcher {
                 -- 不在 SQL 里按 bigram 过滤：参数个数不定，LIKE 拼接不可扩展，
                 -- 且无 pg_trgm 索引可用；拉窗口进 Rust 打分（见模块头上限说明）。
                 SELECT id, kind, content, COALESCE(importance, 0.5) AS importance, created_at,
-                       COALESCE(meta->>'verification' = 'unverified', FALSE) AS unverified, 3 AS route,
+                       COALESCE(meta->>'verification' = 'unverified', FALSE) AS unverified,
+                       COALESCE(meta->>'lifecycle' = 'superseded', FALSE) AS superseded, 3 AS route,
                        row_number() OVER (ORDER BY id DESC) AS route_rank
                 FROM memories
                 WHERE (expires_at IS NULL OR expires_at > now())
@@ -502,7 +507,7 @@ impl Searcher {
                 ORDER BY id DESC
                 LIMIT $4
             )
-            SELECT id, kind, content, importance, created_at, route, route_rank, unverified
+            SELECT id, kind, content, importance, created_at, route, route_rank, unverified, superseded
             FROM (
                 SELECT * FROM vec
                 UNION ALL
@@ -556,6 +561,11 @@ impl Searcher {
         let unverified_ids: std::collections::BTreeSet<_> = rows
             .iter()
             .filter(|row| row.unverified)
+            .map(|row| row.id)
+            .collect();
+        let superseded_ids: std::collections::BTreeSet<_> = rows
+            .iter()
+            .filter(|row| row.superseded)
             .map(|row| row.id)
             .collect();
 
@@ -620,6 +630,9 @@ impl Searcher {
         for hit in &mut fused {
             if unverified_ids.contains(&hit.id) {
                 hit.score *= 0.90;
+            }
+            if superseded_ids.contains(&hit.id) {
+                hit.score *= 0.35;
             }
         }
         fused.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.id.cmp(&b.id)));

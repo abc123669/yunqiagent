@@ -576,6 +576,7 @@ mod tests {
                 },
             ],
             tool_result: None,
+            images: Vec::new(),
         });
         hist.push(Message {
             role: Role::Tool,
@@ -587,6 +588,7 @@ mod tests {
                 content: "file a".into(),
                 is_error: false,
             }),
+            images: Vec::new(),
         });
         hist.push(Message {
             role: Role::Tool,
@@ -598,6 +600,7 @@ mod tests {
                 content: "file b".into(),
                 is_error: false,
             }),
+            images: Vec::new(),
         });
         hist.push(Message::assistant("已读完两个文件。"));
         hist.push(Message::user("继续下一步。"));

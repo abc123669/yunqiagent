@@ -8,6 +8,7 @@
 //!   · 工具**结果**只能进入动态区，绝不出现在固定区
 //!   · 所有标识符 snake_case
 
+pub mod ask_user;
 pub mod bash;
 pub mod delegate;
 pub mod distributed_task;
@@ -250,6 +251,19 @@ impl ToolRegistry {
         boundary: Option<WorkspaceBoundary>,
         fetcher: Option<fetch::FetchFn>,
     ) -> Self {
+        Self::with_all_tools(memories, master, delegator, boundary, fetcher, None)
+    }
+
+    /// 全量工具构造（固定顺序 0..=11，末尾追加 `ask_user` 主动反问工具，
+    /// 前 11 个工具的索引与定义字节完全不变）。
+    pub fn with_all_tools(
+        memories: yq_memory::Memories,
+        master: Option<yq_master::MasterStore>,
+        delegator: Option<delegate::DelegateFn>,
+        boundary: Option<WorkspaceBoundary>,
+        fetcher: Option<fetch::FetchFn>,
+        asker: Option<ask_user::AskUserFn>,
+    ) -> Self {
         let search_boundary = boundary.clone();
         let mut reg = Self::new_default_with_delegator(delegator, boundary);
         reg.tools.push(Box::new(memory::MemoryTool::new(memories)));
@@ -262,7 +276,19 @@ impl ToolRegistry {
         reg.tools.push(Box::new(fetch::FetchTool::new(fetcher)));
         reg.tools
             .push(Box::new(search::SearchTool::with_boundary(search_boundary)));
+        reg.tools.push(Box::new(ask_user::AskUserTool::new(asker)));
         reg
+    }
+
+    /// 替换已注册的 `ask_user` 回调（例如 REPL 接线终端提问器），保持工具顺序绝对不变。
+    pub fn set_asker(&mut self, asker: Option<ask_user::AskUserFn>) {
+        if let Some(slot) = self
+            .tools
+            .iter_mut()
+            .find(|t| t.definition().name == "ask_user")
+        {
+            *slot = Box::new(ask_user::AskUserTool::new(asker));
+        }
     }
 
     pub fn retain(&mut self, allowed: &[&str]) {
@@ -274,9 +300,35 @@ impl ToolRegistry {
     pub fn render_for_remote_chat() -> String {
         format!(
             "[tool 0] name=memory\ndescription=检索和维护当前会话记忆。\ninput_schema={}\n\
-             [tool 1] name=todo\ndescription=维护当前会话的任务清单。\ninput_schema={}\n",
+             [tool 1] name=todo\ndescription=维护当前会话的任务清单。\ninput_schema={}\n\
+             [tool 2] name=ask_user\ndescription={}\ninput_schema={}\n",
             memory::MEMORY_SCHEMA,
             todo::TODO_SCHEMA,
+            ask_user::ASK_USER_DESCRIPTION,
+            ask_user::ASK_USER_SCHEMA,
+        )
+    }
+
+    /// 远程聊天经认证通过的管理员/本人只读扩展前缀（固定顺序，KV-cache 友好）。
+    pub fn render_for_remote_admin_readonly() -> String {
+        format!(
+            "[tool 0] name=read\ndescription=读取工作区内的文本文件内容（只读）。\ninput_schema={}\n\
+             [tool 1] name=memory\ndescription=检索和维护当前会话记忆。\ninput_schema={}\n\
+             [tool 2] name=todo\ndescription=维护当前会话的任务清单。\ninput_schema={}\n\
+             [tool 3] name=persona\ndescription={}\ninput_schema={}\n\
+             [tool 4] name=fetch\ndescription={}\ninput_schema={}\n\
+             [tool 5] name=search\ndescription=在工作区里按文件名或文件内容找东西（只读）。\ninput_schema={}\n\
+             [tool 6] name=ask_user\ndescription={}\ninput_schema={}\n",
+            read::ReadTool::default().definition().input_schema,
+            memory::MEMORY_SCHEMA,
+            todo::TODO_SCHEMA,
+            crate::persona::tool::PERSONA_DESCRIPTION,
+            crate::persona::tool::PERSONA_SCHEMA,
+            fetch::PLACEHOLDER_DESCRIPTION,
+            fetch::FETCH_INPUT_SCHEMA,
+            search::SEARCH_SCHEMA_FOR_PREFIX,
+            ask_user::ASK_USER_DESCRIPTION,
+            ask_user::ASK_USER_SCHEMA,
         )
     }
 
@@ -419,6 +471,15 @@ impl ToolRegistry {
         out.push_str(search::SEARCH_SCHEMA_FOR_PREFIX);
         out.push('\n');
 
+        // Index 11 is the interactive/async clarification tool (`ask_user`).
+        out.push_str("[tool 11] name=ask_user\n");
+        out.push_str("description=");
+        out.push_str(ask_user::ASK_USER_DESCRIPTION);
+        out.push('\n');
+        out.push_str("input_schema=");
+        out.push_str(ask_user::ASK_USER_SCHEMA);
+        out.push('\n');
+
         out
     }
 }
@@ -460,7 +521,9 @@ mod registry_tests {
         assert!(rendered.contains("[tool 9] name=fetch\n"), "{rendered}");
         // 索引 10 = search：同样只能追加，不重排前面的工具
         assert!(rendered.contains("[tool 10] name=search\n"), "{rendered}");
-        assert!(!rendered.contains("[tool 11]"), "{rendered}");
+        // 索引 11 = ask_user：追加在末尾，前 11 个工具顺序不变
+        assert!(rendered.contains("[tool 11] name=ask_user\n"), "{rendered}");
+        assert!(!rendered.contains("[tool 12]"), "{rendered}");
         let persona_at = rendered.find("[tool 8] name=persona").expect("persona");
         let fetch_at = rendered.find("[tool 9] name=fetch").expect("fetch");
         assert!(persona_at < fetch_at);

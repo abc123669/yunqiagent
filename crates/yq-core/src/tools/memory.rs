@@ -29,7 +29,7 @@ use serde_json::Value;
 
 use crate::message::Message;
 use crate::tools::{Tool, ToolDefinition, ToolError};
-use yq_memory::{Memories, ModelEdit};
+use yq_memory::{ArchiveReason, Memories, ModelEdit, RerankConfig, rerank_hits, search::SearchHit};
 
 /// 单条记忆的字符上限。
 ///
@@ -41,7 +41,7 @@ pub const MAX_ENTRY_CHARS: usize = 2000;
 ///
 /// 注意：`input_schema` 是 `&'static str` 字面量 —— 进固定区的内容
 /// **绝不**经 `serde_json::Value` 序列化（保字节稳定）。
-pub const MEMORY_SCHEMA: &str = r#"{"type":"object","properties":{"action":{"type":"string","enum":["add","replace","remove","list","search","history"],"description":"add=新增一条记忆；replace=改已有；remove=删；list=预览；search=按 query 检索"},"kind":{"type":"string","enum":["user","env","skill","session_summary"],"description":"记忆类别：user=用户身份偏好；env=环境与项目事实；skill=可复用流程；session_summary=会话归档"},"content":{"type":"string","description":"记忆正文（add/replace 必填）。写成陈述性事实，不要写成给自己的指令"},"id":{"type":"integer","description":"history 的记忆 ID"},"query":{"type":"string","description":"search 的检索词"},"old_text":{"type":"string","description":"replace/remove 用它定位目标：一段能唯一识别该条记忆的短文本"},"importance":{"type":"number","description":"重要度 0~1（可选，默认 0.5）。越高越优先注入后续对话"}},"required":["action"]}"#;
+pub const MEMORY_SCHEMA: &str = r#"{"type":"object","properties":{"action":{"type":"string","enum":["add","replace","remove","list","search","history","archive","restore","archived"],"description":"add=新增一条记忆；replace=改已有；remove=删；list=预览；search=按 query 检索；history=历史修订；archive=冷归档；restore=一键恢复归档/降权记忆；archived=查看冷归档"},"kind":{"type":"string","enum":["user","env","skill","session_summary"],"description":"记忆类别：user=用户身份偏好；env=环境与项目事实；skill=可复用流程；session_summary=会话归档"},"content":{"type":"string","description":"记忆正文（add/replace 必填）。写成陈述性事实，不要写成给自己的指令"},"id":{"type":"integer","description":"history/archive/restore 的记忆 ID"},"query":{"type":"string","description":"search 的检索词"},"old_text":{"type":"string","description":"replace/remove 用它定位目标：一段能唯一识别该条记忆的短文本"},"reason":{"type":"string","description":"archive 时的简短原因"},"importance":{"type":"number","description":"重要度 0~1（可选，默认 0.5）。越高越优先注入后续对话"}},"required":["action"]}"#;
 
 /// 记忆工具。
 pub struct MemoryTool {
@@ -104,8 +104,70 @@ impl Tool for MemoryTool {
                 }
                 Ok(build_memory_block(&items, INJECTION_CHAR_BUDGET).0)
             }
+            "archive" => {
+                let id = args
+                    .get("id")
+                    .and_then(Value::as_i64)
+                    .ok_or(ToolError::MissingArgument("id"))?;
+                let note = args
+                    .get("reason")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("模型主动冷归档")
+                    .trim()
+                    .to_string();
+                let reason = ArchiveReason::Manual { note };
+                match self
+                    .memories
+                    .archive(id, &reason, "agent_tool")
+                    .await
+                    .map_err(|e| ToolError::Other(format!("冷归档失败: {e}")))?
+                {
+                    Some(audit_id) => Ok(format!(
+                        "已将记忆 id={id} 移入冷归档（audit_id={audit_id}），随时可用 action=restore 恢复。"
+                    )),
+                    None => Ok(format!("未找到可归档的生效记忆 id={id}。")),
+                }
+            }
+            "restore" => {
+                let id = args
+                    .get("id")
+                    .and_then(Value::as_i64)
+                    .ok_or(ToolError::MissingArgument("id"))?;
+                let restored = self
+                    .memories
+                    .restore(id, "agent_tool")
+                    .await
+                    .map_err(|e| ToolError::Other(format!("恢复失败: {e}")))?;
+                if restored {
+                    Ok(format!("已恢复记忆 id={id} 为生效状态。"))
+                } else {
+                    Ok(format!("未找到可恢复的冷归档或降权记忆 id={id}。"))
+                }
+            }
+            "archived" => {
+                let rows = self
+                    .memories
+                    .list_archived(20)
+                    .await
+                    .map_err(|e| ToolError::Other(format!("读取归档失败: {e}")))?;
+                if rows.is_empty() {
+                    return Ok("当前没有冷归档记忆。".into());
+                }
+                let mut out = format!("冷归档记忆（共 {} 条）：\n", rows.len());
+                for r in rows {
+                    let preview: String = r.content.chars().take(60).collect();
+                    out.push_str(&format!(
+                        "· id={} [{}] 原因={} {}\n",
+                        r.id,
+                        r.kind,
+                        r.reason.as_deref().unwrap_or("-"),
+                        preview
+                    ));
+                }
+                Ok(out)
+            }
             other => Err(ToolError::InvalidArguments(format!(
-                "未知 action `{}`（应为 add / replace / remove / list / search / history）",
+                "未知 action `{}`（应为 add / replace / remove / list / search / history / archive / restore / archived）",
                 other
             ))),
         }
@@ -147,17 +209,31 @@ impl MemoryTool {
             .unwrap_or(0.5)
             .clamp(0.0, 1.0) as f32;
 
-        let (id, created) = self
+        let outcome = self
             .memories
-            .remember(kind_enum, content.trim(), importance)
+            .remember_resolving(kind_enum, content.trim(), importance, "agent_tool")
             .await
             .map_err(|e| ToolError::Other(format!("写入记忆失败: {e}")))?;
 
-        Ok(if created {
-            format!("已保存待核实记忆（id={id} kind={kind_enum}）。")
-        } else {
-            format!("这条记忆已存在（id={id}）。")
-        })
+        if !outcome.created {
+            return Ok(format!("这条记忆已存在（id={}）。", outcome.id));
+        }
+        let mut msg = format!("已保存待核实记忆（id={} kind={kind_enum}）。", outcome.id);
+        if !outcome.superseded.is_empty() {
+            msg.push_str(&format!(
+                "已自动降权归档 {} 条冲突旧记忆（ids={:?}）。",
+                outcome.superseded.len(),
+                outcome.superseded
+            ));
+        }
+        if !outcome.pending_conflicts.is_empty() {
+            msg.push_str(&format!(
+                "发现与 {} 条已确认事实冲突（ids={:?}），已登记待用户确认。",
+                outcome.pending_conflicts.len(),
+                outcome.pending_conflicts
+            ));
+        }
+        Ok(msg)
     }
 
     async fn search(&self, args: &Value) -> Result<String, ToolError> {
@@ -169,17 +245,22 @@ impl MemoryTool {
         }
         let hits = self
             .memories
-            .retrieve(&query, 8)
+            .retrieve(&query, 16)
             .await
             .map_err(|e| ToolError::Other(format!("检索记忆失败: {e}")))?;
         if hits.is_empty() {
             return Ok("没有找到相关记忆。".to_string());
         }
-        let items = hits
-            .into_iter()
-            .map(|hit| (hit.prompt_kind(), hit.content))
-            .collect::<Vec<_>>();
-        Ok(build_memory_block(&items, INJECTION_CHAR_BUDGET).0)
+        let (block, _taken, ids) =
+            build_context_aware_memory_block(&hits, &query, &[], INJECTION_CHAR_BUDGET);
+        if !ids.is_empty() {
+            let _ = self.memories.record_recall(&ids).await;
+        }
+        if block.is_empty() {
+            Ok("没有找到相关记忆。".to_string())
+        } else {
+            Ok(block)
+        }
     }
 
     /// 替换一条已有记忆（用短唯一子串定位）。
@@ -380,6 +461,31 @@ pub fn build_memory_block(items: &[(String, String)], budget: usize) -> (String,
         return (String::new(), 0);
     }
     (out, taken)
+}
+
+/// 语境敏感的二次精筛记忆块组装：
+/// 在 RRF 粗召回后结合当前问句与近期对话上下文做重排 + 近重复抑制，返回 `(记忆块, 条数, 选中 IDs)`。
+/// 调用方可把 `选中 IDs` 传给 `Memories::record_recall` 用于遗忘评分统计。
+pub fn build_context_aware_memory_block(
+    hits: &[SearchHit],
+    query: &str,
+    recent_context: &[&str],
+    budget: usize,
+) -> (String, usize, Vec<i64>) {
+    if hits.is_empty() || budget == 0 {
+        return (String::new(), 0, Vec::new());
+    }
+    let reranked = rerank_hits(hits, query, recent_context, budget, RerankConfig::default());
+    if reranked.is_empty() {
+        return (String::new(), 0, Vec::new());
+    }
+    let items: Vec<(String, String)> = reranked
+        .iter()
+        .map(|r| (r.hit.prompt_kind(), r.hit.content.clone()))
+        .collect();
+    let (block, taken) = build_memory_block(&items, budget);
+    let ids: Vec<i64> = reranked.into_iter().take(taken).map(|r| r.hit.id).collect();
+    (block, taken, ids)
 }
 
 /// 把记忆块包成一条 user 消息（追加进动态区，不影响固定区）。

@@ -10,7 +10,17 @@
 //! 阶段一提供：写入、按 kind/scope 过滤查询。检索（RRF 融合）见 `search` 模块。
 
 pub mod embedding;
+pub mod lifecycle;
+pub mod rerank;
 pub mod search;
+
+pub use lifecycle::{
+    ArchiveReason, ArchivedMemory, AuditEntry, Conflict, ConflictKind, ConsolidationPolicy,
+    ConsolidationReport, DistilledFact, LIFECYCLE_ACTIVE, LIFECYCLE_ARCHIVED, LIFECYCLE_SUPERSEDED,
+    LifecycleItem, PlannedAction, RememberOutcome, detect_contradiction, distill_facts,
+    forgetting_score, plan_consolidation, recent_audit, write_audit,
+};
+pub use rerank::{RerankConfig, RerankedHit, rerank_hits, rerank_pairs};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};

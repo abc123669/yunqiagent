@@ -42,8 +42,20 @@ pub struct ChatToolCall {
     pub function: FunctionCallPayload,
 }
 
+/// OpenAI Vision `image_url` 内容片段。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageUrlPart {
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
 /// 一条 chat 消息（OpenAI 格式）。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// 当 `image_urls` 为空时，序列化 `"content"` 为普通字符串（与旧版逐字节一致）；
+/// 当 `image_urls` 非空时，序列化 `"content"` 为 OpenAI Vision 标准的多模态数组
+/// `[{"type":"text","text":...}, {"type":"image_url","image_url":{...}}]`。
+#[derive(Debug, Clone, Deserialize)]
 pub struct ChatMessage {
     /// 角色：system / user / assistant / tool
     pub role: String,
@@ -65,6 +77,59 @@ pub struct ChatMessage {
     /// `role == "tool"` 的结果消息携带的配对 ID。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
+    /// 多模态视觉图片列表（OpenAI Vision 协议；为空时完全不改变序列化字节）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub image_urls: Vec<ImageUrlPart>,
+}
+
+impl Serialize for ChatMessage {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut fields = 2usize; // role + content
+        if self.reasoning_content.is_some() {
+            fields += 1;
+        }
+        if !self.tool_calls.is_empty() {
+            fields += 1;
+        }
+        if self.tool_call_id.is_some() {
+            fields += 1;
+        }
+        let mut s = serializer.serialize_struct("ChatMessage", fields)?;
+        s.serialize_field("role", &self.role)?;
+        if self.image_urls.is_empty() {
+            s.serialize_field("content", &self.content)?;
+        } else {
+            let mut parts: Vec<serde_json::Value> = Vec::with_capacity(1 + self.image_urls.len());
+            if !self.content.is_empty() {
+                parts.push(serde_json::json!({
+                    "type": "text",
+                    "text": self.content,
+                }));
+            }
+            for img in &self.image_urls {
+                let mut obj = serde_json::json!({ "url": img.url });
+                if let Some(detail) = &img.detail {
+                    obj["detail"] = serde_json::json!(detail);
+                }
+                parts.push(serde_json::json!({
+                    "type": "image_url",
+                    "image_url": obj,
+                }));
+            }
+            s.serialize_field("content", &parts)?;
+        }
+        if let Some(rc) = &self.reasoning_content {
+            s.serialize_field("reasoning_content", rc)?;
+        }
+        if !self.tool_calls.is_empty() {
+            s.serialize_field("tool_calls", &self.tool_calls)?;
+        }
+        if let Some(id) = &self.tool_call_id {
+            s.serialize_field("tool_call_id", id)?;
+        }
+        s.end()
+    }
 }
 
 impl ChatMessage {
@@ -76,6 +141,7 @@ impl ChatMessage {
             reasoning_content: None,
             tool_calls: Vec::new(),
             tool_call_id: None,
+            image_urls: Vec::new(),
         }
     }
 
@@ -87,6 +153,19 @@ impl ChatMessage {
             reasoning_content: None,
             tool_calls: Vec::new(),
             tool_call_id: None,
+            image_urls: Vec::new(),
+        }
+    }
+
+    /// 构造多模态 user 消息（文本 + OpenAI Vision `image_url`）。
+    pub fn user_with_images(content: impl Into<String>, image_urls: Vec<ImageUrlPart>) -> Self {
+        Self {
+            role: "user".to_string(),
+            content: content.into(),
+            reasoning_content: None,
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            image_urls,
         }
     }
 
@@ -98,6 +177,7 @@ impl ChatMessage {
             reasoning_content: None,
             tool_calls: Vec::new(),
             tool_call_id: None,
+            image_urls: Vec::new(),
         }
     }
 
@@ -109,6 +189,7 @@ impl ChatMessage {
             reasoning_content: None,
             tool_calls,
             tool_call_id: None,
+            image_urls: Vec::new(),
         }
     }
 
@@ -120,6 +201,7 @@ impl ChatMessage {
             reasoning_content: None,
             tool_calls: Vec::new(),
             tool_call_id: Some(tool_call_id.into()),
+            image_urls: Vec::new(),
         }
     }
 }

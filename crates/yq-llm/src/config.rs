@@ -69,6 +69,9 @@ pub struct LlmConfig {
     /// **降级链**：主模型失败时按序尝试
     #[serde(default)]
     pub fallback: Vec<FallbackEntry>,
+    /// 是否启用 OpenAI Vision 多模态图片输入（默认 false；关闭时自动优雅降级为文字描述）。
+    #[serde(default)]
+    pub vision_enabled: bool,
 }
 
 impl Default for LlmConfig {
@@ -87,6 +90,7 @@ impl Default for LlmConfig {
             timeout_secs: 120,
             ca_bundle: None,
             fallback: Vec::new(),
+            vision_enabled: false,
         }
     }
 }
@@ -171,6 +175,13 @@ impl LlmConfig {
         {
             if !v.trim().is_empty() {
                 cfg.ca_bundle = Some(PathBuf::from(v.trim()));
+            }
+        }
+        if let Ok(v) = std::env::var("YQ_LLM_VISION_ENABLED") {
+            match v.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" | "on" => cfg.vision_enabled = true,
+                "0" | "false" | "no" | "off" => cfg.vision_enabled = false,
+                _ => {}
             }
         }
 

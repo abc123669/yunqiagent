@@ -19,7 +19,7 @@ use yq_core::message::Message;
 use yq_core::prompt::StaticPrefix;
 
 use crate::config::LlmConfig;
-use crate::types::{ChatMessage, ChatRequest, StreamOptions, ToolSpec};
+use crate::types::{ChatMessage, ChatRequest, ImageUrlPart, StreamOptions, ToolSpec};
 
 /// 组装结果（含诊断信息）。
 #[derive(Debug, Clone)]
@@ -115,6 +115,7 @@ pub fn build_chat_request_with_context(
                     reasoning_content: None,
                     tool_calls: Vec::new(),
                     tool_call_id: None,
+                    image_urls: Vec::new(),
                 }
             }
         } else if !h.tool_calls.is_empty() {
@@ -132,6 +133,8 @@ pub fn build_chat_request_with_context(
                 })
                 .collect();
             ChatMessage::assistant_with_calls(h.content.clone(), calls)
+        } else if !h.images.is_empty() && h.role == yq_core::message::Role::User {
+            build_multimodal_user_message(&h.content, &h.images, config.vision_enabled)
         } else {
             ChatMessage {
                 role: h.role.as_str().to_string(),
@@ -139,6 +142,7 @@ pub fn build_chat_request_with_context(
                 reasoning_content: None,
                 tool_calls: Vec::new(),
                 tool_call_id: None,
+                image_urls: Vec::new(),
             }
         };
         messages.push(msg);
@@ -161,7 +165,16 @@ pub fn build_chat_request_with_context(
     }
 
     if !user.is_empty() {
-        messages.push(ChatMessage::user(user));
+        let (clean_text, inline_images) = yq_core::message::extract_inline_image_refs(user);
+        if inline_images.is_empty() {
+            messages.push(ChatMessage::user(user));
+        } else {
+            messages.push(build_multimodal_user_message(
+                &clean_text,
+                &inline_images,
+                config.vision_enabled,
+            ));
+        }
     }
 
     let dynamic_messages = messages.len() - 1;
@@ -199,6 +212,38 @@ pub fn build_chat_request_with_context(
         prefix_sha256: prefix.sha256().to_string(),
         prefix_bytes: prefix.len(),
         dynamic_messages,
+    }
+}
+
+/// 构造多模态用户消息：开启视觉时编码为 OpenAI Vision `image_url` 数组；
+/// 未开启视觉时优雅降级为可读的文字说明，绝不触发纯文本模型的 HTTP 400。
+pub fn build_multimodal_user_message(
+    text: &str,
+    images: &[yq_core::message::ImageAttachment],
+    vision_enabled: bool,
+) -> ChatMessage {
+    if vision_enabled && !images.is_empty() {
+        let parts = images
+            .iter()
+            .take(4)
+            .map(|img| ImageUrlPart {
+                url: img.url.clone(),
+                detail: img.detail.clone(),
+            })
+            .collect();
+        ChatMessage::user_with_images(text, parts)
+    } else {
+        let mut degraded = text.trim().to_string();
+        for (idx, img) in images.iter().enumerate() {
+            if !degraded.is_empty() {
+                degraded.push('\n');
+            }
+            degraded.push_str(&img.fallback_description(idx + 1));
+        }
+        if !images.is_empty() {
+            degraded.push_str("\n（提示：当前模型未开启视觉模式，已降级为图片引用说明；如需直接看图请在配置开启 vision_enabled）");
+        }
+        ChatMessage::user(degraded)
     }
 }
 
@@ -416,5 +461,32 @@ mod tests {
                 "ctx={ctx:?} 时请求体应与旧版逐字节相同"
             );
         }
+    }
+
+    #[test]
+    fn multimodal_vision_serializes_openai_image_url_and_gracefully_degrades() {
+        let prefix = make_prefix();
+        let mut cfg = make_config();
+        let input = "帮我看看报错截图 [image:https://example.com/err.png]";
+
+        // 1) 未开启视觉 → 优雅降级为纯文本字符串，不发 image_url 数组
+        cfg.vision_enabled = false;
+        let degraded = build_chat_request(&prefix, &[], &[], input, &cfg, false, Vec::new());
+        assert_eq!(degraded.prefix_sha256, prefix.sha256());
+        let degraded_json = serde_json::to_value(&degraded.request).unwrap();
+        let last = degraded_json["messages"].as_array().unwrap().last().unwrap();
+        assert!(last["content"].is_string(), "降级时 content 必须是纯字符串");
+        assert!(last["content"].as_str().unwrap().contains("附带图片 #1"));
+
+        // 2) 开启视觉 → 序列化为标准 OpenAI Vision 数组
+        cfg.vision_enabled = true;
+        let vision = build_chat_request(&prefix, &[], &[], input, &cfg, false, Vec::new());
+        assert_eq!(vision.prefix_sha256, prefix.sha256());
+        let vision_json = serde_json::to_value(&vision.request).unwrap();
+        let vlast = vision_json["messages"].as_array().unwrap().last().unwrap();
+        let arr = vlast["content"].as_array().expect("视觉模式 content 应为数组");
+        assert_eq!(arr[0]["type"], "text");
+        assert_eq!(arr[1]["type"], "image_url");
+        assert_eq!(arr[1]["image_url"]["url"], "https://example.com/err.png");
     }
 }
