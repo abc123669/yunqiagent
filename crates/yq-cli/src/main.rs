@@ -2913,8 +2913,28 @@ async fn cmd_tui(debug_cache_prefix: bool) -> Result<()> {
             }
         }
     });
+    // 收件箱轮到 TUI：它想说的话直接进对话，不必让人再跑一次 `yq notices`。
+    // 30 秒一次 —— 与 Life 循环的小时级节奏比足够快，又不至于空转。
+    let notice_tx = event_tx.clone();
+    let notice_poller = tokio::spawn(async move {
+        let inbox = notices::Inbox::default_inbox();
+        loop {
+            match inbox.take_unseen(10) {
+                Ok(lines) => {
+                    for line in lines {
+                        if notice_tx.send(yq_tui::TuiEvent::Notice(line)).is_err() {
+                            return;
+                        }
+                    }
+                }
+                Err(error) => tracing::warn!("TUI 通知轮询失败，下一轮再试: {error}"),
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        }
+    });
     let ui_result = yq_tui::run_tui(prefix.sha256().to_string(), command_tx, event_rx).await;
     worker.abort();
+    notice_poller.abort();
     ui_result
 }
 
