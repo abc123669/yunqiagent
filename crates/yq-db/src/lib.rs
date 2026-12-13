@@ -31,6 +31,7 @@ use std::time::Duration;
 use sqlx::postgres::{PgPool, PgPoolOptions};
 
 pub mod audit;
+pub mod compaction;
 
 /// yq-db 统一错误类型。
 #[derive(Debug, thiserror::Error)]
@@ -334,6 +335,20 @@ mod tests {
                 "028 缺少表 {table}"
             );
         }
+    }
+
+    #[test]
+    fn embedded_migrations_include_compaction_checkpoints() {
+        let migration = MIGRATOR
+            .iter()
+            .find(|migration| migration.version == 29)
+            .expect("029 必须包含上下文压缩检查点持久化表");
+        assert!(
+            migration
+                .sql
+                .contains("CREATE TABLE IF NOT EXISTS compaction_checkpoints"),
+            "029 缺少 compaction_checkpoints 表"
+        );
     }
 
     /// 硬约束守门：028 起的迁移只能追加，严禁 DROP TABLE / TRUNCATE / DELETE FROM，

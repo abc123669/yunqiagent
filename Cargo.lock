@@ -4327,11 +4327,15 @@ dependencies = [
 name = "yq-db"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "dotenvy",
+ "serde",
+ "serde_json",
  "sqlx",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "uuid",
  "yq-redact",
 ]
 

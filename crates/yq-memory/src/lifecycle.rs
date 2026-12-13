@@ -703,6 +703,26 @@ pub struct ConsolidationReport {
     pub actions: Vec<PlannedAction>,
 }
 
+/// 压缩前持久记忆外溢（Pre-Compaction Memory Flush）的写入报告。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryFlushReport {
+    pub attempted: usize,
+    pub created: usize,
+    pub deduplicated: usize,
+    pub superseded: usize,
+    pub pending_conflicts: usize,
+    pub rejected_unsafe: usize,
+}
+
+/// 校验外溢事实是否安全且适合落入长期记忆（纯函数，复用于离线单测与 DB 落库）。
+pub fn is_flush_fact_safe(content: &str) -> bool {
+    let trimmed = content.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 600 {
+        return false;
+    }
+    !unsafe_for_memory(trimmed)
+}
+
 /// 写一条审计（可在事务内或池上执行）。
 #[allow(clippy::too_many_arguments)]
 pub async fn write_audit<'e, E>(
@@ -1195,6 +1215,60 @@ impl Memories {
                 false,
             )
             .await?;
+        }
+        Ok(report)
+    }
+
+    /// 压缩前持久记忆外溢：批量写入经防注入扫描的长期事实，复用既有冲突检测与审计机制。
+    ///
+    /// 单条异常不阻断其余条目（容错外溢），所有写入均走 `remember_resolving`：
+    /// - 重复条目自动去重；
+    /// - 与既有待核实事实矛盾时自动 `supersede` 降权归档并记 `partner_audit_log`；
+    /// - 与操作员确认事实矛盾时绝不静默覆盖，登记 `memory_conflicts` 待确认。
+    pub async fn flush_compaction_facts(
+        &self,
+        facts: &[DistilledFact],
+        actor: &str,
+    ) -> Result<MemoryFlushReport, MemoryError> {
+        let mut report = MemoryFlushReport::default();
+        for fact in facts {
+            report.attempted += 1;
+            let trimmed = fact.content.trim();
+            if !is_flush_fact_safe(trimmed) {
+                report.rejected_unsafe += 1;
+                continue;
+            }
+            let outcome = self
+                .remember_resolving(fact.kind, trimmed, fact.importance.clamp(0.1, 1.0), actor)
+                .await?;
+            if outcome.created {
+                report.created += 1;
+            } else {
+                report.deduplicated += 1;
+            }
+            report.superseded += outcome.superseded.len();
+            report.pending_conflicts += outcome.pending_conflicts.len();
+        }
+        if report.created > 0 {
+            let _ = write_audit(
+                &self.pool,
+                actor,
+                "pre_compaction_flush",
+                "memory_store",
+                "",
+                self.scope.as_deref(),
+                &format!(
+                    "压缩前外溢 {} 条候选：新增 {}，去重 {}，降权冲突 {}，待确认冲突 {}",
+                    report.attempted,
+                    report.created,
+                    report.deduplicated,
+                    report.superseded,
+                    report.pending_conflicts
+                ),
+                json!(report),
+                false,
+            )
+            .await;
         }
         Ok(report)
     }

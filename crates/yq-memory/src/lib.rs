@@ -17,8 +17,9 @@ pub mod search;
 pub use lifecycle::{
     ArchiveReason, ArchivedMemory, AuditEntry, Conflict, ConflictKind, ConsolidationPolicy,
     ConsolidationReport, DistilledFact, LIFECYCLE_ACTIVE, LIFECYCLE_ARCHIVED, LIFECYCLE_SUPERSEDED,
-    LifecycleItem, PlannedAction, RememberOutcome, detect_contradiction, distill_facts,
-    forgetting_score, plan_consolidation, recent_audit, write_audit,
+    LifecycleItem, MemoryFlushReport, PlannedAction, RememberOutcome, detect_contradiction,
+    distill_facts, forgetting_score, is_flush_fact_safe, plan_consolidation, recent_audit,
+    write_audit,
 };
 pub use rerank::{RerankConfig, RerankedHit, rerank_hits, rerank_pairs};
 
