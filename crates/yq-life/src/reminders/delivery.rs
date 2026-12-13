@@ -8,7 +8,7 @@ use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use super::{Reminder, format_reminder_notice, write_local_notice};
+use super::{Reminder, format_reminder_notice, local};
 use crate::{NotifySinkResult, REMOTE_UNCONFIRMED, share_delivery};
 
 const BATCH_SIZE: usize = 20;
@@ -171,13 +171,19 @@ pub async fn flush_due_reminders(
             let outcome = match (dest, sink) {
                 (Destination::Local, _) => {
                     let dir = notices_dir.to_owned();
-                    match tokio::task::spawn_blocking(move || write_local_notice(&dir, &reminder))
-                        .await
+                    match tokio::task::spawn_blocking(move || {
+                        local::append(&dir, &format_reminder_notice(&reminder))
+                    })
+                    .await
                     {
                         Ok(Ok(_)) => Outcome::Delivered,
-                        Ok(Err(error)) => {
-                            tracing::warn!(%id, %error, "本地提醒写入失败");
+                        Ok(Err(local::Failure::NotWritten(error))) => {
+                            tracing::warn!(%id, %error, "本地提醒尚未写入");
                             Outcome::Failed
+                        }
+                        Ok(Err(local::Failure::Unconfirmed(error))) => {
+                            tracing::warn!(%id, %error, "本地提醒写入中断，须先核对");
+                            Outcome::Unconfirmed
                         }
                         Err(_) => Outcome::Unconfirmed,
                     }

@@ -2,6 +2,7 @@
 //! 读取、认领与发送不调用模型。外部出口的失败语义见 [`flush_due_reminders`]。
 
 mod delivery;
+mod local;
 
 pub(crate) use delivery::poll;
 pub use delivery::{Destination, Resolution, flush_due_reminders, resolve_delivery};
@@ -148,29 +149,22 @@ pub fn write_local_notice(dir: &Path, reminder: &Reminder) -> std::io::Result<Pa
 
 /// 把**任意一行**通知追加到本地收件箱（`yq notices` 读的同一个文件）。
 ///
-/// 主动分享等非提醒类消息复用它：没有远程通道时，至少让终端用户看得到。
-/// 换行会被压成空格——收件箱按行消费，写进半行会把后面的读卡住。
+/// 换行会被压成空格；遇到残缺的末行，保留原文件并另开同日分段。
+/// 返回 IO 错误不一定表示一个字节都没写入。投递器须区分回执不明与未写入。
 pub fn append_notice_line(dir: &Path, line: &str) -> std::io::Result<PathBuf> {
-    std::fs::create_dir_all(dir)?;
-    let filename = format!("reminders-{}.md", Utc::now().format("%Y-%m-%d"));
-    let path = dir.join(filename);
-    let single: String = line
-        .chars()
-        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
-        .collect();
-    use std::io::Write;
-    let mut options = std::fs::OpenOptions::new();
-    options.create(true).read(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(&path)?;
-    // 多个 worker 共用一个收件箱。整行串行写入，不能让分次 write 交错。
-    file.lock()?;
-    file.write_all(format!("- {}\n", single.trim_end()).as_bytes())?;
-    Ok(path)
+    local::append(dir, line).map_err(local::Failure::into_io)
+}
+
+/// Local shares use the existing unconfirmed receipt on an ambiguous write.
+/// A local file is never an acknowledgement from a remote destination.
+pub async fn append_share_notice(dir: &Path, text: &str) -> Result<(), String> {
+    let dir = dir.to_owned();
+    let line = format!("[分享] {text}");
+    tokio::task::spawn_blocking(move || local::append(&dir, &line))
+        .await
+        .map_err(|_| crate::REMOTE_UNCONFIRMED.to_owned())?
+        .map(|_| ())
+        .map_err(local::Failure::share_error)
 }
 
 /// 创建一条定时提醒。

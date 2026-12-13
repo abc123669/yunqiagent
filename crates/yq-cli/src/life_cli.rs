@@ -848,7 +848,7 @@ impl LifeNotifier {
                     NoticeKind::Reminder => reminder_user.ok_or("未配置提醒的私聊收件人")?,
                     NoticeKind::Share => match share_user {
                         Some(user) => *user,
-                        None => return spill_to_local_inbox(&text),
+                        None => return spill_to_local_inbox(&text).await,
                     },
                 };
                 let parts = yq_qq::format_reply(&text);
@@ -891,9 +891,7 @@ impl LifeNotifier {
                 if matches!(kind, NoticeKind::Reminder) {
                     return Err("本地收件箱不能代替 QQ 签收".into());
                 }
-                yq_life::reminders::append_notice_line(dir, &format!("[分享] {text}"))
-                    .map(|_| ())
-                    .map_err(|e| format!("写本地通知失败: {e}"))
+                yq_life::reminders::append_share_notice(dir, &text).await
             }
         }
     }
@@ -901,13 +899,10 @@ impl LifeNotifier {
 
 /// 远程通道不可用时的兜底：把这一行写进默认本地收件箱。
 ///
-/// 只给主动分享使用。写失败按未受理处理，不能替个人提醒签收。
-fn spill_to_local_inbox(text: &str) -> Result<(), String> {
+/// 只给主动分享使用。部分写入需核对，不能替个人提醒签收。
+async fn spill_to_local_inbox(text: &str) -> Result<(), String> {
     let dir = yq_life::reminders::default_notices_dir();
-    let line = format!("[分享] {text}");
-    yq_life::reminders::append_notice_line(&dir, &line)
-        .map(|_| ())
-        .map_err(|e| format!("写本地通知失败: {e}"))
+    yq_life::reminders::append_share_notice(&dir, text).await
 }
 
 /// LLM 客户端构造（失败时降级为"注定调用失败"的客户端，绝不 panic）。

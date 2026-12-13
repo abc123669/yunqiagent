@@ -405,6 +405,43 @@ def checkin_guards(r, c):
     print('PASS mute, edit and restoration, erase, close, change, cancel, replace, journey, alias provenance, import')
 
 
+def receipt_recovery(r, c):
+    # A real file in place of the directory prevents any byte from being
+    # accepted. Only a no-effect failure may be retried by a later tick.
+    folder = Path(r.tmp) / '.yunqiagent' / 'notices'
+    folder.parent.mkdir(parents=True, exist_ok=True)
+    folder.write_text('temporary fixture', encoding='utf-8')
+    r.sql("""INSERT INTO life_reminders(content,due_at)
+        VALUES ('这次完整提醒',now()-interval '2 minutes')""")
+    assert json.loads(r.command('life','remind','flush'))['delivered'] == 0
+    assert r.sql('SELECT local_state FROM life_reminders') == 'failed'
+    folder.rename(folder.with_name('old-fixture'))
+    folder.mkdir()
+    # Preserve an interrupted UTF-8 line without joining new content to it.
+    day = r.sql("SELECT to_char(now() AT TIME ZONE 'UTC','YYYY-MM-DD')")
+    original = folder / f'reminders-{day}.md'
+    complete = '- [提醒] 之前正常事项\n'.encode()
+    broken = complete + '- [提醒] 上次残片'.encode() + b'\xe5\x9c'
+    original.write_bytes(broken)
+    r.sql("""UPDATE life_reminders SET local_attempted_at=now()-interval '6 minutes';
+        INSERT INTO life_reminders(content,due_at,local_state,local_attempt,local_attempted_at)
+        VALUES ('上次残片',now()-interval '1 day','attempting',gen_random_uuid(),
+            now()-interval '5 minutes')""")
+    assert json.loads(r.command('life','remind','flush'))['delivered'] == 1
+    assert json.loads(r.command('life','remind','flush'))['delivered'] == 0
+    out = r.command('notices')
+    assert out.count('之前正常事项') == out.count('这次完整提醒') == 1
+    assert '上次残片' not in out and '这次完整提醒' not in r.command('notices')
+    assert original.read_bytes() == broken
+    cursor = json.loads((folder/'.seen.json').read_text(encoding='utf-8'))
+    assert cursor['files'][original.name] == len(complete)
+    assert c('return')['current']['life_local_unknown'] == 1
+    assert r.sql("SELECT local_state FROM life_reminders WHERE content='上次残片'") == 'attempting'
+    assert r.sql("SELECT local_state FROM life_reminders WHERE content='这次完整提醒'") == 'delivered'
+    assert not r.server.captured
+    print('PASS retry only before any write, torn UTF-8 line preserved, fresh reminder read once and old receipt still unknown')
+
+
 def returning(r, c):
     def note(topic):
         raw = r.command('companion', '--json', 'note', data=f'关于{topic}，我还要检查未公开细节。\n')
@@ -920,7 +957,7 @@ def privacy(r, c):
     print('PASS exact-session private cutoff, no orphan replies, next safe exchange resumes, missing-column fallback')
 
 
-CASES = {case.__name__:case for case in (journey, attention, handoff, changes, controls, returning, return_guards, notes, note_guards, note_concurrency, checkins, checkin_guards, checkin_concurrency, concurrency, tuning, studio, tickets, home, almanac, vault, restore, privacy,)}
+CASES = {case.__name__:case for case in (journey, attention, handoff, changes, controls, receipt_recovery, returning, return_guards, notes, note_guards, note_concurrency, checkins, checkin_guards, checkin_concurrency, concurrency, tuning, studio, tickets, home, almanac, vault, restore, privacy,)}
 
 
 def main():

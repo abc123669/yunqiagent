@@ -43,6 +43,7 @@ python3 -B scripts/companion_pty.py --binary target/debug/yunqiagent
 | `handoff`、`controls`、`home` | 桌面桥与 REPL 接力、称呼区分、显式命令不调模型、过期或暂停不再接力 |
 | `checkins`、`checkin_guards`、`checkin_concurrency` | 本机跨进程回访，原话编辑、删除、静音、改口和别名变更失效，竞争操作每个版本只有一次成功 |
 | `notes`、`note_guards`、`note_concurrency` | 手记独立于聊天、关系、外发和转移包；改写和结清须指向当前原话，并发不留孤儿记录 |
+| `receipt_recovery` | 真文件写入前失败可重试，截断 UTF-8 末行原样保留，游标不吞残片，新提醒只读一次，旧结果仍未知。另有短写及同步失败注入单测；仅 Linux，未模拟硬件掉电 |
 | `returning`、`return_guards` | 本人给定起点与积压分开、LIFE 结果未知、旧计划和静音不泄露，读前读后八表一致，数据库默认只读可用，丢失视图不报零 |
 | `tuning`、`almanac` | 不同日期与会话的表达偏好，重置及证据丢失；合成日期跨二十年，经历链接需确认，能解除或隐去 |
 | `studio`、`tickets` | 材料范围、无工具、响应约束、预算变更、废案仍记账、抢票竞争、编辑及生成中撤回均不扩权 |
