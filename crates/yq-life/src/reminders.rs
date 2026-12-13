@@ -173,6 +173,23 @@ pub fn next_due_after(
     None
 }
 
+/// 重复提醒的**起点**：设的时候已经过了今天的钟点，就从下一次开始算。
+///
+/// 用户上午十点说「每天早上九点提醒我吃药」——「九点」指的是明天九点，
+/// 不是「已经过去了，设不了」。一次性提醒仍然拒绝过去的时刻（那是真的写错了），
+/// 只有带重复规则的才往后滚，并且调用方要在答复里说清「从哪天开始」。
+pub fn align_repeat_due(
+    due_at: DateTime<Utc>,
+    repeat_rule: Option<&str>,
+    now: DateTime<Utc>,
+    offset: FixedOffset,
+) -> DateTime<Utc> {
+    match repeat_rule {
+        Some(rule) if due_at <= now => next_due_after(due_at, rule, now, offset).unwrap_or(due_at),
+        _ => due_at,
+    }
+}
+
 /// 格式化单条提醒展示文本。
 pub fn format_reminder_notice(reminder: &Reminder) -> String {
     let repeat = match reminder.repeat_rule.as_deref() {
@@ -559,6 +576,36 @@ mod tests {
             next.with_timezone(&tz).format("%Y-%m-%d %H:%M").to_string(),
             "2026-12-14 09:00"
         );
+    }
+
+    #[test]
+    fn repeat_due_rolls_forward_when_todays_slot_has_passed() {
+        let tz = FixedOffset::east_opt(8 * 3600).unwrap();
+        // 本地 10:00 设「每天九点」：今天九点已经过去，起点是明天九点。
+        let now = DateTime::parse_from_rfc3339("2026-12-14T02:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let today_nine = DateTime::parse_from_rfc3339("2026-12-14T01:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let start = align_repeat_due(today_nine, Some("daily"), now, tz);
+        assert_eq!(
+            start
+                .with_timezone(&tz)
+                .format("%Y-%m-%d %H:%M")
+                .to_string(),
+            "2026-12-15 09:00"
+        );
+        // 还没到点：原样保留，不往后滚。
+        let tomorrow_nine = DateTime::parse_from_rfc3339("2026-12-15T01:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(
+            align_repeat_due(tomorrow_nine, Some("daily"), now, tz),
+            tomorrow_nine
+        );
+        // 一次性提醒不滚：过去的时刻该由调用方拒绝（写错了就是写错了）。
+        assert_eq!(align_repeat_due(today_nine, None, now, tz), today_nine);
     }
 
     #[test]

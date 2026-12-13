@@ -1988,20 +1988,36 @@ pub(crate) fn remind_fn_for(pool: sqlx::PgPool) -> yq_core::tools::remind::Remin
                     session_key,
                 } => {
                     let now = chrono::Utc::now();
-                    let due_at = yq_life::reminders::parse_due_time(&when, now)?;
-                    // 过去的时刻设下去就永远不会响：当场说清楚，别让它静默躺着。
-                    if due_at <= now {
-                        return Err(format!(
-                            "提醒时刻 `{when}` 已经过去了（本机现在 {}），要设在未来",
-                            now.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M")
-                        ));
-                    }
+                    let parsed = yq_life::reminders::parse_due_time(&when, now)?;
                     let channel = yq_life::reminders::normalize_channel(&channel)?;
                     let repeat_rule = repeat
                         .as_deref()
                         .map(yq_life::reminders::normalize_repeat)
                         .transpose()?
                         .flatten();
+                    // 重复提醒的「九点」指的是下一次九点：今天这个点已经过去时
+                    // 往后滚到明天，而不是回一句「已经过去了」。
+                    let due_at = yq_life::reminders::align_repeat_due(
+                        parsed,
+                        repeat_rule,
+                        now,
+                        *chrono::Local::now().offset(),
+                    );
+                    // 一次性提醒过去的时刻设下去就永远不会响：当场说清楚，别静默躺着。
+                    if due_at <= now {
+                        return Err(format!(
+                            "提醒时刻 `{when}` 已经过去了（本机现在 {}），要设在未来",
+                            now.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M")
+                        ));
+                    }
+                    let rolled_note = if due_at != parsed {
+                        format!(
+                            "（今天这个点已过，从 {} 开始）",
+                            due_at.with_timezone(&chrono::Local).format("%m-%d %H:%M")
+                        )
+                    } else {
+                        String::new()
+                    };
                     // 会话键随提醒落库：到点回推「设它的那个会话」，而不是
                     // 跟着最近活跃的会话走。终端入口这里通常是 None（落本地收件箱）。
                     let reminder = yq_life::reminders::create_reminder(
@@ -2021,9 +2037,9 @@ pub(crate) fn remind_fn_for(pool: sqlx::PgPool) -> yq_core::tools::remind::Remin
                     };
                     let repeat_note = match repeat_rule {
                         None => String::new(),
-                        Some("daily") => "，每天重复".to_string(),
-                        Some("weekdays") => "，每个工作日重复".to_string(),
-                        Some(other) => format!("，重复规则 {other}"),
+                        Some("daily") => format!("，每天重复{rolled_note}"),
+                        Some("weekdays") => format!("，每个工作日重复{rolled_note}"),
+                        Some(other) => format!("，重复规则 {other}{rolled_note}"),
                     };
                     Ok(format!(
                         "⏰ 已记下（id {}）：{}（本机时区）提醒「{}」，渠道 {channel}{repeat_note} —— {deliver}",
