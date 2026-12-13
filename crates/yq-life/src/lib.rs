@@ -2062,4 +2062,123 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         pool.close().await;
     }
+
+    /// 到点提醒的**并发**投递：两个入口同时 flush 时，每条提醒只能被投一次。
+    ///
+    /// 真实现场：REPL 每轮开头、TUI 的 30 秒轮询、`yq notices --watch`、
+    /// 心迹每一轮唤醒，以及 serve 常驻进程的 tick 都会调 `flush_due_reminders`。
+    /// 此前是「先投、后标 delivered」，两边各自读到同一批 pending，于是同一条
+    /// 提醒被发两遍、三遍；库里只记一次送达，用户收到的是重复通知。
+    #[tokio::test]
+    #[ignore = "requires YQ_TEST_DATABASE_URL pointing at a disposable PostgreSQL database"]
+    async fn concurrent_flushes_deliver_each_reminder_once_against_real_db() {
+        let _db_test_guard = serialize_real_db_test().await;
+        let url = std::env::var("YQ_TEST_DATABASE_URL").expect("set YQ_TEST_DATABASE_URL");
+        let pool = yq_db::connect(&url).await.expect("connect");
+        yq_db::run_migrations(&pool).await.expect("migrations");
+
+        let now = chrono::Utc::now();
+        let mut ids = Vec::new();
+        for label in ["并发一", "并发二", "并发三"] {
+            let reminder = reminders::create_reminder(
+                &pool,
+                None,
+                "both",
+                label,
+                now - chrono::Duration::minutes(1),
+            )
+            .await
+            .expect("insert reminder");
+            ids.push(reminder.id);
+        }
+
+        // 外部出口计数：每投一次算一次，用来抓「同一条投了两遍」
+        let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let make_sink = |counter: Arc<std::sync::atomic::AtomicUsize>| -> NotifySinkResult {
+            Arc::new(move |_text: String| {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async { Ok(()) })
+            })
+        };
+        let sink_a = make_sink(Arc::clone(&sent));
+        let sink_b = make_sink(Arc::clone(&sent));
+
+        let dir_a = std::env::temp_dir().join(format!("yq-remind-conc-a-{}", Uuid::new_v4()));
+        let dir_b = std::env::temp_dir().join(format!("yq-remind-conc-b-{}", Uuid::new_v4()));
+
+        let (a, b) = tokio::join!(
+            reminders::flush_due_reminders(&pool, Some(&sink_a), &dir_a, now),
+            reminders::flush_due_reminders(&pool, Some(&sink_b), &dir_b, now),
+        );
+        let a = a.expect("flush a");
+        let b = b.expect("flush b");
+
+        assert_eq!(a + b, 3, "三条提醒合计只能投递三次（实际 {a} + {b}）");
+        assert_eq!(
+            sent.load(std::sync::atomic::Ordering::SeqCst),
+            3,
+            "外部出口只该被调三次：多出来就是同一条被投了两遍"
+        );
+        for id in &ids {
+            let status: String =
+                sqlx::query_scalar("SELECT status FROM life_reminders WHERE id = $1")
+                    .bind(id)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("read status");
+            assert_eq!(status, "delivered", "提醒 {id} 应已送达");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+        pool.close().await;
+    }
+
+    /// 抢到了却没投完（进程崩溃 / 断电）：`delivering` 卡住的行要被放回队列，
+    /// 否则那条提醒永远不会再响。
+    #[tokio::test]
+    #[ignore = "requires YQ_TEST_DATABASE_URL pointing at a disposable PostgreSQL database"]
+    async fn stale_claim_is_requeued_and_delivered_against_real_db() {
+        let _db_test_guard = serialize_real_db_test().await;
+        let url = std::env::var("YQ_TEST_DATABASE_URL").expect("set YQ_TEST_DATABASE_URL");
+        let pool = yq_db::connect(&url).await.expect("connect");
+        yq_db::run_migrations(&pool).await.expect("migrations");
+
+        let now = chrono::Utc::now();
+        let reminder = reminders::create_reminder(
+            &pool,
+            None,
+            "local",
+            "崩溃后要能重来",
+            now - chrono::Duration::minutes(1),
+        )
+        .await
+        .expect("insert reminder");
+
+        // 模拟「上一轮抢到了、还没投就死了」：状态 delivering，抢占时间远早于现在
+        sqlx::query(
+            "UPDATE life_reminders SET status = 'delivering', claimed_at = $2 WHERE id = $1",
+        )
+        .bind(reminder.id)
+        .bind(now - chrono::Duration::minutes(30))
+        .execute(&pool)
+        .await
+        .expect("simulate stale claim");
+
+        let dir = std::env::temp_dir().join(format!("yq-remind-stale-{}", Uuid::new_v4()));
+        let delivered = reminders::flush_due_reminders(&pool, None, &dir, now)
+            .await
+            .expect("flush");
+        assert_eq!(delivered, 1, "卡住的提醒应被放回队列后投递");
+
+        let status: String = sqlx::query_scalar("SELECT status FROM life_reminders WHERE id = $1")
+            .bind(reminder.id)
+            .fetch_one(&pool)
+            .await
+            .expect("read status");
+        assert_eq!(status, "delivered");
+
+        let _ = std::fs::remove_dir_all(&dir);
+        pool.close().await;
+    }
 }
