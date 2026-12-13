@@ -1,0 +1,203 @@
+#!/usr/bin/env python3
+"""Small local companion scenarios, not a live-model or delivery benchmark.
+
+Use an isolated loopback PostgreSQL + pgvector cluster with permission to
+create temporary databases. As in continuity_replay, each scenario has a fresh
+HOME, database and recorder; no deployment config or model account is needed.
+"""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import json
+from pathlib import Path
+import uuid
+
+from continuity_replay import fixture
+
+
+def journey(r, c):
+    a = c('start', '山野摄影', '拍到第一张晨雾中的山谷')
+    i = a['id']
+    s1 = c('add', i, '确认日出时间')
+    s2 = c('add', i, '带好三脚架', '--after', s1['id'], '--due', '2025-12-01T08:00:00Z')
+    assert c('today')[0]['next_id'] == s1['id']
+    for cmd in [('finish', s2['id']), ('add', i, '旧客户端意图', '--if-version', 1), ('complete', i)]:
+        try:
+            c(*cmd)
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError(cmd)
+    c('finish', s1['id'])
+    assert c('today')[0]['next_id'] == s2['id']
+    r.inspect('desktop', '/今日', ['带好三脚架'])
+    c('pause', i)
+    assert c('today') == []
+    c('resume', i)
+    c('finish', s2['id'])
+    assert c('complete', i)['status'] == 'done'
+    assert c('show', i)['path']['version'] == 8
+    print('PASS path dependency, stale client, user closure, desktop, pause/resume, audit')
+
+
+def attention(r, c):
+    a = c('start', '山野摄影', '拍到第一张雾中的山谷')
+    i = a['id']
+    assert c('pulse')['created'] == 1
+    card = c('inbox')[0]
+    assert card['kind'] == 'first_step'
+    assert c('pulse')['created'] == 0
+    assert c('useful', card['id'])['effective_hours'] == 36
+    s = c('add', i, '检查三脚架')
+    assert c('pulse')['created'] == 1
+    a1 = c('inbox')[0]
+    r.chat('关于山野摄影，我决定采用长焦镜头。')
+    assert not c('inbox')
+    assert c('pulse')['created'] == 1
+    r.chat('关于山野摄影，原决定作废。')
+    assert not c('inbox')
+    assert c('pulse')['created'] == 1
+    a2 = c('inbox')[0]
+    assert a2['kind'] == 'withdrawal' and '作废' in a2['choice_quote']
+    try:
+        c('useful', a1['id'])
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError('stale feedback accepted')
+    r.inspect('desktop', '/跟进', ['上次的决定已经撤回'])
+    assert c('later', a2['id'], 12)['rest_until']
+    assert not c('inbox')
+    r.sql("UPDATE companion_paths SET rest_until=now()-interval '1 day',next_review=now()")
+    assert c('inbox')[0]['id'] == a2['id']
+    assert c('dismiss', a2['id'])['effective_hours'] == 72
+    r.sql('UPDATE companion_paths SET next_review=now()')
+    assert c('pulse')['created'] == 0 and (not c('inbox'))
+    print('PASS new owner evidence, retraction, stale feedback, cadence, snooze and dedupe')
+
+
+def handoff(r, c):
+    a = c('start', '山野摄影', '在晨雾里拍下山谷')
+    i = a['id']
+    s = c('add', i, '确定日出时间')
+    c('start', '山野', '写一本地理小说')
+    r.probe('scope', '山野摄影下一步呢？', ['确定日出时间'], ['地理小说'])
+    r.probe('distraction', '我们聊别的吧', [], ['确定日出时间', '地理小说'])
+    r.probe('no-pinned-path', '接着上次', [], ['确定日出时间'])
+    c('handoff', i, '--hours', '12')
+    assert c('pickup')['changed'] is False
+    r.inspect('desktop', '/接着', ['确定日出时间'])
+    c('finish', s['id'])
+    r.chat('关于山野摄影，我决定采用长焦镜头。', 'repl')
+    c('add', i, '根据预报确定出发日')
+    assert c('pickup')['changed']
+    r.probe('live-handoff', '接着上次。', ['根据预报确定出发日', '接力后有变化', '长焦镜头'], ['确定日出时间', '地理小说'])
+    r.probe('non-command', '接着上次写个故事', [], ['根据预报确定出发日', '长焦镜头'])
+    r.command('continuity', 'mute', '山野摄影')
+    assert c('pickup') is None
+    r.command('continuity', 'unmute', '山野摄影')
+    assert c('pickup') is None
+    c('handoff', i)
+    c('pause', i)
+    c('resume', i)
+    assert c('pickup') is None
+    c('handoff', i)
+    r.sql("UPDATE companion_handoff SET marked_at=now()-interval '2 days', expires_at=now()-interval '1 hour'")
+    assert c('pickup') is None
+    assert all((x['passed'] for x in r.checks)), r.checks
+    print('PASS scoped matching, no last-chat guess, current pickup across surfaces, mute, pause and expiry')
+
+
+def changes(r, c):
+    g = str(uuid.uuid4())
+    r.sql("INSERT INTO agent_goals(id,title,completion_condition,priority,status) VALUES ('" + g + "','印刷样张','检查墨色',25,'active')")
+    i = c('start', '北窗计划', '设计一张跨年明信片', '--goal', g)['id']
+    s = c('add', i, '用日文排版')['id']
+    c('handoff', i)
+    c('pulse')
+    r.chat('关于北窗计划，我决定采用韩文。')
+    assert c('pickup')['step_title'] is None
+    assert not c('inbox')
+    assert c('today')[0]['next_title'] is None
+    r.inspect('desktop', '/今日', ['先复核'], ['用日文排版'])
+    assert c('pulse')['created'] == 1
+    r.inspect('desktop', '/跟进', ['情况有变'], ['用日文排版'])
+    r.probe('correction stops stale plan', '北窗计划下一步呢？', ['韩文', '先复核'], ['用日文排版'])
+    assert all((x['passed'] for x in r.checks)), r.checks
+    due = r.sql('SELECT to_char((now() at time zone \'UTC\') + interval \'2 hours\',\'YYYY-MM-DD"T"HH24:MI:SS"Z"\')')
+    c('revise', s, '--due', due)
+    assert c('today')[0]['next_title'] is None
+    c('revise', s, '--title', '用韩文排版')
+    assert c('pickup')['step_title'] == '用韩文排版'
+    assert c('pulse')['created'] == 1
+    c('useful', c('inbox')[0]['id'])
+    assert r.sql('SELECT next_review=(SELECT due_at FROM companion_steps LIMIT 1) FROM companion_paths') == 't'
+    r.sql("UPDATE agent_goals SET status='completed',updated_at=now()")
+    assert c('pulse')['created'] == 1
+    assert c('inbox')[0]['kind'] == 'goal_complete'
+    assert c('show', i)['path']['status'] == 'active'
+    c('reframe', i, '试做一份双语说明')
+    assert c('today')[0]['next_title'] is None
+    c('revise', s, '--confirm', '--clear-due')
+    c('finish', s)
+    c('reopen', s)
+    assert c('today')[0]['next_id'] == s
+    print('PASS outdated step suppressed, date-only revision safe, earlier deadline, linked goal wake, user reframe & undo')
+
+
+def controls(r, c):
+    r.inspect('repl', '/同行 开始 海岸手记｜记录一次傍晚潮汐', ['同行 #1'])
+    r.inspect('desktop', '/同行 下一步 1 看潮汐表', ['步骤 #1'])
+    r.inspect('repl', '/同行 接力 #1', ['海岸手记'])
+    r.inspect('desktop', '/接着', ['看潮汐表'])
+    r.inspect('desktop', '/同行 暂停 1\n/同行 继续 1', ['必须是单行'])
+    assert c('pulse')['created'] == 1
+    r.inspect('repl', '/为什么 1', ['步骤 #1', '没有对外发信'])
+    r.inspect('desktop', '/跟进 有用 #1', ['36 小时'])
+    r.inspect('desktop', '/为什么 #1', ['失效'], ['看潮汐表'])
+    r.inspect('repl', '/同行 完成 #1', ['已完成'])
+    r.inspect('desktop', '/同行 收官 1', ['已收官'])
+    assert not c('pickup')
+    assert not r.server.captured
+    print('PASS owner controls, explanation and feedback across two surfaces, rejected multiline, zero model calls')
+
+
+def concurrency(r, c):
+    i = c('start', '潮汐周报', '每周分享一张照片')['id']
+    with ThreadPoolExecutor(max_workers=4) as workers:
+        first = list(workers.map(lambda _: c('pulse'), range(4)))
+    assert sum((x['created'] for x in first)) == 1 and len(c('inbox')) == 1
+
+    def attempt(title):
+        try:
+            c('add', i, title, '--if-version', 1)
+            return True
+        except RuntimeError as err:
+            assert '旅程已经变化' in str(err), err
+            return False
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        assert sum(workers.map(attempt, ['看海图', '看日落'])) == 1
+    assert c('show', i)['path']['version'] == 2 and len(c('show', i)['steps']) == 1
+    print('PASS parallel pulses and stale concurrent owner edits')
+
+
+CASES = {case.__name__:case for case in (journey, attention, handoff, changes, controls, concurrency,)}
+
+
+def main():
+    if not __debug__:
+        raise RuntimeError("Run without -O: the smoke scenarios need assertions.")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--binary", type=Path, default=Path("target/debug/yunqiagent"))
+    parser.add_argument("--case", action="append", choices=sorted(CASES))
+    args = parser.parse_args()
+    binary = args.binary.resolve(strict=True)
+    for name in args.case or CASES:
+        with fixture(binary) as run:
+            def companion(*args):
+                return json.loads(run.command("companion", "--json", *map(str, args)))
+
+            CASES[name](run, companion)
+
+
+if __name__ == "__main__":
+    main()
