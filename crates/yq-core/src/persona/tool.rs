@@ -110,7 +110,7 @@ impl Tool for PersonaTool {
                     .apply_patch("ai", reason, patch)
                     .map_err(|e| ToolError::InvalidArguments(e.to_string()))?;
                 Ok(format!(
-                    "已自主更新并原子写入人格设定（version=v{}，name={}，tone={}）。为维持当前会话 KV-cache 固定区稳定，新设定将在下一次会话/前缀重建时生效。",
+                    "已自主更新并原子写入人格设定（version=v{}，name={}，tone={}）。为维持当前会话 KV-cache 固定区稳定，新设定在下一次会话开始时生效——REPL 里输入 `/new` 即可，不必重启进程。",
                     updated.version, updated.name, updated.tone
                 ))
             }
