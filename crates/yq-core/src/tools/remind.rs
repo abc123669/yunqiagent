@@ -34,7 +34,7 @@ use super::{Tool, ToolDefinition};
 use crate::error::ToolError;
 
 /// 参数 JSON Schema —— 编译期字面量，直接进固定区。
-pub const REMIND_INPUT_SCHEMA: &str = r#"{"type":"object","properties":{"action":{"type":"string","enum":["add","list","cancel"],"description":"add=设一条提醒；list=看看还有哪些没到点；cancel=撤掉一条"},"content":{"type":"string","description":"到点要说的话（1..=500 字符），如「给妈妈打电话」"},"when":{"type":"string","description":"什么时候提醒：+15m / in 2h / 1d，或带时区偏移的 RFC3339（如 2026-12-14T09:00:00+08:00）。相对时长按本机当前时间算"},"channel":{"type":"string","enum":["local","qq","both"],"description":"投递渠道，缺省跟随入口：终端入口缺省 local（落本机通知收件箱，yq notices / TUI 都能看到），远程入口（QQ / 官方私聊）缺省 qq（到点回推该通道）"},"id":{"type":"string","description":"cancel 要撤的提醒 id（UUID，从 list 结果里拿）"},"all":{"type":"boolean","description":"list 时是否连已送达、已取消的一起列，缺省只看未到点"},"limit":{"type":"integer","description":"list 条数上限 1..=50，缺省 10"}},"required":["action"]}"#;
+pub const REMIND_INPUT_SCHEMA: &str = r#"{"type":"object","properties":{"action":{"type":"string","enum":["add","list","cancel"],"description":"add=设一条提醒；list=看看还有哪些没到点；cancel=撤掉一条"},"content":{"type":"string","description":"到点要说的话（1..=500 字符），如「给妈妈打电话」"},"when":{"type":"string","description":"什么时候提醒：+15m / in 2h / 1d，或带时区偏移的 RFC3339（如 2026-12-14T09:00:00+08:00）。相对时长按本机当前时间算"},"channel":{"type":"string","enum":["local","qq","both"],"description":"投递渠道，缺省跟随入口：终端入口缺省 local（落本机通知收件箱，yq notices / TUI 都能看到），远程入口（QQ / 官方私聊）缺省 qq（到点回推该通道）"},"repeat":{"type":"string","enum":["none","daily","weekdays"],"description":"重复：none=只响一次（缺省），daily=每天同一钟点，weekdays=每个工作日（跳过周六周日，适合「每天上班提醒我打卡」）。重复提醒到点响完自动推下一次，不用重设"},"id":{"type":"string","description":"cancel 要撤的提醒 id（UUID，从 list 结果里拿）"},"all":{"type":"boolean","description":"list 时是否连已送达、已取消的一起列，缺省只看未到点"},"limit":{"type":"integer","description":"list 条数上限 1..=50，缺省 10"}},"required":["action"]}"#;
 
 /// 未接线时的描述（诚实披露）。
 pub const REMIND_PLACEHOLDER_DESCRIPTION: &str =
@@ -80,6 +80,8 @@ pub enum RemindOp {
         content: String,
         when: String,
         channel: String,
+        /// 重复规则（`None` / `daily` / `weekdays`）：响完自动推下一次。
+        repeat: Option<String>,
         /// 设下这条提醒的会话键（`group:123` / `private:9` / `qqc2c:OPENID`）。
         ///
         /// `None` = 终端入口（本机收件箱）或尚未接线；远程入口由
@@ -255,10 +257,24 @@ pub fn parse_op_with_default(args: &Value, default_channel: &str) -> Result<Remi
                     }
                 }
             };
+            let repeat = match args.get("repeat").and_then(Value::as_str) {
+                None => None,
+                Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                    "" | "none" | "once" => None,
+                    "daily" => Some("daily".to_string()),
+                    "weekdays" => Some("weekdays".to_string()),
+                    other => {
+                        return Err(ToolError::InvalidArguments(format!(
+                            "非法重复规则 `{other}`（可选：none / daily / weekdays）"
+                        )));
+                    }
+                },
+            };
             Ok(RemindOp::Add {
                 content: content.to_string(),
                 when: when.to_string(),
                 channel,
+                repeat,
                 // 纯解析层不认识会话：由 [`RemindTool::execute`] 补上。
                 session_key: None,
             })
@@ -320,6 +336,7 @@ mod tests {
                 content: "给妈妈打电话".into(),
                 when: "+2h".into(),
                 channel: "local".into(),
+                repeat: None,
                 session_key: None,
             }
         );
@@ -339,6 +356,7 @@ mod tests {
                 content: "吃饭".into(),
                 when: "+1h".into(),
                 channel: "qq".into(),
+                repeat: None,
                 session_key: None,
             }
         );
@@ -354,6 +372,7 @@ mod tests {
                 content: "吃饭".into(),
                 when: "+1h".into(),
                 channel: "local".into(),
+                repeat: None,
                 session_key: None,
             }
         );
@@ -397,6 +416,41 @@ mod tests {
         ));
         assert!(matches!(
             parse_op(&json!({"action": "add", "content": "喝水", "when": "+2h", "channel": "sms"})),
+            Err(ToolError::InvalidArguments(_))
+        ));
+    }
+
+    #[test]
+    fn add_carries_repeat_rule_and_rejects_unknown_rule() {
+        // 缺省：只响一次（与迁移 026 的一次性提醒逐字一致）。
+        match parse_op(&json!({"action": "add", "content": "吃药", "when": "+1h"}))
+            .expect("应解析成功")
+        {
+            RemindOp::Add { repeat, .. } => assert!(repeat.is_none()),
+            other => panic!("应当是 add：{other:?}"),
+        }
+        // 每天 / 每个工作日：规范化成语义名（大小写不敏感）。
+        for (raw, want) in [("daily", "daily"), ("WEEKDAYS", "weekdays"), ("none", "")] {
+            match parse_op(
+                &json!({"action": "add", "content": "吃药", "when": "+1h", "repeat": raw}),
+            )
+            .expect("应解析成功")
+            {
+                RemindOp::Add { repeat, .. } => {
+                    if want.is_empty() {
+                        assert!(repeat.is_none(), "`{raw}` 应等价于只响一次");
+                    } else {
+                        assert_eq!(repeat.as_deref(), Some(want));
+                    }
+                }
+                other => panic!("应当是 add：{other:?}"),
+            }
+        }
+        // 不认识的规则当场拒绝，别静默当成一次性。
+        assert!(matches!(
+            parse_op(
+                &json!({"action": "add", "content": "吃药", "when": "+1h", "repeat": "hourly"})
+            ),
             Err(ToolError::InvalidArguments(_))
         ));
     }
@@ -464,6 +518,7 @@ mod tests {
                 content: "交报告".into(),
                 when: "+30m".into(),
                 channel: "both".into(),
+                repeat: None,
                 session_key: None,
             }]
         );
@@ -542,6 +597,11 @@ mod tests {
         assert_eq!(
             schema["properties"]["channel"]["enum"],
             json!(["local", "qq", "both"])
+        );
+        // 重复规则只开放这两档语义 +「不重复」：库里的检查约束与它同源。
+        assert_eq!(
+            schema["properties"]["repeat"]["enum"],
+            json!(["none", "daily", "weekdays"])
         );
     }
 }

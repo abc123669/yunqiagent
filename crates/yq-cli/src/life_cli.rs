@@ -205,6 +205,9 @@ pub enum RemindAction {
         /// 关联会话键（可选）
         #[arg(long)]
         session: Option<String>,
+        /// 重复规则：none（默认，只响一次）/ daily（每天同一钟点）/ weekdays（每个工作日）
+        #[arg(long)]
+        repeat: Option<String>,
     },
     /// 列出定时提醒
     List {
@@ -245,9 +248,16 @@ async fn cmd_life_remind(action: RemindAction) -> Result<()> {
             content,
             channel,
             session,
+            repeat,
         } => {
             let channel =
                 yq_life::reminders::normalize_channel(&channel).map_err(anyhow::Error::msg)?;
+            let repeat_rule = repeat
+                .as_deref()
+                .map(yq_life::reminders::normalize_repeat)
+                .transpose()
+                .map_err(anyhow::Error::msg)?
+                .flatten();
             let due_at = yq_life::reminders::parse_due_time(&due, chrono::Utc::now())
                 .map_err(anyhow::Error::msg)?;
             let trimmed = content.trim();
@@ -261,6 +271,7 @@ async fn cmd_life_remind(action: RemindAction) -> Result<()> {
                 channel,
                 trimmed,
                 due_at,
+                repeat_rule,
             )
             .await?;
             println!("{}", serde_json::to_string_pretty(&created)?);

@@ -83,7 +83,8 @@ jobs:
           for db in yq_upgrade_011 yq_provider_failover yq_hub_terminal yq_master_steer yq_hub_capacity \
                     yq_hub_store yq_hub_boot yq_hub_routing yq_hub_wait_cli \
                     yq_life_share_claim yq_life_notify_retry yq_life_reminders \
-                    yq_life_reminder_claim yq_life_reminder_stale yq_life_reminder_route; do
+                    yq_life_reminder_claim yq_life_reminder_stale yq_life_reminder_route \
+                    yq_life_reminder_repeat; do
             psql -h 127.0.0.1 -U postgres -d postgres -c "CREATE DATABASE $db;"
           done
 
@@ -184,6 +185,13 @@ jobs:
         env:
           YQ_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/yq_life_reminder_route
         run: cargo test --locked -p yq-life --lib -- --ignored --exact tests::reminder_delivery_carries_the_session_key_against_real_db --nocapture --test-threads=1
+
+      # 重复提醒：投递成功后同一行推向下一次并退回 pending，同一个 now 不重发、
+      # 收件箱只落一行（每天 / 每个工作日都靠这条路径）
+      - name: repeating_reminder_rearms_after_delivery_against_real_db（重复提醒推下一次）
+        env:
+          YQ_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/yq_life_reminder_repeat
+        run: cargo test --locked -p yq-life --lib -- --ignored --exact tests::repeating_reminder_rearms_after_delivery_against_real_db --nocapture --test-threads=1
 
       # 路由决策读的是 hub_executors / hub_executions / hub_tasks 的真库快照
       - name: decide_executor_reads_real_store_snapshots（路由读真库快照）

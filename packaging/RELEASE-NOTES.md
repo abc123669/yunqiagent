@@ -6,7 +6,7 @@
 
 - **伙伴级长上下文自动压缩引擎**：中英混合 Token 估算、滞回 Epoch 滚动摘要压缩（保护 KV-cache 前缀命中率）、工具调用组边界保护、六槽位结构化语义压缩 + 确定性零失败兜底，以及 upstream `ContextLength` 400 透明紧急救援重试。
 - **2.0-D 受约束自主闭环**：目标级委托策略（执行器白名单、工作区防穿越、配额与审批/`auto_submit`）、经验学习贝叶斯质量分与离线 7 项行为质量回归评测套件（`state eval-report`）。
-- **长期生活循环与便捷体验**：`life remind` 定时提醒与跨端通知、REPL 退出/`/new` 自动会话归档与 `repl --continue` 续聊。
+- **长期生活循环与便捷体验**：`life remind` 定时提醒与跨端通知（支持 `--repeat daily|weekdays` 的每天 / 每个工作日重复，响完自动推下一次，停机错过不连发补课）、REPL 退出/`/new` 自动会话归档与 `repl --continue` 续聊。
 - **独立可自维护人格模块**：`yq-core::persona` 解耦硬编码角色卡，支持 `persona` 工具自维护、审计日志（`persona.history.jsonl`）与 `yq persona preset/history`。
 - **极致扮演与双轨架构（`yq-actor`）**：表里双轨路由（日常闲聊 Actor 轨 + 工程任务 Worker 轨）、外部情绪/精力状态机、心流门控与连发聚合、口语去格式化与 1~3 气泡打字节奏、动态表达注入、冷却门禁记忆锚点及 Anti-OOC 场内异常兜底。
 
