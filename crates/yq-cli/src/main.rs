@@ -3255,8 +3255,11 @@ fn messages_from_history_rows(rows: Vec<HistoryRow>) -> Vec<Message> {
 
 /// 生成紧凑的会话归档摘要（确定性、零额外模型成本，不阻塞退出与 `/new`）。
 ///
-/// 剥离内部 `[TOOL_TRACE]` 段落，保留首尾轮次要点与总轮次，受 `max_chars` 严格裁剪。
+/// 剥离内部 `[TOOL_TRACE]` 段落；历史不超过 `SUMMARY_MAX_SNIPPETS` 条时逐条保留，
+/// 更多时按等距采样（首尾必取），让中间轮次的关键结论也有机会留在归档里，
+/// 而不是只记得开场与最后两句。整体受 `max_chars` 严格裁剪。
 fn build_session_summary(history: &[Message], max_chars: usize) -> Option<String> {
+    const SUMMARY_MAX_SNIPPETS: usize = 6;
     if history.is_empty() || max_chars < 32 {
         return None;
     }
@@ -3280,18 +3283,33 @@ fn build_session_summary(history: &[Message], max_chars: usize) -> Option<String
         return None;
     }
     let total = cleaned.len();
-    let mut parts = vec![format!("会话归档（共 {total} 条消息）")];
-    if let Some((r, text)) = cleaned.first() {
-        parts.push(format!("起：{r}: {text}"));
-    }
-    if total > 2 {
-        let (r, text) = &cleaned[total - 2];
-        parts.push(format!("近：{r}: {text}"));
-    }
-    if total > 1
-        && let Some((r, text)) = cleaned.last()
-    {
-        parts.push(format!("末：{r}: {text}"));
+    // 采样下标：不超过上限就逐条保留；更多时等距取若干条，首尾必取。
+    let picks: Vec<usize> = if total <= SUMMARY_MAX_SNIPPETS {
+        (0..total).collect()
+    } else {
+        (0..SUMMARY_MAX_SNIPPETS)
+            .map(|k| k * (total - 1) / (SUMMARY_MAX_SNIPPETS - 1))
+            .collect()
+    };
+    let header = format!("会话归档（共 {total} 条消息）");
+    // 每条片段的预算：先扣掉标题、分隔符与「起：助手: 」这类标签开销，再均分，
+    // 下限 24 字符，保证即便轮次很多也还能看出这一条在说什么。
+    let separators = picks.len().saturating_sub(1) * 3; // " | "
+    let overhead = picks.len() * 6; // "起：助手: "
+    let budget = max_chars.saturating_sub(header.chars().count() + separators + overhead);
+    let per = (budget / picks.len()).max(24);
+    let mut parts = vec![header];
+    for (n, &idx) in picks.iter().enumerate() {
+        let (role, text) = &cleaned[idx];
+        let label = if n == 0 {
+            "起"
+        } else if idx + 1 == total {
+            "末"
+        } else {
+            "中"
+        };
+        let snippet: String = text.chars().take(per).collect();
+        parts.push(format!("{label}：{role}: {snippet}"));
     }
     let joined = parts.join(" | ");
     let clipped: String = joined.chars().take(max_chars).collect();
@@ -5747,6 +5765,42 @@ mod tests {
         assert!(!summary.contains("[TOOL_TRACE]"));
         assert!(!summary.contains("secret internal trace"));
         assert!(summary.chars().count() <= 160);
+    }
+
+    #[test]
+    fn session_summary_samples_middle_turns_not_just_edges() {
+        // 长会话：开场与结尾都记得之外，中间轮次的关键结论也要有机会留下，
+        // 而不是只保留「首、次末、末」三条。
+        let mut history = Vec::new();
+        for i in 0..20 {
+            history.push(Message::user(format!("第 {i} 轮用户发言")));
+            history.push(Message::assistant(format!("第 {i} 轮助手结论")));
+        }
+        let summary = build_session_summary(&history, 420).expect("长历史应产出摘要");
+        assert!(summary.contains("会话归档（共 40 条消息）"));
+        assert!(summary.contains("第 0 轮用户发言"), "开场要点应保留");
+        assert!(summary.contains("第 19 轮助手结论"), "结尾要点应保留");
+        // 中间采样点必须落在会话中段，而不是紧贴首尾。
+        let middle = ["第 3 轮", "第 7 轮", "第 11 轮", "第 15 轮"];
+        assert!(
+            middle.iter().any(|m| summary.contains(m)),
+            "中段轮次应被采样到，实际：{summary}"
+        );
+        assert!(summary.chars().count() <= 420);
+    }
+
+    #[test]
+    fn session_summary_keeps_every_turn_when_short() {
+        let history = vec![
+            Message::user("一"),
+            Message::assistant("二"),
+            Message::user("三"),
+        ];
+        let summary = build_session_summary(&history, 200).expect("短历史应产出摘要");
+        assert!(summary.contains("一起") || summary.contains("起：用户: 一"));
+        for text in ["一", "二", "三"] {
+            assert!(summary.contains(text), "三条以内应逐条保留：{summary}");
+        }
     }
 
     // ══════════════════════════════════════════════════════════

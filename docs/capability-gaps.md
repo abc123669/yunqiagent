@@ -41,7 +41,7 @@ schema 是编译期字面量，进固定区；新增只能追加在末尾（固�
 |---|---|---|
 | ~~REPL 每进程从空历史开始，不读回上次对话~~（2026-12-11 已补：`repl --session <uuid>` 用与桌面桥逐字相同的查询回读最近 40 条，见 `crates/yq-cli/src/main.rs` 的 `load_session_history`） | `crates/yq-cli/src/main.rs`（`cmd_repl`） | ~~「默认续上一场」~~（2026-12-12 已补：`repl --continue` 自动挑最近一次会话（`latest_session_id`），与 `--session` 同时给出时以 `--session` 为准；2026-12-13 起全新会话开场还会带一行「上次会话」的归档线索，见推进顺序第 18 条） |
 | ~~桌面桥反而会回读~~（2026-12-11 起 REPL 与桌面桥同一张表、同一条查询、同一映射回读，2026-12-12 再补 `--continue`；见 `crates/yq-cli/src/desktop.rs:127` 与 `load_session_history`） | — | ~~两条入口的连续性不一致~~（已对齐：两条入口都能接着聊） |
-| ~~没有会话归档闭环~~（2026-12-12 已补：`build_session_summary` 在退出、EOF 与 `/new` 时确定性写入 `session_summary`，零额外模型成本、不阻塞退出；上下文压缩时另写一版更长的，见 `crates/yq-cli/src/main.rs` 的 `archive_session_summary` 与压缩分支） | `crates/yq-memory/src/lib.rs:7`（`MemoryKind::SessionSummary`） | 剩「摘要只是首尾轮次的裁剪拼接，不是语义摘要」：中间轮次的关键结论仍要靠模型当场 `memory add` |
+| ~~没有会话归档闭环~~（2026-12-12 已补：`build_session_summary` 在退出、EOF 与 `/new` 时确定性写入 `session_summary`，零额外模型成本、不阻塞退出；上下文压缩时另写一版更长的，见 `crates/yq-cli/src/main.rs` 的 `archive_session_summary` 与压缩分支） | `crates/yq-memory/src/lib.rs:7`（`MemoryKind::SessionSummary`） | ~~摘要只是首尾轮次的裁剪拼接~~（2026-12-13 已补：`build_session_summary` 改为等距采样——不超过 6 条时逐条保留，更长时按 6 个等距点位取首、中、末，每条按剩余预算裁剪，中间轮次的关键结论不再整段丢失；见 `crates/yq-cli/src/main.rs`。仍是抽取式拼接，不是语义摘要，做不到替模型下判断） |
 | ~~记忆注入只有字符预算，没有「本轮最相关」的二次筛选~~（2026-12-12 已补：`select_for_injection` 先按内容去重（规范化后相同只留第一次出现），再按 `kind` 轮转，保证后面 kind 的条目不被饿死；渲染仍按相关度序，见 `crates/yq-core/src/tools/memory.rs`） | — | 剩「召回质量」：筛选只解决预算怎么分，不改检索本身的四路 RRF 打分 |
 
 ## 三、主动性
@@ -120,6 +120,8 @@ schema 是编译期字面量，进固定区；新增只能追加在末尾（固�
 19. ~~**模型自己会设提醒**：把 `remind` 做成工具（追加工具索引 13），让「明天九点提醒我」在对话里就能落地，而不是只能敲 `yq life remind add`。~~ 已完成（2026-12-13，`crates/yq-core/src/tools/remind.rs`；`add / list / cancel` 三个动作，参数校验在工具内、时间解析与落库在接线方 `crates/yq-cli/src/main.rs::remind_fn_for`，过去的时刻当场拒绝；未接线时诚实失败，`fetch` 同一种回调接法）。
 
 20. ~~**提醒要自己响**：心迹（LifeLoop）没开时，前台入口（repl / tui / `yq notices`）也要在到点把 pending 提醒投递成通知，而不是静静躺在库里。~~ 已完成（2026-12-13，`crates/yq-cli/src/reminder_tick.rs`；REPL 每轮开头投递后再念未读，TUI 轮询先投递再取收件箱，`yq notices` 与 `--watch` 同样先投递；真库用例 `tests::due_reminders_deliver_once_against_real_db` 覆盖「到点只投一次」。仍未做：完全空闲且没有常驻进程时不会弹窗——那要一个常驻进程）。
+
+21. ~~**归档摘要别只记得首尾**：长会话的中间轮次也要有机会进会话归档，而不是只留开场与最后两句。~~ 已完成（2026-12-13，`build_session_summary` 等距采样 6 个点位、首尾必取、每条按预算裁剪；仍是抽取式，不是语义摘要，见 `crates/yq-cli/src/main.rs` 的 `session_summary_samples_middle_turns_not_just_edges`）。
 
 判断标准不是「功能有没有」，而是：用户隔一天回来，它记不记得；用户说一句含糊的，
 它会不会问；用户没开口，它该不该说。这三条不达标，就还是助手，不是伙伴。
