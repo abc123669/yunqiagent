@@ -272,12 +272,13 @@ fn split_sensitive_assignment(word: &str) -> Option<(&str, &str)> {
             // （primary.key=value、/var/key=abc）也会命中敏感键 key，整个词
             // 被换成 [REDACTED]。裸 key 只有在它本身就是这个键时才算凭据。
             // password/token/secret 这类更具体的键不受影响。
-            if left_sensitive && bytes_eq_normalized(candidate, "key") {
-                if let Some((start, _)) = run {
-                    if start > 0 && matches!(bytes[start - 1], b'.' | b'/' | b'\\') {
-                        left_sensitive = false;
-                    }
-                }
+            if left_sensitive
+                && bytes_eq_normalized(candidate, "key")
+                && let Some((start, _)) = run
+                && start > 0
+                && matches!(bytes[start - 1], b'.' | b'/' | b'\\')
+            {
+                left_sensitive = false;
             }
             let scheme_sep = ch == b':'
                 && bytes.get(index + 1) == Some(&b'/')

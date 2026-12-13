@@ -1,25 +1,9 @@
-//! 通知收件箱 —— 把「你不在时它想说的话」拿到前台
-//!
-//! ## 它补的是什么缺口
-//!
-//! Life 循环与定时提醒会把要说的内容落盘到 `~/.yunqiagent/notices/`
-//! （`yq_life::reminders::write_local_notice`），但**没有任何前台入口读它**：
-//! `yq life remind list` 看的是还没到点的提醒，不是已经送达的通知。结果是
-//! 桌面上的人只有打开 QQ 才看得到主动消息，CLI / TUI 用户一律错过。
-//!
-//! 这个模块把那个目录当成一个**收件箱**：记录每个文件已经读到哪一行，下次
-//! 只拿新的；读过的偏移写在 `notices/.seen.json`，重启不重复念旧消息。
-//!
-//! ## 边界
-//!
-//! · 只读 `reminders-*.md`，别的文件一概不碰。
-//! · 只消费**完整行**（末尾没换行的半行留在原地，避免读到写一半的内容）。
-//! · 偏移文件损坏时按「全部未读」处理，不会因为状态文件坏了就丢通知。
-//! · 单次最多返回 [`MAX_UNSEEN_LINES`] 行，剩下的行偏移不前移，下次继续。
+//! 本地通知收件箱。按原始字节记录已消费的完整行，命令行与 TUI 共用读游标。
+//! 读写游标时锁住单独的锁文件，避免替换状态文件后锁还落在旧 inode 上。
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io;
+use std::io::{self, BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -67,47 +51,56 @@ impl Inbox {
     /// 目录不存在视为「还没有任何通知」，不报错。
     pub fn take_unseen(&self, limit: usize) -> io::Result<Vec<String>> {
         let limit = limit.clamp(1, MAX_UNSEEN_LINES);
+        if !self.dir.try_exists()? {
+            return Ok(Vec::new());
+        }
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.dir.join(".seen.lock"))?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => return Ok(Vec::new()),
+            Err(fs::TryLockError::Error(error)) => return Err(error),
+        }
         let mut state = self.load_state();
         let mut out = Vec::new();
         let mut changed = false;
-
         for name in self.notice_files()? {
             if out.len() >= limit {
                 break;
             }
-            let path = self.dir.join(&name);
-            let content = match fs::read(&path) {
-                Ok(bytes) => bytes,
-                // 刚被清理掉的文件：跳过，不失败
-                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-                Err(err) => return Err(err),
+            let mut file = match fs::File::open(self.dir.join(&name)) {
+                Ok(file) => file,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
             };
-            let offset = state
-                .files
-                .get(&name)
-                .copied()
-                .unwrap_or(0)
-                .min(content.len() as u64) as usize;
-            let tail = &content[offset..];
-            // 只消费到最后一个换行：末尾的半行可能正在写入
-            let complete_end = match tail.iter().rposition(|b| *b == b'\n') {
-                Some(pos) => pos + 1,
-                None => continue,
-            };
-            let text = String::from_utf8_lossy(&tail[..complete_end]);
-            let mut cursor = offset as u64;
-            for line in text.split_inclusive('\n') {
-                if out.len() >= limit {
+            let size = file.metadata()?.len();
+            let offset = state.files.get(&name).copied().unwrap_or_default();
+            if offset == size {
+                continue;
+            }
+            // 截断后从头读；长年积累的旧通知不应每轮全部读入内存。
+            let mut cursor = if offset > size { 0 } else { offset };
+            file.seek(SeekFrom::Start(cursor))?;
+            let mut reader = BufReader::new(file);
+            let mut bytes = Vec::new();
+            while out.len() < limit {
+                bytes.clear();
+                reader.read_until(b'\n', &mut bytes)?;
+                if !bytes.ends_with(b"\n") {
                     break;
                 }
-                cursor += line.len() as u64;
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
+                // 损坏的 UTF-8 只影响显示，替换字符的编码长度不能推进文件游标。
+                cursor += bytes.len() as u64;
+                let text = String::from_utf8_lossy(&bytes);
+                if !text.trim().is_empty() {
+                    out.push(text.trim().to_string());
                 }
-                out.push(trimmed.to_string());
             }
-            if cursor > offset as u64 {
+            if cursor != offset {
                 state.files.insert(name, cursor);
                 changed = true;
             }
@@ -159,12 +152,8 @@ impl Inbox {
         let tmp = self.dir.join(format!("{SEEN_FILE}.tmp"));
         let body = serde_json::to_string(state).map_err(io::Error::other)?;
         fs::write(&tmp, body)?;
-        // Windows 上 rename 覆盖已存在文件会失败，退一步：先删再改名
-        if fs::rename(&tmp, &path).is_err() {
-            let _ = fs::remove_file(&path);
-            fs::rename(&tmp, &path)?;
-        }
-        Ok(())
+        // 替换失败时保留原游标，不能先删掉用户的已读记录。
+        fs::rename(&tmp, &path)
     }
 }
 
@@ -262,6 +251,44 @@ mod tests {
         append(inbox.dir(), "notes.md", "- 不该出现\n");
         append(inbox.dir(), "reminders-2026-12-12.txt", "- 不该出现\n");
         assert!(inbox.take_unseen(10).unwrap().is_empty());
+        let _ = fs::remove_dir_all(inbox.dir());
+    }
+
+    #[test]
+    fn corrupted_utf8_and_truncation_do_not_consume_unread_lines() {
+        let inbox = temp_inbox("cursor");
+        let name = "reminders-2026-12-12.md";
+        fs::create_dir_all(inbox.dir()).unwrap();
+        let path = inbox.dir().join(name);
+        fs::write(&path, b"- \xff\n- second\n").unwrap();
+        assert_eq!(inbox.take_unseen(1).unwrap().len(), 1);
+        assert_eq!(inbox.take_unseen(1).unwrap(), ["- second"]);
+        fs::write(&path, "- new\n").unwrap();
+        assert_eq!(inbox.take_unseen(1).unwrap(), ["- new"]);
+        let _ = fs::remove_dir_all(inbox.dir());
+    }
+
+    #[test]
+    fn simultaneous_frontends_do_not_repeat_the_same_unread_batch() {
+        use std::sync::{Arc, Barrier};
+        let inbox = temp_inbox("parallel");
+        append(inbox.dir(), "reminders-2026-12-12.md", "- one\n- two\n");
+        let ready = Arc::new(Barrier::new(12));
+        let workers: Vec<_> = (0..12)
+            .map(|_| {
+                let inbox = inbox.clone();
+                let ready = ready.clone();
+                std::thread::spawn(move || {
+                    ready.wait();
+                    inbox.take_unseen(10).unwrap()
+                })
+            })
+            .collect();
+        let all: Vec<_> = workers
+            .into_iter()
+            .flat_map(|t| t.join().unwrap())
+            .collect();
+        assert_eq!(all, ["- one", "- two"]);
         let _ = fs::remove_dir_all(inbox.dir());
     }
 }

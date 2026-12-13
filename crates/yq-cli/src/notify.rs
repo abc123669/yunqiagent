@@ -70,7 +70,10 @@ impl Notifier {
     ///
     /// `what` 是「哪一步出错了」，`detail` 是具体原因。
     pub async fn error(&self, what: &str, detail: &str) {
-        let text = format!("⚠️ 出错了：{what}\n原因：{detail}");
+        let text = format!(
+            "⚠️ 出错了：{what}\n原因：{}",
+            yq_redact::redact_secrets(detail)
+        );
         self.send(&text).await;
         tracing::error!(
             "已向用户报告错误 —— {}: {}",
@@ -80,7 +83,6 @@ impl Notifier {
     }
 
     /// Anti-OOC 场内错误上报：聊天面向用户输出符合人设的兜底话术，原始脱敏详情只进审计日志。
-    #[allow(dead_code)]
     pub async fn in_character_error(
         &self,
         what: &str,
@@ -92,7 +94,7 @@ impl Notifier {
         let text = yq_actor::render_in_character(fault, persona, mood_valence, false);
         self.send(&text).await;
         tracing::error!(
-            "已向用户场内报告错误 [{}] —— {}: {}",
+            "对话失败 [{}] —— {}: {}",
             fault.code(),
             what,
             yq_redact::redact_secrets(detail)
@@ -101,17 +103,9 @@ impl Notifier {
 
     /// 报告一个警告（降级但继续）。
     pub async fn warn(&self, text: &str) {
-        let text = format!("⚠️ {text}");
+        let text = format!("⚠️ {}", yq_redact::redact_secrets(text));
         self.send(&text).await;
         tracing::warn!("已向用户报告警告 —— {}", yq_redact::redact_secrets(&text));
-    }
-
-    /// 发送一条提示（不做任何包装，调用方自己写好）。
-    ///
-    /// 预留给后续使用（如主动通知、心跳提醒等）。
-    #[allow(dead_code)]
-    pub async fn notice(&self, already_formatted: &str) {
-        self.send(already_formatted).await;
     }
 
     /// 底层发送：转纯文本 → 分片 → 重试。

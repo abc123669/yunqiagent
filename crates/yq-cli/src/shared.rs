@@ -9,7 +9,7 @@
 //!   仅当配置了 `YQ_DISTRIBUTED_DATABASE_URL` 时才建
 //! - 启动一个常驻 `BackupQueue` 后台 task
 //!
-//! 会话上限是 [`MAX_TRACKED_SESSIONS`]=200，于是最坏情况下进程里会同时
+//! 会话上限是 `MAX_TRACKED_SESSIONS`=200，于是最坏情况下进程里会同时
 //! 存在 **200 个 reqwest 连接池 + 200 个分布式库池（理论 800 条 PG 连接）
 //! + 200 个常驻后台 task**。
 //!
@@ -56,7 +56,7 @@ const DISTRIBUTED_MAX_CONNECTIONS: u32 = 4;
 
 /// 进程级共享资源。
 ///
-/// 由 [`SessionStore`] 持有（每个 serve 进程一份），构造一次后交给每个
+/// 由 `SessionStore` 持有（每个 serve 进程一份），构造一次后交给每个
 /// 会话 Agent 复用。
 #[derive(Clone)]
 pub struct SharedResources {

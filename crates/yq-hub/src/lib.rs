@@ -1,6 +1,6 @@
 //! yq-hub —— Unified Agent Hub 最小可用核心（本机直管路径）。
 //!
-//! 组成（对应 P1 任务书）：
+//! 组成：
 //!   · [`registry`]：PATH 探测 codex/claude/hermes/opencode → `hub_executors`；
 //!   · [`adapters`]：实现 `yq_distributed::executor::AgentExecutor`
 //!     （唯一 Adapter 抽象，**不另造类型**）—— Codex CLI 进程版 +

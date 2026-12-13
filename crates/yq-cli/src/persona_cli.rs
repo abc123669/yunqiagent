@@ -190,11 +190,11 @@ fn save_doc(path: &Path, doc: &toml_edit::DocumentMut) -> Result<()> {
     toml::from_str::<Persona>(&text)
         .context("改完的 persona 过不了类型校验，未写入（原文件未改动）")?;
 
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("建不了目录 {}", parent.display()))?;
-        }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("建不了目录 {}", parent.display()))?;
     }
     let file_name = path
         .file_name()

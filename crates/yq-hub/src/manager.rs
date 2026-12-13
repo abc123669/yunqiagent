@@ -1,6 +1,6 @@
 //! 本机任务调度与进程监督。
 //!
-//! 架构不变量（任务书）：`spawn_task` **立即返回** —— 提交路径只有
+//! 架构不变量：`spawn_task` **立即返回** —— 提交路径只有
 //! 一次 INSERT + 一个 `tokio::spawn`，零网络零等待。执行协程：
 //!   queued → running →（事件循环写 hub_task_events，seq 递增）→ 终态。
 //!
@@ -127,7 +127,7 @@ impl SubmitRequest {
     }
 }
 
-/// 便捷构造（lead 接线 / 测试用）。
+/// 便捷构造（启动和测试共用）。
 pub fn submit_request(goal: &str, workspace: &str, executor: &str) -> SubmitRequest {
     SubmitRequest {
         goal: goal.to_string(),
@@ -483,13 +483,13 @@ impl Manager {
             if row.state == states::RECOVERED_UNKNOWN && options.process_dead_confirmed {
                 // 确认之后仍实测一次：本机还能探到那个 pid 就拒绝，
                 // 操作员的确认不能覆盖实测。
-                if let Some(pid) = row.pid.filter(|pid| *pid > 0) {
-                    if self.liveness.alive(pid as u32) {
-                        return Err(RetryRejected::LiveExecution {
-                            task_id,
-                            state: format!("{}（pid {pid} 仍存活，确认与实测矛盾）", row.state),
-                        });
-                    }
+                if let Some(pid) = row.pid.filter(|pid| *pid > 0)
+                    && self.liveness.alive(pid as u32)
+                {
+                    return Err(RetryRejected::LiveExecution {
+                        task_id,
+                        state: format!("{}（pid {pid} 仍存活，确认与实测矛盾）", row.state),
+                    });
                 }
                 replayed_recovered_unknown = true;
                 continue;
@@ -864,7 +864,7 @@ impl Manager {
     }
 }
 
-/// PostgreSQL 便捷组装（lead 接线用；连接复用 yq-db::connect）。
+/// PostgreSQL 便捷组装（复用 `yq_db::connect`）。
 pub fn pg_manager(pool: sqlx::PgPool) -> Manager {
     Manager::new(Arc::new(PgStore::new(pool)))
 }
@@ -1300,7 +1300,7 @@ async fn persist_event_until_durable(
             Ok(()) => return,
             Err(error) => {
                 attempts += 1;
-                if attempts == 3 || attempts % 20 == 0 {
+                if attempts == 3 || attempts.is_multiple_of(20) {
                     tracing::error!(
                         "hub task {task_id} 的 {kind} 事件第 {attempts} 次写库失败，继续重试: {error}"
                     );
@@ -1343,7 +1343,7 @@ async fn persist_status_until_durable(
             }
             Err(error) => {
                 attempts += 1;
-                if attempts == 3 || attempts % 20 == 0 {
+                if attempts == 3 || attempts.is_multiple_of(20) {
                     tracing::error!(
                         "hub task {task_id} 终态 {status:?} 第 {attempts} 次写库失败，继续重试: {error}"
                     );
@@ -1641,14 +1641,14 @@ async fn run_task(
         // 背压时本轮不 collect，但状态仍要看：adapter 已经终态就退出循环，
         // 循环后的 drain_remaining_adapter_events 会把 cursor 之后的事件收进
         // 同一条有序队列。若等到看门狗，完成的运行会被 cancel 改写成取消。
-        if let Ok(status) = adapter.get_status(execution_id).await {
-            if matches!(
+        if let Ok(status) = adapter.get_status(execution_id).await
+            && matches!(
                 status.state,
                 ExecutionState::Completed | ExecutionState::Failed | ExecutionState::Cancelled
-            ) {
-                exit_code = status.exit_code;
-                break;
-            }
+            )
+        {
+            exit_code = status.exit_code;
+            break;
         }
         if started.elapsed() > ceiling {
             // The watchdog owns the timeout boundary.  Ask the adapter to
@@ -1742,7 +1742,7 @@ async fn run_task(
     let mut flush_attempts = 0u32;
     while !flush_pending_events(&store, task_id, &mut pending).await {
         flush_attempts += 1;
-        if flush_attempts == 3 || flush_attempts % 20 == 0 {
+        if flush_attempts == 3 || flush_attempts.is_multiple_of(20) {
             tracing::error!(
                 "hub task {task_id} 仍有 {} 条事件未落库，继续按序重试",
                 pending.len()
@@ -1851,7 +1851,10 @@ async fn absorb_adapter_events(
 }
 
 /// 把 adapter 本地缓冲里 cursor 之后尚未取走的事件全部纳入待写队列。
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "排空时借用调用方的游标和待写队列，不能复制恢复状态"
+)]
 async fn drain_remaining_adapter_events(
     store: &Arc<dyn HubStore>,
     adapter: &dyn HubExecutor,
@@ -2104,10 +2107,10 @@ mod tests {
 
     async fn wait_terminal(store: &Arc<InMemoryStore>, task_id: Uuid) -> TaskStatus {
         for _ in 0..400 {
-            if let Some(status) = store.task_status(task_id).await.unwrap() {
-                if status.is_terminal() {
-                    return status;
-                }
+            if let Some(status) = store.task_status(task_id).await.unwrap()
+                && status.is_terminal()
+            {
+                return status;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }

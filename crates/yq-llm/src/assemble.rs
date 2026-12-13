@@ -73,7 +73,10 @@ pub fn build_chat_request(
 /// 缓存只损失尾部几十字节。
 // 参数确实多（8 个），但每一项都是组装请求的直接输入；为绕开 lint 而拆结构体，
 // 只会让三个调用点各多一层包装，可读性反而更差。
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "保留公开的请求组装接口和消息顺序"
+)]
 pub fn build_chat_request_with_context(
     prefix: &StaticPrefix,
     memories: &[String],

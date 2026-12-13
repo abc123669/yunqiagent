@@ -156,12 +156,12 @@ impl EventSpool {
             if line.is_empty() {
                 continue;
             }
-            if let JournalRecord::Event { event } = decode_record(&line, idx + 1)? {
-                if event.worker_seq > self.acknowledged_seq {
-                    events.push(event);
-                    if events.len() == limit {
-                        break;
-                    }
+            if let JournalRecord::Event { event } = decode_record(&line, idx + 1)?
+                && event.worker_seq > self.acknowledged_seq
+            {
+                events.push(event);
+                if events.len() == limit {
+                    break;
                 }
             }
         }
@@ -315,10 +315,10 @@ fn write_record(file: &mut File, record: &JournalRecord) -> Result<(), SpoolErro
 
 fn sync_parent(_path: &Path) {
     #[cfg(unix)]
-    if let Some(parent) = _path.parent() {
-        if let Ok(directory) = File::open(parent) {
-            let _ = directory.sync_all();
-        }
+    if let Some(parent) = _path.parent()
+        && let Ok(directory) = File::open(parent)
+    {
+        let _ = directory.sync_all();
     }
 }
 

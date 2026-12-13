@@ -1,6 +1,6 @@
 //! 本机执行器注册表：PATH 探测 + 版本解析 + 静态能力表 → `hub_executors`。
 //!
-//! 探测纪律（任务书）：
+//! 探测纪律：
 //!   · `--version` 子进程 5s 超时；探测不到 = **不注册**（禁猜）；
 //!   · 探测到但版本解析失败 = version `"unknown"`；
 //!   · capabilities 不来自探测输出，而来自代码内**静态能力表**（每项附官方
@@ -76,13 +76,13 @@ pub const KNOWN: &[KnownExecutor] = &[
 /// 证据索引（详见 outputs/调研-外部Agent官方接口结论.md）：
 ///   codex-cli   exec JSONL（--json）、exec resume（官方存在）、kill 子进程、
 ///               CODEX_HOME/profile 自定义 provider。
-///               https://github.com/openai/codex/blob/main/codex-rs/exec/src/cli.rs
+///               <https://github.com/openai/codex/blob/main/codex-rs/exec/src/cli.rs>
 ///   claude-code headless -p --output-format json / stream-json、--resume、
 ///               ANTHROPIC_BASE_URL。
-///               https://code.claude.com/docs/en/headless.md
+///               <https://code.claude.com/docs/en/headless.md>
 ///   opencode    serve HTTP：POST /session/:id/prompt_async（204 立返）、
 ///               GET /event（SSE）、GET /global/health；session 可续。
-///               https://opencode.ai/docs/server/
+///               <https://opencode.ai/docs/server/>
 ///   hermes      本机无官方文档证据 → 保守：仅 structured/cancel，其余 false，
 ///               待接入实测后升级（禁猜）。
 pub fn static_capabilities(executor_id: &str) -> ExecutorCapabilities {

@@ -5,9 +5,6 @@
 //! messages are accepted. WireGuard encrypts the Tailnet path; applications
 //! outside the Tailnet cannot reach the bound listener.
 
-#![allow(clippy::result_large_err)]
-#![allow(clippy::useless_conversion)]
-
 use std::{
     net::{IpAddr, SocketAddr},
     sync::Arc,
@@ -64,6 +61,10 @@ pub fn is_tailnet_ip(ip: IpAddr) -> bool {
     }
 }
 
+#[expect(
+    clippy::result_large_err,
+    reason = "保留公开错误枚举，避免仅为地址校验改变传输错误类型"
+)]
 pub fn validate_tailnet_bind(address: SocketAddr) -> Result<(), TransportError> {
     if address.ip().is_unspecified() || address.ip().is_loopback() || !is_tailnet_ip(address.ip()) {
         Err(TransportError::NonTailnetBind)
@@ -509,7 +510,7 @@ async fn send(
 ) -> Result<(), TransportError> {
     let json =
         serde_json::to_string(message).map_err(|e| TransportError::Protocol(e.to_string()))?;
-    socket.send(Message::Text(json.into())).await?;
+    socket.send(Message::Text(json)).await?;
     Ok(())
 }
 
@@ -637,8 +638,7 @@ mod tests {
                         token,
                         registration,
                     })
-                    .unwrap()
-                    .into(),
+                    .unwrap(),
                 ))
                 .await
                 .unwrap();
@@ -660,8 +660,7 @@ mod tests {
                             max_processes: 1,
                         },
                     }))
-                    .unwrap()
-                    .into(),
+                    .unwrap(),
                 ))
                 .await
                 .unwrap();
@@ -685,8 +684,7 @@ mod tests {
                         attempt_id: offer.attempt_id,
                         lease_epoch: offer.lease_epoch,
                     })
-                    .unwrap()
-                    .into(),
+                    .unwrap(),
                 ))
                 .await
                 .unwrap();

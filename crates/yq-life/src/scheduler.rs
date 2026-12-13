@@ -1,4 +1,4 @@
-//! 唤醒调度：ticker（90min ± 20% 抖动，种子=当日+序号，可测）、
+//! 唤醒调度：按配置间隔和确定性抖动运行，
 //! wake_id 推导（计划时刻取整分钟 → 重启重放同键）、确定性门禁（纯函数）。
 //!
 //! 抖动不用 RNG：`hash(当日序号, 唤醒序号)` 的固定映射。同一天的第 n 拍
@@ -6,15 +6,13 @@
 //! 对得上，"重启不重放"验收条由此成立（对照 worker 教训：interval 一律
 //! `MissedTickBehavior::Delay`，积压不连发）。
 
-#![allow(clippy::unnecessary_cast)]
-
 use chrono::{DateTime, Local, NaiveDate, Timelike, Utc, format::SecondsFormat};
 use uuid::Uuid;
 
 use crate::types::{ActivityOutcome, LifeMode, QuietHours};
 
 /// 连续失败退避阈值：达到即 skip（skipped_budget 语义——门禁拒绝），
-/// 直至当轮成功清零（`life_wake_state` 持久化，重启不丢）。
+/// 同一当地日内跨重启生效；次日允许重新探测。
 pub const DEFAULT_FAIL_BACKOFF_AT: i32 = 3;
 
 /// 计划时刻取整到分钟（wake_id 种子）。
@@ -94,10 +92,26 @@ pub fn local_day(now_utc: DateTime<Utc>) -> NaiveDate {
     now_utc.with_timezone(&Local).date_naive()
 }
 
+/// 本地自然日对应的 UTC 半开区间。跨夏令时时一天不一定是 24 小时。
+/// 少数时区会跳过午夜或出现两次午夜，取当日最早的有效分钟。
+pub(crate) fn local_day_bounds(day: NaiveDate) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
+    let start = |date: NaiveDate| {
+        let midnight = date.and_hms_opt(0, 0, 0)?;
+        (0..=1440).find_map(|minute| {
+            midnight
+                .checked_add_signed(chrono::Duration::minutes(minute))?
+                .and_local_timezone(Local)
+                .earliest()
+                .map(|t| t.with_timezone(&Utc))
+        })
+    };
+    Some((start(day)?, start(day.succ_opt()?)?))
+}
+
 /// 本地时区的当日分钟数（勿扰窗判断用）。
 pub fn local_minute_of_day(now_utc: DateTime<Utc>) -> u32 {
     let lt = now_utc.with_timezone(&Local);
-    (lt.hour() * 60 + lt.minute()) as u32
+    lt.hour() * 60 + lt.minute()
 }
 
 // ───────────────────────────── 确定性门禁（纯函数） ─────────────────────────────
@@ -105,7 +119,7 @@ pub fn local_minute_of_day(now_utc: DateTime<Utc>) -> u32 {
 /// 门禁输入快照（全部来自 store/config 的确定性状态；**先过门禁再碰模型**）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct GateInput {
-    /// config [life].enabled
+    /// 配置 `[life].enabled`
     pub enabled: bool,
     /// 生效模式（DB rhythm 'mode' 优先于 config）
     pub mode: LifeMode,
@@ -204,10 +218,10 @@ pub fn gate(input: &GateInput) -> GateVerdict {
     if input.consecutive_failures >= input.fail_backoff_at {
         return GateVerdict::Skip(ActivityOutcome::SkippedBudget);
     }
-    if let Some(q) = input.quiet {
-        if q.contains(input.minute_of_day) {
-            return GateVerdict::Skip(ActivityOutcome::SkippedDnd);
-        }
+    if let Some(q) = input.quiet
+        && q.contains(input.minute_of_day)
+    {
+        return GateVerdict::Skip(ActivityOutcome::SkippedDnd);
     }
     GateVerdict::Proceed
 }

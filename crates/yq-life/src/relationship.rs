@@ -21,7 +21,7 @@
 //!
 //! ## 边界
 //!
-//! · 只读 `sessions` 表里 `role='user'` 的发言（用户自己说的话才算互动，
+//! · 只统计可确认归属于主人的用户发言（不把群友或未知历史算成用户，
 //!   助手的回复、工具调用都不算）。
 //! · 计数有上限（[`TURN_WINDOW`] 条），到顶就按「400+」渲染，不谎报精确值。
 //! · 统计失败只是少一行提示，绝不阻塞唤醒 —— 关系是提示，不是门禁。
@@ -121,6 +121,34 @@ impl Relationship {
         })
     }
 
+    /// 低频往来和单日长聊都不代表长期熟络。按可证实的活跃日数收紧语气，
+    /// 久未互动时先克制，不向用户暗示他有维系关系的义务。
+    pub fn from_history(
+        first_seen: Option<DateTime<Utc>>,
+        turns: &[DateTime<Utc>],
+        now: DateTime<Utc>,
+    ) -> Option<Self> {
+        let mut result =
+            Self::from_stats(first_seen, turns.len(), turns.len() >= TURN_WINDOW, now)?;
+        let last = turns.iter().filter(|at| **at <= now).max()?;
+        let days = turns
+            .iter()
+            .filter(|at| **at <= now)
+            .map(|at| crate::scheduler::local_day(*at))
+            .collect::<std::collections::BTreeSet<_>>();
+        let cap = match days.len() {
+            0 | 1 => Stage::Stranger,
+            _ if now.signed_duration_since(*last) >= chrono::Duration::days(30) => {
+                Stage::Acquaintance
+            }
+            2..=5 => Stage::Acquaintance,
+            6..=13 => Stage::Familiar,
+            _ => Stage::Close,
+        };
+        result.stage = result.stage.min(cap);
+        Some(result)
+    }
+
     /// 渲染成 planner user 消息里的一行（单行、确定性、便于逐字比对）。
     ///
     /// 分寸按阶段给：陌生只讲礼貌，老朋友才允许调侃与翻旧话题。
@@ -155,6 +183,34 @@ mod tests {
         let now = Utc::now();
         Relationship::from_stats(Some(now - Duration::days(days)), turns, capped, now)
             .expect("给了首次发言时间就必须有结果")
+    }
+
+    #[test]
+    fn a_burst_or_long_absence_does_not_justify_false_familiarity() {
+        let now = Utc::now();
+        let start = Some(now - Duration::days(70));
+        let burst = vec![now; TURN_WINDOW];
+        assert_eq!(
+            Relationship::from_history(start, &burst, now)
+                .unwrap()
+                .stage,
+            Stage::Stranger
+        );
+        let active: Vec<_> = (0..TURN_WINDOW)
+            .map(|i| now - Duration::days((i % 20) as i64))
+            .collect();
+        assert_eq!(
+            Relationship::from_history(start, &active, now)
+                .unwrap()
+                .stage,
+            Stage::Close
+        );
+        assert_eq!(
+            Relationship::from_history(start, &active, now + Duration::days(31))
+                .unwrap()
+                .stage,
+            Stage::Acquaintance
+        );
     }
 
     #[test]

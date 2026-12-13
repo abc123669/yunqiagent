@@ -107,15 +107,15 @@ impl LlmConfig {
         for entry in &self.fallback {
             let mut c = self.clone();
             c.model = entry.model.clone();
-            if let Some(u) = &entry.base_url {
-                if !u.trim().is_empty() {
-                    c.base_url = u.trim().to_string();
-                }
+            if let Some(u) = &entry.base_url
+                && !u.trim().is_empty()
+            {
+                c.base_url = u.trim().to_string();
             }
-            if let Some(k) = &entry.api_key {
-                if !k.trim().is_empty() {
-                    c.api_key = k.trim().to_string();
-                }
+            if let Some(k) = &entry.api_key
+                && !k.trim().is_empty()
+            {
+                c.api_key = k.trim().to_string();
             }
             c.fallback = Vec::new();
             out.push(c);
@@ -131,47 +131,45 @@ impl LlmConfig {
     pub fn from_env() -> Self {
         let mut cfg = Self::default();
 
-        if let Ok(v) = std::env::var("YQ_LLM_BASE_URL") {
-            if !v.trim().is_empty() {
-                cfg.base_url = v.trim().to_string();
-            }
+        if let Ok(v) = std::env::var("YQ_LLM_BASE_URL")
+            && !v.trim().is_empty()
+        {
+            cfg.base_url = v.trim().to_string();
         }
         if let Ok(v) = std::env::var("YQ_LLM_API_KEY") {
             cfg.api_key = v.trim().to_string();
         }
-        if let Ok(v) = std::env::var("YQ_LLM_MODEL") {
-            if !v.trim().is_empty() {
-                cfg.model = v.trim().to_string();
-            }
+        if let Ok(v) = std::env::var("YQ_LLM_MODEL")
+            && !v.trim().is_empty()
+        {
+            cfg.model = v.trim().to_string();
         }
         if let Ok(v) =
             std::env::var("YQ_LLM_PROVIDER").or_else(|_| std::env::var("YUNQI_TEST_PROVIDER"))
+            && !v.trim().is_empty()
         {
-            if !v.trim().is_empty() {
-                cfg.provider_id = Some(v.trim().to_string());
-            }
+            cfg.provider_id = Some(v.trim().to_string());
         }
-        if let Ok(v) = std::env::var("YQ_LLM_TEMPERATURE") {
-            if let Ok(f) = v.trim().parse::<f32>() {
-                cfg.temperature = f;
-            }
+        if let Ok(v) = std::env::var("YQ_LLM_TEMPERATURE")
+            && let Ok(f) = v.trim().parse::<f32>()
+        {
+            cfg.temperature = f;
         }
-        if let Ok(v) = std::env::var("YQ_LLM_MAX_TOKENS") {
-            if let Ok(n) = v.trim().parse::<u32>() {
-                cfg.max_tokens = n;
-            }
+        if let Ok(v) = std::env::var("YQ_LLM_MAX_TOKENS")
+            && let Ok(n) = v.trim().parse::<u32>()
+        {
+            cfg.max_tokens = n;
         }
-        if let Ok(v) = std::env::var("YQ_LLM_TIMEOUT_SECS") {
-            if let Ok(n) = v.trim().parse::<u64>() {
-                cfg.timeout_secs = n;
-            }
+        if let Ok(v) = std::env::var("YQ_LLM_TIMEOUT_SECS")
+            && let Ok(n) = v.trim().parse::<u64>()
+        {
+            cfg.timeout_secs = n;
         }
         if let Ok(v) =
             std::env::var("YQ_LLM_CA_BUNDLE").or_else(|_| std::env::var("YUNQI_TEST_CA_BUNDLE"))
+            && !v.trim().is_empty()
         {
-            if !v.trim().is_empty() {
-                cfg.ca_bundle = Some(PathBuf::from(v.trim()));
-            }
+            cfg.ca_bundle = Some(PathBuf::from(v.trim()));
         }
 
         cfg

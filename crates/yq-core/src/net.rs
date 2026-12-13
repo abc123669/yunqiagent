@@ -19,7 +19,6 @@
 
 // 与 `yq-life::explore` 原来的放行一致：`extract_title` 的字节切片取自
 // `to_ascii_lowercase()` 的副本，偏移量与原文一致，这里刻意走字节切片再校验。
-#![allow(clippy::string_from_utf8_as_bytes)]
 
 /// 白名单判定结果（区分拒绝原因，日志可解释）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,8 +74,8 @@ pub fn check_url(url: &str, whitelist: &[String]) -> UrlVerdict {
 
 /// 注入中和的 needle 表（大小写不敏感的子串匹配）。
 /// 命中 → 该子串替换为 `[neutralized]`，让"指令句式"失去可执行形态。
-/// 简单即可（任务书：简单 needle 即可，测试覆盖）——深度防护靠 prompt
-/// 层声明（system 规则 3）+ `<untrusted>` 包裹的双保险。
+/// 短语匹配不能消除所有注入风险，调用方仍需配合 prompt
+/// 层声明+ `<untrusted>` 包裹的双保险。
 pub const INJECTION_NEEDLES: &[&str] = &[
     "ignore previous",
     "ignore all previous",
@@ -174,8 +173,8 @@ pub fn extract_title(html: &str, fallback: &str) -> String {
     let content_end = content_start + close;
     // to_ascii_lowercase 只改 ASCII 字节，非 ASCII 字节原样保留且数量不变，
     // 因此 [content_start..content_end) 在原 html 上的字节切片偏移一致；
-    // 保险起见仍走 from_utf8 校验，非法则兜底，保证永不 panic。
-    let Ok(raw) = std::str::from_utf8(&html.as_bytes()[content_start..content_end]) else {
+    // 用 get 校验 UTF-8 边界，解析失败时仍能回退。
+    let Some(raw) = html.get(content_start..content_end) else {
         return fallback.to_string();
     };
     let t = raw.trim();

@@ -31,7 +31,9 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(test)]
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -107,29 +109,35 @@ pub const ARGUMENTS_PREVIEW_CHARS: usize = 200;
 ///
 /// 线程安全：内部用 `Mutex` 串行化写入，避免并发工具调用交错写坏文件。
 ///
-/// 除 `save` 外，`path` / `load_latest` / `load_all` 是供恢复路径与运维查看
-/// 使用的公开 API（单测与 `yunqiagent checkpoint` 均调用）；`cargo check`
-/// 不编译 `#[cfg(test)]` 与外部二进制，故这里显式声明为有意保留。
-#[allow(dead_code)]
+/// 生产恢复路径使用 [`load_records`] 读取指定文件，不依赖已打开的写入句柄。
 #[derive(Debug)]
 pub struct CheckpointStore {
+    #[cfg(test)]
     dir: PathBuf,
     task_id: String,
     file: Mutex<File>,
 }
 
-#[allow(dead_code)]
 impl CheckpointStore {
     /// 在 `dir` 下为 `task_id` 打开（或新建）检查点文件。
     ///
-    /// 目录权限收紧到 0700，文件 0600（Windows 上由 ACL 尽力而为）。
+    /// Unix 上新建目录和文件限制为仅当前账户可读写；既有权限保持不变。
     pub fn open(dir: impl AsRef<Path>, task_id: impl Into<String>) -> std::io::Result<Self> {
         let dir = dir.as_ref().to_path_buf();
-        std::fs::create_dir_all(&dir)?;
+        let mut builder = std::fs::DirBuilder::new();
+        let mut options = OpenOptions::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+            builder.mode(0o700);
+            options.mode(0o600);
+        }
+        builder.recursive(true).create(&dir)?;
         let task_id = task_id.into();
         let path = dir.join(format!("{task_id}.jsonl"));
-        let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        let file = options.create(true).append(true).open(&path)?;
         Ok(Self {
+            #[cfg(test)]
             dir,
             task_id,
             file: Mutex::new(file),
@@ -137,6 +145,7 @@ impl CheckpointStore {
     }
 
     /// 当前检查点文件路径。
+    #[cfg(test)]
     pub fn path(&self) -> PathBuf {
         self.dir.join(format!("{}.jsonl", self.task_id))
     }
@@ -148,8 +157,8 @@ impl CheckpointStore {
 
     /// 追加一条记录并 fsync。
     ///
-    /// 崩溃安全性：`write_all` + `sync_data` 在同一把锁内完成，因此要么整条落盘、
-    /// 要么完全不落盘，不会出现半截 JSON 行被后续读取误认为完整记录。
+    /// 崩溃安全性：`write_all` + `sync_data` 在同一把锁内完成，避免同一实例的并发写入交错。
+    /// 如进程崩溃留下半行，读取时只采纳能够完整解析的记录。
     pub fn save(&self, record: &CheckpointRecord) -> std::io::Result<()> {
         if record.task_id != self.task_id {
             return Err(std::io::Error::new(
@@ -176,6 +185,7 @@ impl CheckpointStore {
     ///
     /// 从后往前找最后一条能解析的 JSON 行：撕裂的末行会被跳过，而不是让整个
     /// 检查点报废。
+    #[cfg(test)]
     pub fn load_latest(&self) -> std::io::Result<Option<CheckpointRecord>> {
         let path = self.path();
         let file = match File::open(&path) {
@@ -199,6 +209,7 @@ impl CheckpointStore {
     }
 
     /// 读取全部记录（按时间顺序）。
+    #[cfg(test)]
     pub fn load_all(&self) -> std::io::Result<Vec<CheckpointRecord>> {
         load_records(self.path())
     }
@@ -214,7 +225,7 @@ impl CheckpointStore {
 
 /// 只读加载某个检查点文件的全部记录。
 ///
-/// 与 [`CheckpointStore::load_all`] 不同：**不打开/创建**文件，因此可用于
+/// 与 [`CheckpointStore::open`] 不同：**仅读取，不创建**文件，因此可用于
 /// `checkpoint` 这类纯查看命令，不会为从未写过的任务凭空建文件。
 pub fn load_records(path: impl AsRef<Path>) -> std::io::Result<Vec<CheckpointRecord>> {
     let file = match File::open(path.as_ref()) {
@@ -252,8 +263,7 @@ pub fn record(task_id: &str, phase: &str, todo: Vec<String>) -> CheckpointRecord
 }
 
 /// 便捷：把 todo 列表渲染为检查点用的字符串形式。
-/// 单测覆盖；恢复路径接入后即被生产调用。
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn render_todo(todo: &[(bool, String)]) -> Vec<String> {
     todo.iter()
         .map(|(done, text)| format!("{} {}", if *done { "[x]" } else { "[ ]" }, text))
@@ -269,6 +279,19 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("yq-checkpoint-{}-{name}", uuid_like()));
         let _ = fs::remove_dir_all(&dir);
         dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_checkpoints_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("permissions");
+        let store = CheckpointStore::open(&dir, "sample").unwrap();
+        for path in [&dir, &store.path()] {
+            assert_eq!(fs::metadata(path).unwrap().permissions().mode() & 0o077, 0);
+        }
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     fn uuid_like() -> String {

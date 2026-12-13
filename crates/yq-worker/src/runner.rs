@@ -1,6 +1,3 @@
-#![allow(clippy::too_many_arguments)]
-#![allow(unknown_lints, clippy::possible_missing_else)]
-
 use std::{
     collections::HashMap,
     io::Write,
@@ -206,6 +203,10 @@ pub async fn start_task(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "验证结果必须保留与执行时相同的租约、任务及回调身份"
+)]
 pub async fn verify_task(
     task_id: Uuid,
     attempt_id: AttemptId,
@@ -281,6 +282,10 @@ pub async fn emit_verification_fence(
     .await
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "终止事件需携带完整租约和工作节点标识"
+)]
 async fn emit_verification_stop(
     spool: &SharedSpool,
     notify: &mpsc::UnboundedSender<RunnerSignal>,
@@ -319,10 +324,10 @@ async fn run_verification(
         if relative_path.is_absolute() {
             continue;
         }
-        if let Ok(path) = yq_distributed::confine_path(&root, relative_path) {
-            if path.is_file() {
-                present_files.push(relative.clone());
-            }
+        if let Ok(path) = yq_distributed::confine_path(&root, relative_path)
+            && path.is_file()
+        {
+            present_files.push(relative.clone());
         }
     }
 
@@ -516,6 +521,10 @@ fn hex_digest(bytes: &[u8]) -> String {
         .collect()
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "执行器入口保持任务、租约和控制通道一致"
+)]
 pub(super) async fn run_codex(
     task: LeasedTask,
     worker_id: WorkerId,
@@ -776,6 +785,10 @@ pub(super) async fn run_codex(
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "执行器入口保持任务、租约和控制通道一致"
+)]
 pub(super) async fn run_hermes(
     task: LeasedTask,
     worker_id: WorkerId,
@@ -805,25 +818,24 @@ pub(super) async fn run_hermes(
         .await?;
         return Ok(());
     }
-    if let Some(provider) = task.provider.as_ref() {
-        if provider.protocol != ApiProtocol::OpenAiChatCompletions
-            || !provider.supported_executors.iter().any(|id| id == "hermes")
-        {
-            let _ = workdir_tx.send(None);
-            emit_executor_error_event(
-                &spool,
-                &notify,
-                worker_id,
-                task_id,
-                "hermes",
-                attempt_id,
-                epoch,
-                "unsupported",
-                "Provider protocol is not verified for Hermes".into(),
-            )
-            .await?;
-            return Ok(());
-        }
+    if let Some(provider) = task.provider.as_ref()
+        && (provider.protocol != ApiProtocol::OpenAiChatCompletions
+            || !provider.supported_executors.iter().any(|id| id == "hermes"))
+    {
+        let _ = workdir_tx.send(None);
+        emit_executor_error_event(
+            &spool,
+            &notify,
+            worker_id,
+            task_id,
+            "hermes",
+            attempt_id,
+            epoch,
+            "unsupported",
+            "Provider protocol is not verified for Hermes".into(),
+        )
+        .await?;
+        return Ok(());
     }
     let (cwd, workspace_id) = match create_isolated_worktree(&config, &task).await {
         Ok(workspace) => workspace,
@@ -978,11 +990,10 @@ pub(super) async fn run_hermes(
                             if let Some(text) = value.get("text").and_then(Value::as_str) {
                                 final_text = text.to_string();
                             }
-                            if let Some(error) = value.get("error").and_then(Value::as_str) {
-                                if !error.is_empty() {
+                            if let Some(error) = value.get("error").and_then(Value::as_str)
+                                && !error.is_empty() {
                                     final_text.push_str(error);
                                 }
-                            }
                             structured_exit = value
                                 .get("exit_code")
                                 .and_then(Value::as_i64)
@@ -1069,6 +1080,10 @@ pub(super) async fn run_hermes(
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "执行器入口保持任务、租约和控制通道一致"
+)]
 pub(super) async fn run_claude(
     task: LeasedTask,
     worker_id: WorkerId,
@@ -1098,28 +1113,27 @@ pub(super) async fn run_claude(
         .await?;
         return Ok(());
     }
-    if let Some(provider) = task.provider.as_ref() {
-        if provider.protocol != ApiProtocol::AnthropicMessages
+    if let Some(provider) = task.provider.as_ref()
+        && (provider.protocol != ApiProtocol::AnthropicMessages
             || !provider
                 .supported_executors
                 .iter()
-                .any(|id| id == "claude-code")
-        {
-            let _ = workdir_tx.send(None);
-            emit_executor_error_event(
-                &spool,
-                &notify,
-                worker_id,
-                task_id,
-                "claude-code",
-                attempt_id,
-                epoch,
-                "unsupported",
-                "Provider protocol is not verified for Claude Code".into(),
-            )
-            .await?;
-            return Ok(());
-        }
+                .any(|id| id == "claude-code"))
+    {
+        let _ = workdir_tx.send(None);
+        emit_executor_error_event(
+            &spool,
+            &notify,
+            worker_id,
+            task_id,
+            "claude-code",
+            attempt_id,
+            epoch,
+            "unsupported",
+            "Provider protocol is not verified for Claude Code".into(),
+        )
+        .await?;
+        return Ok(());
     }
     let (cwd, workspace_id) = match create_isolated_worktree(&config, &task).await {
         Ok(workspace) => workspace,
@@ -1427,6 +1441,10 @@ fn parse_agy_json_output(raw: &str) -> Option<AgyJsonOutput> {
     })
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "执行器入口保持任务、租约和控制通道一致"
+)]
 pub(super) async fn run_agy(
     task: LeasedTask,
     worker_id: WorkerId,
@@ -1518,15 +1536,14 @@ pub(super) async fn run_agy(
 
     // agy 默认使用本机登录态，不强制依赖外部 provider；若 Master 配了凭据则按需注入。
     let mut provider_key: Option<Zeroizing<String>> = None;
-    if let Some(provider) = task.provider.as_ref() {
-        if matches!(
+    if let Some(provider) = task.provider.as_ref()
+        && matches!(
             provider.authentication,
             AuthenticationKind::ApiKey | AuthenticationKind::EnvironmentCredential
-        ) {
-            if let Some(reference) = provider.secret_ref.as_deref() {
-                provider_key = Some(resolve_secret(&config.secret_sources, reference)?);
-            }
-        }
+        )
+        && let Some(reference) = provider.secret_ref.as_deref()
+    {
+        provider_key = Some(resolve_secret(&config.secret_sources, reference)?);
     }
 
     command
@@ -1663,10 +1680,10 @@ pub(super) async fn run_agy(
     let mut final_text = String::new();
     let mut status_failed = false;
     if let Some(out) = parsed {
-        if let Some(status_str) = out.status.as_deref() {
-            if !status_str.eq_ignore_ascii_case("SUCCESS") {
-                status_failed = true;
-            }
+        if let Some(status_str) = out.status.as_deref()
+            && !status_str.eq_ignore_ascii_case("SUCCESS")
+        {
+            status_failed = true;
         }
         if let Some(response) = out.response {
             final_text = response;
@@ -1936,10 +1953,10 @@ fn codex_event(
             if item_type == "agent_message" || item_type == "agentMessage" {
                 if let Some(content) = item.get("content").and_then(Value::as_array) {
                     for block in content {
-                        if block.get("type").and_then(Value::as_str) == Some("output_text") {
-                            if let Some(text) = block.get("text").and_then(Value::as_str) {
-                                final_text.push_str(text);
-                            }
+                        if block.get("type").and_then(Value::as_str) == Some("output_text")
+                            && let Some(text) = block.get("text").and_then(Value::as_str)
+                        {
+                            final_text.push_str(text);
                         }
                     }
                 }
@@ -1969,14 +1986,13 @@ fn codex_event(
             json!({"phase":"turn_completed"}),
         )),
         "turn.failed" | "error" => {
-            if final_text.is_empty() {
-                if let Some(message) = value
+            if final_text.is_empty()
+                && let Some(message) = value
                     .get("message")
                     .and_then(Value::as_str)
                     .or_else(|| value.pointer("/error/message").and_then(Value::as_str))
-                {
-                    final_text.push_str(message);
-                }
+            {
+                final_text.push_str(message);
             }
             Some(event(
                 worker_id,
@@ -2032,6 +2048,10 @@ fn event(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "错误事件逐项映射协议字段及持久化出口"
+)]
 pub async fn emit_error_event(
     spool: &SharedSpool,
     notify: &mpsc::UnboundedSender<RunnerSignal>,
@@ -2056,6 +2076,7 @@ pub async fn emit_error_event(
     .await
 }
 
+#[expect(clippy::too_many_arguments, reason = "按执行器标识和租约区分失败来源")]
 pub async fn emit_executor_error_event(
     spool: &SharedSpool,
     notify: &mpsc::UnboundedSender<RunnerSignal>,
@@ -2081,6 +2102,10 @@ pub async fn emit_executor_error_event(
     .await
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "事件持久化和唤醒出口必须使用同一任务身份"
+)]
 async fn emit_simple_event(
     spool: &SharedSpool,
     notify: &mpsc::UnboundedSender<RunnerSignal>,
@@ -2228,17 +2253,17 @@ fn resolve_secret(sources: &[LocalSecretSource], reference: &str) -> Result<Zero
                     continue;
                 }
                 let line = line.strip_prefix("export ").unwrap_or(line);
-                if let Some((name, value)) = line.split_once('=') {
-                    if name.trim() == source.key {
-                        found = Some(
-                            value
-                                .trim()
-                                .trim_matches('"')
-                                .trim_matches('\'')
-                                .to_string(),
-                        );
-                        break;
-                    }
+                if let Some((name, value)) = line.split_once('=')
+                    && name.trim() == source.key
+                {
+                    found = Some(
+                        value
+                            .trim()
+                            .trim_matches('"')
+                            .trim_matches('\'')
+                            .to_string(),
+                    );
+                    break;
                 }
             }
             found

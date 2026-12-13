@@ -270,15 +270,15 @@ fn remove_underscore_emphasis(s: &str) -> String {
                 }
                 j += 1;
             }
-            if let Some(end) = found {
-                if end > i + 1 {
-                    // 是强调：跳过标记、保留内容
-                    for c in &chars[i + 1..end] {
-                        out.push(*c);
-                    }
-                    i = end + 1;
-                    continue;
+            if let Some(end) = found
+                && end > i + 1
+            {
+                // 是强调：跳过标记、保留内容
+                for c in &chars[i + 1..end] {
+                    out.push(*c);
                 }
+                i = end + 1;
+                continue;
             }
         }
         out.push(chars[i]);

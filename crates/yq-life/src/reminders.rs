@@ -1,10 +1,10 @@
-//! 2.0 定时提醒（Scheduled Reminders）与跨端投递。
-//!
-//! 解决 `docs/capability-gaps.md` 中「没有到点提醒我」与「主动消息只能回 QQ」两项缺口：
-//! - 支持 RFC3339 绝对时刻与 `in 15m` / `+2h` / `in 1d` 等相对偏移解析；
-//! - 支持 `local`（落盘 `~/.yunqiagent/notices/reminders-YYYY-MM-DD.md`）、`qq`（走通知回调）
-//!   与 `both` 三种渠道；
-//! - 到点轮询完全确定性、零模型成本。
+//! 定时提醒：相对时长或带时区的绝对时刻，按 local / qq / both 分别投递。
+//! 读取、认领与发送不调用模型。外部出口的失败语义见 [`flush_due_reminders`]。
+
+mod delivery;
+
+pub(crate) use delivery::poll;
+pub use delivery::{Destination, Resolution, flush_due_reminders, resolve_delivery};
 
 use std::path::{Path, PathBuf};
 
@@ -12,8 +12,6 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use uuid::Uuid;
-
-use crate::NotifySinkResult;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
 pub struct Reminder {
@@ -25,10 +23,36 @@ pub struct Reminder {
     pub status: String,
     pub delivered_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
+    /// 无记录可能是未尝试、不需要此渠道或旧版未记录分渠道回执。
+    #[serde(default)]
+    pub local_state: Option<String>,
+    #[serde(default)]
+    pub qq_state: Option<String>,
+}
+
+impl Reminder {
+    pub fn delivery_summary(&self) -> String {
+        let label = |state: Option<&str>| match state {
+            Some("delivered") => "已受理",
+            Some("attempting") => "发送中，若两分钟未更新请核对",
+            Some("failed") => "失败待重试",
+            Some("unconfirmed") => "结果不明，请核对后用 life remind resolve 处理",
+            _ if self.status == "cancelled" => "已撤销",
+            _ if self.status == "delivered" => "旧版无分渠道回执",
+            _ => "待投递",
+        };
+        let local = label(self.local_state.as_deref());
+        let qq = label(self.qq_state.as_deref());
+        match self.channel.as_str() {
+            "local" => format!("本地{local}"),
+            "qq" => format!("QQ {qq}"),
+            _ => format!("本地{local}，QQ {qq}"),
+        }
+    }
 }
 
 /// 解析提醒时间：支持 RFC3339（如 `2026-12-13T09:00:00+08:00`）以及相对偏移
-/// （如 `in 15m`、`+30m`、`2h`、`in 1d`、`45s`）。
+/// （如 `in 15m`、`+30m`、`2h`、`1分钟后`、`半小时后`）。
 pub fn parse_due_time(spec: &str, now: DateTime<Utc>) -> Result<DateTime<Utc>, String> {
     let raw = spec.trim();
     if raw.is_empty() {
@@ -43,41 +67,48 @@ pub fn parse_due_time(spec: &str, now: DateTime<Utc>) -> Result<DateTime<Utc>, S
         .or_else(|| lowered.strip_prefix('+'))
         .unwrap_or(&lowered)
         .trim();
-    if body.len() < 2 {
-        return Err(format!(
-            "无法解析提醒时间 `{raw}`（示例：+15m / in 2h / RFC3339）"
-        ));
-    }
-    let (num_part, unit) = body.split_at(body.len() - 1);
-    let value: i64 = num_part
+    let body = body.strip_suffix('后').unwrap_or(body).trim();
+    let body = if body == "半小时" { "30m" } else { body };
+    // 先匹配完整单位再切片。任意 UTF-8 输入（例如「明天」）都必须返回结果而非 panic。
+    let units = [
+        ("秒钟", 1),
+        ("秒", 1),
+        ("s", 1),
+        ("分钟", 60),
+        ("分", 60),
+        ("m", 60),
+        ("小时", 3600),
+        ("h", 3600),
+        ("天", 86400),
+        ("d", 86400),
+    ];
+    let (amount, scale) = units
+        .into_iter()
+        .find_map(|(suffix, scale)| body.strip_suffix(suffix).map(|n| (n, scale)))
+        .ok_or_else(|| format!("无法解析提醒时间 `{raw}`（示例：15分钟后 / +2h / RFC3339）"))?;
+    let value: i64 = amount
         .trim()
         .parse()
         .map_err(|_| format!("无法解析提醒时长数值 `{raw}`"))?;
     if value <= 0 {
         return Err("提醒相对时长必须大于 0".into());
     }
-    let delta = match unit {
-        "s" => ChronoDuration::seconds(value),
-        "m" => ChronoDuration::minutes(value),
-        "h" => ChronoDuration::hours(value),
-        "d" => ChronoDuration::days(value),
-        _ => {
-            return Err(format!(
-                "不支持的时间单位 `{unit}`（仅支持 s / m / h / d 或 RFC3339）"
-            ));
-        }
-    };
-    if delta > ChronoDuration::days(365) {
-        return Err("单次提醒跨度不能超过 365 天".into());
-    }
-    Ok(now + delta)
+    let seconds = value
+        .checked_mul(scale)
+        .filter(|seconds| *seconds <= 365 * 86_400)
+        .ok_or("单次提醒跨度不能超过 365 天")?;
+    now.checked_add_signed(ChronoDuration::seconds(seconds))
+        .ok_or_else(|| "提醒时间超出可表示范围".into())
 }
 
-/// 抢占后多久算「投递途中失联」。
-///
-/// 投递本身是毫秒到秒级（写文件 / 入队一条消息）；给 5 分钟是为了区分
-/// 「真的卡住了」与「网关卡了一下」，不至于把还在进行的投递抢回去重发。
-pub const STALE_CLAIM_SECS: i64 = 300;
+/// CLI 和模型工具共用同一条未来时间约束；底层落库接口允许导入已到期记录。
+pub fn parse_future_due_time(spec: &str, now: DateTime<Utc>) -> Result<DateTime<Utc>, String> {
+    let due = parse_due_time(spec, now)?;
+    if due <= now {
+        return Err(format!("提醒时刻 `{spec}` 已经过去了，请设在未来"));
+    }
+    Ok(due)
+}
 
 /// 校验并规范化提醒投递渠道。
 pub fn normalize_channel(raw: &str) -> Result<&'static str, String> {
@@ -94,7 +125,10 @@ pub fn format_reminder_notice(reminder: &Reminder) -> String {
     format!(
         "[提醒] {}（计划 {}）",
         reminder.content.trim(),
-        reminder.due_at.format("%Y-%m-%d %H:%M UTC")
+        reminder
+            .due_at
+            .with_timezone(&chrono::Local)
+            .format("%Y-%m-%d %H:%M:%S %:z")
     )
 }
 
@@ -125,11 +159,17 @@ pub fn append_notice_line(dir: &Path, line: &str) -> std::io::Result<PathBuf> {
         .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
         .collect();
     use std::io::Write;
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)?;
-    writeln!(file, "- {}", single.trim_end())?;
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).read(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&path)?;
+    // 多个 worker 共用一个收件箱。整行串行写入，不能让分次 write 交错。
+    file.lock()?;
+    file.write_all(format!("- {}\n", single.trim_end()).as_bytes())?;
     Ok(path)
 }
 
@@ -145,7 +185,7 @@ pub async fn create_reminder(
     sqlx::query_as::<_, Reminder>(
         "INSERT INTO life_reminders (id, session_key, channel, content, due_at)
          VALUES ($1, $2, $3, $4, $5)
-         RETURNING id, session_key, channel, content, due_at, status, delivered_at, created_at",
+         RETURNING id, session_key, channel, content, due_at, status, delivered_at, created_at, local_state, qq_state",
     )
     .bind(id)
     .bind(session_key)
@@ -165,7 +205,7 @@ pub async fn list_reminders(
     let limit = limit.clamp(1, 100);
     if include_all {
         sqlx::query_as::<_, Reminder>(
-            "SELECT id, session_key, channel, content, due_at, status, delivered_at, created_at
+            "SELECT id, session_key, channel, content, due_at, status, delivered_at, created_at, local_state, qq_state
              FROM life_reminders
              ORDER BY due_at ASC
              LIMIT $1",
@@ -175,7 +215,7 @@ pub async fn list_reminders(
         .await
     } else {
         sqlx::query_as::<_, Reminder>(
-            "SELECT id, session_key, channel, content, due_at, status, delivered_at, created_at
+            "SELECT id, session_key, channel, content, due_at, status, delivered_at, created_at, local_state, qq_state
              FROM life_reminders
              WHERE status = 'pending'
              ORDER BY due_at ASC
@@ -192,7 +232,9 @@ pub async fn cancel_reminder(pool: &PgPool, id: Uuid) -> Result<bool, sqlx::Erro
     let affected = sqlx::query(
         "UPDATE life_reminders
          SET status = 'cancelled'
-         WHERE id = $1 AND status = 'pending'",
+         WHERE id = $1 AND status = 'pending'
+           AND local_state IS DISTINCT FROM 'attempting'
+           AND qq_state IS DISTINCT FROM 'attempting'",
     )
     .bind(id)
     .execute(pool)
@@ -200,6 +242,14 @@ pub async fn cancel_reminder(pool: &PgPool, id: Uuid) -> Result<bool, sqlx::Erro
     .rows_affected();
     Ok(affected == 1)
 }
+
+// Compatibility for the 028 whole-reminder API. New flushes reserve each destination
+// separately. Whole-row claims may not take over a partially processed reminder.
+/// 抢占后多久算「投递途中失联」。
+///
+/// 投递本身是毫秒到秒级（写文件 / 入队一条消息）；给 5 分钟是为了区分
+/// 「真的卡住了」与「网关卡了一下」，不至于把还在进行的投递抢回去重发。
+pub const STALE_CLAIM_SECS: i64 = 300;
 
 /// 抢占一条到点提醒：**只有一个调用方能拿到**（条件 UPDATE，同 `hub` 的容量闸门）。
 ///
@@ -214,7 +264,7 @@ pub async fn claim_reminder(
     let affected = sqlx::query(
         "UPDATE life_reminders
          SET status = 'delivering', claimed_at = $2
-         WHERE id = $1 AND status = 'pending'",
+         WHERE id = $1 AND status = 'pending' AND local_state IS NULL AND qq_state IS NULL",
     )
     .bind(id)
     .bind(now)
@@ -256,94 +306,6 @@ pub async fn requeue_stale_claims(
     .execute(pool)
     .await?
     .rows_affected())
-}
-
-/// 派发所有已到点提醒：先抢占（只有一个赢家），再按渠道调用外部通知出口
-/// 并/或落盘本地通知文件，成功后标记 `delivered`；失败退回 `pending`。
-///
-/// 返回**本次真正送达**的条数（被别的入口抢走的不计）。
-pub async fn flush_due_reminders(
-    pool: &PgPool,
-    sink: Option<&NotifySinkResult>,
-    notices_dir: &Path,
-    now: DateTime<Utc>,
-) -> Result<usize, sqlx::Error> {
-    // 先收拾残局：上一轮（可能是别的进程）抢了却没投完的行放回队列。
-    // 这一步失败不阻塞投递 —— 它只是「让卡住的重试」，不是投递的前提。
-    if let Err(error) =
-        requeue_stale_claims(pool, now - ChronoDuration::seconds(STALE_CLAIM_SECS)).await
-    {
-        tracing::warn!("清理卡住的提醒抢占失败（本轮照常投递）: {error}");
-    }
-
-    let due = sqlx::query_as::<_, Reminder>(
-        "SELECT id, session_key, channel, content, due_at, status, delivered_at, created_at
-         FROM life_reminders
-         WHERE status = 'pending' AND due_at <= $1
-         ORDER BY due_at ASC
-         LIMIT 20",
-    )
-    .bind(now)
-    .fetch_all(pool)
-    .await?;
-
-    let mut delivered = 0usize;
-    for reminder in due {
-        // 抢占：另一个入口（REPL / TUI / --watch / LifeLoop / serve）已经领走就跳过，
-        // 不重复发一遍。
-        if !claim_reminder(pool, reminder.id, now).await? {
-            tracing::debug!("提醒 {} 已被别的入口领走，跳过", reminder.id);
-            continue;
-        }
-
-        let text = format_reminder_notice(&reminder);
-        let want_qq = matches!(reminder.channel.as_str(), "qq" | "both");
-        let want_local = matches!(reminder.channel.as_str(), "local" | "both");
-
-        let mut ok = true;
-        if want_qq {
-            if let Some(s) = sink {
-                if let Err(err) = s(text.clone()).await {
-                    tracing::warn!("定时提醒 {} 外部推送失败，降级本地落盘: {err}", reminder.id);
-                    if let Err(io_err) = write_local_notice(notices_dir, &reminder) {
-                        tracing::warn!("定时提醒 {} 本地落盘也失败: {io_err}", reminder.id);
-                        ok = false;
-                    }
-                }
-            } else if let Err(io_err) = write_local_notice(notices_dir, &reminder) {
-                tracing::warn!(
-                    "定时提醒 {} 无外部出口且本地落盘失败: {io_err}",
-                    reminder.id
-                );
-                ok = false;
-            }
-        }
-        if want_local && let Err(io_err) = write_local_notice(notices_dir, &reminder) {
-            tracing::warn!("定时提醒 {} 写入本地通知失败: {io_err}", reminder.id);
-            ok = false;
-        }
-
-        if ok {
-            let updated = sqlx::query(
-                "UPDATE life_reminders
-                 SET status = 'delivered', delivered_at = now(), claimed_at = NULL
-                 WHERE id = $1 AND status = 'delivering'",
-            )
-            .bind(reminder.id)
-            .execute(pool)
-            .await?
-            .rows_affected();
-            if updated == 1 {
-                delivered += 1;
-            }
-        } else {
-            // 投不出去就放回队列：宁可下一轮重试，也不把它悄悄埋成 delivered。
-            if let Err(error) = release_claim(pool, reminder.id).await {
-                tracing::warn!("定时提醒 {} 放回队列失败: {error}", reminder.id);
-            }
-        }
-    }
-    Ok(delivered)
 }
 
 #[cfg(test)]
@@ -391,6 +353,8 @@ mod tests {
             status: "pending".into(),
             delivered_at: None,
             created_at: Utc::now(),
+            local_state: None,
+            qq_state: None,
         };
         let path = write_local_notice(&dir, &reminder).expect("应能写入本地提醒文件");
         let text = std::fs::read_to_string(&path).unwrap();

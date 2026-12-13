@@ -25,6 +25,9 @@ pub const ATTEMPT_HOLD: Duration = Duration::minutes(15);
 /// 分片中途失败的错误前缀。index 0 的失败不带此前缀，因为还没有任何分片被接受。
 pub const PARTIAL_SHARD_MARK: &str = "life_partial_shard";
 
+/// 适配器无法确认对端是否已受理。禁止把超时当成明确拒绝再发一次。
+pub const REMOTE_UNCONFIRMED: &str = "life_delivery_unconfirmed";
+
 /// `life_notifications.outcome`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NotificationOutcome {
@@ -38,6 +41,8 @@ pub enum NotificationOutcome {
     Failed,
     /// 前面的分片已经发出，后面的分片失败。不能整段重发。
     Partial,
+    /// 已发请求但未得到可靠回执。
+    Unconfirmed,
     /// 没有外发通道，只记下意图。
     Logged,
 }
@@ -51,6 +56,7 @@ impl NotificationOutcome {
             Self::Failed => "failed",
             Self::Partial => "partial",
             Self::Logged => "logged",
+            Self::Unconfirmed => "unconfirmed",
         }
     }
 
@@ -62,6 +68,7 @@ impl NotificationOutcome {
             "failed" => Some(Self::Failed),
             "partial" => Some(Self::Partial),
             "logged" => Some(Self::Logged),
+            "unconfirmed" => Some(Self::Unconfirmed),
             _ => None,
         }
     }
@@ -125,7 +132,9 @@ pub fn decide_claim(
     if snapshot.candidate_already_sent {
         return match snapshot.outcome {
             NotificationOutcome::Logged => ClaimDecision::AlreadyLogged,
-            NotificationOutcome::Partial => ClaimDecision::HoldUnconfirmed,
+            NotificationOutcome::Partial | NotificationOutcome::Unconfirmed => {
+                ClaimDecision::HoldUnconfirmed
+            }
             _ => ClaimDecision::RecoverDelivered,
         };
     }
@@ -140,7 +149,9 @@ pub fn decide_claim(
         NotificationOutcome::Attempting => ClaimDecision::InFlight,
         NotificationOutcome::Delivered => ClaimDecision::RecoverDelivered,
         NotificationOutcome::Failed => ClaimDecision::RetryFailed,
-        NotificationOutcome::Partial => ClaimDecision::HoldUnconfirmed,
+        NotificationOutcome::Partial | NotificationOutcome::Unconfirmed => {
+            ClaimDecision::HoldUnconfirmed
+        }
         NotificationOutcome::Logged => ClaimDecision::AlreadyLogged,
     }
 }

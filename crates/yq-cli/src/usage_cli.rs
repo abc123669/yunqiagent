@@ -1,4 +1,4 @@
-//! yunqiagent `usage` —— Usage Center（任务书 P4 采集）在 CLI 侧的接线层。
+//! yunqiagent `usage` —— Usage Center在 CLI 侧的接线层。
 //!
 //! ## 职责边界
 //! 数据层全部住在 `yq-usage`（`UsageStore` / `NewUsageRecord` / 渲染函数），
@@ -23,7 +23,7 @@
 //!     同一章法；关闭态（`[usage].enabled=false`）零 DB IO；
 //!   · hub_task 路：Hub 的 `ExecutorEvent` 协议里**没有任何 token/成本字段**
 //!     （TextDelta/Progress/Tool*/Failed/Completed），真实数据无从取得，
-//!     按任务书如实不硬造 —— 留待执行器 adapter 上报后再补接线。
+//!     不估算缺失的执行器用量。
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -71,7 +71,7 @@ pub enum UsageAction {
 /// `usage` 分发入口（照 `cmd_life` 的写法）。
 ///
 /// 连不上库 / 查询失败一律带原因上抛（`pool()` 的报错已含
-/// "请检查 config.toml 的 [database].url" 指引），不静默吞错。
+/// "请检查 config.toml 的 `[database].url`" 指引），不静默吞错。
 pub async fn cmd_usage(action: UsageAction) -> Result<()> {
     let store = usage_store().await?;
     match action {

@@ -4512,6 +4512,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "tracing",
+ "uuid",
  "yq-redact",
 ]
 

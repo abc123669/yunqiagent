@@ -2,9 +2,7 @@
 //! 住 `~/.yunqiagent/config.toml`；文件缺失回退环境变量；解析失败告警回退，
 //! 不静默吞掉。
 //!
-//! 默认值即安全值：`enabled = false`（任务书禁止事项：不默认开启）。
-
-#![allow(clippy::field_reassign_with_default)]
+//! 默认值即安全值：`enabled = false`。
 
 use std::path::Path;
 
@@ -142,7 +140,7 @@ impl Default for LifeConfig {
             dedup_threshold: DEFAULT_DEDUP_THRESHOLD,
             fetch_max_bytes: DEFAULT_FETCH_MAX_BYTES,
             fetch_timeout_secs: 20,
-            planner_max_tokens: 800,
+            planner_max_tokens: 2048,
             delegation_enabled: true,
         }
     }
@@ -212,7 +210,7 @@ impl LifeConfig {
             tracing::warn!("life.mode='{}' 非法，回退 full", self.mode);
             self.mode = "full".to_string();
         }
-        self.share_ttl_hours = self.share_ttl_hours.max(1);
+        self.share_ttl_hours = self.share_ttl_hours.clamp(1, 8760);
         if !(0.0..=1.0).contains(&self.dedup_threshold) || self.dedup_threshold < 0.5 {
             self.dedup_threshold = DEFAULT_DEDUP_THRESHOLD;
         }
@@ -231,25 +229,25 @@ impl LifeConfig {
                 _ => {}
             }
         }
-        if let Ok(v) = std::env::var("YQ_LIFE_INTERVAL_MIN") {
-            if let Ok(n) = v.trim().parse::<u64>() {
-                self.interval_minutes = n;
-            }
+        if let Ok(v) = std::env::var("YQ_LIFE_INTERVAL_MIN")
+            && let Ok(n) = v.trim().parse::<u64>()
+        {
+            self.interval_minutes = n;
         }
-        if let Ok(v) = std::env::var("YQ_LIFE_MODE") {
-            if crate::types::LifeMode::parse(v.trim()).is_some() {
-                self.mode = v.trim().to_string();
-            }
+        if let Ok(v) = std::env::var("YQ_LIFE_MODE")
+            && crate::types::LifeMode::parse(v.trim()).is_some()
+        {
+            self.mode = v.trim().to_string();
         }
-        if let Ok(v) = std::env::var("YQ_LIFE_CAP_SHARES") {
-            if let Ok(n) = v.trim().parse::<i32>() {
-                self.caps.shares = n;
-            }
+        if let Ok(v) = std::env::var("YQ_LIFE_CAP_SHARES")
+            && let Ok(n) = v.trim().parse::<i32>()
+        {
+            self.caps.shares = n;
         }
-        if let Ok(v) = std::env::var("YQ_LIFE_CAP_TOKENS") {
-            if let Ok(n) = v.trim().parse::<i64>() {
-                self.caps.tokens = n;
-            }
+        if let Ok(v) = std::env::var("YQ_LIFE_CAP_TOKENS")
+            && let Ok(n) = v.trim().parse::<i64>()
+        {
+            self.caps.tokens = n;
         }
     }
 
@@ -275,7 +273,7 @@ mod tests {
     #[test]
     fn defaults_are_conservative() {
         let cfg = LifeConfig::default();
-        assert!(!cfg.enabled, "任务书禁止事项：不默认开启");
+        assert!(!cfg.enabled, "新配置不能自动开启后台任务");
         assert_eq!(cfg.interval_minutes, 360);
         assert_eq!(cfg.caps.shares, 1);
         assert_eq!(cfg.caps.wakes, DEFAULT_CAP_WAKES);
@@ -329,17 +327,21 @@ end = "07:30"
 
     #[test]
     fn broken_mode_falls_back_to_full() {
-        let mut cfg = LifeConfig::default();
-        cfg.mode = "yolo".into();
+        let mut cfg = LifeConfig {
+            mode: "yolo".into(),
+            ..Default::default()
+        };
         cfg.normalize();
         assert_eq!(cfg.mode, "full");
     }
 
     #[test]
     fn normalize_clamps_junk() {
-        let mut cfg = LifeConfig::default();
-        cfg.interval_minutes = 0;
-        cfg.jitter_ratio = 9.0;
+        let mut cfg = LifeConfig {
+            interval_minutes: 0,
+            jitter_ratio: 9.0,
+            ..Default::default()
+        };
         cfg.caps.shares = -5;
         cfg.fetch_max_bytes = 7;
         cfg.normalize();
@@ -366,22 +368,24 @@ end = "07:30"
         struct Doc<'a> {
             life: &'a LifeConfig,
         }
-        let mut cfg = LifeConfig::default();
-        cfg.enabled = true;
-        cfg.quiet_hours = Some(QuietWindow {
-            start: "23:00".into(),
-            end: "06:00".into(),
-        });
+        let cfg = LifeConfig {
+            enabled: true,
+            quiet_hours: Some(QuietWindow {
+                start: "23:00".into(),
+                end: "06:00".into(),
+            }),
+            ..Default::default()
+        };
         let text = toml::to_string(&Doc { life: &cfg }).unwrap();
         let back = LifeConfig::parse_toml_str(&text);
         assert_eq!(back, cfg);
     }
 
-    /// 回归锁定（接线纪律缺陷 #1 根治）：裸 LifeConfig 必须能被外部 crate
+    /// LifeConfig 必须能被外部 crate
     /// 直接内嵌进自身配置并整体序列化。曾因标量字段（whitelist/mode/…）排在
     /// 子表 caps/quiet_hours 之后，toml 0.8 序列化报 ValueAfterTable，连带把
     /// 上层 AppConfig 的 `config --init` 模板打回空串。字段顺序：标量在前、
-    /// 子表在后，此测试是唯一的守门人，删掉即回归。
+    /// 子表在后。
     #[test]
     fn bare_struct_embeds_and_serializes_in_parent() {
         #[derive(serde::Serialize)]
@@ -389,10 +393,12 @@ end = "07:30"
             // 模拟 yq-cli 的 AppConfig 内嵌 [life] 段
             life: LifeConfig,
         }
-        let mut cfg = LifeConfig::default();
-        cfg.enabled = true;
-        cfg.mode = "explore_only".into();
-        cfg.share_ttl_hours = 12;
+        let mut cfg = LifeConfig {
+            enabled: true,
+            mode: "explore_only".into(),
+            share_ttl_hours: 12,
+            ..Default::default()
+        };
         cfg.caps.wakes = 5;
         cfg.quiet_hours = Some(QuietWindow {
             start: "23:00".into(),

@@ -16,7 +16,7 @@
 //! **[`ensure_memory_partitions`] 应在 serve 启动时调用一次，并在每日调度
 //! （心跳 ticker 之类）里每天再调一次。**
 //!
-//! 调用点位于 `yq-cli`（main.rs / serve），由 lead 接线；本 crate 只提供
+//! 调用点位于 `yq-cli`（main.rs / serve）；本 crate 只提供
 //! 函数本身，不在 `connect` / `run_migrations` 里隐式执行 —— 那会让无库的
 //! 测试与离线子命令（repl/tui 降级路径）意外发起 DDL。
 //!

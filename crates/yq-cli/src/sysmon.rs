@@ -4,7 +4,7 @@
 //!
 //! ## 为什么需要这两个
 //!
-//! **1. 内存监控**（[`MemoryMonitor`]）
+//! **1. 内存监控**（[`spawn_memory_monitor`]）
 //!
 //! 长跑进程会随缓存累积而慢慢吃内存（agent 实例、会话记录、工具 schema、
 //! 向量缓存……）。单条日志看不出泄漏，**只有把 RSS 观测成时间序列才能发现**。
@@ -19,7 +19,7 @@
 //!
 //! 两者都遵循**fail-open** 原则：自身出错绝不影响主服务。
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// 内存快照。
@@ -241,8 +241,8 @@ impl RestartGuard {
     }
 
     /// 历史文件路径。
-    #[allow(dead_code)]
-    pub fn path(&self) -> &Path {
+    #[cfg(test)]
+    pub fn path(&self) -> &std::path::Path {
         &self.path
     }
 }

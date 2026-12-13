@@ -474,11 +474,11 @@ pub async fn cleanup_old_backups(config: &BackupConfig) -> Result<usize, std::io
 
     while let Some(entry) = rd.next_entry().await? {
         let name = entry.file_name().to_string_lossy().to_string();
-        if let Ok(date) = chrono::NaiveDate::parse_from_str(&name, "%Y-%m-%d") {
-            if date < cutoff {
-                let _ = tokio::fs::remove_dir_all(entry.path()).await;
-                removed += 1;
-            }
+        if let Ok(date) = chrono::NaiveDate::parse_from_str(&name, "%Y-%m-%d")
+            && date < cutoff
+        {
+            let _ = tokio::fs::remove_dir_all(entry.path()).await;
+            removed += 1;
         }
     }
     Ok(removed)

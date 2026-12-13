@@ -9,7 +9,6 @@
 //!    **同一档模型内**先做指数退避重试：1s → 2s → 4s，±25% 抖动，尊重
 //!    `Retry-After`，单次等待上限 30s，最多 3 次尝试（即 2 次重试）。
 
-#![allow(clippy::assertions_on_constants)]
 //!    网络抖一下不该让整个请求失败；429 更不该立刻把流量推给备用模型
 //!    （主模型往往才是效果最好的那一档）。
 //! 2. **跨档降级**：同档重试仍失败、且错误「值得降级」
@@ -1316,7 +1315,7 @@ impl LlmClient {
 
     /// 非流式补全（**同档重试 + 降级链**）。
     ///
-    /// 每一档先做有上限的瞬时错误重试（见 [`Self::send_with_retry`]），再按错误正文决定是否
+    /// 每一档先做有上限的瞬时错误重试（见 `Self::send_with_retry`），再按错误正文决定是否
     /// 切下一档。401 仅在后续候选使用不同 API key 时切换；权限与安全拒绝立即返回。
     pub async fn complete(&self, request: ChatRequest) -> Result<ChatResponse, LlmError> {
         let mut budget = RequestBudget::new(MAX_TOTAL_ATTEMPTS_PER_CALL);
@@ -1656,32 +1655,32 @@ impl LlmClient {
                             if ev.usage.is_some() {
                                 stream_usage = ev.usage.clone();
                             }
-                            if let Some(text) = ev.delta_text() {
-                                if !text.is_empty() {
-                                    sent_any = true;
-                                    if tx
-                                        .send(TokenChunk {
-                                            text: text.to_string(),
-                                            is_final: false,
-                                            error: None,
-                                            error_class: None,
-                                            usage: None,
-                                            tool_calls: Vec::new(),
-                                            finish_reason: None,
-                                        })
-                                        .await
-                                        .is_err()
-                                    {
-                                        return; // 接收端关闭
-                                    }
+                            if let Some(text) = ev.delta_text()
+                                && !text.is_empty()
+                            {
+                                sent_any = true;
+                                if tx
+                                    .send(TokenChunk {
+                                        text: text.to_string(),
+                                        is_final: false,
+                                        error: None,
+                                        error_class: None,
+                                        usage: None,
+                                        tool_calls: Vec::new(),
+                                        finish_reason: None,
+                                    })
+                                    .await
+                                    .is_err()
+                                {
+                                    return; // 接收端关闭
                                 }
                             }
                             // 推理模型可能只流 reasoning_content：只要出现过推理，
                             // 就不能把「正文为空」当成失败终止（否则会误报）。
-                            if let Some(reasoning) = ev.delta_reasoning() {
-                                if !reasoning.is_empty() {
-                                    sent_any = true;
-                                }
+                            if let Some(reasoning) = ev.delta_reasoning()
+                                && !reasoning.is_empty()
+                            {
+                                sent_any = true;
                             }
                             // 原生工具调用增量：按 index 聚合，终止片统一下发。
                             // 2026-11-09 修正：此前完全忽略 `delta.tool_calls`，
@@ -2340,7 +2339,9 @@ mod stream_limits_tests {
     #[tokio::test]
     async fn production_limits_are_ordered_and_far_below_memory() {
         // 常量本身也要有锁：单行上限必须小于总 buffer，否则 LineOverflow 永不可达。
-        assert!(MAX_STREAM_LINE_BYTES < MAX_STREAM_BUFFER_BYTES);
+        const {
+            assert!(MAX_STREAM_LINE_BYTES < MAX_STREAM_BUFFER_BYTES);
+        }
         assert_eq!(MAX_STREAM_BUFFER_BYTES, 32 * 1024 * 1024);
         assert_eq!(MAX_STREAM_LINE_BYTES, 16 * 1024 * 1024);
     }

@@ -181,7 +181,7 @@ const KEYWORDS: &[(TaskKind, &[&str])] = &[
 ];
 
 /// 关键词 → 类别（纯函数，ASCII 部分大小写不敏感；中英文均可）。
-/// 出处：任务书「规则优先，第一期不接 LLM 分类器」。判不出来返回
+/// 仅匹配规则，不请求模型。判不出来返回
 /// [`TaskKind::Generic`]，此时不附加任何能力需求（不臆造）。
 pub fn detect_task_kind(goal: &str) -> TaskKind {
     let text = goal.to_lowercase();
@@ -447,7 +447,7 @@ pub struct RoutePolicy {
     pub concurrency_http: usize,
     /// 每个命中的能力位需求加分。
     pub weight_capability: i64,
-    /// 代码类任务的「实现成熟度」亲和加分（出处见 [`AFFINITY_NOTE`]）。
+    /// 代码类任务的「实现成熟度」亲和加分（出处见 `AFFINITY_NOTE`）。
     pub weight_affinity: i64,
     /// 完全空闲加分。
     pub weight_idle: i64,

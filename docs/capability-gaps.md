@@ -56,7 +56,7 @@ schema 是编译期字面量，进固定区；新增只能追加在末尾（固�
 | 缺口 | 代码位置 | 影响 |
 |---|---|---|
 | ~~主动消息只能回到 QQ 会话~~（2026-12-13 部分补齐：`yq notices` 收件箱 + REPL 启动播报，读过的行不重复念，见 `crates/yq-cli/src/notices.rs`；同日再把收件箱接到桌面通知中心：`yq notices --desktop` 弹一次，`yq notices --watch <秒>` 常驻轮询、新通知一到就弹，Linux 走 `notify-send`、macOS 走 `osascript`，见 `crates/yq-cli/src/desktop_notify.rs`） | `crates/yq-cli/src/notify.rs:91`（注释里写着「预留给主动通知」） | ~~TUI 内弹窗~~（2026-12-13 已补：TUI 宿主每 30 秒轮询一次收件箱，新通知以「通知」署名直接落进对话，见 `crates/yq-cli/src/main.rs` 与 `crates/yq-tui/src/app.rs`）；剩 Windows 的系统通知（Windows 的气泡要 WinRT 或常驻进程托 `NotifyIcon`，没真机不做） |
-| ~~没有「到这个点提醒我」的语义~~（2026-12-12 已补：迁移 026 `life_reminders` + `yq life remind add/list/cancel` + 手动 `flush`；LifeLoop 每轮唤醒前轮询一次，到点按渠道投递——`local` 落盘 `~/.yunqiagent/notices/`、`qq` 走通知回调，见 `crates/yq-life/src/reminders.rs`） | `crates/yq-core/src/tools/remind.rs`（索引 13 的 `remind` 工具） | ~~「模型自己不会设提醒」~~（2026-12-13 已补：`remind` 追加在工具索引 13，`add / list / cancel` 三个动作，时间解析、渠道规范化与落库复用 `yq_life::reminders`，与 `yq life remind add` 同一张表同一套校验；没有数据库池的路径不接线、调用即诚实失败，不会出现「说设好了、库里没有」。见 `crates/yq-core/src/tools/remind.rs` 与 `crates/yq-cli/src/main.rs` 的 `remind_fn_for`）。剩一处：远程聊天白名单（`REMOTE_CHAT_TOOLS`）里仍没有 `remind`，QQ / 官方通道只能敲命令。~~心迹没开时提醒到点不会自己响~~（2026-12-13 已补：`crates/yq-cli/src/reminder_tick.rs` 把「投递已到点的 pending」搬到前台入口——REPL 每轮开头、TUI 的 30 秒轮询、`yq notices` 与 `--watch` 都先投递再念；`qq` 渠道没有远程出口时同样降级落本地收件箱；连不上库时最多等 3 秒就跳过，通知面板离线仍可用）。~~多个入口同时投递会把同一条提醒发两遍~~（2026-12-13 已补：迁移 028 加 `delivering` 中途态与 `claimed_at`，`flush_due_reminders` 改成「先抢占、再投递」——条件 UPDATE 只有一个赢家，投失败退回 `pending`，抢占超过 5 分钟视为进程已死并放回队列；见 `crates/yq-life/src/reminders.rs` 的 `claim_reminder` / `requeue_stale_claims`） |
+| 定时提醒：CLI 与模型工具共用建单、查询和取消接口。 | 迁移 026、028、030；`crates/yq-life/tests/reminder_delivery.rs` | 本地和 QQ 分开确认。前台只投本地；QQ 需要可信 OneBot 网关和独立的 `YQ_REMINDER_ONEBOT_USER_ID`。结果不明时通过 `life remind resolve` 人工核实，不自动重发。 |
 | ~~主动性没有「人设」维度~~（2026-12-13 已补：人格里能确定的**称呼 / 语气 / 禁忌词**进 planner 的 user 消息，分享文案按「跟谁说话」起草；禁忌词同时进确定性门禁——命中文案即 `discard 'persona_taboo'`，不靠模型自觉；人格文件缺失或损坏时 prompt 与门禁逐字回到旧行为，见 `crates/yq-life/src/persona.rs`、`crates/yq-life/src/share.rs`） | `crates/yq-life/src/planner.rs` | ~~「关系远近」在主动分享这一侧只到称呼与语气~~（2026-12-13 已补：`crates/yq-life/src/relationship.rs` 把关系做成确定性判据——**累计用户发言**与**认识天数**两个维度各给一档、取更不熟的那一档（陌生 / 认识 / 熟 / 老朋友），渲染成 planner user 消息里的一行分寸提示；只读 `sessions` 里 `role='user'` 的发言、计数按窗口上限渲染成「400+ 句」，统计失败只少一行、不阻塞唤醒。固定区（system 前缀）字节不变） |
 
 ## 四、人格与语气
@@ -113,17 +113,17 @@ schema 是编译期字面量，进固定区；新增只能追加在末尾（固�
 14. ~~**检索正则**：`search` 支持正则，复杂模式不必退到 `bash grep`。~~ 已完成（2026-12-13，`regex=true` 走 `RegexBuilder`，大小写不敏感、编译程序上限 1 MiB、非法模式如实报错；默认子串语义逐字不变）。
 15. ~~**远程入口的工具面**：QQ / 官方通道不再只有记忆与清单，把「几点了」「停下来问一句」也给到。~~ 已完成（2026-12-13，`REMOTE_CHAT_DEFS` / `REMOTE_CHAT_TOOLS` 一张表同时供固定区前缀与运行时 retain；前两个工具字节不变，新工具追加在索引 2、3）。
 16. ~~**主动性的人设维度**：自主分享按称呼、语气与禁忌词来写。~~ 已完成（2026-12-13，`crates/yq-life/src/persona.rs`；称呼/语气进 planner 的 user 消息，禁忌词进确定性门禁 `persona_taboo`，人格文件缺失时逐字回到旧行为）。
-17. ~~**主动性里的关系远近**：自主分享按「跟这个人有多熟」调整分寸，而不是对所有人一个语气。~~ 已完成（2026-12-13，`crates/yq-life/src/relationship.rs`；累计用户发言与认识天数两维取更不熟的一档，进 planner 的 user 消息；`Store::relationship_turns` 只取普通列、计数在应用侧累加，遵守列选择纪律）。
+17. **主动性里的关系远近**：只统计已验证的主人会话。没有可信来源时保持初识状态，群聊热度不算亲密度。关注已读取的公开页面标题可用 `life follow`；这不是联网监控。主动私信需分别配置 `YQ_LIFE_ONEBOT_USER_ID` 或 `YQ_LIFE_OFFICIAL_C2C_OPENID`。
 
 18. ~~**开场记得上一场**：新会话第一轮带上「上次会话」的归档线索，而不是每次重开终端都像第一次见面。~~ 已完成（2026-12-13，`crates/yq-core/src/prompt/recall.rs`；判据写死——间隔 <30 分钟（刚关掉又打开）、>30 天（归档太旧）、归档时间在「现在」之后（时钟回拨）一律不提示；归档正文压成一行并截到 400 字符，只进动态区尾部，固定区字节不变；REPL 只在历史为空时读一次，`--continue` 不受影响）。
 
 19. ~~**模型自己会设提醒**：把 `remind` 做成工具（追加工具索引 13），让「明天九点提醒我」在对话里就能落地，而不是只能敲 `yq life remind add`。~~ 已完成（2026-12-13，`crates/yq-core/src/tools/remind.rs`；`add / list / cancel` 三个动作，参数校验在工具内、时间解析与落库在接线方 `crates/yq-cli/src/main.rs::remind_fn_for`，过去的时刻当场拒绝；未接线时诚实失败，`fetch` 同一种回调接法）。
 
-20. ~~**提醒要自己响**：心迹（LifeLoop）没开时，前台入口（repl / tui / `yq notices`）也要在到点把 pending 提醒投递成通知，而不是静静躺在库里。~~ 已完成（2026-12-13，`crates/yq-cli/src/reminder_tick.rs`；REPL 每轮开头投递后再念未读，TUI 轮询先投递再取收件箱，`yq notices` 与 `--watch` 同样先投递；真库用例 `tests::due_reminders_deliver_once_against_real_db` 覆盖「到点只投一次」。仍未做：完全空闲且没有常驻进程时不会弹窗——那要一个常驻进程）。
+20. **提醒要自己响**：REPL 每轮、TUI 和 `notices` 轮询只处理本地投递。未运行前台或后台进程时不会弹窗；本地送达不会代替 QQ 回执。
 
 21. ~~**归档摘要别只记得首尾**：长会话的中间轮次也要有机会进会话归档，而不是只留开场与最后两句。~~ 已完成（2026-12-13，`build_session_summary` 等距采样 6 个点位、首尾必取、每条按预算裁剪；仍是抽取式，不是语义摘要，见 `crates/yq-cli/src/main.rs` 的 `session_summary_samples_middle_turns_not_just_edges`）。
 
-22. ~~**同一条提醒只响一次**：REPL、TUI、`yq notices --watch`、心迹与 serve 同时 flush 时， 到点提醒会被重复投递（先投、后标 delivered 的写法没有互斥）。~~ 已完成（2026-12-13，迁移 028 `delivering` + `claimed_at`，`claim_reminder` 条件 UPDATE 抢独占、`release_claim` 失败退回、`requeue_stale_claims` 收拾崩溃残局；真库用例 `concurrent_flushes_deliver_each_reminder_once_against_real_db` 与 `stale_claim_is_requeued_and_delivered_against_real_db` 已接进 `db-tests.yml`）。
-
 判断标准不是「功能有没有」，而是：用户隔一天回来，它记不记得；用户说一句含糊的，
 它会不会问；用户没开口，它该不该说。这三条不达标，就还是助手，不是伙伴。
+
+> 3.0 兼容说明：保留 028 的先认领后投递，以及旧版整条提醒僵死五分钟后的恢复。新版按目的地分别认领和核验，状态不明的远程动作不会被当作明确失败重放；核对后用 life remind resolve 收口。

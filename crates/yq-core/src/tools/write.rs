@@ -50,12 +50,12 @@ impl Tool for WriteTool {
         let existed = tokio::fs::metadata(path).await.is_ok();
 
         // 确保父目录存在
-        if let Some(parent) = std::path::Path::new(path).parent() {
-            if !parent.as_os_str().is_empty() {
-                tokio::fs::create_dir_all(parent)
-                    .await
-                    .map_err(ToolError::Io)?;
-            }
+        if let Some(parent) = std::path::Path::new(path).parent()
+            && !parent.as_os_str().is_empty()
+        {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(ToolError::Io)?;
         }
 
         tokio::fs::write(path, content)

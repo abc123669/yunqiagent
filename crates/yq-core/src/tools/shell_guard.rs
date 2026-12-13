@@ -18,14 +18,14 @@
 //!   日常命令的代价更大。
 //! * 脚本**文件**的内容在文件已经存在时读一遍再查：`bash deploy.sh`、
 //!   `python3 run.py` 与直接执行的 `./run.sh`（shebang 决定语法），最多
-//!   [`MAX_SCRIPT_FILE_BYTES`]。文件还不存在时：解释器拿到的脚本文件、以及
+//!   `MAX_SCRIPT_FILE_BYTES`。文件还不存在时：解释器拿到的脚本文件、以及
 //!   `./x.sh` / `./gen.py` 这类名字认得出的脚本直接拒绝——同一条命令里刚
 //!   `printf … > s.sh` 生成再执行正是这样绕过边界的，检查时内容看不见；
 //!   `./target/debug/yq` 这种还没 build 的编译产物照原样放行。
 //!   运行时才拼出来的字符串（`eval "$cmd"`、
 //!   变量展开后的路径）同样算不出来。能静态看见的 `sh -c '…'` / `eval '…'`
 //!   脚本参数会递归检查
-//!   （见 [`check_embedded_script`]），最多 [`MAX_SCRIPT_DEPTH`] 层。
+//!   （见 `check_embedded_script`），最多 `MAX_SCRIPT_DEPTH` 层。
 //! * vim 的脚本文件同样逐条检查：`vim -S script.vim`（启动后逐条跑 ex 命令）、
 //!   `vim -u vimrc`（把文件当 vimrc）与 ex 自己的 `:source file` / `:so file`
 //!   都会执行文件里的命令，而命令根本不在命令行文本里。文件存在时按 ex 语法
@@ -297,16 +297,16 @@ fn check_one_segment(
 
 /// `busybox sed …` 这类调用的真正命令名与参数（applet 就是命令）。
 fn applet_parts<'w>(command: &Invocation<'w>) -> (String, Vec<&'w Word>) {
-    if command.name == "busybox" {
-        if let Some(applet) = command.args.first() {
-            let name = applet
-                .text
-                .rsplit('/')
-                .next()
-                .unwrap_or(&applet.text)
-                .to_string();
-            return (name, command.args[1..].to_vec());
-        }
+    if command.name == "busybox"
+        && let Some(applet) = command.args.first()
+    {
+        let name = applet
+            .text
+            .rsplit('/')
+            .next()
+            .unwrap_or(&applet.text)
+            .to_string();
+        return (name, command.args[1..].to_vec());
     }
     (command.name.clone(), command.args.clone())
 }
@@ -1478,10 +1478,10 @@ fn check_stdin_script(
         .filter(|word| word.here_string)
         .map(|word| word.text.clone())
         .collect();
-    if let Some(source) = piped_from {
-        if let Some(text) = piped_literals(source) {
-            scripts.push(text);
-        }
+    if let Some(source) = piped_from
+        && let Some(text) = piped_literals(source)
+    {
+        scripts.push(text);
     }
     let shell_syntax = executes_shell_syntax(&command.name);
     for script in scripts {
@@ -1615,15 +1615,13 @@ fn inline_code(name: &str, args: &[&Word]) -> Option<String> {
             continue;
         }
         // `-c '…'`、`-uc '…'`、`-E '…'`：短选项可连写，代码字母在最后。
-        if let Some(flags) = text.strip_prefix('-') {
-            if let Some(last) = flags.chars().last() {
-                if code_flags
-                    .iter()
-                    .any(|flag| flag.chars().all(|c| c == last))
-                {
-                    return args.get(index + 1).map(|word| word.text.clone());
-                }
-            }
+        if let Some(flags) = text.strip_prefix('-')
+            && let Some(last) = flags.chars().last()
+            && code_flags
+                .iter()
+                .any(|flag| flag.chars().all(|c| c == last))
+        {
+            return args.get(index + 1).map(|word| word.text.clone());
         }
         index += 1;
     }
@@ -2466,15 +2464,15 @@ fn git_directory(root: &Path, args: &[&Word]) -> PathBuf {
         None => dir.join(".git"),
     };
     // `git worktree` / submodule：`.git` 是一个文件，正文是 `gitdir: <path>`。
-    if let Ok(text) = std::fs::read_to_string(&git_dir) {
-        if let Some(target) = text.trim().strip_prefix("gitdir:") {
-            let target = Path::new(target.trim());
-            return if target.is_absolute() {
-                target.to_path_buf()
-            } else {
-                git_dir.parent().unwrap_or(root).join(target)
-            };
-        }
+    if let Ok(text) = std::fs::read_to_string(&git_dir)
+        && let Some(target) = text.trim().strip_prefix("gitdir:")
+    {
+        let target = Path::new(target.trim());
+        return if target.is_absolute() {
+            target.to_path_buf()
+        } else {
+            git_dir.parent().unwrap_or(root).join(target)
+        };
     }
     git_dir
 }
@@ -2489,12 +2487,11 @@ fn git_hooks_path(args: &[&Word]) -> Option<String> {
             Some(attached) => Some(attached),
             None => None,
         };
-        if let Some(value) = value {
-            if let Some((key, path)) = value.split_once('=') {
-                if key.trim().eq_ignore_ascii_case("core.hookspath") {
-                    return Some(path.trim().to_string());
-                }
-            }
+        if let Some(value) = value
+            && let Some((key, path)) = value.split_once('=')
+            && key.trim().eq_ignore_ascii_case("core.hookspath")
+        {
+            return Some(path.trim().to_string());
         }
         if !text.starts_with('-') {
             break;
@@ -3149,23 +3146,23 @@ fn check_makefile_text(
             continue;
         }
         // `all: ; cat /etc/passwd`：行内配方同样交给 shell。
-        if let Some(recipe) = inline_recipe(body) {
-            if !recipe.is_empty() {
-                check_command_text(root, recipe, depth).map_err(|error| ShellPathEscape {
-                    token: token.to_string(),
-                    reason: format!("行内配方 `{recipe}`：{}", error.reason),
-                })?;
-            }
+        if let Some(recipe) = inline_recipe(body)
+            && !recipe.is_empty()
+        {
+            check_command_text(root, recipe, depth).map_err(|error| ShellPathEscape {
+                token: token.to_string(),
+                reason: format!("行内配方 `{recipe}`：{}", error.reason),
+            })?;
         }
         check_make_shell_calls(root, body, token, depth)?;
         // `DATA != cat /etc/passwd`：右边整段交给 shell。
-        if let Some(command) = shell_assignment(body) {
-            if !command.is_empty() {
-                check_command_text(root, command, depth).map_err(|error| ShellPathEscape {
-                    token: token.to_string(),
-                    reason: format!("`!=` 赋值 `{command}`：{}", error.reason),
-                })?;
-            }
+        if let Some(command) = shell_assignment(body)
+            && !command.is_empty()
+        {
+            check_command_text(root, command, depth).map_err(|error| ShellPathEscape {
+                token: token.to_string(),
+                reason: format!("`!=` 赋值 `{command}`：{}", error.reason),
+            })?;
         }
     }
     Ok(())
@@ -4228,16 +4225,16 @@ fn check_ex_command(root: &Path, line: &str, depth: usize) -> Result<(), ShellPa
     // 检查（`e /etc/passwd` 一个字都没被看过）。
     // `:vim9cmd` 的名字里有数字，上面「只取字母」会把它截成 `vim`
     // （`:vim` 本身是 `:vimgrep` 的缩写，不能当成修饰命令）。
-    if name == "vim" {
-        if let Some(rest) = after.strip_prefix("9cmd") {
-            if depth >= MAX_SCRIPT_DEPTH {
-                return Err(ShellPathEscape {
-                    token: rest.to_string(),
-                    reason: format!("命令嵌套超过 {MAX_SCRIPT_DEPTH} 层，无法确认内容"),
-                });
-            }
-            return check_ex_commands(root, rest.trim_start(), depth + 1);
+    if name == "vim"
+        && let Some(rest) = after.strip_prefix("9cmd")
+    {
+        if depth >= MAX_SCRIPT_DEPTH {
+            return Err(ShellPathEscape {
+                token: rest.to_string(),
+                reason: format!("命令嵌套超过 {MAX_SCRIPT_DEPTH} 层，无法确认内容"),
+            });
         }
+        return check_ex_commands(root, rest.trim_start(), depth + 1);
     }
     if EX_COMMAND_MODIFIERS.contains(&name.as_str()) {
         if depth >= MAX_SCRIPT_DEPTH {
@@ -4670,10 +4667,10 @@ fn check_word(root: &Path, word: &Word, depth: usize) -> Result<(), ShellPathEsc
         }
         return check_literal(root, value, word.dynamic);
     }
-    if let Some((head, value)) = text.split_once('=') {
-        if head.starts_with('-') {
-            return check_literal(root, value, word.dynamic);
-        }
+    if let Some((head, value)) = text.split_once('=')
+        && head.starts_with('-')
+    {
+        return check_literal(root, value, word.dynamic);
     }
     // `-C/etc`、`-I/usr/include`、`-Wl,-rpath,/usr/lib`：值直接贴在短选项后面。
     // 整词以 `-` 开头，按相对路径解析会落到工作区内，等于把绝对路径放行，

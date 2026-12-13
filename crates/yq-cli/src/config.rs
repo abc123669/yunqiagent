@@ -5,8 +5,6 @@
 //!   · 文件缺失时回退环境变量，保证 CI / 临时调试也能跑
 //!   · 解析失败**不静默吞掉**，而是告警 + 回退，避免"配置写错却毫无提示"
 
-#![allow(clippy::derivable_impls)]
-
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -90,7 +88,7 @@ impl QqOfficialConfig {
 /// running，不重放 + 常驻消费者只领取未开始的 queued 任务），失败只 warn，
 /// 绝不拖垮主服务；同时 `delegate` 工具接真委派
 /// （提交即返回任务号，绝不等待完成）。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct HubConfig {
     /// 是否在 serve 启动时接线 Hub（默认 false）
     #[serde(default)]
@@ -112,17 +110,7 @@ pub struct HubConfig {
     pub interactive_workspace: String,
 }
 
-impl Default for HubConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            default_workspace: String::new(),
-            interactive_workspace: String::new(),
-        }
-    }
-}
-
-/// Usage Center（任务书 P4）采集配置。
+/// Usage Center采集配置。
 ///
 /// 对应 config.toml 的 `[usage]` 段。**默认开启**：采集是每回合一次
 /// 后台 INSERT（fire-and-forget，失败只 warn，绝不影响对话），
@@ -175,7 +163,7 @@ pub struct AppConfig {
     ///   · `skip_serializing_if = "Option::is_none"` + 缺省不写段，使老配置
     ///     文件的序列化结果与接线前**逐字节一致**，零副作用。
     ///
-    /// 缺省关闭（任务书红线）：`None` 与 `Some(enabled=false)` 行为一致，
+    /// 缺省关闭：`None` 与 `Some(enabled=false)` 行为一致，
     /// 但前者能如实告诉用户"还没配这一段"。写 `[life].enabled` 走
     /// `life_cli::set_life_enabled_text` 的文本级改写，同样绕开序列化风险，
     /// 并保证用户手写的注释与密钥排版不被重排。
@@ -335,10 +323,10 @@ impl AppConfig {
     pub fn from_env() -> Self {
         let mut cfg = Self::default();
 
-        if let Ok(url) = std::env::var("DATABASE_URL") {
-            if !url.trim().is_empty() {
-                cfg.database.url = url.trim().to_string();
-            }
+        if let Ok(url) = std::env::var("DATABASE_URL")
+            && !url.trim().is_empty()
+        {
+            cfg.database.url = url.trim().to_string();
         }
 
         cfg.llm = LlmConfig::from_env();
@@ -348,39 +336,37 @@ impl AppConfig {
 
     /// 环境变量覆盖（用于临时调试，不落盘）。
     fn apply_env_overrides(&mut self) {
-        if let Ok(url) = std::env::var("DATABASE_URL") {
-            if !url.trim().is_empty() {
-                self.database.url = url.trim().to_string();
-            }
+        if let Ok(url) = std::env::var("DATABASE_URL")
+            && !url.trim().is_empty()
+        {
+            self.database.url = url.trim().to_string();
         }
-        if let Ok(m) = std::env::var("YQ_LLM_MODEL") {
-            if !m.trim().is_empty() {
-                self.llm.model = m.trim().to_string();
-            }
+        if let Ok(m) = std::env::var("YQ_LLM_MODEL")
+            && !m.trim().is_empty()
+        {
+            self.llm.model = m.trim().to_string();
         }
         if let Ok(p) =
             std::env::var("YQ_LLM_PROVIDER").or_else(|_| std::env::var("YUNQI_TEST_PROVIDER"))
+            && !p.trim().is_empty()
         {
-            if !p.trim().is_empty() {
-                self.llm.provider_id = Some(p.trim().to_string());
-            }
+            self.llm.provider_id = Some(p.trim().to_string());
         }
-        if let Ok(k) = std::env::var("YQ_LLM_API_KEY") {
-            if !k.trim().is_empty() {
-                self.llm.api_key = k.trim().to_string();
-            }
+        if let Ok(k) = std::env::var("YQ_LLM_API_KEY")
+            && !k.trim().is_empty()
+        {
+            self.llm.api_key = k.trim().to_string();
         }
-        if let Ok(b) = std::env::var("YQ_LLM_BASE_URL") {
-            if !b.trim().is_empty() {
-                self.llm.base_url = b.trim().to_string();
-            }
+        if let Ok(b) = std::env::var("YQ_LLM_BASE_URL")
+            && !b.trim().is_empty()
+        {
+            self.llm.base_url = b.trim().to_string();
         }
         if let Ok(path) =
             std::env::var("YQ_LLM_CA_BUNDLE").or_else(|_| std::env::var("YUNQI_TEST_CA_BUNDLE"))
+            && !path.trim().is_empty()
         {
-            if !path.trim().is_empty() {
-                self.llm.ca_bundle = Some(std::path::PathBuf::from(path.trim()));
-            }
+            self.llm.ca_bundle = Some(std::path::PathBuf::from(path.trim()));
         }
     }
 

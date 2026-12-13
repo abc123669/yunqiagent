@@ -553,27 +553,25 @@ impl ToolCallAccumulator {
                         arguments: String::new(),
                     },
                 });
-            if entry.id.is_empty() {
-                if let Some(id) = &delta.id {
-                    if !id.is_empty() {
-                        entry.id = id.clone();
-                    }
-                }
+            if entry.id.is_empty()
+                && let Some(id) = &delta.id
+                && !id.is_empty()
+            {
+                entry.id = id.clone();
             }
             if let Some(name) = delta
                 .function
                 .as_ref()
                 .and_then(|f| f.name.as_deref())
                 .filter(|name| !name.is_empty())
+                && entry.function.name.is_empty()
             {
-                if entry.function.name.is_empty() {
-                    entry.function.name = name.to_string();
-                }
+                entry.function.name = name.to_string();
             }
-            if let Some(args) = delta.function.as_ref().and_then(|f| f.arguments.as_deref()) {
-                if !args.is_empty() {
-                    entry.function.arguments.push_str(args);
-                }
+            if let Some(args) = delta.function.as_ref().and_then(|f| f.arguments.as_deref())
+                && !args.is_empty()
+            {
+                entry.function.arguments.push_str(args);
             }
             if !self.order.contains(&delta.index) {
                 self.order.push(delta.index);

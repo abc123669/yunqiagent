@@ -1,4 +1,4 @@
-//! yq-usage —— Usage Center 数据层（任务书 P4）。
+//! yq-usage —— Usage Center 数据层。
 //!
 //! 职责边界：
 //!   · 010_usage.sql 三表（usage_records / quota_snapshots / pricing）的读写
@@ -19,7 +19,7 @@
 //!     → Rust None → 渲染"未知"），0% / 0 token 是官方真值时才出现。
 //!   · 计账幂等：usage_records 部分唯一索引 UNIQUE(request_id) WHERE NOT NULL
 //!     + `ON CONFLICT ... DO NOTHING RETURNING id`（insert_usage 返回
-//!     Option<i64>：None = 重复投递被跳过）。
+//!     `Option<i64>`：None = 重复投递被跳过）。
 //!   · secrets 永不落库；quota remaining 只存官方非敏感原文 JSON。
 //!   · 本 crate SQL 全部运行期构造，不用编译期宏（无 DATABASE_URL 也能编译）。
 

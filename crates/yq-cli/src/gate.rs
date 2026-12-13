@@ -126,10 +126,6 @@ mod tests {
     /// 闸门容量必须是一个合理的正数（太小会误伤正常运营）。
     #[test]
     fn gate_capacity_is_sane() {
-        assert!(MAX_CONCURRENT_MESSAGES >= 1, "闸门不能为 0");
-        assert!(
-            MAX_CONCURRENT_MESSAGES <= 64,
-            "闸门过大失去意义：{MAX_CONCURRENT_MESSAGES}"
-        );
+        assert!((1..=64).contains(&MAX_CONCURRENT_MESSAGES));
     }
 }

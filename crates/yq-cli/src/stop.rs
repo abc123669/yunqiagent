@@ -120,7 +120,7 @@ impl OpJournal {
     }
 
     /// 已记录的操作数。
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.records.len()
     }
@@ -613,17 +613,14 @@ mod tests {
     }
 
     /// 体积上限常量合理（不能太大，否则又可能撑爆盘）。
-    // 这是**故意的常量范围守卫**：断言对象是编译期常量，
-    // 目的是常量被改坏时立刻失败。
-    // clippy::assertions_on_constants 针对的是恒真/恒假的废断言，
-    // 不适用于守卫，故显式放行。
-    #[allow(clippy::assertions_on_constants)]
     #[test]
     fn backup_size_cap_is_sane() {
-        assert!(
-            crate::agent::MAX_BACKUP_TARGET_MB <= 500,
-            "单目标备份上限不该超过 500MB"
-        );
-        assert!(crate::agent::MAX_BACKUP_TARGET_MB >= 10, "也不该小到没意义");
+        const {
+            assert!(
+                crate::agent::MAX_BACKUP_TARGET_MB <= 500,
+                "单目标备份上限不该超过 500MB"
+            );
+            assert!(crate::agent::MAX_BACKUP_TARGET_MB >= 10, "也不该小到没意义");
+        }
     }
 }

@@ -210,7 +210,7 @@ pub async fn record_tool_call(pool: Option<&PgPool>, rec: AuditRecord) {
 /// 一次就会清空**整张审计表** —— 而这正是出事后最需要它的时刻。
 /// 因此这里同时用两个约束：
 ///   1. `retention_days <= 0` 视为「未配置」，直接返回，绝不删任何行；
-///   2. 即使配置合法，也按 `id` 分批、每批不超过 [`CLEANUP_BATCH_LIMIT`] 行。
+///   2. 即使配置合法，也按 `id` 分批、每批不超过 `CLEANUP_BATCH_LIMIT` 行。
 ///
 /// ## 分批而不是一次删
 ///

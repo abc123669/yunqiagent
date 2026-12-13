@@ -33,7 +33,7 @@ use super::{Tool, ToolDefinition};
 use crate::error::ToolError;
 
 /// 参数 JSON Schema —— 编译期字面量，直接进固定区。
-pub const REMIND_INPUT_SCHEMA: &str = r#"{"type":"object","properties":{"action":{"type":"string","enum":["add","list","cancel"],"description":"add=设一条提醒；list=看看还有哪些没到点；cancel=撤掉一条"},"content":{"type":"string","description":"到点要说的话（1..=500 字符），如「给妈妈打电话」"},"when":{"type":"string","description":"什么时候提醒：+15m / in 2h / 1d，或带时区偏移的 RFC3339（如 2026-12-14T09:00:00+08:00）。相对时长按本机当前时间算"},"channel":{"type":"string","enum":["local","qq","both"],"description":"投递渠道，缺省 local：落本地通知收件箱，yq notices / TUI 都能看到"},"id":{"type":"string","description":"cancel 要撤的提醒 id（UUID，从 list 结果里拿）"},"all":{"type":"boolean","description":"list 时是否连已送达、已取消的一起列，缺省只看未到点"},"limit":{"type":"integer","description":"list 条数上限 1..=50，缺省 10"}},"required":["action"]}"#;
+pub const REMIND_INPUT_SCHEMA: &str = r#"{"type":"object","properties":{"action":{"type":"string","enum":["add","list","cancel"],"description":"add=设一条提醒；list=查看待投递提醒；cancel=撤掉一条"},"content":{"type":"string","description":"到点要说的话（1..=500 字符），如「给妈妈打电话」"},"when":{"type":"string","description":"什么时候提醒：+15m / in 2h / 1d，或带时区偏移的 RFC3339（如 2026-12-14T09:00:00+08:00）。相对时长按本机当前时间算"},"channel":{"type":"string","enum":["local","qq","both"],"description":"投递渠道，缺省 local：落本地通知收件箱，yq notices / TUI 都能看到"},"id":{"type":"string","description":"cancel 要撤的提醒 id（UUID，从 list 结果里拿）"},"all":{"type":"boolean","description":"list 时是否连已送达、已取消的一起列，缺省只看待投递"},"limit":{"type":"integer","description":"list 条数上限 1..=50，缺省 10"}},"required":["action"]}"#;
 
 /// 未接线时的描述（诚实披露）。
 pub const REMIND_PLACEHOLDER_DESCRIPTION: &str =
@@ -50,13 +50,13 @@ pub const REMIND_PLACEHOLDER_DESCRIPTION: &str =
 /// 没接线时调用会明确报「没有记下来」，不会假装成功。
 ///
 /// 另一个好处是固定区不随接线状态变字节，KV-cache 更稳。
-pub const REMIND_STATIC_DESCRIPTION: &str = "记录定时提醒：用户说「明天九点提醒我…」「半小时后叫我一下」时用它落地，不必让他另开终端敲命令。when 支持 +15m / in 2h / 1d 或带偏移的 RFC3339；到点按渠道投递（缺省 local 落本地通知收件箱）";
+pub const REMIND_STATIC_DESCRIPTION: &str = "记录定时提醒：用户说「明天九点提醒我…」「半小时后叫我一下」时用它落地，不必让他另开终端敲命令。when 支持 15分钟后 / +15m / in 2h / 1d 或带偏移的 RFC3339；到点按渠道投递（默认 local；qq 需要 LIFE 私聊出口，不能代发到群聊）";
 
 /// 已接线时的描述。
 ///
 /// 与 `fetch` 同理，`description` 是运行时值：接线前后固定区变一次字节，
 /// 属重启边界，会话内稳定。
-const ACTIVE_DESCRIPTION: &str = "记录定时提醒：用户说「明天九点提醒我…」「半小时后叫我一下」时用它落地，不必让他另开终端敲命令。when 支持 +15m / in 2h / 1d 或带偏移的 RFC3339；到点按渠道投递（缺省 local 落本地通知收件箱）";
+const ACTIVE_DESCRIPTION: &str = REMIND_STATIC_DESCRIPTION;
 
 /// 内容长度上限：与 `yq life remind add` 的校验同值。
 pub const MAX_CONTENT_CHARS: usize = 500;

@@ -5,8 +5,8 @@
 //!   repl                       交互式 REPL（已接入真实 LLM）
 //!   tui                        全屏 TUI（ratatui 流式界面）
 //!   serve                      启动 QQ 服务（OneBot11 正向/反向 WS + 心跳）
-//!   mem add <kind> <content>   写入一条记忆
-//!   mem list [--kind <k>]      列出记忆
+//!   `mem add <kind> <content>`   写入一条记忆
+//!   `mem list [--kind <k>]`      列出记忆
 //!
 //! 全局开关：
 //!   --debug-cache-prefix       输出固定区前缀 SHA256，验证 KV-cache 命中
@@ -15,12 +15,6 @@
 //!   DATABASE_URL=postgres://yunqi:***@127.0.0.1:5432/yunqiagent \
 //!     YQ_LLM_BASE_URL=http://127.0.0.1:3000/v1 YQ_LLM_API_KEY=sk-xxx \
 //!     cargo run -p yq-cli -- --debug-cache-prefix repl
-
-#![allow(clippy::too_many_arguments)]
-#![allow(clippy::print_literal)]
-#![allow(clippy::unnecessary_sort_by)]
-#![allow(clippy::needless_question_mark)]
-#![allow(clippy::assertions_on_constants)]
 
 mod agent;
 mod checkpoint;
@@ -52,7 +46,7 @@ use clap::{Parser, Subcommand};
 use uuid::Uuid;
 use yq_core::message::Message;
 use yq_core::persona::{Persona, PersonaStore};
-use yq_core::prompt::{ACTOR_RULES, STATIC_RULES, StaticPrefix};
+use yq_core::prompt::{STATIC_RULES, StaticPrefix};
 use yq_core::tools::ToolRegistry;
 use yq_memory::Memories;
 
@@ -212,7 +206,7 @@ enum Command {
 
     /// 启动 **Kenkin Chat** 接入服务（好友自研聊天软件，OneBot v11）
     ///
-    /// 凭据从 ~/.yunqiagent/config.toml 的 [kenkin] 段读取。
+    /// 凭据从 ~/.yunqiagent/config.toml 的 `[kenkin]` 段读取。
     ServeKenkin {
         /// 心跳间隔（如 30m / 0m 禁用）；缺省读配置文件
         #[arg(long)]
@@ -759,10 +753,10 @@ fn cmd_checkpoint(
         let Some(name) = file.file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
-        if let Some(filter) = &task_id {
-            if name != filter {
-                continue;
-            }
+        if let Some(filter) = &task_id
+            && name != filter
+        {
+            continue;
         }
         let records = crate::checkpoint::load_records(&file)?;
         println!("== {}（{} 条记录）==", name, records.len());
@@ -839,19 +833,6 @@ pub(crate) fn build_static_prefix_for(delegate_active: bool) -> Arc<StaticPrefix
         &tools_prefix,
         &persona,
         STATIC_RULES,
-    ))
-}
-
-/// 构建轻量 Actor 扮演轨固定区前缀（仅含受限工具集与扮演纪律，同样保持字节级稳定）。
-#[allow(dead_code)]
-pub(crate) fn build_actor_static_prefix() -> Arc<StaticPrefix> {
-    let persona = load_persona();
-    let actor_prompt = persona.render_actor_system_prompt();
-    Arc::new(StaticPrefix::build(
-        &actor_prompt,
-        &ToolRegistry::render_for_remote_chat(),
-        &persona,
-        ACTOR_RULES,
     ))
 }
 
@@ -1127,6 +1108,10 @@ async fn cmd_cancel_task(task_id: &str) -> Result<()> {
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "逐项对应 CLI 提交参数，保留可选项语义"
+)]
 async fn cmd_enqueue_task(
     goal: String,
     workspace_id: String,
@@ -1346,10 +1331,7 @@ async fn cmd_hub_scan(pool: &sqlx::PgPool, json_output: bool) -> Result<()> {
         "已探测执行器（本轮新登记 {} 个；探测不到不注册，禁猜）：",
         found.len()
     );
-    println!(
-        "{:<14} {:<12} {:<10} {}",
-        "名称", "类型", "版本", "能力摘要"
-    );
+    println!("{:<14} {:<12} {:<10} 能力摘要", "名称", "类型", "版本");
     println!("{}", "-".repeat(72));
     if found.is_empty() {
         println!("（探测全空：PATH 中没有 codex/claude/hermes/opencode）");
@@ -1402,8 +1384,8 @@ async fn cmd_hub_capacity(pool: &sqlx::PgPool, json_output: bool) -> Result<()> 
         return Ok(());
     }
     println!(
-        "{:<14} {:<7} {:<6} {:<7} {:<6} {:<6} {:<6} {:<12} {:<21} {}",
-        "名称", "类型", "启用", "可路由", "上限", "活跃", "可用", "版本", "探测(UTC)", "路径"
+        "{:<14} {:<7} {:<6} {:<7} {:<6} {:<6} {:<6} {:<12} {:<21} 路径",
+        "名称", "类型", "启用", "可路由", "上限", "活跃", "可用", "版本", "探测(UTC)"
     );
     println!("{}", "-".repeat(118));
     for row in &rows {
@@ -1437,9 +1419,9 @@ async fn cmd_hub_capacity(pool: &sqlx::PgPool, json_output: bool) -> Result<()> 
     Ok(())
 }
 
-/// `hub submit` 的入队动作。默认只 [`Manager::enqueue_task`]；
+/// `hub submit` 的入队动作。默认只 [`yq_hub::manager::Manager::enqueue_task`]；
 /// `--wait` 才对这一条尚未开始的 queued 任务调用
-/// [`Manager::drive_unstarted_task`]。
+/// [`yq_hub::manager::Manager::drive_unstarted_task`]。
 async fn submit_hub_request(
     manager: &yq_hub::Manager,
     request: yq_hub::SubmitRequest,
@@ -1632,8 +1614,8 @@ async fn cmd_hub_tasks(pool: &sqlx::PgPool, limit: usize, json_output: bool) -> 
         return Ok(());
     }
     println!(
-        "{:<36} {:<17} {:<11} {:<15} {}",
-        "任务 ID", "状态", "执行器", "更新(UTC)", "说明"
+        "{:<36} {:<17} {:<11} {:<15} 说明",
+        "任务 ID", "状态", "执行器", "更新(UTC)"
     );
     println!("{}", "-".repeat(118));
     for task in &all {
@@ -1994,14 +1976,7 @@ pub(crate) fn remind_fn_for(pool: sqlx::PgPool) -> yq_core::tools::remind::Remin
                     channel,
                 } => {
                     let now = chrono::Utc::now();
-                    let due_at = yq_life::reminders::parse_due_time(&when, now)?;
-                    // 过去的时刻设下去就永远不会响：当场说清楚，别让它静默躺着。
-                    if due_at <= now {
-                        return Err(format!(
-                            "提醒时刻 `{when}` 已经过去了（本机现在 {}），要设在未来",
-                            now.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M")
-                        ));
-                    }
+                    let due_at = yq_life::reminders::parse_future_due_time(&when, now)?;
                     let channel = yq_life::reminders::normalize_channel(&channel)?;
                     let reminder =
                         yq_life::reminders::create_reminder(&pool, None, channel, &content, due_at)
@@ -2011,8 +1986,8 @@ pub(crate) fn remind_fn_for(pool: sqlx::PgPool) -> yq_core::tools::remind::Remin
                             })?;
                     let deliver = match channel {
                         "local" => "到点落进本地通知收件箱（yq notices / TUI 都能看到）",
-                        "qq" => "到点走远程通道推送，推不出去会降级落本地收件箱",
-                        _ => "到点本地收件箱与远程通道各投一份",
+                        "qq" => "只投已配置的 LIFE 私聊出口；没有出口时保留待投递，不发到群里",
+                        _ => "本地与 LIFE 私聊分别投递；没有私聊出口时保留待投递",
                     };
                     Ok(format!(
                         "⏰ 已记下（id {}）：{}（本机时区）提醒「{}」，渠道 {channel} —— {deliver}",
@@ -2034,20 +2009,21 @@ pub(crate) fn remind_fn_for(pool: sqlx::PgPool) -> yq_core::tools::remind::Remin
                         return Ok(if all {
                             "一条提醒都没有（含已送达、已取消）".to_string()
                         } else {
-                            "现在没有未到点的提醒".to_string()
+                            "现在没有待投递的提醒".to_string()
                         });
                     }
                     let mut out = format!(
                         "{} 条提醒（本机时区）：",
-                        if all { "全部" } else { "未到点" }
+                        if all { "全部" } else { "待投递" }
                     );
                     for r in rows {
                         out.push_str(&format!(
-                            "\n- {} · {} · {} · id {}",
+                            "\n- {} · {}（{}） · {} · id {}",
                             r.due_at
                                 .with_timezone(&chrono::Local)
                                 .format("%Y-%m-%d %H:%M"),
                             r.status,
+                            r.delivery_summary(),
                             r.content,
                             r.id
                         ));
@@ -2102,20 +2078,20 @@ fn build_agent(
     // P0 持久化检查点：设置 `YQ_CHECKPOINT_DIR` 即启用。
     // 每次工具调用完成后 fsync 一条记录，进程崩溃后可恢复「已完成的操作 / 阶段 / 用量」。
     // 未设置时 Agent 行为完全不变。
-    if let Ok(dir) = std::env::var("YQ_CHECKPOINT_DIR") {
-        if !dir.trim().is_empty() {
-            let task_id = std::env::var("YQ_CHECKPOINT_TASK_ID")
-                .ok()
-                .filter(|v| !v.trim().is_empty())
-                .unwrap_or_else(|| "agent-session".to_string());
-            match crate::checkpoint::CheckpointStore::open(dir.as_str(), task_id) {
-                Ok(store) => {
-                    agent.enable_checkpoint(store);
-                    eprintln!("[checkpoint] 已启用持久化检查点: {}", dir);
-                }
-                Err(e) => {
-                    eprintln!("[checkpoint] 启用失败（忽略，Agent 行为不变）: {}", e);
-                }
+    if let Ok(dir) = std::env::var("YQ_CHECKPOINT_DIR")
+        && !dir.trim().is_empty()
+    {
+        let task_id = std::env::var("YQ_CHECKPOINT_TASK_ID")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| "agent-session".to_string());
+        match crate::checkpoint::CheckpointStore::open(dir.as_str(), task_id) {
+            Ok(store) => {
+                agent.enable_checkpoint(store);
+                eprintln!("[checkpoint] 已启用持久化检查点: {}", dir);
+            }
+            Err(e) => {
+                eprintln!("[checkpoint] 启用失败（忽略，Agent 行为不变）: {}", e);
             }
         }
     }
@@ -2133,6 +2109,10 @@ fn build_agent(
 ///
 /// `shared` 是进程级共享资源（LLM 连接池 + 备份队列）；serve 路径传
 /// `Some`，单会话路径传 `None`。
+#[expect(
+    clippy::too_many_arguments,
+    reason = "各入口必须显式传入工具、能力边界和共享资源"
+)]
 fn build_agent_from(
     llm_config: yq_llm::LlmConfig,
     prefix: Arc<StaticPrefix>,
@@ -2143,7 +2123,7 @@ fn build_agent_from(
     shared: Option<crate::shared::SharedResources>,
     boundary: Option<yq_core::tools::WorkspaceBoundary>,
 ) -> Result<Agent> {
-    Ok(Agent::new(
+    Agent::new(
         llm_config,
         prefix,
         memories,
@@ -2153,7 +2133,7 @@ fn build_agent_from(
         fetcher,
         shared,
         boundary,
-    )?)
+    )
 }
 
 // ════════════════════════════════════════════════════════════════
@@ -2222,12 +2202,12 @@ impl ActiveGuard {
 
 impl Drop for ActiveGuard {
     fn drop(&mut self) {
-        if let Ok(mut c) = self.counts.lock() {
-            if let Some(n) = c.counts.get_mut(&self.key) {
-                *n = n.saturating_sub(1);
-                if *n == 0 {
-                    c.counts.remove(&self.key);
-                }
+        if let Ok(mut c) = self.counts.lock()
+            && let Some(n) = c.counts.get_mut(&self.key)
+        {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                c.counts.remove(&self.key);
             }
         }
     }
@@ -2490,13 +2470,13 @@ impl SessionStore {
         }
         // 检查点按会话分文件（task_id 含会话键），避免多会话共写同一个 JSONL。
         // 未设置 YQ_CHECKPOINT_DIR 时行为与从前一致（不启用）。
-        if let Ok(dir) = std::env::var("YQ_CHECKPOINT_DIR") {
-            if !dir.trim().is_empty() {
-                let task_id = format!("yq-serve-{}", sanitize_session_key(key));
-                match crate::checkpoint::CheckpointStore::open(dir.as_str(), task_id) {
-                    Ok(store) => agent.enable_checkpoint(store),
-                    Err(e) => tracing::warn!("检查点启用失败（该会话行为不变）: {}", e),
-                }
+        if let Ok(dir) = std::env::var("YQ_CHECKPOINT_DIR")
+            && !dir.trim().is_empty()
+        {
+            let task_id = format!("yq-serve-{}", sanitize_session_key(key));
+            match crate::checkpoint::CheckpointStore::open(dir.as_str(), task_id) {
+                Ok(store) => agent.enable_checkpoint(store),
+                Err(e) => tracing::warn!("检查点启用失败（该会话行为不变）: {}", e),
             }
         }
         self.agents.insert(key, agent.clone());
@@ -3825,19 +3805,28 @@ async fn cmd_serve(
     // ── hub 接线：[hub] enabled=true 才 boot（失败只 warn，绝不拖垮 serve）──
     spawn_hub_boot(pool.clone(), &app_cfg);
 
-    // ── life 接线：[life] enabled=true 才启动心迹 ticker（任务书 P3 §5）──
+    // ── life 接线：[life] enabled=true 才启动心迹 ticker──
     //
     // 关闭态 `wire_life_on_serve` 直接返回 None：零 DB IO、零 task、零成本，
     // 与 spawn_hub_boot 同一纪律。开启时全程独立 task，消息路径只多做一次
     // 带超时的库读（注入），绝不等模型或网络。
     //
-    // 分享出口复用上面的 OneBot 出站队列：`try_send` 只入队、不等对端；
-    // 未配置目标群（YQ_HEARTBEAT_GROUP）时 LifeLoop 保持 channel='log'
-    // 语义 —— 候选照常落库，只是不外发，绝不因此卡住循环。
+    // LIFE 可能包含个人兴趣；私信必须由操作者对可信网关分别授权。
+    let private_recipient = |key: &str| {
+        trusted_gateway
+            .then(|| std::env::var(key).ok())
+            .flatten()
+            .and_then(|raw| raw.trim().parse::<i64>().ok())
+            .filter(|id| *id > 0)
+    };
     let _life_loop = life_cli::wire_life_on_serve(
         &app_cfg,
         &pool,
-        Some(life_cli::LifeNotifier::Onebot(actions.clone())),
+        Some(life_cli::LifeNotifier::Onebot {
+            actions: conn.confirmed,
+            reminder_user: private_recipient("YQ_REMINDER_ONEBOT_USER_ID"),
+            share_user: private_recipient("YQ_LIFE_ONEBOT_USER_ID"),
+        }),
     );
 
     let policy = TriggerPolicy::default();
@@ -4292,10 +4281,13 @@ async fn cmd_serve_official(probe: bool) -> Result<()> {
     // ── hub 接线：[hub] enabled=true 才 boot（失败只 warn，绝不拖垮 serve）──
     spawn_hub_boot(pool.clone(), &app_cfg);
 
-    // ── life 接线：[life] enabled=true 才启动心迹 ticker（任务书 P3 §5）──
+    // ── life 接线：[life] enabled=true 才启动心迹 ticker──
     //
     // 关闭态返回 None：零 DB IO、零 task，与 spawn_hub_boot 同一纪律。
     let life_recipient = configured_openid("YQ_LIFE_OFFICIAL_C2C_OPENID");
+    // 接收通知不等于获准读取完整活动日志。只有两个独立配置指向同一私聊才注入。
+    let life_context_recipient = configured_openid("YQ_TRUSTED_OFFICIAL_OPENID")
+        .filter(|trusted| life_recipient.as_ref() == Some(trusted));
     let life_notifier = match life_recipient.clone() {
         Some(user_openid) => life_cli::LifeNotifier::Official {
             api: api.clone(),
@@ -4575,7 +4567,7 @@ async fn cmd_serve_official(probe: bool) -> Result<()> {
             let ledger = ledger.clone();
             let life_for_msg = life_loop.clone().filter(|_| {
                 msg.scene == yq_qqofficial::adapter::Scene::C2c
-                    && life_recipient.as_deref() == Some(msg.user_openid.as_str())
+                    && life_context_recipient.as_deref() == Some(msg.user_openid.as_str())
             });
 
             tokio::spawn(async move {
@@ -4637,7 +4629,10 @@ async fn cmd_serve_official(probe: bool) -> Result<()> {
 ///
 /// R18：`agent` 是**该会话专属**的实例（journal/todo 隔离）；
 /// R20：`active_guard` 存在期间该会话不会被 LRU 逐出（随本函数结束 Drop）。
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "任务独占会话守卫，显式持有各自的取消和投递上下文"
+)]
 async fn handle_official_message(
     msg: yq_qqofficial::adapter::OfficialMessage,
     agent: Arc<Agent>,
@@ -4758,10 +4753,10 @@ async fn handle_official_message(
             &text,
             |_| {},
             |progress| {
-                if let Some(t) = progress.render(verbose) {
-                    if progress_tx.try_send(t).is_err() {
-                        tracing::debug!("进度队列已满，丢弃一条进度");
-                    }
+                if let Some(t) = progress.render(verbose)
+                    && progress_tx.try_send(t).is_err()
+                {
+                    tracing::debug!("进度队列已满，丢弃一条进度");
                 }
             },
             stop_signal,
@@ -4774,26 +4769,15 @@ async fn handle_official_message(
     let reply = match result {
         Ok(r) => r,
         Err(e) => {
-            tracing::error!(
-                "Agent 调用失败: {}",
-                yq_redact::redact_secrets(&e.to_string())
-            );
-            let notice = yq_qq::markdown_to_plain(&format!(
-                "（调用模型失败：{}）",
-                yq_redact::redact_secrets(&e.to_string())
-            ));
-            let body = yq_qqofficial::api::SendMessageBody::reply(
-                &notice,
-                &msg.message_id,
-                next_seq(&seq_counter),
-            );
-            let _ = match msg.scene {
-                yq_qqofficial::adapter::Scene::Group => {
-                    api.send_group_message(msg.group_openid.as_deref().unwrap_or(""), &body)
-                        .await
-                }
-                _ => api.send_c2c_message(&msg.user_openid, &body).await,
+            // 群聊和未配对私聊只显示通用失败类型，不带私人称呼或服务端原始响应。
+            let persona = if life.is_some() {
+                load_persona()
+            } else {
+                yq_core::Persona::default()
             };
+            notifier
+                .in_character_error("模型调用失败", &e.to_string(), &persona, 0.0)
+                .await;
             return;
         }
     };
@@ -4933,10 +4917,10 @@ async fn send_with_ledger(
         }
 
         // ② 发送中：标记 attempting（崩在这里，重启后会带「补发」标记重投）
-        if let (Some(l), Some(id)) = (ledger, ledger_id) {
-            if let Err(e) = l.mark_attempting(id).await {
-                tracing::debug!("台账标记 attempting 失败: {}", e);
-            }
+        if let (Some(l), Some(id)) = (ledger, ledger_id)
+            && let Err(e) = l.mark_attempting(id).await
+        {
+            tracing::debug!("台账标记 attempting 失败: {}", e);
         }
 
         let body = if idx == 0 && !reply_to.is_empty() {
@@ -5903,15 +5887,7 @@ mod tests {
 
     #[test]
     fn max_tracked_sessions_is_positive_and_bounded() {
-        // 守卫常量：太小会误伤正常多群运营，太大失去 R20 的意义
-        assert!(
-            MAX_TRACKED_SESSIONS >= 16,
-            "上限过小：{MAX_TRACKED_SESSIONS}"
-        );
-        assert!(
-            MAX_TRACKED_SESSIONS <= 10_000,
-            "上限过大：{MAX_TRACKED_SESSIONS}"
-        );
+        assert!((16..=10_000).contains(&MAX_TRACKED_SESSIONS));
     }
 
     // ---------- R18：每会话一个 Agent ----------

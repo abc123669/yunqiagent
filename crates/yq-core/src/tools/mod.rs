@@ -401,8 +401,8 @@ impl ToolRegistry {
     /// ## delegate 的两态描述
     ///
     /// `delegate_active=true` 时第 5 位工具用**真委派文案**渲染 ——
-    /// serve 启停 hub 会让本固定区变一次字节（重启边界，会话内稳定；
-    /// 与任务书约定一致）。缺省的零参版本恒为占位态，字节恒定。
+    /// serve 启停 hub 会让本固定区变一次字节（重启边界，会话内稳定）。
+    /// 缺省的零参版本恒为占位态，字节恒定。
     pub fn render_for_prefix_with_memory() -> String {
         Self::render_for_prefix_with_memory_state(false)
     }

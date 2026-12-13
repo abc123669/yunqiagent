@@ -4,7 +4,7 @@
 //!   · 所有 SELECT 结果列**绝不出现表达式列 / numeric 计算列**
 //!     （MAX/COUNT(numeric)/CAST(...numeric)/SUM(numeric) 等）。token 聚合用
 //!     `SUM(整数列)::BIGINT`（SUM(bigint) 服务端返回 numeric，必须整型化后
-//!     才允许进结果集 —— 任务书明示口径）；
+//!     才允许进结果集）；
 //!   · 成本合计**不在 SQL 里算**：cost_usd 只作为原始列逐行取回，Rust 侧
 //!     累加（[`NumericUsd`] 用 PG wire 协议把 NUMERIC 解码成 f64，不引入
 //!     decimal 依赖）；

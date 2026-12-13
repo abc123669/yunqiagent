@@ -21,6 +21,7 @@ use tokio_tungstenite::tungstenite::{
 };
 
 use crate::protocol::{Action, ApiResponse, Event};
+use crate::receipts::{ConfirmedActions, ReceiptBook};
 
 /// 连接模式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,6 +44,8 @@ pub struct OneBotConnection {
     pub events: EventStream,
     /// 待发送动作的发送端
     pub actions: mpsc::Sender<Action>,
+    /// 需适配器明确回执的动作。
+    pub confirmed: ConfirmedActions,
     /// 模式
     pub mode: Mode,
 }
@@ -65,12 +68,18 @@ pub async fn connect_with_token(
     let (event_tx, event_rx) = mpsc::channel::<Event>(64);
     let (action_tx, action_rx) = mpsc::channel::<Action>(64);
 
+    let book = ReceiptBook::default();
+    let confirmed = ConfirmedActions {
+        actions: action_tx.clone(),
+        book: book.clone(),
+    };
+
     match mode {
         Mode::Forward => {
             let url = endpoint.to_string();
             let token = token.clone();
             tokio::spawn(async move {
-                if let Err(e) = forward_loop(&url, token, event_tx, action_rx).await {
+                if let Err(e) = forward_loop(&url, token, event_tx, action_rx, book).await {
                     tracing::error!("正向 WS 连接结束: {}", console_text(&format!("{e:#}")));
                 }
             });
@@ -88,7 +97,7 @@ pub async fn connect_with_token(
                 .await
                 .with_context(|| format!("无法监听反向 WS 地址: {addr}"))?;
             tokio::spawn(async move {
-                if let Err(e) = reverse_loop(listener, token, event_tx, action_rx).await {
+                if let Err(e) = reverse_loop(listener, token, event_tx, action_rx, book).await {
                     tracing::error!("反向 WS 服务结束: {}", console_text(&format!("{e:#}")));
                 }
             });
@@ -98,6 +107,7 @@ pub async fn connect_with_token(
     Ok(OneBotConnection {
         events: event_rx,
         actions: action_tx,
+        confirmed,
         mode,
     })
 }
@@ -116,6 +126,7 @@ async fn forward_loop(
     bearer_token: Option<String>,
     event_tx: mpsc::Sender<Event>,
     mut action_rx: ActionStream,
+    book: ReceiptBook,
 ) -> Result<()> {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
@@ -123,17 +134,17 @@ async fn forward_loop(
         .into_client_request()
         .with_context(|| format!("构造 WS 请求失败: {}", console_text(url)))?;
 
-    if let Some(token) = bearer_token.as_deref() {
-        if !token.trim().is_empty() {
-            let value = format!("Bearer {}", token.trim());
-            request.headers_mut().insert(
-                "Authorization",
-                value
-                    .parse()
-                    .context("Authorization 头构造失败（token 含非法字符？）")?,
-            );
-            tracing::debug!("正向 WS 已附加 Authorization 头");
-        }
+    if let Some(token) = bearer_token.as_deref()
+        && !token.trim().is_empty()
+    {
+        let value = format!("Bearer {}", token.trim());
+        request.headers_mut().insert(
+            "Authorization",
+            value
+                .parse()
+                .context("Authorization 头构造失败（token 含非法字符？）")?,
+        );
+        tracing::debug!("正向 WS 已附加 Authorization 头");
     }
 
     let (ws_stream, _) = tokio_tungstenite::connect_async(request)
@@ -144,7 +155,8 @@ async fn forward_loop(
     let (mut write, mut read) = ws_stream.split();
 
     // 读循环
-    let read_task = tokio::spawn(async move {
+    let receipts = book.clone();
+    let mut read_task = tokio::spawn(async move {
         while let Some(msg) = read.next().await {
             match msg {
                 Ok(WsMessage::Text(text)) => {
@@ -152,6 +164,8 @@ async fn forward_loop(
                         if event_tx.send(ev).await.is_err() {
                             break;
                         }
+                    } else {
+                        receipts.observe(&text);
                     }
                 }
                 Ok(WsMessage::Close(_)) | Err(_) => break,
@@ -161,7 +175,17 @@ async fn forward_loop(
     });
 
     // 写循环
-    while let Some(action) = action_rx.recv().await {
+    loop {
+        let action = tokio::select! {
+            _ = &mut read_task => return Ok(()),
+            action = action_rx.recv() => match action {
+                Some(action) => action,
+                None => break,
+            }
+        };
+        if !book.begin(&action) {
+            continue;
+        }
         let text = serde_json::to_string(&action)?;
         if write.send(WsMessage::Text(text)).await.is_err() {
             break;
@@ -191,6 +215,7 @@ async fn reverse_loop(
     token: Option<String>,
     event_tx: mpsc::Sender<Event>,
     mut action_rx: ActionStream,
+    book: ReceiptBook,
 ) -> Result<()> {
     tracing::info!(address = %listener.local_addr()?, "反向 WS 服务已监听");
     loop {
@@ -228,6 +253,8 @@ async fn reverse_loop(
                             if event_tx.send(event).await.is_err() {
                                 return Ok(());
                             }
+                        } else {
+                            book.observe(&text);
                         }
                     }
                     Some(Ok(WsMessage::Ping(payload))) => {
@@ -240,6 +267,7 @@ async fn reverse_loop(
                 },
                 action = action_rx.recv() => {
                     let Some(action) = action else { return Ok(()); };
+                    if !book.begin(&action) { continue; }
                     let text = serde_json::to_string(&action)?;
                     if socket.send(WsMessage::Text(text)).await.is_err() {
                         break;
@@ -272,7 +300,13 @@ mod tests {
         let (events, mut receiver) = mpsc::channel(4);
         let (_sender, actions) = mpsc::channel(4);
         let token = "ephemeral-test-token";
-        let server = tokio::spawn(reverse_loop(listener, Some(token.into()), events, actions));
+        let server = tokio::spawn(reverse_loop(
+            listener,
+            Some(token.into()),
+            events,
+            actions,
+            ReceiptBook::default(),
+        ));
 
         let attempt = tokio_tungstenite::connect_async(url.as_str()).await;
         assert!(
@@ -307,6 +341,32 @@ mod tests {
             client.close(None).await.unwrap();
         }
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn forward_routes_events_and_correlated_receipts_on_one_socket() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("ws://{}", listener.local_addr().unwrap());
+        let mut conn = connect(Mode::Forward, &endpoint).await.unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let request = ws.next().await.unwrap().unwrap();
+            let action: Action = serde_json::from_str(request.to_text().unwrap()).unwrap();
+            assert_eq!(action.action, "send_private_msg");
+            assert_eq!(action.params["user_id"], 123);
+            let event = serde_json::json!({"post_type":"message","user_id":456});
+            ws.send(WsMessage::Text(event.to_string())).await.unwrap();
+            let ack = serde_json::json!({"status":"ok","retcode":0,"echo":action.echo.unwrap()});
+            ws.send(WsMessage::Text(ack.to_string())).await.unwrap();
+        });
+        let receipt = conn
+            .confirmed
+            .send(Action::send_private_msg(123, "test"))
+            .await;
+        assert_eq!(receipt, crate::Receipt::Accepted);
+        assert_eq!(conn.events.recv().await.unwrap().user_id, Some(456));
+        server.await.unwrap();
     }
 
     #[test]

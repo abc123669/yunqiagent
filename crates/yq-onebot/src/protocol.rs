@@ -6,7 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 
-/// OneBot11 事件（仅解析本阶段需要的字段）。
+/// OneBot11 事件（仅解析路由所需字段）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Event {
     /// 事件类型（message / notice / request / meta_event）
@@ -32,7 +32,7 @@ pub struct Event {
     #[serde(default)]
     pub self_id: Option<i64>,
 
-    /// 消息内容（数组或字符串，本阶段按原始 JSON 保留）
+    /// 消息内容（数组或字符串，按原始 JSON 保留）
     #[serde(default)]
     pub message: Option<serde_json::Value>,
 

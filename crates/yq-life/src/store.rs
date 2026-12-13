@@ -38,9 +38,33 @@ use crate::types::{
 pub enum StoreError {
     #[error("数据库操作失败: {0}")]
     Sqlx(#[from] sqlx::Error),
+    #[error("无法解析本地自然日: {0}")]
+    InvalidLocalDay(NaiveDate),
 }
 
 type Result<T> = std::result::Result<T, StoreError>;
+
+#[derive(sqlx::FromRow)]
+pub(crate) struct SourceStatus {
+    pub source_title: Option<String>,
+    pub source_fetched_at: Option<DateTime<Utc>>,
+    pub archived: Option<bool>,
+}
+
+pub(crate) enum DeliveryPermit {
+    Start,
+    Deferred,
+    InFlight,
+}
+
+pub(crate) struct PlannerReservation {
+    day: NaiveDate,
+    pub attempts: u32,
+}
+
+fn bounds(day: NaiveDate) -> Result<(DateTime<Utc>, DateTime<Utc>)> {
+    crate::scheduler::local_day_bounds(day).ok_or(StoreError::InvalidLocalDay(day))
+}
 
 /// 活动写入结果：Inserted=真落库；Duplicate=幂等命中（该 wake 已有同行）。
 #[derive(Debug, Clone, PartialEq)]
@@ -249,14 +273,24 @@ impl LifeStore {
     /// 会话关系统计：首个用户发言时间 + 最近 [`crate::relationship::TURN_WINDOW`] 条
     /// 用户发言时间（新→旧）。
     ///
-    /// 只数 `role = 'user'`：助手回复与工具调用不算互动，用户自己说的话才算。
+    /// 只数已经标记为主人入口的用户消息。群聊、未知来源历史和助手发言都不算。
     /// 计数在应用侧累加（本模块头「列选择纪律」：不把聚合表达式作为结果集返回列，
     /// arm pgvector 镜像的 SIGSEGV 就出在这条路径上），开销由 `LIMIT` 钉死。
     /// `created_at` 列可空，NULL 行直接排除，避免解码失败把整轮唤醒拖垮。
     pub async fn relationship_turns(&self) -> Result<(Option<DateTime<Utc>>, Vec<DateTime<Utc>>)> {
+        // 时间线迁移可独立安装；没有归属列时宁可不推断，不能退回全库计数。
+        let origin = sqlx::query(
+            "SELECT attname FROM pg_attribute WHERE attrelid='sessions'::regclass
+             AND attname='companion_origin' AND NOT attisdropped",
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+        if origin.is_none() {
+            return Ok((None, Vec::new()));
+        }
         let first: Option<DateTime<Utc>> = sqlx::query_scalar(
             "SELECT created_at FROM sessions \
-             WHERE role = 'user' AND created_at IS NOT NULL \
+             WHERE role = 'user' AND companion_origin IS NOT NULL AND created_at IS NOT NULL \
              ORDER BY created_at ASC, id ASC LIMIT 1",
         )
         .fetch_optional(&self.pool)
@@ -264,7 +298,7 @@ impl LifeStore {
 
         let recent: Vec<DateTime<Utc>> = sqlx::query_scalar(
             "SELECT created_at FROM sessions \
-             WHERE role = 'user' AND created_at IS NOT NULL \
+             WHERE role = 'user' AND companion_origin IS NOT NULL AND created_at IS NOT NULL \
              ORDER BY created_at DESC, id DESC LIMIT $1",
         )
         .bind(crate::relationship::TURN_WINDOW as i64)
@@ -374,21 +408,7 @@ impl LifeStore {
 
     /// 当日活动（"今天做了什么"的结构化答案源）。显式列 SELECT。
     pub async fn activities_on_day(&self, day: NaiveDate) -> Result<Vec<ActivityEvent>> {
-        // 区间谓词（>= 次日界）走普通列比较，不 SELECT 表达式。
-        let day_start = day
-            .and_hms_opt(0, 0, 0)
-            .expect("00:00:00 恒有效")
-            .and_local_timezone(Utc)
-            .earliest()
-            .expect("UTC earliest 恒有值");
-        let day_end = day
-            .succ_opt()
-            .unwrap_or(day)
-            .and_hms_opt(0, 0, 0)
-            .expect("00:00:00 恒有效")
-            .and_local_timezone(Utc)
-            .earliest()
-            .expect("UTC earliest 恒有值");
+        let (day_start, day_end) = bounds(day)?;
         let rows = sqlx::query_as::<_, ActivityRecord>(
             r#"
             SELECT id, wake_id, kind, thread_id, tool_used, sources, summary, outcome,
@@ -400,6 +420,23 @@ impl LifeStore {
         )
         .bind(day_start)
         .bind(day_end)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(ActivityRecord::into_event).collect())
+    }
+
+    /// 订阅从有效期内的已读活动找来源。暂停期间的空唤醒不应挤掉一条仍然新鲜的发现。
+    pub(crate) async fn read_sources_since(
+        &self,
+        since: DateTime<Utc>,
+    ) -> Result<Vec<ActivityEvent>> {
+        let rows = sqlx::query_as::<_, ActivityRecord>(
+            "SELECT id,wake_id,kind,thread_id,tool_used,sources,summary,outcome,cost_tokens,
+                    estimated_cost,error,started_at,finished_at
+             FROM life_activities WHERE started_at >= $1 AND kind IN ('browse','research')
+               AND tool_used='web_fetch' AND outcome='ok' ORDER BY started_at,id",
+        )
+        .bind(since)
         .fetch_all(&self.pool)
         .await?;
         Ok(rows.into_iter().map(ActivityRecord::into_event).collect())
@@ -447,17 +484,31 @@ impl LifeStore {
 
     /// 取活跃兴趣，按 weight 降序 top-N。
     pub async fn top_interests(&self, limit: usize) -> Result<Vec<InterestState>> {
+        self.active_interests(limit, true).await
+    }
+
+    pub(crate) async fn planner_interests(&self, limit: usize) -> Result<Vec<InterestState>> {
+        self.active_interests(limit, false).await
+    }
+
+    async fn active_interests(
+        &self,
+        limit: usize,
+        include_subscriptions: bool,
+    ) -> Result<Vec<InterestState>> {
         let rows = sqlx::query_as::<_, InterestRecord>(
             r#"
             SELECT id, topic, kind, weight, evidence, created_at, updated_at,
                    last_reviewed, archived
             FROM life_interests
             WHERE archived = false
+            AND ($2 OR kind <> 'shared_with_user' OR NOT evidence @> '[{"origin":"user_set"}]')
             ORDER BY weight DESC, id ASC
             LIMIT $1
             "#,
         )
         .bind(limit as i64)
+        .bind(include_subscriptions)
         .fetch_all(&self.pool)
         .await?;
         Ok(rows
@@ -466,8 +517,42 @@ impl LifeStore {
             .collect())
     }
 
-    /// 幂等 upsert 兴趣（UNIQUE(topic,kind)），返回 id。
-    /// ON CONFLICT 只 bump weight（向 0.9 缓慢靠拢）与 updated_at，不覆盖 evidence。
+    /// 显式订阅只修改用户关注，不唤醒同名的归档探索或人设兴趣。
+    pub async fn set_follow(&self, topic: &str, on: bool) -> Result<()> {
+        if on {
+            sqlx::query(
+                r#"INSERT INTO life_interests (topic,kind,weight,evidence)
+                    VALUES ($1,'shared_with_user',1,'[{"origin":"user_set"}]')
+                    ON CONFLICT (topic,kind) DO UPDATE SET archived=false,weight=1,updated_at=now(),
+                        evidence=CASE WHEN life_interests.evidence @> EXCLUDED.evidence
+                            THEN life_interests.evidence ELSE life_interests.evidence || EXCLUDED.evidence END"#)
+                .bind(topic)
+                .execute(&self.pool)
+                .await?;
+        } else {
+            sqlx::query("UPDATE life_interests SET archived=true,updated_at=now() WHERE kind='shared_with_user' AND topic=$1")
+                .bind(topic)
+                .execute(&self.pool)
+                .await?;
+        }
+        Ok(())
+    }
+
+    pub async fn subscriptions(&self) -> Result<Vec<InterestState>> {
+        let rows = sqlx::query_as::<_, InterestRecord>(
+            r#"SELECT id,topic,kind,weight,evidence,created_at,updated_at,last_reviewed,archived
+               FROM life_interests WHERE kind='shared_with_user' AND NOT archived
+               AND evidence @> '[{"origin":"user_set"}]' ORDER BY topic"#,
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(InterestRecord::into_state)
+            .collect())
+    }
+
+    /// 同一主题、同一种类只上调权重，不覆盖证据或既有的归档决定。
     pub async fn upsert_interest(
         &self,
         topic: &str,
@@ -597,6 +682,55 @@ impl LifeStore {
 
     // ── life_share_candidates / life_notifications ──
 
+    /// 同一来源无论被复述多少次，至多留下一条有效候选。
+    pub(crate) async fn enqueue_proposal(
+        &self,
+        proposal: &crate::companion::Proposal,
+    ) -> Result<Option<i64>> {
+        let source = &proposal.evidence;
+        Ok(sqlx::query_scalar(
+            "INSERT INTO life_share_candidates
+             (activity_id,relevance,draft_text,evidence_key,source_title,source_fetched_at,follow_id)
+             VALUES ($1,$2,$3,$4,$5,$6,$7)
+             ON CONFLICT DO NOTHING RETURNING id")
+            .bind(source.activity_id)
+            .bind(source.follow_id.map(|_|1.0f32))
+            .bind(&proposal.text)
+            .bind(source.key())
+            .bind(&source.title)
+            .bind(source.fetched_at)
+            .bind(source.follow_id)
+            .fetch_optional(&self.pool).await?)
+    }
+
+    pub(crate) async fn unshared(
+        &self,
+        evidence: &mut Vec<crate::companion::Evidence>,
+    ) -> Result<()> {
+        if evidence.is_empty() {
+            return Ok(());
+        }
+        let keys: Vec<_> = evidence.iter().map(|e| e.key()).collect();
+        let seen: Vec<String> = sqlx::query_scalar(
+            "SELECT evidence_key FROM life_share_candidates WHERE evidence_key=ANY($1)
+              AND (status <> 'discarded' OR discard_reason IN ('partial_shard', 'delivery_unconfirmed'))")
+            .bind(&keys)
+            .fetch_all(&self.pool)
+            .await?;
+        evidence.retain(|e| !seen.contains(&e.key()));
+        Ok(())
+    }
+
+    /// 发送前再检查一次原始标题和订阅；退订后不依赖模型是否还记得旧主题。
+    pub(crate) async fn source_status(&self, id: i64) -> Result<SourceStatus> {
+        Ok(sqlx::query_as(
+            "SELECT c.source_title, c.source_fetched_at, i.archived
+             FROM life_share_candidates c LEFT JOIN life_interests i ON i.id=c.follow_id WHERE c.id=$1")
+            .bind(id)
+            .fetch_one(&self.pool)
+            .await?)
+    }
+
     pub async fn insert_candidate(&self, c: &NewShareCandidate) -> Result<i64> {
         let id: i64 = sqlx::query_scalar(
             r#"
@@ -626,6 +760,29 @@ impl LifeStore {
             LIMIT $1
             "#,
         )
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(CandidateRecord::into_candidate)
+            .collect())
+    }
+
+    /// 过滤不可重试的未来候选后再限流。CLI 展示仍使用完整 pending_candidates。
+    pub(crate) async fn due_candidates(
+        &self,
+        now: DateTime<Utc>,
+        limit: usize,
+    ) -> Result<Vec<ShareCandidate>> {
+        let rows = sqlx::query_as::<_, CandidateRecord>(
+            "SELECT id, activity_id, novelty, relevance, draft_text, status,
+                    defer_until, discard_reason, dup_of, created_at
+             FROM life_share_candidates
+             WHERE status IN ('pending','deferred') AND (defer_until IS NULL OR defer_until <= $1)
+             ORDER BY created_at ASC, id ASC LIMIT $2",
+        )
+        .bind(now)
         .bind(limit as i64)
         .fetch_all(&self.pool)
         .await?;
@@ -668,7 +825,7 @@ impl LifeStore {
             r#"
             UPDATE life_share_candidates
             SET status = $2, defer_until = $3, discard_reason = $4, dup_of = $5
-            WHERE id = $1
+            WHERE id = $1 AND status IN ('pending','deferred')
             "#,
         )
         .bind(id)
@@ -789,21 +946,72 @@ impl LifeStore {
         Ok(claim)
     }
 
-    /// 进入外部发送前把 claimed 收成 attempting。返回 false 表示这行已经不属于本次占坑。
-    pub async fn mark_notification_attempting(&self, id: i64, owner: i64) -> Result<bool> {
-        let changed = sqlx::query(
-            r#"
-            UPDATE life_notifications
-            SET outcome = 'attempting', claimed_at = now()
-            WHERE id = $1 AND owner_boot = $2 AND outcome = 'claimed'
-            "#,
+    /// 将同一日所有候选的「检查额度 → 占用一个槽」串行化。事务在调用出口前结束。
+    /// 已确认的发送只计 shares_sent；回执尚未确定以及部分送达的尝试保守占用当天的槽。
+    pub(crate) async fn begin_notification(
+        &self,
+        id: i64,
+        owner: i64,
+        day: NaiveDate,
+        default_cap: i32,
+    ) -> Result<DeliveryPermit> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("INSERT INTO life_budget_day(day) VALUES ($1) ON CONFLICT DO NOTHING")
+            .bind(day)
+            .execute(&mut *tx)
+            .await?;
+        let (sent, cap): (i32, Option<i32>) = sqlx::query_as(
+            "SELECT shares_sent,cap_shares FROM life_budget_day WHERE day=$1 FOR UPDATE",
+        )
+        .bind(day)
+        .fetch_one(&mut *tx)
+        .await?;
+        let left = cap.unwrap_or(default_cap).saturating_sub(sent).max(0);
+        let held: Vec<i64> = sqlx::query_scalar(
+            "SELECT n.id FROM life_notifications n
+             JOIN life_share_candidates c ON c.id=n.candidate_id
+             WHERE n.attempt_day=$1 AND
+              (n.outcome IN ('attempting','partial','unconfirmed')
+               OR (n.outcome='delivered' AND c.status<>'sent'))
+             LIMIT $2",
+        )
+        .bind(day)
+        .bind(i64::from(left))
+        .fetch_all(&mut *tx)
+        .await?;
+        if held.len() >= left as usize {
+            // 尚未碰出口，明确可重试。若另一条实际被拒绝，下一拍仍可使用释放的配额。
+            sqlx::query(
+                "UPDATE life_notifications SET outcome='failed',detail='share_quota_reserved'
+                WHERE id=$1 AND owner_boot=$2 AND outcome='claimed'",
+            )
+            .bind(id)
+            .bind(owner)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            return Ok(DeliveryPermit::Deferred);
+        }
+        let started = sqlx::query(
+            "UPDATE life_notifications AS n
+             SET outcome='attempting',claimed_at=now(),attempt_day=$3
+             FROM life_share_candidates AS c
+             WHERE n.id=$1 AND n.owner_boot=$2 AND n.outcome='claimed'
+               AND c.id=n.candidate_id AND c.status IN ('pending','deferred')
+               AND (c.defer_until IS NULL OR c.defer_until<=now())",
         )
         .bind(id)
         .bind(owner)
-        .execute(&self.pool)
+        .bind(day)
+        .execute(&mut *tx)
         .await?
         .rows_affected();
-        Ok(changed == 1)
+        tx.commit().await?;
+        Ok(if started == 1 {
+            DeliveryPermit::Start
+        } else {
+            DeliveryPermit::InFlight
+        })
     }
 
     /// 只允许本次 attempting 的主人写下最终结果。delivered 才写 confirmed_at。
@@ -875,6 +1083,14 @@ impl LifeStore {
         .await?
         .is_some();
         if advanced {
+            let original_day: Option<NaiveDate> = sqlx::query_scalar(
+                "SELECT attempt_day FROM life_notifications WHERE candidate_id=$1",
+            )
+            .bind(candidate_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .flatten();
+            let day = original_day.unwrap_or(day);
             sqlx::query(
                 r#"
                 INSERT INTO life_budget_day (day, shares_sent)
@@ -974,6 +1190,69 @@ impl LifeStore {
         })
     }
 
+    /// 在同一个短事务内预留唤醒和本轮最多两次 HTTP 请求，防止多个实例各自花掉
+    /// 最后一次配额。模型调用不持锁。进程中途退出时保守保留本轮预留，次日自然清零。
+    pub(crate) async fn reserve_planner(
+        &self,
+        day: NaiveDate,
+        caps: &crate::config::LifeCaps,
+    ) -> Result<Option<PlannerReservation>> {
+        let mut tx = self.pool.begin().await?;
+        let row = sqlx::query_as::<_, BudgetRecord>(
+            "SELECT day, wakes, model_calls, tokens_spent, shares_sent,
+                    cap_wakes, cap_model_calls, cap_tokens, cap_shares
+             FROM life_budget_day WHERE day = $1 FOR UPDATE",
+        )
+        .bind(day)
+        .fetch_one(&mut *tx)
+        .await?;
+        let tokens = row.cap_tokens.unwrap_or(caps.tokens);
+        let available = row
+            .cap_model_calls
+            .unwrap_or(caps.model_calls)
+            .saturating_sub(row.model_calls);
+        if available <= 0
+            || row.wakes >= row.cap_wakes.unwrap_or(caps.wakes)
+            || (tokens > 0 && row.tokens_spent >= tokens)
+        {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+        let reserved = available.min(2);
+        sqlx::query(
+            "UPDATE life_budget_day SET wakes = wakes + 1, model_calls = model_calls + $2 WHERE day = $1"
+        )
+        .bind(day)
+        .bind(reserved)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(Some(PlannerReservation {
+            day,
+            attempts: reserved as u32,
+        }))
+    }
+
+    /// 退还未发出的尝试。按请求次数而非按唤醒次数记账，含重试与路由切换。
+    pub(crate) async fn settle_planner(
+        &self,
+        reservation: PlannerReservation,
+        used: u32,
+        tokens: i64,
+    ) -> Result<()> {
+        let unused = reservation.attempts.saturating_sub(used) as i32;
+        sqlx::query(
+            "UPDATE life_budget_day SET model_calls = model_calls - $2,
+                    tokens_spent = tokens_spent + $3 WHERE day = $1",
+        )
+        .bind(reservation.day)
+        .bind(unused)
+        .bind(tokens.max(0))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     /// 唤醒计数 +1（确定性预算状态机；UPSERT 一条语句完成，不靠读改写竞争）。
     pub async fn bump_wakes(&self, day: NaiveDate) -> Result<()> {
         sqlx::query(
@@ -1041,18 +1320,38 @@ impl LifeStore {
         Ok(n.unwrap_or(0))
     }
 
-    /// 失败 +1（返回新值）。
-    pub async fn bump_failures(&self) -> Result<i32> {
-        let n: i32 = sqlx::query_scalar(
-            r#"
-            INSERT INTO life_wake_state (key, consecutive_failures)
-            VALUES ('global', 1)
-            ON CONFLICT (key) DO UPDATE
-            SET consecutive_failures = life_wake_state.consecutive_failures + 1,
-                updated_at = now()
-            RETURNING consecutive_failures
-            "#,
+    /// 只在失败发生的本地日内退避；不得因为昨日失败而永久跳过所有未来唤醒。
+    pub async fn failures_on(&self, day: NaiveDate) -> Result<i32> {
+        let (start, end) = bounds(day)?;
+        let n: Option<i32> = sqlx::query_scalar(
+            "SELECT consecutive_failures FROM life_wake_state
+             WHERE key = 'global' AND updated_at >= $1 AND updated_at < $2",
         )
+        .bind(start)
+        .bind(end)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(n.unwrap_or(0))
+    }
+
+    pub async fn bump_failures(&self) -> Result<i32> {
+        self.bump_failures_at(Utc::now()).await
+    }
+
+    pub(crate) async fn bump_failures_at(&self, time: DateTime<Utc>) -> Result<i32> {
+        let (start, end) = bounds(crate::scheduler::local_day(time))?;
+        let n = sqlx::query_scalar(
+            "INSERT INTO life_wake_state (key, consecutive_failures, updated_at)
+             VALUES ('global', 1, $1)
+             ON CONFLICT (key) DO UPDATE
+             SET consecutive_failures = CASE WHEN life_wake_state.updated_at >= $2
+                  AND life_wake_state.updated_at < $3 THEN life_wake_state.consecutive_failures + 1
+                  ELSE 1 END, updated_at = EXCLUDED.updated_at
+             RETURNING consecutive_failures",
+        )
+        .bind(time)
+        .bind(start)
+        .bind(end)
         .fetch_one(&self.pool)
         .await?;
         Ok(n)
@@ -1074,56 +1373,49 @@ impl LifeStore {
 
     // ── CLI 支撑：clear ──
 
-    /// 按用户命令清空（可查可删，用户主权）。返回各表删除行数
-    /// （DELETE ... RETURNING id 取普通列，应用侧计数，不用 COUNT 表达式列）。
-    ///
-    /// 失败不静默：任一表 DELETE 出错即整程返回 Err（此前 unwrap_or_default
-    /// 把"删除失败"伪装成"本来就 0 行"，违反项目纪律，接线审计发现后修正）。
-    pub async fn clear(
-        &self,
-        what: &str,
-    ) -> std::result::Result<std::collections::HashMap<String, usize>, StoreError> {
-        use std::collections::HashMap;
-        let mut out = HashMap::new();
-        async fn purge(
-            pool: &PgPool,
-            table: &'static str,
-            out: &mut HashMap<String, usize>,
-        ) -> std::result::Result<(), StoreError> {
-            // 表名来自固定常量集合，无注入面。RETURNING id 是普通列。
-            let ids: Vec<i64> = sqlx::query_scalar(&format!("DELETE FROM {table} RETURNING id"))
-                .fetch_all(pool)
-                .await?;
-            out.insert(table.to_string(), ids.len());
-            Ok(())
-        }
-        // 顺序：子引用表先删（FK 方向 notifications → candidates → activities）。
-        match what {
-            "activities" => {
-                purge(&self.pool, "life_share_candidates", &mut out).await?;
-                purge(&self.pool, "life_activities", &mut out).await?;
-            }
+    /// 只清指定的记录，并在同一事务内断开保留数据的外键。
+    /// 不清除日配额、用户作息或明确预约的提醒。
+    pub async fn clear(&self, what: &str) -> Result<std::collections::HashMap<String, usize>> {
+        let mut out = std::collections::HashMap::new();
+        let mut tx = self.pool.begin().await?;
+        let tables: &[&str] = match what {
+            "activities" => &[
+                "life_notifications",
+                "life_share_candidates",
+                "life_activities",
+            ],
             "threads" => {
-                purge(&self.pool, "life_threads", &mut out).await?;
+                sqlx::query(
+                    "UPDATE life_activities SET thread_id=NULL WHERE thread_id IS NOT NULL",
+                )
+                .execute(&mut *tx)
+                .await?;
+                &["life_threads"]
             }
-            "candidates" => {
-                purge(&self.pool, "life_notifications", &mut out).await?;
-                purge(&self.pool, "life_share_candidates", &mut out).await?;
-            }
+            "candidates" => &["life_notifications", "life_share_candidates"],
             "interests" => {
-                purge(&self.pool, "life_interests", &mut out).await?;
+                sqlx::query("UPDATE life_threads SET topic_id=NULL WHERE topic_id IS NOT NULL")
+                    .execute(&mut *tx)
+                    .await?;
+                &["life_interests"]
             }
-            "all" => {
-                purge(&self.pool, "life_notifications", &mut out).await?;
-                purge(&self.pool, "life_share_candidates", &mut out).await?;
-                purge(&self.pool, "life_activities", &mut out).await?;
-                purge(&self.pool, "life_threads", &mut out).await?;
-                purge(&self.pool, "life_interests", &mut out).await?;
-            }
-            other => {
-                tracing::warn!("life clear 未知目标: {other}，未删除任何数据");
-            }
+            "all" => &[
+                "life_notifications",
+                "life_share_candidates",
+                "life_activities",
+                "life_threads",
+                "life_interests",
+            ],
+            _ => return Ok(out),
+        };
+        for table in tables {
+            // 表名只来自上方常量列表；不读取可能是 UUID 的主键。
+            let deleted = sqlx::query(&format!("DELETE FROM {table}"))
+                .execute(&mut *tx)
+                .await?;
+            out.insert((*table).to_owned(), deleted.rows_affected() as usize);
         }
+        tx.commit().await?;
         Ok(out)
     }
 }

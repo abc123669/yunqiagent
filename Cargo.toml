@@ -1,16 +1,4 @@
-# ═══════════════════════════════════════════════════════════════
-#  yunqiagent —— workspace 根清单
-#  阶段一成员：yq-db / yq-memory / yq-cli
-#  后续阶段（预留）：
-#    yq-core      Agent 循环、5 工具、子代理、自我审查
-#    yq-tui       ratatui 全屏界面
-#    yq-heartbeat 非阻塞心跳调度
-#    yq-onebot    OneBot11 协议层
-#    yq-qq        QQ 业务层（路由、权限、格式）
-#    yq-plugin    wasmtime + 外部进程宿主
-#    yq-mcp       MCP client（仅客户端）
-#    yq-llm       模型路由、流式、KV-cache 友好组装
-# ═══════════════════════════════════════════════════════════════
+# yunqiagent 工作区。各 crate 的用途与依赖边界见其清单。
 
 [workspace]
 resolver = "3"
@@ -39,7 +27,7 @@ members = [
 [workspace.package]
 version      = "0.1.0"
 edition      = "2024"
-rust-version = "1.85"
+rust-version = "1.89"
 license      = "MIT OR Apache-2.0"
 authors      = ["YunqiAgent contributors"]
 

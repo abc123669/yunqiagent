@@ -1,6 +1,6 @@
 //! OpenCode serve HTTP 适配器。
 //!
-//! 官方接口（https://opencode.ai/docs/server/，调研 §1 已核实）：
+//! 官方接口（<https://opencode.ai/docs/server/>，调研 §1 已核实）：
 //!   · `POST /session {directory}`           建会话
 //!   · `POST /session/:id/prompt_async`      204 立返（正合提交即返回不变量）
 //!   · `GET  /event`                          SSE 事件流
@@ -288,11 +288,10 @@ impl OpenCodeAdapter {
                             // 只关本地流；远端 session 无 kill 语义（诚实标注）。
                             // 不把状态改成 Cancelled：本地断流不能证明远端已停。
                             let mut guard = runs.lock().await;
-                            if let Some(record) = guard.get_mut(&execution_id) {
-                                if record.cancel_requested {
+                            if let Some(record) = guard.get_mut(&execution_id)
+                                && record.cancel_requested {
                                     record.state = ExecutionState::Cancelled;
                                 }
-                            }
                             break 'pump;
                         }
                         chunk = stream.next() => {

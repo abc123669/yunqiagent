@@ -52,25 +52,21 @@ struct ApiResponse {
     message: Option<String>,
     #[serde(default)]
     id: Option<String>,
-    /// 服务端时间戳（保留字段：反序列化兼容，暂未使用）
-    #[serde(default)]
-    #[allow(dead_code)]
-    timestamp: Option<serde_json::Value>,
 }
 
 impl ApiResponse {
     /// 检查业务错误。
     fn check(self) -> Result<Self, ApiError> {
-        if let Some(code) = self.code {
-            if code != 0 {
-                return Err(ApiError::Api {
-                    code: Some(code),
-                    message: self
-                        .message
-                        .clone()
-                        .unwrap_or_else(|| "(无错误信息)".to_string()),
-                });
-            }
+        if let Some(code) = self.code
+            && code != 0
+        {
+            return Err(ApiError::Api {
+                code: Some(code),
+                message: self
+                    .message
+                    .clone()
+                    .unwrap_or_else(|| "(无错误信息)".to_string()),
+            });
         }
         Ok(self)
     }
@@ -269,13 +265,13 @@ impl OfficialApi {
             .json::<GatewayResp>()
             .await?;
 
-        if let Some(code) = resp.code {
-            if code != 0 {
-                return Err(ApiError::Api {
-                    code: Some(code),
-                    message: resp.message.unwrap_or_default(),
-                });
-            }
+        if let Some(code) = resp.code
+            && code != 0
+        {
+            return Err(ApiError::Api {
+                code: Some(code),
+                message: resp.message.unwrap_or_default(),
+            });
         }
 
         if resp.url.trim().is_empty() {
@@ -319,7 +315,6 @@ mod tests {
             code: Some(11244),
             message: Some("频控限制".to_string()),
             id: None,
-            timestamp: None,
         };
         assert!(r.check().is_err());
     }
@@ -330,7 +325,6 @@ mod tests {
             code: Some(0),
             message: None,
             id: Some("m1".to_string()),
-            timestamp: None,
         };
         assert!(ok0.check().is_ok());
 
@@ -338,7 +332,6 @@ mod tests {
             code: None,
             message: None,
             id: None,
-            timestamp: None,
         };
         assert!(none.check().is_ok());
     }

@@ -436,7 +436,6 @@ async fn execute(pool: &PgPool, action: StateAction) -> Result<Value> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn write_fact(
     pool: &PgPool,
     subject: &str,

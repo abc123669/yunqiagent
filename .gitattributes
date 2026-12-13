@@ -1,0 +1,4 @@
+# SQLx migration checksums must be identical on Windows, Linux and macOS.
+crates/yq-db/migrations/*.sql -text
+# Existing CRLF sources are valid Git patches; flag whitespace before the CR instead.
+* whitespace=cr-at-eol

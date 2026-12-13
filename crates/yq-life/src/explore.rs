@@ -1,6 +1,6 @@
 //! 只读探索内核：白名单抓取 + 注入中和。
 //!
-//! 安全边界（任务书硬约束）：
+//! 安全边界：
 //!   · **GET only**——本模块绝不向外部发 POST/PUT/DELETE（HTTP 方法硬编码 GET，
 //!     reqwest 请求构造器不暴露 body）；
 //!   · 域名白名单（config 可扩；后缀匹配，含子域）；scheme 只允许 http/https；
@@ -13,8 +13,6 @@
 //!
 //! 无网可测：白名单判定、注入中和、正文裁剪全是纯函数；
 //! `fetch` 走真实 reqwest，只进 `run_once`/集成路径（真库/真网测试标 ignore）。
-
-#![allow(clippy::string_from_utf8_as_bytes)]
 
 use std::time::Duration;
 

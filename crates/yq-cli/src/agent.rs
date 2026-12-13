@@ -195,13 +195,11 @@ impl RoundProgress {
     pub fn render(&self, verbose: bool) -> Option<String> {
         let mut lines: Vec<String> = Vec::new();
 
-        if verbose {
-            if let Some(r) = &self.reasoning {
-                let redacted = yq_redact::redact_secrets(r.trim());
-                let preview = truncate_chars(redacted.trim(), 200);
-                if !preview.is_empty() {
-                    lines.push(format!("💭 {}", preview));
-                }
+        if verbose && let Some(r) = &self.reasoning {
+            let redacted = yq_redact::redact_secrets(r.trim());
+            let preview = truncate_chars(redacted.trim(), 200);
+            if !preview.is_empty() {
+                lines.push(format!("💭 {}", preview));
             }
         }
 
@@ -473,7 +471,10 @@ impl Agent {
     /// （越界在碰磁盘前拒绝，快照同样拒绝）。`None` = 操作员全权，与从前一致。
     /// REPL / TUI / 桌面 / 授权私聊在 `[hub].interactive_workspace` 非空时传
     /// `Some`，留空时传 `None`。
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "所有可选能力均在构造会话时显式注入"
+    )]
     pub fn new(
         llm_config: LlmConfig,
         prefix: Arc<StaticPrefix>,
@@ -709,20 +710,20 @@ impl Agent {
         // 即使路径判定合法，也不该盲目备份大目录 ——
         // 2026-10-05 事故中，一个误判的 `/` 就产生了 1.28GB 备份并撑爆磁盘。
         // 因此超过阈值的目标直接跳过（宁可不回滚，不可撑爆盘）。
-        if let Some(mb) = dir_size_mb(&target_path).await {
-            if mb > MAX_BACKUP_TARGET_MB {
-                tracing::warn!(
-                    "跳过备份：{} 约 {}MB，超过单目标上限 {}MB（避免撑爆磁盘）",
-                    target_path.display(),
-                    mb,
-                    MAX_BACKUP_TARGET_MB
-                );
-                return Err(format!(
-                    "目标 {} 超过 {} MiB 回滚备份上限，危险操作未执行",
-                    target_path.display(),
-                    MAX_BACKUP_TARGET_MB
-                ));
-            }
+        if let Some(mb) = dir_size_mb(&target_path).await
+            && mb > MAX_BACKUP_TARGET_MB
+        {
+            tracing::warn!(
+                "跳过备份：{} 约 {}MB，超过单目标上限 {}MB（避免撑爆磁盘）",
+                target_path.display(),
+                mb,
+                MAX_BACKUP_TARGET_MB
+            );
+            return Err(format!(
+                "目标 {} 超过 {} MiB 回滚备份上限，危险操作未执行",
+                target_path.display(),
+                MAX_BACKUP_TARGET_MB
+            ));
         }
 
         let op = yq_core::ops::DangerOp {
@@ -913,6 +914,10 @@ impl Agent {
 
     /// 携带额外动态区尾部上下文（舞台调度 / 风格样本 / 顺嘴提起线索）的响应入口，
     /// 固定区前缀 `self.prefix` 保持逐字节不变。
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "调用方按会话传入上下文、停止和进度回调"
+    )]
     pub async fn respond_with_context<F, H>(
         &self,
         history: &[Message],
@@ -1289,10 +1294,10 @@ impl Agent {
             };
 
             // 记录用量（供 /usage 查询）
-            if let Some(usage) = &response.usage {
-                if let Ok(mut u) = self.usage.lock() {
-                    u.record(usage.prompt_tokens, usage.completion_tokens);
-                }
+            if let Some(usage) = &response.usage
+                && let Ok(mut u) = self.usage.lock()
+            {
+                u.record(usage.prompt_tokens, usage.completion_tokens);
             }
 
             let output_actual = response
@@ -1605,10 +1610,10 @@ impl Agent {
                     }
 
                     // 备份登记内存日志（供 /stop 回滚）
-                    if let Some(record) = &out.snapshot {
-                        if let Ok(mut j) = self.journal.lock() {
-                            j.push(record.clone());
-                        }
+                    if let Some(record) = &out.snapshot
+                        && let Ok(mut j) = self.journal.lock()
+                    {
+                        j.push(record.clone());
                     }
 
                     // 重复调用统计（与旧版口径一致：连续相同调用计数）
@@ -1689,21 +1694,21 @@ impl Agent {
                 // 崩溃安全性：`save` 内部 write_all + sync_data 在同一把锁内完成，
                 // 因此要么整条落盘、要么完全不落盘。恢复时读取最后一条完整记录，
                 // 已完成的外部副作用不会被自动重放（`pending_tool` 需人工对账）。
-                if let Ok(mut guard) = self.checkpoint.lock() {
-                    if let Some(store) = guard.as_mut() {
-                        let mut rec =
-                            crate::checkpoint::record(store.task_id(), "executing", Vec::new());
-                        // R22a：只保留最近 MAX_CHECKPOINT_TOOLS_RETAINED 条，
-                        // 单条记录有界 → 每轮克隆有界（否则整段循环 O(n²)）。
-                        let (retained, total_tools) = truncate_checkpoint_tools(&checkpoint_tools);
-                        rec.completed_tools = retained;
-                        rec.output_tokens_used = output_tokens_used;
-                        if let Ok(cfg) = self.llm.snapshot() {
-                            rec.provider = format!("{}:{}", cfg.base_url, cfg.model);
-                        }
-                        rec.note = Some(checkpoint_note(tool_invocations, total_tools));
-                        let _ = store.save(&rec);
+                if let Ok(mut guard) = self.checkpoint.lock()
+                    && let Some(store) = guard.as_mut()
+                {
+                    let mut rec =
+                        crate::checkpoint::record(store.task_id(), "executing", Vec::new());
+                    // R22a：只保留最近 MAX_CHECKPOINT_TOOLS_RETAINED 条，
+                    // 单条记录有界 → 每轮克隆有界（否则整段循环 O(n²)）。
+                    let (retained, total_tools) = truncate_checkpoint_tools(&checkpoint_tools);
+                    rec.completed_tools = retained;
+                    rec.output_tokens_used = output_tokens_used;
+                    if let Ok(cfg) = self.llm.snapshot() {
+                        rec.provider = format!("{}:{}", cfg.base_url, cfg.model);
                     }
+                    rec.note = Some(checkpoint_note(tool_invocations, total_tools));
+                    let _ = store.save(&rec);
                 }
 
                 // 中断后不再启动下一组
@@ -1812,13 +1817,11 @@ impl Agent {
         // 采集——宁可少记一行，不可阻塞消息路径。
         if let Some(turn) =
             turn_usage.to_companion_turn_with_provider(&self.llm.model(), self.llm.provider_id())
+            && let Ok(guard) = self.usage_recorder.lock()
+            && let Some(recorder) = guard.as_ref()
         {
-            if let Ok(guard) = self.usage_recorder.lock() {
-                if let Some(recorder) = guard.as_ref() {
-                    // recorder 实现内部 spawn 落库，这里只提交即返回
-                    recorder(turn);
-                }
-            }
+            // recorder 实现内部 spawn 落库，这里只提交即返回
+            recorder(turn);
         }
 
         // 流式重放给调用方（保证 UI 呈现一致：真实流式与非流式共用同一回调路径）
@@ -1839,7 +1842,10 @@ impl Agent {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "原地更新工作历史、使用量与裁剪状态，避免克隆整段对话"
+    )]
     async fn try_emergency_compact(
         &self,
         working_history: &mut Vec<Message>,
@@ -2504,7 +2510,7 @@ fn dir_size_mb_bounded(
             // 时间预算也要在**条目循环内**周期性检查：
             // 单个含百万文件的扁平目录，若只在目录边界判断，
             // 会把 5 秒预算整个跑穿（正是「预检自己拖死」要避免的场景）。
-            if entries_seen % 512 == 0 && start.elapsed() >= budget {
+            if entries_seen.is_multiple_of(512) && start.elapsed() >= budget {
                 return Some(u64::MAX);
             }
             let Ok(et) = entry.file_type() else {
@@ -4088,26 +4094,20 @@ mod tests {
         assert!(third.contains("根据本次实际输出"), "应提示检查本次结果");
     }
 
-    // 这是**故意的常量范围守卫**：断言对象是编译期常量，
-    // 目的是常量被改坏时立刻失败。
-    // clippy::assertions_on_constants 针对的是恒真/恒假的废断言，
-    // 不适用于守卫，故显式放行。
-    #[allow(clippy::assertions_on_constants)]
     #[test]
     fn repeat_threshold_is_sane() {
-        assert!(MAX_CONSECUTIVE_REPEATS >= 3, "阈值太小会误杀合理重试");
-        assert!(MAX_CONSECUTIVE_REPEATS <= 10, "阈值太大就来不及止损");
+        const {
+            assert!(MAX_CONSECUTIVE_REPEATS >= 3, "阈值太小会误杀合理重试");
+            assert!(MAX_CONSECUTIVE_REPEATS <= 10, "阈值太大就来不及止损");
+        }
     }
 
-    // 这是**故意的常量范围守卫**：断言对象是编译期常量，
-    // 目的是常量被改坏时立刻失败。
-    // clippy::assertions_on_constants 针对的是恒真/恒假的废断言，
-    // 不适用于守卫，故显式放行。
-    #[allow(clippy::assertions_on_constants)]
     #[test]
     fn tool_result_char_limit_is_sane() {
-        assert!(MAX_TOOL_RESULT_CHARS >= 2000, "太小会丢有用信息");
-        assert!(MAX_TOOL_RESULT_CHARS <= 8000, "太大会让噪声淹没模型");
+        const {
+            assert!(MAX_TOOL_RESULT_CHARS >= 2000, "太小会丢有用信息");
+            assert!(MAX_TOOL_RESULT_CHARS <= 8000, "太大会让噪声淹没模型");
+        }
     }
 
     // ── 动态区封顶（回归测试，2026-10-06）──
@@ -4188,20 +4188,17 @@ mod tests {
         assert_eq!(h.len(), 10);
     }
 
-    // 这是**故意的常量范围守卫**：断言对象是编译期常量，
-    // 目的是常量被改坏时立刻失败。
-    // clippy::assertions_on_constants 针对的是恒真/恒假的废断言，
-    // 不适用于守卫，故显式放行。
-    #[allow(clippy::assertions_on_constants)]
     #[test]
     fn cap_bound_is_sane() {
-        // 上限要明显大于单轮工具数（否则一次多工具调用就触发裁剪），
-        // 又要明显小于 max_iterations 默认值（否则封顶形同虚设）。
-        assert!(
-            MAX_WORKING_HISTORY >= 20,
-            "太小：一次多工具轮就可能触发裁剪"
-        );
-        assert!(MAX_WORKING_HISTORY <= 60, "太大：80 轮迭代下封顶失去意义");
+        const {
+            // 上限要明显大于单轮工具数（否则一次多工具调用就触发裁剪），
+            // 又要明显小于 max_iterations 默认值（否则封顶形同虚设）。
+            assert!(
+                MAX_WORKING_HISTORY >= 20,
+                "太小：一次多工具轮就可能触发裁剪"
+            );
+            assert!(MAX_WORKING_HISTORY <= 60, "太大：80 轮迭代下封顶失去意义");
+        }
     }
 
     // ── R2：组结构感知的裁剪（原生 tool 协议回归）────────────────
@@ -5249,22 +5246,21 @@ mod tests {
         assert!(!stripped.contains("tool_call"));
     }
 
-    // 这是**故意的常量范围守卫**：断言对象是编译期常量，目的是常量被改坏时立刻失败。
-    // clippy::assertions_on_constants 针对的是恒真/恒假的废断言，不适用于守卫，故显式放行。
-    #[allow(clippy::assertions_on_constants)]
     #[test]
     fn no_progress_thresholds_are_conservative() {
-        // 相似度阈值必须高（0.9），宁可多跑一轮也别误杀
-        assert!(
-            NO_PROGRESS_SIMILARITY >= 0.85,
-            "阈值过低会误杀正常推进的任务"
-        );
-        // 必须连续多轮才判定（单轮异常要给机会）
-        assert!(
-            MAX_STAGNANT_ROUNDS >= 2,
-            "单轮全失败很常见，不能立即判定停滞"
-        );
-        assert!(MAX_STAGNANT_ROUNDS <= 3, "容忍太多轮就失去止损意义");
+        const {
+            // 相似度阈值必须高（0.9），宁可多跑一轮也别误杀
+            assert!(
+                NO_PROGRESS_SIMILARITY >= 0.85,
+                "阈值过低会误杀正常推进的任务"
+            );
+            // 必须连续多轮才判定（单轮异常要给机会）
+            assert!(
+                MAX_STAGNANT_ROUNDS >= 2,
+                "单轮全失败很常见，不能立即判定停滞"
+            );
+            assert!(MAX_STAGNANT_ROUNDS <= 3, "容忍太多轮就失去止损意义");
+        }
     }
 
     // ── 工具协议配置 ──

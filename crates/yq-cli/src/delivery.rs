@@ -31,8 +31,6 @@
 //! 投递次数超过上限 → 转 `abandoned`（保留片刻供排查，之后清理）。
 //! 台账本身**尽力而为**：任何台账故障都不得阻塞或延迟真正的发送。
 
-#![allow(clippy::unnecessary_cast)]
-
 use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
@@ -56,7 +54,7 @@ pub enum DeliveryState {
 
 impl DeliveryState {
     /// 数据库中的字符串表示。
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn as_str(self) -> &'static str {
         match self {
             DeliveryState::Pending => "pending",
@@ -182,12 +180,6 @@ impl DeliveryLedger {
             pool,
             owner_boot: process_owner_boot(),
         }
-    }
-
-    /// 当前归属标识。
-    #[allow(dead_code)]
-    pub fn owner_boot(&self) -> i64 {
-        self.owner_boot
     }
 
     /// 登记一条「待发送」的回复。返回行 ID。
@@ -398,14 +390,11 @@ mod tests {
         assert!(out.contains("正文内容"), "原文必须保留");
     }
 
-    // 这是**故意的常量范围守卫**：断言对象是编译期常量，
-    // 目的是常量被改坏时立刻失败。
-    // clippy::assertions_on_constants 针对的是恒真/恒假的废断言，
-    // 不适用于守卫，故显式放行。
-    #[allow(clippy::assertions_on_constants)]
     #[test]
     fn max_attempts_is_positive() {
-        assert!(MAX_DELIVERY_ATTEMPTS > 0);
+        const {
+            assert!(MAX_DELIVERY_ATTEMPTS > 0);
+        }
     }
 
     // ---------- R22b：owner_boot 秒级碰撞回归 ----------
@@ -430,7 +419,7 @@ mod tests {
     fn boot_id_keeps_readable_seconds_and_outranks_legacy_rows() {
         let boot = compute_owner_boot();
         assert!(boot > 0, "boot id 必须为正（BIGINT 列）");
-        let secs = (boot >> 24) as i64;
+        let secs = boot >> 24;
         let now = chrono::Utc::now().timestamp();
         assert!(
             (secs - now).abs() <= 2,

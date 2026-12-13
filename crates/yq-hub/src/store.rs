@@ -377,8 +377,11 @@ pub trait HubStore: Send + Sync {
     /// Routing fills the real executor after a claim that stored `auto`.
     async fn set_execution_executor(&self, id: Uuid, executor: &str) -> Result<(), StoreError>;
     /// 参数是行级 UPDATE 的自然展开（COALESCE 语义要求区分 NULL/不更新）；
-    /// 再包一层结构体反而更啰嗦，显式豁免 clippy 参数计数。
-    #[allow(clippy::too_many_arguments)]
+    /// 调用方据此保留仍然有效的字段。
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "分别传递可空更新字段，区分未更新和显式值"
+    )]
     async fn update_execution(
         &self,
         id: Uuid,
@@ -738,11 +741,10 @@ impl HubStore for PgStore {
             .await?
             .iter()
             .map(String::as_str),
-        ) {
-            if free == 0 {
-                // 满载：不领取、不写终态，任务原地等待。事务回滚释放 advisory 锁。
-                return Ok(None);
-            }
+        ) && free == 0
+        {
+            // 满载：不领取、不写终态，任务原地等待。事务回滚释放 advisory 锁。
+            return Ok(None);
         }
         let claimed = claim_unstarted_in_tx(&mut tx, task_id, execution_id).await?;
         tx.commit().await?;
@@ -1256,10 +1258,10 @@ impl InMemoryStore {
 impl HubStore for InMemoryStore {
     async fn insert_task(&self, task: &NewTask) -> Result<SubmitResult, StoreError> {
         let mut state = self.state.lock().expect("store lock");
-        if let Some(key) = task.idempotency_key.as_ref() {
-            if let Some(existing) = state.by_key.get(key) {
-                return Ok(SubmitResult::Existing(*existing));
-            }
+        if let Some(key) = task.idempotency_key.as_ref()
+            && let Some(existing) = state.by_key.get(key)
+        {
+            return Ok(SubmitResult::Existing(*existing));
         }
         let now = Utc::now();
         let row = TaskRow {
@@ -1492,10 +1494,10 @@ impl HubStore for InMemoryStore {
                 .iter()
                 .any(|state| row.state == *state)
         });
-        if let Some(free) = limits.free(active.map(|row| row.executor.as_str())) {
-            if free == 0 {
-                return Ok(None);
-            }
+        if let Some(free) = limits.free(active.map(|row| row.executor.as_str()))
+            && free == 0
+        {
+            return Ok(None);
         }
         let Some(task) = state.tasks.get(&task_id) else {
             return Ok(None);

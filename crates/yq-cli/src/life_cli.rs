@@ -1,4 +1,4 @@
-//! yunqiagent `life` —— Life Loop（心迹）在 CLI 侧的接线层（任务书 P3 §5）。
+//! yunqiagent `life` —— Life Loop（心迹）在 CLI 侧的接线层。
 //!
 //! ## 为什么单独成模块
 //! 接线包含四件事：`[life]` 配置段、`life` 子命令族、serve 启动接线、
@@ -16,10 +16,6 @@
 //!     既有事实是"CLI 是一次性进程，spawn 的执行协程随进程退出而终止"，
 //!     接上只会静默丢任务。委派只在 serve 内接线。
 
-#![allow(clippy::needless_range_loop)]
-#![allow(clippy::print_literal)]
-#![allow(clippy::field_reassign_with_default)]
-
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -29,78 +25,69 @@ use crate::config::AppConfig;
 
 // ───────────────────────────── 配置段：文本级改写 ─────────────────────────────
 
-/// 配置文件里心迹段的表头。
-pub const LIFE_SECTION: &str = "life";
-
-/// `life enable|disable` 的纯函数核心：只动 `[life].enabled` 一个键，
-/// **其余字节原样保留**。
-///
-/// 为什么不用 `toml::to_string_pretty` 重写整份配置：
-///   1. `LifeConfig` 的字段声明顺序是"标量 → 子表(caps/quiet_hours) → 标量"，
-///      toml 0.8 序列化会 `ValueAfterTable` 失败；顺序归 yq-life 所有，
-///      本 crate 无权改（写入边界）。
-///   2. 用户手写的注释、密钥排版、段顺序都不该被一次开关操作重排。
-///
-/// 规则：
-///   · 找到 `[life]` 段 → 段内替换 `enabled = ...`；段内没有该键则插到段首之后；
-///   · 没有 `[life]` 段 → 文件末尾追加最小段（其余字段走 serde 默认）；
-///   · 注释行（`#` 开头）不参与匹配；多个同名段只改第一个（病态配置防御）；
-///   · 行尾 `\r\n` 逐行保持（Windows 上手改的配置不会被整片转成 LF）。
-pub fn set_life_enabled_text(text: &str, on: bool) -> String {
-    let header = format!("[{LIFE_SECTION}]");
-    // split 而非 lines：保留每行原有 \r，除目标行外逐字节不动
-    let mut lines: Vec<String> = text.split('\n').map(str::to_string).collect();
-
-    let Some(start) = lines.iter().position(|l| l.trim() == header) else {
-        // 无该段：追加最小段（末尾换行按原文件风格补齐）
-        let mut out = text.to_string();
-        if !out.is_empty() && !out.ends_with('\n') {
-            out.push('\n');
+/// 根据 TOML 语法树的字节范围修改开关。注释、引号和多行字符串不能被误认成表头。
+/// 解析错误只说明类型，不回显可能包含密钥的原始配置行。
+fn set_life_enabled_text(text: &str, on: bool) -> Result<String> {
+    let doc = toml_edit::ImDocument::parse(text)
+        .map_err(|_| anyhow::anyhow!("配置文件不是合法的 TOML，未写入"))?;
+    let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut out = text.to_string();
+    match doc.get("life") {
+        Some(item) if item.get("enabled").is_some() => {
+            let enabled = &item["enabled"];
+            anyhow::ensure!(enabled.is_bool(), "life.enabled 必须是布尔值，未写入");
+            let span = enabled
+                .span()
+                .ok_or_else(|| anyhow::anyhow!("无法定位 life.enabled"))?;
+            out.replace_range(span, &on.to_string());
         }
-        if !out.ends_with("\n\n") && !out.is_empty() {
-            out.push('\n');
+        Some(item) if item.is_inline_table() => {
+            let table = item.as_inline_table().expect("checked above");
+            let comma = if table.is_empty() { "" } else { "," };
+            let at = item
+                .span()
+                .ok_or_else(|| anyhow::anyhow!("无法定位 life 内联表"))?
+                .start;
+            out.insert_str(at + 1, &format!(" enabled = {on}{comma}"));
         }
-        out.push_str(&format!("{header}\nenabled = {}\n", on));
-        return out;
-    };
-
-    // 段范围 [start+1, end)：遇到下一个表头（忽略注释与空行）即止
-    let mut end = lines.len();
-    for idx in (start + 1)..lines.len() {
-        let t = lines[idx].trim();
-        if t.is_empty() || t.starts_with('#') {
-            continue;
+        Some(item) if item.as_table().is_some_and(|table| table.is_dotted()) => {
+            out.insert_str(0, &format!("life.enabled = {on}{newline}"));
         }
-        if t.starts_with('[') && t.ends_with(']') {
-            end = idx;
-            break;
+        Some(item) if item.as_table().is_some_and(|table| !table.is_implicit()) => {
+            let start = item
+                .span()
+                .ok_or_else(|| anyhow::anyhow!("无法定位 life 表"))?
+                .start;
+            if let Some(pos) = text[start..].find('\n') {
+                out.insert_str(start + pos + 1, &format!("enabled = {on}{newline}"));
+            } else {
+                out.push_str(&format!("{newline}enabled = {on}"));
+            }
         }
+        None | Some(toml_edit::Item::Table(_)) => {
+            if !text.is_empty() && !text.ends_with('\n') {
+                out.push_str(newline);
+            }
+            if !text.is_empty() {
+                out.push_str(newline);
+            }
+            out.push_str(&format!("[life]{newline}enabled = {on}"));
+            if text.is_empty() || text.ends_with('\n') {
+                out.push_str(newline);
+            }
+        }
+        _ => anyhow::bail!("life 必须是 TOML 表，未写入"),
     }
-
-    // 行尾风格沿用段内既有行（找不到则跟随表头那一行）
-    let cr = |s: &str| {
-        if s.ends_with('\r') { "\r" } else { "" }
-    };
-    let tail = lines
-        .get(start + 1)
-        .or(lines.get(start))
-        .map(String::as_str)
-        .map(cr)
-        .unwrap_or("");
-    let value = format!("enabled = {}{tail}", on);
-
-    match ((start + 1)..end).find(|&idx| {
-        let t = lines[idx].trim();
-        !t.starts_with('#')
-            && t.trim_start()
-                .strip_prefix("enabled")
-                .is_some_and(|rest| rest.trim_start().starts_with('='))
-    }) {
-        Some(idx) => lines[idx] = value,
-        None => lines.insert(start + 1, value),
-    }
-
-    lines.join("\n")
+    let next = toml_edit::ImDocument::parse(out.as_str())
+        .map_err(|_| anyhow::anyhow!("开关改写后配置无效，未写入"))?;
+    anyhow::ensure!(
+        next.get("life")
+            .and_then(|life| life.get("enabled"))
+            .and_then(|value| value.as_bool())
+            == Some(on),
+        "开关值验证失败，未写入"
+    );
+    Ok(out)
 }
 
 /// 改写配置文件里的 `[life].enabled` 并落盘（`life enable|disable` 用）。
@@ -119,17 +106,30 @@ pub fn save_life_enabled(on: bool) -> Result<String> {
     }
     let text = std::fs::read_to_string(&path)
         .map_err(|e| anyhow::anyhow!("读取 {} 失败: {e}", path.display()))?;
-    let next = set_life_enabled_text(&text, on);
-
-    // 临时文件 + rename：绝不留半写状态（用户配置里有助记密钥）
-    let tmp = path.with_extension("toml.tmp");
-    std::fs::write(&tmp, &next).map_err(|e| anyhow::anyhow!("写入临时配置失败: {e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    let next = set_life_enabled_text(&text, on)?;
+    if next != text {
+        use std::io::Write;
+        // 配置可能含密钥。从创建时即限制权限，并避免复用旧的临时文件或符号链接。
+        let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp)?;
+        let result = (|| -> std::io::Result<()> {
+            file.write_all(next.as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&tmp, &path)
+        })();
+        if let Err(error) = result {
+            let _ = std::fs::remove_file(&tmp);
+            anyhow::bail!("写入心迹配置失败: {error}");
+        }
     }
-    std::fs::rename(&tmp, &path).map_err(|e| anyhow::anyhow!("替换配置文件失败: {e}"))?;
     Ok(path.display().to_string())
 }
 
@@ -141,11 +141,32 @@ pub enum LifeAction {
     /// 查看心迹状态：配置生效值 + 今日预算用量
     Status,
 
-    /// 开启心迹（改写 [life].enabled = true；重启 serve 后生效）
+    /// 开启心迹（改写 `[life].enabled` = true；重启 serve 后生效）
     Enable,
 
-    /// 关闭心迹（改写 [life].enabled = false；重启 serve 后生效）
+    /// 关闭心迹（改写 `[life].enabled` = false；重启 serve 后生效）
     Disable,
+
+    /// 暂停主动分享（例：2小时、半小时、RFC3339、off）。不影响明确预约的提醒。
+    Snooze { until: String },
+
+    /// 订阅已读公开页面的标题关键词；不是定时爬站任务。
+    Follow { topic: String },
+
+    /// 取消精确订阅。若不希望收到任何相关分享，用 mute。
+    Unfollow { topic: String },
+
+    /// 阻止含此关键词的主动分享，包括已排队的候选。
+    Mute { topic: String },
+
+    /// 解除关键词静音。
+    Unmute { topic: String },
+
+    /// 立即切换模式；不会替用户开启已经关闭的 LIFE 服务。
+    Mode {
+        #[arg(value_parser=["full","alerts_only","explore_only","paused"])]
+        mode: String,
+    },
 
     /// 今天的活动日志（"今天做了什么"）
     Log {
@@ -199,7 +220,7 @@ pub enum RemindAction {
         due: String,
         /// 提醒内容
         content: String,
-        /// 投递渠道：local（默认）/ qq / both
+        /// local（默认）/ qq / both。QQ 需启用 LIFE 且设置 YQ_REMINDER_ONEBOT_USER_ID 或 YQ_LIFE_OFFICIAL_C2C_OPENID
         #[arg(long, default_value = "local")]
         channel: String,
         /// 关联会话键（可选）
@@ -216,7 +237,15 @@ pub enum RemindAction {
     },
     /// 取消一条待触发提醒
     Cancel { id: uuid::Uuid },
-    /// 立即派发当前已到点的本地提醒
+    /// 人工核对不明回执。retry 会再次发送，仅在确定上一次未送达时使用
+    Resolve {
+        id: uuid::Uuid,
+        #[arg(long, value_parser = ["local", "qq"])]
+        channel: String,
+        #[arg(long, value_parser = ["delivered", "retry"])]
+        outcome: String,
+    },
+    /// 立即派发当前已到点的本地提醒，不触碰 QQ 回执
     Flush,
 }
 
@@ -228,6 +257,41 @@ pub async fn cmd_life(action: LifeAction) -> Result<()> {
         LifeAction::Status => cmd_life_status().await,
         LifeAction::Enable => cmd_life_toggle(true),
         LifeAction::Disable => cmd_life_toggle(false),
+        LifeAction::Snooze { until } => {
+            use yq_life::companion::SNOOZE_KEY;
+            let due = if until.eq_ignore_ascii_case("off") {
+                None
+            } else {
+                Some(
+                    yq_life::reminders::parse_future_due_time(&until, chrono::Utc::now())
+                        .map_err(anyhow::Error::msg)?,
+                )
+            };
+            preference_store()
+                .await?
+                .set_rhythm_user(SNOOZE_KEY, serde_json::json!(due))
+                .await?;
+            match due {
+                Some(at) => println!(
+                    "主动分享暂停至 {}，已预约提醒不变。",
+                    at.with_timezone(&chrono::Local).format("%F %T %:z")
+                ),
+                None => println!("已解除临时暂停。原有勿扰和静音设置不变。"),
+            }
+            Ok(())
+        }
+        LifeAction::Follow { topic } => set_topic(&topic, TopicChange::Follow).await,
+        LifeAction::Unfollow { topic } => set_topic(&topic, TopicChange::Unfollow).await,
+        LifeAction::Mute { topic } => set_topic(&topic, TopicChange::Mute).await,
+        LifeAction::Unmute { topic } => set_topic(&topic, TopicChange::Unmute).await,
+        LifeAction::Mode { mode } => {
+            preference_store()
+                .await?
+                .set_rhythm_user("mode", serde_json::json!(mode))
+                .await?;
+            println!("已设置心迹模式：{mode}。");
+            Ok(())
+        }
         LifeAction::Log { limit } => cmd_life_log(limit).await,
         LifeAction::Threads { limit } => cmd_life_threads(limit).await,
         LifeAction::Candidates { limit } => cmd_life_candidates(limit).await,
@@ -237,8 +301,50 @@ pub async fn cmd_life(action: LifeAction) -> Result<()> {
     }
 }
 
+async fn preference_store() -> Result<yq_life::LifeStore> {
+    let pool = crate::pool().await?;
+    yq_db::run_migrations(&pool).await?;
+    Ok(yq_life::LifeStore::new(pool))
+}
+
+enum TopicChange {
+    Follow,
+    Unfollow,
+    Mute,
+    Unmute,
+}
+
+async fn set_topic(topic: &str, change: TopicChange) -> Result<()> {
+    let word = topic.trim().to_lowercase();
+    anyhow::ensure!(
+        (1..=80).contains(&word.chars().count()) && !word.chars().any(char::is_control),
+        "关键词需要 1 到 80 个可见字符"
+    );
+    let store = preference_store().await?;
+    let label = match change {
+        TopicChange::Follow | TopicChange::Unfollow => {
+            let on = matches!(change, TopicChange::Follow);
+            store.set_follow(&word, on).await?;
+            if on {
+                "已订阅已读页面的标题关键词"
+            } else {
+                "已取消订阅"
+            }
+        }
+        TopicChange::Mute | TopicChange::Unmute => {
+            let on = matches!(change, TopicChange::Mute);
+            let key = format!("{}{word}", yq_life::companion::MUTE_PREFIX);
+            store.set_rhythm_user(&key, serde_json::json!(on)).await?;
+            if on { "已静音" } else { "已解除静音" }
+        }
+    };
+    println!("{label}：{word}");
+    Ok(())
+}
+
 async fn cmd_life_remind(action: RemindAction) -> Result<()> {
     let pool = crate::pool().await?;
+    yq_db::run_migrations(&pool).await?;
     match action {
         RemindAction::Add {
             due,
@@ -248,7 +354,7 @@ async fn cmd_life_remind(action: RemindAction) -> Result<()> {
         } => {
             let channel =
                 yq_life::reminders::normalize_channel(&channel).map_err(anyhow::Error::msg)?;
-            let due_at = yq_life::reminders::parse_due_time(&due, chrono::Utc::now())
+            let due_at = yq_life::reminders::parse_future_due_time(&due, chrono::Utc::now())
                 .map_err(anyhow::Error::msg)?;
             let trimmed = content.trim();
             anyhow::ensure!(
@@ -277,6 +383,32 @@ async fn cmd_life_remind(action: RemindAction) -> Result<()> {
                     "id": id,
                     "cancelled": cancelled,
                 }))?
+            );
+        }
+        RemindAction::Resolve {
+            id,
+            channel,
+            outcome,
+        } => {
+            use yq_life::reminders::{Destination, Resolution, resolve_delivery};
+            let dest = match channel.as_str() {
+                "local" => Destination::Local,
+                "qq" => Destination::Qq,
+                _ => anyhow::bail!("请选择 local 或 qq"),
+            };
+            let resolution = match outcome.as_str() {
+                "delivered" => Resolution::ConfirmDelivered,
+                "retry" => Resolution::Retry,
+                _ => anyhow::bail!("请选择 delivered 或 retry"),
+            };
+            let changed = resolve_delivery(&pool, id, dest, resolution).await?;
+            anyhow::ensure!(
+                changed,
+                "仅可处理结果不明或发送超过两分钟的指定渠道，未作改动"
+            );
+            println!(
+                "{}",
+                serde_json::json!({"id":id,"channel":channel,"outcome":outcome})
             );
         }
         RemindAction::Flush => {
@@ -334,7 +466,7 @@ async fn cmd_life_status() -> Result<()> {
         life.interval_minutes,
         life.jitter_ratio * 100.0
     );
-    println!("  运行模式    : {}", life.mode);
+    println!("  配置模式    : {}", life.mode);
     println!(
         "  日预算      : wakes={} 模型调用={} tokens={} 分享={}",
         life.caps.wakes, life.caps.model_calls, life.caps.tokens, life.caps.shares
@@ -374,6 +506,32 @@ async fn cmd_life_status() -> Result<()> {
         Ok(pool) => {
             let day = yq_life::scheduler::local_day(chrono::Utc::now());
             let looped = build_plain_loop(&cfg, &pool);
+            if let Ok(rows) = looped.store().all_rhythm().await {
+                let prefs = yq_life::companion::Preferences::from_rhythm(&rows);
+                println!(
+                    "  生效模式    : {}",
+                    yq_life::effective_mode(&rows, &life).as_str()
+                );
+                if let Some(end) = prefs.snoozed_until.filter(|t| *t > chrono::Utc::now()) {
+                    if end == chrono::DateTime::<chrono::Utc>::MAX_UTC {
+                        println!("  主动分享    : 暂停时间无效，请用 life snooze off 恢复");
+                    } else {
+                        println!(
+                            "  主动分享    : 暂停至 {}",
+                            end.with_timezone(&chrono::Local).format("%F %T %:z")
+                        );
+                    }
+                }
+                if !prefs.muted.is_empty() {
+                    println!("  静音关键词  : {}", prefs.muted.join("、"));
+                }
+            }
+            if let Ok(items) = looped.store().subscriptions().await
+                && !items.is_empty()
+            {
+                let topics: Vec<_> = items.iter().map(|i| i.topic.as_str()).collect();
+                println!("  订阅标题    : {}", topics.join("、"));
+            }
             match looped.store().budget_for_day(day).await {
                 Ok(b) => println!(
                     "  今日用量    : 唤醒={} 模型调用={} tokens={} 已分享={}",
@@ -390,10 +548,10 @@ async fn cmd_life_status() -> Result<()> {
                 ),
                 Err(e) => println!("  今日活动    : 读取失败（{e}）"),
             }
-            if let Ok(n) = looped.store().consecutive_failures().await {
-                if n > 0 {
-                    println!("  连续失败    : {n} 次（达阈值后门禁会自动退避跳过）");
-                }
+            if let Ok(n) = looped.store().failures_on(day).await
+                && n > 0
+            {
+                println!("  连续失败    : {n} 次（连续失败达阈值会退避到明天）");
             }
         }
         Err(e) => println!("  今日用量    : 数据库不可达（{e}）"),
@@ -417,8 +575,8 @@ async fn cmd_life_log(limit: usize) -> Result<()> {
         return Ok(());
     }
     println!(
-        "{:<7} {:<9} {:<9} {:>8}  {}",
-        "时刻", "类型", "结果", "token", "摘要"
+        "{:<7} {:<9} {:<9} {:>8}  摘要",
+        "时刻", "类型", "结果", "token"
     );
     println!("{}", "-".repeat(100));
     for e in events.iter().take(limit) {
@@ -513,7 +671,14 @@ async fn cmd_life_clear(what: &str, yes: bool) -> Result<()> {
         anyhow::bail!("未知清空目标 `{what}`（允许：{}）", ALLOWED.join(" / "));
     }
     if !yes {
-        println!("⚠️  这将永久删除 `{what}` 对应的库数据（不可撤销，且不清 [life] 配置）。");
+        let affected = match what {
+            "activities" => "活动及关联的分享候选、投递记录",
+            "candidates" => "所有分享候选及其投递记录",
+            "threads" => "所有探索线程（保留原活动）",
+            "interests" => "所有兴趣和订阅（保留探索线程）",
+            _ => "所有活动、线程、兴趣、订阅、分享候选及投递记录",
+        };
+        println!("这将永久删除{affected}，不可撤销。不清除日配额、预约提醒、作息和静音设置。");
         println!("   确认请追加 --yes，例如：yunqiagent life clear {what} --yes");
         return Ok(());
     }
@@ -571,12 +736,10 @@ async fn cmd_life_run_once(verbose: bool) -> Result<()> {
         return Ok(());
     }
 
-    if verbose {
-        if let Some(d) = &report.decision {
-            println!("决策：action={} 目标={}", d.action.as_str(), d.goal);
-            if let Some(s) = &d.share {
-                println!("      分享草稿：{s}");
-            }
+    if verbose && let Some(d) = &report.decision {
+        println!("决策：action={} 目标={}", d.action.as_str(), d.goal);
+        if let Some(s) = &d.share {
+            println!("      分享草稿：{s}");
         }
     }
     match &report.activity {
@@ -607,23 +770,16 @@ async fn cmd_life_run_once(verbose: bool) -> Result<()> {
 
 // ───────────────────────────── LifeLoop 构造 + serve 接线 ─────────────────────────────
 
-/// 通知出口：把心迹的分享文本交给**现有** QQ 通道。
-///
-/// 两条接入路径各有现成出站方式，此处只做统一封装：
-///   · `serve`（OneBot11）→ `mpsc::Sender<yq_onebot::Action>`：与心跳走同一条
-///     出站队列，`send` 只是入队，不等对端；
-///   · `serve-official`（官方机器人）→ `OfficialApi` + 最近一次会话的
-///     scene/openid：真实 HTTP，内部 spawn，sink 立刻返回。
-///
-/// 两者都没有时传 `Local`：写进本机通知收件箱（`yq notices` 可见）。
-/// 传 `None` 只用于查询态（`life run` 之类无副作用入口）：`notify_sink=None`
-/// 在 yq-life 里记 `outcome=logged`，候选收成 `logged_only`，不计分享配额，
-/// 也不当成已经送达。
+/// 私人心迹出口。主动分享和个人提醒分别授权，均不得沿用最近一次群聊。
+/// OneBot 等待动作确认，官方通道检查 HTTP 结果；本地收件箱不替 QQ 签收。
 #[derive(Clone)]
 pub enum LifeNotifier {
-    /// OneBot11 出站队列（目标群沿用既有缺省 `YQ_HEARTBEAT_GROUP`）。
-    Onebot(tokio::sync::mpsc::Sender<yq_onebot::Action>),
-    /// Explicitly authorized official direct-message destination.
+    Onebot {
+        actions: yq_onebot::ConfirmedActions,
+        share_user: Option<i64>,
+        reminder_user: Option<i64>,
+    },
+    /// 操作者指定的官方私信收件人。
     Official {
         api: yq_qqofficial::api::OfficialApi,
         user_openid: String,
@@ -652,46 +808,90 @@ where
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum NoticeKind {
+    Share,
+    Reminder,
+}
+
 impl LifeNotifier {
-    /// 把一条文本发到当前会话通道。返回明确发送结果，供 LifeLoop 进行有限
-    /// 重试与 sent/deferred 状态推进；没有可用目标时如实返回错误。
-    pub async fn deliver(&self, text: String) -> Result<(), String> {
+    fn reminder_sink(&self) -> Option<yq_life::NotifySinkResult> {
         match self {
-            Self::Onebot(actions) => {
-                let Some(gid) = crate::events_group_cache() else {
-                    // 没有目标群时至少落到本地收件箱：终端用户不该因为没配群就
-                    // 永远看不到它想说的话。
-                    tracing::debug!("心迹分享未投递（未配置 YQ_HEARTBEAT_GROUP），改投本地收件箱");
-                    return spill_to_local_inbox(&text);
+            Self::Local { .. }
+            | Self::Onebot {
+                reminder_user: None,
+                ..
+            } => return None,
+            Self::Official { user_openid, .. } if user_openid.trim().is_empty() => return None,
+            _ => {}
+        }
+        let target = self.clone();
+        Some(Arc::new(move |text| {
+            let target = target.clone();
+            Box::pin(async move { target.send(text, NoticeKind::Reminder).await })
+        }))
+    }
+
+    pub async fn deliver(&self, text: String) -> Result<(), String> {
+        self.send(text, NoticeKind::Share).await
+    }
+
+    async fn send(&self, text: String, kind: NoticeKind) -> Result<(), String> {
+        match self {
+            Self::Onebot {
+                actions,
+                share_user,
+                reminder_user,
+            } => {
+                use yq_onebot::{Action, Receipt};
+                let destination = match kind {
+                    NoticeKind::Reminder => reminder_user.ok_or("未配置提醒的私聊收件人")?,
+                    NoticeKind::Share => match share_user {
+                        Some(user) => *user,
+                        None => return spill_to_local_inbox(&text),
+                    },
                 };
                 let parts = yq_qq::format_reply(&text);
                 send_parts(&parts, |part| {
-                    let action = yq_onebot::Action::send_group_msg(gid, part.to_string());
+                    let mut action = Action::send_private_msg(destination, part);
+                    // 提醒正文或分享草稿都是纯文本，不解释为 CQ 码。
+                    action.params["auto_escape"] = serde_json::Value::Bool(true);
                     async move {
-                        actions
-                            .try_send(action)
-                            .map_err(|e| format!("OneBot 出站队列不可用: {e}"))
+                        match actions.send(action).await {
+                            Receipt::Accepted => Ok(()),
+                            Receipt::Rejected => Err("OneBot 动作未受理".into()),
+                            Receipt::Unconfirmed => Err(yq_life::REMOTE_UNCONFIRMED.into()),
+                        }
                     }
                 })
                 .await
             }
             Self::Official { api, user_openid } => {
+                use yq_qqofficial::api::{ApiError, SendMessageBody};
                 let plain = yq_qq::markdown_to_plain(&yq_qq::sanitize_or_replace(&text));
                 let parts = yq_qq::format_reply_with_limit(&plain, yq_qq::QQ_OFFICIAL_MAX_CHARS);
                 send_parts(&parts, |part| {
-                    let body = yq_qqofficial::api::SendMessageBody::text(part);
+                    let body = SendMessageBody::text(part);
                     async move {
-                        api.send_c2c_message(user_openid, &body)
-                            .await
-                            .map(|_| ())
-                            .map_err(|e| format!("官方机器人投递失败: {e}"))
+                        match api.send_c2c_message(user_openid, &body).await {
+                            Ok(Some(id)) if !id.trim().is_empty() => Ok(()),
+                            Err(ApiError::Http(e)) if e.is_connect() => {
+                                Err("未连接到官方机器人".into())
+                            }
+                            Ok(_) | Err(ApiError::Http(_)) => {
+                                Err(yq_life::REMOTE_UNCONFIRMED.into())
+                            }
+                            Err(_) => Err("官方机器人未受理消息".into()),
+                        }
                     }
                 })
                 .await
             }
             Self::Local { dir } => {
-                let line = format!("[分享] {text}");
-                yq_life::reminders::append_notice_line(dir, &line)
+                if matches!(kind, NoticeKind::Reminder) {
+                    return Err("本地收件箱不能代替 QQ 签收".into());
+                }
+                yq_life::reminders::append_notice_line(dir, &format!("[分享] {text}"))
                     .map(|_| ())
                     .map_err(|e| format!("写本地通知失败: {e}"))
             }
@@ -701,8 +901,7 @@ impl LifeNotifier {
 
 /// 远程通道不可用时的兜底：把这一行写进默认本地收件箱。
 ///
-/// 写成功即视为送达（收件箱就是终端用户的入口）；写失败如实返回错误，
-/// 由 LifeLoop 记 `logged_only`，不会把没送到的消息当成已送达。
+/// 只给主动分享使用。写失败按未受理处理，不能替个人提醒签收。
 fn spill_to_local_inbox(text: &str) -> Result<(), String> {
     let dir = yq_life::reminders::default_notices_dir();
     let line = format!("[分享] {text}");
@@ -827,15 +1026,17 @@ fn build_serve_loop(
     }
 
     if let Some(n) = notifier {
-        life = life.with_notify_sink_result(move |text| {
-            let n = n.clone();
-            Box::pin(async move { n.deliver(text).await })
-        });
+        life = life
+            .with_reminder_sink(n.reminder_sink())
+            .with_notify_sink_result(move |text| {
+                let n = n.clone();
+                Box::pin(async move { n.deliver(text).await })
+            });
     }
     Arc::new(life)
 }
 
-/// serve / serve-official 启动接线（任务书 §5 第 3 点）。
+/// serve / serve-official 启动接线。
 ///
 /// 返回注入用的句柄：`[life].enabled=false` → `None`（零 DB IO、零 task、
 /// 零成本），与 `spawn_hub_boot` 的关闭态纪律一致。开启时先跑 009 迁移
@@ -980,14 +1181,16 @@ mod tests {
         // `life_cfg()` 与 yq-life 的 `load_from` 同口径：取出生效值后必须过
         // `normalize()`，越界值收敛。锁住"CLI 读到的"与"yq-life 内部读到的"
         // 一致这条契约（不碰环境变量：并行测试里改全局 env 会互相污染）。
-        let mut cfg = AppConfig::default();
-        cfg.life = Some(yq_life::LifeConfig {
-            enabled: true,
-            interval_minutes: 0, // 越界：1..=1440 之外
-            jitter_ratio: 9.0,   // 越界：0..=0.5 之外
-            mode: "huh".into(),  // 非法 mode
-            ..yq_life::LifeConfig::default()
-        });
+        let cfg = AppConfig {
+            life: Some(yq_life::LifeConfig {
+                enabled: true,
+                interval_minutes: 0, // 越界：1..=1440 之外
+                jitter_ratio: 9.0,   // 越界：0..=0.5 之外
+                mode: "huh".into(),  // 非法 mode
+                ..yq_life::LifeConfig::default()
+            }),
+            ..Default::default()
+        };
         let eff = cfg.life_cfg();
         assert_eq!(
             eff.interval_minutes,
@@ -1065,7 +1268,7 @@ shares = 2
     #[test]
     fn life_garbage_section_falls_back_to_disabled() {
         // 段结构非法（enabled 写成字符串）：yq-life 的 parse_toml_str 必须
-        // 告警回退默认值，**绝不静默变成"开启"**（默认关闭是任务书红线）。
+        // 告警回退默认值，**绝不静默变成"开启"**。
         let text = "[life]\nenabled = \"yes\"\n";
         let back = yq_life::LifeConfig::parse_toml_str(text);
         assert!(!back.enabled, "非法取值必须回退默认（关闭）");
@@ -1123,8 +1326,56 @@ shares = 2
     }
 
     #[test]
+    fn toggle_cannot_overwrite_another_section_or_an_example_inside_a_string() {
+        let input = "guide = \"\"\"\n[life]\nenabled = false\n\"\"\"\n['life'] # 偏好\n  'enabled' = false # 开关\n[hub] # 不要改\nenabled = false";
+        let out = set_life_enabled_text(input, true).unwrap();
+        assert_eq!(out, input.replace("'enabled' = false", "'enabled' = true"));
+        assert_eq!(
+            life_value_of(&out, "enabled").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        let missing = "[life]\ninterval_minutes = 30\n[hub] # 注释\nenabled = false\n";
+        let out = set_life_enabled_text(missing, true).unwrap();
+        assert_eq!(out, missing.replace("[life]\n", "[life]\nenabled = true\n"));
+    }
+
+    #[test]
+    fn toggle_understands_implicit_inline_dotted_and_crlf_tables() {
+        for text in [
+            "life = { mode = 'full' }",
+            "life.mode = 'full'",
+            "[life.caps]\nwakes = 2",
+            "[life] # 仅表头",
+            "life = {}",
+            "['life'] # 中文\r\nmode = 'full'\r\n",
+            "life = { enabled = false, mode = 'full' }",
+            "life.enabled = false",
+        ] {
+            let out = set_life_enabled_text(text, true).unwrap();
+            assert_eq!(life_enabled_of(&out), Some(true), "{text:?} => {out:?}");
+            assert_eq!(set_life_enabled_text(&out, true).unwrap(), out);
+            if text.contains('\r') {
+                assert!(!out.replace("\r\n", "").contains('\n'));
+            }
+        }
+    }
+
+    #[test]
+    fn toggle_rejects_malformed_or_wrongly_typed_toml_without_echoing_secrets() {
+        for text in [
+            "[life]\nenabled = 'do-not-show'",
+            "[life]\n[life]",
+            "life = 1",
+            "broken = 'do-not-show",
+        ] {
+            let error = set_life_enabled_text(text, true).unwrap_err();
+            assert!(!error.to_string().contains("do-not-show"));
+        }
+    }
+
+    #[test]
     fn toggle_appends_section_when_absent() {
-        let out = set_life_enabled_text(BASE_CFG, true);
+        let out = set_life_enabled_text(BASE_CFG, true).unwrap();
         assert!(out.contains("[life]"), "应追加 [life] 段：{out}");
         assert!(
             out.contains("enabled = true"),
@@ -1144,7 +1395,7 @@ shares = 2
     #[test]
     fn toggle_replaces_existing_value_and_keeps_comments() {
         let text = "[life]\n# 我的心迹开关\nenabled = false\ninterval_minutes = 90\n\n[hub]\nenabled = true\n";
-        let out = set_life_enabled_text(text, true);
+        let out = set_life_enabled_text(text, true).unwrap();
         assert!(out.contains("enabled = true"), "{out}");
         assert!(!out.contains("enabled = false"), "{out}");
         assert!(out.contains("# 我的心迹开关"), "注释必须原样保留");
@@ -1155,7 +1406,7 @@ shares = 2
     #[test]
     fn toggle_inserts_key_when_section_lacks_it() {
         let text = "[life]\ninterval_minutes = 30\n";
-        let out = set_life_enabled_text(text, true);
+        let out = set_life_enabled_text(text, true).unwrap();
         assert_eq!(life_enabled_of(&out), Some(true), "插入后应生效");
         assert_eq!(
             life_value_of(&out, "interval_minutes").and_then(|v| v.as_integer()),
@@ -1168,7 +1419,7 @@ shares = 2
     fn toggle_only_touches_life_section_not_hub_enabled() {
         // 关键防误伤：[hub] 段也有 enabled，绝不能被改掉。
         let text = "[hub]\nenabled = true\n\n[life]\nenabled = false\n";
-        let out = set_life_enabled_text(text, true);
+        let out = set_life_enabled_text(text, true).unwrap();
         assert!(
             out.contains("[hub]\nenabled = true"),
             "hub 段必须原样：{out}"
@@ -1183,16 +1434,16 @@ shares = 2
     fn life_section_come_before_other_sections_still_works() {
         // [life] 在最前面的排版（用户手写常见）同样生效。
         let text = "[life]\nenabled = false\n\n[database]\nurl = \"postgres://x\"\n";
-        let out = set_life_enabled_text(text, true);
+        let out = set_life_enabled_text(text, true).unwrap();
         assert!(out.contains("[life]\nenabled = true"), "{out}");
         assert!(out.contains("[database]\nurl = \"postgres://x\""), "{out}");
     }
 
     #[test]
     fn toggle_preserves_trailing_newline_style() {
-        let out = set_life_enabled_text("[life]\nenabled = false\n", false);
+        let out = set_life_enabled_text("[life]\nenabled = false\n", false).unwrap();
         assert!(out.ends_with('\n'));
-        let out2 = set_life_enabled_text("[life]\nenabled = false", true);
+        let out2 = set_life_enabled_text("[life]\nenabled = false", true).unwrap();
         assert!(!out2.ends_with('\n'), "原文件无尾换行则不追加：{out2:?}");
     }
 
@@ -1200,7 +1451,7 @@ shares = 2
     fn toggle_keeps_crlf_line_endings() {
         // Windows 用户手改的配置：除目标行外不得整片转成 LF。
         let text = "[life]\r\nenabled = false\r\ninterval_minutes = 90\r\n";
-        let out = set_life_enabled_text(text, true);
+        let out = set_life_enabled_text(text, true).unwrap();
         assert!(out.contains("[life]\r\n"), "{out:?}");
         assert!(out.contains("interval_minutes = 90\r\n"), "{out:?}");
         assert_eq!(life_enabled_of(&out), Some(true), "CRLF 配置改写后应生效");
@@ -1233,9 +1484,9 @@ shares = 2
     #[test]
     fn toggle_handles_spaced_and_commented_lines() {
         let text = "[life]\n#enabled = true\n  enabled   = false\n";
-        let out = set_life_enabled_text(text, true);
+        let out = set_life_enabled_text(text, true).unwrap();
         assert!(out.contains("#enabled = true"), "注释行必须原样保留：{out}");
-        // 真正的赋值行只有一条，且值为 true（缩进版被规范化替换）
+        // 真正的赋值行只有一条，且值为 true（保留原缩进）
         assert_eq!(enabled_key_lines(&out), vec![true], "不应产生重复键：{out}");
     }
 
@@ -1251,7 +1502,7 @@ shares = 2
 
     #[test]
     fn toggle_disable_writes_false() {
-        let out = set_life_enabled_text("[life]\nenabled = true\n", false);
+        let out = set_life_enabled_text("[life]\nenabled = true\n", false).unwrap();
         assert!(out.contains("enabled = false"), "{out}");
         assert_eq!(life_enabled_of(&out), Some(false));
     }
@@ -1259,7 +1510,7 @@ shares = 2
     /// 端到端：改写后的完整配置真能被 `AppConfig` 读出（不只 TOML 合法）。
     #[test]
     fn toggle_writes_into_full_app_config() {
-        let out = set_life_enabled_text(BASE_CFG, true);
+        let out = set_life_enabled_text(BASE_CFG, true).unwrap();
         let parsed: AppConfig = toml::from_str(&out).expect("完整配置应能解析");
         assert!(parsed.life_enabled());
         assert_eq!(
@@ -1271,8 +1522,8 @@ shares = 2
 
     #[test]
     fn toggle_is_idempotent() {
-        let once = set_life_enabled_text(BASE_CFG, true);
-        let twice = set_life_enabled_text(&once, true);
+        let once = set_life_enabled_text(BASE_CFG, true).unwrap();
+        let twice = set_life_enabled_text(&once, true).unwrap();
         assert_eq!(
             once, twice,
             "重复 enable 必须幂等（不得插入第二个 enabled）"
@@ -1296,6 +1547,14 @@ shares = 2
     async fn local_notifier_writes_one_line_into_the_inbox() {
         let dir = std::env::temp_dir().join(format!("yq-life-local-{}", uuid::Uuid::new_v4()));
         let notifier = LifeNotifier::Local { dir: dir.clone() };
+        assert!(notifier.reminder_sink().is_none());
+        assert!(
+            notifier
+                .send("QQ only".into(), NoticeKind::Reminder)
+                .await
+                .is_err()
+        );
+        assert!(!dir.exists());
         notifier
             .deliver("第一行\n第二行".to_string())
             .await
@@ -1326,12 +1585,14 @@ shares = 2
     async fn wire_returns_handle_when_enabled_boot_never_panics() {
         // 开启态：返回注入用的句柄，boot 协程对坏库只 warn 不 panic
         // （与 hub_boot_failure_only_warns_never_panics 同一验收方式）。
-        let mut cfg = AppConfig::default();
-        cfg.life = Some(yq_life::LifeConfig {
-            enabled: true,
-            interval_minutes: 90,
-            ..yq_life::LifeConfig::default()
-        });
+        let cfg = AppConfig {
+            life: Some(yq_life::LifeConfig {
+                enabled: true,
+                interval_minutes: 90,
+                ..yq_life::LifeConfig::default()
+            }),
+            ..Default::default()
+        };
         let looped =
             wire_life_on_serve(&cfg, &lazy_pool(), None).expect("enabled=true 必须给出句柄");
         assert!(looped.config().enabled);
@@ -1375,18 +1636,20 @@ shares = 2
     async fn serve_loop_without_hub_wires_no_delegation_path() {
         // [hub] 未启用时绝不接委派出口：submit/queue_probe 保持未接线，
         // 重研究活动由 yq-life 自己降级为轻活动（保守，不抢算力）。
-        let mut cfg = AppConfig::default();
-        cfg.life = Some(yq_life::LifeConfig {
-            enabled: true,
-            ..yq_life::LifeConfig::default()
-        });
+        let cfg = AppConfig {
+            life: Some(yq_life::LifeConfig {
+                enabled: true,
+                ..yq_life::LifeConfig::default()
+            }),
+            ..Default::default()
+        };
         assert!(!cfg.hub.enabled);
         let looped = build_serve_loop(&cfg, &lazy_pool(), None);
         // start() 只在 enabled=true 时返回句柄；这里只验证构造没炸
         let handle = looped.start();
         assert!(handle.is_some(), "enabled=true 时 start 必须给出句柄");
         if let Some(h) = handle {
-            // 首轮唤醒要 sleep 到 90 分钟之后，测试期间不会有 DB IO：直接放弃
+            // 本用例只验证构造，不能让后台轮询继续使用测试池。
             h.abort();
         }
     }
@@ -1422,6 +1685,7 @@ shares = 2
             Clear(String, bool),
             RunOnce(bool),
             Remind,
+            Preference(&'static str, String),
         }
 
         pub fn sample_from_command(cmd: Command) -> Result<LifeActionSample, String> {
@@ -1436,6 +1700,14 @@ shares = 2
                     LifeAction::Clear { what, yes } => LifeActionSample::Clear(what, yes),
                     LifeAction::RunOnce { verbose } => LifeActionSample::RunOnce(verbose),
                     LifeAction::Remind { .. } => LifeActionSample::Remind,
+                    LifeAction::Mode { mode } => LifeActionSample::Preference("mode", mode),
+                    LifeAction::Follow { topic } => LifeActionSample::Preference("follow", topic),
+                    LifeAction::Unfollow { topic } => {
+                        LifeActionSample::Preference("unfollow", topic)
+                    }
+                    LifeAction::Mute { topic } => LifeActionSample::Preference("mute", topic),
+                    LifeAction::Unmute { topic } => LifeActionSample::Preference("unmute", topic),
+                    LifeAction::Snooze { until } => LifeActionSample::Preference("snooze", until),
                 }),
                 _ => Err("不是 life 子命令".to_string()),
             }
@@ -1444,6 +1716,21 @@ shares = 2
 
     #[test]
     fn cli_parses_all_life_subcommands() {
+        for (name, value) in [
+            ("snooze", "半小时"),
+            ("snooze", "off"),
+            ("follow", "青霜 4.0"),
+            ("unfollow", "游戏"),
+            ("mute", "比赛"),
+            ("unmute", "比赛"),
+            ("mode", "alerts_only"),
+        ] {
+            assert_eq!(
+                parse_life(&["life", name, value]).unwrap(),
+                life_cli_probe::LifeActionSample::Preference(name, value.into())
+            );
+        }
+        assert!(parse_life(&["life", "mode", "typo"]).is_err());
         assert_eq!(
             parse_life(&["life", "status"]).unwrap(),
             life_cli_probe::LifeActionSample::Status
@@ -1569,8 +1856,10 @@ shares = 2
     #[tokio::test]
     async fn injection_gives_up_fast_on_unreachable_db() {
         // 库不可达必须"很快放弃"而不是把回复拖死（800ms 超时）。
-        let mut life_cfg = yq_life::LifeConfig::default();
-        life_cfg.enabled = true;
+        let life_cfg = yq_life::LifeConfig {
+            enabled: true,
+            ..Default::default()
+        };
         let cfg = AppConfig {
             life: Some(life_cfg),
             ..AppConfig::default()

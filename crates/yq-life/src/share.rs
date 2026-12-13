@@ -1,6 +1,6 @@
 //! 分享门禁：候选 → **确定性**管道 → Sent | Defer | Discard。
 //!
-//! 纪律（任务书）：门禁是 **Rust 算的**，不信模型自评。规则顺序即优先级：
+//! 纪律：门禁是 **Rust 算的**，不信模型自评。规则顺序即优先级：
 //!   1. mode：paused / explore_only → 全丢（mode_blocked）；alerts_only → 只放
 //!      novelty ≥ alert_threshold 的（低价值 discard: low_value）；
 //!   2. 人设禁忌词：文案里出现人格里明令禁止的词 → discard 'persona_taboo'；
@@ -181,18 +181,18 @@ pub fn gate(c: &CandidateFacts, s: &GateSnapshot) -> ShareVerdict {
     }
 
     // 4. 勿扰窗 → defer 到窗尾（用户硬设置的生效值已由调用方合成传入）
-    if let Some(q) = s.quiet {
-        if q.contains(s.minute_of_day) {
-            let until = quiet_end_from(s.now, q, s.minute_of_day);
-            // defer 直接把候选拖过期 → 与其挂着不如 discard expired
-            if c.created_at + s.ttl <= until {
-                return ShareVerdict::Discard {
-                    reason: DiscardReason::Expired,
-                    dup_of: None,
-                };
-            }
-            return ShareVerdict::Defer { until };
+    if let Some(q) = s.quiet
+        && q.contains(s.minute_of_day)
+    {
+        let until = quiet_end_from(s.now, q, s.minute_of_day);
+        // defer 直接把候选拖过期 → 与其挂着不如 discard expired
+        if c.created_at + s.ttl <= until {
+            return ShareVerdict::Discard {
+                reason: DiscardReason::Expired,
+                dup_of: None,
+            };
         }
+        return ShareVerdict::Defer { until };
     }
 
     // 5. 日配额 → defer 到次日

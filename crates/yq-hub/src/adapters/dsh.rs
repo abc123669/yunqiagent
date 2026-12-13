@@ -756,10 +756,10 @@ exit 0
     async fn wait_for_pidfile(pidfile: &std::path::Path) -> u32 {
         tokio::time::timeout(Duration::from_secs(3), async {
             loop {
-                if let Ok(text) = std::fs::read_to_string(pidfile) {
-                    if let Ok(pid) = text.trim().parse::<u32>() {
-                        break pid;
-                    }
+                if let Ok(text) = std::fs::read_to_string(pidfile)
+                    && let Ok(pid) = text.trim().parse::<u32>()
+                {
+                    break pid;
                 }
                 tokio::time::sleep(POLL_INTERVAL).await;
             }

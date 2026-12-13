@@ -115,10 +115,12 @@ mod tests {
 
     #[test]
     fn from_persona_trims_and_limits() {
-        let mut persona = Persona::default();
-        persona.address = "  云栖 ".into();
-        persona.tone = "x".repeat(MAX_TONE_CHARS + 20);
-        persona.forbidden_words = (0..20).map(|i| format!("词{i}")).collect();
+        let persona = yq_core::Persona {
+            address: "  云栖 ".into(),
+            tone: "x".repeat(MAX_TONE_CHARS + 20),
+            forbidden_words: (0..20).map(|i| format!("词{i}")).collect(),
+            ..Default::default()
+        };
         let view = SharePersona::from_persona(&persona);
         assert_eq!(view.address, "云栖");
         assert_eq!(view.tone.chars().count(), MAX_TONE_CHARS);
@@ -128,8 +130,10 @@ mod tests {
 
     #[test]
     fn from_persona_drops_blank_and_duplicate_words() {
-        let mut persona = Persona::default();
-        persona.forbidden_words = vec!["  ".into(), "死".into(), "死".into(), " 内卷 ".into()];
+        let persona = yq_core::Persona {
+            forbidden_words: vec!["  ".into(), "死".into(), "死".into(), " 内卷 ".into()],
+            ..Default::default()
+        };
         let view = SharePersona::from_persona(&persona);
         assert_eq!(
             view.forbidden_words,

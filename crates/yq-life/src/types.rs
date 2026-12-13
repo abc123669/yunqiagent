@@ -1,8 +1,8 @@
 //! 公共数据类型（serde，snake_case）。
 //!
 //! 纪律：
-//!   · `ActivityOutcome` 是**封闭枚举**——不存在"其它/未知"分支，杜绝伪造出口
-//!     （任务书 §9：无伪造）。DB 侧另有 CHECK 约束双保险。
+//!   · `ActivityOutcome` 是**封闭枚举**——不存在"其它/未知"分支，杜绝伪造出口。
+//!     DB 侧另有 CHECK 约束双保险。
 //!   · 所有与 009 表对应的行类型字段名 = 列名，store 的 FromRow 直接映射。
 //!   · 时间一律 `DateTime<Utc>`；`life_budget_day.day` 用 `chrono::NaiveDate`
 //!     （PG DATE 无时区）。
@@ -108,7 +108,7 @@ impl ActivityOutcome {
         }
     }
 
-    /// 是否计入"连续失败退避"（任务书：连续失败退避门禁）。
+    /// 是否计入"连续失败退避"。
     /// skip 类不算失败——那是门禁在正常工作。
     pub fn counts_as_failure(self) -> bool {
         matches!(self, Self::Error)
@@ -287,7 +287,7 @@ pub struct Finding {
 
 // ───────────────────────────── 作息 / 预算 ─────────────────────────────
 
-/// 运行模式（`life_rhythm` key='mode'；任务书 §3 四开关）。
+/// 运行模式（`life_rhythm` key='mode'）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum LifeMode {
