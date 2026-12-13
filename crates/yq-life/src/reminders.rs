@@ -73,6 +73,12 @@ pub fn parse_due_time(spec: &str, now: DateTime<Utc>) -> Result<DateTime<Utc>, S
     Ok(now + delta)
 }
 
+/// 抢占后多久算「投递途中失联」。
+///
+/// 投递本身是毫秒到秒级（写文件 / 入队一条消息）；给 5 分钟是为了区分
+/// 「真的卡住了」与「网关卡了一下」，不至于把还在进行的投递抢回去重发。
+pub const STALE_CLAIM_SECS: i64 = 300;
+
 /// 校验并规范化提醒投递渠道。
 pub fn normalize_channel(raw: &str) -> Result<&'static str, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
@@ -195,13 +201,81 @@ pub async fn cancel_reminder(pool: &PgPool, id: Uuid) -> Result<bool, sqlx::Erro
     Ok(affected == 1)
 }
 
-/// 派发所有已到点提醒：按渠道调用外部通知出口并/或落盘本地通知文件，成功后标记 `delivered`。
+/// 抢占一条到点提醒：**只有一个调用方能拿到**（条件 UPDATE，同 `hub` 的容量闸门）。
+///
+/// 为什么要抢占：投递动作本身有副作用（往外发消息、往收件箱写行），
+/// 而「先投、后标 delivered」的写法让两个同时 flush 的入口各自读到同一批
+/// `pending`，同一条提醒就发了两遍 —— 库里只记一次送达，用户收到两次通知。
+pub async fn claim_reminder(
+    pool: &PgPool,
+    id: Uuid,
+    now: DateTime<Utc>,
+) -> Result<bool, sqlx::Error> {
+    let affected = sqlx::query(
+        "UPDATE life_reminders
+         SET status = 'delivering', claimed_at = $2
+         WHERE id = $1 AND status = 'pending'",
+    )
+    .bind(id)
+    .bind(now)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(affected == 1)
+}
+
+/// 投递失败：把抢占放回 `pending`，下一轮再试（宁可晚一点，也不静默丢）。
+pub async fn release_claim(pool: &PgPool, id: Uuid) -> Result<bool, sqlx::Error> {
+    let affected = sqlx::query(
+        "UPDATE life_reminders
+         SET status = 'pending', claimed_at = NULL
+         WHERE id = $1 AND status = 'delivering'",
+    )
+    .bind(id)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(affected == 1)
+}
+
+/// 把「抢到了但没投完」的残局放回队列：`claimed_at` 早于 `stale_before` 的
+/// `delivering` 行视为进程已死（崩溃 / 断电），重新变回 `pending`。
+///
+/// 没有这一步，一次崩溃就会让那条提醒永远卡在 `delivering`：
+/// 谁也不再去碰它，用户等的是一个再也不会响的闹钟。
+pub async fn requeue_stale_claims(
+    pool: &PgPool,
+    stale_before: DateTime<Utc>,
+) -> Result<u64, sqlx::Error> {
+    Ok(sqlx::query(
+        "UPDATE life_reminders
+         SET status = 'pending', claimed_at = NULL
+         WHERE status = 'delivering' AND (claimed_at IS NULL OR claimed_at <= $1)",
+    )
+    .bind(stale_before)
+    .execute(pool)
+    .await?
+    .rows_affected())
+}
+
+/// 派发所有已到点提醒：先抢占（只有一个赢家），再按渠道调用外部通知出口
+/// 并/或落盘本地通知文件，成功后标记 `delivered`；失败退回 `pending`。
+///
+/// 返回**本次真正送达**的条数（被别的入口抢走的不计）。
 pub async fn flush_due_reminders(
     pool: &PgPool,
     sink: Option<&NotifySinkResult>,
     notices_dir: &Path,
     now: DateTime<Utc>,
 ) -> Result<usize, sqlx::Error> {
+    // 先收拾残局：上一轮（可能是别的进程）抢了却没投完的行放回队列。
+    // 这一步失败不阻塞投递 —— 它只是「让卡住的重试」，不是投递的前提。
+    if let Err(error) =
+        requeue_stale_claims(pool, now - ChronoDuration::seconds(STALE_CLAIM_SECS)).await
+    {
+        tracing::warn!("清理卡住的提醒抢占失败（本轮照常投递）: {error}");
+    }
+
     let due = sqlx::query_as::<_, Reminder>(
         "SELECT id, session_key, channel, content, due_at, status, delivered_at, created_at
          FROM life_reminders
@@ -215,6 +289,13 @@ pub async fn flush_due_reminders(
 
     let mut delivered = 0usize;
     for reminder in due {
+        // 抢占：另一个入口（REPL / TUI / --watch / LifeLoop / serve）已经领走就跳过，
+        // 不重复发一遍。
+        if !claim_reminder(pool, reminder.id, now).await? {
+            tracing::debug!("提醒 {} 已被别的入口领走，跳过", reminder.id);
+            continue;
+        }
+
         let text = format_reminder_notice(&reminder);
         let want_qq = matches!(reminder.channel.as_str(), "qq" | "both");
         let want_local = matches!(reminder.channel.as_str(), "local" | "both");
@@ -245,8 +326,8 @@ pub async fn flush_due_reminders(
         if ok {
             let updated = sqlx::query(
                 "UPDATE life_reminders
-                 SET status = 'delivered', delivered_at = now()
-                 WHERE id = $1 AND status = 'pending'",
+                 SET status = 'delivered', delivered_at = now(), claimed_at = NULL
+                 WHERE id = $1 AND status = 'delivering'",
             )
             .bind(reminder.id)
             .execute(pool)
@@ -254,6 +335,11 @@ pub async fn flush_due_reminders(
             .rows_affected();
             if updated == 1 {
                 delivered += 1;
+            }
+        } else {
+            // 投不出去就放回队列：宁可下一轮重试，也不把它悄悄埋成 delivered。
+            if let Err(error) = release_claim(pool, reminder.id).await {
+                tracing::warn!("定时提醒 {} 放回队列失败: {error}", reminder.id);
             }
         }
     }

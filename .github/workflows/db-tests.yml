@@ -82,7 +82,8 @@ jobs:
         run: |
           for db in yq_upgrade_011 yq_provider_failover yq_hub_terminal yq_master_steer yq_hub_capacity \
                     yq_hub_store yq_hub_boot yq_hub_routing yq_hub_wait_cli \
-                    yq_life_share_claim yq_life_notify_retry yq_life_reminders; do
+                    yq_life_share_claim yq_life_notify_retry yq_life_reminders \
+                    yq_life_reminder_claim yq_life_reminder_stale; do
             psql -h 127.0.0.1 -U postgres -d postgres -c "CREATE DATABASE $db;"
           done
 
@@ -162,6 +163,20 @@ jobs:
         env:
           YQ_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/yq_life_reminders
         run: cargo test --locked -p yq-life --lib -- --ignored --exact tests::due_reminders_deliver_once_against_real_db --nocapture --test-threads=1
+
+      # 并发投递：两个入口同时 flush 时每条提醒只能被投一次（先抢占、再投递），
+      # 否则用户在 REPL / TUI / --watch / 心迹同时跑时会收到重复通知
+      - name: concurrent_flushes_deliver_each_reminder_once_against_real_db（并发只投一次）
+        env:
+          YQ_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/yq_life_reminder_claim
+        run: cargo test --locked -p yq-life --lib -- --ignored --exact tests::concurrent_flushes_deliver_each_reminder_once_against_real_db --nocapture --test-threads=1
+
+      # 抢占后失联（崩溃 / 断电）：卡在 delivering 的提醒要被放回队列并真的投出去，
+      # 不能因为一次崩溃就永远不响
+      - name: stale_claim_is_requeued_and_delivered_against_real_db（崩溃后不丢提醒）
+        env:
+          YQ_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/yq_life_reminder_stale
+        run: cargo test --locked -p yq-life --lib -- --ignored --exact tests::stale_claim_is_requeued_and_delivered_against_real_db --nocapture --test-threads=1
 
       # 路由决策读的是 hub_executors / hub_executions / hub_tasks 的真库快照
       - name: decide_executor_reads_real_store_snapshots（路由读真库快照）
