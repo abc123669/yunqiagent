@@ -170,22 +170,17 @@ pub async fn flush_due_reminders(
             let id = reminder.id;
             let outcome = match (dest, sink) {
                 (Destination::Local, _) => {
-                    let dir = notices_dir.to_owned();
-                    match tokio::task::spawn_blocking(move || {
-                        local::append(&dir, &format_reminder_notice(&reminder))
-                    })
-                    .await
+                    match local::append_async(notices_dir, format_reminder_notice(&reminder)).await
                     {
-                        Ok(Ok(_)) => Outcome::Delivered,
-                        Ok(Err(local::Failure::NotWritten(error))) => {
+                        Ok(_) => Outcome::Delivered,
+                        Err(local::Failure::NotWritten(error)) => {
                             tracing::warn!(%id, %error, "本地提醒尚未写入");
                             Outcome::Failed
                         }
-                        Ok(Err(local::Failure::Unconfirmed(error))) => {
+                        Err(local::Failure::Unconfirmed(error)) => {
                             tracing::warn!(%id, %error, "本地提醒写入中断，须先核对");
                             Outcome::Unconfirmed
                         }
-                        Err(_) => Outcome::Unconfirmed,
                     }
                 }
                 (Destination::Qq, Some(sink)) => remote_outcome(sink, &reminder).await,

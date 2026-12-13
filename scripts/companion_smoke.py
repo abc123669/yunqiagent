@@ -442,6 +442,43 @@ def receipt_recovery(r, c):
     print('PASS retry only before any write, torn UTF-8 line preserved, fresh reminder read once and old receipt still unknown')
 
 
+def receipt_lock(r, c):
+    import subprocess
+    import sys
+    if sys.platform != "linux":
+        print("SKIP Linux advisory lock contention")
+        return
+    import fcntl
+    folder = Path(r.tmp) / ".yunqiagent" / "notices"
+    folder.mkdir(parents=True, exist_ok=True)
+    day = r.sql("SELECT to_char(now() AT TIME ZONE 'UTC','YYYY-MM-DD')")
+    file = folder / f"reminders-{day}.md"
+    original = "- [提醒] 收件箱里原有的一条\n"
+    file.write_text(original, encoding="utf-8")
+    r.sql("""INSERT INTO life_reminders(content,due_at)
+        SELECT '暂时没能写入的提醒' || n, now()-interval '2 minutes'
+        FROM generate_series(1,20) n""")
+    # Hold a different process's lock throughout the foreground command,
+    # including its runtime shutdown. A detached blocking writer would hang.
+    with file.open("a") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        proc = subprocess.run([r.binary, "notices"], cwd=r.tmp, env=r.env,
+                              text=True, capture_output=True, check=True, timeout=5)
+        assert "收件箱里原有的一条" in proc.stdout and "暂时没能" not in proc.stdout
+        assert r.sql("SELECT count(*) FROM life_reminders WHERE local_state='failed'") == "20"
+    assert file.read_text(encoding="utf-8") == original
+    assert c("return")["current"]["life_local_unknown"] == 0
+    assert json.loads(r.command("life", "remind", "flush"))["delivered"] == 0
+    r.sql("UPDATE life_reminders SET local_attempted_at=now()-interval '6 minutes'")
+    assert json.loads(r.command("life", "remind", "flush"))["delivered"] == 20
+    lines = file.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 21 and len(set(lines)) == 21
+    assert r.command("notices", "--limit", "20").count("暂时没能") == 20
+    assert "暂时没能" not in r.command("notices")
+    assert not r.server.captured
+    print("PASS held inbox writer lock did not stall foreground exit, no late append, all 20 retry once")
+
+
 def returning(r, c):
     def note(topic):
         raw = r.command('companion', '--json', 'note', data=f'关于{topic}，我还要检查未公开细节。\n')
@@ -957,7 +994,7 @@ def privacy(r, c):
     print('PASS exact-session private cutoff, no orphan replies, next safe exchange resumes, missing-column fallback')
 
 
-CASES = {case.__name__:case for case in (journey, attention, handoff, changes, controls, receipt_recovery, returning, return_guards, notes, note_guards, note_concurrency, checkins, checkin_guards, checkin_concurrency, concurrency, tuning, studio, tickets, home, almanac, vault, restore, privacy,)}
+CASES = {case.__name__:case for case in (journey, attention, handoff, changes, controls, receipt_recovery, receipt_lock, returning, return_guards, notes, note_guards, note_concurrency, checkins, checkin_guards, checkin_concurrency, concurrency, tuning, studio, tickets, home, almanac, vault, restore, privacy,)}
 
 
 def main():

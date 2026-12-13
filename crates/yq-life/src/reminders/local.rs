@@ -4,6 +4,7 @@ use std::{
     fs::{self, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 #[derive(Debug)]
@@ -58,8 +59,54 @@ fn record<W: Write>(
     sync(writer).map_err(Failure::Unconfirmed)
 }
 
+// The foreground's three-second budget includes up to twenty records and
+// their SQL round trips. Never park a blocking task indefinitely on flock.
+const LOCK_WAIT: Duration = Duration::from_millis(60);
+
+fn live(pending: &impl Fn() -> bool) -> io::Result<()> {
+    if pending() {
+        Ok(())
+    } else {
+        Err(io::Error::other("通知任务已取消"))
+    }
+}
+
+fn acquire(file: &fs::File, start: Instant, pending: &impl Fn() -> bool) -> io::Result<()> {
+    loop {
+        live(pending)?;
+        match file.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(fs::TryLockError::Error(e)) => return Err(e),
+            Err(fs::TryLockError::WouldBlock) => {
+                let left = LOCK_WAIT.saturating_sub(start.elapsed());
+                if left.is_zero() {
+                    return Err(io::Error::new(io::ErrorKind::WouldBlock, "本地收件箱正忙"));
+                }
+                std::thread::sleep(left.min(Duration::from_millis(2)));
+            }
+        }
+    }
+}
+
 pub(super) fn append(dir: &Path, line: &str) -> Result<PathBuf, Failure> {
+    append_if(dir, line, || true)
+}
+
+pub(super) async fn append_async(dir: &Path, line: String) -> Result<PathBuf, Failure> {
+    // Dropping a JoinHandle doesn't stop spawn_blocking. Keep an explicit
+    // cancellation signal until admission; once bytes may exist, finish sync.
+    let dir = dir.to_owned();
+    let (probe, permit) = tokio::sync::oneshot::channel::<()>();
+    let result =
+        tokio::task::spawn_blocking(move || append_if(&dir, &line, || !probe.is_closed())).await;
+    drop(permit);
+    result.unwrap_or_else(|_| Err(Failure::Unconfirmed(io::Error::other("本地通知写入中断"))))
+}
+
+fn append_if(dir: &Path, line: &str, pending: impl Fn() -> bool) -> Result<PathBuf, Failure> {
+    live(&pending)?;
     fs::create_dir_all(dir)?;
+    let start = Instant::now();
     let day = chrono::Utc::now().format("%Y-%m-%d").to_string();
     let single = line.replace(['\n', '\r'], " ");
     let bytes = format!("- {}\n", single.trim_end());
@@ -81,7 +128,7 @@ pub(super) fn append(dir: &Path, line: &str) -> Result<PathBuf, Failure> {
             options.mode(0o600);
         }
         let mut file = options.open(&path)?;
-        file.lock()?;
+        acquire(&file, start, &pending)?;
         let empty = file.metadata()?.len() == 0;
         if !empty {
             file.seek(SeekFrom::End(-1))?;
@@ -91,6 +138,7 @@ pub(super) fn append(dir: &Path, line: &str) -> Result<PathBuf, Failure> {
                 continue;
             }
         }
+        live(&pending)?;
         record(&mut file, bytes.as_bytes(), |f| {
             f.sync_all()?;
             #[cfg(target_os = "linux")]
@@ -111,6 +159,33 @@ pub(super) fn append(dir: &Path, line: &str) -> Result<PathBuf, Failure> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelled_queued_append_does_not_run_later() {
+        let dir = std::env::temp_dir().join(format!("yq-queued-{}", uuid::Uuid::new_v4()));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (release, gate) = std::sync::mpsc::channel::<()>();
+            let (started, active) = tokio::sync::oneshot::channel();
+            let busy = tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                gate.recv_timeout(Duration::from_secs(5)).unwrap();
+            });
+            active.await.unwrap();
+            tokio::select! {
+                biased;
+                _ = append_async(&dir, "不应写入".into()) => panic!("writing slot is occupied"),
+                _ = std::future::ready(()) => {}
+            }
+            release.send(()).unwrap();
+            busy.await.unwrap();
+        });
+        drop(runtime); // waits until all blocking work has drained
+        assert!(!dir.exists());
+    }
 
     struct Cut {
         left: usize,

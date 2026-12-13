@@ -158,11 +158,8 @@ pub fn append_notice_line(dir: &Path, line: &str) -> std::io::Result<PathBuf> {
 /// Local shares use the existing unconfirmed receipt on an ambiguous write.
 /// A local file is never an acknowledgement from a remote destination.
 pub async fn append_share_notice(dir: &Path, text: &str) -> Result<(), String> {
-    let dir = dir.to_owned();
-    let line = format!("[分享] {text}");
-    tokio::task::spawn_blocking(move || local::append(&dir, &line))
+    local::append_async(dir, format!("[分享] {text}"))
         .await
-        .map_err(|_| crate::REMOTE_UNCONFIRMED.to_owned())?
         .map(|_| ())
         .map_err(local::Failure::share_error)
 }
