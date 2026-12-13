@@ -1984,6 +1984,7 @@ pub(crate) fn remind_fn_for(pool: sqlx::PgPool) -> yq_core::tools::remind::Remin
                     content,
                     when,
                     channel,
+                    session_key,
                 } => {
                     let now = chrono::Utc::now();
                     let due_at = yq_life::reminders::parse_due_time(&when, now)?;
@@ -1995,12 +1996,17 @@ pub(crate) fn remind_fn_for(pool: sqlx::PgPool) -> yq_core::tools::remind::Remin
                         ));
                     }
                     let channel = yq_life::reminders::normalize_channel(&channel)?;
-                    let reminder =
-                        yq_life::reminders::create_reminder(&pool, None, channel, &content, due_at)
-                            .await
-                            .map_err(|error| {
-                                yq_redact::redact_secrets(&format!("写库失败: {error}"))
-                            })?;
+                    // 会话键随提醒落库：到点回推「设它的那个会话」，而不是
+                    // 跟着最近活跃的会话走。终端入口这里通常是 None（落本地收件箱）。
+                    let reminder = yq_life::reminders::create_reminder(
+                        &pool,
+                        session_key.as_deref(),
+                        channel,
+                        &content,
+                        due_at,
+                    )
+                    .await
+                    .map_err(|error| yq_redact::redact_secrets(&format!("写库失败: {error}")))?;
                     let deliver = match channel {
                         "local" => "到点落进本地通知收件箱（yq notices / TUI 都能看到）",
                         "qq" => "到点走远程通道推送，推不出去会降级落本地收件箱",
@@ -2460,6 +2466,8 @@ impl SessionStore {
             Some((*self.shared).clone()),
             boundary,
         )?;
+        // 提醒要知道「这条会话是谁」：到点回推原来那个群 / 私聊，而不是最近活跃的那个。
+        agent.set_reminder_session_key(key);
         if !trusted {
             agent.restrict_remote_tools();
         }

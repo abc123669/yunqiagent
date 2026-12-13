@@ -164,6 +164,8 @@ pub struct ToolRegistry {
     /// 远程入口（QQ / 官方私聊）看不到服务器的本地收件箱，所以同一份
     /// `remind` 工具在那里必须缺省投 `qq`；`restrict_remote_tools` 顺手把它拨上。
     remind_remote: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// 当前会话键的句柄，与 `remind` 工具共享（到点回推原来那个会话）。
+    remind_session: Option<std::sync::Arc<std::sync::Mutex<Option<String>>>>,
 }
 
 impl ToolRegistry {
@@ -200,6 +202,7 @@ impl ToolRegistry {
             tools,
             boundary,
             remind_remote: None,
+            remind_session: None,
         }
     }
 
@@ -318,12 +321,15 @@ impl ToolRegistry {
         reg.tools.push(Box::new(time::TimeTool::new()));
         reg.tools.push(Box::new(ask::AskTool::new()));
         let remind_remote = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let remind_session = std::sync::Arc::new(std::sync::Mutex::new(None));
         reg.tools
-            .push(Box::new(remind::RemindTool::with_remote_flag(
+            .push(Box::new(remind::RemindTool::with_remote_flag_and_session(
                 reminder,
                 std::sync::Arc::clone(&remind_remote),
+                std::sync::Arc::clone(&remind_session),
             )));
         reg.remind_remote = Some(remind_remote);
+        reg.remind_session = Some(remind_session);
         reg
     }
 
@@ -334,6 +340,18 @@ impl ToolRegistry {
     pub fn set_remote_reminder_channel(&mut self) {
         if let Some(flag) = &self.remind_remote {
             flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// 拨上「当前会话键」：`remind` 设下的提醒记在哪个会话，到点就回哪儿。
+    ///
+    /// 只影响之后新建的提醒；已经在库里的那几条按它们各自记下的键投递。
+    /// 没接线的注册表（无数据库路径）上是空操作。
+    pub fn set_reminder_session_key(&mut self, key: &str) {
+        if let Some(slot) = &self.remind_session
+            && let Ok(mut guard) = slot.lock()
+        {
+            *guard = Some(key.to_string());
         }
     }
 
