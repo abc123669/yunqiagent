@@ -39,9 +39,9 @@ schema 是编译期字面量，进固定区；新增只能追加在末尾（固�
 
 | 缺口 | 代码位置 | 影响 |
 |---|---|---|
-| ~~REPL 每进程从空历史开始，不读回上次对话~~（2026-12-11 已补：`repl --session <uuid>` 用与桌面桥逐字相同的查询回读最近 40 条，见 `crates/yq-cli/src/main.rs` 的 `load_session_history`） | `crates/yq-cli/src/main.rs`（`cmd_repl`） | 剩「默认续上一场」：现在必须显式给 `--session`，没有 `--continue` / 自动挑最近会话 |
-| 桌面桥反而会回读 | `crates/yq-cli/src/desktop.rs:127`（`FROM sessions ... LIMIT 40`） | 两条入口的连续性不一致：桌面能接着聊，CLI 不能 |
-| 没有会话归档闭环 | `crates/yq-memory/src/lib.rs:7` 定义了 `session_summary`，但没有代码在会话结束时自动写 | 长会话的结论只能靠模型当场决定要不要 `memory add`，容易漏 |
+| ~~REPL 每进程从空历史开始，不读回上次对话~~（2026-12-11 已补：`repl --session <uuid>` 用与桌面桥逐字相同的查询回读最近 40 条，见 `crates/yq-cli/src/main.rs` 的 `load_session_history`） | `crates/yq-cli/src/main.rs`（`cmd_repl`） | ~~「默认续上一场」~~（2026-12-12 已补：`repl --continue` 自动挑最近一次会话（`latest_session_id`），与 `--session` 同时给出时以 `--session` 为准；2026-12-13 起全新会话开场还会带一行「上次会话」的归档线索，见推进顺序第 18 条） |
+| ~~桌面桥反而会回读~~（2026-12-11 起 REPL 与桌面桥同一张表、同一条查询、同一映射回读，2026-12-12 再补 `--continue`；见 `crates/yq-cli/src/desktop.rs:127` 与 `load_session_history`） | — | ~~两条入口的连续性不一致~~（已对齐：两条入口都能接着聊） |
+| ~~没有会话归档闭环~~（2026-12-12 已补：`build_session_summary` 在退出、EOF 与 `/new` 时确定性写入 `session_summary`，零额外模型成本、不阻塞退出；上下文压缩时另写一版更长的，见 `crates/yq-cli/src/main.rs` 的 `archive_session_summary` 与压缩分支） | `crates/yq-memory/src/lib.rs:7`（`MemoryKind::SessionSummary`） | 剩「摘要只是首尾轮次的裁剪拼接，不是语义摘要」：中间轮次的关键结论仍要靠模型当场 `memory add` |
 | ~~记忆注入只有字符预算，没有「本轮最相关」的二次筛选~~（2026-12-12 已补：`select_for_injection` 先按内容去重（规范化后相同只留第一次出现），再按 `kind` 轮转，保证后面 kind 的条目不被饿死；渲染仍按相关度序，见 `crates/yq-core/src/tools/memory.rs`） | — | 剩「召回质量」：筛选只解决预算怎么分，不改检索本身的四路 RRF 打分 |
 
 ## 三、主动性
@@ -56,7 +56,7 @@ schema 是编译期字面量，进固定区；新增只能追加在末尾（固�
 | 缺口 | 代码位置 | 影响 |
 |---|---|---|
 | ~~主动消息只能回到 QQ 会话~~（2026-12-13 部分补齐：`yq notices` 收件箱 + REPL 启动播报，读过的行不重复念，见 `crates/yq-cli/src/notices.rs`；同日再把收件箱接到桌面通知中心：`yq notices --desktop` 弹一次，`yq notices --watch <秒>` 常驻轮询、新通知一到就弹，Linux 走 `notify-send`、macOS 走 `osascript`，见 `crates/yq-cli/src/desktop_notify.rs`） | `crates/yq-cli/src/notify.rs:91`（注释里写着「预留给主动通知」） | ~~TUI 内弹窗~~（2026-12-13 已补：TUI 宿主每 30 秒轮询一次收件箱，新通知以「通知」署名直接落进对话，见 `crates/yq-cli/src/main.rs` 与 `crates/yq-tui/src/app.rs`）；剩 Windows 的系统通知（Windows 的气泡要 WinRT 或常驻进程托 `NotifyIcon`，没真机不做） |
-| 没有「到这个点提醒我」的语义 | `crates/yq-core/src/tools/todo.rs` 只有清单，没有时间点与投递 | 伙伴最常用的能力之一（定时提醒）缺席 |
+| ~~没有「到这个点提醒我」的语义~~（2026-12-12 已补：迁移 026 `life_reminders` + `yq life remind add/list/cancel` + 手动 `flush`；LifeLoop 每轮唤醒前轮询一次，到点按渠道投递——`local` 落盘 `~/.yunqiagent/notices/`、`qq` 走通知回调，见 `crates/yq-life/src/reminders.rs`） | `crates/yq-core/src/tools/todo.rs`（仍只有清单） | 剩「模型自己不会设提醒」：`remind` 还没有做成工具，只能由用户敲 `yq life remind add`；工具面追加第 13 号工具，是下一项 |
 | ~~主动性没有「人设」维度~~（2026-12-13 已补：人格里能确定的**称呼 / 语气 / 禁忌词**进 planner 的 user 消息，分享文案按「跟谁说话」起草；禁忌词同时进确定性门禁——命中文案即 `discard 'persona_taboo'`，不靠模型自觉；人格文件缺失或损坏时 prompt 与门禁逐字回到旧行为，见 `crates/yq-life/src/persona.rs`、`crates/yq-life/src/share.rs`） | `crates/yq-life/src/planner.rs` | ~~「关系远近」在主动分享这一侧只到称呼与语气~~（2026-12-13 已补：`crates/yq-life/src/relationship.rs` 把关系做成确定性判据——**累计用户发言**与**认识天数**两个维度各给一档、取更不熟的那一档（陌生 / 认识 / 熟 / 老朋友），渲染成 planner user 消息里的一行分寸提示；只读 `sessions` 里 `role='user'` 的发言、计数按窗口上限渲染成「400+ 句」，统计失败只少一行、不阻塞唤醒。固定区（system 前缀）字节不变） |
 
 ## 四、人格与语气
@@ -116,6 +116,8 @@ schema 是编译期字面量，进固定区；新增只能追加在末尾（固�
 17. ~~**主动性里的关系远近**：自主分享按「跟这个人有多熟」调整分寸，而不是对所有人一个语气。~~ 已完成（2026-12-13，`crates/yq-life/src/relationship.rs`；累计用户发言与认识天数两维取更不熟的一档，进 planner 的 user 消息；`Store::relationship_turns` 只取普通列、计数在应用侧累加，遵守列选择纪律）。
 
 18. ~~**开场记得上一场**：新会话第一轮带上「上次会话」的归档线索，而不是每次重开终端都像第一次见面。~~ 已完成（2026-12-13，`crates/yq-core/src/prompt/recall.rs`；判据写死——间隔 <30 分钟（刚关掉又打开）、>30 天（归档太旧）、归档时间在「现在」之后（时钟回拨）一律不提示；归档正文压成一行并截到 400 字符，只进动态区尾部，固定区字节不变；REPL 只在历史为空时读一次，`--continue` 不受影响）。
+
+19. **模型自己会设提醒**：把 `remind` 做成工具（追加工具索引 13），让「明天九点提醒我」在对话里就能落地，而不是只能敲 `yq life remind add`。待做。
 
 判断标准不是「功能有没有」，而是：用户隔一天回来，它记不记得；用户说一句含糊的，
 它会不会问；用户没开口，它该不该说。这三条不达标，就还是助手，不是伙伴。
