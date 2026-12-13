@@ -48,7 +48,7 @@
 
 ## 准备
 
-1. Rust。根清单 `Cargo.toml` 写的是 `rust-version = "1.85"`，edition 2024。1.83 读不了这份清单。仓库没有 `rust-toolchain` 文件。CI 用 stable，见 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml)。装当前 stable 即可，不必对齐台账里某一次验证用过的编译器小版本。
+1. Rust。根清单 `Cargo.toml` 写的是 `rust-version = "1.85"`，edition 2024。1.83 读不了这份清单。仓库根的 `rust-toolchain.toml` 把版本钉在 **1.90.0**（并声明 `rustfmt` / `clippy` 两个组件），装了 rustup 的人第一次在这个目录跑 `cargo` 时会自动下载这份工具链，不用再挑版本。CI 的常规步骤同样落到这个版本（[`.github/workflows/ci.yml`](../.github/workflows/ci.yml) 用的是 `dtolnay/rust-toolchain@stable`，实际生效的是 `rust-toolchain.toml`）；只有编 `wasm` feature 的那一步临时改用 1.97.0，因为 wasmtime 51 要求更高版本的 rustc——不碰这个 feature 就遇不到。
 2. 带 pgvector 的 PostgreSQL。仓库自带的是 [`docker-compose.yml`](../docker-compose.yml)，镜像名 `pgvector/pgvector:pg17`，端口只绑 `127.0.0.1:5432`。
 3. 一个不会提交进 git 的数据库口令和 LLM 令牌。下面的示例只用占位符。
 

@@ -195,7 +195,7 @@ cargo build --locked -p yq-cli -p yq-worker
 YQ=target/debug/yunqiagent bash scripts/quickstart.sh
 ```
 
-`rust-version = "1.85"`、edition 2024，装当前 stable 即可。脚本会自动在 `./target/release/`、`./target/debug/` 里找二进制，找不到时用 `YQ=` 指定。
+`rust-version = "1.85"`、edition 2024；仓库根的 `rust-toolchain.toml` 把工具链钉在 1.90.0，装了 rustup 就会自动下载，别自己另挑版本。脚本会自动在 `./target/release/`、`./target/debug/` 里找二进制，找不到时用 `YQ=` 指定。
 
 ## 哪些还需要你在真机上确认
 
