@@ -1,6 +1,6 @@
 [package]
 name        = "yq-cli"
-description = "yunqiagent 主二进制：迁移、REPL、TUI、QQ 服务、记忆命令"
+description = "yunqiagent：长期伙伴、同行工作室、私密记忆与可核验任务协作"
 version.workspace      = true
 edition.workspace      = true
 rust-version.workspace = true

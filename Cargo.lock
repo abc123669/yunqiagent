@@ -4297,7 +4297,7 @@ dependencies = [
 
 [[package]]
 name = "yq-actor"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "chrono",
  "serde",
@@ -4308,7 +4308,7 @@ dependencies = [
 
 [[package]]
 name = "yq-cli"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4350,7 +4350,7 @@ dependencies = [
 
 [[package]]
 name = "yq-companion"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4368,7 +4368,7 @@ dependencies = [
 
 [[package]]
 name = "yq-core"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -4391,7 +4391,7 @@ dependencies = [
 
 [[package]]
 name = "yq-db"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "dotenvy",
  "sqlx",
@@ -4403,7 +4403,7 @@ dependencies = [
 
 [[package]]
 name = "yq-distributed"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -4415,7 +4415,7 @@ dependencies = [
 
 [[package]]
 name = "yq-heartbeat"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "chrono",
  "serde",
@@ -4426,7 +4426,7 @@ dependencies = [
 
 [[package]]
 name = "yq-hub"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -4447,7 +4447,7 @@ dependencies = [
 
 [[package]]
 name = "yq-life"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "chrono",
  "futures-util",
@@ -4472,7 +4472,7 @@ dependencies = [
 
 [[package]]
 name = "yq-llm"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "futures-util",
  "reqwest",
@@ -4488,7 +4488,7 @@ dependencies = [
 
 [[package]]
 name = "yq-master"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "chrono",
  "futures-util",
@@ -4508,7 +4508,7 @@ dependencies = [
 
 [[package]]
 name = "yq-memory"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "chrono",
  "reqwest",
@@ -4525,7 +4525,7 @@ dependencies = [
 
 [[package]]
 name = "yq-onebot"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "anyhow",
  "futures-util",
@@ -4541,7 +4541,7 @@ dependencies = [
 
 [[package]]
 name = "yq-plugin"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -4556,7 +4556,7 @@ dependencies = [
 
 [[package]]
 name = "yq-qq"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "serde_json",
  "tracing",
@@ -4566,7 +4566,7 @@ dependencies = [
 
 [[package]]
 name = "yq-qqofficial"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4583,14 +4583,14 @@ dependencies = [
 
 [[package]]
 name = "yq-redact"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "yq-tui"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "anyhow",
  "crossterm",
@@ -4602,7 +4602,7 @@ dependencies = [
 
 [[package]]
 name = "yq-usage"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "chrono",
  "serde",
@@ -4616,7 +4616,7 @@ dependencies = [
 
 [[package]]
 name = "yq-worker"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "anyhow",
  "chrono",

@@ -54,12 +54,12 @@ use yq_memory::Memories;
 use crate::agent::{Agent, AgentConfig};
 use crate::config::AppConfig;
 
-/// 云栖 Agent —— 整合五家精华的 AI Agent
+/// 云栖 Agent —— 可追溯记忆、共同旅程与有限授权行动的长期 AI 伙伴
 #[derive(Parser, Debug)]
 #[command(
     name = "yunqiagent",
     version,
-    about = "yunqiagent：整合五家精华的 AI Agent"
+    about = "yunqiagent：可追溯记忆、共同旅程与有限授权行动的长期 AI 伙伴"
 )]
 struct Cli {
     /// 输出固定区前缀的 SHA256，便于验证 KV-cache 命中
