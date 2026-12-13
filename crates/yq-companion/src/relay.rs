@@ -104,6 +104,8 @@ impl Scene {
             if let Some(due) = self.due_at {
                 out.push_str(&format!("（期限 {}）", due.to_rfc3339()));
             }
+        } else if let Some(id) = self.step_id {
+            out.push_str(&format!("\n情况有变，先复核步骤 #{id}，不要沿用旧计划。"));
         } else {
             out.push_str("\n没有已安排的下一步。");
         }

@@ -12,6 +12,7 @@ pub struct Path {
     pub status: String,
     pub goal_id: Option<Uuid>,
     pub cadence_hours: i32,
+    pub planning_epoch: i64,
     pub next_review: DateTime<Utc>,
     pub version: i64,
     pub created_at: DateTime<Utc>,
@@ -22,6 +23,7 @@ pub struct Path {
 pub struct Step {
     pub id: i64,
     pub path_id: i64,
+    pub confirmed_epoch: i64,
     pub title: String,
     pub after_id: Option<i64>,
     pub due_at: Option<DateTime<Utc>>,
@@ -132,6 +134,112 @@ pub async fn add(
         .bind(id).bind(title).bind(after).bind(due).fetch_one(&mut *tx).await?;
     let updated = bump(&mut tx, id).await?;
     log(&mut tx, &updated, "added", Some(step.id)).await?;
+    tx.commit().await?;
+    Ok(step)
+}
+
+/// Reframing the purpose invalidates old suggestions, not prior achievements.
+pub async fn reframe(pool: &PgPool, id: i64, purpose: &str, expected: Option<i64>) -> Result<Path> {
+    let purpose = super::line(purpose, 360)?;
+    let mut tx = pool.begin().await?;
+    let path = lock(&mut tx, id, expected).await?;
+    ensure!(path.status != "done", "请先重新开启旅程");
+    ensure!(path.purpose != purpose, "方向没有变化");
+    sqlx::query(
+        "UPDATE companion_paths SET purpose=$2,planning_epoch=planning_epoch+1 WHERE id=$1",
+    )
+    .bind(id)
+    .bind(purpose)
+    .execute(&mut *tx)
+    .await?;
+    let updated = bump(&mut tx, id).await?;
+    log(&mut tx, &updated, "reframed", None).await?;
+    tx.commit().await?;
+    Ok(updated)
+}
+
+#[derive(Debug, Default)]
+pub struct Revision<'a> {
+    pub title: Option<&'a str>,
+    pub due: Option<DateTime<Utc>>,
+    pub clear_due: bool,
+    /// Acknowledge new evidence even if the description stays the same.
+    pub confirm: bool,
+}
+
+pub async fn revise(
+    pool: &PgPool,
+    step_id: i64,
+    edit: Revision<'_>,
+    expected: Option<i64>,
+) -> Result<Step> {
+    ensure!(
+        edit.title.is_some() || edit.confirm || edit.due.is_some() || edit.clear_due,
+        "请指定新内容、改期、取消期限或确认步骤仍然有效"
+    );
+    ensure!(
+        edit.due.is_none() || !edit.clear_due,
+        "改期与取消期限不能同时执行"
+    );
+    let title = edit.title.map(|s| super::line(s, 360)).transpose()?;
+    let mut tx = pool.begin().await?;
+    let id: i64 = sqlx::query_scalar("SELECT path_id FROM companion_steps WHERE id=$1")
+        .bind(step_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .context("找不到此步骤")?;
+    let path = lock(&mut tx, id, expected).await?;
+    ensure!(path.status == "active", "请先重新开启旅程");
+    // A date-only change does not silently re-approve an obsolete plan.
+    let step = sqlx::query_as::<_, Step>(
+        "UPDATE companion_steps s SET
+         title=COALESCE($2,s.title),
+         due_at=CASE WHEN $4 THEN NULL ELSE COALESCE($3,s.due_at) END,
+         confirmed_epoch=CASE WHEN $5 THEN p.planning_epoch ELSE s.confirmed_epoch END
+         FROM companion_paths p WHERE s.path_id=p.id AND s.id=$1 AND s.status='waiting'
+         RETURNING s.*",
+    )
+    .bind(step_id)
+    .bind(&title)
+    .bind(edit.due)
+    .bind(edit.clear_due)
+    .bind(title.is_some() || edit.confirm)
+    .fetch_optional(&mut *tx)
+    .await?
+    .context("已结束的步骤不能更改")?;
+    let updated = bump(&mut tx, id).await?;
+    log(
+        &mut tx,
+        &updated,
+        if edit.confirm {
+            "reconfirmed"
+        } else {
+            "revised"
+        },
+        Some(step_id),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(step)
+}
+
+/// Reversing a mistaken "done" is safe as long as no dependent step is settled.
+pub async fn reopen(pool: &PgPool, step_id: i64, expected: Option<i64>) -> Result<Step> {
+    let mut tx = pool.begin().await?;
+    let id: i64 = sqlx::query_scalar("SELECT path_id FROM companion_steps WHERE id=$1")
+        .bind(step_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .context("找不到此步骤")?;
+    let path = lock(&mut tx, id, expected).await?;
+    ensure!(path.status == "active", "请先重新开启旅程");
+    let step=sqlx::query_as::<_,Step>("UPDATE companion_steps s SET status='waiting',settled_at=NULL
+        WHERE s.id=$1 AND s.status<>'waiting' AND NOT EXISTS(
+         SELECT FROM companion_steps d WHERE d.after_id=s.id AND d.status<>'waiting') RETURNING s.*")
+        .bind(step_id).fetch_optional(&mut *tx).await?
+        .context("此步骤未结束，或请先重新打开依赖它的已结束步骤")?;
+    let updated = bump(&mut tx, id).await?;
+    log(&mut tx, &updated, "reopened", Some(step_id)).await?;
     tx.commit().await?;
     Ok(step)
 }
@@ -262,7 +370,11 @@ pub fn render(rows: &[Next]) -> String {
     }
     let mut out = String::from("今天，接着走");
     for row in rows.iter().take(8) {
-        let next = row.next_title.as_deref().unwrap_or("还没定下一步");
+        let next = match (row.next_id, row.next_title.as_deref()) {
+            (Some(id), Some(title)) => format!("步骤 #{id} · {title}"),
+            (Some(id), None) => format!("情况有变，先复核步骤 #{id}。"),
+            _ => "还没定下一步".into(),
+        };
         let due = row
             .due_at
             .map(|t| format!(" · {}", t.to_rfc3339()))

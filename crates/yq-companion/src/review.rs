@@ -29,6 +29,9 @@ impl Card {
         let title = self.step_title.as_deref().unwrap_or_default();
         match self.kind.as_str() {
             "withdrawal" => "上次的决定已经撤回。先把这处空着，还是重新选？".to_string(),
+            "deadline" | "next" if self.step_title.is_none() => {
+                "情况有变。要不要先复核原来的步骤？".to_string()
+            }
             "deadline" => format!("「{title}」已到期。是已经做完，还是应该改期？"),
             "blocked_goal" => {
                 "关联的工程目标暂停或失败了。要换条路，还是暂停这段旅程？".to_string()
@@ -213,7 +216,8 @@ pub async fn feedback(pool: &PgPool, id: i64, choice: Feedback) -> Result<Adapta
     .await?;
     let hours = interval(p.cadence_hours, score);
     let rest_until = sqlx::query_scalar::<_, Option<DateTime<Utc>>>(
-        "UPDATE companion_paths SET next_review=now()+make_interval(hours=>$2),
+        "UPDATE companion_paths SET next_review=least(now()+make_interval(hours=>$2),
+             (SELECT due_at FROM companion_next_step WHERE path_id=$1 AND due_at>now() AND $3=0)),
            rest_until=CASE WHEN $3>0 THEN now()+make_interval(hours=>$3) END
          WHERE id=$1 RETURNING rest_until",
     )

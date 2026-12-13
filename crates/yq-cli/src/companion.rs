@@ -54,6 +54,22 @@ pub enum Action {
         #[arg(long)]
         due: Option<DateTime<Utc>>,
     },
+    /// 改变旅程目的；已有计划暂停推荐，直到本人复核
+    Reframe { id: i64, purpose: String },
+    /// 调整文字或日期；--confirm 表示新情况之下仍采用此步骤
+    Revise {
+        step: i64,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long, conflicts_with = "clear_due")]
+        due: Option<DateTime<Utc>>,
+        #[arg(long)]
+        clear_due: bool,
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// 撤销误点的完成或跳过
+    Reopen { step: i64 },
     /// 人工确认一步已完成
     Finish { step: i64 },
     /// 明确跳过这一步
@@ -143,6 +159,30 @@ pub async fn run(action: Option<Action>, json: bool, version: Option<i64>) -> Re
             after,
             due,
         } => to_value(paths::add(&pool, id, &title, after, due, version).await?)?,
+        Action::Reframe { id, purpose } => {
+            to_value(paths::reframe(&pool, id, &purpose, version).await?)?
+        }
+        Action::Revise {
+            step,
+            title,
+            due,
+            clear_due,
+            confirm,
+        } => to_value(
+            paths::revise(
+                &pool,
+                step,
+                paths::Revision {
+                    title: title.as_deref(),
+                    due,
+                    clear_due,
+                    confirm,
+                },
+                version,
+            )
+            .await?,
+        )?,
+        Action::Reopen { step } => to_value(paths::reopen(&pool, step, version).await?)?,
         Action::Finish { step } => to_value(paths::settle(&pool, step, false, version).await?)?,
         Action::Skip { step } => to_value(paths::settle(&pool, step, true, version).await?)?,
         Action::Pause { id } => {
