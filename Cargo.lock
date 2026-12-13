@@ -4301,10 +4301,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "serde",
- "serde_json",
  "sqlx",
- "thiserror 2.0.21",
- "tracing",
  "uuid",
  "yq-core",
 ]
@@ -4537,10 +4534,7 @@ dependencies = [
 name = "yq-qq"
 version = "0.1.0"
 dependencies = [
- "anyhow",
- "serde",
  "serde_json",
- "tokio",
  "tracing",
  "uuid",
  "yq-onebot",
