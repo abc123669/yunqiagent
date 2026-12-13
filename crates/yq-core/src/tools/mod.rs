@@ -135,25 +135,35 @@ pub trait Tool: Send + Sync {
 /// 远程聊天（QQ / 官方通道）可用的工具定义表：`(名字, 描述, schema)`。
 ///
 /// 远程入口没有主机执行权，这里只放**会话内**能力：记忆、清单、时间换算、
-/// 向用户提问。顺序即固定区里的索引顺序，只能往末尾追加（追加一次固定区
+/// 向用户提问、记提醒。顺序即固定区里的索引顺序，只能往末尾追加（追加一次固定区
 /// 变长一次，属重启边界，会话内字节稳定）。
 pub const REMOTE_CHAT_DEFS: &[(&str, &str, &str)] = &[
     ("memory", "检索和维护当前会话记忆。", memory::MEMORY_SCHEMA),
     ("todo", "维护当前会话的任务清单。", todo::TODO_SCHEMA),
     ("time", time::TIME_DESCRIPTION, time::TIME_INPUT_SCHEMA),
     ("ask", ask::ASK_DESCRIPTION, ask::ASK_INPUT_SCHEMA),
+    (
+        "remind",
+        remind::REMOTE_REMIND_STATIC_DESCRIPTION,
+        remind::REMIND_INPUT_SCHEMA,
+    ),
 ];
 
 /// 远程聊天运行时真正保留的工具名，顺序与 [`REMOTE_CHAT_DEFS`] 一致。
 ///
 /// `restrict_remote_tools` 直接用它 retain，避免「前缀列了、运行时没有」或
 /// 反过来「运行时有、模型看不见」的两处漂移。
-pub const REMOTE_CHAT_TOOLS: &[&str] = &["memory", "todo", "time", "ask"];
+pub const REMOTE_CHAT_TOOLS: &[&str] = &["memory", "todo", "time", "ask", "remind"];
 
 pub struct ToolRegistry {
     tools: Vec<Box<dyn Tool>>,
     /// `None` 是交互操作员的默认：read/write/edit/bash 不收进某个目录。
     boundary: Option<WorkspaceBoundary>,
+    /// 「当前在远程通道里」的开关，与 `remind` 工具共享。
+    ///
+    /// 远程入口（QQ / 官方私聊）看不到服务器的本地收件箱，所以同一份
+    /// `remind` 工具在那里必须缺省投 `qq`；`restrict_remote_tools` 顺手把它拨上。
+    remind_remote: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl ToolRegistry {
@@ -186,7 +196,11 @@ impl ToolRegistry {
                 None => Box::new(delegate::DelegateTool::new()),
             },
         ];
-        Self { tools, boundary }
+        Self {
+            tools,
+            boundary,
+            remind_remote: None,
+        }
     }
 
     /// 当前注册表的工作区边界。默认交互注册表返回 `None`。
@@ -303,8 +317,24 @@ impl ToolRegistry {
             .push(Box::new(search::SearchTool::with_boundary(search_boundary)));
         reg.tools.push(Box::new(time::TimeTool::new()));
         reg.tools.push(Box::new(ask::AskTool::new()));
-        reg.tools.push(Box::new(remind::RemindTool::new(reminder)));
+        let remind_remote = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        reg.tools
+            .push(Box::new(remind::RemindTool::with_remote_flag(
+                reminder,
+                std::sync::Arc::clone(&remind_remote),
+            )));
+        reg.remind_remote = Some(remind_remote);
         reg
+    }
+
+    /// 远程聊天入口：把 `remind` 的缺省投递渠道切到该通道（`qq`）。
+    ///
+    /// 只改「没显式写 channel 时投哪儿」：模型显式给了 `local` / `both` 时照给定，
+    /// 毕竟有人就是想把提醒留在这台机器上。
+    pub fn set_remote_reminder_channel(&mut self) {
+        if let Some(flag) = &self.remind_remote {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     pub fn retain(&mut self, allowed: &[&str]) {

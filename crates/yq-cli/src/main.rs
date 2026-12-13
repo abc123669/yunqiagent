@@ -3838,6 +3838,17 @@ async fn cmd_serve(
         Some(life_cli::LifeNotifier::Onebot(actions.clone())),
     );
 
+    // ── 到点提醒的常驻投递 ──
+    //
+    // 心迹默认不开（`[life].enabled=false`），那时提醒只在 REPL / TUI /
+    // `yq notices --watch` 有人的时候才会响。serve 是长进程，正好补上这段空窗：
+    // 每 60 秒投一次，`qq` 渠道经 OneBot 出站队列真推回去。
+    // 并发安全由「先抢占、再投递」保证（迁移 028），与 REPL / TUI 同时跑也不重发。
+    let _reminder_loop = reminder_tick::spawn_resident_loop(
+        pool.clone(),
+        life_cli::LifeNotifier::Onebot(actions.clone()),
+    );
+
     let policy = TriggerPolicy::default();
     let mut self_id: i64 = 0;
 
@@ -4310,7 +4321,10 @@ async fn cmd_serve_official(probe: bool) -> Result<()> {
             dir: yq_life::reminders::default_notices_dir(),
         },
     };
-    let life_loop = life_cli::wire_life_on_serve(&app_cfg, &pool, Some(life_notifier));
+    let life_loop = life_cli::wire_life_on_serve(&app_cfg, &pool, Some(life_notifier.clone()));
+
+    // ── 到点提醒的常驻投递（同 serve：远程入口缺省回推该通道）──
+    let _reminder_loop = reminder_tick::spawn_resident_loop(pool.clone(), life_notifier);
 
     // ── 补发上次进程遗留的未投递回复 ──
     //

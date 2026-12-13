@@ -16,7 +16,7 @@ SEC-05 静态旁路清理转到补齐能力上限，这份文档就是那次转�
 `distributed_task` / `persona` / `fetch` / `search` / `time` / `ask`（索引 5–12）。
 schema 是编译期字面量，进固定区；新增只能追加在末尾（固定区变长一次，属重启边界）。
 远程聊天（QQ / 官方通道）走 `render_for_remote_chat`，只给 `memory` / `todo` /
-`time` / `ask`（前缀与运行时白名单同源于 `REMOTE_CHAT_DEFS` / `REMOTE_CHAT_TOOLS`）。
+`time` / `ask` / `remind`（前缀与运行时白名单同源于 `REMOTE_CHAT_DEFS` / `REMOTE_CHAT_TOOLS`）。
 
 **缺口**
 
@@ -56,7 +56,7 @@ schema 是编译期字面量，进固定区；新增只能追加在末尾（固�
 | 缺口 | 代码位置 | 影响 |
 |---|---|---|
 | ~~主动消息只能回到 QQ 会话~~（2026-12-13 部分补齐：`yq notices` 收件箱 + REPL 启动播报，读过的行不重复念，见 `crates/yq-cli/src/notices.rs`；同日再把收件箱接到桌面通知中心：`yq notices --desktop` 弹一次，`yq notices --watch <秒>` 常驻轮询、新通知一到就弹，Linux 走 `notify-send`、macOS 走 `osascript`，见 `crates/yq-cli/src/desktop_notify.rs`） | `crates/yq-cli/src/notify.rs:91`（注释里写着「预留给主动通知」） | ~~TUI 内弹窗~~（2026-12-13 已补：TUI 宿主每 30 秒轮询一次收件箱，新通知以「通知」署名直接落进对话，见 `crates/yq-cli/src/main.rs` 与 `crates/yq-tui/src/app.rs`）；剩 Windows 的系统通知（Windows 的气泡要 WinRT 或常驻进程托 `NotifyIcon`，没真机不做） |
-| ~~没有「到这个点提醒我」的语义~~（2026-12-12 已补：迁移 026 `life_reminders` + `yq life remind add/list/cancel` + 手动 `flush`；LifeLoop 每轮唤醒前轮询一次，到点按渠道投递——`local` 落盘 `~/.yunqiagent/notices/`、`qq` 走通知回调，见 `crates/yq-life/src/reminders.rs`） | `crates/yq-core/src/tools/remind.rs`（索引 13 的 `remind` 工具） | ~~「模型自己不会设提醒」~~（2026-12-13 已补：`remind` 追加在工具索引 13，`add / list / cancel` 三个动作，时间解析、渠道规范化与落库复用 `yq_life::reminders`，与 `yq life remind add` 同一张表同一套校验；没有数据库池的路径不接线、调用即诚实失败，不会出现「说设好了、库里没有」。见 `crates/yq-core/src/tools/remind.rs` 与 `crates/yq-cli/src/main.rs` 的 `remind_fn_for`）。剩一处：远程聊天白名单（`REMOTE_CHAT_TOOLS`）里仍没有 `remind`，QQ / 官方通道只能敲命令。~~心迹没开时提醒到点不会自己响~~（2026-12-13 已补：`crates/yq-cli/src/reminder_tick.rs` 把「投递已到点的 pending」搬到前台入口——REPL 每轮开头、TUI 的 30 秒轮询、`yq notices` 与 `--watch` 都先投递再念；`qq` 渠道没有远程出口时同样降级落本地收件箱；连不上库时最多等 3 秒就跳过，通知面板离线仍可用）。~~多个入口同时投递会把同一条提醒发两遍~~（2026-12-13 已补：迁移 028 加 `delivering` 中途态与 `claimed_at`，`flush_due_reminders` 改成「先抢占、再投递」——条件 UPDATE 只有一个赢家，投失败退回 `pending`，抢占超过 5 分钟视为进程已死并放回队列；见 `crates/yq-life/src/reminders.rs` 的 `claim_reminder` / `requeue_stale_claims`） |
+| ~~没有「到这个点提醒我」的语义~~（2026-12-12 已补：迁移 026 `life_reminders` + `yq life remind add/list/cancel` + 手动 `flush`；LifeLoop 每轮唤醒前轮询一次，到点按渠道投递——`local` 落盘 `~/.yunqiagent/notices/`、`qq` 走通知回调，见 `crates/yq-life/src/reminders.rs`） | `crates/yq-core/src/tools/remind.rs`（索引 13 的 `remind` 工具） | ~~「模型自己不会设提醒」~~（2026-12-13 已补：`remind` 追加在工具索引 13，`add / list / cancel` 三个动作，时间解析、渠道规范化与落库复用 `yq_life::reminders`，与 `yq life remind add` 同一张表同一套校验；没有数据库池的路径不接线、调用即诚实失败，不会出现「说设好了、库里没有」。见 `crates/yq-core/src/tools/remind.rs` 与 `crates/yq-cli/src/main.rs` 的 `remind_fn_for`）。~~远程聊天白名单（`REMOTE_CHAT_TOOLS`）里仍没有 `remind`，QQ / 官方通道只能敲命令~~（2026-12-13 已补：`remind` 进 `REMOTE_CHAT_DEFS` / `REMOTE_CHAT_TOOLS`（索引 4），远程会话里缺省渠道切到 `qq`（`restrict_remote_tools` 时拨上 `set_remote_reminder_channel`，模型显式写 `local` / `both` 仍以它为准）；serve / serve-official 另有常驻投递循环，见推进顺序第 23 条）~~心迹没开时提醒到点不会自己响~~（2026-12-13 已补：`crates/yq-cli/src/reminder_tick.rs` 把「投递已到点的 pending」搬到前台入口——REPL 每轮开头、TUI 的 30 秒轮询、`yq notices` 与 `--watch` 都先投递再念；`qq` 渠道没有远程出口时同样降级落本地收件箱；连不上库时最多等 3 秒就跳过，通知面板离线仍可用）。~~多个入口同时投递会把同一条提醒发两遍~~（2026-12-13 已补：迁移 028 加 `delivering` 中途态与 `claimed_at`，`flush_due_reminders` 改成「先抢占、再投递」——条件 UPDATE 只有一个赢家，投失败退回 `pending`，抢占超过 5 分钟视为进程已死并放回队列；见 `crates/yq-life/src/reminders.rs` 的 `claim_reminder` / `requeue_stale_claims`） |
 | ~~主动性没有「人设」维度~~（2026-12-13 已补：人格里能确定的**称呼 / 语气 / 禁忌词**进 planner 的 user 消息，分享文案按「跟谁说话」起草；禁忌词同时进确定性门禁——命中文案即 `discard 'persona_taboo'`，不靠模型自觉；人格文件缺失或损坏时 prompt 与门禁逐字回到旧行为，见 `crates/yq-life/src/persona.rs`、`crates/yq-life/src/share.rs`） | `crates/yq-life/src/planner.rs` | ~~「关系远近」在主动分享这一侧只到称呼与语气~~（2026-12-13 已补：`crates/yq-life/src/relationship.rs` 把关系做成确定性判据——**累计用户发言**与**认识天数**两个维度各给一档、取更不熟的那一档（陌生 / 认识 / 熟 / 老朋友），渲染成 planner user 消息里的一行分寸提示；只读 `sessions` 里 `role='user'` 的发言、计数按窗口上限渲染成「400+ 句」，统计失败只少一行、不阻塞唤醒。固定区（system 前缀）字节不变） |
 
 ## 四、人格与语气
@@ -93,7 +93,7 @@ schema 是编译期字面量，进固定区；新增只能追加在末尾（固�
 |---|---|---|
 | 只有 QQ 与终端两条真正的对话入口 | `Command` 枚举 | 微信 / 飞书 / Telegram / 邮件都要另写适配 |
 | 没有 HTTP API | `docs/first-usable.md`「不在范围内」 | 第三方或手机端无法接入 |
-| ~~没有系统级通知~~（2026-12-13 部分补齐：`crates/yq-cli/src/desktop_notify.rs` 接系统通知中心，`yq notices --desktop` / `--watch` 可用；不经过 shell、2 秒超时即收场、没有可用后端时如实说不支持） | `crates/yq-cli/src/notify.rs` | ~~后台任务结束仍不会自动弹窗~~（2026-12-13 已补：Life 循环的**主动分享**在没有远程通道（未配 OneBot 目标群 / 未配官方私聊 openid）时改投本地收件箱，`yq notices`、`--watch` 与 TUI 轮询都能看到，不再因为少配一个通道就彻底消失；见 `crates/yq-cli/src/life_cli.rs` 的 `LifeNotifier::Local` 与 `yq_life::reminders::append_notice_line`）。仍需要用户开着 `yq notices --watch` 才会弹系统通知——自动弹窗要常驻进程，未做 |
+| ~~没有系统级通知~~（2026-12-13 部分补齐：`crates/yq-cli/src/desktop_notify.rs` 接系统通知中心，`yq notices --desktop` / `--watch` 可用；不经过 shell、2 秒超时即收场、没有可用后端时如实说不支持） | `crates/yq-cli/src/notify.rs` | ~~后台任务结束仍不会自动弹窗~~（2026-12-13 已补：Life 循环的**主动分享**在没有远程通道（未配 OneBot 目标群 / 未配官方私聊 openid）时改投本地收件箱，`yq notices`、`--watch` 与 TUI 轮询都能看到，不再因为少配一个通道就彻底消失；见 `crates/yq-cli/src/life_cli.rs` 的 `LifeNotifier::Local` 与 `yq_life::reminders::append_notice_line`）。`serve` / `serve-official` 另有常驻投递循环（每 60 秒投一次已到点提醒，带远程出口），见推进顺序第 23 条；桌面通知仍需要用户开着 `yq notices --watch` 才会弹（自动弹窗要常驻进程，未做） |
 
 ## 推进顺序（后续每轮取一项，一个 PR）
 
@@ -124,6 +124,8 @@ schema 是编译期字面量，进固定区；新增只能追加在末尾（固�
 21. ~~**归档摘要别只记得首尾**：长会话的中间轮次也要有机会进会话归档，而不是只留开场与最后两句。~~ 已完成（2026-12-13，`build_session_summary` 等距采样 6 个点位、首尾必取、每条按预算裁剪；仍是抽取式，不是语义摘要，见 `crates/yq-cli/src/main.rs` 的 `session_summary_samples_middle_turns_not_just_edges`）。
 
 22. ~~**同一条提醒只响一次**：REPL、TUI、`yq notices --watch`、心迹与 serve 同时 flush 时， 到点提醒会被重复投递（先投、后标 delivered 的写法没有互斥）。~~ 已完成（2026-12-13，迁移 028 `delivering` + `claimed_at`，`claim_reminder` 条件 UPDATE 抢独占、`release_claim` 失败退回、`requeue_stale_claims` 收拾崩溃残局；真库用例 `concurrent_flushes_deliver_each_reminder_once_against_real_db` 与 `stale_claim_is_requeued_and_delivered_against_real_db` 已接进 `db-tests.yml`）。
+
+23. ~~**远程通道里也能设提醒，到点回推同一条通道**：QQ / 官方私聊说「明天九点提醒我」，此前只能落服务器的本地收件箱（那边看不见）。~~ 已完成（2026-12-13，`remind` 进远程白名单；远程会话缺省渠道为 `qq`，`RemindTool` 持共享开关、`restrict_remote_tools` 时拨上；`serve` / `serve-official` 加常驻投递循环 `reminder_tick::spawn_resident_loop`（60 秒一轮，`qq` 走 OneBot / 官方私聊出口，推不出去降级落本地收件箱）；与 REPL / TUI 同时跑不会重发，靠迁移 028 的先抢占再投递）。
 
 判断标准不是「功能有没有」，而是：用户隔一天回来，它记不记得；用户说一句含糊的，
 它会不会问；用户没开口，它该不该说。这三条不达标，就还是助手，不是伙伴。

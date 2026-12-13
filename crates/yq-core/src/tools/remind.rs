@@ -24,6 +24,7 @@
 //! 「这次提醒没有记下来」，也不假装已经设好 —— 设了不响比没设更伤人。
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use serde_json::Value;
@@ -33,7 +34,7 @@ use super::{Tool, ToolDefinition};
 use crate::error::ToolError;
 
 /// 参数 JSON Schema —— 编译期字面量，直接进固定区。
-pub const REMIND_INPUT_SCHEMA: &str = r#"{"type":"object","properties":{"action":{"type":"string","enum":["add","list","cancel"],"description":"add=设一条提醒；list=看看还有哪些没到点；cancel=撤掉一条"},"content":{"type":"string","description":"到点要说的话（1..=500 字符），如「给妈妈打电话」"},"when":{"type":"string","description":"什么时候提醒：+15m / in 2h / 1d，或带时区偏移的 RFC3339（如 2026-12-14T09:00:00+08:00）。相对时长按本机当前时间算"},"channel":{"type":"string","enum":["local","qq","both"],"description":"投递渠道，缺省 local：落本地通知收件箱，yq notices / TUI 都能看到"},"id":{"type":"string","description":"cancel 要撤的提醒 id（UUID，从 list 结果里拿）"},"all":{"type":"boolean","description":"list 时是否连已送达、已取消的一起列，缺省只看未到点"},"limit":{"type":"integer","description":"list 条数上限 1..=50，缺省 10"}},"required":["action"]}"#;
+pub const REMIND_INPUT_SCHEMA: &str = r#"{"type":"object","properties":{"action":{"type":"string","enum":["add","list","cancel"],"description":"add=设一条提醒；list=看看还有哪些没到点；cancel=撤掉一条"},"content":{"type":"string","description":"到点要说的话（1..=500 字符），如「给妈妈打电话」"},"when":{"type":"string","description":"什么时候提醒：+15m / in 2h / 1d，或带时区偏移的 RFC3339（如 2026-12-14T09:00:00+08:00）。相对时长按本机当前时间算"},"channel":{"type":"string","enum":["local","qq","both"],"description":"投递渠道，缺省跟随入口：终端入口缺省 local（落本机通知收件箱，yq notices / TUI 都能看到），远程入口（QQ / 官方私聊）缺省 qq（到点回推该通道）"},"id":{"type":"string","description":"cancel 要撤的提醒 id（UUID，从 list 结果里拿）"},"all":{"type":"boolean","description":"list 时是否连已送达、已取消的一起列，缺省只看未到点"},"limit":{"type":"integer","description":"list 条数上限 1..=50，缺省 10"}},"required":["action"]}"#;
 
 /// 未接线时的描述（诚实披露）。
 pub const REMIND_PLACEHOLDER_DESCRIPTION: &str =
@@ -51,6 +52,12 @@ pub const REMIND_PLACEHOLDER_DESCRIPTION: &str =
 ///
 /// 另一个好处是固定区不随接线状态变字节，KV-cache 更稳。
 pub const REMIND_STATIC_DESCRIPTION: &str = "记录定时提醒：用户说「明天九点提醒我…」「半小时后叫我一下」时用它落地，不必让他另开终端敲命令。when 支持 +15m / in 2h / 1d 或带偏移的 RFC3339；到点按渠道投递（缺省 local 落本地通知收件箱）";
+
+/// 远程入口（QQ / 官方私聊）里的固定区描述。
+///
+/// 与终端入口分开写，是因为「缺省投到哪里」不一样：终端缺省落本机收件箱，
+/// 远程缺省回推该通道。不写接线状态的理由同上（见 `REMIND_STATIC_DESCRIPTION`）。
+pub const REMOTE_REMIND_STATIC_DESCRIPTION: &str = "记录定时提醒：用户说「明天九点提醒我…」「半小时后叫我一下」时用它落地。when 支持 +15m / in 2h / 1d 或带偏移的 RFC3339；到点按渠道投递，这里缺省 qq（回推到当前聊天），推不出去会降级落本地收件箱";
 
 /// 已接线时的描述。
 ///
@@ -88,12 +95,39 @@ pub type RemindFn =
 /// remind 工具。`scheduler == None` 时诚实失败。
 pub struct RemindTool {
     scheduler: Option<RemindFn>,
+    /// 是否运行在远程通道（QQ / 官方私聊）里。
+    ///
+    /// 同一份工具定义在两处入口复用，但「缺省投到哪里」必须不同：
+    /// 终端入口的 `local` 是「本机收件箱，`yq notices` 就能看」，
+    /// 而 QQ 用户看不到服务器的收件箱 —— 那边缺省投 `local` 等于设了不响。
+    /// 因此远程会话里缺省改成 `qq`（走该通道的通知出口）。
+    remote_channel: Arc<AtomicBool>,
 }
 
 impl RemindTool {
     /// 构造。`None` = 未接线（诚实占位失败）。
     pub fn new(scheduler: Option<RemindFn>) -> Self {
-        Self { scheduler }
+        Self {
+            scheduler,
+            remote_channel: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// 用调用方持有的「远程通道」开关构造，便于会话在运行期切换入口。
+    pub fn with_remote_flag(scheduler: Option<RemindFn>, remote_channel: Arc<AtomicBool>) -> Self {
+        Self {
+            scheduler,
+            remote_channel,
+        }
+    }
+
+    /// 当前入口的缺省投递渠道。
+    fn default_channel(&self) -> &'static str {
+        if self.remote_channel.load(Ordering::Relaxed) {
+            "qq"
+        } else {
+            "local"
+        }
     }
 
     fn description(&self) -> &'static str {
@@ -116,7 +150,7 @@ impl Tool for RemindTool {
     }
 
     async fn execute(&self, args: Value) -> Result<String, ToolError> {
-        let op = parse_op(&args)?;
+        let op = parse_op_with_default(&args, self.default_channel())?;
         let Some(scheduler) = &self.scheduler else {
             return Err(ToolError::Other(
                 "提醒后端未接线（这条路径没有数据库连接），这次提醒**没有**记下来；\
@@ -131,7 +165,14 @@ impl Tool for RemindTool {
 }
 
 /// 把参数 JSON 校验并转成 [`RemindOp`]。纯函数，便于单测。
+///
+/// 缺省渠道为 `local`（终端入口）。
 pub fn parse_op(args: &Value) -> Result<RemindOp, ToolError> {
+    parse_op_with_default(args, "local")
+}
+
+/// 同 [`parse_op`]，但缺省渠道由调用方给（远程入口传 `qq`）。
+pub fn parse_op_with_default(args: &Value, default_channel: &str) -> Result<RemindOp, ToolError> {
     let action = args
         .get("action")
         .and_then(Value::as_str)
@@ -159,7 +200,7 @@ pub fn parse_op(args: &Value) -> Result<RemindOp, ToolError> {
                 .filter(|s| !s.is_empty())
                 .ok_or(ToolError::MissingArgument("when"))?;
             let channel = match args.get("channel").and_then(Value::as_str) {
-                None => "local".to_string(),
+                None => default_channel.to_string(),
                 Some(raw) => {
                     let lowered = raw.trim().to_ascii_lowercase();
                     match lowered.as_str() {
@@ -237,6 +278,64 @@ mod tests {
                 channel: "local".into(),
             }
         );
+    }
+
+    #[test]
+    fn add_defaults_to_the_entry_channel_and_explicit_channel_wins() {
+        // 远程入口（QQ / 官方私聊）缺省回推该通道：缺省投 local 在那边等于设了不响。
+        let op = parse_op_with_default(
+            &json!({"action": "add", "content": "吃饭", "when": "+1h"}),
+            "qq",
+        )
+        .expect("应解析成功");
+        assert_eq!(
+            op,
+            RemindOp::Add {
+                content: "吃饭".into(),
+                when: "+1h".into(),
+                channel: "qq".into(),
+            }
+        );
+        // 模型显式指定时以它为准（有人就是想把提醒留在这台机器上）。
+        let explicit = parse_op_with_default(
+            &json!({"action": "add", "content": "吃饭", "when": "+1h", "channel": "local"}),
+            "qq",
+        )
+        .expect("应解析成功");
+        assert_eq!(
+            explicit,
+            RemindOp::Add {
+                content: "吃饭".into(),
+                when: "+1h".into(),
+                channel: "local".into(),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn remote_entry_sends_qq_by_default_and_follows_the_shared_flag() {
+        let (scheduler, seen) = recording_scheduler();
+        let flag = Arc::new(AtomicBool::new(false));
+        let tool = RemindTool::with_remote_flag(Some(scheduler), Arc::clone(&flag));
+
+        tool.execute(json!({"action": "add", "content": "开会", "when": "+30m"}))
+            .await
+            .expect("终端入口应投 local");
+        // 同一个工具实例（会话内不重建注册表）切到远程通道后，缺省随之为 qq。
+        flag.store(true, Ordering::Relaxed);
+        tool.execute(json!({"action": "add", "content": "开会", "when": "+30m"}))
+            .await
+            .expect("远程入口应投 qq");
+
+        let seen = seen.lock().unwrap();
+        let channels: Vec<&str> = seen
+            .iter()
+            .map(|op| match op {
+                RemindOp::Add { channel, .. } => channel.as_str(),
+                other => panic!("只应有 add：{other:?}"),
+            })
+            .collect();
+        assert_eq!(channels, vec!["local", "qq"]);
     }
 
     #[test]

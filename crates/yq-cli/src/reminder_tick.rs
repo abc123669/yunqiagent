@@ -19,6 +19,16 @@
 //! · 读库/落盘失败只记 warn 并返回 0，绝不阻塞当前入口；下一轮再试。
 //! · 前台入口连不上库时（`yq notices` 离线可用）最多等
 //!   [`FLUSH_BUDGET`] 就放弃，不让一个通知面板因为数据库没起来而卡住。
+//!
+//! ## 常驻入口（serve / serve-official）
+//!
+//! REPL 与 TUI 是「有人敲一行就投一次」，可用户可能整个下午都不在终端前 ——
+//! 那时设下的提醒只会在下次打开终端时才响，等于不响。serve 本来就是长进程，
+//! 所以那里再加一条 [`spawn_resident_loop`]：每 60 秒投一次，并且带**远程出口**
+//! （[`LifeNotifier`]），让 QQ / 官方私聊里设的提醒到点真的推回那条通道。
+//!
+//! 并发安全由 `yq_life::reminders` 的「先抢占、再投递」保证：同一条提醒被
+//! REPL、TUI、常驻循环同时看见，也只有一个赢家发出去。
 
 use std::path::Path;
 use std::time::Duration;
@@ -30,6 +40,12 @@ use sqlx::PgPool;
 /// 库在本机时这条路径是毫秒级；给 3 秒是为了「数据库在别的机器/隧道还没起来」
 /// 时不至于把 `yq notices` 拖住 —— 通知面板离线也该立刻可用。
 pub const FLUSH_BUDGET: Duration = Duration::from_secs(3);
+
+/// 常驻入口的轮询间隔。
+///
+/// 60 秒：提醒的最小粒度就是分钟（`+15m` / `09:00`），再密只是空转读库，
+/// 再稀会让「九点整」变成「九点零几分」。
+pub const RESIDENT_INTERVAL: Duration = Duration::from_secs(60);
 
 /// 把已到点的提醒投递出去，返回本次送达条数。
 ///
@@ -76,6 +92,48 @@ pub async fn flush_due_from_config() -> usize {
     }
 }
 
+/// 常驻投递循环：给 `serve` / `serve-official` 这类长进程用。
+///
+/// 与 [`flush_due`] 的区别只有两点：带**远程出口**（`qq` 渠道真能推回去），
+/// 以及每 [`RESIDENT_INTERVAL`] 自己跑一轮。返回的句柄由调用方持有 ——
+/// 丢掉它不会停掉循环，只是再也没法 join。
+///
+/// 失败一律只记 warn：这条路径挂在服务主循环旁边，任何一次库抖动
+/// 都不该影响消息处理。
+pub fn spawn_resident_loop(
+    pool: PgPool,
+    notifier: crate::life_cli::LifeNotifier,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let dir = yq_life::reminders::default_notices_dir();
+        let mut ticker = tokio::time::interval(RESIDENT_INTERVAL);
+        // 落后就补齐下一拍，不追赶历史：服务忙时宁可晚 60 秒，也别连发一串。
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            let sink: yq_life::NotifySinkResult = {
+                let notifier = notifier.clone();
+                std::sync::Arc::new(move |text: String| {
+                    let notifier = notifier.clone();
+                    Box::pin(async move { notifier.deliver(text).await })
+                })
+            };
+            match yq_life::reminders::flush_due_reminders(
+                &pool,
+                Some(&sink),
+                &dir,
+                chrono::Utc::now(),
+            )
+            .await
+            {
+                Ok(0) => {}
+                Ok(delivered) => tracing::info!("常驻入口投递到点提醒 {delivered} 条"),
+                Err(error) => tracing::warn!("常驻入口投递到点提醒失败（下一轮再试）: {error}"),
+            }
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -85,5 +143,12 @@ mod tests {
         // 通知面板不能因为数据库没起来而卡住：预算必须是秒级，不是分钟级。
         assert!(FLUSH_BUDGET <= Duration::from_secs(5));
         assert!(!FLUSH_BUDGET.is_zero());
+    }
+
+    #[test]
+    fn resident_interval_is_minute_scale() {
+        // 提醒的最小粒度是分钟：间隔太密只是空转，太稀会让「九点整」走样。
+        assert!(RESIDENT_INTERVAL >= Duration::from_secs(30));
+        assert!(RESIDENT_INTERVAL <= Duration::from_secs(300));
     }
 }
