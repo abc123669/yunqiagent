@@ -71,7 +71,7 @@ CI 全绿，并且和仍在认领中的路径没有冲突，就可以合。云�
 
 | 代理 | 车道 | 分支 | 触及路径 | PR | 开始（Asia/Shanghai） |
 | --- | --- | --- | --- | --- | --- |
-| 小云 | A | patrol/reminder-dst | `yq-life/src/reminders.rs`、`yq-life/Cargo.toml`、`yq-cli/src/{main,life_cli}.rs`、`docs/{capability-gaps,upgrade-ledger}.md` | TBD | 2026-12-14 02:25 |
+| 小云 | A | patrol/reminder-dst | `yq-life/src/reminders.rs`、`yq-life/Cargo.toml`、`yq-cli/src/{main,life_cli}.rs`、`docs/{capability-gaps,upgrade-ledger}.md` | [#161](https://github.com/abc123669/yunqiagent/pull/161) | 2026-12-14 02:25 |
 | （空，待云栖点名） | B | — | — | — | — |
 
 - 2026-12-13 05:45 起的 Lane A 占用（`patrol/probe-retry`）：构建可靠性——`registry::probe_path` 探测失败（启动错误 / 超时 / 非零退出）重试一次并把最后一次原因写进 debug 日志；起因是 PR #136 的 `fmt + clippy + test` 里 `adapters::agy::tests::agy_detect_and_recover_contract` 偶发失败（重跑即过）。只碰 `crates/yq-hub/src/registry.rs` 与本文件。随本 PR 合入后释放。
