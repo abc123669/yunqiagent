@@ -51,19 +51,26 @@ impl Card {
 }
 
 pub async fn inbox(pool: &PgPool) -> Result<Vec<Card>> {
-    Ok(sqlx::query_as(
-        "SELECT * FROM companion_inbox ORDER BY overdue DESC NULLS LAST,
-            due_at NULLS LAST,created_at DESC,id DESC LIMIT 32",
-    )
+    let mut cards = sqlx::query_as::<_, Card>(agenda_sql!(
+        "SELECT * FROM visible_inbox ORDER BY overdue DESC NULLS LAST,
+            due_at NULLS LAST,created_at DESC,id DESC LIMIT 32"
+    ))
     .fetch_all(pool)
-    .await?)
+    .await?;
+    for card in &mut cards {
+        if card.kind == "withdrawal" {
+            card.step_title = None;
+            card.due_at = None;
+        }
+    }
+    Ok(cards)
 }
 
 /// Read through the live inbox, not the history table. Once stale, no old
 /// text can be recovered by guessing its card number.
 pub async fn explain(pool: &PgPool, id: i64) -> Result<String> {
     use std::fmt::Write;
-    let c: Card = sqlx::query_as("SELECT * FROM companion_inbox WHERE id=$1")
+    let c: Card = sqlx::query_as(agenda_sql!("SELECT * FROM visible_inbox WHERE id=$1"))
         .bind(id)
         .fetch_optional(pool)
         .await?
@@ -156,13 +163,12 @@ pub(crate) fn interval(hours: i32, score: i16) -> i32 {
 /// paths or observes an empty batch. One transaction includes the review log.
 pub async fn pulse(pool: &PgPool, limit: i64) -> Result<Pulse> {
     let mut tx = pool.begin().await?;
-    let paths = sqlx::query_as::<_, (i64, i32, i16)>(
+    let paths = sqlx::query_as::<_, (i64, i32, i16)>(agenda_sql!(
         "SELECT p.id,p.cadence_hours,p.attention FROM companion_paths p
          WHERE p.status='active' AND p.next_review<=now()
-           AND (p.rest_until IS NULL OR p.rest_until<=now())
-           AND NOT EXISTS(SELECT FROM companion_muted m WHERE m.topic=p.topic)
-         ORDER BY next_review,id LIMIT $1 FOR UPDATE SKIP LOCKED",
-    )
+           AND p.id IN (SELECT id FROM visible)
+         ORDER BY next_review,id LIMIT $1 FOR UPDATE OF p SKIP LOCKED"
+    ))
     .bind(limit.clamp(1, 32))
     .fetch_all(&mut *tx)
     .await?;
@@ -249,10 +255,12 @@ pub async fn feedback(pool: &PgPool, id: i64, choice: Feedback) -> Result<Adapta
         .await?
         .context("找不到这条跟进")?;
     let p = super::paths::lock(&mut tx, path_id, None).await?;
-    let alive: bool = sqlx::query_scalar("SELECT EXISTS(SELECT FROM companion_inbox WHERE id=$1)")
-        .bind(id)
-        .fetch_one(&mut *tx)
-        .await?;
+    let alive: bool = sqlx::query_scalar(agenda_sql!(
+        "SELECT EXISTS(SELECT FROM visible_inbox WHERE id=$1)"
+    ))
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await?;
     ensure!(alive, "这条跟进已失效、静音或已处理，请先刷新");
     let (action, shift, pause): (&str, i16, i32) = match choice {
         Feedback::Useful => ("useful", 1, 0),

@@ -152,8 +152,13 @@ impl Artifact {
     }
 }
 
+const BRIEF: &str = agenda_sql!(
+    "SELECT * FROM companion_brief WHERE path_id=$1 AND path_id IN (SELECT id FROM visible)"
+);
+const DRAFT: &str = agenda_sql!("SELECT * FROM visible_drafts WHERE id=$1");
+
 pub async fn preview(pool: &PgPool, id: i64) -> Result<Brief> {
-    let b: Brief = sqlx::query_as("SELECT * FROM companion_brief WHERE path_id=$1")
+    let b: Brief = sqlx::query_as(BRIEF)
         .bind(id)
         .fetch_optional(pool)
         .await?
@@ -201,7 +206,7 @@ pub(crate) async fn reserve_locked(
 pub async fn reserve(pool: &PgPool, id: i64, route: &str, seal: &str) -> Result<Reservation> {
     let mut tx = pool.begin().await?;
     crate::paths::lock(&mut tx, id, None).await?;
-    let brief: Brief = sqlx::query_as("SELECT * FROM companion_brief WHERE path_id=$1")
+    let brief: Brief = sqlx::query_as(BRIEF)
         .bind(id)
         .fetch_optional(&mut *tx)
         .await?
@@ -239,10 +244,11 @@ pub async fn publish(
     let value = serde_json::to_value(&item)?;
     let mut tx = pool.begin().await?;
     crate::paths::lock(&mut tx, r.brief.path_id, None).await?;
-    let ok = sqlx::query(
+    let ok = sqlx::query(agenda_sql!(
         "UPDATE companion_drafts d SET state='ready',payload=$2,tokens=$3
-         FROM companion_publishable b WHERE d.id=$1 AND b.id=d.id AND d.state='reserved'",
-    )
+         FROM companion_publishable b WHERE d.id=$1 AND b.id=d.id AND d.state='reserved'
+           AND d.path_id IN (SELECT id FROM visible)"
+    ))
     .bind(r.id)
     .bind(value)
     .bind(tokens.map(i64::from))
@@ -297,7 +303,7 @@ impl Draft {
 }
 
 pub async fn read(pool: &PgPool, id: i64) -> Result<Draft> {
-    let mut d: Draft = sqlx::query_as("SELECT * FROM companion_ready WHERE id=$1")
+    let mut d: Draft = sqlx::query_as(DRAFT)
         .bind(id)
         .fetch_optional(pool)
         .await?
@@ -317,10 +323,10 @@ pub struct Summary {
 }
 
 pub async fn list(pool: &PgPool) -> Result<Vec<Summary>> {
-    Ok(sqlx::query_as(
+    Ok(sqlx::query_as(agenda_sql!(
         "SELECT id,path_id,topic,payload->>'title' AS title,origin,expires_at
-        FROM companion_ready ORDER BY started_at DESC,id DESC LIMIT 32",
-    )
+        FROM visible_drafts ORDER BY started_at DESC,id DESC LIMIT 32"
+    ))
     .fetch_all(pool)
     .await?)
 }
@@ -347,22 +353,23 @@ pub async fn adopt(pool: &PgPool, id: i64, review: &str) -> Result<Vec<crate::pa
         .await?
         .context("没有该草稿")?;
     crate::paths::lock(&mut tx, path_id, None).await?;
-    let d: Draft = sqlx::query_as("SELECT * FROM companion_ready WHERE id=$1")
+    let d: Draft = sqlx::query_as(DRAFT)
         .bind(id)
         .fetch_optional(&mut *tx)
         .await?
         .context("草稿已失效或已处理")?;
     ensure!(d.seal()? == review, "请核对这份草稿再采纳");
-    let b: Brief = sqlx::query_as("SELECT * FROM companion_brief WHERE path_id=$1")
+    let b: Brief = sqlx::query_as(BRIEF)
         .bind(path_id)
         .fetch_one(&mut *tx)
         .await?;
     let item = Artifact::parse(&d.payload.to_string(), &b)?;
-    let adopted = sqlx::query(
+    let adopted = sqlx::query(agenda_sql!(
         "UPDATE companion_drafts d SET state='adopted' FROM companion_brief b
         WHERE d.id=$1 AND d.state='ready' AND d.expires_at>clock_timestamp()
-         AND b.path_id=d.path_id AND b.basis=d.basis AND b.version=d.version RETURNING d.id",
-    )
+         AND d.id IN (SELECT id FROM visible_drafts)
+         AND b.path_id=d.path_id AND b.basis=d.basis AND b.version=d.version RETURNING d.id"
+    ))
     .bind(id)
     .fetch_optional(&mut *tx)
     .await?;

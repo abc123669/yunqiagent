@@ -38,7 +38,7 @@ async fn catalogue(
     hours: i32,
 ) -> Result<Series> {
     ensure!((1..=168).contains(&hours), "工作室委托有效期为 1–168 小时");
-    let mut brief: Brief = sqlx::query_as("SELECT * FROM companion_brief WHERE path_id=$1")
+    let mut brief: Brief = sqlx::query_as(super::BRIEF)
         .bind(path.id)
         .fetch_optional(&mut **tx)
         .await?
@@ -182,17 +182,18 @@ async fn eligible(
     route: &str,
     ticket: Option<i64>,
 ) -> Result<Option<Eligible>> {
-    Ok(sqlx::query_as(
+    Ok(sqlx::query_as(agenda_sql!(
         "SELECT t.id AS ticket,t.input_hash,b.* FROM companion_tickets t
          JOIN companion_paths p ON p.id=t.path_id AND t.epoch=p.planning_epoch
          JOIN companion_brief b ON b.path_id=p.id
          LEFT JOIN companion_next_step s ON s.path_id=p.id
          WHERE t.route=$1 AND ($2::bigint IS NULL OR t.id=$2)
+         AND p.id IN (SELECT id FROM visible)
          AND t.step_id IS NOT DISTINCT FROM s.id
          AND t.revoked_at IS NULL AND t.draft_id IS NULL AND t.expires_at>clock_timestamp()
          AND NOT EXISTS(SELECT FROM companion_drafts d WHERE d.path_id=p.id AND d.basis=b.basis)
-         ORDER BY t.id LIMIT 1 FOR UPDATE OF p,t SKIP LOCKED",
-    )
+         ORDER BY t.id LIMIT 1 FOR UPDATE OF p,t SKIP LOCKED"
+    ))
     .bind(route)
     .bind(ticket)
     .fetch_optional(&mut **tx)
@@ -245,10 +246,11 @@ pub async fn claim(pool: &PgPool, route: &str) -> Result<Option<Reservation>> {
 }
 
 pub async fn valid(pool: &PgPool, id: i64) -> Result<bool> {
-    Ok(
-        sqlx::query_scalar("SELECT EXISTS(SELECT FROM companion_publishable WHERE id=$1)")
-            .bind(id)
-            .fetch_one(pool)
-            .await?,
-    )
+    Ok(sqlx::query_scalar(agenda_sql!(
+        "SELECT EXISTS(SELECT FROM companion_publishable p JOIN companion_drafts d USING(id)
+             WHERE p.id=$1 AND d.path_id IN (SELECT id FROM visible))"
+    ))
+    .bind(id)
+    .fetch_one(pool)
+    .await?)
 }

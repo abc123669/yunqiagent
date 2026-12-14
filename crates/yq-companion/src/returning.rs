@@ -114,10 +114,11 @@ pub async fn read(pool: &PgPool, owner_since: Option<DateTime<Utc>>) -> Result<D
             .await?;
         ensure!(since <= now, "起点不能晚于数据库当前时间");
     }
-    let Json(digest) = sqlx::query_scalar::<_, Json<Digest>>(include_str!("returning.sql"))
-        .bind(owner_since)
-        .fetch_one(&mut *tx)
-        .await?;
+    let Json(digest) =
+        sqlx::query_scalar::<_, Json<Digest>>(agenda_sql!(include_str!("returning.sql")))
+            .bind(owner_since)
+            .fetch_one(&mut *tx)
+            .await?;
     tx.commit().await?;
     Ok(digest)
 }

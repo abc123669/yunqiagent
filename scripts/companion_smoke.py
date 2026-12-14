@@ -1119,6 +1119,109 @@ def vault_votes(r, c):
     print('PASS no older daily vote reappears on restore after a deletion or edit; independent agreement survives')
 
 
+def quiet_studio(r, c):
+    def s(*args):
+        return c('studio', *args)
+
+    def refused(*args):
+        try:
+            s(*args)
+        except RuntimeError:
+            return
+        raise AssertionError(args[0])
+
+    r.chat('以后我说小屿，指的是北岛画册。')
+    r.server.reply = json.dumps({
+        'title': '云影', 'paragraphs': ['把远处的一排松树放在画面下方。'],
+        'based_on': ['purpose'], 'question': None,
+        'steps': [{'title': '整理草稿', 'done_when': '草稿有三句话', 'after': None}],
+    }, ensure_ascii=False)
+    r.server.usage = {'prompt_tokens': 12, 'completion_tokens': 17, 'total_tokens': 29}
+    muted = c('start', '雾山摄影', '拍一本小屿的纪念册')['id']
+    control = c('start', '松林摄影', '记录山里的月光')['id']
+    preview = s('preview', muted)
+    for path in (muted, control):
+        ticket = s('series', path)['series']
+        s('grant', path, '--confirm', ticket['confirm'])
+    before = len(r.server.captured)
+    r.command('continuity', 'mute', '北岛画册')
+    # Do not spend the first, now-hidden ticket or starve the independent one.
+    assert s('tick')['status'] == 'ready' and s('tick')['status'] == 'idle'
+    assert s('status', muted)[0]['status'] == 'open'
+    assert s('status', control)[0]['status'] == 'spent'
+    assert json.loads(r.server.captured[-1]['messages'][-1]['content'])['topic'] == '松林摄影'
+    refused('preview', muted)
+    refused('series', muted)
+    refused('prepare', muted, '--confirm', preview['confirm'])
+    assert len(r.server.captured) == before + 1
+    assert s('revoke', muted)['revoked'] == 1
+    r.command('continuity', 'unmute', '北岛画册')
+    assert s('tick')['status'] == 'idle'
+    # A mute after the request cannot unsend the prompt. Keep the accounting,
+    # not the reply. No second attempt, and no plan change on the owner's behalf.
+    r.server.on_request = lambda: r.command('continuity', 'mute', '北岛画册')
+    refused('prepare', muted, '--confirm', s('preview', muted)['confirm'])
+    r.server.on_request = None
+    assert len(r.server.captured) == before + 2
+    assert r.sql(f"""SELECT state,tokens,payload IS NULL FROM companion_drafts
+                     WHERE path_id={muted}""") == 'obsolete|29|t'
+    assert not c('show', muted)['steps']
+    print('PASS muted alias blocks studio and skips to an independent ticket; in-flight mute keeps usage but no draft')
+
+
+def quiet_agenda(r, c):
+    r.chat('以后我说小屿，指的是北岛画册。')
+    r.chat('关于随身物品，我还要带上小屿的船票。')
+    pin = c('start', '海岸游记', '把小屿随笔编成相册')['id']
+    c('add', pin, '挑选相片')
+    regular = c('start', '星空摄影', '拍一张银河')['id']
+    c('add', regular, '选好机位')
+    other = c('start', '演出节目', '制作一首曲子')['id']
+    first = c('add', other, '准备乐器')['id']
+    c('add', other, '加入小屿的白羽旋律', '--after', first)
+    promise = c('start', '随身物品', '带齐物品')['id']
+    hold = c('start', '暂休手记', '慢慢游泳')['id']
+    c('add', hold, '记录游泳配速')
+    c('handoff', pin)
+    c('pulse')
+    r.sql(f"""INSERT INTO companion_drafts(path_id,version,basis,route,state,origin,payload)
+        SELECT path_id,version,basis,repeat('a',64),'ready','manual',
+               jsonb_build_object('title',CASE WHEN path_id={pin} THEN '沿途剪影' ELSE '小屿星图' END)
+        FROM companion_brief WHERE path_id IN ({pin},{regular})""")
+    cards = {card['path_id']: card['id'] for card in c('inbox')}
+    r.inspect('desktop', '/接着', ['小屿', '挑选相片'])
+    assert len(c('studio', 'list')) == 2 and len(cards) == 5
+    c('later', cards[hold], 12)
+    r.command('continuity', 'mute', '北岛画册')
+    hidden = ['小屿', '海岸游记', '演出节目', '船票', '暂休手记', '沿途剪影']
+    r.inspect('desktop', '/接着', ['没有可用的接力点'], hidden)
+    r.inspect('repl', '/今日', ['选好机位'], hidden)
+    r.inspect('desktop', '/跟进', ['选好机位'], hidden)
+    r.inspect('desktop', '/我们', ['选好机位'], hidden)
+    r.inspect('desktop', '/回来', ['旅程待看 1 段', '待审作品 0 份'], hidden)
+    r.inspect('desktop', f'/为什么 {cards[promise]}', ['已失效'], hidden)
+    assert c('pickup') is None and c('studio', 'list') == []
+    assert [card['path_id'] for card in c('inbox')] == [regular]
+    for args in [('useful', cards[promise]), ('handoff', pin)]:
+        try:
+            c(*args)
+        except RuntimeError as error:
+            assert '静音' in str(error), error
+        else:
+            raise AssertionError(args)
+    assert '小屿' in c('show', pin)['path']['purpose']
+    r.probe('quiet handoff', '接着上次。', [], hidden + ['挑选相片'])
+    r.probe('quiet named journey', '海岸游记现在有没有进展？', [], ['小屿', '挑选相片'])
+    r.probe('unrelated journey', '星空摄影下一步呢？', ['选好机位'], hidden)
+    assert all(x['passed'] for x in r.checks), r.checks
+    c('start', '小屿', '这个名称也在静音中')
+    assert c('pulse')['created'] == 0
+    r.command('continuity', 'unmute', '北岛画册')
+    r.inspect('desktop', '/今日', ['海岸游记', '演出节目'], ['暂休手记'])
+    assert len(c('studio', 'list')) == 2
+    print('PASS muted purpose, dependent step, card quote, draft title and snooze across desk, inbox, digest and chat')
+
+
 def quiet_recall(r, c):
     r.chat('以后我说小屿，指的是北岛画册。')
     r.chat('关于封面配色，我决定用松石绿。')
@@ -1184,7 +1287,7 @@ def privacy(r, c):
     print('PASS exact-session private cutoff, no orphan replies, next safe exchange resumes, missing-column fallback')
 
 
-CASES = {case.__name__:case for case in (journey, attention, handoff, changes, controls, receipt_recovery, receipt_lock, returning, return_guards, notes, note_guards, note_concurrency, checkins, checkin_guards, checkin_concurrency, concurrency, tuning, studio, tickets, ticket_race, home, almanac, vault, restore, vault_quiet, vault_votes, quiet_recall, privacy,)}
+CASES = {case.__name__:case for case in (journey, attention, handoff, changes, controls, receipt_recovery, receipt_lock, returning, return_guards, notes, note_guards, note_concurrency, checkins, checkin_guards, checkin_concurrency, concurrency, tuning, studio, tickets, ticket_race, home, almanac, vault, restore, vault_quiet, vault_votes, quiet_recall, quiet_agenda, quiet_studio, privacy,)}
 
 
 def main():

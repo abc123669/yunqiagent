@@ -136,8 +136,17 @@ def exercise(r, previous):
     assert c("pickup")["choice_state"] == "withdrawn"
     assert "决定已撤回" in read("pickup")
     assert all("核对长焦机位" not in read(s) for s in SCOPES)
+    # Even a newly added step is not a replacement for an explicit decision.
+    c("add", i, "备选机位", "--due", "2099-01-02T00:00:00Z")
     c("pulse")
     assert "决定已撤回" in read("inbox")
+    assert "备选机位" in str(c("show", i))
+    assert c("pickup")["step_title"] is None and c("pickup")["due_at"] is None
+    assert all("备选机位" not in str(c(s)) for s in ("home", "today", "inbox"))
+    assert all("备选机位" not in read(s) for s in SCOPES)
+    r.inspect("desktop", "/接着", ["决定已撤回"], ["备选机位", "核对长焦机位"])
+    r.probe("withdrawn handoff", "接着上次。", ["决定已撤回"], ["备选机位", "核对长焦机位"])
+    assert r.checks[-1]["passed"], r.checks[-1]
     r.chat("关于远湾手帐，改成广角，之前的决定作废。")
     r.inspect("repl", "/回忆 远湾手帐", ["改成广角"], ["改用长焦", "之前的决定作废"])
     assert c("pickup")["choice_state"] == "decided" and "先复核" in read("pickup")
@@ -148,6 +157,8 @@ def exercise(r, previous):
     r.chat("以后我说远湾手帐，指的是远湾原本。")
     r.command("continuity", "mute", "远湾原本")
     assert all("远湾手帐" not in read(s) for s in SCOPES)
+    assert c("pickup") is None and "远湾手帐" not in str(c("home"))
+    r.inspect("desktop", "/接着", ["没有可用的接力点"], ["远湾手帐"])
     r.sql("REVOKE SELECT ON public.companion_nexus_home FROM reader_home")
     assert request("reader_home", "home")["code"] == "storage"
     assert read("today")

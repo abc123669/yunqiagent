@@ -340,18 +340,18 @@ pub struct Next {
 }
 
 pub async fn today(pool: &PgPool) -> Result<Vec<Next>> {
-    Ok(sqlx::query_as(
-        "SELECT p.id,p.version,p.topic,p.purpose,s.id AS next_id,s.title AS next_title,
-          s.due_at,g.status AS goal_status,a.waiting,a.done
-         FROM companion_paths p
-         LEFT JOIN companion_next_step s ON s.path_id=p.id
-         LEFT JOIN agent_goals g ON g.id=p.goal_id
+    Ok(sqlx::query_as(agenda_sql!(
+        "SELECT p.id,p.version,p.topic,p.purpose,f.step_id AS next_id,
+          CASE WHEN f.choice_state IS DISTINCT FROM 'withdrawn' THEN f.step_title END AS next_title,
+          CASE WHEN f.choice_state IS DISTINCT FROM 'withdrawn' THEN f.due_at END AS due_at,
+          f.goal_status,a.waiting,a.done
+         FROM companion_paths p JOIN companion_frontier f ON f.path_id=p.id
          CROSS JOIN LATERAL (SELECT count(*) FILTER (WHERE status='waiting') AS waiting,
                              count(*) FILTER (WHERE status='done') AS done
                            FROM companion_steps WHERE path_id=p.id) a
-         WHERE p.status='active' AND NOT EXISTS (SELECT FROM companion_muted WHERE topic=p.topic)
-         ORDER BY s.due_at NULLS LAST,p.updated_at DESC,p.id LIMIT 32",
-    )
+         WHERE p.id IN (SELECT id FROM visible)
+         ORDER BY due_at NULLS LAST,p.updated_at DESC,p.id LIMIT 32"
+    ))
     .fetch_all(pool)
     .await?)
 }

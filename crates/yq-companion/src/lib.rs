@@ -1,6 +1,18 @@
 //! A personal agenda independent of whichever model, client or gateway is live.
 //! Writes are explicit owner actions. No tool dispatch or goal mutation here.
 
+// Reuse the return digest's visibility gate before limits and live lookups.
+// This is owner-side SQL only. Nexus readers still read one granted view
+// apiece; they never need this query or access to the underlying tables.
+macro_rules! agenda_sql {
+    ($tail:expr) => {
+        concat!(
+            include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/agenda.sql")),
+            $tail
+        )
+    };
+}
+
 pub mod almanac;
 pub mod checkins;
 pub mod home;

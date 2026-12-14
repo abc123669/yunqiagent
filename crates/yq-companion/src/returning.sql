@@ -1,20 +1,7 @@
 -- One snapshot; all evidence and deadlines are evaluated at transaction now().
 -- This is not an audit export: do not project transcripts, draft contents,
 -- reminder bodies, goal titles, old step wording or any delivery destination.
-WITH quiet AS MATERIALIZED (
-    SELECT topic FROM companion_quiet_topics
-    WHERE EXISTS (SELECT FROM companion_muted)
-), visible AS MATERIALIZED (
-    SELECT p.id, p.topic, p.status
-    FROM companion_paths p
-    WHERE p.status <> 'paused' AND (p.rest_until IS NULL OR p.rest_until <= now())
-      AND NOT EXISTS (
-        SELECT FROM quiet q WHERE strpos(lower(p.topic),q.topic)>0
-          OR strpos(lower(p.purpose),q.topic)>0
-          OR EXISTS (SELECT FROM companion_steps s WHERE s.path_id=p.id
-                     AND s.status='waiting' AND strpos(lower(s.title),q.topic)>0)
-      )
-), live AS MATERIALIZED (
+, live AS MATERIALIZED (
     SELECT f.* FROM companion_frontier f JOIN visible v ON v.id=f.path_id
 ), due AS MATERIALIZED (
     SELECT ticket,topic,due_at,turn_no
@@ -28,12 +15,12 @@ WITH quiet AS MATERIALIZED (
         CASE WHEN f.overdue AND f.choice_state IS DISTINCT FROM 'withdrawn'
              THEN f.due_at END AS due_at
     FROM live f
-    LEFT JOIN companion_inbox r ON r.path_id=f.path_id AND r.created_at<=now()
+    LEFT JOIN visible_inbox r ON r.path_id=f.path_id AND r.created_at<=now()
     WHERE f.choice_state='withdrawn' OR (f.step_id IS NOT NULL AND f.step_title IS NULL)
        OR f.overdue OR r.id IS NOT NULL
 ), drafts AS MATERIALIZED (
     SELECT d.id,d.path_id,d.topic,d.started_at,d.expires_at
-    FROM companion_ready d JOIN visible p ON p.id=d.path_id
+    FROM visible_drafts d
     WHERE d.started_at<=now()
 ), edits AS (
     -- Distinguish owner actions from scheduling, feedback and automated polling.
