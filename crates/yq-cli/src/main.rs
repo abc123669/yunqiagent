@@ -17,6 +17,7 @@
 //!     cargo run -p yq-cli -- --debug-cache-prefix repl
 
 mod agent;
+mod carry_goals;
 mod checkpoint;
 mod clean_target;
 mod companion;
@@ -78,6 +79,8 @@ enum Command {
     DesktopStdio,
     /// Yunqi Nexus 专用单帧桥接：只读手帐或无工具聊天，不加载桌面配置。
     NexusStdio,
+    /// 从隔离的 main 029 备份核对提醒和目标。只按明确选择复制未完目标到空白 3.0，全部暂停
+    CarryGoals(carry_goals::Args),
     /// 运行数据库迁移。先用 --check 只读确认，不要混用 main 与 3.0 的 029
     Migrate {
         /// 只核对迁移记录与关键结构标记，不写库
@@ -493,11 +496,11 @@ async fn main() -> Result<()> {
         .init();
 
     // Keep dotenv before clap for normal commands (e.g. YQ_MASTER_BIND),
-    // but never discover working-directory credentials for Nexus.
+    // but never discover working-directory credentials for isolated entry points.
     let restricted = std::env::args_os()
         .skip(1)
         .find(|arg| !arg.to_string_lossy().starts_with('-'))
-        .is_some_and(|cmd| cmd == "nexus-stdio");
+        .is_some_and(|cmd| cmd == "nexus-stdio" || cmd == "carry-goals");
     if !restricted {
         let _ = dotenvy::dotenv();
     }
@@ -505,6 +508,7 @@ async fn main() -> Result<()> {
 
     match cli.command {
         Command::NexusStdio => nexus::run().await,
+        Command::CarryGoals(args) => carry_goals::run(args).await,
         Command::DesktopStdio => desktop::run().await,
         Command::Migrate { check: true, json } => cmd_check_migrations(json).await,
         Command::Migrate { check: false, .. } => cmd_migrate().await,

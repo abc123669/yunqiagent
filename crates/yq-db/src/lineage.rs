@@ -7,8 +7,10 @@ use std::fmt::{self, Write};
 // SHA-384 of 982aa4f6f5f510eb2e5dfc9037a4cd5be6f3637a:
 // crates/yq-db/migrations/029_life_reminder_repeat.sql, LF and CRLF.
 // Both are *rejection* signatures, never substitutes for an embedded checksum.
+/// Original LF blob, for identifying a read-only backup, never for migration.
+pub const MAIN_158_SHA384: &str = "242edd8df684b40b0aa9f9831cea4ddeb582391aa05bd77a3aded89755d8bd0d41bb762593d7d30a3603b6f7445f3f67";
 const MAIN_REPEAT: [&str; 2] = [
-    "242edd8df684b40b0aa9f9831cea4ddeb582391aa05bd77a3aded89755d8bd0d41bb762593d7d30a3603b6f7445f3f67",
+    MAIN_158_SHA384,
     "be537a31e368a7240a534e553ada73d20adf908e2d70561313bcedcb8ef3609b1f5f8550876a9de25bb8bd3d9841dbaf",
 ];
 
