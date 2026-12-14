@@ -27,3 +27,8 @@ regex       = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[dev-dependencies]
+# 真库用例（tests/steer_tool_db.rs）：走与生产同一个 MasterStore
+yq-db = { workspace = true }
+sqlx  = { workspace = true }
