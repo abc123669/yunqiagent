@@ -355,12 +355,17 @@ fn authorized(head: &Head, token: &str) -> bool {
 }
 
 /// 定长时间比较：长度不同也走完整轮，不靠提前返回省时间。
+///
+/// 长度差必须用 `usize` 累加。以前写成 `(a.len() ^ b.len()) as u8`，长度差
+/// 是 256 的整数倍时会被截成 0 —— 带真实令牌做前缀、长度多 256 字符的值
+/// 就能通过校验。
 fn token_matches(expected: &str, got: &str) -> bool {
     let a = expected.as_bytes();
     let b = got.as_bytes();
-    let mut diff = (a.len() ^ b.len()) as u8;
-    for (i, byte) in a.iter().enumerate() {
-        diff |= byte ^ b.get(i).copied().unwrap_or(0);
+    let mut diff = (a.len() ^ b.len()) as u64;
+    let len = a.len().max(b.len());
+    for i in 0..len {
+        diff |= (a.get(i).copied().unwrap_or(0) ^ b.get(i).copied().unwrap_or(0)) as u64;
     }
     diff == 0
 }
@@ -828,5 +833,25 @@ mod tests {
         gate.notify.notify_one();
         let third = raw(addr, &chat_request(Some(TOKEN), r#"{"message":"第三条"}"#)).await;
         assert!(third.starts_with("HTTP/1.1 200 OK\r\n"), "{third}");
+    }
+
+    #[test]
+    fn token_compare_rejects_longer_values_even_when_the_length_difference_truncates() {
+        // 16 与 272 的差是 256：旧的 `as u8` 把它截成 0，只要前缀对就放行。
+        let expected = "0123456789abcdef";
+        let sneaky = format!("{expected}{}", "x".repeat(256));
+        assert_eq!(sneaky.len() - expected.len(), 256);
+        assert!(!token_matches(expected, &sneaky), "长度多 256 的值不该通过");
+        assert!(!token_matches(expected, &format!("{expected}x")));
+        assert!(!token_matches(expected, "0123456789abcde"));
+        assert!(token_matches(expected, expected));
+    }
+
+    #[tokio::test]
+    async fn chat_with_token_that_has_the_right_prefix_but_256_extra_chars_is_401() {
+        let addr = spawn(Arc::new(Echo)).await;
+        let sneaky = format!("{TOKEN}{}", "x".repeat(256));
+        let resp = raw(addr, &chat_request(Some(&sneaky), r#"{"message":"hi"}"#)).await;
+        assert!(resp.starts_with("HTTP/1.1 401 Unauthorized\r\n"), "{resp}");
     }
 }
