@@ -32,6 +32,15 @@
 //! 请求体里的 `session` 只是**客户端标签**：同名标签在 `HttpChat` 里各有一段
 //! 历史与一份 todo 清单（见 `main.rs` 的 `ApiSessions`），这里只做长度与控制
 //! 字符校验，不分配任何服务端状态。
+//!
+//! ## 收件箱：它想说的话也得能到手机上
+//!
+//! `GET /v1/notices` 把本地收件箱（`~/.yunqiagent/notices/`，心迹分享与到点
+//! 提醒都落在这里，见 `notices.rs`）交出去，手机端不必再去翻服务器上的文件。
+//!
+//! 默认是**看一眼不改账**（[`Inbox::peek_unseen`]）：一个只读的看板、或者手机
+//! 刚连上时刷一下，不该把消息从 REPL / TUI 那边吃掉。真要表示「我看过了」，
+//! 带 `?consume=1`，那一刻才推进已读偏移（[`Inbox::take_unseen`]）。
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -41,6 +50,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+
+use crate::notices::{Inbox, MAX_UNSEEN_LINES};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -185,6 +196,8 @@ impl RateLimiter {
 pub struct ApiServer {
     token: String,
     handler: Arc<dyn ChatHandler>,
+    /// 收件箱：`GET /v1/notices` 读的就是它。
+    inbox: Inbox,
     limits: Limits,
     /// 在飞连接数（`serve` 每接受一个连接先抢一个许可证）。
     in_flight: Arc<Semaphore>,
@@ -222,10 +235,21 @@ impl ApiServer {
         Ok(Self {
             token: token.to_string(),
             handler,
+            inbox: Inbox::default_inbox(),
             limits,
             in_flight: Arc::new(Semaphore::new(limits.max_connections)),
             limiter: limits.rate.map(RateLimiter::new),
         })
+    }
+
+    /// 换一个收件箱目录（测试用；生产走 `~/.yunqiagent/notices`）。
+    ///
+    /// 只在测试构建里存在：二进制 crate 里没有外部调用方，留着会让 `dead_code`
+    /// 在 release 构建时报错。
+    #[cfg(test)]
+    pub fn with_inbox(mut self, inbox: Inbox) -> Self {
+        self.inbox = inbox;
+        self
     }
 }
 
@@ -339,6 +363,50 @@ async fn handle_connection(mut stream: TcpStream, server: Arc<ApiServer>) -> Res
             .to_string();
             write_response(&mut stream, 200, Vec::new(), body.as_bytes()).await?;
         }
+        Route::Notices { consume } => {
+            // 收件箱里有私人内容：和对话一样要令牌。
+            if !authorized(&head, &server.token) {
+                write_response(
+                    &mut stream,
+                    401,
+                    vec![(
+                        "WWW-Authenticate",
+                        "Bearer realm=\"yunqiagent\"".to_string(),
+                    )],
+                    &error_body(401),
+                )
+                .await?;
+                return Ok(());
+            }
+            let inbox = &server.inbox;
+            let read = if consume {
+                inbox.take_unseen(MAX_UNSEEN_LINES)
+            } else {
+                inbox.peek_unseen(MAX_UNSEEN_LINES)
+            };
+            match read {
+                Ok(lines) => {
+                    let body = json!({
+                        "notices": lines,
+                        "count": lines.len(),
+                        "consumed": consume,
+                    })
+                    .to_string();
+                    write_response(&mut stream, 200, Vec::new(), body.as_bytes()).await?;
+                }
+                Err(error) => {
+                    // 目录路径不出去：只记日志。
+                    tracing::warn!("serve-api 读收件箱失败: {error}");
+                    write_response(
+                        &mut stream,
+                        500,
+                        Vec::new(),
+                        b"{\"error\":\"inbox unavailable\"}\n",
+                    )
+                    .await?;
+                }
+            }
+        }
         Route::MethodNotAllowed(allow) => {
             // `Allow` 必须跟着路径走：/healthz 只认 GET，写死 POST 会让客户端
             // 照着一个同样不允许的方法去重试（以前两条路径共用一句 "POST"）。
@@ -445,19 +513,39 @@ async fn handle_connection(mut stream: TcpStream, server: Arc<ApiServer>) -> Res
 enum Route {
     Health,
     Chat,
+    /// 收件箱：`consume` 为真时把读到的行记成已读。
+    Notices {
+        consume: bool,
+    },
     /// 路径认识、方法不对：带上那条路径唯一允许的方法，写进 `Allow` 头。
     MethodNotAllowed(&'static str),
     NotFound,
 }
 
 fn route(head: &Head) -> Route {
-    match (head.method.as_str(), head.path.as_str()) {
+    // 路径与查询串分开看：`/v1/notices?consume=1` 仍要路由到收件箱。
+    let (path, query) = match head.path.split_once('?') {
+        Some((path, query)) => (path, query),
+        None => (head.path.as_str(), ""),
+    };
+    match (head.method.as_str(), path) {
         ("GET", "/healthz") => Route::Health,
         ("POST", "/v1/chat") => Route::Chat,
+        ("GET", "/v1/notices") => Route::Notices {
+            consume: wants_consume(query),
+        },
         (_, "/v1/chat") => Route::MethodNotAllowed("POST"),
-        (_, "/healthz") => Route::MethodNotAllowed("GET"),
+        (_, "/healthz") | (_, "/v1/notices") => Route::MethodNotAllowed("GET"),
         _ => Route::NotFound,
     }
+}
+
+/// `?consume=1`（也认 `true` / `yes`）才推进已读偏移；默认只看不改账。
+fn wants_consume(query: &str) -> bool {
+    query.split('&').any(|pair| {
+        let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+        name == "consume" && matches!(value.to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+    })
 }
 
 fn authorized(head: &Head, token: &str) -> bool {
@@ -694,13 +782,42 @@ mod tests {
     }
 
     async fn spawn_with(handler: Arc<dyn ChatHandler>, limits: Limits) -> SocketAddr {
+        spawn_full(handler, limits, None).await
+    }
+
+    /// 带一个临时收件箱的实例（`GET /v1/notices` 的用例走这条）。
+    async fn spawn_with_inbox(
+        handler: Arc<dyn ChatHandler>,
+        inbox: crate::notices::Inbox,
+    ) -> SocketAddr {
+        spawn_full(handler, Limits::default(), Some(inbox)).await
+    }
+
+    async fn spawn_full(
+        handler: Arc<dyn ChatHandler>,
+        limits: Limits,
+        inbox: Option<crate::notices::Inbox>,
+    ) -> SocketAddr {
         let listener = bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let server = Arc::new(ApiServer::with_limits(TOKEN, handler, limits).unwrap());
+        let mut server = ApiServer::with_limits(TOKEN, handler, limits).unwrap();
+        if let Some(inbox) = inbox {
+            server = server.with_inbox(inbox);
+        }
+        let server = Arc::new(server);
         tokio::spawn(async move {
             let _ = serve(listener, server).await;
         });
         addr
+    }
+
+    /// 临时收件箱 + 一份现成的通知（和 `notices.rs` 用的是同一种文件名）。
+    fn temp_inbox_with_notice(tag: &str) -> crate::notices::Inbox {
+        let dir =
+            std::env::temp_dir().join(format!("yq-api-notices-{tag}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("reminders-2026-12-14.md"), "- [提醒] 该喝水了\n").unwrap();
+        crate::notices::Inbox::new(dir)
     }
 
     /// 单测等不起默认的十秒超时：换成毫秒级。
@@ -798,6 +915,100 @@ mod tests {
             "{resp}"
         );
         assert!(resp.contains("Allow: POST"), "{resp}");
+    }
+
+    /// `Allow` 要跟着路径走。以前两条路径共用一句写死的 `POST`，
+    /// `/healthz` 回 405 时会告诉客户端「请用 POST」，照着重试还是 405。
+    #[tokio::test]
+    async fn method_not_allowed_names_the_method_each_path_accepts() {
+        let addr = spawn(Arc::new(Echo)).await;
+
+        let resp = raw(
+            addr,
+            "POST /healthz HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n",
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"),
+            "{resp}"
+        );
+        assert!(resp.contains("Allow: GET\r\n"), "{resp}");
+        assert!(!resp.contains("Allow: POST"), "{resp}");
+
+        let resp = raw(
+            addr,
+            "PUT /v1/chat HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n",
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"),
+            "{resp}"
+        );
+        assert!(resp.contains("Allow: POST\r\n"), "{resp}");
+        assert!(!resp.contains("Allow: GET"), "{resp}");
+    }
+
+    #[tokio::test]
+    async fn notices_route_only_accepts_get() {
+        let addr = spawn(Arc::new(Echo)).await;
+        // 收件箱只读：别的动词回 405，`Allow` 指回 GET（不是对话那条的 POST）。
+        let resp = raw(addr, "PUT /v1/notices HTTP/1.1\r\nHost: x\r\n\r\n").await;
+        assert!(
+            resp.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"),
+            "{resp}"
+        );
+        assert!(resp.contains("Allow: GET"), "{resp}");
+        assert!(!resp.contains("Allow: POST"), "{resp}");
+    }
+
+    #[tokio::test]
+    async fn notices_need_a_token_and_peek_before_consume() {
+        let inbox = temp_inbox_with_notice("peek");
+        let addr = spawn_with_inbox(Arc::new(Echo), inbox).await;
+
+        // 没有令牌：收件箱里有私人内容，和对话一样挡在门外。
+        let resp = raw(addr, "GET /v1/notices HTTP/1.1\r\nHost: x\r\n\r\n").await;
+        assert!(resp.starts_with("HTTP/1.1 401 Unauthorized\r\n"), "{resp}");
+
+        let peek =
+            format!("GET /v1/notices HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {TOKEN}\r\n\r\n");
+        let first = raw(addr, &peek).await;
+        assert!(first.starts_with("HTTP/1.1 200 OK\r\n"), "{first}");
+        assert!(first.contains("该喝水了"), "{first}");
+        assert!(first.contains("\"consumed\":false"), "{first}");
+
+        // 默认只看不改账：再刷一次还是同一条，REPL / TUI 那边不会被吃掉。
+        let second = raw(addr, &peek).await;
+        assert!(second.contains("该喝水了"), "{second}");
+
+        // `?consume=1` 才推进已读偏移。
+        let consume = format!(
+            "GET /v1/notices?consume=1 HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {TOKEN}\r\n\r\n"
+        );
+        let taken = raw(addr, &consume).await;
+        assert!(taken.contains("该喝水了"), "{taken}");
+        assert!(taken.contains("\"consumed\":true"), "{taken}");
+
+        let after = raw(addr, &peek).await;
+        assert!(after.contains("\"count\":0"), "{after}");
+        assert!(!after.contains("该喝水了"), "{after}");
+    }
+
+    #[tokio::test]
+    async fn empty_inbox_is_an_empty_list_not_an_error() {
+        // 空的临时目录：不碰真实的 ~/.yunqiagent/notices。
+        let dir =
+            std::env::temp_dir().join(format!("yq-api-notices-empty-{}", uuid::Uuid::new_v4()));
+        let addr = spawn_with_inbox(Arc::new(Echo), crate::notices::Inbox::new(dir)).await;
+        let resp = raw(
+            addr,
+            &format!(
+                "GET /v1/notices HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {TOKEN}\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "{resp}");
+        assert!(resp.contains("\"notices\":[]"), "{resp}");
     }
 
     #[tokio::test]

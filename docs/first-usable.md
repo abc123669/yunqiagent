@@ -185,12 +185,14 @@ postgres://yunqi:<你的口令>@127.0.0.1:5432/yunqiagent
 
 一条进程可以服务多个客户端：请求体里的 `session` 是**客户端自己的标签**（手机一个、脚本一个，≤64 字符），同名标签共享一段历史与一份 todo 清单，互不串话；省略时是 `default`，接着最近一次会话（与 `repl --continue` 同一条判据）。标签对应的会话 ID 由标签名派生（UUIDv5），重启后仍落回同一行历史。最多同时记着 16 段内存历史，超了按最久没用淘汰——行还在库里，下次用到再读回来。
 
+`GET /v1/notices` 把本机收件箱（`~/.yunqiagent/notices/`，心迹的主动分享与到点提醒都落在这里）交给手机端读，同样要带令牌。默认**只看不改账**：刷新多少次都是同一条，不会把消息从 REPL / TUI 那里吃掉；客户端确认「看过了」再加 `?consume=1`，那一刻才推进已读偏移。
+
 | 命令 | 实际做什么 | 第一天怎么处理 |
 | --- | --- | --- |
 | `yunqiagent serve` | OneBot11 服务，外加心跳 | 先别开。模板里的反向端点是 `0.0.0.0:6700`，会听所有网卡。非回环要配 `YQ_ONEBOT_ACCESS_TOKEN`。主机工具只给 `YQ_TRUSTED_ONEBOT_USER_ID` 指向的那个私聊 |
 | `yunqiagent serve-kenkin` | 连 Kenkin 的反向 WebSocket | 需要你自己的令牌，写在 `[kenkin]`，不要提交 |
 | `yunqiagent serve-official --probe` | 用官方机器人凭据取 token 并查机器人信息，然后退出 | 有自己的 AppID / Secret 才跑。成功只说明网关认这个机器人，不是 Life 分享已经送到 QQ |
-| `yunqiagent serve-api` | 本机回环上的 HTTP 对话接口（`POST /v1/chat`、`GET /healthz`） | 先 `export YQ_API_TOKEN=$(openssl rand -hex 24)`；非回环地址会被拒绝启动 |
+| `yunqiagent serve-api` | 本机回环上的 HTTP 对话接口（`POST /v1/chat`、`GET /healthz`、`GET /v1/notices` 收件箱） | 先 `export YQ_API_TOKEN=$(openssl rand -hex 24)`；非回环地址会被拒绝启动 |
 | `yunqiagent master` | Worker 的 WebSocket 控制面 | 见上一节，只绑你显式给出的地址 |
 
 官方机器人凭据放在 `[qq_official]` 的 `app_id` / `client_secret`，或环境变量 `QQ_OPEN_APPID` / `QQ_OPEN_SECRET`。Life 主动私聊收件人是 `YQ_LIFE_OFFICIAL_C2C_OPENID`。这些都留在本机。
