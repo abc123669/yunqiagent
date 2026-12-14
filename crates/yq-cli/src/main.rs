@@ -23,6 +23,7 @@
 #![allow(clippy::assertions_on_constants)]
 
 mod agent;
+mod api;
 mod checkpoint;
 mod config;
 mod delivery;
@@ -223,6 +224,17 @@ enum Command {
         /// 只测试连通性：获取 token + 查机器人信息后退出
         #[arg(long)]
         probe: bool,
+    },
+
+    /// 启动本机 HTTP 对话接口（手机端 / 脚本用的最小通路）
+    ///
+    /// 只监听回环地址，令牌从环境变量 `YQ_API_TOKEN` 读（至少 16 个字符）：
+    /// `POST /v1/chat` 进一句、回一句 JSON；`GET /healthz` 不需要令牌。
+    /// 这个接口没有 TLS，远程访问请自建 SSH 隧道，不要改成对外监听。
+    ServeApi {
+        /// 监听地址，默认 127.0.0.1:8787（也可用环境变量 YQ_API_BIND）
+        #[arg(long)]
+        bind: Option<String>,
     },
 
     /// Manage persisted world facts and operator goals.
@@ -558,6 +570,7 @@ async fn main() -> Result<()> {
         Command::Persona { action } => persona_cli::cmd_persona(action),
         Command::Config { init } => cmd_config(init),
         Command::ServeOfficial { probe } => cmd_serve_official(probe).await,
+        Command::ServeApi { bind } => cmd_serve_api(bind, cli.debug_cache_prefix).await,
         Command::Checkpoint {
             dir,
             task_id,
@@ -3450,6 +3463,197 @@ async fn archive_session_summary(
         .await
     {
         tracing::warn!("写入会话归档摘要失败（已忽略）: {}", e);
+    }
+}
+
+/// `serve-api`：本机 HTTP 对话接口（手机端 / 脚本用）。
+///
+/// 与 repl / tui 同一条线：同一个 Agent、同一份记忆、同一张 `sessions` 表；
+/// 退出（Ctrl-C）时按 `api:` 前缀写会话归档，于是下一条入口的「上次会话」
+/// 也能提到这里聊过的内容。
+async fn cmd_serve_api(bind: Option<String>, debug_cache_prefix: bool) -> Result<()> {
+    let prefix = build_static_prefix();
+    if debug_cache_prefix {
+        print_cache_prefix(&prefix);
+    }
+
+    let token = std::env::var("YQ_API_TOKEN")
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if token.is_empty() {
+        anyhow::bail!(
+            "serve-api 需要令牌：先设 YQ_API_TOKEN（例如 `export YQ_API_TOKEN=$(openssl rand -hex 24)`）再启动"
+        );
+    }
+
+    let spec = bind
+        .or_else(|| std::env::var("YQ_API_BIND").ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "127.0.0.1:8787".to_string());
+    let addr: SocketAddr = spec
+        .parse()
+        .with_context(|| format!("--bind 不是合法地址: {spec}"))?;
+    // 先判定监听地址：不合格就当场拒绝，不必等到连上数据库才发现。
+    api::ensure_loopback(addr)?;
+
+    let pool = pool().await?;
+    let memories = Memories::new(pool.clone());
+    let agent = build_agent(prefix, memories.clone(), Some(pool.clone()))?;
+    announce_workspace_boundary(&agent);
+
+    // 接着最近一次会话聊：与 `repl --continue` 同一条判据，手机端不必自己记会话号。
+    let session_id = latest_session_id(&pool).await.unwrap_or_else(Uuid::new_v4);
+    let history = load_session_history(&pool, session_id).await;
+    if !history.is_empty() {
+        println!("  已接续会话 {session_id} 的最近 {} 条历史", history.len());
+    }
+
+    let handler = Arc::new(HttpChat {
+        agent,
+        memories: memories.clone(),
+        pool: pool.clone(),
+        session_id,
+        history: tokio::sync::Mutex::new(history),
+    });
+    let listener = api::bind(addr).await?;
+    let server = Arc::new(api::ApiServer::new(token, handler.clone())?);
+
+    let local = listener.local_addr()?;
+    println!("═══════════════════════════════════════════");
+    println!("  yunqiagent HTTP API");
+    println!("  监听: http://{local}（只回环）");
+    println!("  会话 ID: {session_id}");
+    println!("  POST /v1/chat  {{\"message\":\"…\"}}  需 Authorization: Bearer $YQ_API_TOKEN");
+    println!("  GET  /healthz  只回运行状态，不需要令牌");
+    println!("  Ctrl-C 退出并写会话归档");
+    println!("═══════════════════════════════════════════");
+
+    tokio::select! {
+        result = api::serve(listener, server) => result?,
+        _ = tokio::signal::ctrl_c() => {
+            println!("\n（收到 Ctrl-C，写会话归档后退出）");
+        }
+    }
+
+    let (history, unfinished, total) = handler.snapshot().await;
+    archive_session_summary(&memories, "api", session_id, &history, &unfinished, total).await;
+    Ok(())
+}
+
+/// HTTP 接口背后的一次对话：一个 Agent + 一段滚动历史。
+///
+/// 只用一把锁：同一进程里同时进来两条请求就排队，绝不交叉写历史。
+struct HttpChat {
+    agent: Agent,
+    memories: Memories,
+    pool: sqlx::PgPool,
+    session_id: Uuid,
+    history: tokio::sync::Mutex<Vec<Message>>,
+}
+
+impl HttpChat {
+    /// 退出时要把「聊了什么 + 还剩什么没做完」交给归档。
+    async fn snapshot(&self) -> (Vec<Message>, Vec<String>, usize) {
+        let history = self.history.lock().await.clone();
+        (
+            history,
+            self.agent.unfinished_todos(),
+            self.agent.unfinished_todo_count(),
+        )
+    }
+}
+
+impl api::ChatHandler for HttpChat {
+    fn chat<'a>(&'a self, _session: &'a str, message: &'a str) -> api::ChatFuture<'a> {
+        Box::pin(async move {
+            let mut history = self.history.lock().await;
+
+            let injected: Vec<String> = match self
+                .memories
+                .retrieve(message, agent_config_memory_limit() as usize)
+                .await
+            {
+                Ok(rows) => {
+                    let items: Vec<(String, String)> = rows
+                        .into_iter()
+                        .map(|m| (m.prompt_kind(), m.content))
+                        .collect();
+                    let (block, _) = yq_core::tools::memory::build_memory_block(
+                        &items,
+                        yq_core::tools::memory::INJECTION_CHAR_BUDGET,
+                    );
+                    if block.trim().is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![block]
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("serve-api 记忆检索失败（已跳过注入）: {e}");
+                    Vec::new()
+                }
+            };
+
+            let reply = self
+                .agent
+                .respond(
+                    &history,
+                    &injected,
+                    message,
+                    |_| {},
+                    |progress| {
+                        if let Some(text) = progress.render(false) {
+                            tracing::info!(
+                                "进度: {}",
+                                yq_redact::redact_secrets(&text.replace('\n', " | "))
+                            );
+                        }
+                    },
+                    crate::stop::StopSignal::new(),
+                )
+                .await?;
+
+            if let Some(base) = reply.compacted_history.clone() {
+                history.clear();
+                history.extend(base);
+            }
+            history.push(Message::user(message.to_string()));
+            history.push(Message::assistant(desktop::history_with_tool_trace(
+                reply.text.clone(),
+                Some(&serde_json::json!({ "tool_trace": reply.tool_trace })),
+            )));
+
+            // 与桌面桥同一张表：`repl --continue` 与「上次会话」都能读到这一段。
+            // 落库失败只告警 —— 答复已经生成，不该因为审计写不进去就变成 500。
+            let evidence = serde_json::json!({ "tool_trace": reply.tool_trace });
+            let rows = [
+                ("user", message.to_string(), None),
+                ("assistant", reply.text.clone(), Some(evidence)),
+            ];
+            let write = async {
+                let mut tx = self.pool.begin().await?;
+                for (role, text, evidence) in rows {
+                    sqlx::query(
+                        "INSERT INTO sessions (session_id, role, content, tool_calls) \
+                         VALUES ($1,$2,$3,$4)",
+                    )
+                    .bind(self.session_id)
+                    .bind(role)
+                    .bind(text)
+                    .bind(evidence)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+                tx.commit().await
+            };
+            if let Err(e) = write.await {
+                tracing::warn!("serve-api 写入会话记录失败（已忽略）: {e}");
+            }
+
+            Ok(reply.text)
+        })
     }
 }
 
