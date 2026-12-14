@@ -3530,7 +3530,10 @@ async fn cmd_repl(
     // （`crates/yq-cli/src/desktop.rs`）同一张表、同一查询、同一映射，
     // 这样「关掉终端再打开还能接着聊」两条入口才一致。随机 UUID 的新会话
     // 查不到行，行为与从前完全相同。
-    let persona = load_persona();
+    // `/new` 是会话边界：固定区重载后，这份快照也要跟着换（舞台调度、
+    // 出错时的角色化兜底、退出语都从它取值），否则新会话里固定区是新人格、
+    // 动态区仍按旧人格的口吻与称呼说话。
+    let mut persona = load_persona();
     let mut actor_state =
         yq_actor::ActorState::initial(format!("repl:{session_id}"), chrono::Utc::now());
 
@@ -3622,11 +3625,16 @@ async fn cmd_repl(
                 )
                 .await;
                 history.clear();
+                // `/new` 开的是新会话：上一场的清单已随上面的归档留下线索，
+                // 这里清空，新会话的归档只描述它自己（否则旧的未收尾条目会
+                // 在新会话退出时再写一条归档，顶掉真正的上次会话摘要）。
+                agent.clear_todos();
                 println!("{}", text);
                 // 新会话 = 新前缀：把此刻的 persona.toml 读进来（可能刚被
                 // `yq persona set` 或 `persona` 工具改过）。人格没变时字节
                 // 相同、什么都不打印，`/new` 的输出与从前逐字一致。
                 if agent.reload_prefix(build_static_prefix()) {
+                    persona = load_persona();
                     println!("  （人格文件有更新，这次新会话已按新设定重载）");
                 }
                 continue;
