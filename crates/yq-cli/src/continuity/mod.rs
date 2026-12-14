@@ -341,7 +341,10 @@ impl Turn {
                     }
                 }
             }
-            turn.sources.extend(turn.pending.iter().map(|p| p.turn_no));
+            for p in &turn.pending {
+                turn.sources.insert(p.turn_no);
+                turn.sources.extend(p.alias_turn);
+            }
             // The current user statement wins. Do not inject the previous
             // version or immediately remind somebody of a just-opened loop.
             return turn;

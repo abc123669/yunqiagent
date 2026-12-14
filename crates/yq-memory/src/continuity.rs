@@ -45,6 +45,8 @@ pub struct Change {
 #[derive(Debug)]
 pub struct Pending {
     pub turn_no: i64,
+    /// The actual one-hop binding used to resolve a declaration, if any.
+    pub alias_turn: Option<i64>,
     pub noticed_at: DateTime<Utc>,
     origin: &'static str,
     change: Change,
@@ -65,20 +67,26 @@ pub async fn begin(
         .find(fragment)
         .filter(|_| !fragment.is_empty())
         .ok_or_else(|| sqlx::Error::Protocol("missing source span".into()))?;
-    let (turn_no, noticed_at, canonical): (i64, DateTime<Utc>, Option<String>) = sqlx::query_as(
-        "SELECT nextval('companion_turn_order'),clock_timestamp(),
-             (SELECT s.target FROM companion_heads h
-              JOIN companion_sources s USING(turn_no)
-              WHERE h.topic=$1 AND h.lane='alias')",
-    )
-    .bind(&change.topic)
-    .fetch_one(pool)
-    .await?;
-    if !matches!(change.kind, Kind::Named | Kind::Episode)
+    let (turn_no, noticed_at, canonical, alias_turn) =
+        sqlx::query_as::<_, (i64, DateTime<Utc>, Option<String>, Option<i64>)>(
+            "SELECT nextval('companion_turn_order'),clock_timestamp(),a.target,a.turn_no
+             FROM (VALUES ($1::text)) k(topic)
+             LEFT JOIN companion_heads h ON h.topic=k.topic AND h.lane='alias'
+             LEFT JOIN LATERAL (
+                 SELECT target, turn_no FROM companion_sources WHERE turn_no=h.turn_no LIMIT 1
+             ) a ON true",
+        )
+        .bind(&change.topic)
+        .fetch_one(pool)
+        .await?;
+    let alias_turn = if !matches!(change.kind, Kind::Named | Kind::Episode)
         && let Some(topic) = canonical
     {
         change.topic = topic;
-    }
+        alias_turn
+    } else {
+        None
+    };
     // A bare correction can inherit a facet only when the referent
     // is unique. It must not overwrite an arbitrary one of several slots.
     if matches!(change.kind, Kind::Decided | Kind::Withdrawn) && change.facet.is_empty() {
@@ -99,6 +107,7 @@ pub async fn begin(
         char_start: original[..offset].chars().count() as i32 + 1,
         char_count: fragment.chars().count() as i32,
         turn_no,
+        alias_turn,
         noticed_at,
         origin,
         change,
@@ -213,16 +222,30 @@ pub async fn reusable_turns(
     ordinals: &[i64],
     pending: &[Pending],
 ) -> Result<std::collections::BTreeSet<i64>, sqlx::Error> {
+    // A declaration may have used a nickname whose binding has since
+    // changed. Earlier stamps included only the canonical event. Its raw
+    // wording must not silently apply to the newly named object.
+    let rebinding: Vec<_> = pending
+        .iter()
+        .filter(|p| p.change.kind == Kind::Named)
+        .map(|p| p.change.topic.as_str())
+        .collect();
     let rows = sqlx::query_as::<_, (i64, String, String, String)>(recall_sql!(
         "SELECT s.turn_no, s.topic, s.lane, s.facet
          FROM unnest($1::bigint[]) d(n)
          CROSS JOIN LATERAL (SELECT * FROM visible_sources WHERE turn_no=d.n LIMIT 1) s
          WHERE NOT EXISTS (SELECT FROM companion_veiled v WHERE v.turn_no=s.turn_no)
+         AND (s.lane NOT IN ('choice','loop') OR (
+            NOT EXISTS (SELECT FROM companion_heads a WHERE a.lane='alias'
+                AND a.turn_no>s.turn_no AND strpos(lower(s.quote),a.topic)>0)
+            AND NOT EXISTS (SELECT FROM unnest($2::text[]) a(name)
+                WHERE strpos(lower(s.quote),a.name)>0)))
          AND (s.lane='episode' OR EXISTS (
              SELECT FROM companion_heads h WHERE h.topic=s.topic AND h.lane=s.lane
               AND h.facet=s.facet AND h.turn_no=s.turn_no))"
     ))
     .bind(ordinals)
+    .bind(rebinding)
     .fetch_all(pool)
     .await?;
     Ok(rows

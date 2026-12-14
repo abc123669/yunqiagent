@@ -92,6 +92,18 @@ def controls(r):
     changed = ask(r, s, "小屿配色是什么？")
     assert "已撤回" in changed and "林子里" not in changed and "松枝绿" not in changed
 
+    # A declaration made through a nickname has two sources: the choice and
+    # the binding that established which topic the user's wording referred to.
+    ask(r, session(), "以后我说小舟，指的是南岸手记。")
+    s = session()
+    ask(r, s, "关于小舟，我决定用黄玉色。", reply="保留旧方案。")
+    assert "黄玉色" in ask(r, s, "再说一句。")
+    ask(r, session(), "关于北岸手记，我决定用碧蓝色。")
+    ask(r, session(), "以后我说小舟，指的是北岸手记。")
+    changed = ask(r, s, "小舟用什么颜色？", repl=True)
+    assert "碧蓝色" in changed and "黄玉色" not in changed and "旧方案" not in changed
+    assert "黄玉色" in ask(r, session(), "南岸手记用什么颜色？")
+
     # Editing a different session's evidence away is also disqualifying.
     s = session()
     assert "松枝绿" in ask(r, s, "城北画集怎么定的？", reply="林中见过。")
