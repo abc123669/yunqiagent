@@ -231,3 +231,71 @@ impl Window {
         });
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pair(stamp: Value) -> Window {
+        Window::from_rows(vec![
+            (1, "user".into(), "输入".into(), None, vec![42]),
+            (
+                2,
+                "assistant".into(),
+                "回答".into(),
+                Some(json!({
+                    "companion_v1": stamp,
+                    "tool_trace": "[TOOL_TRACE] read(a)✓"
+                })),
+                vec![],
+            ),
+        ])
+    }
+
+    #[test]
+    fn only_host_bound_pairs_with_all_direct_ordinals_replay() {
+        for tag in [
+            json!(null),
+            json!({"user":9,"turns":[42]}),
+            json!({"user":1,"turns":[]}),
+            json!({"user":1,"turns":[42,-1]}),
+            json!({"user":1,"turns":[42],"other":0}),
+            json!({"user":1,"turns":vec![42; MAX_SOURCES+1]}),
+        ] {
+            assert!(pair(tag).messages().is_empty());
+        }
+        let rows = pair(json!({"user":1,"turns":[42,45]}));
+        assert_eq!(rows.messages().len(), 2);
+        assert_eq!(rows.messages()[1].content, "回答\n[TOOL_TRACE] read(a)✓");
+        assert_eq!(rows.sources(), BTreeSet::from([42, 45]));
+    }
+
+    #[test]
+    fn compaction_does_not_reset_dependencies_or_drop_a_new_exchange() {
+        let mut w = pair(json!({"user":1,"turns":[42]}));
+        w.compact(vec![Message::assistant("摘要含旧证据")]);
+        w.push(vec![Message::user("另一条")], BTreeSet::from([55]));
+        w.retain(&BTreeSet::from([55]), &[]);
+        assert_eq!(w.messages().len(), 1);
+        assert_eq!(w.messages()[0].content, "另一条");
+        assert_eq!(w.sources(), BTreeSet::from([55]));
+    }
+
+    #[test]
+    fn active_mute_discards_whole_exchange_not_just_named_message() {
+        let mut w = Window::default();
+        w.append(
+            &Turn::default(),
+            "题目 Azure   Sky".into(),
+            Message::assistant("不应回放"),
+        );
+        w.append(
+            &Turn::default(),
+            "新消息".into(),
+            Message::assistant("可回放"),
+        );
+        w.retain(&BTreeSet::new(), &["azure sky".into()]);
+        assert_eq!(w.messages().len(), 2);
+        assert_eq!(w.messages()[1].content, "可回放");
+    }
+}
