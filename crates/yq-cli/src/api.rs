@@ -1609,6 +1609,21 @@ mod tests {
         );
     }
 
+    /// 依赖图里只能有一个 rustls 密码学实现，否则 `ClientConfig::builder()`
+    /// （tokio-tungstenite 建 wss 连接时走的就是它）会 panic 在
+    /// 「Could not automatically determine the process-level CryptoProvider」。
+    /// #181 引入 tokio-rustls 默认特性时把 aws-lc-rs 一起拉了进来，这里守住这条线。
+    #[test]
+    fn rustls_default_crypto_provider_stays_unambiguous_for_wss_clients() {
+        let built = std::panic::catch_unwind(|| {
+            let _ = tokio_rustls::rustls::ClientConfig::builder();
+        });
+        assert!(
+            built.is_ok(),
+            "rustls 无法自动选定 CryptoProvider：检查是否又启用了第二个 provider（如 tokio-rustls 默认的 aws-lc-rs）"
+        );
+    }
+
     #[tokio::test]
     async fn non_loopback_bind_requires_tls() {
         let addr: SocketAddr = "0.0.0.0:0".parse().unwrap();

@@ -45,7 +45,9 @@ yq-usage           = { path = "../yq-usage" }
 yq-redact          = { workspace = true }
 zeroize            = "1"
 # serve-api 的可选 TLS：只多一条「监听非回环时必须带证书」的路，默认行为不变。
-tokio-rustls       = "0.26"
+# 关掉默认特性：默认会启用 aws-lc-rs，与既有的 ring 并存后 rustls 无法自动选定
+# 进程级 CryptoProvider，tokio-tungstenite 的 wss 连接（ClientConfig::builder()）会直接 panic。
+tokio-rustls       = { version = "0.26", default-features = false, features = ["logging", "tls12", "ring"] }
 rustls-pemfile     = "2"
 # serve-telegram：只要一个 Bot API 客户端，不必为一条 HTTPS 调用自己写 TLS 栈。
 reqwest            = { version = "0.12", default-features = false, features = [
