@@ -431,6 +431,9 @@ pub async fn flush_due_reminders(
         let want_local = matches!(reminder.channel.as_str(), "local" | "both");
 
         let mut ok = true;
+        // QQ 那一路是否已经落进了本地收件箱：没有外部出口、或外部推送失败后降级落盘。
+        // `both` 这时本地那一路不能再写一遍，否则同一条提醒在收件箱里出现两次。
+        let mut qq_fell_back_to_local = false;
         if want_qq {
             if let Some(s) = sink {
                 // 带上这条提醒自己的会话键：同一个出口既能回到 A 群，也能回到 B 私聊。
@@ -440,16 +443,23 @@ pub async fn flush_due_reminders(
                         tracing::warn!("定时提醒 {} 本地落盘也失败: {io_err}", reminder.id);
                         ok = false;
                     }
+                    qq_fell_back_to_local = true;
                 }
-            } else if let Err(io_err) = write_local_notice(notices_dir, &reminder) {
-                tracing::warn!(
-                    "定时提醒 {} 无外部出口且本地落盘失败: {io_err}",
-                    reminder.id
-                );
-                ok = false;
+            } else {
+                if let Err(io_err) = write_local_notice(notices_dir, &reminder) {
+                    tracing::warn!(
+                        "定时提醒 {} 无外部出口且本地落盘失败: {io_err}",
+                        reminder.id
+                    );
+                    ok = false;
+                }
+                qq_fell_back_to_local = true;
             }
         }
-        if want_local && let Err(io_err) = write_local_notice(notices_dir, &reminder) {
+        if want_local
+            && !qq_fell_back_to_local
+            && let Err(io_err) = write_local_notice(notices_dir, &reminder)
+        {
             tracing::warn!("定时提醒 {} 写入本地通知失败: {io_err}", reminder.id);
             ok = false;
         }

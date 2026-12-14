@@ -104,6 +104,12 @@ pub fn spawn_resident_loop(
     pool: PgPool,
     notifier: crate::life_cli::LifeNotifier,
 ) -> tokio::task::JoinHandle<()> {
+    // 本地收件箱出口不是「外部通道」：当成 sink 传进去，QQ 那一路会以「[分享]」前缀
+    // 再写一遍收件箱，`both` 就重复。没有远程出口时按无 sink 处理，由 flush 自己落盘。
+    let notifier = match notifier {
+        crate::life_cli::LifeNotifier::Local { .. } => None,
+        other => Some(other),
+    };
     tokio::spawn(async move {
         let dir = yq_life::reminders::default_notices_dir();
         let mut ticker = tokio::time::interval(RESIDENT_INTERVAL);
@@ -113,16 +119,19 @@ pub fn spawn_resident_loop(
             ticker.tick().await;
             // 带会话键的出口：`group:…` 回那个群、`private:…` 回那个私聊、
             // `qqc2c:…` 回那个官方私聊；键缺失或解析不出时退回既有缺省目标。
-            let sink: yq_life::reminders::ReminderSink = {
-                let notifier = notifier.clone();
-                std::sync::Arc::new(move |text: String, session_key: Option<String>| {
-                    let notifier = notifier.clone();
-                    Box::pin(async move { notifier.deliver_to(text, session_key.as_deref()).await })
-                })
-            };
+            let sink: Option<yq_life::reminders::ReminderSink> = notifier.clone().map(|notifier| {
+                let sink: yq_life::reminders::ReminderSink =
+                    std::sync::Arc::new(move |text: String, session_key: Option<String>| {
+                        let notifier = notifier.clone();
+                        Box::pin(
+                            async move { notifier.deliver_to(text, session_key.as_deref()).await },
+                        )
+                    });
+                sink
+            });
             match yq_life::reminders::flush_due_reminders(
                 &pool,
-                Some(&sink),
+                sink.as_ref(),
                 &dir,
                 chrono::Utc::now(),
             )
