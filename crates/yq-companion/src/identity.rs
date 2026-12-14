@@ -96,17 +96,19 @@ pub struct Label {
     pub name: String,
     pub since: DateTime<Utc>,
     pub source: i64,
+    #[serde(skip)]
+    pub turn_no: i64,
 }
 
 pub async fn current(pool: &PgPool) -> Result<Identity, sqlx::Error> {
-    let rows=sqlx::query_as::<_,(String,String,DateTime<Utc>,i64)>(
-        "SELECT h.topic,s.quote,s.noticed_at,s.source_id FROM companion_heads h
+    let rows=sqlx::query_as::<_,(String,String,DateTime<Utc>,i64,i64)>(
+        "SELECT h.topic,s.quote,s.noticed_at,s.source_id,h.turn_no FROM companion_heads h
          CROSS JOIN LATERAL (SELECT * FROM companion_sources WHERE turn_no=h.turn_no LIMIT 1) s
          WHERE h.topic IN ($1,$2) AND h.facet='' AND h.lane='choice' AND s.state='decided'
          AND NOT EXISTS(SELECT FROM companion_quiet_topics m WHERE m.topic=h.topic OR strpos(lower(s.quote),m.topic)>0)")
         .bind(HUMAN).bind(PARTNER).fetch_all(pool).await?;
     let mut result = Identity::default();
-    for (topic, text, since, source) in rows {
+    for (topic, text, since, source, turn_no) in rows {
         let Some((who, Some(nick))) = name(&text) else {
             continue;
         };
@@ -117,6 +119,7 @@ pub async fn current(pool: &PgPool) -> Result<Identity, sqlx::Error> {
             name: nick.to_string(),
             since,
             source,
+            turn_no,
         });
         if who == HUMAN {
             result.human = label;

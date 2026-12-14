@@ -5,6 +5,8 @@
 //! utterance is dynamic *user data*, never a system prompt or a rewritten fact.
 
 mod controls;
+mod history;
+pub(crate) use history::Window;
 mod journey;
 pub(crate) mod note;
 pub(crate) use controls::local as inspect_local;
@@ -255,6 +257,9 @@ async fn inspect_scoped(pool: &PgPool, owner: bool, input: &str, local: bool) ->
 #[derive(Default)]
 pub struct Turn {
     pending: Vec<Pending>,
+    // Host-only provenance, never reconstructed from generated text.
+    sources: BTreeSet<i64>,
+    untracked: bool,
     feedback: Option<yq_companion::tuning::Pending>,
     style: Option<String>,
     pub evidence: Option<String>,
@@ -284,6 +289,7 @@ impl Turn {
                 Self {
                     origin: Some(origin),
                     skip_archive: true,
+                    untracked: true,
                     skip_legacy: true,
                     ..Self::default()
                 }
@@ -323,6 +329,7 @@ impl Turn {
                     Ok(pending) => turn.pending.push(pending),
                     Err(e) => {
                         turn.pending.clear();
+                        turn.untracked = true;
                         tracing::warn!(
                             "时间线未提取完整批次（歧义或数据库异常）：{}",
                             error_kind(&e)
@@ -331,6 +338,7 @@ impl Turn {
                     }
                 }
             }
+            turn.sources.extend(turn.pending.iter().map(|p| p.turn_no));
             // The current user statement wins. Do not inject the previous
             // version or immediately remind somebody of a just-opened loop.
             return turn;
@@ -352,6 +360,8 @@ impl Turn {
                 turn.skip_archive =
                     !rows.is_empty() || signals::wants_open(text) || history_question(text);
                 for row in &rows {
+                    turn.sources.insert(row.turn_no);
+                    turn.sources.extend(row.alias_turn);
                     if !row.topic.is_empty() {
                         turn.protected.insert(row.topic.clone());
                     }
@@ -382,6 +392,9 @@ impl Turn {
                         out.push('\n');
                     }
                     out.push_str(&section);
+                    for name in [identity.human, identity.partner].into_iter().flatten() {
+                        turn.sources.insert(name.turn_no);
+                    }
                 }
             }
         }
@@ -497,20 +510,20 @@ impl Turn {
         pool: &PgPool,
         session: Uuid,
         text: &str,
-    ) -> Result<(), sqlx::Error> {
+    ) -> Result<i64, sqlx::Error> {
         let q = sqlx::query_scalar::<_, i64>(
             "INSERT INTO sessions(session_id,role,content) VALUES ($1,'user',$2) RETURNING id",
         )
         .bind(session)
         .bind(text);
         if self.origin.is_none() {
-            q.fetch_one(pool).await?;
-            return Ok(());
+            return q.fetch_one(pool).await;
         }
         let mut tx = pool.begin().await?;
         let id = q.fetch_one(&mut *tx).await?;
         self.index(&mut tx, id).await?;
-        tx.commit().await
+        tx.commit().await?;
+        Ok(id)
     }
 
     pub async fn archive_pair(
@@ -531,7 +544,7 @@ impl Turn {
         .await?;
         self.index(&mut tx, id).await?;
         sqlx::query("INSERT INTO sessions(session_id,role,content,tool_calls) VALUES ($1,'assistant',$2,$3)")
-            .bind(session).bind(answer).bind(evidence).execute(&mut *tx).await?;
+            .bind(session).bind(answer).bind(self.stamp(id, evidence)).execute(&mut *tx).await?;
         tx.commit().await
     }
 }

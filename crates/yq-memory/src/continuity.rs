@@ -178,6 +178,10 @@ pub struct Source {
     pub historical: bool,
     /// What actually matched (can be a user-given nickname).
     pub matched: String,
+    /// A reply through a nickname also depends on that exact name binding.
+    #[sqlx(default)]
+    #[serde(skip)]
+    pub alias_turn: Option<i64>,
 }
 
 // Filter the actual excerpt as well as its labels. A different topic may
@@ -200,6 +204,40 @@ macro_rules! recall_sql {
     };
 }
 
+/// Check only previously cited ordinals. A pending replacement already wins
+/// for this prompt, even if the desktop archives it only after generation.
+/// An old quote returned for an explicit retrospective must not be replayed
+/// unlabelled as current evidence on the next turn.
+pub async fn reusable_turns(
+    pool: &PgPool,
+    ordinals: &[i64],
+    pending: &[Pending],
+) -> Result<std::collections::BTreeSet<i64>, sqlx::Error> {
+    let rows = sqlx::query_as::<_, (i64, String, String, String)>(recall_sql!(
+        "SELECT s.turn_no, s.topic, s.lane, s.facet
+         FROM unnest($1::bigint[]) d(n)
+         CROSS JOIN LATERAL (SELECT * FROM visible_sources WHERE turn_no=d.n LIMIT 1) s
+         WHERE NOT EXISTS (SELECT FROM companion_veiled v WHERE v.turn_no=s.turn_no)
+         AND (s.lane='episode' OR EXISTS (
+             SELECT FROM companion_heads h WHERE h.topic=s.topic AND h.lane=s.lane
+              AND h.facet=s.facet AND h.turn_no=s.turn_no))"
+    ))
+    .bind(ordinals)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(id, topic, lane, facet)| {
+            let updating = lane != "episode"
+                && pending.iter().any(|p| {
+                    let c = &p.change;
+                    c.topic == topic && c.kind.parts().0 == lane && c.facet == facet
+                });
+            (!updating).then_some(id)
+        })
+        .collect())
+}
+
 /// Use a two-character candidate index, then require a whole literal topic
 /// (caller also checks Latin word boundaries). Aliases are one-hop; they
 /// cannot grant access or select an arbitrary table, session or tool.
@@ -216,11 +254,12 @@ pub async fn current(
              WHERE h.cues && $1 AND strpos($2, h.topic)>0
                AND NOT EXISTS (SELECT FROM quiet q WHERE strpos(lower(h.topic),q.topic)>0)
          ), matches AS MATERIALIZED (
-             SELECT n.topic AS matched, CASE WHEN a.turn_no IS NULL THEN n.topic ELSE
+             SELECT n.topic AS matched, a.turn_no AS alias_turn,
+                    CASE WHEN a.turn_no IS NULL THEN n.topic ELSE
                 (SELECT target FROM visible_sources WHERE turn_no=a.turn_no) END AS topic
              FROM labels n LEFT JOIN companion_heads a ON a.topic=n.topic AND a.lane='alias'
          )
-         SELECT s.*, c.matched
+         SELECT s.*, c.matched, c.alias_turn
          FROM matches c JOIN companion_heads h ON h.topic=c.topic
          CROSS JOIN LATERAL (SELECT * FROM visible_sources WHERE turn_no=h.turn_no LIMIT 1) s
          WHERE h.lane<>'alias'

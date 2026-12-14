@@ -172,6 +172,7 @@ fn fact(topic: &str, facet: &str) -> Source {
         char_count: 6,
         historical: false,
         matched: topic.into(),
+        alias_turn: None,
     }
 }
 

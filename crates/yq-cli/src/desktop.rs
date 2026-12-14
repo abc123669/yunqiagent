@@ -154,11 +154,12 @@ async fn request() -> Result<()> {
             format!("desktop:{session}"),
         ));
     }
-    let (history, memory_rows, turn) = tokio::join!(
-        crate::load_session_history(&pool, session),
+    let (mut history, memory_rows, mut turn) = tokio::join!(
+        crate::continuity::Window::load(&pool, session),
         memories.retrieve_for_chat(&input, 20),
         crate::continuity::Turn::prepare(&pool, Some("desktop"), &input),
     );
+    history.refresh(&pool, Some(&mut turn)).await;
     let injected = match memory_rows {
         Ok(rows) => turn.block(&turn.items(rows)),
         Err(e) => {
@@ -168,7 +169,7 @@ async fn request() -> Result<()> {
     };
     let stop = crate::stop::StopSignal::new();
     let response = agent.respond_with_context(
-        &history,
+        history.messages(),
         &injected,
         turn.evidence.as_deref(),
         None,

@@ -3036,7 +3036,7 @@ async fn cmd_tui(debug_cache_prefix: bool) -> Result<()> {
     // 只是多一个引用，TUI 轮询靠它把到点提醒投出来。
     let reminder_pool = pool.clone();
     let worker = tokio::spawn(async move {
-        let mut history = Vec::<Message>::new();
+        let mut history = continuity::Window::default();
         while let Some(command) = command_rx.recv().await {
             let input = match command {
                 yq_tui::TuiCommand::Submit(input) => input,
@@ -3048,7 +3048,8 @@ async fn cmd_tui(debug_cache_prefix: bool) -> Result<()> {
                 refresh.notify_one();
                 continue;
             }
-            let turn = continuity::Turn::prepare(&pool, Some("tui"), &input).await;
+            let mut turn = continuity::Turn::prepare(&pool, Some("tui"), &input).await;
+            history.refresh(&pool, Some(&mut turn)).await;
             let injected = match memories_repo
                 .retrieve_for_chat(&input, AgentConfig::default().memory_limit as usize)
                 .await
@@ -3062,7 +3063,7 @@ async fn cmd_tui(debug_cache_prefix: bool) -> Result<()> {
             let stop = crate::stop::StopSignal::new();
             let outcome = {
                 let response = agent.respond_with_context(
-                    &history,
+                    history.messages(),
                     &injected,
                     turn.evidence.as_deref(),
                     None,
@@ -3100,10 +3101,9 @@ async fn cmd_tui(debug_cache_prefix: bool) -> Result<()> {
                     refresh.notify_one();
                     let assistant_msg = Message::assistant(reply.history_text());
                     if let Some(compacted) = reply.compacted_history {
-                        history = compacted;
+                        history.compact(compacted);
                     }
-                    history.push(Message::user(input));
-                    history.push(assistant_msg);
+                    history.append(&turn, input, assistant_msg);
                     let _ = worker_tx.send(yq_tui::TuiEvent::Done {
                         text: reply.text,
                         tools: reply.tool_invocations,
@@ -3285,43 +3285,6 @@ where
 
 /// `sessions` 表里一条历史行：角色、正文、工具证据（JSON）。
 type HistoryRow = (String, String, Option<serde_json::Value>);
-
-/// 回读某个会话的最近 40 条历史。
-///
-/// 桌面桥和 REPL 共用：不把隐去、静音、非本人或导入片段重新放回提示。
-/// 跳过最后一条受保护内容及其后续的助手/工具回复，从下一条可信的用户输入起。
-/// 旧库缺列或回读失败时，从空历史开始，不影响新消息。
-async fn load_session_history(pool: &sqlx::PgPool, session_id: Uuid) -> Vec<Message> {
-    let rows = sqlx::query_as::<_, HistoryRow>(
-        "WITH recent AS MATERIALIZED (
-            SELECT id,role,content,tool_calls,companion_origin,companion_import
-            FROM sessions WHERE session_id=$1 ORDER BY id DESC LIMIT 40
-         ), boundary AS (
-            SELECT COALESCE(max(r.id),0) AS last_unsafe FROM recent r
-            WHERE r.companion_import IS NOT NULL
-            OR (r.role='user' AND COALESCE(r.companion_origin,'') NOT IN ('repl','desktop','tui'))
-            OR EXISTS (SELECT FROM companion_events e JOIN companion_veiled v USING(turn_no)
-                       WHERE e.source_id=r.id)
-            OR EXISTS (SELECT FROM companion_quiet_topics q
-                       WHERE strpos(lower(r.content),q.topic)>0
-                          OR strpos(lower(r.tool_calls::text),q.topic)>0)
-         )
-         SELECT role,COALESCE(content,''),tool_calls FROM recent
-         WHERE id>=(SELECT min(r.id) FROM recent r,boundary b
-                     WHERE r.id>b.last_unsafe AND r.role='user')
-         ORDER BY id",
-    )
-    .bind(session_id)
-    .fetch_all(pool)
-    .await;
-    match rows {
-        Ok(rows) => messages_from_history_rows(rows),
-        Err(e) => {
-            tracing::warn!("回读会话历史失败（按新会话继续）: {}", e);
-            Vec::new()
-        }
-    }
-}
 
 /// 最近一份会话归档（`session_summary`），排除当前会话自己写的那一条。
 ///
@@ -3542,15 +3505,19 @@ async fn cmd_repl(
     let mut actor_state =
         yq_actor::ActorState::initial(format!("repl:{session_id}"), chrono::Utc::now());
 
-    let mut history: Vec<Message> = load_session_history(&pool, session_id).await;
-    if !history.is_empty() {
-        println!("  已接续会话 {session_id} 的最近 {} 条历史", history.len());
+    let mut history = continuity::Window::load(&pool, session_id).await;
+    history.refresh(&pool, None).await;
+    if !history.messages().is_empty() {
+        println!(
+            "  已接续会话 {session_id} 的最近 {} 条历史",
+            history.messages().len()
+        );
     }
 
     // 「上次聊到哪儿」：只有全新会话（历史为空）才有这一行。
     // 刚关掉又打开（<30 分钟）或归档太旧（>30 天）时函数自己返回 None，
     // 提示就不会出现 —— 判据在 `yq_core::prompt::recall`，这里不做二次判断。
-    let mut welcome = if history.is_empty() {
+    let mut welcome = if history.messages().is_empty() {
         match last_session_summary(&pool, session_id).await {
             Some((archived_at, summary)) if continuity::eligible_welcome(&summary) => {
                 yq_core::prompt::welcome_back_hint(chrono::Utc::now(), archived_at, &summary)
@@ -3573,7 +3540,7 @@ async fn cmd_repl(
         let input = match input_src.next_message() {
             Ok(NextInput::Message(m)) => m,
             Ok(NextInput::Quit) => {
-                archive_session_summary(&memories, session_id, &history).await;
+                archive_session_summary(&memories, session_id, history.messages()).await;
                 println!(
                     "👋 {} {}先告退啦，{}～",
                     persona.greeting, persona.self_claim, persona.address
@@ -3581,7 +3548,7 @@ async fn cmd_repl(
                 break;
             }
             Ok(NextInput::Eof) => {
-                archive_session_summary(&memories, session_id, &history).await;
+                archive_session_summary(&memories, session_id, history.messages()).await;
                 println!("\n（输入结束，退出）");
                 break;
             }
@@ -3608,12 +3575,13 @@ async fn cmd_repl(
                 continue;
             }
             ReplCommand::ResetHistory(text) => {
-                archive_session_summary(&memories, session_id, &history).await;
+                archive_session_summary(&memories, session_id, history.messages()).await;
                 history.clear();
                 println!("{}", text);
                 continue;
             }
             ReplCommand::Compress => {
+                history.refresh(&pool, None).await;
                 let text = repl_compress(&agent, &mut history).await;
                 println!("{}", text);
                 continue;
@@ -3625,9 +3593,12 @@ async fn cmd_repl(
         let mut turn = continuity::Turn::prepare(&pool, Some("repl"), input).await;
         // 只给第一轮。上一场的发言属于历史用户资料，不能放在 system 消息里。
         turn.attach_welcome(welcome.take());
-        if let Err(e) = turn.archive_user(&pool, session_id, input).await {
-            tracing::warn!("写入用户消息失败: {}", e);
-        }
+        history.refresh(&pool, Some(&mut turn)).await;
+        let parent = turn
+            .archive_user(&pool, session_id, input)
+            .await
+            .inspect_err(|e| tracing::warn!("写入用户消息失败: {}", e))
+            .ok();
 
         // 2) 检索相关记忆（阶段一为基础实现：按重要度取最近若干条）
         //
@@ -3665,7 +3636,7 @@ async fn cmd_repl(
 
         let reply = match agent
             .respond_with_context(
-                &history,
+                history.messages(),
                 &injected,
                 turn.evidence.as_deref(),
                 stage_context.as_deref(),
@@ -3709,12 +3680,14 @@ async fn cmd_repl(
             );
         }
 
-        // 4) 写入助手消息
+        // 4) 正文原样存档，另存主机记录的时间线来源，不持久化 REPL 工具轨迹。
+        let provenance = parent.map(|id| turn.stamp(id, serde_json::json!({})));
         if let Err(e) = sqlx::query(
-            "INSERT INTO sessions (session_id, role, content) VALUES ($1, 'assistant', $2)",
+            "INSERT INTO sessions (session_id, role, content, tool_calls) VALUES ($1, 'assistant', $2, $3)",
         )
         .bind(session_id)
         .bind(&reply.text)
+        .bind(provenance)
         .execute(&pool)
         .await
         {
@@ -3736,7 +3709,7 @@ async fn cmd_repl(
                     tracing::warn!("写入压缩摘要记忆失败（已忽略）: {}", e);
                 }
             }
-            history = compacted;
+            history.compact(compacted);
         }
 
         // 5) 维护本地历史窗口
@@ -3748,8 +3721,7 @@ async fn cmd_repl(
         // 闭环的最后一块拼图，与审计表 op_audit（id62-66）的证据链同源。
         // 这份证据只进**内存历史**给模型看：sessions 表是用户可见的原始对话
         // （上面第 4) 步 bind 的仍是 reply.text），不掺内部证据。
-        history.push(Message::user(input));
-        history.push(assistant_msg);
+        history.append(&turn, input.to_string(), assistant_msg);
     }
 
     Ok(())
@@ -5223,7 +5195,8 @@ fn handle_repl_command(input: &str, agent: &Agent) -> ReplCommand {
 }
 
 /// REPL 的 `/compress`：与 serve 路径共用提示词与文案，把历史压成一条摘要。
-async fn repl_compress(agent: &Agent, history: &mut Vec<Message>) -> String {
+async fn repl_compress(agent: &Agent, window: &mut continuity::Window) -> String {
+    let history = window.messages();
     if history.is_empty() {
         return yq_qq::compress_empty_text();
     }
@@ -5250,10 +5223,10 @@ async fn repl_compress(agent: &Agent, history: &mut Vec<Message>) -> String {
     {
         Ok(reply) => {
             let summary = reply.text.trim().to_string();
-            *history = vec![
+            window.compact(vec![
                 Message::user(yq_qq::COMPRESS_PLACEHOLDER),
                 Message::assistant(summary.clone()),
-            ];
+            ]);
             yq_qq::compress_done_text(before, &summary)
         }
         Err(e) => yq_qq::compress_failed_text(&e.to_string()),
