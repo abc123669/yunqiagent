@@ -26,6 +26,8 @@ schema 是编译期字面量，进固定区；新增只能追加在末尾（固�
 | ~~没有「向用户提问」的通道~~（2026-12-13 已补：`ask` 工具把「停下来问一句」变成明确动作——工具只校验并渲染问题，暂停语义在 Agent 循环（`crates/yq-cli/src/agent.rs` 的 `ask_pause`）：成功执行即结束本轮，把问题原样当作答复返回，交互入口用下一条消息回答，非交互入口如实交回调用方；见 `crates/yq-core/src/tools/ask.rs`） | `crates/yq-core/src/tools/ask.rs`、`crates/yq-cli/src/agent.rs` | 剩「一次问一件」：`options` 上限 6 条。远程入口已于 2026-12-13 开放 `ask` 与 `time`（`REMOTE_CHAT_TOOLS`），前缀与 retain 同源，不再有两处手写的漂移 |
 | ~~没有文件检索工具（按名/按内容）~~（2026-12-12 已补：`search` 工具，纯 Rust 遍历、不跟随符号链接、跳过 .git/target 与大文件与二进制，见 `crates/yq-core/src/tools/search.rs`） | 同上 | ~~剩「没有正则」~~（2026-12-13 已补：`regex=true` 时按正则匹配，大小写不敏感、编译程序上限 1 MiB、非法模式如实报错；默认仍是子串语义） |
 | ~~没有时间注入~~（2026-12-11 已补：`respond` 每轮把「现在」放进动态区尾部，见 `crates/yq-core/src/prompt/clock.rs`、`crates/yq-llm/src/assemble.rs` 的 `build_chat_request_with_context`；固定区字节不变） | `crates/yq-core/src/prompt/prefix.rs:38`（固定区组成）、`crates/yq-cli/src/agent.rs`（`respond`） | ~~没有独立的时间工具~~（2026-12-13 已补：`time` 工具 `now / convert / add / diff`，IANA 时区 + 夏令时空档与重复段如实处理，见 `crates/yq-core/src/tools/time.rs`） |
+| ~~分布式任务不能追加指令~~（2026-12-14 已补：`distributed_task` 的 `steer` 不再恒返回「尚未实现」，改为真的调用 `MasterStore::request_steer` 落一条命令；能不能追加由 Master 判定——任务必须在运行中，且执行器必须声明 `steer_running_session`（claude-code 的 `--input-format stream-json` 探测通过时才为真），拒绝原因原样带回。工具**不把入队说成送达**：回复只给 `command_id`，Worker 回执 `delivered` 才算送到，五分钟未回执以 `steer_delivery_timeout` 失败关闭。见 `crates/yq-core/src/tools/distributed_task.rs`，真库用例 `crates/yq-core/tests/steer_tool_db.rs`） | `crates/yq-master/src/lib.rs`（`request_steer` / `pending_steers`） | 任务跑偏时能像对同事说一句那样把它拨回来，而不是只能取消重来；执行器不支持时当场说清，不会凭空许诺 |
+
 
 ## 二、长期记忆与跨会话上下文
 

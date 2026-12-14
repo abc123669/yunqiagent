@@ -80,7 +80,7 @@ jobs:
       # 每条用例一个新库：CREATE DATABASE 不能在事务里，所以单独一步
       - name: 建立一次性数据库
         run: |
-          for db in yq_upgrade_011 yq_provider_failover yq_hub_terminal yq_master_steer yq_hub_capacity \
+          for db in yq_upgrade_011 yq_provider_failover yq_hub_terminal yq_master_steer yq_core_steer_tool yq_hub_capacity \
                     yq_hub_store yq_hub_boot yq_hub_routing yq_hub_wait_cli \
                     yq_life_share_claim yq_life_notify_retry yq_life_reminders \
                     yq_life_reminder_claim yq_life_reminder_stale yq_life_reminder_route \
@@ -111,6 +111,13 @@ jobs:
         env:
           YQ_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/yq_master_steer
         run: cargo test --locked -p yq-master --test steer_commands_db -- --ignored --nocapture --test-threads=1
+
+      # 工具层的 steer 接线：支持 steer 的运行中任务真的落一条命令，
+      # 执行器没声明能力或任务不在运行中则诚实拒绝且不落库
+      - name: steer_tool_db（distributed_task steer 接线）
+        env:
+          YQ_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/yq_core_steer_tool
+        run: cargo test --locked -p yq-core --test steer_tool_db -- --ignored --nocapture --test-threads=1
 
       # Hub 容量闸门：并发领取不能突破执行器并发上限（advisory 锁 + 同一事务）
       - name: capacity_claim_db（并发领取不超并发位）
