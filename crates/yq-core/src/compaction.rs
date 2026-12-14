@@ -563,6 +563,7 @@ mod tests {
         hist.push(Message {
             role: Role::Assistant,
             content: String::new(),
+            images: Vec::new(),
             tool_calls: vec![
                 ToolCall {
                     tool_call_id: "c1".into(),
@@ -580,6 +581,7 @@ mod tests {
         hist.push(Message {
             role: Role::Tool,
             content: "file a".into(),
+            images: Vec::new(),
             tool_calls: Vec::new(),
             tool_result: Some(ToolResult {
                 tool_call_id: "c1".into(),
@@ -591,6 +593,7 @@ mod tests {
         hist.push(Message {
             role: Role::Tool,
             content: "file b".into(),
+            images: Vec::new(),
             tool_calls: Vec::new(),
             tool_result: Some(ToolResult {
                 tool_call_id: "c2".into(),

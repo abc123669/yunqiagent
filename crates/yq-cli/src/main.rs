@@ -3919,6 +3919,16 @@ impl HttpChat {
 
 impl api::ChatHandler for HttpChat {
     fn chat<'a>(&'a self, name: &'a str, message: &'a str) -> api::ChatFuture<'a> {
+        self.chat_with_images(name, message, &[])
+    }
+
+    fn chat_with_images<'a>(
+        &'a self,
+        name: &'a str,
+        message: &'a str,
+        images: &'a [String],
+    ) -> api::ChatFuture<'a> {
+        let images = images.to_vec();
         Box::pin(async move {
             let mut sessions = self.sessions.lock().await;
             // 提醒要知道「这条会话是谁」：`tg:123` / HTTP 客户端标签原样记下，
@@ -3957,10 +3967,11 @@ impl api::ChatHandler for HttpChat {
 
             let reply = match self
                 .agent
-                .respond(
+                .respond_with_images(
                     &slot.history,
                     &injected,
                     message,
+                    images.clone(),
                     |_| {},
                     |progress| {
                         if let Some(text) = progress.render(false) {
@@ -3986,7 +3997,14 @@ impl api::ChatHandler for HttpChat {
                 slot.history.clear();
                 slot.history.extend(base);
             }
-            slot.history.push(Message::user(message.to_string()));
+            // 图也进这条会话的历史：下一句「那这张呢」还指得到刚才那张。
+            // 只有内存里的这一段带图；落库的 `sessions` 仍只存文字。
+            if images.is_empty() {
+                slot.history.push(Message::user(message.to_string()));
+            } else {
+                slot.history
+                    .push(Message::user_with_images(message.to_string(), images));
+            }
             slot.history
                 .push(Message::assistant(desktop::history_with_tool_trace(
                     reply.text.clone(),

@@ -30,8 +30,9 @@
 //!
 //! ## 边界
 //!
-//! 只处理文本消息；图片、语音、贴纸一律忽略（`text` 为空即跳过），并打印一行
-//! 可核对的说明。
+//! 文字与**图片**都能进模型：带图的消息挑最大那一档取下来，按标准 `data:` URL
+//! 随消息交给模型（说明文字在 `caption` 里）。语音、视频、贴纸这类仍只回一句
+//! 「看不了」——每对话重启后只说一次，别把机器人变成复读机。
 //!
 //! 到点提醒走 [`crate::life_cli::LifeNotifier::Telegram`]：会话键 `tg:<chat_id>`
 //! 精确回推，没有会话键时回 `--allow-chat` 的第一个，发送失败由
@@ -143,16 +144,33 @@ pub struct Incoming {
     /// 发信人是不是机器人：别的机器人发来的消息不接，免得两个机器人互相刷。
     pub from_is_bot: bool,
     pub text: Option<String>,
-    /// 这一条不是文字时，里面装的是什么（「图片」「语音」…）。
+    /// 这一条带图时，最大那一档的文件引用（Telegram 一张图会给好几档尺寸）。
     ///
-    /// 只回答「我收到了、但我看不了」，不解析内容：这一版没有多模态能力，
-    /// 沉默会让对面以为机器人掉线了。
+    /// 只有引用，图片本体在 [`BotApi::download_photo`] 里才取——
+    /// 轮询时不该为一张图多挂几秒。
+    pub photo: Option<Photo>,
+    /// 这一条不是文字时，里面装的是什么（「语音」「贴纸」…）。
+    ///
+    /// 只回答「我收到了、但我看不了」，不解析内容。图片**不再**列在这里：
+    /// 2026-12-15 起图会被真的取下来交给模型（余下的类型仍诚实说看不了）。
     pub unsupported: Option<String>,
 }
 
+/// 一张图的最小引用：够 `getFile` 就行。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Photo {
+    /// `getFile` 要的文件 ID。
+    pub file_id: String,
+    /// Telegram 报的大小（字节）；取不到时记 0（下载时再按实际字节卡上限）。
+    pub file_size: u64,
+}
+
+/// 单张图的上限：超过就不往模型送（4 MiB 的 jpeg 已经远超「看一眼」的需要，
+/// base64 之后还要再胖三分之一）。
+pub const MAX_PHOTO_BYTES: u64 = 4 * 1024 * 1024;
+
 /// 非文本消息的类型名（给人看的）。顺序固定：一条消息带多个字段时按这个顺序取第一个。
 const UNSUPPORTED_KINDS: &[(&str, &str)] = &[
-    ("photo", "图片"),
     ("video", "视频"),
     ("voice", "语音"),
     ("audio", "音频"),
@@ -173,6 +191,51 @@ fn unsupported_kind(message: &Value) -> Option<String> {
         .map(|(_, label)| (*label).to_string())
 }
 
+impl Photo {
+    /// 从一条 message 里挑出**最大**那一档（`photo` 是个按尺寸升序的数组）。
+    ///
+    /// 认不出的形态返回 `None`：宁可不发图，也不要拿一个空文件 ID 去问 Telegram。
+    fn parse(message: &Value) -> Option<Self> {
+        let sizes = message.get("photo")?.as_array()?;
+        let mut best: Option<(u64, &str)> = None;
+        for entry in sizes {
+            let Some(file_id) = entry.get("file_id").and_then(Value::as_str) else {
+                continue;
+            };
+            if file_id.trim().is_empty() {
+                continue;
+            }
+            let width = entry
+                .get("width")
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+                .max(0) as u64;
+            let size = entry
+                .get("file_size")
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+                .max(0) as u64;
+            let rank = width.max(size);
+            if best.is_none_or(|(seen, _)| rank >= seen) {
+                best = Some((rank, file_id));
+            }
+        }
+        let (rank, file_id) = best?;
+        let _ = rank;
+        let file_size = sizes
+            .iter()
+            .find(|e| e.get("file_id").and_then(Value::as_str) == Some(file_id))
+            .and_then(|e| e.get("file_size"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+            .max(0) as u64;
+        Some(Self {
+            file_id: file_id.to_string(),
+            file_size,
+        })
+    }
+}
+
 impl Update {
     fn parse(value: &Value) -> Option<Self> {
         let update_id = value.get("update_id").and_then(Value::as_i64)?;
@@ -189,13 +252,22 @@ impl Update {
                 .and_then(|f| f.get("is_bot"))
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let text = m.get("text").and_then(Value::as_str).map(str::to_string);
-            let unsupported = text.is_none().then(|| unsupported_kind(m)).flatten();
+            // 带图的消息把说明文字放在 `caption` 里，不是 `text`。
+            let text = m
+                .get("text")
+                .or_else(|| m.get("caption"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let photo = Photo::parse(m);
+            let unsupported = (text.is_none() && photo.is_none())
+                .then(|| unsupported_kind(m))
+                .flatten();
             Some(Incoming {
                 chat_id,
                 chat_kind,
                 from_is_bot,
                 text,
+                photo,
                 unsupported,
             })
         });
@@ -415,6 +487,95 @@ impl BotApi {
             .map(|_| ())
     }
 
+    /// 取一张图：先 `getFile` 换路径，再把本体下载下来。
+    ///
+    /// 返回 `(字节, MIME)`。上限在下载途中就卡（不轻信 `Content-Length`）：
+    /// 对面报的大小可以撒谎，内存却不能。
+    pub async fn download_photo(&self, file_id: &str) -> Result<(Vec<u8>, &'static str), BotError> {
+        let value = self
+            .call(
+                "getFile",
+                &json!({ "file_id": file_id }),
+                Duration::from_secs(15),
+            )
+            .await?;
+        let path = value
+            .get("file_path")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if path.is_empty() {
+            return Err(BotError::Rejected(
+                "getFile 没给 file_path（这只机器人可能没有取文件的权限）".to_string(),
+            ));
+        }
+        // 路径是 Telegram 给的，但仍只接受「一段段文件名」的形状：
+        // 别让一个带 `..` 的路径被拼进 URL 去够别的东西。
+        if path
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+        {
+            return Err(BotError::Rejected(format!(
+                "getFile 返回的路径不像文件路径（{} 段），拒绝下载",
+                path.split('/').count()
+            )));
+        }
+        let mime = photo_mime(&path);
+        let url = format!("{}/file/bot{}/{}", self.base, self.token, path);
+        let response = self
+            .client
+            .get(&url)
+            .timeout(Duration::from_secs(30))
+            .send()
+            .await
+            .map_err(|e| BotError::Transient {
+                message: format!("下载图片 {}", transport_reason(&e)),
+                retry_after: None,
+            })?;
+        let status = response.status();
+        if !status.is_success() {
+            let code = status.as_u16();
+            let message = format!("下载图片被拒（HTTP {code}）");
+            return Err(match code {
+                401 | 404 => BotError::Fatal(format!(
+                    "{message} —— 令牌被 Telegram 拒绝，检查 YQ_TELEGRAM_TOKEN"
+                )),
+                code if (500..600).contains(&code) => BotError::Transient {
+                    message,
+                    retry_after: None,
+                },
+                _ => BotError::Rejected(message),
+            });
+        }
+        if let Some(len) = response.content_length() {
+            if len > MAX_PHOTO_BYTES {
+                return Err(BotError::Rejected(too_big(len)));
+            }
+        }
+        let mut stream = response.bytes_stream();
+        let mut bytes: Vec<u8> = Vec::new();
+        while let Some(chunk) = futures_util::StreamExt::next(&mut stream).await {
+            let chunk = chunk.map_err(|e| BotError::Transient {
+                message: format!("下载图片 {}", transport_reason(&e)),
+                retry_after: None,
+            })?;
+            if bytes.len() + chunk.len() > MAX_PHOTO_BYTES as usize {
+                return Err(BotError::Rejected(too_big(
+                    (bytes.len() + chunk.len()) as u64,
+                )));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        if bytes.is_empty() {
+            return Err(BotError::Transient {
+                message: "下载图片得到 0 字节".to_string(),
+                retry_after: None,
+            });
+        }
+        Ok((bytes, mime))
+    }
+
     /// 让机器人「正在输入」。失败只当没做 —— 这是礼貌，不是语义。
     pub async fn send_typing(&self, chat_id: i64) {
         let body = json!({ "chat_id": chat_id, "action": "typing" });
@@ -422,6 +583,64 @@ impl BotApi {
             .call("sendChatAction", &body, Duration::from_secs(10))
             .await;
     }
+}
+
+/// 「图太大」的人话说明（带上限本身，别让人猜）。
+fn too_big(bytes: u64) -> String {
+    format!(
+        "这张图 {:.1} MB，超过我这边 {:.0} MB 的上限",
+        bytes as f64 / (1024.0 * 1024.0),
+        MAX_PHOTO_BYTES as f64 / (1024.0 * 1024.0)
+    )
+}
+
+/// 按文件扩展名猜 MIME（Telegram 只给路径，不给类型）。
+///
+/// 认不出的一律当 jpeg：Telegram 的 `photo` 档就是压过的 jpeg，别的形态
+/// （文件、贴纸）不走这条路。
+fn photo_mime(path: &str) -> &'static str {
+    let ext = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => "image/png",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        _ => "image/jpeg",
+    }
+}
+
+/// 组成模型能吃的 `data:` URL。
+fn photo_data_url(mime: &str, bytes: &[u8]) -> String {
+    format!("data:{mime};base64,{}", base64_encode(bytes))
+}
+
+/// 标准 base64（RFC 4648，带 `=` 填充）。
+///
+/// 手写而不是加一个依赖：这是整个图链上唯一需要的编码，
+/// 二十行、可单测，比多一棵依赖树划算。
+fn base64_encode(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk[0],
+            chunk.get(1).copied().unwrap_or(0),
+            chunk.get(2).copied().unwrap_or(0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        out.push(ALPHABET[(n >> 18) as usize & 63] as char);
+        out.push(ALPHABET[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            ALPHABET[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            ALPHABET[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
 }
 
 /// 允许对话的白名单。
@@ -589,6 +808,14 @@ async fn handle(
         );
         return;
     }
+    // 带图：真的把图取下来交给模型。这一条既算「收到了内容」，
+    // 也把「看不了」的提醒重新上膛（下次发语音时再说一次）。
+    if let Some(photo) = message.photo.clone() {
+        told.remove(&message.chat_id);
+        handle_photo(api, handler, options, &message, &photo).await;
+        return;
+    }
+
     let Some(text) = message.text else {
         // 门禁之内、又不是文字：说一句「看不了」，别让对面以为机器人掉了。
         // 只在这条对话这次重启后第一次说（见 `told`）。
@@ -641,6 +868,84 @@ async fn handle(
             api,
             message.chat_id,
             "（这条我没接出内容，再说一次或者换个说法？）",
+            options,
+        )
+        .await;
+        return;
+    }
+    send_chunks(api, message.chat_id, &reply, options).await;
+}
+
+/// 处理一条带图的消息：限额 → 取图 → 交给模型 → 切好发回。
+///
+/// 图只在这一轮用；失败一律说清楚是哪一步（太大 / 没取下来 / 这条入口不支持），
+/// 不含糊地回一句「出错了」——对面分不清是图的问题还是机器人掉了。
+async fn handle_photo(
+    api: &BotApi,
+    handler: &dyn ChatHandler,
+    options: &LoopOptions,
+    message: &Incoming,
+    photo: &Photo,
+) {
+    if photo.file_size > MAX_PHOTO_BYTES {
+        let line = format!(
+            "{}，我这边最多接 {:.0} MB——压小一点再发？",
+            too_big(photo.file_size),
+            MAX_PHOTO_BYTES as f64 / (1024.0 * 1024.0)
+        );
+        send_chunks(api, message.chat_id, &line, options).await;
+        return;
+    }
+
+    // 先亮「正在输入」：取图 + 跑一轮模型，屏幕上总得有点动静。
+    api.send_typing(message.chat_id).await;
+
+    let (bytes, mime) = match api.download_photo(&photo.file_id).await {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!("serve-telegram 取图失败（chat {}）: {e}", message.chat_id);
+            send_chunks(
+                api,
+                message.chat_id,
+                "这张图没取下来（Telegram 那边给的链接没拿到），可以再发一次。",
+                options,
+            )
+            .await;
+            return;
+        }
+    };
+
+    let caption = message.text.as_deref().unwrap_or("").trim().to_string();
+    let prompt = if caption.is_empty() {
+        "看看这张图，说说你看到了什么。".to_string()
+    } else {
+        caption
+    };
+    let data_url = photo_data_url(mime, &bytes);
+
+    let label = session_label(message.chat_id);
+    let reply = match handler
+        .chat_with_images(&label, &prompt, std::slice::from_ref(&data_url))
+        .await
+    {
+        Ok(reply) => reply,
+        Err(e) => {
+            tracing::warn!("serve-telegram 看图失败（chat {}）: {e}", message.chat_id);
+            send_chunks(
+                api,
+                message.chat_id,
+                "这张图我这边处理不了（当前模型可能不支持看图）。可以描述一下，我照样能帮上忙。",
+                options,
+            )
+            .await;
+            return;
+        }
+    };
+    if reply.trim().is_empty() {
+        send_chunks(
+            api,
+            message.chat_id,
+            "（这张图我没看出内容，说一句你想要的，我再来。）",
             options,
         )
         .await;
@@ -790,6 +1095,8 @@ mod tests {
     struct Recorder {
         calls: AtomicUsize,
         reply: String,
+        /// 最近一次带图调用收到的图片（`data:` URL 原文）。
+        images: Mutex<Vec<String>>,
     }
 
     impl Recorder {
@@ -797,7 +1104,12 @@ mod tests {
             Arc::new(Self {
                 calls: AtomicUsize::new(0),
                 reply: reply.to_string(),
+                images: Mutex::new(Vec::new()),
             })
+        }
+
+        fn images(&self) -> Vec<String> {
+            self.images.lock().unwrap().clone()
         }
     }
 
@@ -805,6 +1117,19 @@ mod tests {
         fn chat<'a>(&'a self, session: &'a str, message: &'a str) -> ChatFuture<'a> {
             Box::pin(async move {
                 self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(format!("{}|{session}|{message}", self.reply))
+            })
+        }
+
+        fn chat_with_images<'a>(
+            &'a self,
+            session: &'a str,
+            message: &'a str,
+            images: &'a [String],
+        ) -> ChatFuture<'a> {
+            Box::pin(async move {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                *self.images.lock().unwrap() = images.to_vec();
                 Ok(format!("{}|{session}|{message}", self.reply))
             })
         }
@@ -1013,22 +1338,133 @@ mod tests {
 
     #[test]
     fn non_text_kind_is_named_without_parsing_it() {
-        let photo = json!({"photo": [{"file_id": "AgAC"}], "chat": {"id": 42}});
-        assert_eq!(unsupported_kind(&photo).as_deref(), Some("图片"));
+        // 图片不再算「看不了」的那一类：它有自己的取图路径。
+        let voice = json!({"voice": {"file_id": "AwAC"}, "chat": {"id": 42}});
+        assert_eq!(unsupported_kind(&voice).as_deref(), Some("语音"));
         // 一条消息带多个字段时按固定顺序取第一个，保证同一张图每次说同一个名字。
-        let both = json!({"sticker": {"file_id": "x"}, "photo": [{"file_id": "y"}]});
-        assert_eq!(unsupported_kind(&both).as_deref(), Some("图片"));
+        let both = json!({"sticker": {"file_id": "x"}, "document": {"file_id": "y"}});
+        assert_eq!(unsupported_kind(&both).as_deref(), Some("贴纸"));
         // 认不出就不硬叫名字：调用方只打一行日志，不编一个类型出来。
         assert_eq!(unsupported_kind(&json!({"chat": {"id": 1}})), None);
     }
 
+    #[test]
+    fn photo_picks_the_largest_size_and_keeps_the_caption() {
+        let update = json!({"update_id": 1, "message": {
+            "message_id": 1,
+            "photo": [
+                {"file_id": "small", "width": 90, "height": 90, "file_size": 800},
+                {"file_id": "large", "width": 1280, "height": 960, "file_size": 90_000},
+                {"file_id": "middle", "width": 320, "height": 240, "file_size": 9_000}
+            ],
+            "caption": "这是什么花",
+            "chat": {"id": 42, "type": "private"},
+            "from": {"id": 42, "is_bot": false}
+        }});
+        let incoming = Update::parse(&update).unwrap().message.unwrap();
+        let photo = incoming.photo.expect("带图的消息必须认出图");
+        assert_eq!(photo.file_id, "large", "要挑最大那一档");
+        assert_eq!(photo.file_size, 90_000);
+        assert_eq!(
+            incoming.text.as_deref(),
+            Some("这是什么花"),
+            "说明文字在 caption 里，不是 text"
+        );
+        assert_eq!(incoming.unsupported, None, "认得出的图不该被说成看不了");
+    }
+
+    #[test]
+    fn photo_without_file_id_is_not_treated_as_a_photo() {
+        let update = json!({"update_id": 1, "message": {
+            "message_id": 1,
+            "photo": [{"width": 90, "height": 90}],
+            "chat": {"id": 42, "type": "private"},
+            "from": {"id": 42, "is_bot": false}
+        }});
+        let incoming = Update::parse(&update).unwrap().message.unwrap();
+        assert!(incoming.photo.is_none(), "空 file_id 不该拿去问 Telegram");
+    }
+
+    #[test]
+    fn base64_matches_the_reference_vectors() {
+        // RFC 4648 的示例向量。
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"foob"), "Zm9vYg==");
+        assert_eq!(base64_encode(b"fooba"), "Zm9vYmE=");
+        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+        // 高位字节不能因为符号扩展出错（0xFF / 0x80）。
+        assert_eq!(base64_encode(&[0xFF]), "/w==");
+        assert_eq!(base64_encode(&[0x80, 0x00]), "gAA=");
+    }
+
+    #[test]
+    fn mime_follows_the_file_extension() {
+        assert_eq!(photo_mime("photos/file_1.jpg"), "image/jpeg");
+        assert_eq!(photo_mime("photos/file_1.JPEG"), "image/jpeg");
+        assert_eq!(photo_mime("photos/file_1.png"), "image/png");
+        assert_eq!(photo_mime("photos/file_1.webp"), "image/webp");
+        // 认不出的一律当 jpeg：Telegram 的 photo 档就是压过的 jpeg。
+        assert_eq!(photo_mime("photos/file_1"), "image/jpeg");
+    }
+
     #[tokio::test]
-    async fn photo_from_an_allowed_chat_gets_one_honest_notice() {
-        // 同一批里两张图：只在第一张上说一次「看不了」，第二张不再复读。
-        let update = r#"{"ok":true,"result":[
-            {"update_id":1,"message":{"message_id":1,"photo":[{"file_id":"AgAC"}],"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false}}},
-            {"update_id":2,"message":{"message_id":2,"photo":[{"file_id":"AgAD"}],"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false}}}
-        ]}"#;
+    async fn photo_reaches_the_model_as_a_data_url() {
+        // 一次 getFile + 一次文件下载 + 一次模型答复 + 一次 sendMessage。
+        let update = r#"{"ok":true,"result":[{"update_id":1,"message":{"message_id":1,"photo":[{"file_id":"AgAC","width":1280,"height":960,"file_size":5}],"caption":"这是什么","chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false}}}]}"#;
+        // 顺序注意：启动排空 → 轮询 → sendChatAction（「正在输入」）→ getFile →
+        // 文件本体（GET）→ sendMessage。`sendChatAction` 也占一次预置响应。
+        let mock = spawn_mock(vec![
+            (200, r#"{"ok":true,"result":[]}"#.to_string()),
+            (200, update.to_string()),
+            (200, r#"{"ok":true,"result":true}"#.to_string()),
+            (
+                200,
+                r#"{"ok":true,"result":{"file_id":"AgAC","file_path":"photos/file_1.jpg"}}"#
+                    .to_string(),
+            ),
+            (200, "JPEGDATA".to_string()),
+        ])
+        .await;
+        let api = BotApi::with_base(&mock.base, "123:abc").unwrap();
+        let handler = Recorder::new("我看到了");
+        let shutdown = shutdown_when_seen(mock.seen.clone(), "sendMessage");
+        serve(
+            api,
+            handler.clone(),
+            ChatGate::new([42]),
+            fast_options(),
+            shutdown,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(handler.calls.load(Ordering::SeqCst), 1, "图要真的进模型");
+        let images = handler.images();
+        assert_eq!(images.len(), 1, "{images:?}");
+        assert_eq!(
+            images[0], "data:image/jpeg;base64,SlBFR0RBVEE=",
+            "data URL 的形态与编码都要对（JPEGDATA 的 base64 是 SlBFR0RBVEE=）"
+        );
+        let sent = mock.bodies_ending_with("sendMessage");
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(
+            sent[0].contains("我看到了"),
+            "模型答复要发回去: {}",
+            sent[0]
+        );
+        // 模型拿到的是 caption，不是一句硬造的话。
+        assert!(
+            mock.bodies_ending_with("getFile").len() == 1,
+            "只取最大那一档，一次 getFile"
+        );
+    }
+
+    #[tokio::test]
+    async fn photo_over_the_limit_is_refused_before_downloading() {
+        let update = r#"{"ok":true,"result":[{"update_id":1,"message":{"message_id":1,"photo":[{"file_id":"AgAC","width":4000,"height":3000,"file_size":99999999}],"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false}}}]}"#;
         let mock = spawn_mock(vec![
             (200, r#"{"ok":true,"result":[]}"#.to_string()),
             (200, update.to_string()),
@@ -1047,15 +1483,51 @@ mod tests {
         .await
         .unwrap();
         let sent = mock.bodies_ending_with("sendMessage");
-        assert_eq!(sent.len(), 1, "两张图只提醒一次: {sent:?}");
-        assert!(sent[0].contains("看不了"), "要如实说看不了: {}", sent[0]);
-        assert!(sent[0].contains("图片"), "要说清是哪一种: {}", sent[0]);
-        assert_eq!(handler.calls.load(Ordering::SeqCst), 0, "图片不进模型");
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(sent[0].contains("MB"), "要说清是大小问题: {}", sent[0]);
+        assert_eq!(handler.calls.load(Ordering::SeqCst), 0, "超大图不进模型");
+        assert!(
+            mock.bodies_ending_with("getFile").is_empty(),
+            "先按上报大小挡掉，不做无用的下载"
+        );
+    }
+
+    #[tokio::test]
+    async fn photo_that_cannot_be_fetched_says_so() {
+        // getFile 回 ok:false：不能假装看过。
+        let update = r#"{"ok":true,"result":[{"update_id":1,"message":{"message_id":1,"photo":[{"file_id":"AgAC","width":1280,"height":960,"file_size":5000}],"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false}}}]}"#;
+        let mock = spawn_mock(vec![
+            (200, r#"{"ok":true,"result":[]}"#.to_string()),
+            (200, update.to_string()),
+            (200, r#"{"ok":true,"result":true}"#.to_string()),
+            (
+                400,
+                r#"{"ok":false,"error_code":400,"description":"Bad Request: file is too big"}"#
+                    .to_string(),
+            ),
+        ])
+        .await;
+        let api = BotApi::with_base(&mock.base, "123:abc").unwrap();
+        let handler = Recorder::new("收到");
+        let shutdown = shutdown_when_seen(mock.seen.clone(), "sendMessage");
+        serve(
+            api,
+            handler.clone(),
+            ChatGate::new([42]),
+            fast_options(),
+            shutdown,
+        )
+        .await
+        .unwrap();
+        let sent = mock.bodies_ending_with("sendMessage");
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(sent[0].contains("没取下来"), "{}", sent[0]);
+        assert_eq!(handler.calls.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
     async fn photo_from_a_stranger_gets_no_notice_at_all() {
-        let update = r#"{"ok":true,"result":[{"update_id":1,"message":{"message_id":1,"photo":[{"file_id":"AgAC"}],"chat":{"id":99,"type":"private"},"from":{"id":99,"is_bot":false}}}]}"#;
+        let update = r#"{"ok":true,"result":[{"update_id":1,"message":{"message_id":1,"photo":[{"file_id":"AgAC","file_size":100}],"chat":{"id":99,"type":"private"},"from":{"id":99,"is_bot":false}}}]}"#;
         let mock = spawn_mock(vec![
             (200, r#"{"ok":true,"result":[]}"#.to_string()),
             (200, update.to_string()),
@@ -1077,16 +1549,21 @@ mod tests {
             mock.bodies_ending_with("sendMessage").is_empty(),
             "未授权对话一律不回应，连「看不了」也不说"
         );
+        assert!(
+            mock.bodies_ending_with("getFile").is_empty(),
+            "未授权对话的图一张都不取"
+        );
         assert_eq!(handler.calls.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
     async fn notice_arms_again_after_the_chat_says_something() {
-        // 图 → 话 → 图：提醒一次、正常回答（多一次 sendMessage）、再提醒一次。
+        // 语音 → 话 → 语音：提醒一次、正常回答（多一次 sendMessage）、再提醒一次。
+        // （图片已走自己的取图路径，不再靠这句提醒，见上面几条用例。）
         let update = r#"{"ok":true,"result":[
-            {"update_id":1,"message":{"message_id":1,"photo":[{"file_id":"AgAC"}],"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false}}},
+            {"update_id":1,"message":{"message_id":1,"voice":{"file_id":"AwAC"},"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false}}},
             {"update_id":2,"message":{"message_id":2,"text":"这是一张猫","chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false}}},
-            {"update_id":3,"message":{"message_id":3,"voice":{"file_id":"AwAC"},"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false}}}
+            {"update_id":3,"message":{"message_id":3,"voice":{"file_id":"AwAD"},"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false}}}
         ]}"#;
         let mock = spawn_mock(vec![
             (200, r#"{"ok":true,"result":[]}"#.to_string()),
@@ -1107,8 +1584,8 @@ mod tests {
         .unwrap();
         let sent = mock.bodies_ending_with("sendMessage");
         assert_eq!(handler.calls.load(Ordering::SeqCst), 1, "文字那条要进模型");
-        assert_eq!(sent.len(), 3, "图提醒 + 文字回答 + 语音提醒: {sent:?}");
-        assert!(sent[0].contains("图片"), "{}", sent[0]);
+        assert_eq!(sent.len(), 3, "语音提醒 + 文字回答 + 语音提醒: {sent:?}");
+        assert!(sent[0].contains("语音"), "{}", sent[0]);
         assert!(sent[2].contains("语音"), "{}", sent[2]);
     }
 

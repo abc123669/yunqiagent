@@ -112,6 +112,7 @@ pub fn build_chat_request_with_context(
                 ChatMessage {
                     role: h.role.as_str().to_string(),
                     content: h.content.clone(),
+                    images: Vec::new(),
                     reasoning_content: None,
                     tool_calls: Vec::new(),
                     tool_call_id: None,
@@ -136,6 +137,9 @@ pub fn build_chat_request_with_context(
             ChatMessage {
                 role: h.role.as_str().to_string(),
                 content: h.content.clone(),
+                // 图片随历史消息走：用户发的那条图在下一轮仍然算数（模型看的
+                // 是整段对话，不是只看最后一条）。旧历史没有 images，逐字节不变。
+                images: h.images.clone(),
                 reasoning_content: None,
                 tool_calls: Vec::new(),
                 tool_call_id: None,
@@ -222,6 +226,37 @@ mod tests {
             model: "deepseek-chat".to_string(),
             ..LlmConfig::default()
         }
+    }
+
+    /// 历史里那条带图的用户消息，在请求体里必须是多模态数组；
+    /// 其余消息（以及没图的历史）逐字节不变。
+    #[test]
+    fn history_images_become_multimodal_content_parts() {
+        let prefix = make_prefix();
+        let cfg = make_config();
+        let history = vec![
+            Message::user_with_images(
+                "这是什么花",
+                vec!["data:image/jpeg;base64,ZZZZ".to_string()],
+            ),
+            Message::assistant("看起来像月季"),
+        ];
+        let assembled = build_chat_request(&prefix, &[], &history, "", &cfg, false, Vec::new());
+        let body = serde_json::to_value(&assembled.request).unwrap();
+        let messages = body["messages"].as_array().unwrap();
+        let user = messages
+            .iter()
+            .find(|m| m["role"] == "user")
+            .expect("历史里的用户消息要在请求体里");
+        let parts = user["content"].as_array().expect("带图的那条应是数组");
+        assert_eq!(
+            parts[0],
+            serde_json::json!({"type": "text", "text": "这是什么花"})
+        );
+        assert_eq!(parts[1]["image_url"]["url"], "data:image/jpeg;base64,ZZZZ");
+        // 助手那条仍是普通字符串。
+        let assistant = messages.iter().find(|m| m["role"] == "assistant").unwrap();
+        assert_eq!(assistant["content"], "看起来像月季");
     }
 
     /// 核心断言：无论动态区如何变化，`messages[0]` 必须逐字节相同。

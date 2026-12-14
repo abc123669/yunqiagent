@@ -70,6 +70,11 @@ pub struct Message {
     pub role: Role,
     /// 文本内容
     pub content: String,
+    /// 随文附带的图片（完整 `data:` URL），只有用户消息会有。
+    ///
+    /// 空的时候序列化产物与旧版逐字节相同；历史落库也不带它（`Vec` 默认空）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<String>,
     /// 助手发起的工具调用（可选）
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_calls: Vec<ToolCall>,
@@ -84,6 +89,18 @@ impl Message {
         Self {
             role: Role::User,
             content: content.into(),
+            images: Vec::new(),
+            tool_calls: Vec::new(),
+            tool_result: None,
+        }
+    }
+
+    /// 构造一条带图片的用户消息（`images` 每项是完整 `data:` URL）。
+    pub fn user_with_images(content: impl Into<String>, images: Vec<String>) -> Self {
+        Self {
+            role: Role::User,
+            content: content.into(),
+            images,
             tool_calls: Vec::new(),
             tool_result: None,
         }
@@ -94,6 +111,7 @@ impl Message {
         Self {
             role: Role::Assistant,
             content: content.into(),
+            images: Vec::new(),
             tool_calls: Vec::new(),
             tool_result: None,
         }
@@ -104,6 +122,7 @@ impl Message {
         Self {
             role: Role::Tool,
             content: result.content.clone(),
+            images: Vec::new(),
             tool_calls: Vec::new(),
             tool_result: Some(result),
         }
