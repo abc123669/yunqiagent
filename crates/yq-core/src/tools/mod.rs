@@ -358,7 +358,11 @@ impl ToolRegistry {
     ///
     /// 只影响之后新建的提醒；已经在库里的那几条按它们各自记下的键投递。
     /// 没接线的注册表（无数据库路径）上是空操作。
-    pub fn set_reminder_session_key(&mut self, key: &str) {
+    ///
+    /// 取 `&self`：会话键存在注册表内部的 `Arc<Mutex<…>>` 里，同一个 Agent
+    /// 会被常驻入口按请求复用（如 `serve-api` / `serve-telegram` 的 `HttpChat`），
+    /// 那些地方拿到的是 `&self`，不该为了拨一个键就要求独占整个 Agent。
+    pub fn set_reminder_session_key(&self, key: &str) {
         if let Some(slot) = &self.remind_session
             && let Ok(mut guard) = slot.lock()
         {

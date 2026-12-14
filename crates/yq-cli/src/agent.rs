@@ -591,12 +591,22 @@ impl Agent {
         self.native_tools = build_tools_array(&self.tools.definitions());
     }
 
+    /// 只把「到点提醒缺省投哪里」切到当前通道，**不动工具面**。
+    ///
+    /// 与 [`Self::restrict_remote_tools`] 的分工：那个连工具白名单一起收窄给
+    /// 陌生人可及的 QQ 群；`serve-telegram` 是操作员本人、白名单外的对话连模型
+    /// 都进不去，`bash` 与文件工具要留着，但提醒不能缺省落在服务器本机收件箱 ——
+    /// 手机上看不到那台机器的 `yq notices`，设了等于不响。
+    pub fn use_remote_reminder_channel(&mut self) {
+        self.tools.set_remote_reminder_channel();
+    }
+
     /// 告诉 `remind`「这个 Agent 属于哪个会话」。
     ///
-    /// 远程入口（QQ 群 / 私聊 / 官方通道）的 Agent 是按会话键分开建的，
-    /// 到点提醒要回到**当初设它的那个会话**，而不是跟着「最近活跃」走。
-    /// 终端入口不叫它，提醒就照旧落本机收件箱。
-    pub fn set_reminder_session_key(&mut self, key: &str) {
+    /// 远程入口（QQ 群 / 私聊 / 官方通道 / Telegram）的 Agent 要么按会话键分开建，
+    /// 要么由入口在处理每个请求时拨一次，到点提醒都要回到**当初设它的那个会话**，
+    /// 而不是跟着「最近活跃」走。终端入口不叫它，提醒就照旧落本机收件箱。
+    pub fn set_reminder_session_key(&self, key: &str) {
         self.tools.set_reminder_session_key(key);
     }
 

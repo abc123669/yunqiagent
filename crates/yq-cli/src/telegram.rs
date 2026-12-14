@@ -31,8 +31,11 @@
 //! ## 边界
 //!
 //! 只处理文本消息；图片、语音、贴纸一律忽略（`text` 为空即跳过），并打印一行
-//! 可核对的说明。到点提醒仍落本地收件箱（`GET /v1/notices` 可取），Telegram
-//! 侧的回推是下一步，不在这一刀里。
+//! 可核对的说明。
+//!
+//! 到点提醒走 [`crate::life_cli::LifeNotifier::Telegram`]：会话键 `tg:<chat_id>`
+//! 精确回推，没有会话键时回 `--allow-chat` 的第一个，发送失败由
+//! `flush_due_reminders` 降级落本地收件箱（`GET /v1/notices` 仍可取）。
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -224,6 +227,10 @@ fn transport_reason(e: &reqwest::Error) -> &'static str {
 /// Telegram Bot API 的最小客户端。
 ///
 /// `base` 可换：测试改成 `http://127.0.0.1:<port>`，生产用官方地址。
+///
+/// `Clone` 是给提醒出口用的：常驻投递循环与对话循环各持一份，底层
+/// `reqwest::Client` 本来就共享同一个连接池。
+#[derive(Clone)]
 pub struct BotApi {
     base: String,
     token: String,
@@ -1001,5 +1008,112 @@ mod tests {
             "失败要如实说，不是静默: {}",
             sent[0]
         );
+    }
+
+    // ---------- 到点提醒的回推出口 ----------
+
+    use crate::life_cli::LifeNotifier;
+
+    fn notifier(mock: &MockBot, default_chat: i64) -> LifeNotifier {
+        LifeNotifier::Telegram {
+            api: BotApi::with_base(&mock.base, "123:abc").unwrap(),
+            default_chat,
+        }
+    }
+
+    #[tokio::test]
+    async fn reminder_goes_back_to_the_chat_it_was_set_in() {
+        // 「在哪儿设的回哪儿」：会话键 `tg:<chat_id>` 精确回推，群里是负数。
+        let mock = spawn_mock(vec![
+            (200, r#"{"ok":true,"result":{"message_id":1}}"#.to_string()),
+            (200, r#"{"ok":true,"result":{"message_id":2}}"#.to_string()),
+        ])
+        .await;
+        let notifier = notifier(&mock, 42);
+
+        for key in ["tg:777", "tg:-100123"] {
+            notifier
+                .deliver_to("交报告".to_string(), Some(key))
+                .await
+                .expect("回推应成功");
+        }
+        let sent = mock.bodies_ending_with("sendMessage");
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert!(sent[0].contains("\"chat_id\":777"), "{}", sent[0]);
+        assert!(sent[1].contains("\"chat_id\":-100123"), "{}", sent[1]);
+        assert!(sent[1].contains("交报告"), "{}", sent[1]);
+    }
+
+    #[tokio::test]
+    async fn reminder_without_a_telegram_session_key_lands_in_the_default_chat() {
+        // 终端 / 别的通道设的提醒、旧数据：退回 `--allow-chat` 的第一个，
+        // 而不是抛错不发（手机上看不到服务器本机收件箱）。
+        let mock = spawn_mock(vec![(
+            200,
+            r#"{"ok":true,"result":{"message_id":1}}"#.to_string(),
+        )])
+        .await;
+        let notifier = notifier(&mock, 42);
+
+        notifier
+            .deliver_to("交报告".to_string(), None)
+            .await
+            .expect("回推应成功");
+        notifier
+            .deliver_to("交报告".to_string(), Some("group:931409187"))
+            .await
+            .expect("别处设的提醒也要发出去");
+
+        let sent = mock.bodies_ending_with("sendMessage");
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        for body in &sent {
+            assert!(body.contains("\"chat_id\":42"), "{body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn long_reminder_is_chunked_and_stays_under_the_limit() {
+        let mock = spawn_mock(vec![
+            (200, r#"{"ok":true,"result":{"message_id":1}}"#.to_string()),
+            (200, r#"{"ok":true,"result":{"message_id":2}}"#.to_string()),
+            (200, r#"{"ok":true,"result":{"message_id":3}}"#.to_string()),
+        ])
+        .await;
+        let notifier = notifier(&mock, 42);
+        let long = "提醒".repeat(3000); // 6000 个 UTF-16 单元，超过 4000 上限
+
+        notifier
+            .deliver_to(long.clone(), Some("tg:777"))
+            .await
+            .expect("长提醒应切片送达");
+
+        let sent = mock.bodies_ending_with("sendMessage");
+        assert!(sent.len() >= 2, "应当切片发送: {}", sent.len());
+        let mut joined = String::new();
+        for body in &sent {
+            let value: serde_json::Value = serde_json::from_str(body).expect("请求体应是 JSON");
+            let text = value["text"].as_str().expect("text 字段");
+            assert!(text.encode_utf16().count() <= MAX_CHUNK_UNITS, "{body}");
+            joined.push_str(text);
+        }
+        assert_eq!(joined, long, "拼回去必须与原文逐字相同");
+    }
+
+    #[tokio::test]
+    async fn rejected_send_surfaces_an_error_so_it_can_fall_back_to_the_inbox() {
+        // 发不出去要如实报错：`flush_due_reminders` 靠这个降级落本地收件箱，
+        // 而不是把这条提醒标成已送达、悄悄丢掉。
+        let mock = spawn_mock(vec![(
+            400,
+            r#"{"ok":false,"description":"chat not found"}"#.to_string(),
+        )])
+        .await;
+        let notifier = notifier(&mock, 42);
+        let err = notifier
+            .deliver_to("交报告".to_string(), Some("tg:777"))
+            .await
+            .expect_err("400 不能当成功");
+        assert!(err.contains("Telegram 投递失败"), "{err}");
+        assert!(!err.contains("123:abc"), "错误里不能带令牌: {err}");
     }
 }
