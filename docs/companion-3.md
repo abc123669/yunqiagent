@@ -173,7 +173,7 @@ yunqiagent companion vault inspect moving.yqvault --key owner.yqvault-key
 
 示例文件名仅为演示。实际请放在**仓库外**的受保护目录，密钥和密文分开保管，禁止提交。独立随机 32 字节密钥，ChaCha20-Poly1305 认证加密，拒绝覆盖已有文件；Unix 新文件权限 0600，其他平台另查目录 ACL。密钥丢失无法代为恢复。密文本身不能替代全库备份。
 
-在目标机先停止服务，将 `DATABASE_URL` 指向**单独的新空库**，核对 `inspect` 输出的计数和文件确认码，再执行：
+在目标机先停止服务，将 `DATABASE_URL` 指向**单独的新空库**。先运行 `migrate --check` 核对目标，确认是新库后单独执行 `migrate` 初始化，再核对 `inspect` 输出的计数和文件确认码。恢复命令不再隐式运行迁移；它在写入事务内锁定并检查迁移记录和全部业务表。即使只有旧角色状态、作息、授权或用量记录也不算空库，只支持标准 `public` 模式的专用库。无法锁定、表清单不符、存在其他数据或行级策略时请另建新库，**不要清空旧库**。最后执行：
 
 ```bash
 yunqiagent companion vault restore moving.yqvault --key owner.yqvault-key --confirm FILE_CODE

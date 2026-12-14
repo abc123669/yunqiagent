@@ -178,8 +178,15 @@ pub async fn run(action: Option<Action>, json: bool, version: Option<i64>) -> Re
             res = dispatch(pool, action, json, version) => res,
         };
     }
-    // A return is a read, even when migrations are pending or the role is SELECT-only.
-    if !matches!(action, Action::Return { .. }) {
+    // A return is a read. Restore must never migrate a destination before
+    // validating the file, owner confirmation and empty-target requirement.
+    if !matches!(
+        action,
+        Action::Return { .. }
+            | Action::Vault {
+                action: vault::Action::Restore { .. }
+            }
+    ) {
         yq_db::run_migrations(&pool).await?;
     }
     dispatch(pool, action, json, version).await

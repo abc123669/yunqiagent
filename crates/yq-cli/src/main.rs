@@ -18,6 +18,7 @@
 
 mod agent;
 mod checkpoint;
+mod clean_target;
 mod companion;
 mod config;
 mod continuity;

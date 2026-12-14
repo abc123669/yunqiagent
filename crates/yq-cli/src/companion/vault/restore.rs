@@ -92,28 +92,7 @@ fn validate_record(e: &Record) -> Result<Vec<String>> {
 
 pub(super) async fn apply(pool: &PgPool, data: &Snapshot, hash: &str) -> Result<()> {
     let mut tx = pool.begin().await?;
-    sqlx::query("SET LOCAL lock_timeout='2s'")
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query("LOCK TABLE companion_imports, sessions, companion_events, companion_paths,
-            companion_muted,companion_tuning, memories, agent_goals, distributed_tasks,
-            distributed_workers,hub_tasks,life_reminders,world_facts IN SHARE ROW EXCLUSIVE MODE NOWAIT")
-        .execute(&mut *tx).await.context("恢复只适用于停止服务的空库")?;
-    let occupied: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT FROM companion_imports) OR
-            EXISTS(SELECT FROM sessions) OR EXISTS(SELECT FROM companion_events) OR
-            EXISTS(SELECT FROM companion_tuning) OR EXISTS(SELECT FROM companion_paths) OR
-            EXISTS(SELECT FROM companion_muted) OR EXISTS(SELECT FROM memories) OR
-            EXISTS(SELECT FROM distributed_tasks) OR EXISTS(SELECT FROM distributed_workers) OR
-            EXISTS(SELECT FROM hub_tasks) OR EXISTS(SELECT FROM agent_goals) OR
-            EXISTS(SELECT FROM life_reminders) OR EXISTS(SELECT FROM world_facts)",
-    )
-    .fetch_one(&mut *tx)
-    .await?;
-    ensure!(
-        !occupied,
-        "目标已有个人内容或工作记录；拒绝覆盖、合并或重复恢复"
-    );
+    crate::clean_target::lock_empty(&mut tx).await?;
     let import = Uuid::new_v4();
     sqlx::query("INSERT INTO companion_imports(id,digest,format,recorded_at) VALUES($1,$2,$3,$4)")
         .bind(import)
