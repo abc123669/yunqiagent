@@ -20,7 +20,7 @@
 ## 不在范围内
 
 - 桌面桥 `desktop-stdio` 和全屏 `tui`。它们在二进制里，但不是这条线的前提。
-- 本机 HTTP 接口 `serve-api` 存在，但不是这条线的前提：只监听回环地址、必须带 `YQ_API_TOKEN`（至少 16 个字符），给手机端或脚本「说一句、拿一句」用，没有 TLS，远程访问要自己套 SSH 隧道；请求按 `session` 标签限速（默认每分钟 120 次、突发 20 次，超了回 `429` 并带 `Retry-After`），一个写错的死循环不会把模型配额烧光。`serve` 是 OneBot11 WebSocket。`serve-official` 是 QQ 开放平台机器人。Hub 里 OpenCode 标成 `http`，是去连外部已经启动的 `opencode serve`（默认 `http://127.0.0.1:4096`）。那个端口不属于 `yunqiagent`。
+- 本机 HTTP 接口 `serve-api` 存在，但不是这条线的前提：默认只监听回环地址、必须带 `YQ_API_TOKEN`（至少 16 个字符），给手机端或脚本「说一句、拿一句」用；远程访问要么自己套 SSH 隧道，要么配 `--tls-cert` / `--tls-key` 走 TLS（配了才允许监听非回环地址）；请求按 `session` 标签限速（默认每分钟 120 次、突发 20 次，超了回 `429` 并带 `Retry-After`），一个写错的死循环不会把模型配额烧光。`serve` 是 OneBot11 WebSocket。`serve-official` 是 QQ 开放平台机器人。Hub 里 OpenCode 标成 `http`，是去连外部已经启动的 `opencode serve`（默认 `http://127.0.0.1:4096`）。那个端口不属于 `yunqiagent`。
 - 二进制包只含上面两个程序、许可证和说明，没有 Linux 图形桌面，也没有 Windows 图形客户端。`desktop-stdio` 仍在 `yunqiagent` 里，给已经另有 Windows 桌面客户端的人做 NDJSON 桥。旧的 [v0.2.18](https://github.com/abc123669/yunqiagent/releases/tag/v0.2.18) AppImage / exe 是另一条桌面源码，不要和这个包混用。台账开头说的「完整包」是当时的源码归档，不是这个发布。
 - `systemd/install-official.sh` 不要跑。它写死了旧主机路径，会把 unit 装进系统目录并立刻重启。发布约束见 [release-rollback.md](release-rollback.md)。
 - `verify_phase1.sh` 不是这条入口。它假定特定磁盘、代理和本机容器用户。
@@ -179,7 +179,7 @@ postgres://yunqi:<你的口令>@127.0.0.1:5432/yunqiagent
 
 ## serve，以及只在本机回环上的 serve-api
 
-`serve-api` 是 2026-12-14 新加的最小 HTTP 接口：一个 `POST /v1/chat` 进一句、回一句 JSON，`GET /healthz` 回运行状态。它**只**监听回环地址，令牌来自环境变量 `YQ_API_TOKEN`（少于 16 个字符直接拒绝启动），没有 TLS——要远程用请自己套 SSH 隧道，不要改成对外监听。它是给手机端与脚本的通路，不是「API 已就绪」的跨机器验收。
+`serve-api` 是 2026-12-14 新加的最小 HTTP 接口：一个 `POST /v1/chat` 进一句、回一句 JSON，`GET /healthz` 回运行状态。默认**只**监听回环地址，令牌来自环境变量 `YQ_API_TOKEN`（少于 16 个字符直接拒绝启动）；要远程用请自己套 SSH 隧道，或者同时给出 `--tls-cert <PEM>` / `--tls-key <PEM>`——**只有配了 TLS 才允许监听非回环地址**（证书与私钥在启动时装载，文件缺失、格式不对或两者不匹配都当场拒绝启动；TLS 握手有 10 秒上限）。它是给手机端与脚本的通路，不是「API 已就绪」的跨机器验收。
 
 它也是长进程，所以到点提醒在这里**自己会响**：每 60 秒把已到点的 pending 投递一次，落进本机收件箱（`~/.yunqiagent/notices/`）。以前只有 `serve` / `serve-official` 有这条常驻循环，用 `serve-api` 当日常入口的人设了提醒得等下次打开终端才看到。并发安全仍是「先抢占、再投递」，与 REPL / TUI / `serve` 同时跑不会重发。
 
@@ -192,7 +192,7 @@ postgres://yunqi:<你的口令>@127.0.0.1:5432/yunqiagent
 | `yunqiagent serve` | OneBot11 服务，外加心跳 | 先别开。模板里的反向端点是 `0.0.0.0:6700`，会听所有网卡。非回环要配 `YQ_ONEBOT_ACCESS_TOKEN`。主机工具只给 `YQ_TRUSTED_ONEBOT_USER_ID` 指向的那个私聊 |
 | `yunqiagent serve-kenkin` | 连 Kenkin 的反向 WebSocket | 需要你自己的令牌，写在 `[kenkin]`，不要提交 |
 | `yunqiagent serve-official --probe` | 用官方机器人凭据取 token 并查机器人信息，然后退出 | 有自己的 AppID / Secret 才跑。成功只说明网关认这个机器人，不是 Life 分享已经送到 QQ |
-| `yunqiagent serve-api` | 本机回环上的 HTTP 对话接口（`POST /v1/chat`、`GET /healthz`、`GET /v1/notices` 收件箱） | 先 `export YQ_API_TOKEN=$(openssl rand -hex 24)`；非回环地址会被拒绝启动 |
+| `yunqiagent serve-api` | 本机回环上的 HTTP 对话接口（`POST /v1/chat`、`GET /healthz`、`GET /v1/notices` 收件箱） | 先 `export YQ_API_TOKEN=$(openssl rand -hex 24)`；非回环地址默认会被拒绝启动，要对外请同时配 `--tls-cert` / `--tls-key` |
 | `yunqiagent master` | Worker 的 WebSocket 控制面 | 见上一节，只绑你显式给出的地址 |
 
 官方机器人凭据放在 `[qq_official]` 的 `app_id` / `client_secret`，或环境变量 `QQ_OPEN_APPID` / `QQ_OPEN_SECRET`。Life 主动私聊收件人是 `YQ_LIFE_OFFICIAL_C2C_OPENID`。这些都留在本机。

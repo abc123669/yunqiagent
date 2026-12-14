@@ -44,6 +44,7 @@ mod usage_cli;
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -235,6 +236,12 @@ enum Command {
         /// 监听地址，默认 127.0.0.1:8787（也可用环境变量 YQ_API_BIND）
         #[arg(long)]
         bind: Option<String>,
+        /// TLS 证书（PEM，含完整链）。与 --tls-key 同时给出才启用 TLS
+        #[arg(long, value_name = "PEM")]
+        tls_cert: Option<PathBuf>,
+        /// TLS 私钥（PEM）。与 --tls-cert 同时给出才启用 TLS
+        #[arg(long, value_name = "PEM")]
+        tls_key: Option<PathBuf>,
     },
 
     /// Manage persisted world facts and operator goals.
@@ -570,7 +577,11 @@ async fn main() -> Result<()> {
         Command::Persona { action } => persona_cli::cmd_persona(action),
         Command::Config { init } => cmd_config(init),
         Command::ServeOfficial { probe } => cmd_serve_official(probe).await,
-        Command::ServeApi { bind } => cmd_serve_api(bind, cli.debug_cache_prefix).await,
+        Command::ServeApi {
+            bind,
+            tls_cert,
+            tls_key,
+        } => cmd_serve_api(bind, tls_cert, tls_key, cli.debug_cache_prefix).await,
         Command::Checkpoint {
             dir,
             task_id,
@@ -3475,7 +3486,12 @@ async fn archive_session_summary(
 /// 一条进程服务多个客户端标签：请求里的 `session` 是**客户端自己的标签**
 /// （手机一个、脚本一个），同名标签共享一段历史与一份 todo 清单，互不串话；
 /// 省略时是 `default` —— 接着最近一次会话，保持 `repl --continue` 的连续性。
-async fn cmd_serve_api(bind: Option<String>, debug_cache_prefix: bool) -> Result<()> {
+async fn cmd_serve_api(
+    bind: Option<String>,
+    tls_cert: Option<PathBuf>,
+    tls_key: Option<PathBuf>,
+    debug_cache_prefix: bool,
+) -> Result<()> {
     let prefix = build_static_prefix();
     if debug_cache_prefix {
         print_cache_prefix(&prefix);
@@ -3499,8 +3515,23 @@ async fn cmd_serve_api(bind: Option<String>, debug_cache_prefix: bool) -> Result
     let addr: SocketAddr = spec
         .parse()
         .with_context(|| format!("--bind 不是合法地址: {spec}"))?;
+    // 两个 TLS 参数要么都给、要么都不给：只给一半是最容易配错的形态，
+    // 与其静默退回明文，不如启动就拒绝。
+    let tls = match (tls_cert, tls_key) {
+        (Some(cert), Some(key)) => Some(api::TlsFiles { cert, key }),
+        (None, None) => None,
+        _ => anyhow::bail!("--tls-cert 与 --tls-key 必须同时给出（要么都不给，默认走回环明文）"),
+    };
     // 先判定监听地址：不合格就当场拒绝，不必等到连上数据库才发现。
-    api::ensure_loopback(addr)?;
+    // 配了 TLS 才允许监听非回环地址——令牌 + 加密是远程接入的最低条件。
+    if tls.is_none() {
+        api::ensure_loopback(addr)?;
+    }
+    // 证书也在这里先装载：文件缺失或私钥与证书不匹配，都该在端口起来之前失败。
+    let acceptor = match &tls {
+        Some(files) => Some(files.load()?),
+        None => None,
+    };
 
     let pool = pool().await?;
     let memories = Memories::new(pool.clone());
@@ -3543,13 +3574,19 @@ async fn cmd_serve_api(bind: Option<String>, debug_cache_prefix: bool) -> Result
         },
     );
 
-    let listener = api::bind(addr).await?;
+    let listener = api::bind_with(addr, tls.is_some()).await?;
     let server = Arc::new(api::ApiServer::new(token, handler.clone())?);
 
     let local = listener.local_addr()?;
+    let scheme = if tls.is_some() { "https" } else { "http" };
+    let scope = if tls.is_some() {
+        "TLS + 令牌"
+    } else {
+        "只回环"
+    };
     println!("═══════════════════════════════════════════");
     println!("  yunqiagent HTTP API");
-    println!("  监听: http://{local}（只回环）");
+    println!("  监听: {scheme}://{local}（{scope}）");
     println!("  默认会话 ID: {session_id}");
     println!("  POST /v1/chat  {{\"message\":\"…\"}}  需 Authorization: Bearer $YQ_API_TOKEN");
     println!("       可选 session（客户端标签，≤64 字符）：同名标签共享历史与清单，默认 default");
@@ -3560,7 +3597,12 @@ async fn cmd_serve_api(bind: Option<String>, debug_cache_prefix: bool) -> Result
     println!("═══════════════════════════════════════════");
 
     tokio::select! {
-        result = api::serve(listener, server) => result?,
+        result = async {
+            match acceptor {
+                Some(acceptor) => api::serve_tls(listener, server, acceptor).await,
+                None => api::serve(listener, server).await,
+            }
+        } => result?,
         _ = tokio::signal::ctrl_c() => {
             println!("\n（收到 Ctrl-C，写会话归档后退出）");
         }
