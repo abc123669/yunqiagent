@@ -15,8 +15,9 @@
 //!   upgrade、多路复用——出现就 400，而不是猜。
 //! · 请求头上限 [`MAX_HEAD_BYTES`]，正文上限 [`MAX_BODY_BYTES`]，超出直接拒绝，
 //!   不边读边等（否则一个慢连接就能把内存耗光）。
-//! · 只监听回环地址（见 [`ensure_loopback`]）——这个接口没有 TLS，对外暴露
-//!   等于把 Agent 的 `bash` 工具挂到公网上。
+//! · 默认只监听回环地址（见 [`ensure_loopback`]）——不开 TLS 时对外暴露等于把
+//!   Agent 的 `bash` 工具挂到公网上。配了 `--tls-cert` / `--tls-key` 才允许
+//!   监听非回环地址（见 [`bind_with`] 与 [`serve_tls`]），并且仍然必须带令牌。
 //! · 必须带 `Authorization: Bearer <令牌>`，令牌长度至少 [`MIN_TOKEN_CHARS`]，
 //!   比较是定长时间的（见 [`token_matches`]），不给逐字节试探留时间差。
 //! · 读头 / 读正文各有超时（[`Limits`]）：连上不说话回 408 就关；同时在飞
@@ -45,6 +46,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -53,9 +55,10 @@ use anyhow::{Context, Result, bail};
 
 use crate::notices::{Inbox, MAX_UNSEEN_LINES};
 use serde_json::{Value, json};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
+use tokio_rustls::TlsAcceptor;
 
 /// 请求头（含请求行）的字节上限。
 pub const MAX_HEAD_BYTES: usize = 8 * 1024;
@@ -65,6 +68,9 @@ pub const MAX_BODY_BYTES: usize = 64 * 1024;
 
 /// 令牌的最短长度。太短的令牌几秒就能猜完，不如不设。
 pub const MIN_TOKEN_CHARS: usize = 16;
+
+/// TLS 握手的时限：连上不握手和慢连接是同一种攻击，不能占住任务。
+pub const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// 一次对话的处理函数。返回给调用方的那句话会原样写进响应正文。
 pub trait ChatHandler: Send + Sync {
@@ -253,10 +259,13 @@ impl ApiServer {
     }
 }
 
-/// 只允许回环地址：这个接口没有 TLS，出网就是事故。
+/// 只允许回环地址：不开 TLS 时出网就是事故。
 pub fn ensure_loopback(addr: SocketAddr) -> Result<SocketAddr> {
     if !is_loopback(addr.ip()) {
-        bail!("serve-api 只监听回环地址（127.0.0.1 / ::1），拒绝 {addr}；远程访问请走 SSH 隧道");
+        bail!(
+            "serve-api 默认只监听回环地址（127.0.0.1 / ::1），拒绝 {addr}；\
+             远程访问请走 SSH 隧道，或配 --tls-cert / --tls-key 后再对外监听"
+        );
     }
     Ok(addr)
 }
@@ -271,11 +280,76 @@ fn is_loopback(ip: IpAddr) -> bool {
 }
 
 /// 绑定监听。地址不合格时先拒绝，再绑定。
+///
+/// 生产入口走 [`bind_with`]（TLS 与否决定是否允许对外）；这一层只给测试用，
+/// 免得测试里到处写 `bind_with(addr, false)`。
+#[cfg(test)]
 pub async fn bind(addr: SocketAddr) -> Result<TcpListener> {
-    let addr = ensure_loopback(addr)?;
+    bind_with(addr, false).await
+}
+
+/// 绑定监听。`allow_remote` 只在调用方真的配了 TLS 时才允许为 true——
+/// 这条判断放在绑定这一处，免得哪天有人绕过 `serve-api` 的启动代码直接调。
+pub async fn bind_with(addr: SocketAddr, allow_remote: bool) -> Result<TcpListener> {
+    if !allow_remote {
+        ensure_loopback(addr)?;
+    }
     TcpListener::bind(addr)
         .await
         .with_context(|| format!("绑定 {addr} 失败"))
+}
+
+/// `serve-api` 的 TLS 材料：证书链与私钥各一个 PEM 文件。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TlsFiles {
+    pub cert: PathBuf,
+    pub key: PathBuf,
+}
+
+/// 显式钉死 ring 作为密码学实现。
+///
+/// 依赖图里 `aws-lc-rs` 与 `ring` 同时存在（sqlx 与 hyper 各拉一个），rustls
+/// 因此不会替我们挑默认实现——不钉死的话，第一次握手会 panic 在
+/// 「请先安装 CryptoProvider」。
+fn tls_provider() -> Arc<tokio_rustls::rustls::crypto::CryptoProvider> {
+    Arc::new(tokio_rustls::rustls::crypto::ring::default_provider())
+}
+
+impl TlsFiles {
+    /// 启动时把两个 PEM 读进内存并校验。文件缺失、读不到、私钥与证书不匹配
+    /// 都在这里失败，而不是等第一个连接进来才发现（那时手机端只看到一个断开的
+    /// 连接，排查成本高得多）。
+    pub fn load(&self) -> Result<TlsAcceptor> {
+        let mut cert_reader = std::io::BufReader::new(
+            std::fs::File::open(&self.cert)
+                .with_context(|| format!("打开 TLS 证书失败: {}", self.cert.display()))?,
+        );
+        let certs = rustls_pemfile::certs(&mut cert_reader)
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .with_context(|| format!("解析 TLS 证书失败: {}", self.cert.display()))?;
+        if certs.is_empty() {
+            bail!("TLS 证书里没有 PEM 证书: {}", self.cert.display());
+        }
+        let mut key_reader = std::io::BufReader::new(
+            std::fs::File::open(&self.key)
+                .with_context(|| format!("打开 TLS 私钥失败: {}", self.key.display()))?,
+        );
+        let key = rustls_pemfile::private_key(&mut key_reader)
+            .with_context(|| format!("解析 TLS 私钥失败: {}", self.key.display()))?
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "TLS 私钥里没有 PKCS#8 / RSA / SEC1 私钥: {}",
+                    self.key.display()
+                )
+            })?;
+        let config = tokio_rustls::rustls::ServerConfig::builder_with_provider(tls_provider())
+            .with_safe_default_protocol_versions()
+            .context("TLS 协议版本初始化失败")?
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .context("TLS 证书与私钥不匹配")?;
+        Ok(TlsAcceptor::from(Arc::new(config)))
+    }
 }
 
 /// 接受连接直到进程被停掉。每个连接单独一个任务，出错只记日志。
@@ -283,8 +357,28 @@ pub async fn bind(addr: SocketAddr) -> Result<TcpListener> {
 /// 并发有上限：抢不到许可证时回一句 503 就关，不排队 —— 慢连接与突发并发
 /// 只会把任务与文件描述符耗光，排队挡不住这件事。
 pub async fn serve(listener: TcpListener, server: Arc<ApiServer>) -> Result<()> {
+    accept_loop(listener, server, None).await
+}
+
+/// 带 TLS 的接受循环：先握手，再按同一个限额、同一条路由处理。
+///
+/// 除了多一层握手，行为和 [`serve`] 逐字一致：并发位满同样回 503（TLS 连接会在
+/// 握手后收到），慢连接同样受读超时约束。
+pub async fn serve_tls(
+    listener: TcpListener,
+    server: Arc<ApiServer>,
+    acceptor: TlsAcceptor,
+) -> Result<()> {
+    accept_loop(listener, server, Some(acceptor)).await
+}
+
+async fn accept_loop(
+    listener: TcpListener,
+    server: Arc<ApiServer>,
+    tls: Option<TlsAcceptor>,
+) -> Result<()> {
     loop {
-        let (mut stream, peer) = match listener.accept().await {
+        let (stream, peer) = match listener.accept().await {
             Ok(pair) => pair,
             Err(e) => {
                 tracing::debug!("serve-api 接受连接失败（继续监听）: {e}");
@@ -294,27 +388,86 @@ pub async fn serve(listener: TcpListener, server: Arc<ApiServer>) -> Result<()> 
         let permit = match server.in_flight.clone().try_acquire_owned() {
             Ok(permit) => permit,
             Err(_) => {
+                let tls = tls.clone();
                 tokio::spawn(async move {
-                    let _ = write_response(
-                        &mut stream,
-                        503,
-                        vec![("Retry-After", "1".to_string())],
-                        &error_body(503),
-                    )
-                    .await;
-                    let _ = stream.shutdown().await;
+                    reject_busy(stream, tls, peer).await;
                 });
                 continue;
             }
         };
         let server = server.clone();
+        let tls = tls.clone();
         tokio::spawn(async move {
             // 许可证跟着任务走：连接结束（含超时、出错）才还回去。
             let _permit = permit;
-            if let Err(e) = handle_connection(stream, server).await {
-                tracing::debug!("serve-api 处理 {peer} 的连接失败: {e}");
+            match tls {
+                None => {
+                    let mut stream = stream;
+                    if let Err(e) = handle_connection(&mut stream, server).await {
+                        tracing::debug!("serve-api 处理 {peer} 的连接失败: {e}");
+                    }
+                    // 关得干净：TLS 会话要发 close_notify，明文也无害。
+                    let _ = stream.shutdown().await;
+                }
+                Some(acceptor) => {
+                    if let Some(mut stream) = tls_accept(acceptor, stream, peer).await {
+                        if let Err(e) = handle_connection(&mut stream, server).await {
+                            tracing::debug!("serve-api 处理 {peer} 的 TLS 连接失败: {e}");
+                        }
+                        let _ = stream.shutdown().await;
+                    }
+                }
             }
         });
+    }
+}
+
+/// 并发位满时回一句 503 就关。开了 TLS 就先握手再回，免得客户端收到一段明文。
+async fn reject_busy(stream: TcpStream, tls: Option<TlsAcceptor>, peer: SocketAddr) {
+    match tls {
+        None => {
+            let mut stream = stream;
+            write_busy(&mut stream).await;
+        }
+        Some(acceptor) => {
+            if let Some(mut stream) = tls_accept(acceptor, stream, peer).await {
+                write_busy(&mut stream).await;
+            }
+        }
+    }
+}
+
+/// 503 + `Retry-After`，回完就关。
+async fn write_busy<S>(stream: &mut S)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let _ = write_response(
+        stream,
+        503,
+        vec![("Retry-After", "1".to_string())],
+        &error_body(503),
+    )
+    .await;
+    let _ = stream.shutdown().await;
+}
+
+/// 一次带超时的握手。失败只记调试日志——扫描器天天有，不值得刷屏。
+async fn tls_accept(
+    acceptor: TlsAcceptor,
+    stream: TcpStream,
+    peer: SocketAddr,
+) -> Option<tokio_rustls::server::TlsStream<TcpStream>> {
+    match tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await {
+        Ok(Ok(stream)) => Some(stream),
+        Ok(Err(e)) => {
+            tracing::debug!("serve-api TLS 握手失败 {peer}: {e}");
+            None
+        }
+        Err(_) => {
+            tracing::debug!("serve-api TLS 握手超时 {peer}");
+            None
+        }
     }
 }
 
@@ -328,17 +481,20 @@ pub struct Head {
 }
 
 /// 处理一个连接：读头、读体、路由、回包。
-async fn handle_connection(mut stream: TcpStream, server: Arc<ApiServer>) -> Result<()> {
+async fn handle_connection<S>(stream: &mut S, server: Arc<ApiServer>) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
     let (head_text, leftover) =
-        match tokio::time::timeout(server.limits.head_read, read_head(&mut stream)).await {
+        match tokio::time::timeout(server.limits.head_read, read_head(stream)).await {
             Ok(Ok(v)) => v,
             Ok(Err(status)) => {
-                write_response(&mut stream, status, Vec::new(), &error_body(status)).await?;
+                write_response(stream, status, Vec::new(), &error_body(status)).await?;
                 return Ok(());
             }
             Err(_) => {
                 // 连上就不说话：回一句 408 就关，不占着任务。
-                write_response(&mut stream, 408, Vec::new(), &error_body(408)).await?;
+                write_response(stream, 408, Vec::new(), &error_body(408)).await?;
                 return Ok(());
             }
         };
@@ -347,7 +503,7 @@ async fn handle_connection(mut stream: TcpStream, server: Arc<ApiServer>) -> Res
         Ok(head) => head,
         Err(status) => {
             let body = error_body(status);
-            write_response(&mut stream, status, Vec::new(), &body).await?;
+            write_response(stream, status, Vec::new(), &body).await?;
             return Ok(());
         }
     };
@@ -361,13 +517,13 @@ async fn handle_connection(mut stream: TcpStream, server: Arc<ApiServer>) -> Res
                 "version": env!("CARGO_PKG_VERSION"),
             })
             .to_string();
-            write_response(&mut stream, 200, Vec::new(), body.as_bytes()).await?;
+            write_response(stream, 200, Vec::new(), body.as_bytes()).await?;
         }
         Route::Notices { consume } => {
             // 收件箱里有私人内容：和对话一样要令牌。
             if !authorized(&head, &server.token) {
                 write_response(
-                    &mut stream,
+                    stream,
                     401,
                     vec![(
                         "WWW-Authenticate",
@@ -392,13 +548,13 @@ async fn handle_connection(mut stream: TcpStream, server: Arc<ApiServer>) -> Res
                         "consumed": consume,
                     })
                     .to_string();
-                    write_response(&mut stream, 200, Vec::new(), body.as_bytes()).await?;
+                    write_response(stream, 200, Vec::new(), body.as_bytes()).await?;
                 }
                 Err(error) => {
                     // 目录路径不出去：只记日志。
                     tracing::warn!("serve-api 读收件箱失败: {error}");
                     write_response(
-                        &mut stream,
+                        stream,
                         500,
                         Vec::new(),
                         b"{\"error\":\"inbox unavailable\"}\n",
@@ -411,7 +567,7 @@ async fn handle_connection(mut stream: TcpStream, server: Arc<ApiServer>) -> Res
             // `Allow` 必须跟着路径走：/healthz 只认 GET，写死 POST 会让客户端
             // 照着一个同样不允许的方法去重试（以前两条路径共用一句 "POST"）。
             write_response(
-                &mut stream,
+                stream,
                 405,
                 vec![("Allow", allow.to_string())],
                 &error_body(405),
@@ -419,12 +575,12 @@ async fn handle_connection(mut stream: TcpStream, server: Arc<ApiServer>) -> Res
             .await?;
         }
         Route::NotFound => {
-            write_response(&mut stream, 404, Vec::new(), &error_body(404)).await?;
+            write_response(stream, 404, Vec::new(), &error_body(404)).await?;
         }
         Route::Chat => {
             if !authorized(&head, &server.token) {
                 write_response(
-                    &mut stream,
+                    stream,
                     401,
                     vec![(
                         "WWW-Authenticate",
@@ -438,20 +594,19 @@ async fn handle_connection(mut stream: TcpStream, server: Arc<ApiServer>) -> Res
 
             let body = match tokio::time::timeout(
                 server.limits.body_read,
-                read_body(&mut stream, head.content_length, leftover),
+                read_body(stream, head.content_length, leftover),
             )
             .await
             {
                 Ok(result) => match result {
                     Ok(body) => body,
                     Err(status) => {
-                        write_response(&mut stream, status, Vec::new(), &error_body(status))
-                            .await?;
+                        write_response(stream, status, Vec::new(), &error_body(status)).await?;
                         return Ok(());
                     }
                 },
                 Err(_) => {
-                    write_response(&mut stream, 408, Vec::new(), &error_body(408)).await?;
+                    write_response(stream, 408, Vec::new(), &error_body(408)).await?;
                     return Ok(());
                 }
             };
@@ -459,7 +614,7 @@ async fn handle_connection(mut stream: TcpStream, server: Arc<ApiServer>) -> Res
             let payload = match parse_chat_body(&body) {
                 Ok(payload) => payload,
                 Err(status) => {
-                    write_response(&mut stream, status, Vec::new(), &error_body(status)).await?;
+                    write_response(stream, status, Vec::new(), &error_body(status)).await?;
                     return Ok(());
                 }
             };
@@ -470,13 +625,7 @@ async fn handle_connection(mut stream: TcpStream, server: Arc<ApiServer>) -> Res
                 && let Some(wait) = limiter.acquire(&payload.session, Instant::now())
             {
                 let retry = wait.as_secs().max(1).to_string();
-                write_response(
-                    &mut stream,
-                    429,
-                    vec![("Retry-After", retry)],
-                    &error_body(429),
-                )
-                .await?;
+                write_response(stream, 429, vec![("Retry-After", retry)], &error_body(429)).await?;
                 return Ok(());
             }
 
@@ -487,18 +636,13 @@ async fn handle_connection(mut stream: TcpStream, server: Arc<ApiServer>) -> Res
             {
                 Ok(reply) => {
                     let body = json!({"reply": reply, "session": payload.session }).to_string();
-                    write_response(&mut stream, 200, Vec::new(), body.as_bytes()).await?;
+                    write_response(stream, 200, Vec::new(), body.as_bytes()).await?;
                 }
                 Err(e) => {
                     // 失败原因只进日志：里面可能带 provider 原文与内部路径。
                     tracing::warn!("serve-api 处理消息失败: {e}");
-                    write_response(
-                        &mut stream,
-                        500,
-                        Vec::new(),
-                        b"{\"error\":\"agent failed\"}\n",
-                    )
-                    .await?;
+                    write_response(stream, 500, Vec::new(), b"{\"error\":\"agent failed\"}\n")
+                        .await?;
                 }
             }
         }
@@ -593,7 +737,10 @@ fn error_body(status: u16) -> Vec<u8> {
 }
 
 /// 读请求头：读到空行为止，多读进来的字节算正文开头，原样交回。
-async fn read_head(stream: &mut TcpStream) -> Result<(String, Vec<u8>), u16> {
+async fn read_head<S>(stream: &mut S) -> Result<(String, Vec<u8>), u16>
+where
+    S: AsyncRead + Unpin,
+{
     let mut buf = Vec::<u8>::with_capacity(1024);
     let mut chunk = [0u8; 1024];
     loop {
@@ -618,11 +765,14 @@ fn find_head_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4)
 }
 
-async fn read_body(
-    stream: &mut TcpStream,
+async fn read_body<S>(
+    stream: &mut S,
     content_length: usize,
     mut leftover: Vec<u8>,
-) -> Result<Vec<u8>, u16> {
+) -> Result<Vec<u8>, u16>
+where
+    S: AsyncRead + Unpin,
+{
     if content_length > MAX_BODY_BYTES {
         return Err(413);
     }
@@ -719,12 +869,15 @@ pub fn parse_chat_body(body: &[u8]) -> Result<ChatPayload, u16> {
     Ok(ChatPayload { session, message })
 }
 
-async fn write_response(
-    stream: &mut TcpStream,
+async fn write_response<S>(
+    stream: &mut S,
     status: u16,
     extra: Vec<(&'static str, String)>,
     body: &[u8],
-) -> Result<()> {
+) -> Result<()>
+where
+    S: AsyncWrite + Unpin,
+{
     let reason = match status {
         200 => "OK",
         400 => "Bad Request",
@@ -1338,5 +1491,132 @@ mod tests {
             tracked <= limiter.max_tracked,
             "会话桶数量不该无上限增长，实际 {tracked}"
         );
+    }
+
+    // ── 可选 TLS ──
+
+    /// 现生成一张自签证书写到临时目录：仓库里不放私钥，测试也不依赖固定文件。
+    fn temp_tls(tag: &str) -> (TlsFiles, Vec<u8>) {
+        let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let dir = std::env::temp_dir().join(format!("yq-api-tls-{tag}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let files = TlsFiles {
+            cert: dir.join("cert.pem"),
+            key: dir.join("key.pem"),
+        };
+        std::fs::write(&files.cert, certified.cert.pem()).unwrap();
+        std::fs::write(&files.key, certified.key_pair.serialize_pem()).unwrap();
+        (files, certified.cert.der().to_vec())
+    }
+
+    /// `TlsAcceptor` 没实现 `Debug`，`unwrap_err` 用不了；错误信息才是断言对象。
+    fn load_error(files: &TlsFiles) -> String {
+        match files.load() {
+            Ok(_) => panic!("坏证书不该装载成功"),
+            Err(error) => error.to_string(),
+        }
+    }
+
+    async fn spawn_tls(handler: Arc<dyn ChatHandler>, acceptor: TlsAcceptor) -> SocketAddr {
+        let listener = bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = Arc::new(ApiServer::new(TOKEN, handler).unwrap());
+        tokio::spawn(async move {
+            let _ = serve_tls(listener, server, acceptor).await;
+        });
+        addr
+    }
+
+    /// 客户端信任那张自签证书，走完整 TLS 握手再发一个请求。
+    async fn raw_tls(addr: SocketAddr, cert_der: &[u8], request: &str) -> String {
+        let mut roots = tokio_rustls::rustls::RootCertStore::empty();
+        roots
+            .add(tokio_rustls::rustls::pki_types::CertificateDer::from(
+                cert_der.to_vec(),
+            ))
+            .unwrap();
+        let config = tokio_rustls::rustls::ClientConfig::builder_with_provider(tls_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let name = tokio_rustls::rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let mut stream = connector.connect(name, stream).await.unwrap();
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut out = Vec::new();
+        stream.read_to_end(&mut out).await.unwrap();
+        String::from_utf8_lossy(&out).to_string()
+    }
+
+    #[tokio::test]
+    async fn tls_round_trip_serves_healthz_and_chat() {
+        let (files, der) = temp_tls("roundtrip");
+        let addr = spawn_tls(Arc::new(Echo), files.load().unwrap()).await;
+
+        let resp = raw_tls(
+            addr,
+            &der,
+            "GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "{resp}");
+        assert!(resp.contains("\"ok\":true"), "{resp}");
+
+        let resp = raw_tls(
+            addr,
+            &der,
+            &chat_request(Some(TOKEN), r#"{"message":"在吗","session":"phone"}"#),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "{resp}");
+        assert!(resp.contains("\"reply\":\"[phone] 在吗\""), "{resp}");
+    }
+
+    #[tokio::test]
+    async fn tls_still_requires_the_token() {
+        let (files, der) = temp_tls("token");
+        let addr = spawn_tls(Arc::new(Echo), files.load().unwrap()).await;
+        let resp = raw_tls(addr, &der, &chat_request(None, r#"{"message":"hi"}"#)).await;
+        assert!(resp.starts_with("HTTP/1.1 401 Unauthorized\r\n"), "{resp}");
+    }
+
+    #[tokio::test]
+    async fn tls_files_missing_cert_fails_at_startup() {
+        let files = TlsFiles {
+            cert: PathBuf::from("/nonexistent/yq-cert.pem"),
+            key: PathBuf::from("/nonexistent/yq-key.pem"),
+        };
+        let err = load_error(&files);
+        assert!(err.contains("打开 TLS 证书失败"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn tls_files_reject_garbage_pem() {
+        let dir = std::env::temp_dir().join(format!("yq-api-tls-bad-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let files = TlsFiles {
+            cert: dir.join("cert.pem"),
+            key: dir.join("key.pem"),
+        };
+        std::fs::write(&files.cert, b"not a pem").unwrap();
+        std::fs::write(&files.key, b"not a key").unwrap();
+        let err = load_error(&files);
+        assert!(
+            err.contains("没有 PEM 证书") || err.contains("没有 PKCS#8"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn non_loopback_bind_requires_tls() {
+        let addr: SocketAddr = "0.0.0.0:0".parse().unwrap();
+        assert!(
+            bind_with(addr, false).await.is_err(),
+            "没配 TLS 时拒绝非回环地址"
+        );
+        let listener = bind_with(addr, true).await.unwrap();
+        assert_eq!(listener.local_addr().unwrap().ip().to_string(), "0.0.0.0");
     }
 }
