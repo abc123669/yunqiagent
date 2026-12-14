@@ -140,6 +140,11 @@ pub struct Update {
 pub struct Incoming {
     pub chat_id: i64,
     pub chat_kind: String,
+    /// 发信人的用户 id。私聊里它等于 chat id；群 / 超级群里 chat id 是群，
+    /// 发信人是群里的某个人 —— 门禁要看的是「谁在说话」，不只是「在哪儿说」。
+    pub from_id: Option<i64>,
+    /// 以群 / 频道身份发言（匿名管理员、频道身份）：发送者不是某个具体的人。
+    pub sender_chat_id: Option<i64>,
     /// 发信人是不是机器人：别的机器人发来的消息不接，免得两个机器人互相刷。
     pub from_is_bot: bool,
     pub text: Option<String>,
@@ -184,6 +189,14 @@ impl Update {
                 .and_then(Value::as_str)
                 .unwrap_or("unknown")
                 .to_string();
+            let from_id = m
+                .get("from")
+                .and_then(|f| f.get("id"))
+                .and_then(Value::as_i64);
+            let sender_chat_id = m
+                .get("sender_chat")
+                .and_then(|c| c.get("id"))
+                .and_then(Value::as_i64);
             let from_is_bot = m
                 .get("from")
                 .and_then(|f| f.get("is_bot"))
@@ -194,6 +207,8 @@ impl Update {
             Some(Incoming {
                 chat_id,
                 chat_kind,
+                from_id,
+                sender_chat_id,
                 from_is_bot,
                 text,
                 unsupported,
@@ -444,6 +459,28 @@ impl ChatGate {
         self.allowed.contains(&chat_id)
     }
 
+    /// 这条消息能不能进模型。
+    ///
+    /// · 私聊：chat id 就是对方的用户 id，chat 在白名单里即可。
+    /// · 群 / 超级群：白名单里的是**群**，群里任何人都能发言。机器人背后挂着
+    ///   `bash` 与文件工具，所以除了群本身在白名单里，**发信人**也必须在白名单里
+    ///   （把操作员本人的用户 id 一并写进 `--allow-chat`）。以群 / 频道身份发言
+    ///   （匿名管理员、频道身份）看不出是谁，一律不接。
+    /// · 其它类型（频道等）不接。
+    pub fn allows_message(&self, message: &Incoming) -> bool {
+        if !self.allows(message.chat_id) {
+            return false;
+        }
+        match message.chat_kind.as_str() {
+            "private" => true,
+            "group" | "supergroup" => {
+                message.sender_chat_id.is_none()
+                    && message.from_id.is_some_and(|id| self.allows(id))
+            }
+            _ => false,
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.allowed.is_empty()
     }
@@ -495,21 +532,41 @@ where
 
     // 排空停机期间的积压：`timeout=0` 只取现成的，不阻塞。这一步失败不致命
     // （网络抖一下就继续），但令牌被拒要立刻停。
-    let mut offset = match api.get_updates(None, 0).await {
-        Ok(backlog) => {
-            let next = backlog.iter().map(|u| u.update_id + 1).max();
-            if !backlog.is_empty() {
-                println!(
-                    "  启动前积压 {} 条更新已丢弃（不重放停机期间的消息）",
-                    backlog.len()
-                );
+    // 排空必须成功之后才开始正常轮询：如果排空失败就带着 `offset = None` 进入
+    // 轮询，第一次正常 `getUpdates` 不带 offset，拿到的正是停机期间的积压，
+    // 会被当成新消息逐条处理（包括触发工具）。所以失败就退避重试，直到成功
+    // 或收到退出信号；令牌被拒仍然立刻停。
+    let mut drain_backoff = options.backoff_start;
+    let mut offset = loop {
+        match api.get_updates(None, 0).await {
+            Ok(backlog) => {
+                let next = backlog.iter().map(|u| u.update_id + 1).max();
+                if !backlog.is_empty() {
+                    println!(
+                        "  启动前积压 {} 条更新已丢弃（不重放停机期间的消息）",
+                        backlog.len()
+                    );
+                }
+                break next;
             }
-            next
-        }
-        Err(BotError::Fatal(message)) => anyhow::bail!(message),
-        Err(e) => {
-            tracing::warn!("serve-telegram 启动排空失败（继续轮询）: {e}");
-            None
+            Err(BotError::Fatal(message)) => anyhow::bail!(message),
+            Err(e) => {
+                let wait = match &e {
+                    BotError::Transient { retry_after, .. } => retry_after.unwrap_or(drain_backoff),
+                    _ => drain_backoff,
+                }
+                .min(options.backoff_max);
+                tracing::warn!(
+                    "serve-telegram 启动排空失败（{} 秒后重试；排空成功前不处理任何消息，以免重放停机期间的积压）: {e}",
+                    wait.as_secs()
+                );
+                tokio::select! {
+                    biased;
+                    () = &mut shutdown => return Ok(()),
+                    () = tokio::time::sleep(wait) => {}
+                }
+                drain_backoff = (drain_backoff * 2).min(options.backoff_max);
+            }
         }
     };
 
@@ -580,13 +637,22 @@ async fn handle(
         tracing::info!("serve-telegram 忽略机器人 {} 发来的消息", message.chat_id);
         return;
     }
-    if !gate.allows(message.chat_id) {
+    if !gate.allows_message(&message) {
         // 不回复：一条「你没权限」等于告诉陌生人这只机器人存在且活着。
-        tracing::warn!(
-            "serve-telegram 拒绝未授权对话 {}（{}）；把它加进 --allow-chat 才能用",
-            message.chat_id,
-            message.chat_kind
-        );
+        if gate.allows(message.chat_id) {
+            tracing::warn!(
+                "serve-telegram 拒绝已授权群 {}（{}）里未授权发信人 {:?} 的消息；                 群聊只接受发信人用户 id 也在 --allow-chat 里的消息",
+                message.chat_id,
+                message.chat_kind,
+                message.from_id
+            );
+        } else {
+            tracing::warn!(
+                "serve-telegram 拒绝未授权对话 {}（{}）；把它加进 --allow-chat 才能用",
+                message.chat_id,
+                message.chat_kind
+            );
+        }
         return;
     }
     let Some(text) = message.text else {
@@ -1169,6 +1235,7 @@ mod tests {
         LifeNotifier::Telegram {
             api: BotApi::with_base(&mock.base, "123:abc").unwrap(),
             default_chat,
+            allowed: std::sync::Arc::new([default_chat, 777, -100123].into_iter().collect()),
         }
     }
 
@@ -1266,5 +1333,98 @@ mod tests {
             .expect_err("400 不能当成功");
         assert!(err.contains("Telegram 投递失败"), "{err}");
         assert!(!err.contains("123:abc"), "错误里不能带令牌: {err}");
+    }
+
+    #[tokio::test]
+    async fn group_member_outside_the_allowlist_cannot_reach_the_model() {
+        // 群 -100555 在白名单里，但发言的是群里另一个人 999：不能进模型、不回复。
+        // 操作员本人（用户 id 42，也写进白名单）在同一个群里发言则正常处理。
+        let stranger = r#"{"ok":true,"result":[{"update_id":11,"message":{"message_id":1,"text":"BASH:id","chat":{"id":-100555,"type":"supergroup"},"from":{"id":999,"is_bot":false}}}]}"#;
+        let owner = r#"{"ok":true,"result":[{"update_id":12,"message":{"message_id":2,"text":"在吗","chat":{"id":-100555,"type":"supergroup"},"from":{"id":42,"is_bot":false}}}]}"#;
+        let anonymous = r#"{"ok":true,"result":[{"update_id":13,"message":{"message_id":3,"text":"匿名","chat":{"id":-100555,"type":"supergroup"},"from":{"id":42,"is_bot":false},"sender_chat":{"id":-100555,"type":"supergroup"}}}]}"#;
+        let mock = spawn_mock(vec![
+            (200, r#"{"ok":true,"result":[]}"#.to_string()),
+            (200, stranger.to_string()),
+            (200, anonymous.to_string()),
+            (200, owner.to_string()),
+            (200, r#"{"ok":true,"result":{"message_id":9}}"#.to_string()),
+        ])
+        .await;
+        let api = BotApi::with_base(&mock.base, "123:abc").unwrap();
+        let handler = Recorder::new("收到");
+        let shutdown = shutdown_when_seen(mock.seen.clone(), "sendMessage");
+        serve(
+            api,
+            handler.clone(),
+            ChatGate::new([-100555, 42]),
+            fast_options(),
+            shutdown,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            handler.calls.load(Ordering::SeqCst),
+            1,
+            "只有白名单里的发信人能进模型"
+        );
+        let sent = mock.bodies_ending_with("sendMessage");
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(sent[0].contains("在吗"), "{}", sent[0]);
+    }
+
+    #[test]
+    fn group_gate_requires_the_sender_to_be_allowlisted() {
+        let gate = ChatGate::new([-100555, 42]);
+        let msg = |kind: &str, chat: i64, from: Option<i64>, sender_chat: Option<i64>| Incoming {
+            chat_id: chat,
+            chat_kind: kind.to_string(),
+            from_id: from,
+            sender_chat_id: sender_chat,
+            from_is_bot: false,
+            text: Some("x".into()),
+            unsupported: None,
+        };
+        assert!(gate.allows_message(&msg("private", 42, Some(42), None)));
+        assert!(!gate.allows_message(&msg("private", 999, Some(999), None)));
+        assert!(gate.allows_message(&msg("supergroup", -100555, Some(42), None)));
+        assert!(!gate.allows_message(&msg("supergroup", -100555, Some(999), None)));
+        assert!(!gate.allows_message(&msg("group", -100555, None, None)));
+        assert!(!gate.allows_message(&msg("supergroup", -100555, Some(42), Some(-100555))));
+        assert!(!gate.allows_message(&msg("channel", -100555, Some(42), None)));
+    }
+
+    #[tokio::test]
+    async fn failed_startup_drain_does_not_replay_the_backlog() {
+        // 启动排空遇到 502：不能带着 offset=None 进入正常轮询，否则积压会被当成新消息处理。
+        let backlog = r#"{"ok":true,"result":[{"update_id":99,"message":{"message_id":1,"text":"三天前的 BASH","chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false}}}]}"#;
+        let mock = spawn_mock(vec![
+            (
+                502,
+                r#"{"ok":false,"error_code":502,"description":"Bad Gateway"}"#.to_string(),
+            ),
+            (200, backlog.to_string()),
+        ])
+        .await;
+        let api = BotApi::with_base(&mock.base, "123:abc").unwrap();
+        let handler = Recorder::new("不该出现");
+        serve(
+            api,
+            handler.clone(),
+            ChatGate::new([42]),
+            fast_options(),
+            tokio::time::sleep(Duration::from_millis(400)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            handler.calls.load(Ordering::SeqCst),
+            0,
+            "排空失败后也不能重放积压"
+        );
+        let polls = mock.bodies_ending_with("getUpdates");
+        assert!(
+            polls.iter().any(|body| body.contains("\"offset\":100")),
+            "排空成功后从积压之后开始: {polls:?}"
+        );
     }
 }
