@@ -12,7 +12,7 @@ name = "yunqiagent"
 path = "src/main.rs"
 
 [dependencies]
-tokio              = { workspace = true }
+tokio              = { workspace = true, features = ["net"] }
 sqlx               = { workspace = true }
 clap               = { workspace = true }
 toml               = { workspace = true }
