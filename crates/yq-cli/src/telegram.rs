@@ -143,6 +143,34 @@ pub struct Incoming {
     /// 发信人是不是机器人：别的机器人发来的消息不接，免得两个机器人互相刷。
     pub from_is_bot: bool,
     pub text: Option<String>,
+    /// 这一条不是文字时，里面装的是什么（「图片」「语音」…）。
+    ///
+    /// 只回答「我收到了、但我看不了」，不解析内容：这一版没有多模态能力，
+    /// 沉默会让对面以为机器人掉线了。
+    pub unsupported: Option<String>,
+}
+
+/// 非文本消息的类型名（给人看的）。顺序固定：一条消息带多个字段时按这个顺序取第一个。
+const UNSUPPORTED_KINDS: &[(&str, &str)] = &[
+    ("photo", "图片"),
+    ("video", "视频"),
+    ("voice", "语音"),
+    ("audio", "音频"),
+    ("video_note", "视频留言"),
+    ("animation", "动图"),
+    ("sticker", "贴纸"),
+    ("document", "文件"),
+    ("location", "位置"),
+    ("venue", "地点"),
+    ("contact", "联系人"),
+];
+
+/// 从一条 message 里认出「不是文字」的那部分。
+fn unsupported_kind(message: &Value) -> Option<String> {
+    UNSUPPORTED_KINDS
+        .iter()
+        .find(|(field, _)| message.get(*field).is_some_and(|v| !v.is_null()))
+        .map(|(_, label)| (*label).to_string())
 }
 
 impl Update {
@@ -162,11 +190,13 @@ impl Update {
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             let text = m.get("text").and_then(Value::as_str).map(str::to_string);
+            let unsupported = text.is_none().then(|| unsupported_kind(m)).flatten();
             Some(Incoming {
                 chat_id,
                 chat_kind,
                 from_is_bot,
                 text,
+                unsupported,
             })
         });
         Some(Self { update_id, message })
@@ -483,6 +513,10 @@ where
         }
     };
 
+    // 已经说过「这个我看不了」的对话：同一条对话只在**这次重启后第一次**收到
+    // 非文本时说一次，直到它又发了文字（那时这条提醒重新上膛）。
+    // 每张图都回一句，等于把机器人变成复读机。
+    let mut told = std::collections::HashSet::new();
     let mut backoff = options.backoff_start;
     let poll_secs = options.poll_timeout.as_secs().max(1) as u32;
     loop {
@@ -498,7 +532,7 @@ where
                 for update in updates {
                     offset = Some(update.update_id + 1);
                     if let Some(message) = update.message {
-                        handle(&api, handler.as_ref(), &gate, &options, message).await;
+                        handle(&api, handler.as_ref(), &gate, &options, message, &mut told).await;
                     }
                 }
             }
@@ -540,19 +574,12 @@ async fn handle(
     gate: &ChatGate,
     options: &LoopOptions,
     message: Incoming,
+    told: &mut std::collections::HashSet<i64>,
 ) {
     if message.from_is_bot {
         tracing::info!("serve-telegram 忽略机器人 {} 发来的消息", message.chat_id);
         return;
     }
-    let Some(text) = message.text else {
-        tracing::info!(
-            "serve-telegram 忽略非文本消息（chat {} / {}）—— 这一版只接文本",
-            message.chat_id,
-            message.chat_kind
-        );
-        return;
-    };
     if !gate.allows(message.chat_id) {
         // 不回复：一条「你没权限」等于告诉陌生人这只机器人存在且活着。
         tracing::warn!(
@@ -562,6 +589,29 @@ async fn handle(
         );
         return;
     }
+    let Some(text) = message.text else {
+        // 门禁之内、又不是文字：说一句「看不了」，别让对面以为机器人掉了。
+        // 只在这条对话这次重启后第一次说（见 `told`）。
+        match message.unsupported.as_deref() {
+            Some(kind) if told.insert(message.chat_id) => {
+                let line =
+                    format!("{kind}我还看不了——这一版只接文字。跟我说说那是什么，我照样能帮上忙。");
+                send_chunks(api, message.chat_id, &line, options).await;
+            }
+            Some(kind) => tracing::info!(
+                "serve-telegram 再次忽略非文本消息（chat {} / {kind}）—— 已经提醒过一次",
+                message.chat_id
+            ),
+            None => tracing::info!(
+                "serve-telegram 忽略认不出的消息（chat {} / {}）",
+                message.chat_id,
+                message.chat_kind
+            ),
+        }
+        return;
+    };
+    // 说了话就重新上膛：下次再发图，再提醒一次。
+    told.remove(&message.chat_id);
     let text = text.trim();
     if text.is_empty() {
         return;
@@ -959,6 +1009,107 @@ mod tests {
         let message = err.to_string();
         assert!(message.contains("令牌"), "要说清是令牌的问题: {message}");
         assert!(!message.contains("123:abc"), "错误里不能带令牌: {message}");
+    }
+
+    #[test]
+    fn non_text_kind_is_named_without_parsing_it() {
+        let photo = json!({"photo": [{"file_id": "AgAC"}], "chat": {"id": 42}});
+        assert_eq!(unsupported_kind(&photo).as_deref(), Some("图片"));
+        // 一条消息带多个字段时按固定顺序取第一个，保证同一张图每次说同一个名字。
+        let both = json!({"sticker": {"file_id": "x"}, "photo": [{"file_id": "y"}]});
+        assert_eq!(unsupported_kind(&both).as_deref(), Some("图片"));
+        // 认不出就不硬叫名字：调用方只打一行日志，不编一个类型出来。
+        assert_eq!(unsupported_kind(&json!({"chat": {"id": 1}})), None);
+    }
+
+    #[tokio::test]
+    async fn photo_from_an_allowed_chat_gets_one_honest_notice() {
+        // 同一批里两张图：只在第一张上说一次「看不了」，第二张不再复读。
+        let update = r#"{"ok":true,"result":[
+            {"update_id":1,"message":{"message_id":1,"photo":[{"file_id":"AgAC"}],"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false}}},
+            {"update_id":2,"message":{"message_id":2,"photo":[{"file_id":"AgAD"}],"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false}}}
+        ]}"#;
+        let mock = spawn_mock(vec![
+            (200, r#"{"ok":true,"result":[]}"#.to_string()),
+            (200, update.to_string()),
+        ])
+        .await;
+        let api = BotApi::with_base(&mock.base, "123:abc").unwrap();
+        let handler = Recorder::new("收到");
+        let shutdown = shutdown_when_seen(mock.seen.clone(), "sendMessage");
+        serve(
+            api,
+            handler.clone(),
+            ChatGate::new([42]),
+            fast_options(),
+            shutdown,
+        )
+        .await
+        .unwrap();
+        let sent = mock.bodies_ending_with("sendMessage");
+        assert_eq!(sent.len(), 1, "两张图只提醒一次: {sent:?}");
+        assert!(sent[0].contains("看不了"), "要如实说看不了: {}", sent[0]);
+        assert!(sent[0].contains("图片"), "要说清是哪一种: {}", sent[0]);
+        assert_eq!(handler.calls.load(Ordering::SeqCst), 0, "图片不进模型");
+    }
+
+    #[tokio::test]
+    async fn photo_from_a_stranger_gets_no_notice_at_all() {
+        let update = r#"{"ok":true,"result":[{"update_id":1,"message":{"message_id":1,"photo":[{"file_id":"AgAC"}],"chat":{"id":99,"type":"private"},"from":{"id":99,"is_bot":false}}}]}"#;
+        let mock = spawn_mock(vec![
+            (200, r#"{"ok":true,"result":[]}"#.to_string()),
+            (200, update.to_string()),
+        ])
+        .await;
+        let api = BotApi::with_base(&mock.base, "123:abc").unwrap();
+        let handler = Recorder::new("收到");
+        let shutdown = shutdown_when_seen(mock.seen.clone(), "sendMessage");
+        serve(
+            api,
+            handler.clone(),
+            ChatGate::new([42]),
+            fast_options(),
+            shutdown,
+        )
+        .await
+        .unwrap();
+        assert!(
+            mock.bodies_ending_with("sendMessage").is_empty(),
+            "未授权对话一律不回应，连「看不了」也不说"
+        );
+        assert_eq!(handler.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn notice_arms_again_after_the_chat_says_something() {
+        // 图 → 话 → 图：提醒一次、正常回答（多一次 sendMessage）、再提醒一次。
+        let update = r#"{"ok":true,"result":[
+            {"update_id":1,"message":{"message_id":1,"photo":[{"file_id":"AgAC"}],"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false}}},
+            {"update_id":2,"message":{"message_id":2,"text":"这是一张猫","chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false}}},
+            {"update_id":3,"message":{"message_id":3,"voice":{"file_id":"AwAC"},"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false}}}
+        ]}"#;
+        let mock = spawn_mock(vec![
+            (200, r#"{"ok":true,"result":[]}"#.to_string()),
+            (200, update.to_string()),
+        ])
+        .await;
+        let api = BotApi::with_base(&mock.base, "123:abc").unwrap();
+        let handler = Recorder::new("收到");
+        let shutdown = shutdown_when_seen(mock.seen.clone(), "sendMessage");
+        serve(
+            api,
+            handler.clone(),
+            ChatGate::new([42]),
+            fast_options(),
+            shutdown,
+        )
+        .await
+        .unwrap();
+        let sent = mock.bodies_ending_with("sendMessage");
+        assert_eq!(handler.calls.load(Ordering::SeqCst), 1, "文字那条要进模型");
+        assert_eq!(sent.len(), 3, "图提醒 + 文字回答 + 语音提醒: {sent:?}");
+        assert!(sent[0].contains("图片"), "{}", sent[0]);
+        assert!(sent[2].contains("语音"), "{}", sent[2]);
     }
 
     #[tokio::test]
