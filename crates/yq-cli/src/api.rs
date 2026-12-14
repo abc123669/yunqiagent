@@ -970,144 +970,145 @@ mod tests {
         let sneaky = format!("{TOKEN}{}", "x".repeat(256));
         let resp = raw(addr, &chat_request(Some(&sneaky), r#"{"message":"hi"}"#)).await;
         assert!(resp.starts_with("HTTP/1.1 401 Unauthorized\r\n"), "{resp}");
-        /// 数一数 handler 真被调了几次：429 的请求不该进到这里。
-        struct Counting {
-            calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    /// 数一数 handler 真被调了几次：429 的请求不该进到这里。
+    struct Counting {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl ChatHandler for Counting {
+        fn chat<'a>(&'a self, _session: &'a str, _message: &'a str) -> ChatFuture<'a> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async { Ok("收到了".to_string()) })
         }
+    }
 
-        impl ChatHandler for Counting {
-            fn chat<'a>(&'a self, _session: &'a str, _message: &'a str) -> ChatFuture<'a> {
-                self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                Box::pin(async { Ok("收到了".to_string()) })
-            }
-        }
+    #[tokio::test]
+    async fn per_session_rate_limit_returns_429_and_skips_the_handler() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let handler = Arc::new(Counting {
+            calls: Arc::clone(&calls),
+        });
+        let addr = spawn_with(
+            handler,
+            Limits {
+                rate: Some(RateLimit {
+                    burst: 2.0,
+                    // 不补充：桶空了就一直 429，测试不依赖真实时间。
+                    per_second: 0.0,
+                }),
+                ..fast_limits()
+            },
+        )
+        .await;
 
-        #[tokio::test]
-        async fn per_session_rate_limit_returns_429_and_skips_the_handler() {
-            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let handler = Arc::new(Counting {
-                calls: Arc::clone(&calls),
-            });
-            let addr = spawn_with(
-                handler,
-                Limits {
-                    rate: Some(RateLimit {
-                        burst: 2.0,
-                        // 不补充：桶空了就一直 429，测试不依赖真实时间。
-                        per_second: 0.0,
-                    }),
-                    ..fast_limits()
-                },
-            )
-            .await;
-
-            for _ in 0..2 {
-                let resp = raw(addr, &chat_request(Some(TOKEN), r#"{"message":"在吗"}"#)).await;
-                assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "{resp}");
-            }
+        for _ in 0..2 {
             let resp = raw(addr, &chat_request(Some(TOKEN), r#"{"message":"在吗"}"#)).await;
+            assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "{resp}");
+        }
+        let resp = raw(addr, &chat_request(Some(TOKEN), r#"{"message":"在吗"}"#)).await;
+        assert!(
+            resp.starts_with("HTTP/1.1 429 Too Many Requests\r\n"),
+            "{resp}"
+        );
+        assert!(resp.contains("Retry-After: "), "{resp}");
+        assert!(resp.contains("\"error\":\"too many requests\""), "{resp}");
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "被限流的那条不应该进 handler"
+        );
+    }
+
+    #[tokio::test]
+    async fn rate_limit_is_per_session_not_global() {
+        let addr = spawn_with(
+            Arc::new(Echo),
+            Limits {
+                rate: Some(RateLimit {
+                    burst: 1.0,
+                    per_second: 0.0,
+                }),
+                ..fast_limits()
+            },
+        )
+        .await;
+
+        let first = raw(
+            addr,
+            &chat_request(Some(TOKEN), r#"{"message":"hi","session":"phone"}"#),
+        )
+        .await;
+        assert!(first.starts_with("HTTP/1.1 200 OK\r\n"), "{first}");
+
+        let again = raw(
+            addr,
+            &chat_request(Some(TOKEN), r#"{"message":"hi","session":"phone"}"#),
+        )
+        .await;
+        assert!(
+            again.starts_with("HTTP/1.1 429 Too Many Requests\r\n"),
+            "{again}"
+        );
+
+        // 另一个标签有自己的桶：手机上的死循环不该把脚本一起挡住。
+        let script = raw(
+            addr,
+            &chat_request(Some(TOKEN), r#"{"message":"hi","session":"script"}"#),
+        )
+        .await;
+        assert!(script.starts_with("HTTP/1.1 200 OK\r\n"), "{script}");
+    }
+
+    #[test]
+    fn rate_limiter_refills_over_time_and_caps_at_burst() {
+        let limiter = RateLimiter::new(RateLimit {
+            burst: 2.0,
+            per_second: 1.0,
+        });
+        let start = Instant::now();
+        assert!(limiter.acquire("phone", start).is_none());
+        assert!(limiter.acquire("phone", start).is_none());
+        // 桶空了：要等一秒才有一个令牌。
+        let wait = limiter.acquire("phone", start).expect("第三次应被限流");
+        assert!((wait.as_secs_f64() - 1.0).abs() < 0.05, "{wait:?}");
+
+        // 过了一秒就补回一个。
+        assert!(
+            limiter
+                .acquire("phone", start + Duration::from_secs(1))
+                .is_none()
+        );
+        // 放很久也不会超过桶容量：立刻两次能过，第三次还是不行。
+        let later = start + Duration::from_secs(600);
+        assert!(limiter.acquire("phone", later).is_none());
+        assert!(limiter.acquire("phone", later).is_none());
+        assert!(limiter.acquire("phone", later).is_some());
+    }
+
+    #[test]
+    fn rate_limiter_drops_full_buckets_instead_of_growing_without_bound() {
+        let limiter = RateLimiter::new(RateLimit {
+            burst: 1.0,
+            per_second: 0.0,
+        });
+        let start = Instant::now();
+        // 很多会话各领一次：桶数超过上限时丢掉最久没动的那个。
+        for index in 0..(limiter.max_tracked + 10) {
             assert!(
-                resp.starts_with("HTTP/1.1 429 Too Many Requests\r\n"),
-                "{resp}"
-            );
-            assert!(resp.contains("Retry-After: "), "{resp}");
-            assert!(resp.contains("\"error\":\"too many requests\""), "{resp}");
-            assert_eq!(
-                calls.load(std::sync::atomic::Ordering::SeqCst),
-                2,
-                "被限流的那条不应该进 handler"
+                limiter.acquire(&format!("client-{index}"), start).is_none(),
+                "满桶应该总能领到令牌"
             );
         }
-
-        #[tokio::test]
-        async fn rate_limit_is_per_session_not_global() {
-            let addr = spawn_with(
-                Arc::new(Echo),
-                Limits {
-                    rate: Some(RateLimit {
-                        burst: 1.0,
-                        per_second: 0.0,
-                    }),
-                    ..fast_limits()
-                },
-            )
-            .await;
-
-            let first = raw(
-                addr,
-                &chat_request(Some(TOKEN), r#"{"message":"hi","session":"phone"}"#),
-            )
-            .await;
-            assert!(first.starts_with("HTTP/1.1 200 OK\r\n"), "{first}");
-
-            let again = raw(
-                addr,
-                &chat_request(Some(TOKEN), r#"{"message":"hi","session":"phone"}"#),
-            )
-            .await;
-            assert!(
-                again.starts_with("HTTP/1.1 429 Too Many Requests\r\n"),
-                "{again}"
-            );
-
-            // 另一个标签有自己的桶：手机上的死循环不该把脚本一起挡住。
-            let script = raw(
-                addr,
-                &chat_request(Some(TOKEN), r#"{"message":"hi","session":"script"}"#),
-            )
-            .await;
-            assert!(script.starts_with("HTTP/1.1 200 OK\r\n"), "{script}");
-        }
-
-        #[test]
-        fn rate_limiter_refills_over_time_and_caps_at_burst() {
-            let limiter = RateLimiter::new(RateLimit {
-                burst: 2.0,
-                per_second: 1.0,
-            });
-            let start = Instant::now();
-            assert!(limiter.acquire("phone", start).is_none());
-            assert!(limiter.acquire("phone", start).is_none());
-            // 桶空了：要等一秒才有一个令牌。
-            let wait = limiter.acquire("phone", start).expect("第三次应被限流");
-            assert!((wait.as_secs_f64() - 1.0).abs() < 0.05, "{wait:?}");
-
-            // 过了一秒就补回一个。
-            assert!(
-                limiter
-                    .acquire("phone", start + Duration::from_secs(1))
-                    .is_none()
-            );
-            // 放很久也不会超过桶容量：立刻两次能过，第三次还是不行。
-            let later = start + Duration::from_secs(600);
-            assert!(limiter.acquire("phone", later).is_none());
-            assert!(limiter.acquire("phone", later).is_none());
-            assert!(limiter.acquire("phone", later).is_some());
-        }
-
-        #[test]
-        fn rate_limiter_drops_full_buckets_instead_of_growing_without_bound() {
-            let limiter = RateLimiter::new(RateLimit {
-                burst: 1.0,
-                per_second: 0.0,
-            });
-            let start = Instant::now();
-            // 很多会话各领一次：桶数超过上限时丢掉最久没动的那个。
-            for index in 0..(limiter.max_tracked + 10) {
-                assert!(
-                    limiter.acquire(&format!("client-{index}"), start).is_none(),
-                    "满桶应该总能领到令牌"
-                );
-            }
-            let tracked = limiter
-                .buckets
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .len();
-            assert!(
-                tracked <= limiter.max_tracked,
-                "会话桶数量不该无上限增长，实际 {tracked}"
-            );
-        }
+        let tracked = limiter
+            .buckets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len();
+        assert!(
+            tracked <= limiter.max_tracked,
+            "会话桶数量不该无上限增长，实际 {tracked}"
+        );
     }
 }
