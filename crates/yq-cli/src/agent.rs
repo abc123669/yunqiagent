@@ -624,6 +624,13 @@ impl Agent {
         self.tools.swap_todos(items)
     }
 
+    /// 会话边界（REPL 的 `/new`）：清空本会话 todo 清单。
+    ///
+    /// 只在 `/new` 已把未收尾快照写进归档**之后**调用，让新会话从空清单开始。
+    pub fn clear_todos(&self) {
+        self.tools.clear_todos();
+    }
+
     /// 为本轮任务启用持久化检查点。
     ///
     /// 启用后，每次工具调用完成都会 fsync 一条检查点；进程崩溃后可从最后一条
