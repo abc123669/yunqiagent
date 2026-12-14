@@ -4,7 +4,23 @@
 
 ## 1. Life 驻留 soak
 
-现有入口（见 `docs/stage3-acceptance.md`）：
+### 首选：隔离运行、逐条落盘、可离线复核
+
+以非 root Unix 账号从仓库根目录运行；需要 Python 3.10+、Rust 工具链和 PATH 上的 PostgreSQL（含 pgvector、initdb、pg_ctl、psql）。不接受外部数据库地址。每次新建仅回环监听的临时集群、随机测试密码和独立 HOME，退出后清理。日志请放在持久磁盘上，**每次换新文件名**：
+
+```bash
+python3 -B scripts/life_resident_soak.py --seconds 12 --journal ~/life-short.jsonl
+python3 -B scripts/life_resident_soak.py --recover --journal ~/life-recovery.jsonl
+python3 -B scripts/life_resident_soak.py --inspect ~/life-recovery.jsonl
+# 单进程长测另起一轮，按需要改为 21600 或 86400：
+python3 -B scripts/life_resident_soak.py --seconds 7200 --journal ~/life-2h.jsonl
+```
+
+- `--seconds`：单次 Rust 进程、同一 LifeLoop。每条日志刷新并 fsync；`unix_ms` 是 UTC 时间戳，`mono_ms` 是监督进程耗时，`elapsed_ms` 才是 Rust 本轮观察计时。正常约 5 秒一次，接管时可隔约 10 秒。超过 15 秒的采样间隙不记通过。最后还须子进程正常退出、独立 SQL 对账、集群清理、摘要复核。
+- `--recover`：只在自建的临时集群内持锁，确认首条观察拿到持久租约且读取证据已阻塞，杀掉该测试进程并 immediate 重启这个 PG。新进程单独运行至少 110 秒，期间既要处理新观察，又须在**原始租约**到期后 15 秒内以新 trace 第 2 次尝试结算同一事件。检查旧事件、租约持久化与结算时刻；没有改库催熟租约，不验证外部副作用精确一次。这是故障演练，**不能与任何短测拼成一次长测**。
+- `--inspect`：只读现有文件，不启动 PG。只接受一个完整且末行有 `verified` 的运行；中断、拼接、重复、撕裂、样本缺口、摘要不匹配均返回非零。SHA-256 用于发现意外损坏，并非签名。中断时已刷新的完整行可单独查看，不得续写或算通过。目录本身若被重置，仍须从独立备份取回证据。
+
+### 仅运行底层 Rust 用例（见 `docs/stage3-acceptance.md`）
 
 ```bash
 # 测试库必须是回环地址，用户必须是 yq_test。
