@@ -39,6 +39,7 @@ mod shared;
 mod state;
 mod stop;
 mod sysmon;
+mod telegram;
 mod usage_cli;
 
 use std::collections::{BTreeMap, VecDeque};
@@ -242,6 +243,20 @@ enum Command {
         /// TLS 私钥（PEM）。与 --tls-cert 同时给出才启用 TLS
         #[arg(long, value_name = "PEM")]
         tls_key: Option<PathBuf>,
+    },
+
+    /// 启动 **Telegram** 机器人入口（手机上的日常对话入口）
+    ///
+    /// 令牌从 `YQ_TELEGRAM_TOKEN` 或 `--token-file` 读；`--allow-chat` 至少给一个，
+    /// 否则拒绝启动 —— 机器人背后挂着 `bash` 与文件工具，白名单是这里的安全边界。
+    ServeTelegram {
+        /// 令牌文件（取第一条非空、非 `#` 开头的行）；不给则读 YQ_TELEGRAM_TOKEN
+        #[arg(long, value_name = "FILE")]
+        token_file: Option<PathBuf>,
+        /// 允许对话的 chat id，可重复给（群里是负数）。先给机器人发一句话，
+        /// 再用 `getUpdates` 或日志里的「拒绝未授权对话 <id>」拿到这个数字。
+        #[arg(long = "allow-chat", value_name = "ID")]
+        allow_chat: Vec<i64>,
     },
 
     /// Manage persisted world facts and operator goals.
@@ -582,6 +597,10 @@ async fn main() -> Result<()> {
             tls_cert,
             tls_key,
         } => cmd_serve_api(bind, tls_cert, tls_key, cli.debug_cache_prefix).await,
+        Command::ServeTelegram {
+            token_file,
+            allow_chat,
+        } => cmd_serve_telegram(token_file, allow_chat, cli.debug_cache_prefix).await,
         Command::Checkpoint {
             dir,
             task_id,
@@ -3613,6 +3632,103 @@ async fn cmd_serve_api(
         archive_session_summary(&memories, "api", id, &history, &unfinished, total).await;
     }
     Ok(())
+}
+
+/// `serve-telegram`：把 Telegram 接成一条真正的日常对话入口。
+///
+/// 与 `serve-api` 共用同一个 [`HttpChat`]：同一张 `sessions` 表、同一套 todo
+/// 清单与记忆检索，差异只在传输层——长轮询拉更新、按 chat 分会话、按长度切片
+/// 发回去（见 `telegram.rs`）。
+///
+/// 两处硬约束：
+/// · 白名单必填。机器人背后挂着 `bash`、文件读写与委派，Telegram 上任何人搜到
+///   机器人名就能发消息，所以没有 `--allow-chat` 就拒绝启动，也不提供「全部允许」。
+/// · 令牌不进日志。它出现在 URL 路径里，错误消息只描述哪一步失败、什么原因。
+async fn cmd_serve_telegram(
+    token_file: Option<PathBuf>,
+    allow_chat: Vec<i64>,
+    debug_cache_prefix: bool,
+) -> Result<()> {
+    let prefix = build_static_prefix();
+    if debug_cache_prefix {
+        print_cache_prefix(&prefix);
+    }
+
+    let raw_token = match &token_file {
+        Some(path) => std::fs::read_to_string(path)
+            .with_context(|| format!("读不到令牌文件 {}", path.display()))?,
+        None => std::env::var("YQ_TELEGRAM_TOKEN").unwrap_or_default(),
+    };
+    // 令牌文件允许注释与空行：取第一条真正的内容。这样 `chmod 600` 的密钥文件
+    // 里可以顺手写一行「这是 @xxx_bot 的令牌」，不至于误把注释当令牌。
+    let token = raw_token
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with('#'))
+        .unwrap_or("")
+        .to_string();
+
+    let gate = telegram::ChatGate::new(allow_chat);
+    if gate.is_empty() {
+        anyhow::bail!(
+            "serve-telegram 需要至少一个 --allow-chat <chat_id>：机器人背后挂着 bash 与文件工具，\
+             不给白名单就等于开放给所有搜到它的人。先给机器人发一句话，日志里会打出「拒绝未授权对话 <id>」"
+        );
+    }
+
+    let api = telegram::BotApi::new(&token)?;
+    // 先问一句「我是谁」：令牌错了就在这里失败，而不是等第一条消息进来才发现。
+    let me = api
+        .get_me()
+        .await
+        .map_err(|e| anyhow::anyhow!("Telegram 握手失败：{e}"))?;
+
+    let pool = pool().await?;
+    let memories = Memories::new(pool.clone());
+    let agent = build_agent(prefix, memories.clone(), Some(pool.clone()))?;
+    announce_workspace_boundary(&agent);
+
+    let handler = Arc::new(HttpChat {
+        agent,
+        memories: memories.clone(),
+        pool: pool.clone(),
+        sessions: tokio::sync::Mutex::new(ApiSessions::new(API_SESSION_CAP)),
+    });
+
+    // 和 serve-api 一样是长进程：设下的提醒不该等到下一条消息才响，
+    // 先落本地收件箱（`yq notices` / `GET /v1/notices` 都看得到）。
+    let _reminder_loop = reminder_tick::spawn_resident_loop(
+        pool.clone(),
+        life_cli::LifeNotifier::Local {
+            dir: yq_life::reminders::default_notices_dir(),
+        },
+    );
+
+    println!("═══════════════════════════════════════════");
+    println!("  yunqiagent Telegram 入口");
+    println!("  机器人: @{}（id {}）", me.username, me.id);
+    println!("  允许的对话: {} 个 chat id，其余一律不回应", gate.len());
+    println!("  只接文本消息；到点提醒落本地收件箱（yq notices）");
+    println!("  Ctrl-C 退出并写会话归档");
+    println!("═══════════════════════════════════════════");
+
+    let outcome = telegram::serve(
+        api,
+        handler.clone(),
+        gate,
+        telegram::LoopOptions::default(),
+        async {
+            let _ = tokio::signal::ctrl_c().await;
+        },
+    )
+    .await;
+
+    // 无论正常退出还是异常退出，聊过的内容都要归档：`tg:` 前缀与这次
+    // `serve-telegram` 一一对应，`repl --continue` 与「上次会话」都读得到。
+    for (id, history, unfinished, total) in handler.archives().await {
+        archive_session_summary(&memories, "tg", id, &history, &unfinished, total).await;
+    }
+    outcome
 }
 
 /// 一条进程里最多同时记着多少段会话历史（超了按最久没用淘汰，历史仍在库里）。
