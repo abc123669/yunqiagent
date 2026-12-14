@@ -3530,6 +3530,19 @@ async fn cmd_serve_api(bind: Option<String>, debug_cache_prefix: bool) -> Result
         pool: pool.clone(),
         sessions: tokio::sync::Mutex::new(sessions),
     });
+    // ── 到点提醒的常驻投递 ──
+    //
+    // serve-api 和 serve 一样是长进程：设下的提醒不该等到手机端再发一句话才响。
+    // 它没有远程出口（QQ / 官方私聊），投递落本地收件箱 —— 手机端用
+    // `GET /v1/notices` 取，`yq notices` 同样看得到。并发安全仍由「先抢占、
+    // 再投递」保证（迁移 028），与 REPL / TUI / serve 同时跑也不会重发。
+    let _reminder_loop = reminder_tick::spawn_resident_loop(
+        pool.clone(),
+        life_cli::LifeNotifier::Local {
+            dir: yq_life::reminders::default_notices_dir(),
+        },
+    );
+
     let listener = api::bind(addr).await?;
     let server = Arc::new(api::ApiServer::new(token, handler.clone())?);
 
