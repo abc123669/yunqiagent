@@ -33,6 +33,9 @@ const NOTICE_PREFIX: &str = "reminders-";
 /// 已读偏移文件名（隐藏文件，不参与通知列表）。
 const SEEN_FILE: &str = ".seen.json";
 
+/// 记账读取的锁文件名（隐藏文件，不以 `reminders-` 开头，不参与通知列表）。
+const LOCK_FILE: &str = ".seen.lock";
+
 /// 每个通知文件已经消费到的字节偏移。
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct SeenState {
@@ -44,6 +47,30 @@ struct SeenState {
 #[derive(Debug, Clone)]
 pub struct Inbox {
     dir: PathBuf,
+}
+
+/// 对锁文件加排他 advisory 锁（阻塞直到拿到）；句柄关闭时自动释放。
+#[cfg(unix)]
+fn lock_exclusive(file: &fs::File) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    loop {
+        // SAFETY: fd 来自仍然存活的 `file`，flock 只改内核里这把锁的状态。
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+}
+
+/// 非 Unix 平台没有 flock：不加跨进程锁。临时文件名已按进程与序号区分，
+/// 即使并发写回交错，也不会互相删掉对方的 .seen.json。
+#[cfg(not(unix))]
+fn lock_exclusive(_file: &fs::File) -> io::Result<()> {
+    Ok(())
 }
 
 impl Inbox {
@@ -79,6 +106,35 @@ impl Inbox {
 
     /// 取未读的公共实现：`commit` 决定要不要把偏移写回去。
     fn read_unseen(&self, limit: usize, commit: bool) -> io::Result<Vec<String>> {
+        // 记账的读取是「读偏移 → 读文件 → 写回偏移」的整体：并发的 consume
+        // 若不串行，会把同一批通知发两次，还可能在共用的临时文件上互相踩，
+        // 把 .seen.json 删掉。用目录里的锁文件跨线程、跨进程串行整个过程。
+        let _guard = if commit { self.lock_state()? } else { None };
+        self.read_unseen_locked(limit, commit)
+    }
+
+    /// 对收件箱目录加排他锁，返回的文件句柄被丢弃时自动解锁。
+    /// 目录不存在时先建出来；建不出来（例如只读）就不加锁，交给后续读写如实报错。
+    fn lock_state(&self) -> io::Result<Option<fs::File>> {
+        if let Err(err) = fs::create_dir_all(&self.dir)
+            && err.kind() != io::ErrorKind::AlreadyExists
+        {
+            return Ok(None);
+        }
+        let file = match fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(self.dir.join(LOCK_FILE))
+        {
+            Ok(file) => file,
+            Err(_) => return Ok(None),
+        };
+        lock_exclusive(&file)?;
+        Ok(Some(file))
+    }
+
+    fn read_unseen_locked(&self, limit: usize, commit: bool) -> io::Result<Vec<String>> {
         let limit = limit.clamp(1, MAX_UNSEEN_LINES);
         let mut state = self.load_state();
         let mut out = Vec::new();
@@ -169,13 +225,22 @@ impl Inbox {
     fn save_state(&self, state: &SeenState) -> io::Result<()> {
         fs::create_dir_all(&self.dir)?;
         let path = self.state_path();
-        let tmp = self.dir.join(format!("{SEEN_FILE}.tmp"));
+        // 临时文件名带进程号与序号：即使有别的写入方没走锁，也不会共用同一个临时文件，
+        // 更不会在 rename 失败后的退路里把对方刚写好的 .seen.json 删掉。
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = self
+            .dir
+            .join(format!("{SEEN_FILE}.{}.{seq}.tmp", std::process::id()));
         let body = serde_json::to_string(state).map_err(io::Error::other)?;
         fs::write(&tmp, body)?;
         // Windows 上 rename 覆盖已存在文件会失败，退一步：先删再改名
-        if fs::rename(&tmp, &path).is_err() {
-            let _ = fs::remove_file(&path);
-            fs::rename(&tmp, &path)?;
+        if let Err(err) = fs::rename(&tmp, &path) {
+            if fs::remove_file(&path).is_ok() && fs::rename(&tmp, &path).is_ok() {
+                return Ok(());
+            }
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
         }
         Ok(())
     }
@@ -286,6 +351,42 @@ mod tests {
         // 真取走之后，peek 也看不到了
         assert_eq!(inbox.take_unseen(10).unwrap(), vec!["- [提醒] 只读一眼"]);
         assert!(inbox.peek_unseen(10).unwrap().is_empty());
+        let _ = fs::remove_dir_all(inbox.dir());
+    }
+
+    #[test]
+    fn concurrent_take_unseen_delivers_each_line_once_and_keeps_state() {
+        let inbox = temp_inbox("concurrent-take");
+        let total = 60;
+        let lines: String = (0..total).map(|i| format!("- [提醒] 并发 {i}\n")).collect();
+        append(inbox.dir(), "reminders-2026-12-12.md", &lines);
+        let got = std::sync::Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    for _ in 0..5 {
+                        let batch = inbox
+                            .take_unseen(MAX_UNSEEN_LINES)
+                            .expect("并发取件不应失败");
+                        got.lock().unwrap().extend(batch);
+                    }
+                });
+            }
+        });
+        let got = got.into_inner().unwrap();
+        let unique: std::collections::BTreeSet<_> = got.iter().cloned().collect();
+        assert_eq!(
+            got.len(),
+            total,
+            "每条通知只能被取走一次，实际取到 {} 条",
+            got.len()
+        );
+        assert_eq!(unique.len(), total);
+        assert!(
+            inbox.dir().join(SEEN_FILE).exists(),
+            ".seen.json 不能在并发写回中丢失"
+        );
+        assert!(inbox.peek_unseen(MAX_UNSEEN_LINES).unwrap().is_empty());
         let _ = fs::remove_dir_all(inbox.dir());
     }
 
