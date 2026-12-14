@@ -339,11 +339,13 @@ async fn handle_connection(mut stream: TcpStream, server: Arc<ApiServer>) -> Res
             .to_string();
             write_response(&mut stream, 200, Vec::new(), body.as_bytes()).await?;
         }
-        Route::MethodNotAllowed => {
+        Route::MethodNotAllowed(allow) => {
+            // `Allow` 必须跟着路径走：/healthz 只认 GET，写死 POST 会让客户端
+            // 照着一个同样不允许的方法去重试（以前两条路径共用一句 "POST"）。
             write_response(
                 &mut stream,
                 405,
-                vec![("Allow", "POST".to_string())],
+                vec![("Allow", allow.to_string())],
                 &error_body(405),
             )
             .await?;
@@ -443,7 +445,8 @@ async fn handle_connection(mut stream: TcpStream, server: Arc<ApiServer>) -> Res
 enum Route {
     Health,
     Chat,
-    MethodNotAllowed,
+    /// 路径认识、方法不对：带上那条路径唯一允许的方法，写进 `Allow` 头。
+    MethodNotAllowed(&'static str),
     NotFound,
 }
 
@@ -451,7 +454,8 @@ fn route(head: &Head) -> Route {
     match (head.method.as_str(), head.path.as_str()) {
         ("GET", "/healthz") => Route::Health,
         ("POST", "/v1/chat") => Route::Chat,
-        (_, "/v1/chat") | (_, "/healthz") => Route::MethodNotAllowed,
+        (_, "/v1/chat") => Route::MethodNotAllowed("POST"),
+        (_, "/healthz") => Route::MethodNotAllowed("GET"),
         _ => Route::NotFound,
     }
 }
@@ -794,6 +798,19 @@ mod tests {
             "{resp}"
         );
         assert!(resp.contains("Allow: POST"), "{resp}");
+    }
+
+    #[tokio::test]
+    async fn healthz_wrong_method_points_at_get() {
+        let addr = spawn(Arc::new(Echo)).await;
+        // 以前 `Allow` 写死成 "POST"，客户端会照着这个头去重试一个同样不允许的方法。
+        let resp = raw(addr, "POST /healthz HTTP/1.1\r\nHost: x\r\n\r\n").await;
+        assert!(
+            resp.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"),
+            "{resp}"
+        );
+        assert!(resp.contains("Allow: GET"), "{resp}");
+        assert!(!resp.contains("Allow: POST"), "{resp}");
     }
 
     #[tokio::test]
