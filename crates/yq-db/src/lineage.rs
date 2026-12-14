@@ -1,7 +1,7 @@
 //! Read-only migration-family check. A matching integer is not a matching
 //! migration. Never fix divergent ledgers by rewriting checksums or renumbering.
 use crate::MIGRATOR;
-use sqlx::{Connection, PgConnection};
+use sqlx::{Connection, PgConnection, Postgres, Transaction};
 use std::fmt::{self, Write};
 
 // SHA-384 of 982aa4f6f5f510eb2e5dfc9037a4cd5be6f3637a:
@@ -154,16 +154,6 @@ fn classify(rows: &[Row], m: &Markers) -> Report {
     if let Some(r) = rows.iter().find(|r| !r.1) {
         return blocked(State::Failed, Some(r.0));
     }
-    if rows.iter().any(|(v, _, hash)| *v == 29 && is_repeat(hash)) {
-        return blocked(
-            if m.events {
-                State::Mixed
-            } else {
-                State::MainRepeat
-            },
-            Some(29),
-        );
-    }
     for (i, (v, _, checksum)) in rows.iter().enumerate() {
         if *v > target || *v < 1 {
             return blocked(State::UnknownVersion, Some(*v));
@@ -173,6 +163,17 @@ fn classify(rows: &[Row], m: &Markers) -> Report {
         };
         if *v != expected.version {
             return blocked(State::Gap, Some(expected.version));
+        }
+        if *v == 29 && is_repeat(checksum) {
+            // Recognizing one blob cannot vouch for the preceding history,
+            // a later main revision, or a mixed/missing physical schema.
+            if let Some((later, ..)) = rows.get(i + 1) {
+                return blocked(State::UnknownVersion, Some(*later));
+            }
+            if !m.sessions || !m.memories || !m.reminders || !m.repeat_rule || m.events {
+                return blocked(State::Mixed, Some(29));
+            }
+            return blocked(State::MainRepeat, Some(29));
         }
         if checksum.as_slice() != expected.checksum.as_ref() {
             return blocked(
@@ -233,17 +234,25 @@ pub async fn inspect(conn: &mut PgConnection) -> Result<Report, sqlx::Error> {
     sqlx::query("SET LOCAL statement_timeout = '4s'")
         .execute(&mut *tx)
         .await?;
+    let report = inspect_snapshot(&mut tx).await?;
+    tx.commit().await?;
+    Ok(report)
+}
+
+/// Same checks inside a caller-owned transaction. Keep the reviewed snapshot
+/// for subsequent reads or hold locks through the final write. No migration.
+pub async fn inspect_snapshot(tx: &mut Transaction<'_, Postgres>) -> Result<Report, sqlx::Error> {
     let schema: String = sqlx::query_scalar(
         "SELECT nspname FROM pg_catalog.pg_namespace WHERE nspname=current_schema()",
     )
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut **tx)
     .await?;
     let objects: Vec<(String, String, i8, i8)> = sqlx::query_as(
         "SELECT c.relname,n.nspname,c.relkind,c.relpersistence FROM pg_catalog.pg_class c
          JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
          WHERE c.relname IN ('_sqlx_migrations','sessions','memories','life_reminders','companion_events')
            AND pg_catalog.pg_table_is_visible(c.oid)")
-        .fetch_all(&mut *tx).await?;
+        .fetch_all(&mut **tx).await?;
     let has = |name: &str| objects.iter().any(|(n, ..)| n == name);
     // Only regular, permanent tables or partitioned parents. Never treat
     // a similarly named view or temporary relation as the SQLx ledger.
@@ -255,7 +264,7 @@ pub async fn inspect(conn: &mut PgConnection) -> Result<Report, sqlx::Error> {
             "SELECT version,success,checksum FROM _sqlx_migrations ORDER BY version LIMIT $1",
         )
         .bind(MIGRATOR.iter().count() as i64 + 1)
-        .fetch_all(&mut *tx)
+        .fetch_all(&mut **tx)
         .await?
     } else {
         Vec::new()
@@ -264,12 +273,11 @@ pub async fn inspect(conn: &mut PgConnection) -> Result<Report, sqlx::Error> {
         "SELECT c.relname FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
          WHERE n.nspname=current_schema() AND c.relkind IN ('r','p','v','m','f')
            AND c.relname<>'_sqlx_migrations' LIMIT 1")
-        .fetch_optional(&mut *tx).await?.is_some();
+        .fetch_optional(&mut **tx).await?.is_some();
     let repeat_rule = has("life_reminders") && sqlx::query_scalar::<_,String>(
         "SELECT attname FROM pg_catalog.pg_attribute WHERE attrelid=pg_catalog.to_regclass('life_reminders')
             AND attname='repeat_rule' AND NOT attisdropped")
-        .fetch_optional(&mut *tx).await?.is_some();
-    tx.commit().await?;
+        .fetch_optional(&mut **tx).await?.is_some();
     Ok(classify(
         &rows,
         &Markers {
@@ -335,11 +343,26 @@ mod tests {
                 .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
                 .collect();
             rows.push((29, true, digest));
-            let report = classify(&rows, &Markers::default());
+            let markers = Markers {
+                sessions: true,
+                memories: true,
+                reminders: true,
+                repeat_rule: true,
+                ..Markers::default()
+            };
+            let report = classify(&rows, &markers);
             assert_eq!(report.state, State::MainRepeat);
             assert!(!report.compatible());
             assert_eq!(report.next, None);
             assert_eq!(report.verified_through, Some(28));
+            assert_eq!(classify(&rows, &Markers::default()).state, State::Mixed);
+            rows.push((30, true, vec![0; 48]));
+            assert_eq!(classify(&rows, &markers).state, State::UnknownVersion);
+            rows.pop();
+            rows[11].2[0] ^= 1;
+            assert_eq!(classify(&rows, &markers).state, State::Checksum);
+            rows.remove(9);
+            assert_eq!(classify(&rows, &markers).state, State::Gap);
         }
     }
 }

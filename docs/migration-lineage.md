@@ -31,7 +31,7 @@ yunqiagent migrate --check --json
 | `schema_conflict`、`schema_ambiguous`、`untracked_schema` | 关键标记与账本不符、目标模式不明确或存在没有账本的表。检查目标库、`search_path` 和备份。 |
 | `unavailable` | 不能可信读取。先核对连接与上述最小读取权限，不能视为已通过。 |
 
-识别 main 的依据是提交 [982aa4f](https://github.com/abc123669/yunqiagent/blob/982aa4f6f5f510eb2e5dfc9037a4cd5be6f3637a/crates/yq-db/migrations/029_life_reminder_repeat.sql) 对应 SQL 的 SHA-384（LF、CRLF 两种均**拒绝**）。其他字节也会拒绝，不用标题猜测来源。通过校验则必须与本程序内嵌的原始字节校验值逐项一致。
+只有完整匹配 001–028、恰好止于已知 main 029，且关键表、重复列和分支标记一致时，才报告 `main_repeat_029`。单有一个正确的 029 校验值，不会掩盖更早的缺口、校验不符、后续未知迁移或丢失的重复列。029 的识别依据是提交 [982aa4f](https://github.com/abc123669/yunqiagent/blob/982aa4f6f5f510eb2e5dfc9037a4cd5be6f3637a/crates/yq-db/migrations/029_life_reminder_repeat.sql) 对应 SQL 的 SHA-384（LF、CRLF 两种均**拒绝原地迁移**）。其他字节也会拒绝，不用标题猜测来源。通过迁移预检则必须与本程序内嵌的原始字节校验值逐项一致。
 
 ## 两条分支需要同时保留时
 

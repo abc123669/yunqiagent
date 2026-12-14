@@ -103,6 +103,26 @@ def check_main(other):
     assert history(other) == fingerprint and not other.sql("SELECT to_regclass('companion_events')")
 
 
+def check_false_matches(cluster, other):
+    # Keep the known 029 row byte-for-byte. The *rest* must match as well.
+    # Change disposable clones only, never the original or a migration file.
+    for name, sql, state, version in (
+        ("altered_prefix", "UPDATE _sqlx_migrations SET checksum='changed'::bytea WHERE version=12",
+         "checksum_mismatch", 12),
+        ("incomplete_prefix", "DELETE FROM _sqlx_migrations WHERE version=7", "version_gap", 7),
+        ("later_main", """INSERT INTO _sqlx_migrations VALUES
+             (30,'unknown',now(),true,decode(repeat('ab',48),'hex'),0)""", "unknown_version", 30),
+        ("missing_rule", "ALTER TABLE life_reminders DROP COLUMN repeat_rule", "schema_conflict", 29),
+    ):
+        copy = database(cluster, name, other.db)
+        copy.sql(sql)
+        before = history(copy)
+        assert check(copy, state)["conflict_at"] == version
+        expect_block(copy, "migrate")
+        assert history(copy) == before
+    print("PASS an exact #158 checksum cannot mask prior damage, a future migration or a missing repeat column")
+
+
 def restore_both(cluster, other, shared):
     def records(r):
         items = json.loads(r.command("companion", "--json", "checkin", "list", "--all"))
@@ -174,6 +194,7 @@ def exercise(cluster, main_sql):
               ('合成日提醒',now()+interval '3 days','daily'); COMMIT;""")
     fingerprint = history(other)
     check_main(other)
+    check_false_matches(cluster, other)
     shared.command("migrate")
     shared.command("migrate")
     assert check(shared, "companion_3") == current
