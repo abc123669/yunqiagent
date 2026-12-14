@@ -7,6 +7,10 @@
     SELECT ticket,topic,due_at,turn_no
     FROM companion_pending_checkins pc WHERE due AND noticed_at<=now()
       AND NOT EXISTS (SELECT FROM quiet q WHERE strpos(lower(pc.topic),q.topic)>0)
+), review_ids AS MATERIALIZED (
+    -- Evaluate the source and quiet-topic checks once, not for every live path.
+    -- Only carry the two IDs needed by the outer join.
+    SELECT id,path_id FROM visible_inbox WHERE created_at<=now()
 ), attention AS MATERIALIZED (
     SELECT f.path_id,f.topic,r.id AS review_id,
         CASE WHEN f.choice_state='withdrawn'
@@ -15,7 +19,7 @@
         CASE WHEN f.overdue AND f.choice_state IS DISTINCT FROM 'withdrawn'
              THEN f.due_at END AS due_at
     FROM live f
-    LEFT JOIN visible_inbox r ON r.path_id=f.path_id AND r.created_at<=now()
+    LEFT JOIN review_ids r ON r.path_id=f.path_id
     WHERE f.choice_state='withdrawn' OR (f.step_id IS NOT NULL AND f.step_title IS NULL)
        OR f.overdue OR r.id IS NOT NULL
 ), drafts AS MATERIALIZED (

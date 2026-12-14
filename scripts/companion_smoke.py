@@ -602,6 +602,34 @@ def return_guards(r, c):
     print('PASS muted alias, snooze, pause, obsolete step, revoked evidence, bad timestamps, disabled, remote and incomplete schema')
 
 
+def return_scale(r, c):
+    # A full inbox used to repeat the entire visibility check per live path.
+    # Exercise the actual foreground route; wall-clock budgets vary by machine.
+    r.sql("""
+        INSERT INTO companion_paths(topic,purpose)
+        SELECT '画册' || i, CASE WHEN i%8=0 THEN '画一幅小屿的海岸' ELSE '记录山河' END
+        FROM generate_series(1,256) i;
+        INSERT INTO companion_steps(path_id,title)
+        SELECT id, '等待核对' || i FROM companion_paths CROSS JOIN generate_series(1,8) i;
+        INSERT INTO companion_reviews(path_id,basis,kind) SELECT path_id,basis,kind FROM companion_frontier;
+        ANALYZE companion_paths;
+        ANALYZE companion_steps;
+        ANALYZE companion_reviews;
+    """)
+    r.chat('以后我说小屿，指的是北岛画册。')
+    c('handoff', 8)
+    assert c('return')['current']['paths'] == 256
+    r.command('continuity', 'mute', '北岛画册')
+    snapshot = c('return')['current']
+    assert snapshot['paths'] == 224
+    assert [row['path_id'] for row in snapshot['path_examples']] == [1, 2, 3]
+    assert all(row['review_id'] is not None for row in snapshot['path_examples'])
+    assert c('return', '--since', '2000-01-01T00:00:00Z')['current'] == snapshot
+    r.inspect('desktop', '/回来', ['旅程待看 224 段'], ['小屿', '等待核对'])
+    assert r.sql('SELECT count(*) FROM companion_reviews') == '256'
+    print('PASS 256 paths, 2048 steps, 256 cards: 224 visible in desktop and both return windows')
+
+
 def checkin_concurrency(r, c):
     r.chat('关于长河摄影，我还要去核对明信片原稿。')
     turn = c('checkin', 'candidates')[0]['turn_no']
@@ -1287,7 +1315,7 @@ def privacy(r, c):
     print('PASS exact-session private cutoff, no orphan replies, next safe exchange resumes, missing-column fallback')
 
 
-CASES = {case.__name__:case for case in (journey, attention, handoff, changes, controls, receipt_recovery, receipt_lock, returning, return_guards, notes, note_guards, note_concurrency, checkins, checkin_guards, checkin_concurrency, concurrency, tuning, studio, tickets, ticket_race, home, almanac, vault, restore, vault_quiet, vault_votes, quiet_recall, quiet_agenda, quiet_studio, privacy,)}
+CASES = {case.__name__:case for case in (journey, attention, handoff, changes, controls, receipt_recovery, receipt_lock, returning, return_guards, return_scale, notes, note_guards, note_concurrency, checkins, checkin_guards, checkin_concurrency, concurrency, tuning, studio, tickets, ticket_race, home, almanac, vault, restore, vault_quiet, vault_votes, quiet_recall, quiet_agenda, quiet_studio, privacy,)}
 
 
 def main():
