@@ -180,6 +180,26 @@ pub struct Source {
     pub matched: String,
 }
 
+// Filter the actual excerpt as well as its labels. A different topic may
+// mention a muted nickname inside the value. Do this before the display limit
+// and the prompt cooldown, but never before selecting the current head.
+// NOT MATERIALIZED keeps the source lookup keyed by the candidate turn_no.
+macro_rules! recall_sql {
+    ($query:literal) => {
+        concat!(
+            "WITH quiet AS MATERIALIZED (
+                SELECT topic FROM companion_quiet_topics WHERE EXISTS (SELECT FROM companion_muted)
+             ), visible_sources AS NOT MATERIALIZED (
+                SELECT s.* FROM companion_sources s
+                WHERE NOT EXISTS (SELECT FROM quiet q
+                    WHERE strpos(lower(s.topic),q.topic)>0 OR strpos(lower(s.facet),q.topic)>0
+                       OR strpos(lower(s.quote),q.topic)>0 OR strpos(lower(s.target),q.topic)>0)
+             ) ",
+            $query
+        )
+    };
+}
+
 /// Use a two-character candidate index, then require a whole literal topic
 /// (caller also checks Latin word boundaries). Aliases are one-hop; they
 /// cannot grant access or select an arbitrary table, session or tool.
@@ -190,23 +210,22 @@ pub async fn current(
     normalized: &str,
     cues: &[String],
 ) -> Result<Vec<Source>, sqlx::Error> {
-    sqlx::query_as(
-        "WITH labels AS MATERIALIZED (
+    sqlx::query_as(recall_sql!(
+        ", labels AS MATERIALIZED (
              SELECT DISTINCT h.topic FROM companion_heads h
              WHERE h.cues && $1 AND strpos($2, h.topic)>0
-               AND NOT EXISTS (SELECT FROM companion_muted m WHERE m.topic=h.topic)
+               AND NOT EXISTS (SELECT FROM quiet q WHERE strpos(lower(h.topic),q.topic)>0)
          ), matches AS MATERIALIZED (
              SELECT n.topic AS matched, CASE WHEN a.turn_no IS NULL THEN n.topic ELSE
-                (SELECT target FROM companion_sources WHERE turn_no=a.turn_no) END AS topic
+                (SELECT target FROM visible_sources WHERE turn_no=a.turn_no) END AS topic
              FROM labels n LEFT JOIN companion_heads a ON a.topic=n.topic AND a.lane='alias'
          )
          SELECT s.*, c.matched
          FROM matches c JOIN companion_heads h ON h.topic=c.topic
-         CROSS JOIN LATERAL (SELECT * FROM companion_sources WHERE turn_no=h.turn_no LIMIT 1) s
+         CROSS JOIN LATERAL (SELECT * FROM visible_sources WHERE turn_no=h.turn_no LIMIT 1) s
          WHERE h.lane<>'alias'
-           AND NOT EXISTS (SELECT FROM companion_muted m WHERE m.topic=h.topic)
-         ORDER BY length(c.matched) DESC,h.turn_no DESC,c.matched LIMIT 32",
-    )
+         ORDER BY length(c.matched) DESC,h.turn_no DESC,c.matched LIMIT 32"
+    ))
     .bind(cues)
     .bind(normalized)
     .fetch_all(pool)
@@ -214,13 +233,12 @@ pub async fn current(
 }
 
 pub async fn open(pool: &PgPool) -> Result<Vec<Source>, sqlx::Error> {
-    sqlx::query_as(
+    sqlx::query_as(recall_sql!(
         "SELECT s.*,h.topic AS matched FROM companion_heads h
-         CROSS JOIN LATERAL (SELECT * FROM companion_sources WHERE turn_no=h.turn_no LIMIT 1) s
+         CROSS JOIN LATERAL (SELECT * FROM visible_sources WHERE turn_no=h.turn_no LIMIT 1) s
          WHERE h.lane='loop' AND s.state='open'
-           AND NOT EXISTS (SELECT FROM companion_muted m WHERE m.topic=h.topic)
-         ORDER BY h.turn_no DESC LIMIT 32",
-    )
+         ORDER BY h.turn_no DESC LIMIT 32"
+    ))
     .fetch_all(pool)
     .await
 }
@@ -258,14 +276,13 @@ pub async fn episodes(pool: &PgPool, terms: &[String]) -> Result<Vec<Source>, sq
 /// bypass the cooldown. A commitment explicitly routed to the local check-in
 /// desk is never also volunteered in chat. New heads start with a fresh chance.
 pub async fn offer(pool: &PgPool, row: &Source) -> Result<bool, sqlx::Error> {
-    let result = sqlx::query(
+    let result = sqlx::query(recall_sql!(
         "UPDATE companion_heads h SET offered_at=clock_timestamp()
          WHERE topic=$1 AND lane='loop' AND turn_no=$2
            AND NOT EXISTS (SELECT FROM companion_checkins c WHERE c.turn_no=h.turn_no)
            AND (offered_at IS NULL OR offered_at<now()-interval '24 hours')
-           AND EXISTS (SELECT FROM companion_sources s WHERE s.turn_no=$2 AND s.state='open')
-           AND NOT EXISTS (SELECT FROM companion_muted m WHERE m.topic=h.topic)",
-    )
+           AND EXISTS (SELECT FROM visible_sources s WHERE s.turn_no=$2 AND s.state='open')"
+    ))
     .bind(&row.topic)
     .bind(row.turn_no)
     .execute(pool)
@@ -309,16 +326,16 @@ pub async fn set_muted(pool: &PgPool, topic: &str, muted: bool) -> Result<(), sq
 /// Explicit "what did we decide originally?" is the only automatic route to
 /// superseded evidence. Re-check visibility and the live head in this query.
 pub async fn earlier(pool: &PgPool, row: &Source) -> Result<Vec<Source>, sqlx::Error> {
-    sqlx::query_as(
+    sqlx::query_as(recall_sql!(
         "SELECT s.*,$4::text AS matched, true AS historical
-       FROM companion_heads h JOIN companion_sources s
+       FROM companion_heads h JOIN visible_sources s
        ON s.topic=h.topic AND s.lane=h.lane AND s.facet=h.facet
        WHERE h.topic=$1 AND h.lane='choice' AND h.facet=$2 AND h.turn_no=$3
          AND s.turn_no<h.turn_no
-         AND EXISTS (SELECT FROM companion_sources live WHERE live.turn_no=h.turn_no)
-         AND NOT EXISTS (SELECT FROM companion_muted m WHERE m.topic IN (h.topic,$4))
-       ORDER BY s.turn_no LIMIT 3",
-    )
+         AND EXISTS (SELECT FROM visible_sources live WHERE live.turn_no=h.turn_no)
+         AND NOT EXISTS (SELECT FROM quiet q WHERE strpos(lower($4),q.topic)>0)
+       ORDER BY s.turn_no LIMIT 3"
+    ))
     .bind(&row.topic)
     .bind(&row.facet)
     .bind(row.turn_no)

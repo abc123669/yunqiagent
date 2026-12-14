@@ -1119,6 +1119,38 @@ def vault_votes(r, c):
     print('PASS no older daily vote reappears on restore after a deletion or edit; independent agreement survives')
 
 
+def quiet_recall(r, c):
+    r.chat('以后我说小屿，指的是北岛画册。')
+    r.chat('关于封面配色，我决定用松石绿。')
+    r.chat('关于封面配色，改成小屿的靛青。', 'repl')
+    r.chat('关于插画主题，我决定用小屿的白羽。')
+    r.chat('关于插画主题，改成银河。')
+    r.chat('关于随身物品，我还要带上小屿的船票。')
+    r.chat('关于登山物品，我还要检查背包。')
+    r.chat('以后聊到小屿时，先给提示。')
+    r.chat('以后叫我小屿。')
+    r.inspect('desktop', '/回忆 封面配色', ['靛青'], ['松石绿'])
+    r.inspect('repl', '/习惯', ['小屿', '讲题时先给提示'])
+    assert c('home')['identity']['human']['name'] == '小屿'
+    r.command('continuity', 'mute', '北岛画册')
+    r.inspect('desktop', '/回忆 封面配色', ['没有可核对'], ['松石绿', '靛青'])
+    r.inspect('desktop', '/回忆 插画主题最初怎么定的', ['银河'], ['白羽', '小屿'])
+    r.inspect('repl', '/回忆 待办', ['背包'], ['船票', '小屿'])
+    r.inspect('desktop', '/习惯', ['还没有足够依据'], ['小屿', '讲题时先给提示'])
+    assert not c('home')['identity']['human']
+    assert [row['topic'] for row in json.loads(r.command('continuity', 'open'))] == ['登山物品']
+    assert '靛青' in r.command('continuity', 'history', '封面配色')
+    r.probe('other topic mentions a quiet alias', '封面配色现在什么样？', [], ['靛青', '松石绿', '小屿'])
+    r.probe('no quiet promise', '我们来聊随身物品。', [], ['船票', '小屿'], 'repl')
+    r.probe('quiet preference', '小屿怎么安排呢？', [], ['讲题时先给提示', '对用户的称呼：小屿'])
+    assert r.sql("SELECT offered_at IS NULL FROM companion_heads WHERE topic='随身物品'") == 't'
+    r.command('continuity', 'unmute', '北岛画册')
+    r.inspect('desktop', '/回忆 封面配色', ['靛青'], ['松石绿'])
+    r.probe('still has its prompt opportunity', '我们来聊随身物品。', ['船票'])
+    assert all(x['passed'] for x in r.checks), r.checks
+    print('PASS quiet nickname across decisions, history hints, open items, identity, style and fresh chat; owner audit preserved')
+
+
 def privacy(r, c):
     r.chat('以后我说小屿，指的是北岛画册。')
     r.sql("INSERT INTO memories(kind,content,importance) VALUES('user','北岛画册的图案是白羽标记',1),('user','小屿的设计是双叶标记',1)")
@@ -1152,7 +1184,7 @@ def privacy(r, c):
     print('PASS exact-session private cutoff, no orphan replies, next safe exchange resumes, missing-column fallback')
 
 
-CASES = {case.__name__:case for case in (journey, attention, handoff, changes, controls, receipt_recovery, receipt_lock, returning, return_guards, notes, note_guards, note_concurrency, checkins, checkin_guards, checkin_concurrency, concurrency, tuning, studio, tickets, ticket_race, home, almanac, vault, restore, vault_quiet, vault_votes, privacy,)}
+CASES = {case.__name__:case for case in (journey, attention, handoff, changes, controls, receipt_recovery, receipt_lock, returning, return_guards, notes, note_guards, note_concurrency, checkins, checkin_guards, checkin_concurrency, concurrency, tuning, studio, tickets, ticket_race, home, almanac, vault, restore, vault_quiet, vault_votes, quiet_recall, privacy,)}
 
 
 def main():

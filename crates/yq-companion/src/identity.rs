@@ -103,7 +103,7 @@ pub async fn current(pool: &PgPool) -> Result<Identity, sqlx::Error> {
         "SELECT h.topic,s.quote,s.noticed_at,s.source_id FROM companion_heads h
          CROSS JOIN LATERAL (SELECT * FROM companion_sources WHERE turn_no=h.turn_no LIMIT 1) s
          WHERE h.topic IN ($1,$2) AND h.facet='' AND h.lane='choice' AND s.state='decided'
-         AND NOT EXISTS(SELECT FROM companion_muted m WHERE m.topic=h.topic OR strpos(lower(s.quote),m.topic)>0)")
+         AND NOT EXISTS(SELECT FROM companion_quiet_topics m WHERE m.topic=h.topic OR strpos(lower(s.quote),m.topic)>0)")
         .bind(HUMAN).bind(PARTNER).fetch_all(pool).await?;
     let mut result = Identity::default();
     for (topic, text, since, source) in rows {

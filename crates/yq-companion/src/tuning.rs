@@ -164,7 +164,7 @@ pub async fn active(pool: &PgPool, query: Option<&str>) -> Result<Vec<Preference
          SELECT r.turn_no,r.scope,r.axis,r.mode,r.value,r.noticed_at,s.id AS source_id,s.session_id
          FROM recent r LEFT JOIN sessions s ON s.id=r.source_id AND s.role='user'
             AND s.companion_origin=r.origin AND md5(s.session_id::text || ':' || s.content)=r.source_hash
-         WHERE NOT EXISTS(SELECT FROM companion_muted m WHERE m.topic=r.scope)
+         WHERE NOT EXISTS(SELECT FROM companion_quiet_topics q WHERE strpos(lower(r.scope),q.topic)>0)
          ORDER BY r.turn_no DESC")
         .bind(query).fetch_all(pool).await?;
     let mut groups = BTreeMap::new();
