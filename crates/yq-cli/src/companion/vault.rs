@@ -164,8 +164,9 @@ async fn collect(pool: &PgPool) -> Result<Snapshot> {
     let records = sqlx::query_as::<_, Record>(
         "WITH eligible AS MATERIALIZED (
            SELECT s.* FROM companion_sources s
-           WHERE NOT EXISTS(SELECT FROM companion_muted m WHERE
-             m.topic=s.topic OR m.topic=s.target OR strpos(lower(s.quote),m.topic)>0)
+           WHERE NOT EXISTS(SELECT FROM companion_quiet_topics m WHERE
+             strpos(lower(s.topic),m.topic)>0 OR strpos(lower(s.target),m.topic)>0 OR
+             strpos(lower(s.facet),m.topic)>0 OR strpos(lower(s.quote),m.topic)>0)
            AND NOT EXISTS(SELECT FROM companion_veiled v WHERE v.turn_no=s.turn_no)
          ), present AS MATERIALIZED (
              SELECT h.* FROM companion_heads h JOIN eligible cur ON cur.turn_no=h.turn_no
@@ -180,15 +181,33 @@ async fn collect(pool: &PgPool) -> Result<Snapshot> {
     .bind(cap)
     .fetch_all(&mut *tx)
     .await?;
-    let preferences=sqlx::query_as::<_,Vote>(
-        "SELECT t.turn_no,t.noticed_at,t.origin,md5(s.session_id::text) AS group_tag,s.content AS quote
-         FROM companion_tuning t JOIN sessions s ON s.id=t.source_id AND s.role='user'
+    // Select one correction per UTC day BEFORE verifying sources, as on the
+    // live desk. A missing last vote must not revive an earlier same-day vote
+    // when a fresh machine rebuilds the profile from this file.
+    let preferences = sqlx::query_as::<_, Vote>(
+        "WITH anchors AS MATERIALIZED (
+           SELECT DISTINCT ON (scope,axis) * FROM companion_tuning WHERE mode<>'correction'
+           ORDER BY scope,axis,turn_no DESC
+         ), daily AS (
+           SELECT DISTINCT ON (scope,axis,(noticed_at AT TIME ZONE 'UTC')::date) *
+           FROM companion_tuning WHERE mode='correction' AND noticed_at>=now()-interval '120 days'
+           ORDER BY scope,axis,(noticed_at AT TIME ZONE 'UTC')::date,turn_no DESC
+         ), recent AS (
+           SELECT * FROM anchors
+           UNION ALL
+           SELECT d.* FROM daily d LEFT JOIN anchors a USING(scope,axis)
+           WHERE a.turn_no IS NULL OR d.turn_no>a.turn_no
+         )
+         SELECT t.turn_no,t.noticed_at,t.origin,md5(s.session_id::text) AS group_tag,s.content AS quote
+         FROM recent t JOIN sessions s ON s.id=t.source_id AND s.role='user'
           AND s.companion_origin=t.origin AND md5(s.session_id::text || ':' || s.content)=t.source_hash
-         WHERE NOT EXISTS (SELECT FROM companion_tuning n
-             WHERE n.scope=t.scope AND n.axis=t.axis AND n.mode<>'correction' AND n.turn_no>t.turn_no)
-           AND (t.mode<>'correction' OR t.noticed_at>=now()-interval '120 days')
-           AND NOT EXISTS(SELECT FROM companion_muted m WHERE m.topic=t.scope OR strpos(lower(s.content),m.topic)>0)
-         ORDER BY t.turn_no LIMIT $1").bind(cap).fetch_all(&mut *tx).await?;
+         WHERE NOT EXISTS(SELECT FROM companion_quiet_topics m WHERE
+           strpos(lower(t.scope),m.topic)>0 OR strpos(lower(s.content),m.topic)>0)
+         ORDER BY t.turn_no LIMIT $1",
+    )
+    .bind(cap)
+    .fetch_all(&mut *tx)
+    .await?;
     let links = sqlx::query_as(
         "SELECT earlier,later FROM companion_threads WHERE state='kept' ORDER BY id LIMIT $1",
     )
@@ -199,7 +218,7 @@ async fn collect(pool: &PgPool) -> Result<Snapshot> {
     // never silently change a dependency or turn a paused plan into a new one.
     let paths = sqlx::query_as::<_, Journey>(
         "SELECT p.* FROM companion_paths p WHERE NOT EXISTS(
-           SELECT FROM companion_muted m WHERE strpos(lower(p.topic),m.topic)>0
+           SELECT FROM companion_quiet_topics m WHERE strpos(lower(p.topic),m.topic)>0
            OR strpos(lower(p.purpose),m.topic)>0 OR EXISTS(
              SELECT FROM companion_steps s WHERE s.path_id=p.id AND
               (strpos(lower(s.title),m.topic)>0 OR strpos(lower(s.done_when),m.topic)>0)))

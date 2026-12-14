@@ -6,6 +6,7 @@ create temporary databases. As in continuity_replay, each scenario has a fresh
 HOME, database and recorder; no deployment config or model account is needed.
 """
 import argparse
+from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
@@ -1037,6 +1038,87 @@ def restore(r, c):
     print('PASS fresh second DB, chronological corrections, no jobs/grants/unattributed chats, paused DAG, no overwrite')
 
 
+@contextmanager
+def moved(r, c):
+    """Round trip through the encrypted file, not a dump or a second direct writer."""
+    key = Path(r.tmp) / 'moving.yqvault-key'
+    path = Path(r.tmp) / 'moving.yqvault'
+    before = len(r.server.captured)
+    c('vault', 'key', key)
+    receipt = c('vault', 'seal', path, '--key', key)
+    confirm = c('vault', 'inspect', path, '--key', key)['confirm']
+    with fixture(r.binary) as dest:
+        def d(*args):
+            return json.loads(dest.command('companion', '--json', *map(str, args)))
+        result = d('vault', 'restore', path, '--key', key, '--confirm', confirm)
+        assert result['restored'] and not result['execution_authority']
+        assert all(result[k] == v for k, v in receipt.items())
+        assert len(r.server.captured) == before and not dest.server.captured
+        yield dest, d, receipt
+
+
+def vault_quiet(r, c):
+    r.chat('以后我说小屿，指的是北岛画册。')
+    r.chat('我第一次去小屿露营，见到了白羽。', 'repl')
+    r.chat('关于画册配色，我决定用松石绿。')
+    r.chat('关于画册配色，改成小屿的靛青。')
+    r.chat('以后聊到小屿时，先给提示。')
+    r.chat('以后聊到代数时，讲详细点。')
+    r.chat('我第一次学会骑车，看见了山谷。')
+    i = c('start', '海岸游记', '把小屿随笔编成相册')['id']
+    c('add', i, '挑选相片')
+    j = c('start', '星空摄影', '拍一张银河')['id']
+    c('add', j, '选好机位')
+    k = c('start', '演出节目', '制作一首曲子')['id']
+    first = c('add', k, '准备乐器')['id']
+    c('add', k, '加入小屿的白羽旋律', '--after', first)
+    r.inspect('desktop', '/年轮', ['白羽', '山谷'])
+    r.command('continuity', 'mute', '北岛画册')
+    r.inspect('desktop', '/年轮', ['山谷'], ['白羽'])
+    with moved(r, c) as (dest, d, receipt):
+        assert [receipt[k] for k in ('records', 'preferences', 'paths', 'steps')] == [1] * 4, receipt
+        dest.inspect('repl', '/年轮', ['山谷'], ['白羽', '小屿'])
+        dest.inspect('desktop', '/习惯', ['代数'], ['小屿'])
+        # Omitting a muted correction must not make an older choice current.
+        dest.inspect('desktop', '/回忆 画册配色', ['没有可核对'], ['松石绿', '靛青'])
+        assert not dest.sql("SELECT id FROM sessions WHERE content ~ '小屿|北岛画册|松石绿'")
+        path, = d('list')
+        assert path['topic'] == '星空摄影' and path['status'] == 'paused'
+        d('resume', path['id'])
+        dest.inspect('desktop', '/今日', ['选好机位'], ['海岸游记', '演出节目'])
+    r.command('continuity', 'unmute', '北岛画册')
+    r.inspect('desktop', '/年轮', ['白羽', '山谷'])
+    r.inspect('desktop', '/回忆 画册配色', ['靛青'], ['松石绿'])
+    print('PASS verified alias mute survives export filtering without reverting a correction or splitting a plan')
+
+
+def vault_votes(r, c):
+    # Two synthetic UTC dates. The latest same-day correction has lost its
+    # source, so it must still suppress the earlier vote from that day.
+    for scope in ('简报', '随笔', '散文'):
+        r.chat(f'聊到{scope}时，回答太长了。')
+        r.chat(f'聊到{scope}时，回答太长了。', 'repl')
+        if scope != '散文':
+            r.chat(f'聊到{scope}时，回答太简略了。')
+    r.sql("""
+        WITH numbered AS (SELECT turn_no,row_number() OVER (PARTITION BY scope ORDER BY turn_no) AS n
+                          FROM companion_tuning)
+        UPDATE companion_tuning t SET noticed_at=date_trunc('day',now(),'UTC') - interval '3 days'
+            + CASE WHEN n=1 THEN interval '0 hours' ELSE interval '24 hours' END + n*interval '1 hour'
+        FROM numbered WHERE t.turn_no=numbered.turn_no;
+        DELETE FROM sessions WHERE id=(SELECT max(source_id) FROM companion_tuning WHERE scope='简报');
+        UPDATE sessions SET content='已改口' WHERE id=(
+            SELECT max(source_id) FROM companion_tuning WHERE scope='随笔');
+    """)
+    r.inspect('desktop', '/习惯', ['散文', '多日反馈'], ['简报', '随笔'])
+    with moved(r, c) as (dest, d, receipt):
+        assert receipt['preferences'] == 4, receipt
+        dest.inspect('repl', '/习惯', ['散文', '多日反馈'], ['简报', '随笔'])
+        (vote,) = d('manner')
+        assert vote['scope'] == '散文' and len(vote['sources']) == 2 and not vote['explicit']
+    print('PASS no older daily vote reappears on restore after a deletion or edit; independent agreement survives')
+
+
 def privacy(r, c):
     r.chat('以后我说小屿，指的是北岛画册。')
     r.sql("INSERT INTO memories(kind,content,importance) VALUES('user','北岛画册的图案是白羽标记',1),('user','小屿的设计是双叶标记',1)")
@@ -1070,7 +1152,7 @@ def privacy(r, c):
     print('PASS exact-session private cutoff, no orphan replies, next safe exchange resumes, missing-column fallback')
 
 
-CASES = {case.__name__:case for case in (journey, attention, handoff, changes, controls, receipt_recovery, receipt_lock, returning, return_guards, notes, note_guards, note_concurrency, checkins, checkin_guards, checkin_concurrency, concurrency, tuning, studio, tickets, ticket_race, home, almanac, vault, restore, privacy,)}
+CASES = {case.__name__:case for case in (journey, attention, handoff, changes, controls, receipt_recovery, receipt_lock, returning, return_guards, notes, note_guards, note_concurrency, checkins, checkin_guards, checkin_concurrency, concurrency, tuning, studio, tickets, ticket_race, home, almanac, vault, restore, vault_quiet, vault_votes, privacy,)}
 
 
 def main():
