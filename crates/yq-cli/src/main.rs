@@ -3541,6 +3541,8 @@ async fn cmd_serve_api(bind: Option<String>, debug_cache_prefix: bool) -> Result
     println!("  POST /v1/chat  {{\"message\":\"…\"}}  需 Authorization: Bearer $YQ_API_TOKEN");
     println!("       可选 session（客户端标签，≤64 字符）：同名标签共享历史与清单，默认 default");
     println!("  GET  /healthz  只回运行状态，不需要令牌");
+    println!("  GET  /v1/notices  收件箱（心迹分享与到点提醒），需令牌；默认只看不改账");
+    println!("      加 ?consume=1 才推进已读偏移（REPL / TUI 那边就看不到了）");
     println!("  Ctrl-C 退出并写会话归档");
     println!("═══════════════════════════════════════════");
 

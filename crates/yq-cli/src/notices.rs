@@ -66,6 +66,19 @@ impl Inbox {
     ///
     /// 目录不存在视为「还没有任何通知」，不报错。
     pub fn take_unseen(&self, limit: usize) -> io::Result<Vec<String>> {
+        self.read_unseen(limit, true)
+    }
+
+    /// 只看一眼未读通知，**不记账**（下次调用还会拿到同样的行）。
+    ///
+    /// 给「读一眼但不该把消息吃掉」的入口用：只读的看板、HTTP 接口的默认行为。
+    /// 谁先决定「这就是看到的」，谁再调 [`Inbox::take_unseen`]。
+    pub fn peek_unseen(&self, limit: usize) -> io::Result<Vec<String>> {
+        self.read_unseen(limit, false)
+    }
+
+    /// 取未读的公共实现：`commit` 决定要不要把偏移写回去。
+    fn read_unseen(&self, limit: usize, commit: bool) -> io::Result<Vec<String>> {
         let limit = limit.clamp(1, MAX_UNSEEN_LINES);
         let mut state = self.load_state();
         let mut out = Vec::new();
@@ -113,7 +126,7 @@ impl Inbox {
             }
         }
 
-        if changed {
+        if changed && commit {
             self.save_state(&state)?;
         }
         Ok(out)
@@ -253,6 +266,26 @@ mod tests {
         append(inbox.dir(), "reminders-2026-12-12.md", "- 重要提醒\n");
         fs::write(inbox.state_path(), "{ 不是 json").unwrap();
         assert_eq!(inbox.take_unseen(10).unwrap(), vec!["- 重要提醒"]);
+        let _ = fs::remove_dir_all(inbox.dir());
+    }
+
+    #[test]
+    fn peek_does_not_advance_the_read_offset() {
+        let inbox = temp_inbox("peek");
+        append(
+            inbox.dir(),
+            "reminders-2026-12-12.md",
+            "- [提醒] 只读一眼\n",
+        );
+        assert_eq!(inbox.peek_unseen(10).unwrap(), vec!["- [提醒] 只读一眼"]);
+        assert_eq!(
+            inbox.peek_unseen(10).unwrap(),
+            vec!["- [提醒] 只读一眼"],
+            "peek 不能记账：第二次看还是同一条"
+        );
+        // 真取走之后，peek 也看不到了
+        assert_eq!(inbox.take_unseen(10).unwrap(), vec!["- [提醒] 只读一眼"]);
+        assert!(inbox.peek_unseen(10).unwrap().is_empty());
         let _ = fs::remove_dir_all(inbox.dir());
     }
 
