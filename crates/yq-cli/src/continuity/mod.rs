@@ -121,6 +121,9 @@ pub async fn inspect(pool: &PgPool, owner: bool, input: &str) -> Option<String> 
 async fn inspect_scoped(pool: &PgPool, owner: bool, input: &str, local: bool) -> Option<String> {
     let input = input.trim();
     let (command, argument) = input.split_once(char::is_whitespace).unwrap_or((input, ""));
+    if command.starts_with("/本场原话") {
+        return Some("只能在本机 REPL 中单独输入 /本场原话，不接受会话号或参数。".into());
+    }
     if matches!(command, "/我们" | "/home") {
         if !owner || !enabled() {
             return Some("这个入口未启用个人时间线。".into());

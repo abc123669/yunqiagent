@@ -39,7 +39,7 @@ schema 是编译期字面量，进固定区；新增只能追加在末尾（固�
 
 | 缺口 | 代码位置 | 影响 |
 |---|---|---|
-| ~~REPL 每进程从空历史开始，不读回上次对话~~（2026-12-11 已补：`repl --session <uuid>` 用与桌面桥逐字相同的查询回读最近 40 条，见 `crates/yq-cli/src/main.rs` 的 `load_session_history`） | `crates/yq-cli/src/main.rs`（`cmd_repl`） | ~~「默认续上一场」~~（2026-12-12 已补：`repl --continue` 自动挑最近一次会话（`latest_session_id`），与 `--session` 同时给出时以 `--session` 为准；2026-12-13 起全新会话开场还会带一行「上次会话」的归档线索，见推进顺序第 18 条） |
+| ~~REPL 每进程从空历史开始，不读回上次对话~~（2026-12-11 已补：`repl --session <uuid>` 与桌面桥共用最近 40 行的来源核对，未标注的旧轮不自动续入，见 [旧会话接续说明](companion-continuity.md#从旧会话接着聊)） | `crates/yq-cli/src/main.rs`（`cmd_repl`） | ~~「默认续上一场」~~（2026-12-12 已补：`repl --continue` 自动挑最近一次会话（`latest_session_id`），与 `--session` 同时给出时以 `--session` 为准；2026-12-13 起全新会话开场还会带一行「上次会话」的归档线索，见推进顺序第 18 条） |
 | ~~桌面桥反而会回读~~（2026-12-11 起 REPL 与桌面桥同一张表、同一条查询、同一映射回读，2026-12-12 再补 `--continue`；见 `crates/yq-cli/src/desktop.rs:127` 与 `load_session_history`） | — | ~~两条入口的连续性不一致~~（已对齐：两条入口都能接着聊） |
 | ~~没有会话归档闭环~~（2026-12-12 已补：`build_session_summary` 在退出、EOF 与 `/new` 时确定性写入 `session_summary`，零额外模型成本、不阻塞退出；上下文压缩时另写一版更长的，见 `crates/yq-cli/src/main.rs` 的 `archive_session_summary` 与压缩分支） | `crates/yq-memory/src/lib.rs:7`（`MemoryKind::SessionSummary`） | ~~摘要只是首尾轮次的裁剪拼接~~（2026-12-13 已补：`build_session_summary` 改为等距采样——不超过 6 条时逐条保留，更长时按 6 个等距点位取首、中、末，每条按剩余预算裁剪，中间轮次的关键结论不再整段丢失；见 `crates/yq-cli/src/main.rs`。仍是抽取式拼接，不是语义摘要，做不到替模型下判断） |
 | ~~记忆注入只有字符预算，没有「本轮最相关」的二次筛选~~（2026-12-12 已补：`select_for_injection` 先按内容去重（规范化后相同只留第一次出现），再按 `kind` 轮转，保证后面 kind 的条目不被饿死；渲染仍按相关度序，见 `crates/yq-core/src/tools/memory.rs`） | — | 剩「召回质量」：筛选只解决预算怎么分，不改检索本身的四路 RRF 打分 |

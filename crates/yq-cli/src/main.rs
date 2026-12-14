@@ -3482,7 +3482,7 @@ async fn cmd_repl(
     println!("  输入内容开始对话；输入 exit / quit 或 Ctrl-D 退出");
     // 让用户知道 REPL 也认这些命令（此前打了会被当普通消息喂给模型）
     println!(
-        "  可用命令：/new /model /usage /compress /我们 /回忆 /同行 /今日 /跟进 /接着 /习惯 /help"
+        "  可用命令：/new /model /usage /compress /我们 /回忆 /本场原话 /同行 /今日 /跟进 /接着 /习惯 /help"
     );
     if mode == InputMode::Pipe {
         // 管道里没有回车即发送的直觉，必须明说怎么分隔多条消息
@@ -3505,6 +3505,7 @@ async fn cmd_repl(
     let mut actor_state =
         yq_actor::ActorState::initial(format!("repl:{session_id}"), chrono::Utc::now());
 
+    let mut review_after = 0;
     let mut history = continuity::Window::load(&pool, session_id).await;
     history.refresh(&pool, None).await;
     if !history.messages().is_empty() {
@@ -3514,10 +3515,14 @@ async fn cmd_repl(
         );
     }
 
+    if history.has_unmarked() {
+        println!("  部分旧对话缺少来源标记，未自动续入。用 /本场原话 核对本人发言。");
+    }
+
     // 「上次聊到哪儿」：只有全新会话（历史为空）才有这一行。
     // 刚关掉又打开（<30 分钟）或归档太旧（>30 天）时函数自己返回 None，
     // 提示就不会出现 —— 判据在 `yq_core::prompt::recall`，这里不做二次判断。
-    let mut welcome = if history.messages().is_empty() {
+    let mut welcome = if history.messages().is_empty() && !history.has_unmarked() {
         match last_session_summary(&pool, session_id).await {
             Some((archived_at, summary)) if continuity::eligible_welcome(&summary) => {
                 yq_core::prompt::welcome_back_hint(chrono::Utc::now(), archived_at, &summary)
@@ -3565,6 +3570,13 @@ async fn cmd_repl(
         // 打 `/help` 会被当普通消息发给模型，让它即兴编一份帮助文本
         // （内容不可信，还可能漏掉真实命令）。文案一律取自 yq_qq 的共享
         // 构造函数，与 QQ serve 路径同一来源，绝不各写一份。
+        if input.trim() == "/本场原话" {
+            println!(
+                "{}",
+                continuity::Window::review(&pool, session_id, review_after).await
+            );
+            continue;
+        }
         if let Some(text) = continuity::inspect_local(&pool, "repl", input).await {
             println!("{text}");
             continue;
@@ -3577,6 +3589,8 @@ async fn cmd_repl(
             ReplCommand::ResetHistory(text) => {
                 archive_session_summary(&memories, session_id, history.messages()).await;
                 history.clear();
+                review_after = continuity::Window::review_boundary(&pool, session_id).await;
+                welcome = None;
                 println!("{}", text);
                 continue;
             }

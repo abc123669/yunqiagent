@@ -39,6 +39,7 @@ struct Segment {
 pub(crate) struct Window {
     messages: Vec<Message>,
     segments: Vec<Segment>,
+    unmarked: bool,
 }
 
 type Row = (i64, String, String, Option<Value>, Vec<i64>);
@@ -83,33 +84,113 @@ impl Window {
         if !enabled() {
             return Self::default();
         }
-        // Keep the original local-owner boundary. A deleted parent, a clipped
-        // pair at the 40-row edge or an out-of-order answer is never attached
-        // to a different user request just because the session UUID matches.
-        let rows = sqlx::query_as::<_, Row>(
-            "WITH recent AS MATERIALIZED (
-                SELECT id,role,content,tool_calls,companion_origin,companion_import
-                FROM sessions WHERE session_id=$1 ORDER BY id DESC LIMIT 40
-             ), boundary AS (
-                SELECT COALESCE(max(r.id),0) AS last_unsafe FROM recent r
-                WHERE r.companion_import IS NOT NULL
-                OR (r.role='user' AND COALESCE(r.companion_origin,'') NOT IN ('repl','desktop','tui'))
-                OR EXISTS (SELECT FROM companion_events e JOIN companion_veiled v USING(turn_no)
-                           WHERE e.source_id=r.id)
-                OR EXISTS (SELECT FROM companion_quiet_topics q
-                           WHERE strpos(lower(r.content),q.topic)>0
-                              OR strpos(lower(r.tool_calls->>'tool_trace'),q.topic)>0)
-             )
-             SELECT r.id,r.role,COALESCE(r.content,''),r.tool_calls,
-                    ARRAY(SELECT turn_no FROM companion_events WHERE source_id=r.id)
-             FROM recent r,boundary b WHERE r.id>b.last_unsafe ORDER BY r.id",
-        ).bind(session).fetch_all(pool).await;
+        let rows = Self::recent(pool, session, None).await;
         match rows {
             Ok(rows) => Self::from_rows(rows),
             Err(_) => {
                 tracing::warn!("无法核对本机续聊记录，按新会话继续");
                 Self::default()
             }
+        }
+    }
+
+    pub fn has_unmarked(&self) -> bool {
+        self.unmarked
+    }
+
+    async fn recent(
+        pool: &PgPool,
+        session: Uuid,
+        review_after: Option<i64>,
+    ) -> Result<Vec<Row>, sqlx::Error> {
+        // Keep the original local-owner boundary. A deleted parent, a clipped
+        // pair at the 40-row edge or an out-of-order answer is never attached
+        // to a different user request just because the session UUID matches.
+        sqlx::query_as::<_, Row>(
+            "WITH quiet AS MATERIALIZED (
+                SELECT topic FROM companion_quiet_topics WHERE EXISTS (SELECT FROM companion_muted)
+             ), recent AS MATERIALIZED (
+                SELECT id,role,content,tool_calls,companion_origin,companion_import
+                FROM sessions WHERE session_id=$1 ORDER BY id DESC LIMIT 40
+             ), boundary AS (
+                SELECT COALESCE(max(r.id),0) AS last_unsafe FROM recent r
+                WHERE r.companion_import IS NOT NULL
+                OR (r.role='user' AND COALESCE(r.companion_origin,'') NOT IN ('repl','desktop','tui'))
+                OR EXISTS (
+                    SELECT FROM companion_events e
+                    LEFT JOIN companion_veiled v ON v.turn_no=e.turn_no
+                    LEFT JOIN LATERAL (
+                        SELECT turn_no FROM companion_sources WHERE turn_no=e.turn_no LIMIT 1
+                    ) verified ON true
+                    WHERE e.source_id=r.id AND (v.turn_no IS NOT NULL OR verified.turn_no IS NULL
+                        OR EXISTS (SELECT FROM quiet q WHERE strpos(lower(e.topic),q.topic)>0
+                            OR strpos(lower(e.facet),q.topic)>0 OR strpos(lower(e.target),q.topic)>0)))
+                OR EXISTS (SELECT FROM quiet q
+                           WHERE strpos(lower(regexp_replace(r.content,'[[:space:]]+',' ','g')),q.topic)>0
+                              OR strpos(lower(r.tool_calls->>'tool_trace'),q.topic)>0)
+             )
+             SELECT r.id,r.role,COALESCE(r.content,''),r.tool_calls,
+                    ARRAY(SELECT turn_no FROM companion_events WHERE source_id=r.id)
+             FROM recent r,boundary b WHERE r.id>b.last_unsafe
+               AND ($2::bigint IS NULL OR (r.id>$2 AND r.role='user' AND r.companion_import IS NULL
+                    AND r.companion_origin IN ('repl','desktop','tui')))
+             ORDER BY r.id",
+        ).bind(session).bind(review_after).fetch_all(pool).await
+    }
+
+    /// Explicit local review only. The caller supplies its *current* session,
+    /// never a selector from chat. An unmarked answer has no independently
+    /// verifiable attribution, so only short, eligible owner inputs are shown.
+    fn review_lines(rows: Vec<Row>) -> String {
+        let mut lines = rows
+            .into_iter()
+            .rev()
+            .filter(|(_, role, text, _, _)| role == "user" && signals::safe(text))
+            .take(8)
+            .map(|(id, _, text, _, _)| format!("#{id}　{text}"))
+            .collect::<Vec<_>>();
+        if lines.is_empty() {
+            return "本场最近没有可核对的本人原话。".into();
+        }
+        lines.reverse();
+        format!(
+            "本场本人原话（仅限本机入口标记，可能已更正或撤回。本次查看不发送给模型）\n{}",
+            lines.join("\n")
+        )
+    }
+
+    /// /new clears the local window, not the database session. Never show
+    /// pre-reset input just because both windows still share a session ID.
+    pub async fn review_boundary(pool: &PgPool, session: Uuid) -> i64 {
+        if !enabled() {
+            return i64::MAX;
+        }
+        let query = sqlx::query_scalar::<_, i64>(
+            "SELECT COALESCE(max(id),0) FROM sessions WHERE session_id=$1",
+        )
+        .bind(session)
+        .fetch_one(pool);
+        match tokio::time::timeout(std::time::Duration::from_secs(2), query).await {
+            Ok(Ok(id)) => id,
+            _ => i64::MAX,
+        }
+    }
+
+    pub async fn review(pool: &PgPool, session: Uuid, after: i64) -> String {
+        if !enabled() {
+            return "这个入口未启用个人时间线。".into();
+        }
+        if after == i64::MAX {
+            return "无法核对本场起点，未展示旧原话。".into();
+        }
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            Self::recent(pool, session, Some(after)),
+        )
+        .await
+        {
+            Ok(Ok(rows)) => Self::review_lines(rows),
+            _ => "暂时无法核对本场原话。".into(),
         }
     }
 
@@ -135,6 +216,7 @@ impl Window {
                 .and_then(|v| v.get("companion_v1"))
                 .and_then(|v| Stamp::deserialize(v).ok())
             else {
+                result.unmarked = true;
                 continue;
             };
             if tag.user != user

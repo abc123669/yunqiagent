@@ -205,6 +205,68 @@ def live_tui(r):
         os.close(slave)
 
 
+def local_review(r):
+    sid = session()
+    other = session()
+
+    def review(command="/本场原话"):
+        n = len(r.server.captured)
+        count = r.sql("SELECT count(*) FROM sessions")
+        out = r.command("repl", "--session", sid, data=command + "\n\nquit\n")
+        assert len(r.server.captured) == n
+        assert count == r.sql("SELECT count(*) FROM sessions")
+        return out
+
+    ask(r, other, "其他场次的私密标记。")
+    ask(r, sid, "关于本场目录，我决定用长尾松。", reply="不展示助手猜测。")
+    ask(r, other, "关于本场目录，原决定作废。")
+    saved = review()
+    assert "可能已更正或撤回" in saved and "长尾松" in saved
+    assert "其他场次" not in saved and "助手猜测" not in saved
+    assert "长尾松" not in review("/本场原话 " + other)
+    assert "长尾松" not in review("/new\n\n/本场原话")
+    payload = {"session": sid, "kind": "chat", "input": "/本场原话"}
+    count = len(r.server.captured)
+    unsupported = r.command("desktop-stdio", data=json.dumps(payload) + "\n")
+    assert "只能在本机 REPL" in unsupported and "长尾松" not in unsupported
+    assert len(r.server.captured) == count
+    r.env["YQ_CONTINUITY"] = "off"
+    assert "长尾松" not in review()
+    del r.env["YQ_CONTINUITY"]
+
+    r.command("continuity", "mute", "本场目录")
+    assert "长尾松" not in review()
+    r.command("continuity", "unmute", "本场目录")
+    r.sql(f"UPDATE sessions SET content=content||'修订' WHERE role='user' AND session_id='{sid}'")
+    assert "长尾松" not in review()
+
+    ask(r, sid, "我第一次去芒草湖，带了油纸伞。")
+    assert "油纸伞" in review()
+    r.sql(f"""INSERT INTO companion_veiled(turn_no)
+        SELECT e.turn_no FROM companion_events e JOIN sessions s ON s.id=e.source_id
+        WHERE s.session_id='{sid}' AND e.lane='episode'""")
+    assert "油纸伞" not in review()
+
+    r.sql(f"""INSERT INTO sessions(session_id, role, companion_origin, content) VALUES
+        ('{sid}','user',NULL,'未归属资料'),
+        ('{sid}','user','official','私聊通道'),
+        ('{sid}','user','repl','虚拟密码不展示'),
+        ('{sid}','user','desktop','本机可用行'),
+        ('{sid}','assistant',NULL,'来历不明的应答')""")
+    out = review()
+    for marker in ("私聊通道", "未归属资料", "虚拟密码不展示", "来历不明的应答"):
+        assert marker not in out
+    assert "本机可用行" in out
+    r.sql(f"""WITH copy AS (
+        INSERT INTO companion_imports(id,digest,format,recorded_at)
+        VALUES(gen_random_uuid(),repeat('d',64),'fixture',now()) RETURNING id)
+        UPDATE sessions SET companion_import=copy.id FROM copy
+        WHERE sessions.session_id='{sid}' AND sessions.content='本机可用行'""")
+    assert "本机可用行" not in review()
+    print("PASS explicit review: session, reset, mute, edit, veil, private channel, legacy, "
+          "sensitive input, import and disabled boundaries; no model request or session append")
+
+
 def legacy(r, before):
     s = session()
     candidate = r.binary
@@ -214,6 +276,10 @@ def legacy(r, before):
         assert "海盐色" in ask(r, s, "白帆计划用什么？", reply="旧版转述答案。")
     finally:
         r.binary = candidate
+    n = len(r.server.captured)
+    out = r.command("repl", "--session", s, data="/本场原话\n\nquit\n")
+    assert len(r.server.captured) == n and "部分旧对话缺少来源标记" in out
+    assert "白帆计划用什么" in out and "旧版转述答案" not in out
     ask(r, session(), "关于白帆计划，原决定作废。")
     after = ask(r, s, "白帆计划最后呢？", reply="新版第一轮。")
     assert "已撤回" in after and "旧版转述答案" not in after
@@ -245,6 +311,7 @@ def main():
         with fixture(binary) as r:
             controls(r)
             live_repl(r)
+            local_review(r)
             if before:
                 legacy(r, before)
             if args.pty:
