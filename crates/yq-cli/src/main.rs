@@ -29,6 +29,7 @@ mod config;
 mod delivery;
 mod desktop;
 mod desktop_notify;
+mod digest;
 mod gate;
 mod life_cli;
 mod notices;
@@ -281,6 +282,23 @@ enum Command {
     Life {
         #[command(subcommand)]
         action: life_cli::LifeAction,
+    },
+
+    /// （内部）把一场会话的归档改写成语义版；由 repl / tui / serve 收尾时拉起
+    ///
+    /// 不是给人敲的命令：父进程退出前 spawn 本子命令，把对话稿从 stdin 递进来，
+    /// 改写完成后自己退出。手敲也能用（stdin 喂对话稿），但一般不这么用。
+    #[command(hide = true)]
+    SessionDigest {
+        /// 要改写的 `memories.id`
+        #[arg(long)]
+        row: i64,
+        /// 该行的 `scope`，形如 `repl:<uuid>`；不匹配就拒绝改写
+        #[arg(long)]
+        scope: String,
+        /// 归档最前面那段「未收尾：…」，由父进程原样给出、原样保留
+        #[arg(long)]
+        unfinished: Option<String>,
     },
 
     /// 查看你不在时攒下的通知（Life 循环与定时提醒落盘的消息）
@@ -583,6 +601,11 @@ async fn main() -> Result<()> {
         Command::Mem { action } => cmd_mem(action).await,
         Command::Hub { action } => cmd_hub(action).await,
         Command::Life { action } => life_cli::cmd_life(action).await,
+        Command::SessionDigest {
+            row,
+            scope,
+            unfinished,
+        } => cmd_session_digest(row, scope, unfinished).await,
         Command::Notices {
             limit,
             desktop,
@@ -3480,6 +3503,8 @@ async fn archive_session_summary(
     // 有前缀时给摘要让出预算：两者合起来仍落在开场线索的 400 字符里。
     let summary_budget = if prefix.is_some() { 240 } else { 420 };
     let summary = build_session_summary(history, summary_budget);
+    // 前缀由父进程原样交给子进程（它含空格与括号，事后再从正文里拆一定拆错）。
+    let prefix_for_digest = prefix.clone();
     let archive = match (prefix, summary) {
         (None, None) => return,
         (Some(prefix), None) => prefix,
@@ -3487,13 +3512,56 @@ async fn archive_session_summary(
         (Some(prefix), Some(summary)) => format!("{prefix} {summary}"),
     };
     let scope = format!("{channel}:{session_id}");
+    // 落库时 `for_conversation` 会再加 `conversation:` 前缀；子进程按库里的
+    // 原样 scope 定位这一行，所以这里把加过前缀的键也备好。
+    let db_scope = format!("conversation:{scope}");
     let scoped = memories.for_conversation(&scope);
-    if let Err(e) = scoped
+    match scoped
         .remember(yq_memory::MemoryKind::SessionSummary, &archive, 0.6)
         .await
     {
-        tracing::warn!("写入会话归档摘要失败（已忽略）: {}", e);
+        Err(e) => tracing::warn!("写入会话归档摘要失败（已忽略）: {}", e),
+        Ok((row, _)) => {
+            // 确定性摘要已经落库，收尾到此为止：语义改写交给脱离终端的子进程，
+            // 它慢、它失败、它连不上模型，都不影响这次退出（见 `digest` 模块）。
+            if let Some(transcript) =
+                digest::transcript_for_digest(history, digest::TRANSCRIPT_MAX_CHARS)
+            {
+                digest::spawn_digest(&db_scope, row, prefix_for_digest.as_deref(), &transcript);
+            }
+        }
     }
+}
+
+/// `session-digest`：把一场会话的归档改写成语义版（内部子命令）。
+///
+/// 只在父进程收尾时被拉起；一切失败都只写 debug 日志并以 0 退出——
+/// 确定性摘要仍在库里，这里失败等于「这次没加分」，不是错误。
+async fn cmd_session_digest(row: i64, scope: String, unfinished: Option<String>) -> Result<()> {
+    let transcript = match digest::read_transcript_from_stdin() {
+        Ok(t) => t,
+        Err(e) => {
+            tracing::debug!("语义归档跳过（读对话稿失败）: {}", e);
+            return Ok(());
+        }
+    };
+    let cfg = AppConfig::load();
+    let job = digest::DigestJob {
+        row,
+        scope,
+        unfinished,
+    };
+    let pool = match yq_db::connect(&cfg.database.url).await {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::debug!("语义归档跳过（连库失败）: {}", e);
+            return Ok(());
+        }
+    };
+    if let Err(e) = digest::rewrite_archive_row(&pool, &cfg.llm, &job, &transcript).await {
+        tracing::debug!("语义归档跳过: {}", e);
+    }
+    Ok(())
 }
 
 /// `serve-api`：本机 HTTP 对话接口（手机端 / 脚本用）。
