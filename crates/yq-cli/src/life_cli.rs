@@ -644,6 +644,15 @@ pub enum LifeNotifier {
         api: yq_qqofficial::api::OfficialApi,
         user_openid: String,
     },
+    /// Telegram 对话入口的出站口：到点提醒回到当初设它的那个 chat。
+    ///
+    /// `default_chat` 是「没有可用会话键」时的落点（终端设的、别的通道设的、
+    /// 旧数据）—— 取 `--allow-chat` 的第一个。宁可落回本人第一个对话，
+    /// 也不要抛错不发：手机上看不到服务器本机收件箱。
+    Telegram {
+        api: crate::telegram::BotApi,
+        default_chat: i64,
+    },
     /// 没有远程通道时的兜底：写进本机通知收件箱（`yq notices` 可见）。
     ///
     /// 目录由调用方给（生产是 `~/.yunqiagent/notices`），测试才能用临时目录。
@@ -671,13 +680,15 @@ where
 /// 会话键解析出的投递目标。
 ///
 /// 只有能确定落到「谁」的键才返回 `Some`：`group:123` / `private:9`（OneBot），
-/// `qqc2c:OPENID`（官方私聊）。别的键（旧数据、官方群 `qqgroup:…`、别的通道）
-/// 一律 `None`，由调用方退回既有缺省目标 —— 宁可回错到默认群，也不要抛错不发。
+/// `qqc2c:OPENID`（官方私聊），`tg:<chat_id>`（Telegram，群里是负数）。
+/// 别的键（旧数据、官方群 `qqgroup:…`、别的通道）一律 `None`，由调用方退回
+/// 既有缺省目标 —— 宁可回错到默认群，也不要抛错不发。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionTarget {
     Group(i64),
     Private(i64),
     C2c(String),
+    Telegram(i64),
 }
 
 /// 把会话键解析成具体目标。纯函数，便于单测。
@@ -699,6 +710,13 @@ pub fn parse_session_target(key: &str) -> Option<SessionTarget> {
             .filter(|id| *id > 0)
             .map(SessionTarget::Private),
         "qqc2c" => Some(SessionTarget::C2c(rest.to_string())),
+        // Telegram 的 chat id 可以是负数（群 / 超级群），所以这里不用 `> 0` 过滤；
+        // 0 不是合法目标，排除掉。
+        "tg" => rest
+            .parse::<i64>()
+            .ok()
+            .filter(|id| *id != 0)
+            .map(SessionTarget::Telegram),
         _ => None,
     }
 }
@@ -786,6 +804,25 @@ impl LifeNotifier {
                             .await
                             .map(|_| ())
                             .map_err(|e| format!("官方机器人投递失败: {e}"))
+                    }
+                })
+                .await
+            }
+            Self::Telegram { api, default_chat } => {
+                // 会话键是 `tg:<chat_id>` 时精确回推；终端或别的通道设的提醒
+                // 退回第一个允许的对话（`--allow-chat` 的首项）。
+                let chat_id = match target {
+                    Some(SessionTarget::Telegram(chat_id)) => chat_id,
+                    _ => *default_chat,
+                };
+                let parts = crate::telegram::split_reply(&text);
+                send_parts(&parts, |part| {
+                    let api = api.clone();
+                    let part = part.to_string();
+                    async move {
+                        api.send_message(chat_id, &part)
+                            .await
+                            .map_err(|e| format!("Telegram 投递失败: {e}"))
                     }
                 })
                 .await
@@ -1417,9 +1454,28 @@ shares = 2
             parse_session_target("qqc2c:U9_AB"),
             Some(SessionTarget::C2c("U9_AB".to_string()))
         );
+        // Telegram：chat id 可以是负数（群 / 超级群），不能照 OneBot 那样只认正数。
+        assert_eq!(
+            parse_session_target("tg:777"),
+            Some(SessionTarget::Telegram(777))
+        );
+        assert_eq!(
+            parse_session_target("tg:-1001234567890"),
+            Some(SessionTarget::Telegram(-1001234567890))
+        );
         // 官方群的 openid 目前没有出站动作可用：退回缺省目标，而不是发错地方。
         assert_eq!(parse_session_target("qqgroup:F7E0840E"), None);
-        for junk in ["", ":", "group:", "private:0", "group:abc", "nonsense"] {
+        for junk in [
+            "",
+            ":",
+            "group:",
+            "private:0",
+            "group:abc",
+            "nonsense",
+            "tg:",
+            "tg:0",
+            "tg:abc",
+        ] {
             assert_eq!(parse_session_target(junk), None, "不该解析出目标: {junk}");
         }
     }

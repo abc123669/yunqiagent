@@ -34,7 +34,7 @@ use super::{Tool, ToolDefinition};
 use crate::error::ToolError;
 
 /// 参数 JSON Schema —— 编译期字面量，直接进固定区。
-pub const REMIND_INPUT_SCHEMA: &str = r#"{"type":"object","properties":{"action":{"type":"string","enum":["add","list","cancel"],"description":"add=设一条提醒；list=看看还有哪些没到点；cancel=撤掉一条"},"content":{"type":"string","description":"到点要说的话（1..=500 字符），如「给妈妈打电话」"},"when":{"type":"string","description":"什么时候提醒：+15m / in 2h / 1d，或带时区偏移的 RFC3339（如 2026-12-14T09:00:00+08:00）。相对时长按本机当前时间算"},"channel":{"type":"string","enum":["local","qq","both"],"description":"投递渠道，缺省跟随入口：终端入口缺省 local（落本机通知收件箱，yq notices / TUI 都能看到），远程入口（QQ / 官方私聊）缺省 qq（到点回推该通道）"},"repeat":{"type":"string","enum":["none","daily","weekdays"],"description":"重复：none=只响一次（缺省），daily=每天同一钟点，weekdays=每个工作日（跳过周六周日，适合「每天上班提醒我打卡」）。重复提醒到点响完自动推下一次，不用重设"},"id":{"type":"string","description":"cancel 要撤的提醒 id（UUID，从 list 结果里拿）"},"all":{"type":"boolean","description":"list 时是否连已送达、已取消的一起列，缺省只看未到点"},"limit":{"type":"integer","description":"list 条数上限 1..=50，缺省 10"}},"required":["action"]}"#;
+pub const REMIND_INPUT_SCHEMA: &str = r#"{"type":"object","properties":{"action":{"type":"string","enum":["add","list","cancel"],"description":"add=设一条提醒；list=看看还有哪些没到点；cancel=撤掉一条"},"content":{"type":"string","description":"到点要说的话（1..=500 字符），如「给妈妈打电话」"},"when":{"type":"string","description":"什么时候提醒：+15m / in 2h / 1d，或带时区偏移的 RFC3339（如 2026-12-14T09:00:00+08:00）。相对时长按本机当前时间算"},"channel":{"type":"string","enum":["local","qq","both"],"description":"投递渠道，缺省跟随入口：终端入口缺省 local（落本机通知收件箱，yq notices / TUI 都能看到），远程入口（QQ / 官方私聊 / Telegram）缺省 qq（到点回推当前聊天，推不出去降级落本地收件箱）"},"repeat":{"type":"string","enum":["none","daily","weekdays"],"description":"重复：none=只响一次（缺省），daily=每天同一钟点，weekdays=每个工作日（跳过周六周日，适合「每天上班提醒我打卡」）。重复提醒到点响完自动推下一次，不用重设"},"id":{"type":"string","description":"cancel 要撤的提醒 id（UUID，从 list 结果里拿）"},"all":{"type":"boolean","description":"list 时是否连已送达、已取消的一起列，缺省只看未到点"},"limit":{"type":"integer","description":"list 条数上限 1..=50，缺省 10"}},"required":["action"]}"#;
 
 /// 未接线时的描述（诚实披露）。
 pub const REMIND_PLACEHOLDER_DESCRIPTION: &str =
@@ -51,19 +51,23 @@ pub const REMIND_PLACEHOLDER_DESCRIPTION: &str =
 /// 没接线时调用会明确报「没有记下来」，不会假装成功。
 ///
 /// 另一个好处是固定区不随接线状态变字节，KV-cache 更稳。
-pub const REMIND_STATIC_DESCRIPTION: &str = "记录定时提醒：用户说「明天九点提醒我…」「半小时后叫我一下」时用它落地，不必让他另开终端敲命令。when 支持 +15m / in 2h / 1d 或带偏移的 RFC3339；到点按渠道投递（缺省 local 落本地通知收件箱）";
+/// 两种入口共用这一句：`serve-telegram` 这类入口工具面是完整的（不 restrict），
+/// 但提醒缺省同样回推当前聊天。文案写成「缺省跟随入口」而不是写死 `local`，
+/// 是为了让同一份固定区在两种入口下都不会误导模型去显式传 `local`。
+pub const REMIND_STATIC_DESCRIPTION: &str = "记录定时提醒：用户说「明天九点提醒我…」「半小时后叫我一下」时用它落地，不必让他另开终端敲命令。when 支持 +15m / in 2h / 1d 或带偏移的 RFC3339；到点按渠道投递，缺省跟随入口：终端入口落本地通知收件箱（yq notices / TUI 都能看到），远程入口回推当前聊天";
 
-/// 远程入口（QQ / 官方私聊）里的固定区描述。
+/// 受限远程入口（QQ 群 / 官方私聊）的固定区描述。
 ///
-/// 与终端入口分开写，是因为「缺省投到哪里」不一样：终端缺省落本机收件箱，
-/// 远程缺省回推该通道。不写接线状态的理由同上（见 `REMIND_STATIC_DESCRIPTION`）。
+/// 与 [`REMIND_STATIC_DESCRIPTION`] 分开写，是因为那边的工具面被 retain 到
+/// 会话内能力（没有 bash / 文件工具），文案也顺带直说「这里缺省 qq」。
+/// 不写接线状态的理由同上。
 pub const REMOTE_REMIND_STATIC_DESCRIPTION: &str = "记录定时提醒：用户说「明天九点提醒我…」「半小时后叫我一下」时用它落地。when 支持 +15m / in 2h / 1d 或带偏移的 RFC3339；到点按渠道投递，这里缺省 qq（回推到当前聊天），推不出去会降级落本地收件箱";
 
 /// 已接线时的描述。
 ///
 /// 与 `fetch` 同理，`description` 是运行时值：接线前后固定区变一次字节，
 /// 属重启边界，会话内稳定。
-const ACTIVE_DESCRIPTION: &str = "记录定时提醒：用户说「明天九点提醒我…」「半小时后叫我一下」时用它落地，不必让他另开终端敲命令。when 支持 +15m / in 2h / 1d 或带偏移的 RFC3339；到点按渠道投递（缺省 local 落本地通知收件箱）";
+const ACTIVE_DESCRIPTION: &str = "记录定时提醒：用户说「明天九点提醒我…」「半小时后叫我一下」时用它落地，不必让他另开终端敲命令。when 支持 +15m / in 2h / 1d 或带偏移的 RFC3339；到点按渠道投递，缺省跟随入口：终端入口落本地通知收件箱（yq notices / TUI 都能看到），远程入口回推当前聊天";
 
 /// 内容长度上限：与 `yq life remind add` 的校验同值。
 pub const MAX_CONTENT_CHARS: usize = 500;

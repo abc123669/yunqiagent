@@ -3668,6 +3668,8 @@ async fn cmd_serve_telegram(
         .unwrap_or("")
         .to_string();
 
+    // 提醒没有会话键时的落点：`--allow-chat` 的第一个。取完再交给门禁。
+    let default_chat = allow_chat.first().copied().unwrap_or_default();
     let gate = telegram::ChatGate::new(allow_chat);
     if gate.is_empty() {
         anyhow::bail!(
@@ -3685,8 +3687,12 @@ async fn cmd_serve_telegram(
 
     let pool = pool().await?;
     let memories = Memories::new(pool.clone());
-    let agent = build_agent(prefix, memories.clone(), Some(pool.clone()))?;
+    let mut agent = build_agent(prefix, memories.clone(), Some(pool.clone()))?;
     announce_workspace_boundary(&agent);
+    // Telegram 是「人不在那台机器前」的入口：`remind` 缺省要回推到这条对话，
+    // 而不是落在服务器的本机收件箱（手机上看不到 `yq notices`）。
+    // 工具面不动 —— 白名单内的对话就是操作员本人，`bash` 与文件工具要留着。
+    agent.use_remote_reminder_channel();
 
     let handler = Arc::new(HttpChat {
         agent,
@@ -3695,12 +3701,15 @@ async fn cmd_serve_telegram(
         sessions: tokio::sync::Mutex::new(ApiSessions::new(API_SESSION_CAP)),
     });
 
-    // 和 serve-api 一样是长进程：设下的提醒不该等到下一条消息才响，
-    // 先落本地收件箱（`yq notices` / `GET /v1/notices` 都看得到）。
+    // 和 serve-api 一样是长进程：设下的提醒不该等到下一条消息才响。
+    // 这里带的是**Telegram 出口**，不是本地收件箱：提醒回到当初设它的那个 chat
+    //（会话键 `tg:<chat_id>`），没有会话键时回 `--allow-chat` 的第一个。
+    // 回推失败由 `flush_due_reminders` 降级落本地收件箱，不会静默丢掉。
     let _reminder_loop = reminder_tick::spawn_resident_loop(
         pool.clone(),
-        life_cli::LifeNotifier::Local {
-            dir: yq_life::reminders::default_notices_dir(),
+        life_cli::LifeNotifier::Telegram {
+            api: api.clone(),
+            default_chat,
         },
     );
 
@@ -3708,7 +3717,7 @@ async fn cmd_serve_telegram(
     println!("  yunqiagent Telegram 入口");
     println!("  机器人: @{}（id {}）", me.username, me.id);
     println!("  允许的对话: {} 个 chat id，其余一律不回应", gate.len());
-    println!("  只接文本消息；到点提醒落本地收件箱（yq notices）");
+    println!("  只接文本消息；到点提醒回推到设它的对话（失败降级本机收件箱）");
     println!("  Ctrl-C 退出并写会话归档");
     println!("═══════════════════════════════════════════");
 
@@ -3844,6 +3853,10 @@ impl api::ChatHandler for HttpChat {
     fn chat<'a>(&'a self, name: &'a str, message: &'a str) -> api::ChatFuture<'a> {
         Box::pin(async move {
             let mut sessions = self.sessions.lock().await;
+            // 提醒要知道「这条会话是谁」：`tg:123` / HTTP 客户端标签原样记下，
+            // 到点回推到这条对话，而不是最近活跃的那条。会话互斥持锁，
+            // 所以这个值在本轮内不会被另一条请求改掉。
+            self.agent.set_reminder_session_key(name);
             // 先换进这条会话的清单：`todo` 工具看到的一直是「当前会话」那一份。
             let slot = sessions.slot_or_load(&self.pool, name).await;
             let saved_todos = self.agent.swap_todos(std::mem::take(&mut slot.todos));
