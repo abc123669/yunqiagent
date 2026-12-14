@@ -108,6 +108,22 @@ pub struct TaskSummary {
     pub updated_at: DateTime<Utc>,
 }
 
+/// 一条任务指令（目前是 `steer`）的回执状态。
+///
+/// 工具层只拿得到 `command_id`：到底送到没有，要看这一行最终停在
+/// `acknowledged` 还是 `failed`（`result.code='steer_delivery_timeout'` 就是
+/// 五分钟没等到 Worker 回执）。这是「入队不等于送达」的可查证据。
+#[derive(Debug, Clone)]
+pub struct TaskCommandSummary {
+    pub command_id: Uuid,
+    pub command_type: String,
+    pub status: String,
+    pub instruction: Option<String>,
+    pub code: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub acknowledged_at: Option<DateTime<Utc>>,
+}
+
 #[derive(Debug, Clone)]
 pub struct TaskEventSummary {
     pub event_id: Uuid,
@@ -752,6 +768,40 @@ impl MasterStore {
             .bind(task_id).execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(result.rows_affected() == 1)
+    }
+
+    /// 任务最近的指令（含 `steer` 的回执状态），新的在前。
+    ///
+    /// 只读、按 `limit` 截断；读失败按 `MasterError::Database` 交给调用方，
+    /// 由工具层如实报告「查不到」，不猜一条结论。
+    pub async fn recent_commands(
+        &self,
+        task_id: TaskId,
+        limit: i64,
+    ) -> Result<Vec<TaskCommandSummary>, MasterError> {
+        let limit = limit.clamp(1, 20);
+        let rows = sqlx::query(
+            "SELECT command_id,command_type,status,payload->>'instruction' AS instruction, \
+                    result->>'code' AS code,created_at,acknowledged_at \
+             FROM distributed_task_commands WHERE task_id=$1 ORDER BY created_at DESC LIMIT $2",
+        )
+        .bind(task_id)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|row| {
+                Ok(TaskCommandSummary {
+                    command_id: row.try_get("command_id")?,
+                    command_type: row.try_get("command_type")?,
+                    status: row.try_get("status")?,
+                    instruction: row.try_get("instruction")?,
+                    code: row.try_get("code")?,
+                    created_at: row.try_get("created_at")?,
+                    acknowledged_at: row.try_get("acknowledged_at")?,
+                })
+            })
+            .collect()
     }
 
     pub async fn request_steer(

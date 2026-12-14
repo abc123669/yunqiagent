@@ -155,3 +155,56 @@ async fn steer_tool_rejects_task_that_is_not_running() {
             .unwrap();
     assert_eq!(count, 0, "被拒绝的指令不能落库");
 }
+
+/// `status` 必须带出指令的回执状态：工具报的 `command_id` 不能是一个查不到结果的黑洞。
+#[tokio::test]
+#[ignore = "requires YQ_TEST_DATABASE_URL pointing at a disposable PostgreSQL database"]
+async fn status_reports_steer_receipts() {
+    let (pool, store) = store().await;
+    let (worker_id, task_id, _attempt_id) = fixture(&pool, true, "running").await;
+    let tool = DistributedTaskTool::new(Some(store.clone()));
+
+    tool.execute(json!({"action":"steer","task_id":task_id.to_string(),"instruction":"先跑回归"}))
+        .await
+        .expect("运行中的任务必须接受指令");
+
+    // 刚入队：pending，没人领走。
+    let reply = tool
+        .execute(json!({"action":"status","task_id":task_id.to_string()}))
+        .await
+        .expect("status 必须可读");
+    let value: serde_json::Value = serde_json::from_str(&reply).expect("status 必须是 JSON");
+    let commands = value["commands"]
+        .as_array()
+        .expect("status 必须带 commands");
+    assert_eq!(commands.len(), 1, "实际: {reply}");
+    assert_eq!(commands[0]["status"], "pending");
+    assert_eq!(commands[0]["instruction"], "先跑回归");
+    assert_eq!(commands[0]["type"], "steer");
+    let command_id: Uuid = commands[0]["command_id"]
+        .as_str()
+        .expect("command_id 必须是字符串")
+        .parse()
+        .unwrap();
+
+    // Worker 回了「没送到」：status 要如实变成 failed + 原因码。
+    store.pending_steers(worker_id).await.unwrap();
+    store
+        .finish_command(worker_id, command_id, false, "unsupported_or_stale")
+        .await
+        .unwrap();
+    let reply = tool
+        .execute(json!({"action":"status","task_id":task_id.to_string()}))
+        .await
+        .expect("status 必须可读");
+    let value: serde_json::Value = serde_json::from_str(&reply).expect("status 必须是 JSON");
+    let commands = value["commands"]
+        .as_array()
+        .expect("status 必须带 commands");
+    assert_eq!(commands[0]["status"], "failed", "实际: {reply}");
+    assert_eq!(commands[0]["code"], "unsupported_or_stale");
+    assert!(
+        commands[0]["acknowledged_at"].is_string(),
+        "被拒绝的指令也要有回执时间，实际: {reply}"
+    );
+}

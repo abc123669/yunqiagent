@@ -11,7 +11,7 @@ use yq_master::MasterStore;
 use super::{Tool, ToolDefinition};
 use crate::error::ToolError;
 
-pub const DISTRIBUTED_TASK_SCHEMA: &str = r#"{"type":"object","properties":{"action":{"type":"string","enum":["workers","providers","tasks","status","create","cancel","steer"],"description":"workers=列出在线执行机器和能力；providers=列出可用模型提供商及已验证执行器；tasks=列出近期任务；status=查询 task_id；create=持久化并派发任务；cancel=请求取消；steer=向运行中的任务追加一条指令（只在该任务的执行器声明支持 steer_running_session 时接受；入队后以 Worker 回执为准，未回执不算送达）"},"task_id":{"type":"string"},"goal":{"type":"string","description":"用户要求执行的原始目标，不要改写丢失验收条件"},"workspace_id":{"type":"string","description":"从 workers 返回的可用 workspace_id 中选择"},"workdir":{"type":"string","description":"workspace 内相对目录，默认仓库根目录；不接受绝对路径"},"depends_on":{"type":"array","items":{"type":"string"},"description":"此任务依赖的先行 task_id；依赖未成功时不会派发"},"executor_id":{"type":"string","description":"codex-cli / claude-code / hermes；留空由调度器根据能力选择"},"provider_id":{"type":"string","description":"仅选 providers 中与执行器协议已验证的 Provider；留空使用执行器本机认证"},"model_id":{"type":"string"},"idempotency_key":{"type":"string","description":"为本次逻辑任务生成 UUID，并在重试时复用，防止重复派发"},"verification":{"type":"object","description":"独立验收要求。required_files 为相对路径；commands 每项包含 program 和 args 数组，不经过 shell。省略时仍执行 git diff --check"},"instruction":{"type":"string","description":"steer 的追加指令；会原样落进 distributed_task_commands，Worker 在运行中的会话里执行"},"limit":{"type":"integer","minimum":1,"maximum":100}},"required":["action"]}"#;
+pub const DISTRIBUTED_TASK_SCHEMA: &str = r#"{"type":"object","properties":{"action":{"type":"string","enum":["workers","providers","tasks","status","create","cancel","steer"],"description":"workers=列出在线执行机器和能力；providers=列出可用模型提供商及已验证执行器；tasks=列出近期任务；status=查询 task_id（含最近指令的回执状态）；create=持久化并派发任务；cancel=请求取消；steer=向运行中的任务追加一条指令（只在该任务的执行器声明支持 steer_running_session 时接受；入队后以 Worker 回执为准，未回执不算送达）"},"task_id":{"type":"string"},"goal":{"type":"string","description":"用户要求执行的原始目标，不要改写丢失验收条件"},"workspace_id":{"type":"string","description":"从 workers 返回的可用 workspace_id 中选择"},"workdir":{"type":"string","description":"workspace 内相对目录，默认仓库根目录；不接受绝对路径"},"depends_on":{"type":"array","items":{"type":"string"},"description":"此任务依赖的先行 task_id；依赖未成功时不会派发"},"executor_id":{"type":"string","description":"codex-cli / claude-code / hermes；留空由调度器根据能力选择"},"provider_id":{"type":"string","description":"仅选 providers 中与执行器协议已验证的 Provider；留空使用执行器本机认证"},"model_id":{"type":"string"},"idempotency_key":{"type":"string","description":"为本次逻辑任务生成 UUID，并在重试时复用，防止重复派发"},"verification":{"type":"object","description":"独立验收要求。required_files 为相对路径；commands 每项包含 program 和 args 数组，不经过 shell。省略时仍执行 git diff --check"},"instruction":{"type":"string","description":"steer 的追加指令；会原样落进 distributed_task_commands，Worker 在运行中的会话里执行"},"limit":{"type":"integer","minimum":1,"maximum":100}},"required":["action"]}"#;
 pub const DISTRIBUTED_TASK_DESCRIPTION: &str = "管理分布式 Worker 上的 Agent 任务。先查询在线 Worker 和已验证 Provider；创建任务只会幂等入队。报告成功前必须查询 Master 终态和独立验证结果。追加指令（steer）只对运行中、且执行器声明支持 steer_running_session 的任务可用；入队不等于送达，回执与超时记在命令表。";
 
 pub struct DistributedTaskTool {
@@ -65,7 +65,32 @@ impl DistributedTaskTool {
                 let task_id = parse_task_id(&args)?;
                 let task = store.get_task(task_id).await.map_err(other)?;
                 match task {
-                    Some(task) => Ok(serde_json::to_string(&task_json(task)).unwrap_or_default()),
+                    Some(task) => {
+                        // 「入队不等于送达」：把最近指令的回执状态一起带出来，
+                        // 否则模型只知道 command_id，永远查不到到底送到没有。
+                        let commands = store.recent_commands(task_id, 5).await.map_err(other)?;
+                        let mut value = task_json(task);
+                        if let Some(object) = value.as_object_mut() {
+                            object.insert(
+                                "commands".into(),
+                                commands
+                                    .into_iter()
+                                    .map(|command| {
+                                        json!({
+                                            "command_id": command.command_id,
+                                            "type": command.command_type,
+                                            "status": command.status,
+                                            "instruction": command.instruction,
+                                            "code": command.code,
+                                            "created_at": command.created_at,
+                                            "acknowledged_at": command.acknowledged_at,
+                                        })
+                                    })
+                                    .collect(),
+                            );
+                        }
+                        Ok(value.to_string())
+                    }
                     None => Ok(format!("未找到任务 {task_id}")),
                 }
             }
