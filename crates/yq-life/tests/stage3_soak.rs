@@ -1,6 +1,8 @@
+use std::io::Write;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
+use yq_life::config::LifeCaps;
 use yq_life::{LifeConfig, LifeLoop};
 
 /// Run through the actual resident Life scheduler without spending any Provider quota.
@@ -52,6 +54,14 @@ async fn stage3_resident_attention_soak() {
             enabled: true,
             interval_minutes: 1440,
             jitter_ratio: 0.0,
+            // At 24 h the ordinary scheduled wake can coincide with the final
+            // observation. Fence it independently of the synthetic fact value.
+            caps: LifeCaps {
+                model_calls: 0,
+                ..Default::default()
+            },
+            whitelist: Vec::new(),
+            delegation_enabled: false,
             ..Default::default()
         },
     );
@@ -73,7 +83,10 @@ async fn stage3_resident_attention_soak() {
             loop {
                 let ready: bool = sqlx::query_scalar(
                     "SELECT EXISTS(SELECT 1 FROM cognitive_events
-                    WHERE goal_id=$1 AND fact_revision=$2 AND status='quiet' AND model_calls=0)",
+                    WHERE goal_id=$1 AND fact_revision=$2 AND source='world_fact'
+                      AND status='quiet' AND result_code='NO_MATCHING_CURRENT_EVIDENCE'
+                      AND lease_until IS NULL AND finished_at IS NOT NULL
+                      AND attempt=1 AND model_calls=0 AND http_attempts=0)",
                 )
                 .bind(goal)
                 .bind(revision)
@@ -89,18 +102,26 @@ async fn stage3_resident_attention_soak() {
         .await
         .expect("resident scheduler did not process a deterministic observation");
         count += 1;
+        assert_eq!(revision, count);
+        assert!(!handle.is_finished(), "resident scheduler exited early");
+        println!(
+            "stage3 sample: elapsed_ms={} revision={revision}",
+            timer.elapsed().as_millis()
+        );
+        std::io::stdout().flush().unwrap();
         tokio::time::sleep(Duration::from_secs(3)).await;
     }
     handle.abort();
-    let _ = handle.await;
-    let calls: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(sum(model_calls),0) FROM cognitive_events WHERE goal_id=$1",
+    assert!(handle.await.unwrap_err().is_cancelled());
+    // Include authorization, scheduled wakes and any previous interrupted
+    // instance in this disposable database; don't just count this goal.
+    let (calls, requests): (i64, i64) = sqlx::query_as(
+        "SELECT COALESCE(sum(model_calls),0),COALESCE(sum(http_attempts),0) FROM cognitive_events",
     )
-    .bind(goal)
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(calls, 0);
+    assert_eq!((calls, requests), (0, 0));
     println!(
         "stage3 soak: elapsed_ms={} observations={} model_calls={}",
         timer.elapsed().as_millis(),
