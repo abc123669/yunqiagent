@@ -4444,6 +4444,7 @@ dependencies = [
  "dotenvy",
  "futures-util",
  "rcgen",
+ "reqwest",
  "rustls-pemfile",
  "serde",
  "serde_json",

@@ -47,6 +47,12 @@ zeroize            = "1"
 # serve-api 的可选 TLS：只多一条「监听非回环时必须带证书」的路，默认行为不变。
 tokio-rustls       = "0.26"
 rustls-pemfile     = "2"
+# serve-telegram：只要一个 Bot API 客户端，不必为一条 HTTPS 调用自己写 TLS 栈。
+reqwest            = { version = "0.12", default-features = false, features = [
+    "json",
+    "rustls-tls",
+    "gzip",
+] }
 
 [dev-dependencies]
 # 测试里现生成一张自签证书，不往仓库里放私钥。

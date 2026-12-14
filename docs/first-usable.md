@@ -187,12 +187,15 @@ postgres://yunqi:<你的口令>@127.0.0.1:5432/yunqiagent
 
 `GET /v1/notices` 把本机收件箱（`~/.yunqiagent/notices/`，心迹的主动分享与到点提醒都落在这里）交给手机端读，同样要带令牌。默认**只看不改账**：刷新多少次都是同一条，不会把消息从 REPL / TUI 那里吃掉；客户端确认「看过了」再加 `?consume=1`，那一刻才推进已读偏移。
 
+`serve-telegram` 是同一套对话本体的另一条传输：长轮询 `getUpdates` 拉消息、按 chat 分会话（标签 `tg:<chat_id>`，重启后仍落回同一行历史）、回复按 4000 个 UTF-16 单元切片发回（尽量断在换行处）。只接文本消息；图片、语音、贴纸会跳过并打一行日志。令牌出现在 Bot API 的 URL 路径里，所以错误信息只描述「哪一步、什么原因」，不带 URL；令牌被拒（401/404）直接退出，限流与 5xx 按 `retry_after` 或指数退避重试。到点提醒仍落本机收件箱（`yq notices` / `GET /v1/notices`），Telegram 侧的回推还没做。
+
 | 命令 | 实际做什么 | 第一天怎么处理 |
 | --- | --- | --- |
 | `yunqiagent serve` | OneBot11 服务，外加心跳 | 先别开。模板里的反向端点是 `0.0.0.0:6700`，会听所有网卡。非回环要配 `YQ_ONEBOT_ACCESS_TOKEN`。主机工具只给 `YQ_TRUSTED_ONEBOT_USER_ID` 指向的那个私聊 |
 | `yunqiagent serve-kenkin` | 连 Kenkin 的反向 WebSocket | 需要你自己的令牌，写在 `[kenkin]`，不要提交 |
 | `yunqiagent serve-official --probe` | 用官方机器人凭据取 token 并查机器人信息，然后退出 | 有自己的 AppID / Secret 才跑。成功只说明网关认这个机器人，不是 Life 分享已经送到 QQ |
 | `yunqiagent serve-api` | 本机回环上的 HTTP 对话接口（`POST /v1/chat`、`GET /healthz`、`GET /v1/notices` 收件箱） | 先 `export YQ_API_TOKEN=$(openssl rand -hex 24)`；非回环地址默认会被拒绝启动，要对外请同时配 `--tls-cert` / `--tls-key` |
+| `yunqiagent serve-telegram` | Telegram 机器人入口：手机上加机器人就能对话，与 `serve-api` 共用同一个 Agent、同一张 `sessions` 表 | 先 `export YQ_TELEGRAM_TOKEN=123456:AA…`，并**至少给一个 `--allow-chat <chat_id>`**；不给白名单直接拒绝启动（机器人背后挂着 `bash` 与文件工具）。重启后会先丢弃停机期间积压的消息，不重放 |
 | `yunqiagent master` | Worker 的 WebSocket 控制面 | 见上一节，只绑你显式给出的地址 |
 
 官方机器人凭据放在 `[qq_official]` 的 `app_id` / `client_secret`，或环境变量 `QQ_OPEN_APPID` / `QQ_OPEN_SECRET`。Life 主动私聊收件人是 `YQ_LIFE_OFFICIAL_C2C_OPENID`。这些都留在本机。
