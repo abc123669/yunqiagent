@@ -43,13 +43,25 @@ pub struct ChatToolCall {
 }
 
 /// 一条 chat 消息（OpenAI 格式）。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// ## 图片（多模态）
+///
+/// 只有 `images` 非空时，`content` 才以 **数组形态** 上线
+/// （`[{"type":"text",…},{"type":"image_url","image_url":{"url":"data:image/jpeg;base64,…"}}]`）；
+/// 空的时候序列化产物与旧版**逐字节相同**（`content` 是一个字符串），
+/// 所以既有请求体的前缀缓存不受影响。序列化是手写的，正是为了守住这条。
+#[derive(Debug, Clone, Deserialize)]
 pub struct ChatMessage {
     /// 角色：system / user / assistant / tool
     pub role: String,
     /// 文本内容
     #[serde(default, deserialize_with = "null_to_empty_string")]
     pub content: String,
+    /// 随文附带的图片，每项是一个完整的 `data:` URL（`data:image/jpeg;base64,…`）。
+    ///
+    /// 只在 `images` 非空时才出现在请求体里；响应里不会有图片，反序列化恒为空。
+    #[serde(default, skip_deserializing)]
+    pub images: Vec<String>,
     /// **思维链内容**（推理模型专用，如 LongCat-2.5-Preview / deepseek-reasoner）
     ///
     /// 推理模型把思考过程放在这个字段，正文仍在 `content`。
@@ -68,11 +80,32 @@ pub struct ChatMessage {
 }
 
 impl ChatMessage {
+    /// 构造带图片的 user 消息。`images` 每项是完整 `data:` URL。
+    ///
+    /// 正文为空也可以（只发图）：此时请求体里的 `content` 只有图片段，
+    /// 不塞一个空的 `text` 段——有的网关会因此报 400。
+    pub fn user_with_images(content: impl Into<String>, images: Vec<String>) -> Self {
+        Self {
+            role: "user".to_string(),
+            content: content.into(),
+            images,
+            reasoning_content: None,
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        }
+    }
+
+    /// 这条消息带几张图。
+    pub fn image_count(&self) -> usize {
+        self.images.len()
+    }
+
     /// 构造 system 消息。
     pub fn system(content: impl Into<String>) -> Self {
         Self {
             role: "system".to_string(),
             content: content.into(),
+            images: Vec::new(),
             reasoning_content: None,
             tool_calls: Vec::new(),
             tool_call_id: None,
@@ -84,6 +117,7 @@ impl ChatMessage {
         Self {
             role: "user".to_string(),
             content: content.into(),
+            images: Vec::new(),
             reasoning_content: None,
             tool_calls: Vec::new(),
             tool_call_id: None,
@@ -95,6 +129,7 @@ impl ChatMessage {
         Self {
             role: "assistant".to_string(),
             content: content.into(),
+            images: Vec::new(),
             reasoning_content: None,
             tool_calls: Vec::new(),
             tool_call_id: None,
@@ -106,6 +141,7 @@ impl ChatMessage {
         Self {
             role: "assistant".to_string(),
             content: content.into(),
+            images: Vec::new(),
             reasoning_content: None,
             tool_calls,
             tool_call_id: None,
@@ -117,10 +153,52 @@ impl ChatMessage {
         Self {
             role: "tool".to_string(),
             content: content.into(),
+            images: Vec::new(),
             reasoning_content: None,
             tool_calls: Vec::new(),
             tool_call_id: Some(tool_call_id.into()),
         }
+    }
+}
+
+/// 手写的序列化：没有图片时 `content` 仍是**字符串**（与旧版逐字节一致），
+/// 有图片时才变成 OpenAI 的多模态数组。
+impl Serialize for ChatMessage {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeMap;
+
+        // 字段顺序与旧版（derive 出来的顺序）保持一致：role → content →
+        // reasoning_content → tool_calls → tool_call_id。
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("role", &self.role)?;
+        if self.images.is_empty() {
+            map.serialize_entry("content", &self.content)?;
+        } else {
+            let mut parts: Vec<serde_json::Value> = Vec::with_capacity(self.images.len() + 1);
+            if !self.content.is_empty() {
+                parts.push(serde_json::json!({"type": "text", "text": self.content}));
+            }
+            for url in &self.images {
+                parts.push(serde_json::json!({
+                    "type": "image_url",
+                    "image_url": { "url": url },
+                }));
+            }
+            map.serialize_entry("content", &parts)?;
+        }
+        if self.reasoning_content.is_some() {
+            map.serialize_entry("reasoning_content", &self.reasoning_content)?;
+        }
+        if !self.tool_calls.is_empty() {
+            map.serialize_entry("tool_calls", &self.tool_calls)?;
+        }
+        if self.tool_call_id.is_some() {
+            map.serialize_entry("tool_call_id", &self.tool_call_id)?;
+        }
+        map.end()
     }
 }
 
@@ -992,4 +1070,85 @@ pub enum ProviderFailureClass {
     SafetyRefusal,
     MalformedResponse,
     Unknown,
+}
+
+#[cfg(test)]
+mod image_tests {
+    use super::*;
+
+    /// 没有图片的消息，序列化产物与旧版逐字节相同（`content` 是字符串）。
+    #[test]
+    fn message_without_images_serializes_exactly_as_before() {
+        let msg = ChatMessage::user("你好");
+        let value = serde_json::to_value(&msg).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({"role": "user", "content": "你好"}),
+            "空 images 不得改变请求体形态"
+        );
+        // 工具调用与配对 ID 的省略规则也不能变。
+        let calls = ChatMessage::assistant_with_calls(
+            "",
+            vec![ChatToolCall {
+                id: "c1".into(),
+                call_type: "function".into(),
+                function: FunctionCallPayload {
+                    name: "bash".into(),
+                    arguments: "{}".into(),
+                },
+            }],
+        );
+        let value = serde_json::to_value(&calls).unwrap();
+        assert_eq!(value["role"], "assistant");
+        assert!(value.get("tool_call_id").is_none());
+        assert!(value.get("reasoning_content").is_none());
+        assert_eq!(value["tool_calls"][0]["id"], "c1");
+    }
+
+    /// 带图时 `content` 变成 OpenAI 的多模态数组：一段文字 + 每张图一段。
+    #[test]
+    fn message_with_images_uses_the_multimodal_array() {
+        let msg = ChatMessage::user_with_images(
+            "看看这张",
+            vec!["data:image/jpeg;base64,AAAA".to_string()],
+        );
+        let value = serde_json::to_value(&msg).unwrap();
+        assert_eq!(value["role"], "user");
+        let parts = value["content"].as_array().expect("应是数组");
+        assert_eq!(parts.len(), 2);
+        assert_eq!(
+            parts[0],
+            serde_json::json!({"type": "text", "text": "看看这张"})
+        );
+        assert_eq!(
+            parts[1],
+            serde_json::json!({
+                "type": "image_url",
+                "image_url": {"url": "data:image/jpeg;base64,AAAA"}
+            })
+        );
+    }
+
+    /// 只发图（正文为空）时不留一个空的 text 段：有的网关会因此 400。
+    #[test]
+    fn image_only_message_has_no_empty_text_part() {
+        let msg = ChatMessage::user_with_images("", vec!["data:image/png;base64,BBBB".to_string()]);
+        let value = serde_json::to_value(&msg).unwrap();
+        let parts = value["content"].as_array().unwrap();
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0]["type"], "image_url");
+    }
+
+    /// 响应里的消息不带图；反序列化不能因为多/少字段就失败。
+    #[test]
+    fn responses_deserialize_without_images() {
+        let msg: ChatMessage =
+            serde_json::from_str(r#"{"role":"assistant","content":"好"}"#).unwrap();
+        assert_eq!(msg.content, "好");
+        assert!(msg.images.is_empty());
+        // 推理模型的 content 为 null 时仍容忍。
+        let msg: ChatMessage =
+            serde_json::from_str(r#"{"role":"assistant","content":null}"#).unwrap();
+        assert_eq!(msg.content, "");
+    }
 }

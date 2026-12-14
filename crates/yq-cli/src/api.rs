@@ -75,6 +75,20 @@ pub const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// 一次对话的处理函数。返回给调用方的那句话会原样写进响应正文。
 pub trait ChatHandler: Send + Sync {
     fn chat<'a>(&'a self, session: &'a str, message: &'a str) -> ChatFuture<'a>;
+
+    /// 带图片的一轮（`images` 每项是完整 `data:` URL）。
+    ///
+    /// 默认实现是**诚实失败**而不是悄悄把图丢掉：一个接不住图的入口，
+    /// 让它说「这条入口还不支持看图」比让用户以为图已经发出去要好。
+    /// 只接文字的入口（如 `serve-api`）根本不会走到这里。
+    fn chat_with_images<'a>(
+        &'a self,
+        _session: &'a str,
+        _message: &'a str,
+        _images: &'a [String],
+    ) -> ChatFuture<'a> {
+        Box::pin(async move { Err(anyhow::anyhow!("这条入口还不支持看图")) })
+    }
 }
 
 /// 处理函数的返回类型别名（避免在本模块里绑死某个具体 future 实现）。

@@ -320,6 +320,7 @@ mod tests {
         Message {
             role,
             content: text.to_string(),
+            images: Vec::new(),
             tool_calls: Vec::new(),
             tool_result: None,
         }

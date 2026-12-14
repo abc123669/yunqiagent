@@ -961,6 +961,38 @@ impl Agent {
             .await
     }
 
+    /// 带图片的一轮对话（`images` 每项是完整 `data:` URL）。
+    ///
+    /// 除了「用户这条消息多带几张图」，其余与 [`Self::respond`] 完全一致：
+    /// 图只跟着**这一条 user 消息**进历史，之后每一轮都在（模型看的是整段
+    /// 对话），工具调用与轮次预算不受影响。
+    pub async fn respond_with_images<F, H>(
+        &self,
+        history: &[Message],
+        memories: &[String],
+        user: &str,
+        images: Vec<String>,
+        on_delta: F,
+        on_progress: H,
+        stop: crate::stop::StopSignal,
+    ) -> Result<AgentReply>
+    where
+        F: FnMut(&str),
+        H: FnMut(&RoundProgress),
+    {
+        self.respond_attached(
+            history,
+            memories,
+            None,
+            user,
+            images,
+            on_delta,
+            on_progress,
+            stop,
+        )
+        .await
+    }
+
     /// 携带额外动态区尾部上下文（舞台调度 / 风格样本 / 顺嘴提起线索）的响应入口，
     /// 固定区前缀 `self.prefix` 保持逐字节不变。
     pub async fn respond_with_context<F, H>(
@@ -969,6 +1001,38 @@ impl Agent {
         memories: &[String],
         extra_context: Option<&str>,
         user: &str,
+        on_delta: F,
+        on_progress: H,
+        stop: crate::stop::StopSignal,
+    ) -> Result<AgentReply>
+    where
+        F: FnMut(&str),
+        H: FnMut(&RoundProgress),
+    {
+        self.respond_attached(
+            history,
+            memories,
+            extra_context,
+            user,
+            Vec::new(),
+            on_delta,
+            on_progress,
+            stop,
+        )
+        .await
+    }
+
+    /// 真正干活的那一层：`respond_with_context` 与 `respond_with_images` 都汇到这里。
+    ///
+    /// `images` 为空时行为与旧版**逐字节相同**（历史里那条 user 消息不带图）。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn respond_attached<F, H>(
+        &self,
+        history: &[Message],
+        memories: &[String],
+        extra_context: Option<&str>,
+        user: &str,
+        images: Vec<String>,
         mut on_delta: F,
         mut on_progress: H,
         stop: crate::stop::StopSignal,
@@ -1049,7 +1113,13 @@ impl Agent {
         //
         // 正确做法（pi-mono / Hermes 同款）：任务作为对话流的**第一条 user 消息**
         // 留在历史里，后续轮次不再重复注入。
-        working_history.push(Message::user(user.to_string()));
+        // 图只挂在**这一条**用户消息上：之后的轮次里它跟着历史一起回传，
+        // 模型不必被反复提醒「前面还有张图」。
+        if images.is_empty() {
+            working_history.push(Message::user(user.to_string()));
+        } else {
+            working_history.push(Message::user_with_images(user.to_string(), images));
+        }
 
         let mut tool_invocations = 0usize;
         // 本轮工具证据串的原始条目（每条形如 `bash(mkdir -p /tmp)✓`）。
@@ -1537,6 +1607,7 @@ impl Agent {
                 working_history.push(Message {
                     role: yq_core::message::Role::Assistant,
                     content: text.clone(),
+                    images: Vec::new(),
                     tool_calls: items
                         .iter()
                         .map(|it| yq_core::message::ToolCall {
@@ -4300,6 +4371,7 @@ mod tests {
         Message {
             role: yq_core::message::Role::Assistant,
             content: format!("plan r{round}"),
+            images: Vec::new(),
             tool_calls: (0..n_calls)
                 .map(|i| yq_core::message::ToolCall {
                     tool_call_id: format!("c{round}_{i}"),
