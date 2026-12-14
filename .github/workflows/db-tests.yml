@@ -84,7 +84,7 @@ jobs:
                     yq_hub_store yq_hub_boot yq_hub_routing yq_hub_wait_cli \
                     yq_life_share_claim yq_life_notify_retry yq_life_reminders \
                     yq_life_reminder_claim yq_life_reminder_stale yq_life_reminder_route \
-                    yq_life_reminder_repeat; do
+                    yq_life_reminder_repeat yq_life_reminder_both; do
             psql -h 127.0.0.1 -U postgres -d postgres -c "CREATE DATABASE $db;"
           done
 
@@ -199,6 +199,13 @@ jobs:
         env:
           YQ_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/yq_life_reminder_repeat
         run: cargo test --locked -p yq-life --lib -- --ignored --exact tests::repeating_reminder_rearms_after_delivery_against_real_db --nocapture --test-threads=1
+
+      # both 渠道：没有外部出口、或外部推送失败降级落盘时，本地收件箱只能有一行；
+      # 外部推送成功时仍要本地留一份，qq 不落本地
+      - name: reminder_both_local_once（both 渠道本地只写一次）
+        env:
+          YQ_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/yq_life_reminder_both
+        run: cargo test --locked -p yq-life --test reminder_both_local_once -- --ignored --nocapture --test-threads=1
 
       # 路由决策读的是 hub_executors / hub_executions / hub_tasks 的真库快照
       - name: decide_executor_reads_real_store_snapshots（路由读真库快照）
