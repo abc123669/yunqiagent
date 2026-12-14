@@ -207,6 +207,8 @@ pub struct ApiServer {
     limits: Limits,
     /// 在飞连接数（`serve` 每接受一个连接先抢一个许可证）。
     in_flight: Arc<Semaphore>,
+    /// 正在回 503 的连接数，上限与 `max_connections` 相同；满了直接关闭新连接。
+    rejecting: Arc<Semaphore>,
     /// 每会话限流；`Limits::rate` 为 `None` 时不建桶。
     limiter: Option<RateLimiter>,
 }
@@ -244,6 +246,7 @@ impl ApiServer {
             inbox: Inbox::default_inbox(),
             limits,
             in_flight: Arc::new(Semaphore::new(limits.max_connections)),
+            rejecting: Arc::new(Semaphore::new(limits.max_connections)),
             limiter: limits.rate.map(RateLimiter::new),
         })
     }
@@ -388,8 +391,18 @@ async fn accept_loop(
         let permit = match server.in_flight.clone().try_acquire_owned() {
             Ok(permit) => permit,
             Err(_) => {
+                // 回 503 的连接不占在飞许可证，但也不能没有上限：开了 TLS 时，
+                // 每条被拒连接都要先等握手（最长 TLS_HANDSHAKE_TIMEOUT），
+                // 不设上限的话，未认证的对端只要占满在飞位再不停开静默连接，
+                // 就能在 max_connections 之外无限堆积任务与文件描述符。
+                // 这里给「正在回 503」的连接同样多的名额，再多的直接关掉。
+                let Ok(reject_permit) = server.rejecting.clone().try_acquire_owned() else {
+                    drop(stream);
+                    continue;
+                };
                 let tls = tls.clone();
                 tokio::spawn(async move {
+                    let _reject_permit = reject_permit;
                     reject_busy(stream, tls, peer).await;
                 });
                 continue;
@@ -1622,6 +1635,43 @@ mod tests {
             built.is_ok(),
             "rustls 无法自动选定 CryptoProvider：检查是否又启用了第二个 provider（如 tokio-rustls 默认的 aws-lc-rs）"
         );
+    }
+
+    /// 并发位满之后，TLS 下被拒连接要先握手才能回 503；这些握手必须有上限，
+    /// 否则静默连接可以在 max_connections 之外无限堆积。超出上限的连接应被立刻关闭。
+    #[tokio::test]
+    async fn tls_busy_rejections_are_bounded_and_excess_connections_are_closed() {
+        let (files, _der) = temp_tls("busy-bound");
+        let acceptor = files.load().unwrap();
+        let limits = Limits {
+            max_connections: 2,
+            ..Limits::default()
+        };
+        let listener = bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = Arc::new(ApiServer::with_limits(TOKEN, Arc::new(Echo), limits).unwrap());
+        tokio::spawn(async move {
+            let _ = serve_tls(listener, server, acceptor).await;
+        });
+
+        // 占满 2 个在飞位 + 2 个回 503 的名额：都保持静默，不发握手。
+        let mut held = Vec::new();
+        for _ in 0..4 {
+            held.push(TcpStream::connect(addr).await.unwrap());
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        // 再来的静默连接不该被接下来等握手，而应被立刻关闭（读到 EOF）。
+        for _ in 0..3 {
+            let mut extra = TcpStream::connect(addr).await.unwrap();
+            let mut buf = [0u8; 16];
+            let read = tokio::time::timeout(Duration::from_secs(3), extra.read(&mut buf)).await;
+            assert!(
+                matches!(read, Ok(Ok(0)) | Ok(Err(_))),
+                "超出拒绝名额的连接应被立刻关闭，实际: {read:?}"
+            );
+        }
+        drop(held);
     }
 
     #[tokio::test]
