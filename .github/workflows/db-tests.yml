@@ -84,7 +84,7 @@ jobs:
                     yq_hub_store yq_hub_boot yq_hub_routing yq_hub_wait_cli \
                     yq_life_share_claim yq_life_notify_retry yq_life_reminders \
                     yq_life_reminder_claim yq_life_reminder_stale yq_life_reminder_route \
-                    yq_life_reminder_repeat yq_life_reminder_both; do
+                    yq_life_reminder_repeat yq_life_reminder_both yq_memory_scoped; do
             psql -h 127.0.0.1 -U postgres -d postgres -c "CREATE DATABASE $db;"
           done
 
@@ -212,3 +212,12 @@ jobs:
         env:
           YQ_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/yq_hub_routing
         run: cargo test --locked -p yq-hub --lib -- --ignored --exact routing::tests::decide_executor_reads_real_store_snapshots --nocapture --test-threads=1
+
+      # 会话记忆的三条真库用例（crates/yq-memory/tests/scoped_memory_db.rs）此前
+      # 一直没接进 CI，等于永远不会被执行：会话隔离与并发去重、提案确认与操作员
+      # 更正保留历史、提案解析的版本校验与幂等。三条用例各自用时间戳拼出唯一的
+      # scope 键，互不干扰，所以共用一个一次性库即可。
+      - name: scoped_memory_db（会话记忆隔离 / 提案确认 / 解析幂等）
+        env:
+          YQ_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/yq_memory_scoped
+        run: cargo test --locked -p yq-memory --test scoped_memory_db -- --ignored --nocapture --test-threads=1
