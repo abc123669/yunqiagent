@@ -135,5 +135,7 @@ schema 是编译期字面量，进固定区；新增只能追加在末尾（固�
 
 27. ~~**上次没收尾的事，下一场提一句**：会话归档只记了「聊了什么」，清单里没做完的条目随会话结束一起消失，隔一天回来像没发生过。~~ 已完成（2026-12-14，`TodoTool` 的清单改由 `Arc<Mutex<Vec<TodoItem>>>` 持有，注册表留同锁句柄；收尾时只读取最多 3 条未收尾条目（`pending` / `in_progress`），超出报「另有 N 条」，前缀写进归档最前面，摘要预算相应降到 240 字符，两者合起来仍落在开场线索的 400 字符内；清单仍不落独立表。见 `crates/yq-cli/src/main.rs` 的 `archive_session_summary`）。
 
+28. ~~**TUI 也要记得上一场**：REPL 退出会写会话归档，TUI 关窗口就什么都不留——常驻入口反而是记忆的盲区。~~ 已完成（2026-12-14，TUI 的 worker 收到 `Exit` 时写同一张 `session_summary`（scope 用 `tui:`，与 REPL 的 `repl:` 并存），开场与 REPL 共用 `welcome_back_hint` 判据、只把线索放进第一轮动态区；固定区字节不变，归档写入失败只 warn、不阻塞退出。见 `crates/yq-cli/src/main.rs` 的 `cmd_tui` 与 `archive_session_summary`）。
+
 判断标准不是「功能有没有」，而是：用户隔一天回来，它记不记得；用户说一句含糊的，
 它会不会问；用户没开口，它该不该说。这三条不达标，就还是助手，不是伙伴。

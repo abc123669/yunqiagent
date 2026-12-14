@@ -2986,7 +2986,16 @@ async fn cmd_tui(debug_cache_prefix: bool) -> Result<()> {
     // 提醒投递要在 worker 拿走 `pool` 之前先留一份句柄：同一个连接池，
     // 只是多一个引用，TUI 轮询靠它把到点提醒投出来。
     let reminder_pool = pool.clone();
-    let worker = tokio::spawn(async move {
+    // 「上次聊到哪儿」：与 REPL 同一条判据、同一张表。TUI 也是每天打开的
+    // 入口，开场不该永远是「初次见面」；线索只进第一轮的动态区，
+    // 固定区字节不变。
+    let mut tui_welcome =
+        last_session_summary(&pool, session_id)
+            .await
+            .and_then(|(archived_at, summary)| {
+                yq_core::prompt::welcome_back_hint(chrono::Utc::now(), archived_at, &summary)
+            });
+    let mut worker = tokio::spawn(async move {
         let mut history = Vec::<Message>::new();
         while let Some(command) = command_rx.recv().await {
             let input = match command {
@@ -3019,10 +3028,13 @@ async fn cmd_tui(debug_cache_prefix: bool) -> Result<()> {
                 }
             };
             let stop = crate::stop::StopSignal::new();
+            // 只给第一轮：说过一次就够，之后靠对话历史自然承接。
+            let welcome_hint = tui_welcome.take();
             let outcome = {
-                let response = agent.respond(
+                let response = agent.respond_with_context(
                     &history,
                     &injected,
+                    welcome_hint.as_deref(),
                     &input,
                     |delta| {
                         let _ = worker_tx.send(yq_tui::TuiEvent::Delta(delta.to_string()));
@@ -3069,6 +3081,18 @@ async fn cmd_tui(debug_cache_prefix: bool) -> Result<()> {
                 }
             }
         }
+        // 退出前补一次会话归档：TUI 是常驻入口，聊完直接关窗口。不写这一笔，
+        // 下一场「上次聊到哪儿」就永远看不到这段对话（REPL 有、TUI 没有）。
+        // 写入失败只 warn，退出不等人。
+        archive_session_summary(
+            &memories_repo,
+            "tui",
+            session_id,
+            &history,
+            &agent.unfinished_todos(),
+            agent.unfinished_todo_count(),
+        )
+        .await;
     });
     // 收件箱轮到 TUI：它想说的话直接进对话，不必让人再跑一次 `yq notices`。
     // 30 秒一次 —— 与 Life 循环的小时级节奏比足够快，又不至于空转。
@@ -3093,7 +3117,15 @@ async fn cmd_tui(debug_cache_prefix: bool) -> Result<()> {
         }
     });
     let ui_result = yq_tui::run_tui(prefix.sha256().to_string(), command_tx, event_rx).await;
-    worker.abort();
+    // UI 退出时 `run_tui` 已经发过 `Exit` 并关掉命令通道；这里等 worker 把
+    // 收尾做完（写会话归档）再退出，别让 `abort()` 抢在归档前面。
+    // 有请求还在跑时最多等 10 秒：到点仍没结束就照旧 abort，归档是尽力而为。
+    if tokio::time::timeout(std::time::Duration::from_secs(10), &mut worker)
+        .await
+        .is_err()
+    {
+        worker.abort();
+    }
     notice_poller.abort();
     ui_result
 }
@@ -3389,8 +3421,13 @@ fn unfinished_todos_prefix(
 /// `unfinished` 是本会话清单里还没收尾的条目（最多 3 条），`unfinished_total`
 /// 是未收尾总数。两者都空时归档正文与旧行为逐字相同；有内容时它排在摘要**最前面**，
 /// 因为开场线索只截前 400 字符。
+///
+/// `channel` 只进归档的 scope：REPL 写 `repl:`、TUI 写 `tui:`，两条入口
+/// 的会话键因此不会互相覆盖，而开场读归档时又是同一张表、同一种 kind ——
+/// 换句话说，TUI 聊过的内容，下一次开 REPL 也能被「上次会话」提到。
 async fn archive_session_summary(
     memories: &Memories,
+    channel: &str,
     session_id: Uuid,
     history: &[Message],
     unfinished: &[String],
@@ -3406,7 +3443,7 @@ async fn archive_session_summary(
         (None, Some(summary)) => summary,
         (Some(prefix), Some(summary)) => format!("{prefix} {summary}"),
     };
-    let scope = format!("repl:{session_id}");
+    let scope = format!("{channel}:{session_id}");
     let scoped = memories.for_conversation(&scope);
     if let Err(e) = scoped
         .remember(yq_memory::MemoryKind::SessionSummary, &archive, 0.6)
@@ -3530,6 +3567,7 @@ async fn cmd_repl(
             Ok(NextInput::Quit) => {
                 archive_session_summary(
                     &memories,
+                    "repl",
                     session_id,
                     &history,
                     &agent.unfinished_todos(),
@@ -3545,6 +3583,7 @@ async fn cmd_repl(
             Ok(NextInput::Eof) => {
                 archive_session_summary(
                     &memories,
+                    "repl",
                     session_id,
                     &history,
                     &agent.unfinished_todos(),
@@ -3575,6 +3614,7 @@ async fn cmd_repl(
             ReplCommand::ResetHistory(text) => {
                 archive_session_summary(
                     &memories,
+                    "repl",
                     session_id,
                     &history,
                     &agent.unfinished_todos(),
