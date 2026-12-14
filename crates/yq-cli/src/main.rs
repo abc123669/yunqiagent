@@ -3471,6 +3471,10 @@ async fn archive_session_summary(
 /// 与 repl / tui 同一条线：同一个 Agent、同一份记忆、同一张 `sessions` 表；
 /// 退出（Ctrl-C）时按 `api:` 前缀写会话归档，于是下一条入口的「上次会话」
 /// 也能提到这里聊过的内容。
+///
+/// 一条进程服务多个客户端标签：请求里的 `session` 是**客户端自己的标签**
+/// （手机一个、脚本一个），同名标签共享一段历史与一份 todo 清单，互不串话；
+/// 省略时是 `default` —— 接着最近一次会话，保持 `repl --continue` 的连续性。
 async fn cmd_serve_api(bind: Option<String>, debug_cache_prefix: bool) -> Result<()> {
     let prefix = build_static_prefix();
     if debug_cache_prefix {
@@ -3503,19 +3507,28 @@ async fn cmd_serve_api(bind: Option<String>, debug_cache_prefix: bool) -> Result
     let agent = build_agent(prefix, memories.clone(), Some(pool.clone()))?;
     announce_workspace_boundary(&agent);
 
-    // 接着最近一次会话聊：与 `repl --continue` 同一条判据，手机端不必自己记会话号。
+    // `default` 接着最近一次会话聊：与 `repl --continue` 同一条判据，
+    // 手机端不必自己记会话号；其余标签按标签名派生固定 ID（见 `api_session_id`）。
     let session_id = latest_session_id(&pool).await.unwrap_or_else(Uuid::new_v4);
     let history = load_session_history(&pool, session_id).await;
     if !history.is_empty() {
         println!("  已接续会话 {session_id} 的最近 {} 条历史", history.len());
     }
+    let mut sessions = ApiSessions::new(API_SESSION_CAP);
+    sessions.insert(
+        "default".to_string(),
+        ApiSession {
+            id: session_id,
+            history,
+            todos: Vec::new(),
+        },
+    );
 
     let handler = Arc::new(HttpChat {
         agent,
         memories: memories.clone(),
         pool: pool.clone(),
-        session_id,
-        history: tokio::sync::Mutex::new(history),
+        sessions: tokio::sync::Mutex::new(sessions),
     });
     let listener = api::bind(addr).await?;
     let server = Arc::new(api::ApiServer::new(token, handler.clone())?);
@@ -3524,8 +3537,9 @@ async fn cmd_serve_api(bind: Option<String>, debug_cache_prefix: bool) -> Result
     println!("═══════════════════════════════════════════");
     println!("  yunqiagent HTTP API");
     println!("  监听: http://{local}（只回环）");
-    println!("  会话 ID: {session_id}");
+    println!("  默认会话 ID: {session_id}");
     println!("  POST /v1/chat  {{\"message\":\"…\"}}  需 Authorization: Bearer $YQ_API_TOKEN");
+    println!("       可选 session（客户端标签，≤64 字符）：同名标签共享历史与清单，默认 default");
     println!("  GET  /healthz  只回运行状态，不需要令牌");
     println!("  Ctrl-C 退出并写会话归档");
     println!("═══════════════════════════════════════════");
@@ -3537,38 +3551,129 @@ async fn cmd_serve_api(bind: Option<String>, debug_cache_prefix: bool) -> Result
         }
     }
 
-    let (history, unfinished, total) = handler.snapshot().await;
-    archive_session_summary(&memories, "api", session_id, &history, &unfinished, total).await;
+    // 每条用过的会话各写一份归档：脚本那条不该被手机那条顶掉。
+    for (id, history, unfinished, total) in handler.archives().await {
+        archive_session_summary(&memories, "api", id, &history, &unfinished, total).await;
+    }
     Ok(())
 }
 
-/// HTTP 接口背后的一次对话：一个 Agent + 一段滚动历史。
+/// 一条进程里最多同时记着多少段会话历史（超了按最久没用淘汰，历史仍在库里）。
+const API_SESSION_CAP: usize = 16;
+
+/// 客户端标签 → 会话 ID：同一标签每次启动都落回同一行历史（UUIDv5）。
 ///
-/// 只用一把锁：同一进程里同时进来两条请求就排队，绝不交叉写历史。
+/// `default` 不从这里派生（它接着最近一次会话），只有显式给了标签才走这条。
+fn api_session_id(name: &str) -> Uuid {
+    Uuid::new_v5(
+        &Uuid::NAMESPACE_URL,
+        format!("yunqiagent-serve-api:{name}").as_bytes(),
+    )
+}
+
+/// 一个客户端标签对应的会话。
+struct ApiSession {
+    id: Uuid,
+    history: Vec<Message>,
+    /// 这条会话自己的 todo 清单：每轮换进注册表、跑完换回来。
+    todos: Vec<yq_core::tools::todo::TodoItem>,
+}
+
+/// 标签 → 会话，按最久没用淘汰（只丢内存副本，行还在库里，下次用到再读）。
+struct ApiSessions {
+    slots: std::collections::HashMap<String, ApiSession>,
+    /// 最近用过的标签，最久没用的在前。
+    recent: VecDeque<String>,
+    cap: usize,
+}
+
+impl ApiSessions {
+    fn new(cap: usize) -> Self {
+        Self {
+            slots: std::collections::HashMap::new(),
+            recent: VecDeque::new(),
+            cap: cap.max(1),
+        }
+    }
+
+    /// 记下「刚用过这个标签」。
+    fn touch(&mut self, name: &str) {
+        self.recent.retain(|n| n != name);
+        self.recent.push_back(name.to_string());
+    }
+
+    /// 放进一段会话；超容量时淘汰最久没用的（刚放进去的不会被自己挤掉）。
+    fn insert(&mut self, name: String, slot: ApiSession) {
+        self.touch(&name);
+        self.slots.insert(name, slot);
+        while self.slots.len() > self.cap {
+            let Some(victim) = self.recent.front().cloned() else {
+                break;
+            };
+            self.recent.pop_front();
+            self.slots.remove(&victim);
+        }
+    }
+
+    /// 取一段会话；没有就按标签派生的 ID 从库里读回历史。
+    ///
+    /// 读库失败只当空历史 —— 与 `load_session_history` 的既有语义一致。
+    async fn slot_or_load<'a>(&'a mut self, pool: &sqlx::PgPool, name: &str) -> &'a mut ApiSession {
+        if !self.slots.contains_key(name) {
+            let id = api_session_id(name);
+            let history = load_session_history(pool, id).await;
+            self.insert(
+                name.to_string(),
+                ApiSession {
+                    id,
+                    history,
+                    todos: Vec::new(),
+                },
+            );
+        } else {
+            self.touch(name);
+        }
+        self.slots.get_mut(name).expect("上面刚确认存在")
+    }
+}
+
+/// HTTP 接口背后的一次对话：一个 Agent + 每个客户端标签一段滚动历史。
+///
+/// 只用一把锁：两条请求同时进来就排队，绝不交叉写历史。换清单（`swap_todos`）
+/// 因此在同一把锁里做，不会出现「A 的清单被 B 的请求看到」。
 struct HttpChat {
     agent: Agent,
     memories: Memories,
     pool: sqlx::PgPool,
-    session_id: Uuid,
-    history: tokio::sync::Mutex<Vec<Message>>,
+    sessions: tokio::sync::Mutex<ApiSessions>,
 }
 
 impl HttpChat {
-    /// 退出时要把「聊了什么 + 还剩什么没做完」交给归档。
-    async fn snapshot(&self) -> (Vec<Message>, Vec<String>, usize) {
-        let history = self.history.lock().await.clone();
-        (
-            history,
-            self.agent.unfinished_todos(),
-            self.agent.unfinished_todo_count(),
-        )
+    /// 退出时要把「聊了什么 + 还剩什么没做完」逐条交给归档。
+    async fn archives(&self) -> Vec<(Uuid, Vec<Message>, Vec<String>, usize)> {
+        let sessions = self.sessions.lock().await;
+        sessions
+            .slots
+            .values()
+            .map(|slot| {
+                (
+                    slot.id,
+                    slot.history.clone(),
+                    yq_core::tools::todo::unfinished_items(&slot.todos),
+                    yq_core::tools::todo::unfinished_count(&slot.todos),
+                )
+            })
+            .collect()
     }
 }
 
 impl api::ChatHandler for HttpChat {
-    fn chat<'a>(&'a self, _session: &'a str, message: &'a str) -> api::ChatFuture<'a> {
+    fn chat<'a>(&'a self, name: &'a str, message: &'a str) -> api::ChatFuture<'a> {
         Box::pin(async move {
-            let mut history = self.history.lock().await;
+            let mut sessions = self.sessions.lock().await;
+            // 先换进这条会话的清单：`todo` 工具看到的一直是「当前会话」那一份。
+            let slot = sessions.slot_or_load(&self.pool, name).await;
+            let saved_todos = self.agent.swap_todos(std::mem::take(&mut slot.todos));
 
             let injected: Vec<String> = match self
                 .memories
@@ -3596,10 +3701,10 @@ impl api::ChatHandler for HttpChat {
                 }
             };
 
-            let reply = self
+            let reply = match self
                 .agent
                 .respond(
-                    &history,
+                    &slot.history,
                     &injected,
                     message,
                     |_| {},
@@ -3613,17 +3718,28 @@ impl api::ChatHandler for HttpChat {
                     },
                     crate::stop::StopSignal::new(),
                 )
-                .await?;
+                .await
+            {
+                Ok(reply) => reply,
+                Err(e) => {
+                    // 失败也要把清单换回去，否则这条会话的清单会丢。
+                    slot.todos = self.agent.swap_todos(saved_todos);
+                    return Err(e);
+                }
+            };
 
             if let Some(base) = reply.compacted_history.clone() {
-                history.clear();
-                history.extend(base);
+                slot.history.clear();
+                slot.history.extend(base);
             }
-            history.push(Message::user(message.to_string()));
-            history.push(Message::assistant(desktop::history_with_tool_trace(
-                reply.text.clone(),
-                Some(&serde_json::json!({ "tool_trace": reply.tool_trace })),
-            )));
+            slot.history.push(Message::user(message.to_string()));
+            slot.history
+                .push(Message::assistant(desktop::history_with_tool_trace(
+                    reply.text.clone(),
+                    Some(&serde_json::json!({ "tool_trace": reply.tool_trace })),
+                )));
+            // 跑完把清单收回这条会话（下一次换进别的标签时互不影响）。
+            slot.todos = self.agent.swap_todos(saved_todos);
 
             // 与桌面桥同一张表：`repl --continue` 与「上次会话」都能读到这一段。
             // 落库失败只告警 —— 答复已经生成，不该因为审计写不进去就变成 500。
@@ -3632,6 +3748,7 @@ impl api::ChatHandler for HttpChat {
                 ("user", message.to_string(), None),
                 ("assistant", reply.text.clone(), Some(evidence)),
             ];
+            let session_id = slot.id;
             let write = async {
                 let mut tx = self.pool.begin().await?;
                 for (role, text, evidence) in rows {
@@ -3639,7 +3756,7 @@ impl api::ChatHandler for HttpChat {
                         "INSERT INTO sessions (session_id, role, content, tool_calls) \
                          VALUES ($1,$2,$3,$4)",
                     )
-                    .bind(self.session_id)
+                    .bind(session_id)
                     .bind(role)
                     .bind(text)
                     .bind(evidence)
@@ -7180,5 +7297,74 @@ mod hub_integration_tests {
         // 收尾：取消并给 --wait 一点时间收口（这一条可能已经自己终态）。
         let _ = hub.manager.cancel_task(free_id).await;
         let _ = tokio::time::timeout(std::time::Duration::from_secs(20), &mut second).await;
+    }
+}
+
+#[cfg(test)]
+mod api_session_tests {
+    use super::*;
+
+    fn slot(name: &str) -> ApiSession {
+        ApiSession {
+            id: api_session_id(name),
+            history: Vec::new(),
+            todos: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn api_session_ids_are_stable_per_label_and_distinct_between_labels() {
+        // 同一标签每次启动都要落回同一行历史，否则「手机」这个标签一重启
+        // 就换一段记忆，等于没有多会话。
+        assert_eq!(api_session_id("phone"), api_session_id("phone"));
+        assert_ne!(api_session_id("phone"), api_session_id("script"));
+        assert_ne!(api_session_id("phone"), api_session_id("default"));
+        assert_ne!(api_session_id("phone"), api_session_id("Phone"));
+    }
+
+    #[test]
+    fn api_sessions_evict_the_least_recently_used_label() {
+        let mut hub = ApiSessions::new(2);
+        hub.insert("a".to_string(), slot("a"));
+        hub.insert("b".to_string(), slot("b"));
+        // 再用一次 a：最久没用的变成 b。
+        hub.touch("a");
+        hub.insert("c".to_string(), slot("c"));
+
+        assert!(hub.slots.contains_key("a"), "刚用过的不该被淘汰");
+        assert!(hub.slots.contains_key("c"), "刚放进去的不能被自己挤掉");
+        assert!(!hub.slots.contains_key("b"), "最久没用的标签应被淘汰");
+        assert_eq!(hub.cap, 2);
+    }
+
+    #[test]
+    fn api_sessions_keep_histories_apart() {
+        let mut hub = ApiSessions::new(4);
+        hub.insert("phone".to_string(), slot("phone"));
+        hub.insert("script".to_string(), slot("script"));
+
+        hub.slots
+            .get_mut("phone")
+            .expect("phone")
+            .history
+            .push(yq_core::message::Message::user(
+                "手机上说的一句".to_string(),
+            ));
+
+        assert_eq!(hub.slots["phone"].history.len(), 1);
+        assert!(
+            hub.slots["script"].history.is_empty(),
+            "两个标签的历史不能串"
+        );
+    }
+
+    #[test]
+    fn api_sessions_cap_is_at_least_one() {
+        let mut hub = ApiSessions::new(0);
+        hub.insert("a".to_string(), slot("a"));
+        assert_eq!(hub.slots.len(), 1, "容量 0 也要能放进当前会话");
+        hub.insert("b".to_string(), slot("b"));
+        assert_eq!(hub.slots.len(), 1);
+        assert!(hub.slots.contains_key("b"));
     }
 }

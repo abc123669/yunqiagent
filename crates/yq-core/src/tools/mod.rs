@@ -391,6 +391,36 @@ impl ToolRegistry {
         }
     }
 
+    /// 取一份清单副本（多会话入口在切走会话前保存用）。
+    ///
+    /// 没有 `todo` 工具时返回空 `Vec`，与 [`Self::unfinished_todos`] 同一套
+    /// 空操作语义。
+    pub fn todo_items_snapshot(&self) -> Vec<todo::TodoItem> {
+        match &self.todo_items {
+            Some(items) => match items.lock() {
+                Ok(guard) => guard.clone(),
+                Err(_) => Vec::new(),
+            },
+            None => Vec::new(),
+        }
+    }
+
+    /// 用给定清单整体替换当前清单，返回替换前的旧清单。
+    ///
+    /// 只给**多会话入口**（`serve-api` 一条进程服务多个客户端标签）用：
+    /// 每轮开始把该会话的清单换进来，跑完再换回去。单会话入口（repl / tui /
+    /// 桌面 / QQ）永远只有一份清单，不需要调它。清单仍是「本会话内」的，
+    /// 不落独立表。
+    pub fn swap_todos(&self, items: Vec<todo::TodoItem>) -> Vec<todo::TodoItem> {
+        match &self.todo_items {
+            Some(shared) => match shared.lock() {
+                Ok(mut guard) => std::mem::replace(&mut *guard, items),
+                Err(_) => Vec::new(),
+            },
+            None => Vec::new(),
+        }
+    }
+
     pub fn retain(&mut self, allowed: &[&str]) {
         self.tools
             .retain(|tool| allowed.contains(&tool.definition().name));
