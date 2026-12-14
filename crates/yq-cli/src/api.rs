@@ -15,10 +15,12 @@
 //!   upgrade、多路复用——出现就 400，而不是猜。
 //! · 请求头上限 [`MAX_HEAD_BYTES`]，正文上限 [`MAX_BODY_BYTES`]，超出直接拒绝，
 //!   不边读边等（否则一个慢连接就能把内存耗光）。
-//! · 只监听回环地址（见 [`ensure_loopback`]）——这个接口没有 TLS、没有限流，
-//!   对外暴露等于把 Agent 的 `bash` 工具挂到公网上。
+//! · 只监听回环地址（见 [`ensure_loopback`]）——这个接口没有 TLS，对外暴露
+//!   等于把 Agent 的 `bash` 工具挂到公网上。
 //! · 必须带 `Authorization: Bearer <令牌>`，令牌长度至少 [`MIN_TOKEN_CHARS`]，
 //!   比较是定长时间的（见 [`token_matches`]），不给逐字节试探留时间差。
+//! · 读头 / 读正文各有超时（[`Limits`]）：连上不说话回 408 就关；同时在飞
+//!   的连接数有上限，满了回 503 —— 慢连接与突发并发不许把任务和 fd 耗光。
 //!
 //! ## 边界
 //!
@@ -33,11 +35,13 @@ use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
 
 /// 请求头（含请求行）的字节上限。
 pub const MAX_HEAD_BYTES: usize = 8 * 1024;
@@ -57,14 +61,51 @@ pub trait ChatHandler: Send + Sync {
 pub type ChatFuture<'a> = Pin<Box<dyn Future<Output = Result<String>> + Send + 'a>>;
 
 /// 接口本体：一份令牌 + 一个处理函数。
+/// 连接与请求的限额。
+///
+/// 默认值按「脚本 / 手机正常用不会碰到」给：这个接口没有 TLS、只监听回环，
+/// 但一个连上就不说话的慢连接、或者一大批并发，仍然能把任务与文件描述符
+/// 耗光 —— 所以读头、读正文各有超时，并发也有上限。
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    /// 同时处理的连接数上限。满了直接 503，不排队 —— 排队只是把内存也排满。
+    pub max_connections: usize,
+    /// 读完请求头的时限。
+    pub head_read: Duration,
+    /// 读完请求正文的时限。
+    pub body_read: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_connections: 16,
+            head_read: Duration::from_secs(10),
+            body_read: Duration::from_secs(15),
+        }
+    }
+}
+
 pub struct ApiServer {
     token: String,
     handler: Arc<dyn ChatHandler>,
+    limits: Limits,
+    /// 在飞连接数（`serve` 每接受一个连接先抢一个许可证）。
+    in_flight: Arc<Semaphore>,
 }
 
 impl ApiServer {
     /// 建接口。令牌不合格时当场报错，而不是等到第一条请求才发现形同虚设。
     pub fn new(token: impl Into<String>, handler: Arc<dyn ChatHandler>) -> Result<Self> {
+        Self::with_limits(token, handler, Limits::default())
+    }
+
+    /// 用给定限额构造（单测等不起默认的十秒，走这条）。
+    pub fn with_limits(
+        token: impl Into<String>,
+        handler: Arc<dyn ChatHandler>,
+        limits: Limits,
+    ) -> Result<Self> {
         let token = token.into();
         let token = token.trim();
         if token.chars().count() < MIN_TOKEN_CHARS {
@@ -76,9 +117,15 @@ impl ApiServer {
         if token.chars().any(char::is_whitespace) {
             bail!("serve-api 的令牌里不能有空白字符（YQ_API_TOKEN）");
         }
+        let limits = Limits {
+            max_connections: limits.max_connections.max(1),
+            ..limits
+        };
         Ok(Self {
             token: token.to_string(),
             handler,
+            limits,
+            in_flight: Arc::new(Semaphore::new(limits.max_connections)),
         })
     }
 }
@@ -109,17 +156,38 @@ pub async fn bind(addr: SocketAddr) -> Result<TcpListener> {
 }
 
 /// 接受连接直到进程被停掉。每个连接单独一个任务，出错只记日志。
+///
+/// 并发有上限：抢不到许可证时回一句 503 就关，不排队 —— 慢连接与突发并发
+/// 只会把任务与文件描述符耗光，排队挡不住这件事。
 pub async fn serve(listener: TcpListener, server: Arc<ApiServer>) -> Result<()> {
     loop {
-        let (stream, peer) = match listener.accept().await {
+        let (mut stream, peer) = match listener.accept().await {
             Ok(pair) => pair,
             Err(e) => {
                 tracing::debug!("serve-api 接受连接失败（继续监听）: {e}");
                 continue;
             }
         };
+        let permit = match server.in_flight.clone().try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => {
+                tokio::spawn(async move {
+                    let _ = write_response(
+                        &mut stream,
+                        503,
+                        vec![("Retry-After", "1".to_string())],
+                        &error_body(503),
+                    )
+                    .await;
+                    let _ = stream.shutdown().await;
+                });
+                continue;
+            }
+        };
         let server = server.clone();
         tokio::spawn(async move {
+            // 许可证跟着任务走：连接结束（含超时、出错）才还回去。
+            let _permit = permit;
             if let Err(e) = handle_connection(stream, server).await {
                 tracing::debug!("serve-api 处理 {peer} 的连接失败: {e}");
             }
@@ -138,19 +206,19 @@ pub struct Head {
 
 /// 处理一个连接：读头、读体、路由、回包。
 async fn handle_connection(mut stream: TcpStream, server: Arc<ApiServer>) -> Result<()> {
-    let (head_text, leftover) = match read_head(&mut stream).await {
-        Ok(v) => v,
-        Err(status) => {
-            write_response(
-                &mut stream,
-                status,
-                Vec::new(),
-                b"{\"error\":\"bad request\"}\n",
-            )
-            .await?;
-            return Ok(());
-        }
-    };
+    let (head_text, leftover) =
+        match tokio::time::timeout(server.limits.head_read, read_head(&mut stream)).await {
+            Ok(Ok(v)) => v,
+            Ok(Err(status)) => {
+                write_response(&mut stream, status, Vec::new(), &error_body(status)).await?;
+                return Ok(());
+            }
+            Err(_) => {
+                // 连上就不说话：回一句 408 就关，不占着任务。
+                write_response(&mut stream, 408, Vec::new(), &error_body(408)).await?;
+                return Ok(());
+            }
+        };
 
     let head = match parse_head(&head_text) {
         Ok(head) => head,
@@ -199,10 +267,22 @@ async fn handle_connection(mut stream: TcpStream, server: Arc<ApiServer>) -> Res
                 return Ok(());
             }
 
-            let body = match read_body(&mut stream, head.content_length, leftover).await {
-                Ok(body) => body,
-                Err(status) => {
-                    write_response(&mut stream, status, Vec::new(), &error_body(status)).await?;
+            let body = match tokio::time::timeout(
+                server.limits.body_read,
+                read_body(&mut stream, head.content_length, leftover),
+            )
+            .await
+            {
+                Ok(result) => match result {
+                    Ok(body) => body,
+                    Err(status) => {
+                        write_response(&mut stream, status, Vec::new(), &error_body(status))
+                            .await?;
+                        return Ok(());
+                    }
+                },
+                Err(_) => {
+                    write_response(&mut stream, 408, Vec::new(), &error_body(408)).await?;
                     return Ok(());
                 }
             };
@@ -291,7 +371,9 @@ fn error_body(status: u16) -> Vec<u8> {
         401 => "unauthorized",
         404 => "not found",
         405 => "method not allowed",
+        408 => "request timeout",
         413 => "payload too large",
+        503 => "busy",
         _ => "error",
     };
     format!("{{\"error\":\"{text}\"}}\n").into_bytes()
@@ -436,7 +518,9 @@ async fn write_response(
         401 => "Unauthorized",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        408 => "Request Timeout",
         413 => "Payload Too Large",
+        503 => "Service Unavailable",
         _ => "Internal Server Error",
     };
     let mut head = format!(
@@ -480,13 +564,40 @@ mod tests {
     const TOKEN: &str = "0123456789abcdef0123456789abcdef";
 
     async fn spawn(handler: Arc<dyn ChatHandler>) -> SocketAddr {
+        spawn_with(handler, Limits::default()).await
+    }
+
+    async fn spawn_with(handler: Arc<dyn ChatHandler>, limits: Limits) -> SocketAddr {
         let listener = bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let server = Arc::new(ApiServer::new(TOKEN, handler).unwrap());
+        let server = Arc::new(ApiServer::with_limits(TOKEN, handler, limits).unwrap());
         tokio::spawn(async move {
             let _ = serve(listener, server).await;
         });
         addr
+    }
+
+    /// 单测等不起默认的十秒超时：换成毫秒级。
+    fn fast_limits() -> Limits {
+        Limits {
+            head_read: Duration::from_millis(80),
+            body_read: Duration::from_millis(80),
+            ..Limits::default()
+        }
+    }
+
+    /// 卡在 handler 里、直到被放行才回包：用来占满并发位。
+    struct Gate {
+        notify: Arc<tokio::sync::Notify>,
+    }
+
+    impl ChatHandler for Gate {
+        fn chat<'a>(&'a self, _session: &'a str, _message: &'a str) -> ChatFuture<'a> {
+            Box::pin(async move {
+                self.notify.notified().await;
+                Ok("放行了".to_string())
+            })
+        }
     }
 
     async fn raw(addr: SocketAddr, request: &str) -> String {
@@ -647,5 +758,75 @@ mod tests {
         assert!(token_matches(TOKEN, TOKEN));
         assert!(!token_matches(TOKEN, &TOKEN[..TOKEN.len() - 1]));
         assert!(!token_matches(TOKEN, &format!("{TOKEN}x")));
+    }
+
+    #[tokio::test]
+    async fn client_that_never_sends_a_head_gets_408() {
+        let addr = spawn_with(Arc::new(Echo), fast_limits()).await;
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        // 连上就不说话：超时后回 408 并关连接，任务不被一个慢连接占死。
+        let mut out = Vec::new();
+        stream.read_to_end(&mut out).await.unwrap();
+        let resp = String::from_utf8_lossy(&out).to_string();
+        assert!(
+            resp.starts_with("HTTP/1.1 408 Request Timeout\r\n"),
+            "{resp}"
+        );
+        assert!(resp.contains("\"error\":\"request timeout\""), "{resp}");
+    }
+
+    #[tokio::test]
+    async fn client_that_stops_mid_body_gets_408() {
+        let addr = spawn_with(Arc::new(Echo), fast_limits()).await;
+        // 头里写了 10 字节正文，实际一个字节都不发。
+        let request = format!(
+            "POST /v1/chat HTTP/1.1\r\nAuthorization: Bearer {TOKEN}\r\nContent-Length: 10\r\n\r\n"
+        );
+        let resp = raw(addr, &request).await;
+        assert!(
+            resp.starts_with("HTTP/1.1 408 Request Timeout\r\n"),
+            "{resp}"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_overflow_gets_503_instead_of_queueing() {
+        let gate = Arc::new(Gate {
+            notify: Arc::new(tokio::sync::Notify::new()),
+        });
+        let addr = spawn_with(
+            gate.clone(),
+            Limits {
+                max_connections: 1,
+                ..fast_limits()
+            },
+        )
+        .await;
+
+        // 第一条真的进了 handler（占住唯一的并发位）。
+        let first = tokio::spawn(async move {
+            raw(addr, &chat_request(Some(TOKEN), r#"{"message":"第一条"}"#)).await
+        });
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        // 第二条抢不到许可证：回 503，不排队、不占着连接。
+        let second = raw(addr, &chat_request(Some(TOKEN), r#"{"message":"第二条"}"#)).await;
+        assert!(
+            second.starts_with("HTTP/1.1 503 Service Unavailable\r\n"),
+            "{second}"
+        );
+        assert!(second.contains("Retry-After: 1"), "{second}");
+
+        // 放行第一条：它照常拿到 200，说明 503 没有把并发位弄丢。
+        gate.notify.notify_one();
+        let first = first.await.unwrap();
+        assert!(first.starts_with("HTTP/1.1 200 OK\r\n"), "{first}");
+
+        // 位子还回来了：下一条请求照常服务。
+        // `notify_one` 会存下一个许可证，所以先放行再发请求也不会卡住。
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        gate.notify.notify_one();
+        let third = raw(addr, &chat_request(Some(TOKEN), r#"{"message":"第三条"}"#)).await;
+        assert!(third.starts_with("HTTP/1.1 200 OK\r\n"), "{third}");
     }
 }
