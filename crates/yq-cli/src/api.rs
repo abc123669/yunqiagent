@@ -24,6 +24,10 @@
 //!
 //! 每次连接只处理一个请求，回完就关（`Connection: close`）。这够脚本与手机端
 //! 用，也不留下连接状态需要维护。
+//!
+//! 请求体里的 `session` 只是**客户端标签**：同名标签在 `HttpChat` 里各有一段
+//! 历史与一份 todo 清单（见 `main.rs` 的 `ApiSessions`），这里只做长度与控制
+//! 字符校验，不分配任何服务端状态。
 
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};

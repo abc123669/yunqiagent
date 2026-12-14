@@ -93,7 +93,7 @@ schema 是编译期字面量，进固定区；新增只能追加在末尾（固�
 | 缺口 | 代码位置 | 影响 |
 |---|---|---|
 | 只有 QQ 与终端两条真正的对话入口 | `Command` 枚举 | 微信 / 飞书 / Telegram / 邮件都要另写适配 |
-| ~~没有 HTTP API~~（2026-12-14 已补：`yq serve-api` 一条 `POST /v1/chat` 进一句、回一句 JSON，`GET /healthz` 回状态；只监听回环、必须带 `YQ_API_TOKEN`（≥16 字符、定长比较）、请求头/正文各设上限、chunked 与 upgrade 直接 400；与 repl / tui 共用同一个 Agent、同一张 `sessions` 表，Ctrl-C 退出时按 `api:` 前缀写会话归档，见 `crates/yq-cli/src/api.rs` 与 `crates/yq-cli/src/main.rs` 的 `cmd_serve_api`） | `docs/first-usable.md`「不在范围内」 | ~~第三方或手机端无法接入~~（剩：一条会话只服务一个客户端历史；没有 TLS / 限流，远程仍要 SSH 隧道） |
+| ~~没有 HTTP API~~（2026-12-14 已补：`yq serve-api` 一条 `POST /v1/chat` 进一句、回一句 JSON，`GET /healthz` 回状态；只监听回环、必须带 `YQ_API_TOKEN`（≥16 字符、定长比较）、请求头/正文各设上限、chunked 与 upgrade 直接 400；与 repl / tui 共用同一个 Agent、同一张 `sessions` 表，Ctrl-C 退出时按 `api:` 前缀写会话归档，见 `crates/yq-cli/src/api.rs` 与 `crates/yq-cli/src/main.rs` 的 `cmd_serve_api`） | `docs/first-usable.md`「不在范围内」 | ~~第三方或手机端无法接入~~（2026-12-14 已补多客户端隔离：请求体里的 `session` 是客户端标签，同名标签共享一段历史与一份 todo 清单、互不串话；标签名派生固定会话 ID（UUIDv5），重启后仍落回同一行历史；内存里最多记 16 段、按最久没用淘汰，退出时逐条写归档。见 `crates/yq-cli/src/main.rs` 的 `ApiSessions`。剩：没有 TLS / 限流，远程仍要 SSH 隧道） |
 | ~~没有系统级通知~~（2026-12-13 部分补齐：`crates/yq-cli/src/desktop_notify.rs` 接系统通知中心，`yq notices --desktop` / `--watch` 可用；不经过 shell、2 秒超时即收场、没有可用后端时如实说不支持） | `crates/yq-cli/src/notify.rs` | ~~后台任务结束仍不会自动弹窗~~（2026-12-13 已补：Life 循环的**主动分享**在没有远程通道（未配 OneBot 目标群 / 未配官方私聊 openid）时改投本地收件箱，`yq notices`、`--watch` 与 TUI 轮询都能看到，不再因为少配一个通道就彻底消失；见 `crates/yq-cli/src/life_cli.rs` 的 `LifeNotifier::Local` 与 `yq_life::reminders::append_notice_line`）。`serve` / `serve-official` 另有常驻投递循环（每 60 秒投一次已到点提醒，带远程出口），见推进顺序第 23 条；桌面通知仍需要用户开着 `yq notices --watch` 才会弹（自动弹窗要常驻进程，未做） |
 
 ## 推进顺序（后续每轮取一项，一个 PR）
@@ -138,6 +138,8 @@ schema 是编译期字面量，进固定区；新增只能追加在末尾（固�
 28. ~~**TUI 也要记得上一场**：REPL 退出会写会话归档，TUI 关窗口就什么都不留——常驻入口反而是记忆的盲区。~~ 已完成（2026-12-14，TUI 的 worker 收到 `Exit` 时写同一张 `session_summary`（scope 用 `tui:`，与 REPL 的 `repl:` 并存），开场与 REPL 共用 `welcome_back_hint` 判据、只把线索放进第一轮动态区；固定区字节不变，归档写入失败只 warn、不阻塞退出。见 `crates/yq-cli/src/main.rs` 的 `cmd_tui` 与 `archive_session_summary`）。
 
 29. ~~**手机端 / 脚本接入**：日常入口只有终端与 QQ，别的程序没法「说一句、拿一句」。~~ 已完成（2026-12-14，`yq serve-api`：`POST /v1/chat` 进一句、回一句 JSON，`GET /healthz` 回状态；只监听回环（非回环当场拒绝）、令牌来自 `YQ_API_TOKEN` 且至少 16 字符、比较定长、请求头 8 KiB / 正文 64 KiB 上限、chunked 与 upgrade 直接 400；与 repl / tui 共用同一个 Agent、同一张 `sessions` 表，Ctrl-C 退出时按 `api:` 写会话归档，让「上次会话」也覆盖这条入口。见 `crates/yq-cli/src/api.rs`）。
+
+30. ~~**一条接口服务多个客户端**：手机和脚本同时接进来时，所有请求挤在同一段历史里——脚本跑的一次任务会混进手机上的闲聊，响应里的 `session` 字段还只是个没人用的回声。~~ 已完成（2026-12-14，`session` 变成真正的客户端标签：同名标签共享一段历史与一份 todo 清单，标签名派生固定会话 ID（UUIDv5），重启后仍落回同一行历史；内存里最多记 16 段、按最久没用淘汰（行还在库里，下次用到再读）；每轮把该会话的清单换进注册表、跑完换回，`todo` 工具看到的始终是当前会话那一份；退出时逐条写归档，脚本那条不会被手机那条顶掉。`default` 仍接着最近一次会话。见 `crates/yq-cli/src/main.rs` 的 `ApiSessions` 与 `crates/yq-core/src/tools/mod.rs` 的 `swap_todos`）。
 
 判断标准不是「功能有没有」，而是：用户隔一天回来，它记不记得；用户说一句含糊的，
 它会不会问；用户没开口，它该不该说。这三条不达标，就还是助手，不是伙伴。

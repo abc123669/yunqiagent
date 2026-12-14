@@ -613,6 +613,17 @@ impl Agent {
         self.tools.unfinished_todo_count()
     }
 
+    /// 多会话入口（`serve-api`）：把当前会话的清单换进注册表，返回旧的。
+    ///
+    /// 同一个 Agent 服务多个客户端标签时，每轮开始换进「这条会话」的清单、
+    /// 跑完换回去，`todo` 工具看到的始终是当前会话那一份。
+    pub fn swap_todos(
+        &self,
+        items: Vec<yq_core::tools::todo::TodoItem>,
+    ) -> Vec<yq_core::tools::todo::TodoItem> {
+        self.tools.swap_todos(items)
+    }
+
     /// 为本轮任务启用持久化检查点。
     ///
     /// 启用后，每次工具调用完成都会 fsync 一条检查点；进程崩溃后可从最后一条
