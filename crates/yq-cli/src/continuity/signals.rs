@@ -382,7 +382,18 @@ fn trim_replaced(sentence: &str) -> &str {
                 .iter()
                 .any(|s| next.ends_with(s))
         {
-            return sentence[..i].trim();
+            let head = sentence[..i].trim();
+            // In “关于海图，之前的决定作废” the supposed suffix is
+            // the entire decision. Preserve this explicit withdrawal, but
+            // not an obsolete tail after a self-contained replacement.
+            if !head.contains(['，', ','])
+                && structured(head).is_none()
+                && direct(head).is_none()
+                && structured(sentence).is_some_and(|c| c.kind == Kind::Withdrawn)
+            {
+                return sentence;
+            }
+            return head;
         }
     }
     sentence

@@ -85,7 +85,7 @@ def exercise(r, previous):
     print("PASS isolated loopback-only PG, no default projections, five individually granted scopes, no base columns or writes")
 
     i = c("start", "远湾手帐", "仅交接可见的目标")["id"]
-    c("add", i, "先挑机位", "--due", "2099-01-01T00:00:00Z")
+    step = c("add", i, "先挑机位", "--due", "2099-01-01T00:00:00Z")["id"]
     c("handoff", i)
     c("pulse")
     r.command("companion", "note", data="关于新手记，我还要核对私人船票。\n")
@@ -129,6 +129,19 @@ def exercise(r, previous):
     r.chat("关于远湾手帐，我决定改用长焦。")
     assert all("先挑机位" not in read(s) for s in SCOPES)
     assert "先复核" in read("pickup")
+    c("revise", step, "--title", "核对长焦机位")
+    assert "核对长焦机位" in read("pickup")
+    r.chat("关于远湾手帐，之前的决定作废。", "repl")
+    r.inspect("desktop", "/回忆 远湾手帐", ["已撤回", "之前的决定作废"], ["改用长焦"])
+    assert c("pickup")["choice_state"] == "withdrawn"
+    assert "决定已撤回" in read("pickup")
+    assert all("核对长焦机位" not in read(s) for s in SCOPES)
+    c("pulse")
+    assert "决定已撤回" in read("inbox")
+    r.chat("关于远湾手帐，改成广角，之前的决定作废。")
+    r.inspect("repl", "/回忆 远湾手帐", ["改成广角"], ["改用长焦", "之前的决定作废"])
+    assert c("pickup")["choice_state"] == "decided" and "先复核" in read("pickup")
+    print("PASS standalone withdrawal across REPL, desktop, CLI and scoped Nexus; replacement suffix stays historical")
     r.sql(f"UPDATE companion_paths SET rest_until=now()+interval '1 day' WHERE id={i}")
     assert all("远湾手帐" not in read(s) for s in SCOPES)
     r.sql(f"UPDATE companion_paths SET rest_until=NULL WHERE id={i}")

@@ -58,6 +58,38 @@ fn distinct_unicode_spans_and_revoked_suffixes_do_not_mix() {
 }
 
 #[test]
+fn standalone_withdrawal_is_not_a_replacement_suffix() {
+    for input in [
+        "关于雾山摄影，之前的决定作废。",
+        "雾山摄影, 之前的决定作废！",
+    ] {
+        check(input, Kind::Withdrawn, "雾山摄影", "");
+        assert!(signals::extract(input)[0].1.ends_with("之前的决定作废"));
+    }
+    check(
+        "关于雾山摄影的封面，之前的决定作废。",
+        Kind::Withdrawn,
+        "雾山摄影",
+        "封面",
+    );
+    for input in [
+        "关于雾山摄影，改成月白，之前的决定作废。",
+        "雾山摄影改成月白，之前的决定作废。",
+    ] {
+        check(input, Kind::Decided, "雾山摄影", "");
+        assert!(signals::extract(input)[0].1.ends_with("改成月白"));
+    }
+    for input in [
+        "关于雾山摄影，之前的决定作废吗？",
+        "朋友说：“关于雾山摄影，之前的决定作废。”",
+        "如果关于雾山摄影，之前的决定作废。",
+        "关于雾山摄影，之前的决定不要了。",
+    ] {
+        assert!(signals::extract(input).is_empty(), "{input}");
+    }
+}
+
+#[test]
 fn questions_quoted_speech_secrets_and_commands_do_not_commit() {
     for text in [
         "朋友说：“关于青岚，我决定用蓝色。”",
