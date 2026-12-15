@@ -385,10 +385,9 @@ impl KenkinConfig {
 }
 
 impl AppConfig {
-    /// yunqiagent 配置目录：`~/.yunqiagent`。
+    /// yunqiagent 配置目录：`~/.yunqiagent`（统一按 `HOME` → `USERPROFILE` 回退，均缺失时退回 `./.yunqiagent`）。
     pub fn home_dir() -> PathBuf {
-        let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-        PathBuf::from(home).join(".yunqiagent")
+        yq_distributed::resolve_yunqi_config_dir_or_cwd()
     }
 
     /// 配置文件路径：`~/.yunqiagent/config.toml`。

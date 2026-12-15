@@ -243,6 +243,8 @@ QQ 投递风控约束：
 
 ## 十一、插件系统（双轨）
 
+> **3.0.0 实现状态（GAP-09 策略声明）**：当前 `crates/yq-plugin` 作为**实验性独立库组件**保留在工作区中（已实现清单解析、能力校验、注册表、外部进程 stdio JSON-RPC 与可选 WASM 轨），**尚未接入 `yunqiagent` 主运行时**（`plugins/` 目录在 3.0.0 中不会被主程序自动加载，完整运行时热插拔与 CLI 入口延后至 **3.1**）。另：仓库根 `rust-toolchain.toml` 锁定 `rustc 1.90.0`，而可选 `yq-plugin --features wasm` 因 `wasmtime 51` 要求 `rustc >= 1.97`，默认关闭并仅在 CI 独立步骤使用 `1.97.0` 验证。
+
 WASM 轨（推荐，安全）：
 
 · 任何能编译为 WASM 的语言：Rust / Go / Zig / AssemblyScript / C

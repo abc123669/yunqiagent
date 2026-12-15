@@ -25,6 +25,8 @@
 - `systemd/install-official.sh` 在 3.0.0 已清理旧主机硬编码并改为默认 fail-closed（未传 `--i-understand-override` 拒绝执行，支持 `--dry-run` 与全路径参数化），同时 `systemd/` 已补齐 `yunqiagent-gateway.service` 与 `yunqiagent-worker.service` 模板。但**已有现网服务的升级切换仍禁止未经人工 diff 审查直接覆写系统 unit**，发布约束见 [release-rollback.md](release-rollback.md) 与 [deploy-runbook.md](deploy-runbook.md)。
 - `verify_phase1.sh` 不是这条入口。它假定特定磁盘、代理和本机容器用户。
 - `scripts/release-cutover.sh` 是隔离环境的检查和打印脚本，不是安装器。见下文「和发布脚本的关系」。
+- **插件系统（`yq-plugin`，GAP-09）**：在 3.0.0 中定位为**实验性独立库组件**，**未接入 `yunqiagent` 主运行时**（不会自动扫描或加载 `plugins/`），运行时热插拔接入计划于 3.1。可选 `--features wasm` 因 `wasmtime 51` 要求 `rustc >= 1.97`，默认关闭且与工作区 `rust-toolchain.toml`（`1.90.0`）隔离。
+- **Windows 实验性支持（GAP-10）**：3.0.0 已统一 CLI 与 Worker 的 `HOME` → `USERPROFILE` 配置目录回退顺序，但 Windows 发行包与 `scripts/quickstart.ps1` 仅经过 CI 编译与静态检查，尚未在真实 Windows 宿主机完成端到端冒烟；且 Windows 进程树 Job Object 回收目前仅覆盖 `yunqiagent-worker`，主程序 `bash` 工具、备份命令与 `yq-hub` 在 Windows 上仍只回收直接子进程。
 
 ## 二进制包
 
@@ -78,7 +80,7 @@ export YW=target/debug/yunqiagent-worker
 
 ## 最小配置
 
-配置路径是 `$HOME/.yunqiagent/config.toml`。命令只认 `HOME`。Windows 上如果没有 `HOME`，CLI 会把配置写到当前目录的 `.yunqiagent`。Worker 还会看 `USERPROFILE`，两边可能不一致。Windows 上先设好 `HOME`。
+配置路径统一按 **`HOME` → `USERPROFILE`** 顺序解析为 `<home>/.yunqiagent/config.toml`（两者均未设置或为空白时，CLI 退回当前目录 `./.yunqiagent/config.toml`，Worker 明确报错）。CLI（`yunqiagent`）、Worker（`yunqiagent-worker`）、`persona`、`checkpoint`、备份与提醒目录现已共享同一套解析口径，Windows 上不设 `HOME` 也会自动落到 `%USERPROFILE%\.yunqiagent\`；若需显式覆写目录，仍可设置 `HOME`。
 
 不连数据库也可以生成模板。已存在的文件不会被覆盖。
 

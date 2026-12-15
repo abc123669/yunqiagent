@@ -35,6 +35,7 @@ YunqiAgent 3.0.0 marks the evolution from a single-machine assistant (`0.1.0`) i
 
 ### Changed
 
+- **Unified Cross-Platform Config Home Resolution (`HOME` → `USERPROFILE`)**: centralized home/config directory resolution in `yq-distributed::paths` and wired `yq-cli`, `yq-worker`, `yq-core`, `yq-life`, and `yq-heartbeat` onto the same non-empty `HOME` → `USERPROFILE` fallback order, eliminating Windows CLI vs Worker config divergence.
 - **Workspace Version**: bumped `[workspace.package].version` and all 19 workspace crates (`Cargo.lock`) from `0.1.0` to `3.0.0`.
 - **Release Pipeline (`.github/workflows/release-packs.yml`, `scripts/package-first-usable.sh`, `packaging/`)**:
   - Added `v3.*` tag trigger and `workflow_dispatch` version input.
@@ -51,7 +52,8 @@ YunqiAgent 3.0.0 marks the evolution from a single-machine assistant (`0.1.0`) i
 ### Known Boundaries
 
 - **DIST-04 hardware soak**: cross-machine disconnect drill and 2h/6h/24h real power-loss soak have not yet been executed on dual physical hosts; all executor adapters currently remain `replay_capability = unproven`.
-- **Experimental / Roadmap crates**: `yq-plugin` is present as a standalone library crate (not yet wired into `yq-cli` runtime); `yq-mcp` client remains on the post-3.0 roadmap.
+- **Experimental / Roadmap crates (`GAP-09`)**: `yq-plugin` is retained in 3.0.0 as an experimental standalone library crate (not wired into `yunqiagent` runtime; hot-plug integration is deferred to 3.1; optional `--features wasm` uses `wasmtime 51` requiring `rustc >= 1.97`, isolated from the workspace `1.90.0` pin in `rust-toolchain.toml`); `yq-mcp` client remains on the 3.1 roadmap.
+- **Windows experimental support (`GAP-10`)**: CLI and Worker now share unified `HOME` → `USERPROFILE` config fallback, but Windows release packs and `scripts/quickstart.ps1` have only undergone CI builds and static checks (no real Windows host smoke test yet), and Windows Job Object process-tree cleanup currently covers only `yunqiagent-worker` (not `yq-core` bash/backup or `yq-hub`).
 
 ---
 

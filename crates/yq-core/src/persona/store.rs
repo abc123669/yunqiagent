@@ -73,16 +73,7 @@ impl PersonaStore {
     }
 
     pub fn default_path() -> PathBuf {
-        let home = std::env::var("HOME")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .or_else(|| {
-                std::env::var("USERPROFILE")
-                    .ok()
-                    .filter(|v| !v.trim().is_empty())
-            })
-            .unwrap_or_else(|| ".".to_string());
-        PathBuf::from(home).join(".yunqiagent").join("persona.toml")
+        yq_distributed::resolve_yunqi_config_dir_or_cwd().join("persona.toml")
     }
 
     pub fn from_default_path() -> Self {

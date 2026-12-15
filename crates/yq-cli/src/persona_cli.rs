@@ -226,7 +226,7 @@ fn save_doc(path: &Path, doc: &toml_edit::DocumentMut) -> Result<()> {
 
 /// persona 文件路径（与 `main::dirs_persona_path` 同一口径）。
 fn persona_path() -> PathBuf {
-    PathBuf::from(crate::dirs_persona_path())
+    crate::dirs_persona_path()
 }
 
 /// 当前文件里的 persona；文件缺失或解析失败时按 `main::load_persona` 的同一口径回退。

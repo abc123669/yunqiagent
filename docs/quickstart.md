@@ -134,11 +134,13 @@ bash scripts/quickstart.sh
 - **远程聊天分级授权（`[remote_auth]`）**：配置 `[remote_auth].admin_users` 后，本人在远程私聊可直接调用只读工具，写操作通过 `/request-write <tool> <desc>` + `/confirm <code>` 二次确认放行（群聊永不自动提权）。
 - **长上下文自适应压缩（`[compaction]`）**：默认开启（迁移 `029` 跨重启无损恢复），可按需在 `[compaction]` 或 `YQ_AUTO_COMPACT*` 调整上下文窗口与水位比例。
 
-Windows 上命令只认 `HOME`。没有 `HOME` 时会把配置写到当前目录的 `.yunqiagent`，所以先设：
+Windows 上 3.0.0 已统一按 **`HOME` → `USERPROFILE`** 回退顺序解析配置目录（CLI 与 Worker 一致）：不设 `HOME` 时自动使用 `%USERPROFILE%\.yunqiagent\`；如需显式指定其它用户目录，可按需设置：
 
 ```powershell
-$env:HOME = $env:USERPROFILE
+$env:HOME = "C:\path\to\custom-home"
 ```
+
+> **Windows 实验性支持提示**：Windows 发行包与 `scripts/quickstart.ps1` 目前仅经 CI 编译与静态检查，尚未在真实 Windows 宿主机完成端到端冒烟，且 Windows 进程树回收（Job Object）目前仅覆盖 `yunqiagent-worker`。
 
 ## 看到什么算跑通了
 

@@ -229,14 +229,7 @@ impl CompactionConfig {
         if let Some(dir) = &self.spill_dir {
             return Some(dir.clone());
         }
-        std::env::var("HOME")
-            .ok()
-            .filter(|h| !h.trim().is_empty())
-            .map(|h| {
-                PathBuf::from(h)
-                    .join(".yunqiagent")
-                    .join("compaction_spills")
-            })
+        yq_distributed::resolve_yunqi_config_dir().map(|dir| dir.join("compaction_spills"))
     }
 }
 

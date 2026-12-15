@@ -77,13 +77,9 @@ pub fn expand_tilde(path: &str) -> std::path::PathBuf {
 
     let trimmed = path.trim();
     if trimmed == "~" || trimmed.starts_with("~/") {
-        let home = std::env::var_os("HOME").filter(|value| !value.is_empty());
-        #[cfg(windows)]
-        let home =
-            home.or_else(|| std::env::var_os("USERPROFILE").filter(|value| !value.is_empty()));
-        if let Some(home) = home {
+        if let Some(home) = yq_distributed::resolve_user_home() {
             let rest = trimmed.trim_start_matches('~').trim_start_matches('/');
-            let mut p = PathBuf::from(home);
+            let mut p = home;
             if !rest.is_empty() {
                 for part in rest.split('/').filter(|s| !s.is_empty()) {
                     p.push(part);

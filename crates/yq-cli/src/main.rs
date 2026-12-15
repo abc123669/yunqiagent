@@ -658,19 +658,7 @@ fn cmd_checkpoint(
                 .filter(|v| !v.trim().is_empty())
                 .map(std::path::PathBuf::from)
         })
-        .unwrap_or_else(|| {
-            std::env::var("HOME")
-                .or_else(|_| std::env::var("USERPROFILE"))
-                .map(|h| {
-                    std::path::PathBuf::from(h)
-                        .join(".yunqiagent")
-                        .join(crate::checkpoint::DEFAULT_CHECKPOINT_DIR)
-                })
-                .unwrap_or_else(|_| {
-                    std::path::PathBuf::from(".yunqiagent")
-                        .join(crate::checkpoint::DEFAULT_CHECKPOINT_DIR)
-                })
-        });
+        .unwrap_or_else(|| AppConfig::home_dir().join(crate::checkpoint::DEFAULT_CHECKPOINT_DIR));
 
     if !dir.exists() {
         println!("检查点目录不存在: {}", dir.display());
@@ -808,16 +796,14 @@ fn load_persona() -> Persona {
     PersonaStore::new(dirs_persona_path()).load()
 }
 
-/// persona 文件路径：`~/.yunqiagent/persona.toml`。
-fn dirs_persona_path() -> String {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    format!("{}/.yunqiagent/persona.toml", home)
+/// persona 文件路径：`~/.yunqiagent/persona.toml`（统一按 `HOME` → `USERPROFILE` 解析）。
+fn dirs_persona_path() -> std::path::PathBuf {
+    AppConfig::home_dir().join("persona.toml")
 }
 
-/// `~/.yunqiagent` 目录路径。
-fn yq_home() -> String {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    format!("{}/.yunqiagent", home)
+/// `~/.yunqiagent` 目录路径（统一按 `HOME` → `USERPROFILE` 解析）。
+fn yq_home() -> std::path::PathBuf {
+    AppConfig::home_dir()
 }
 
 /// 若开启 --debug-cache-prefix，打印前缀诊断信息。
@@ -868,11 +854,8 @@ async fn cmd_provision_worker(display_name: &str) -> Result<()> {
     let mut token = yq_master::MasterStore::new(pool)
         .provision_worker(worker_id, display_name.trim())
         .await?;
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .context("无法解析当前用户 home 目录")?;
-    let directory = std::path::PathBuf::from(home)
-        .join(".yunqiagent")
+    let directory = yq_distributed::resolve_yunqi_config_dir()
+        .context("无法解析当前用户 home 目录（HOME 与 USERPROFILE 均未设置）")?
         .join("worker-tokens");
     std::fs::create_dir_all(&directory)?;
     #[cfg(unix)]
@@ -3700,7 +3683,7 @@ async fn cmd_serve(
     let store = Arc::new(tokio::sync::Mutex::new(store));
 
     // 会话映射（群/私聊 → agent 会话 UUID）
-    let mut session_map = SessionMap::open(format!("{}/sessions.json", yq_home()));
+    let mut session_map = SessionMap::open(yq_home().join("sessions.json"));
 
     let mode = match mode_str.as_str() {
         "forward" => Mode::Forward,
@@ -3801,7 +3784,7 @@ async fn cmd_serve(
                 }
                 // 归档（target=both 时也走这里）
                 let now = chrono::Local::now();
-                let hb_dir = std::path::PathBuf::from(format!("{}/heartbeat", yq_home()));
+                let hb_dir = yq_home().join("heartbeat");
                 if let Some(msg) = &tick.message {
                     let _ = yq_heartbeat::archive_to_local(&hb_dir, &now, msg).await;
                 }
@@ -4360,10 +4343,9 @@ async fn cmd_serve_official(probe: bool) -> Result<()> {
     //
     // 每条消息在独立 task 中处理，因此会话状态必须共享加锁。
     // histories / stop_flags / agents 已并入 `store`（带 LRU 上限，R20）。
-    let sessions = Arc::new(tokio::sync::Mutex::new(yq_qq::SessionMap::open(format!(
-        "{}/official_sessions.json",
-        yq_home()
-    ))));
+    let sessions = Arc::new(tokio::sync::Mutex::new(yq_qq::SessionMap::open(
+        yq_home().join("official_sessions.json"),
+    )));
 
     // 详细模式开关（/verbose 控制）：开启后连思维链一起汇报
     let official_verbose = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -4383,7 +4365,7 @@ async fn cmd_serve_official(probe: bool) -> Result<()> {
     crate::sysmon::spawn_memory_monitor(crate::sysmon::MemoryMonitorConfig::default());
 
     let guard = crate::sysmon::RestartGuard::new(
-        format!("{}/restart_history.txt", yq_home()),
+        yq_home().join("restart_history.txt"),
         crate::sysmon::RestartGuardConfig::default(),
     );
     let verdict = guard.record_boot();

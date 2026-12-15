@@ -12,6 +12,7 @@ use uuid::Uuid;
 pub mod confine;
 pub mod diagnostic;
 pub mod executor;
+pub mod paths;
 pub mod spool;
 
 pub use confine::{
@@ -21,6 +22,10 @@ pub use confine::{
 pub use diagnostic::{
     CORRELATION_ID_ENV, CORRELATION_ID_HEADER, ClassifyError, CorrelationId, ErrorCategory,
     ErrorReceipt, ErrorSeverity, OperationDiagnostic, Recovery, classify_error_text,
+};
+pub use paths::{
+    APP_CONFIG_DIR_NAME, resolve_user_home, resolve_user_home_from_env, resolve_yunqi_config_dir,
+    resolve_yunqi_config_dir_from_env, resolve_yunqi_config_dir_or_cwd,
 };
 
 /// Master and Worker must both speak this version. Registration fails closed

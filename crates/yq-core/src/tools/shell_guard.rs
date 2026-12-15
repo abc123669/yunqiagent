@@ -4736,10 +4736,9 @@ fn is_allowed_device(raw: &str) -> bool {
 
 fn resolve(root: &Path, raw: &str) -> Result<PathBuf, ShellPathEscape> {
     let expanded: PathBuf = if raw == "~" || raw.starts_with("~/") {
-        let home = std::env::var_os("HOME").filter(|value| !value.is_empty());
+        let home = yq_distributed::resolve_user_home();
         match home {
-            Some(home) => {
-                let mut path = PathBuf::from(home);
+            Some(mut path) => {
                 if raw.len() > 1 {
                     path.push(&raw[2..]);
                 }
@@ -4748,7 +4747,7 @@ fn resolve(root: &Path, raw: &str) -> Result<PathBuf, ShellPathEscape> {
             None => {
                 return Err(ShellPathEscape {
                     token: raw.to_string(),
-                    reason: "`~` 无法展开（HOME 未设置）".into(),
+                    reason: "`~` 无法展开（HOME/USERPROFILE 未设置）".into(),
                 });
             }
         }

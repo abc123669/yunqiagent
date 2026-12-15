@@ -287,10 +287,7 @@ async fn hermes_installed_version() -> String {
         candidates.push(root.join("hermes-agent"));
         candidates.push(root);
     }
-    if let Some(home) = env::var_os("HOME")
-        .or_else(|| env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-    {
+    if let Some(home) = yq_distributed::resolve_user_home() {
         candidates.push(home.join(".hermes").join("hermes-agent"));
     }
     for checkout in candidates {
@@ -363,10 +360,7 @@ async fn run_auth_probe(path: &Path, args: &[&str]) -> bool {
 }
 
 fn hermes_local_credentials_present() -> bool {
-    let Some(home) = env::var_os("HOME")
-        .or_else(|| env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-    else {
+    let Some(home) = yq_distributed::resolve_user_home() else {
         return false;
     };
     let root = home.join(".hermes");
@@ -392,10 +386,7 @@ fn hermes_local_credentials_present() -> bool {
 }
 
 fn agy_local_credentials_present() -> bool {
-    let Some(home) = env::var_os("HOME")
-        .or_else(|| env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-    else {
+    let Some(home) = yq_distributed::resolve_user_home() else {
         return false;
     };
     // 只核验 OAuth 凭据文件存在且非空，绝不读取其内容，避免凭据进入探测进程内存。

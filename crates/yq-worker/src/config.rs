@@ -1,6 +1,6 @@
 use std::{
     collections::HashSet,
-    env, fs,
+    fs,
     path::{Path, PathBuf},
 };
 
@@ -311,10 +311,7 @@ fn validate_master_endpoint(url: &str, local_only: bool) -> Result<()> {
 }
 
 pub fn home_dir() -> Result<PathBuf> {
-    env::var_os("HOME")
-        .or_else(|| env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .context("cannot resolve current user's home directory")
+    yq_distributed::resolve_user_home().context("cannot resolve current user's home directory")
 }
 
 #[cfg(unix)]

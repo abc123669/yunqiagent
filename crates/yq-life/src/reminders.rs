@@ -92,13 +92,9 @@ pub fn format_reminder_notice(reminder: &Reminder) -> String {
     )
 }
 
-/// 默认本地通知目录：`~/.yunqiagent/notices`（无法定位家目录时退回当前目录 `.yunqiagent/notices`）。
+/// 默认本地通知目录：`~/.yunqiagent/notices`（按 `HOME` → `USERPROFILE` 回退，均缺失时退回 `./.yunqiagent/notices`）。
 pub fn default_notices_dir() -> PathBuf {
-    if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
-        PathBuf::from(home).join(".yunqiagent").join("notices")
-    } else {
-        PathBuf::from(".yunqiagent").join("notices")
-    }
+    yq_distributed::resolve_yunqi_config_dir_or_cwd().join("notices")
 }
 
 /// 将提醒追加落盘到本地通知文件（CLI / 桌面用户离线可查）。

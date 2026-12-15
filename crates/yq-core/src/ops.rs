@@ -286,9 +286,8 @@ pub struct BackupConfig {
 
 impl Default for BackupConfig {
     fn default() -> Self {
-        let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
         Self {
-            backup_dir: PathBuf::from(home).join(".yunqiagent/backups"),
+            backup_dir: yq_distributed::resolve_yunqi_config_dir_or_cwd().join("backups"),
             retention_days: 7,
             window: Duration::from_secs(6 * 60 * 60),
         }

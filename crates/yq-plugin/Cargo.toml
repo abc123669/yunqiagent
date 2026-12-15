@@ -2,14 +2,19 @@
 #  yq-plugin —— 插件宿主（双轨：WASM + 外部进程）
 # ═══════════════════════════════════════════════════════════════
 #
-#  设计说明（树莓派工程判断）：
-#    · 外部进程轨（stdio JSON-RPC）**默认开启** —— 零重依赖、任意语言可写
-#    · WASM 轨（wasmtime + WASI）**由 `wasm` feature 控制，默认关闭** ——
-#      wasmtime 在 aarch64 上编译耗时长、产物体积大，会拖累主构建与内存预算。
-#      需要时：`cargo build -p yq-plugin --features wasm`
+#  3.0.0 发布策略（GAP-09）：
+#    · 本 crate 在 3.0.0 定位为「实验性独立库组件」，**未接入 `yunqiagent` 主运行时**
+#      （`yq-cli` / `yq-core` 不依赖本 crate，运行时热插拔接入规划在 3.1）。
+#    · 外部进程轨（stdio JSON-RPC）**默认开启** —— 零重依赖、任意语言可写，
+#      可随工作区锁定工具链 `rustc 1.90.0` 编译并运行全部默认测试。
+#    · WASM 轨（wasmtime 51 + WASI）**由 `wasm` feature 控制，默认关闭** ——
+#      wasmtime 51 要求 `rustc >= 1.97`（与根 `rust-toolchain.toml` 的 `1.90.0`
+#      工具链分裂，CI 仅在独立步骤临时用 `1.97.0` 覆盖测试），且在 aarch64 上
+#      编译重、产物体积大。需要时：
+#        `RUSTUP_TOOLCHAIN=1.97.0 cargo test --locked -p yq-plugin --features wasm`
 [package]
 name        = "yq-plugin"
-description = "yunqiagent 插件宿主：清单解析、能力校验、热插拔、双轨运行"
+description = "[实验性独立库 / 3.0.0 未接入运行时] yunqiagent 插件宿主：清单解析、能力校验、热插拔、双轨运行"
 version.workspace      = true
 edition.workspace      = true
 rust-version.workspace = true

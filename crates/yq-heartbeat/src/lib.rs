@@ -49,10 +49,24 @@ pub struct HeartbeatConfig {
     pub checklist_path: PathBuf,
 }
 
+fn resolve_yunqi_base_from_env(
+    home: Option<std::ffi::OsString>,
+    userprofile: Option<std::ffi::OsString>,
+) -> PathBuf {
+    let non_empty = |v: Option<std::ffi::OsString>| {
+        v.filter(|s| !s.is_empty() && s.to_str().is_none_or(|t| !t.trim().is_empty()))
+    };
+    let root = non_empty(home)
+        .or_else(|| non_empty(userprofile))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    root.join(".yunqiagent")
+}
+
 impl Default for HeartbeatConfig {
     fn default() -> Self {
-        let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-        let base = PathBuf::from(home).join(".yunqiagent");
+        let base =
+            resolve_yunqi_base_from_env(std::env::var_os("HOME"), std::env::var_os("USERPROFILE"));
         Self {
             every: Some(Duration::from_secs(30 * 60)),
             active_hours: ("08:00".to_string(), "23:00".to_string()),
@@ -307,4 +321,36 @@ pub fn split_message(text: &str, max_chars: usize) -> Vec<String> {
         .chunks(max_chars)
         .map(|c| c.iter().collect::<String>())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+
+    #[test]
+    fn heartbeat_base_dir_follows_home_then_userprofile_fallback() {
+        assert_eq!(
+            resolve_yunqi_base_from_env(
+                Some(OsString::from("/home/u")),
+                Some(OsString::from(r"C:\Users\U"))
+            ),
+            PathBuf::from("/home/u").join(".yunqiagent")
+        );
+        assert_eq!(
+            resolve_yunqi_base_from_env(None, Some(OsString::from(r"C:\Users\U"))),
+            PathBuf::from(r"C:\Users\U").join(".yunqiagent")
+        );
+        assert_eq!(
+            resolve_yunqi_base_from_env(
+                Some(OsString::from("  ")),
+                Some(OsString::from(r"C:\Users\U"))
+            ),
+            PathBuf::from(r"C:\Users\U").join(".yunqiagent")
+        );
+        assert_eq!(
+            resolve_yunqi_base_from_env(None, None),
+            PathBuf::from(".").join(".yunqiagent")
+        );
+    }
 }

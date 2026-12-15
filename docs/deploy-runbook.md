@@ -234,7 +234,7 @@ yunqiagent hub submit --executor codex-cli --workspace ~/hub-workspace --wait \
 - `DIST-04`：跨**物理机**的分布式任务、真实断电 soak —— 需要两台机器和真的拔电
 - `SEC-04`：线上入口的剩余面 —— 需要对外暴露的网络环境
 - `LIFE-01`：真实 QQ 消息的**送达回执**（网关连上是「能发」，送达回执是另一件事）
-- Windows 包：`quickstart.ps1` 与打包产物只在静态层面检查过
+- Windows 包（3.0.0 实验性支持）：CLI/Worker 已统一 `HOME` → `USERPROFILE` 配置回退，但 `quickstart.ps1` 与打包产物只在 CI 编译与静态层面检查过，尚未在真实 Windows 宿主机跑端到端冒烟；Windows 进程树 Job Object 回收目前仅覆盖 `yunqiagent-worker`
 - 长时间运行（几天）的内存/连接泄漏
 
 这些会一直挂在 `docs/upgrade-ledger.md` 和 `docs/first-usable.md` 的待办里，不会标成已完成。

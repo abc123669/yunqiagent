@@ -47,7 +47,11 @@ powershell -ExecutionPolicy Bypass -File scripts\quickstart.ps1   # Windows
 
 它会起一个只监听 `127.0.0.1` 的 pgvector 容器、问你模型地址 / 模型名 / 令牌、跑迁移，然后进 REPL。细节和没有 Docker 时的走法见 `docs/quickstart.md`。
 
-配置在家目录的 `.yunqiagent/config.toml`。Windows 上请先设置 `HOME`，指向你要放配置的用户目录。没有 `HOME` 时，主程序会把配置写到当前目录的 `.yunqiagent`，Worker 还会看 `USERPROFILE`，两边可能不是同一个地方。
+配置目录统一按 **`HOME` → `USERPROFILE`** 回退顺序解析（`<home>/.yunqiagent/config.toml` / `worker.toml`）：Windows 上不设 `HOME` 时，主程序（`yunqiagent`）与 Worker（`yunqiagent-worker`）均会自动落到 `%USERPROFILE%\.yunqiagent\`，不再出现配置分叉；如需显式覆盖配置根目录，可自行设置 `HOME`。
+
+> **3.0.0 诚实边界（GAP-09 / GAP-10）**：
+> - **Windows 为实验性支持**：Windows 发行包与 `scripts/quickstart.ps1` 目前仅经过 CI 编译与静态检查，尚未在真实 Windows 宿主机完成端到端冒烟；进程树回收（Job Object）在 Windows 侧目前仅覆盖 `yunqiagent-worker`，主程序 `bash` 工具、备份与 Hub 适配器仍只回收直接子进程。
+> - **`yq-plugin` 为实验性独立库（未接入运行时）**：3.0.0 主二进制不自动加载 `plugins/`，插件运行时热插拔规划在 3.1；可选 `--features wasm` 需 `rustc >= 1.97`（与主工作区锁定的 `1.90.0` 隔离）。
 
 Linux 包在 GitHub 的 `ubuntu-24.04` 上用 `x86_64-unknown-linux-gnu` 编译，需要 glibc 2.39 或更新（Ubuntu 24.04 这一代）。更旧的系统会无法启动。Windows 包用 MSVC。若提示缺少 `VCRUNTIME140.dll`，安装微软 Visual C++ 2015–2022 可再发行组件。
 

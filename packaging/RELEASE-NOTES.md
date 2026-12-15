@@ -2,7 +2,7 @@
 
 YunqiAgent 3.0.0 是从单机助手跃升为**长期伙伴级自主运行时**的里程碑版本，提供 `yunqiagent` 主程序与 `yunqiagent-worker` 执行器多架构二进制包。
 
-> ⚠️ **诚实边界**：3.0.0 已交付伙伴级演进、上下文压缩引擎 v2 与统一跨端网关安全加固，但 **DIST-04 的跨物理机断连与 2/6/24 小时真实掉电浸泡**尚未在双物理机硬件上完成验收；`yq-plugin` 仍处于独立实验库阶段（未接入运行时）。生产切换前请先备份 PostgreSQL 并在隔离实例验证迁移（`001`–`029` 纯追加）。
+> ⚠️ **诚实边界**：3.0.0 已交付伙伴级演进、上下文压缩引擎 v2 与统一跨端网关安全加固，但 **DIST-04 的跨物理机断连与 2/6/24 小时真实掉电浸泡**尚未在双物理机硬件上完成验收；`yq-plugin` 在 3.0.0 定位为**实验性独立库组件**（未接入运行时，延后至 3.1；可选 `--features wasm` 需 `rustc >= 1.97`，与工作区 `rust-toolchain.toml` `1.90.0` 隔离）；**Windows 发行包为实验性支持**（已统一 CLI/Worker `HOME` → `USERPROFILE` 回退，但尚未在真实 Windows 宿主机完成端到端冒烟，且 Windows Job Object 进程树回收目前仅覆盖 `yunqiagent-worker`）。生产切换前请先备份 PostgreSQL 并在隔离实例验证迁移（`001`–`029` 纯追加）。
 
 ## 核心更新（相对 0.1.0）
 
@@ -37,5 +37,6 @@ YunqiAgent 3.0.0 是从单机助手跃升为**长期伙伴级自主运行时**�
 
 - **数据库迁移**：`001`–`029` 全部为纯追加无损迁移；升级前请备份数据库，Master 与 Worker 须来自同一 3.0.0 构建并配套升级。
 - **Linux**：无独立图形桌面程序；`yunqiagent tui` 为终端全屏界面，`yunqiagent gateway` 提供跨端 HTTP/WS 接口。
-- **Windows**：本包不含图形客户端；已有桌面客户端时通过 `yunqiagent desktop-stdio` 桥接。
+- **Windows（实验性支持）**：本包不含图形客户端；已有桌面客户端时通过 `yunqiagent desktop-stdio` 桥接。3.0.0 已统一 CLI 与 Worker 的 `HOME` → `USERPROFILE` 配置回退顺序，但尚未在真实 Windows 宿主机完成 `quickstart.ps1` 与双二进制冒烟，且 Windows 侧仅 `yunqiagent-worker` 具备 Job Object 进程树回收。
+- **插件系统（`yq-plugin`，实验性独立库）**：3.0.0 主二进制未接入 `yq-plugin` 运行时（不加载 `plugins/`），运行时热插拔规划在 3.1；源码级可选 `--features wasm` 需 `rustc >= 1.97`。
 - 请勿与旧桌面版 `v0.2.18` 的二进制混用。
