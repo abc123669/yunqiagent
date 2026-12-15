@@ -440,7 +440,22 @@ async fn run_check(
     .await
     .context("verification command timed out")?;
     let status = status?;
-    Ok((status.code().unwrap_or(1), stdout, stderr))
+    Ok((exit_status_code(status), stdout, stderr))
+}
+
+/// 将 `ExitStatus` 转为统一退出码：正常退出取 `code()`，Unix 信号终止按 `128 + signal` 保留信号信息，兜底 `1`（WKR-04）。
+fn exit_status_code(status: std::process::ExitStatus) -> i32 {
+    if let Some(code) = status.code() {
+        return code;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(sig) = status.signal() {
+            return 128 + sig;
+        }
+    }
+    1
 }
 
 fn trusted_path(executable: &Path) -> String {
@@ -652,7 +667,7 @@ pub(super) async fn run_codex(
     let stdout = child.stdout.take().context("Codex stdout pipe missing")?;
     let stderr = child.stderr.take().context("Codex stderr pipe missing")?;
     let stderr_task = tokio::spawn(read_capped(stderr, 64 * 1024));
-    let mut lines = BufReader::new(stdout).lines();
+    let mut lines = CappedLines::new(BufReader::new(stdout), MAX_STDOUT_LINE);
     let mut session_id: Option<String> = None;
     let mut final_text = String::new();
     let deadline = task
@@ -717,7 +732,7 @@ pub(super) async fn run_codex(
     let exit_code = if stop.is_some() {
         130
     } else {
-        child_status.and_then(|s| s.code()).unwrap_or(1)
+        child_status.map(exit_status_code).unwrap_or(1)
     };
     let mut snapshot = capture_snapshot(
         &task,
@@ -945,7 +960,7 @@ pub(super) async fn run_hermes(
     let stdout = child.stdout.take().context("Hermes stdout pipe missing")?;
     let stderr = child.stderr.take().context("Hermes stderr pipe missing")?;
     let stderr_task = tokio::spawn(read_capped(stderr, 64 * 1024));
-    let mut lines = BufReader::new(stdout).lines();
+    let mut lines = CappedLines::new(BufReader::new(stdout), MAX_STDOUT_LINE);
     let mut session_id: Option<String> = None;
     let mut final_text = String::new();
     let mut structured_exit = None;
@@ -1009,7 +1024,7 @@ pub(super) async fn run_hermes(
         130
     } else {
         structured_exit
-            .or_else(|| status.and_then(|s| s.code()))
+            .or_else(|| status.map(exit_status_code))
             .unwrap_or(1)
     };
     let mut snapshot = capture_snapshot(
@@ -1237,7 +1252,7 @@ pub(super) async fn run_claude(
     let stdout = child.stdout.take().context("Claude stdout pipe missing")?;
     let stderr = child.stderr.take().context("Claude stderr pipe missing")?;
     let stderr_task = tokio::spawn(read_capped(stderr, 64 * 1024));
-    let mut lines = BufReader::new(stdout).lines();
+    let mut lines = CappedLines::new(BufReader::new(stdout), MAX_STDOUT_LINE);
     let mut session_id: Option<String> = None;
     let mut final_text = String::new();
     let mut reported_error = false;
@@ -1316,7 +1331,7 @@ pub(super) async fn run_claude(
         protocol_error = true;
     }
     let stderr = stderr_task.await.unwrap_or_default();
-    let process_exit = status.and_then(|s| s.code()).unwrap_or(1);
+    let process_exit = status.map(exit_status_code).unwrap_or(1);
     let exit_code = if stop.is_some() {
         130
     } else if reported_error || protocol_error || !result_event_seen {
@@ -1657,7 +1672,7 @@ pub(super) async fn run_agy(
     let raw_stderr = String::from_utf8_lossy(&stderr);
     let parsed = parse_agy_json_output(&raw_stdout);
     let session_id = parsed.as_ref().and_then(|out| out.conversation_id.clone());
-    let process_exit = child_status.and_then(|s| s.code()).unwrap_or(1);
+    let process_exit = child_status.map(exit_status_code).unwrap_or(1);
 
     let mut protocol_error = false;
     let mut final_text = String::new();
@@ -2380,6 +2395,72 @@ fn classify_local_exit(code: i32, protocol_error: bool, stderr: &str) -> &'stati
     }
 }
 
+/// executor stdout 单行上限（WKR-06）。`AsyncBufReadExt::lines()` 对单行长度没有限制：
+/// 子进程吐一行超大输出（失控的 `yes`、巨大的 JSON blob）就能把 worker 内存打爆，
+/// 而任务超时之前没有任何拦截。
+const MAX_STDOUT_LINE: usize = 256 * 1024;
+
+/// 带单行上限的逐行读取器，语义与 `AsyncBufReadExt::lines()` 一致
+/// （`Ok(None)` 表示 EOF）。超长行截断到上限并丢弃剩余部分。
+struct CappedLines<R> {
+    inner: R,
+    max_line: usize,
+}
+
+impl<R: tokio::io::AsyncBufRead + Unpin> CappedLines<R> {
+    fn new(inner: R, max_line: usize) -> Self {
+        Self { inner, max_line }
+    }
+
+    async fn next_line(&mut self) -> std::io::Result<Option<String>> {
+        let mut line: Vec<u8> = Vec::new();
+        let mut truncated = false;
+        let mut read_any = false;
+        loop {
+            let available = self.inner.fill_buf().await?;
+            if available.is_empty() {
+                break;
+            }
+            if let Some(pos) = available.iter().position(|byte| *byte == b'\n') {
+                read_any = true;
+                let room = self.max_line.saturating_sub(line.len());
+                if pos > room {
+                    truncated = true;
+                    line.extend_from_slice(&available[..room]);
+                } else {
+                    line.extend_from_slice(&available[..pos]);
+                }
+                self.inner.consume(pos + 1);
+                break;
+            }
+            let room = self.max_line.saturating_sub(line.len());
+            if room == 0 {
+                // 已读满上限还没遇到换行：整块丢弃，继续找行尾。
+                truncated = true;
+                let available_len = available.len();
+                self.inner.consume(available_len);
+                continue;
+            }
+            let take = available.len().min(room);
+            line.extend_from_slice(&available[..take]);
+            self.inner.consume(take);
+            read_any = true;
+        }
+        if !read_any {
+            return Ok(None);
+        }
+        if truncated {
+            tracing::warn!(
+                "executor stdout 单行超过 {} 字节，已截断并丢弃剩余部分",
+                self.max_line
+            );
+        }
+        let text = String::from_utf8(line)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+        Ok(Some(text))
+    }
+}
+
 async fn read_capped<R: tokio::io::AsyncRead + Unpin>(mut reader: R, limit: usize) -> Vec<u8> {
     let mut captured = Vec::with_capacity(limit);
     let mut buffer = [0u8; 4096];
@@ -3013,5 +3094,185 @@ mod tests {
         assert!(summary.contains("agy-ok"), "{summary}");
         assert!(!summary.contains("secret_token_123456"), "{summary}");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_agy_preserves_unix_signal_exit_code_as_128_plus_sig() {
+        let root = std::env::temp_dir().join(format!("yq-agy-sig-{}", Uuid::new_v4()));
+        let repo = root.join("repo");
+        let state = root.join("state");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        assert!(
+            Command::new("git")
+                .args(["init", "-q", repo.to_str().unwrap()])
+                .status()
+                .await
+                .unwrap()
+                .success()
+        );
+        std::fs::write(repo.join("README.md"), "seed\n").unwrap();
+        assert!(
+            Command::new("git")
+                .args(["-C", repo.to_str().unwrap(), "add", "README.md"])
+                .status()
+                .await
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args([
+                    "-C",
+                    repo.to_str().unwrap(),
+                    "-c",
+                    "user.name=Worker Test",
+                    "-c",
+                    "user.email=worker-test@example.invalid",
+                    "commit",
+                    "-m",
+                    "seed",
+                    "-q"
+                ])
+                .status()
+                .await
+                .unwrap()
+                .success()
+        );
+        let fake = root.join("fake-agy-sig.sh");
+        std::fs::write(&fake, "#!/bin/sh\nkill -TERM $$\n").unwrap();
+        let mut perms = std::fs::metadata(&fake).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake, perms).unwrap();
+
+        let worker_id = Uuid::new_v4();
+        let task_id = Uuid::new_v4();
+        let attempt_id = Uuid::new_v4();
+        let config = WorkerConfig {
+            worker_id,
+            display_name: "worker-test".into(),
+            master_url: "ws://100.64.1.2:7428".into(),
+            credential_file: root.join("token"),
+            state_directory: state.clone(),
+            heartbeat_interval_seconds: 10,
+            max_parallel: 1,
+            workspaces: vec![crate::config::WorkerWorkspace {
+                workspace_id: "repo".into(),
+                display_name: "repo".into(),
+                local_path: repo.clone(),
+                git_remote_fingerprint: None,
+            }],
+            secret_sources: Vec::new(),
+            verification: crate::config::VerificationPolicy::default(),
+            claude_permission_mode: "acceptEdits".to_string(),
+        };
+        let task = LeasedTask {
+            request: TaskRequest {
+                task_id,
+                idempotency_key: Uuid::new_v4().to_string(),
+                goal: "signal test".into(),
+                depends_on: Vec::new(),
+                dependency_context: Vec::new(),
+                workspace_id: Some("repo".into()),
+                workdir: "".into(),
+                preferred_executor: Some("antigravity".into()),
+                preferred_provider: None,
+                preferred_model: None,
+                timeout_seconds: Some(20),
+                verification: None,
+                resume_snapshot: None,
+                created_at: Utc::now(),
+            },
+            attempt_id,
+            lease_epoch: 1,
+            lease_expires_at: Utc::now(),
+            provider: None,
+        };
+        let executor = ExecutorInfo {
+            executor_id: "antigravity".into(),
+            display_name: "Antigravity CLI".into(),
+            version: "1.5.25".into(),
+            executable: fake.to_string_lossy().into_owned(),
+            capabilities: ExecutorCapabilities {
+                structured_output: false,
+                session_resume: false,
+                steer_running_session: false,
+                pause: false,
+                cancel: true,
+                custom_model_provider: false,
+                custom_api_base_url: false,
+                non_interactive: true,
+                worktree_isolation: false,
+                approval_events: false,
+                replay_capability: yq_distributed::ReplayCapability::Unproven,
+            },
+            supported_protocols: vec![ApiProtocol::Other],
+            available: true,
+            availability_reason: None,
+            local_auth_available: true,
+        };
+        let spool = Arc::new(Mutex::new(
+            yq_distributed::spool::EventSpool::open(state.join("outbox"), worker_id).unwrap(),
+        ));
+        let (notify, _rx) = mpsc::unbounded_channel();
+        let (_cancel_tx, control_rx) = mpsc::unbounded_channel();
+        let (workdir_tx, _workdir_rx) = tokio::sync::oneshot::channel();
+        run_agy(
+            task,
+            worker_id,
+            executor,
+            config,
+            spool.clone(),
+            notify,
+            control_rx,
+            workdir_tx,
+        )
+        .await
+        .unwrap();
+        let events = spool.lock().await.pending(20).unwrap();
+        let completed = events
+            .iter()
+            .find(|event| event.kind == TaskEventKind::AgentProcessCompleted)
+            .unwrap();
+        assert_eq!(
+            completed.data["exit_code"], 143,
+            "SIGTERM(15) 必须保留为 128 + 15 = 143（WKR-04）"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn capped_lines_truncates_oversized_lines() {
+        let data: &[u8] = b"ok\n0123456789abcdef\nlast\n";
+        let mut lines = CappedLines::new(data, 8);
+        assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("ok"));
+        assert_eq!(
+            lines.next_line().await.unwrap().as_deref(),
+            Some("01234567")
+        );
+        assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("last"));
+        assert_eq!(lines.next_line().await.unwrap(), None);
+        assert_eq!(lines.next_line().await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn capped_lines_keeps_final_line_without_newline() {
+        let data: &[u8] = b"tail-no-newline";
+        let mut lines = CappedLines::new(data, 64);
+        assert_eq!(
+            lines.next_line().await.unwrap().as_deref(),
+            Some("tail-no-newline")
+        );
+        assert_eq!(lines.next_line().await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn capped_lines_keeps_empty_lines() {
+        let data: &[u8] = b"\n\n";
+        let mut lines = CappedLines::new(data, 64);
+        assert_eq!(lines.next_line().await.unwrap().as_deref(), Some(""));
+        assert_eq!(lines.next_line().await.unwrap().as_deref(), Some(""));
+        assert_eq!(lines.next_line().await.unwrap(), None);
     }
 }

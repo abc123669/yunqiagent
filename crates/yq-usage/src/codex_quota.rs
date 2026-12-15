@@ -191,7 +191,13 @@ pub fn quota_to_snapshots(q: &CodexQuota) -> Vec<NewQuotaSnapshot> {
                 ts: None,
                 provider_id: Some(format!("codex:{slot}")),
                 kind: QuotaKind::RateWindow,
-                used_percent: w.used_percent.map(|v| v as f32),
+                // 官方 usedPercent 可能越界（超额/异常值）；DB 有
+                // CHECK (used_percent BETWEEN 0 AND 100)，不钳制会让整批快照写入失败。
+                // 非有限值按未知处理（NULL），原始值仍完整保留在 remaining 里。
+                used_percent: w
+                    .used_percent
+                    .filter(|v| v.is_finite())
+                    .map(|v| v.clamp(0.0, 100.0) as f32),
                 resets_at: w.resets_at,
                 remaining: serde_json::to_string(&json!({
                     "slot": slot,
@@ -331,6 +337,48 @@ mod tests {
             "accountId": "acct-1"
         }
     }"#;
+
+    #[test]
+    fn quota_snapshots_clamp_out_of_range_percentages() {
+        let raw = json!({
+            "rateLimits": {
+                "primary": { "usedPercent": 105 },
+                "secondary": { "usedPercent": -3 }
+            }
+        });
+        let rows = quota_to_snapshots(&parse_rate_limits_result(&raw));
+        let primary = rows
+            .iter()
+            .find(|r| r.provider_id.as_deref() == Some("codex:primary"))
+            .unwrap();
+        let secondary = rows
+            .iter()
+            .find(|r| r.provider_id.as_deref() == Some("codex:secondary"))
+            .unwrap();
+        assert_eq!(primary.used_percent, Some(100.0));
+        assert_eq!(secondary.used_percent, Some(0.0));
+        assert!(
+            primary.remaining.as_deref().unwrap().contains("105"),
+            "原始值必须保留在 remaining 里"
+        );
+    }
+
+    #[test]
+    fn quota_snapshots_drop_non_finite_percentages() {
+        let quota = CodexQuota {
+            primary: Some(RateWindow {
+                used_percent: Some(f64::NAN),
+                window_duration_mins: None,
+                resets_at: None,
+            }),
+            secondary: None,
+            credits: None,
+            raw: None,
+        };
+        let rows = quota_to_snapshots(&quota);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].used_percent, None, "NaN 必须落成 NULL");
+    }
 
     #[test]
     fn request_shape_is_jsonrpc_v2() {

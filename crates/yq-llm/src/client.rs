@@ -566,6 +566,9 @@ pub const MAX_STREAM_BUFFER_BYTES: usize = 32 * 1024 * 1024;
 ///
 /// 真实事件（含超长工具参数 JSON）远小于此；16MiB 单行只为「无换行洪水」设卡。
 pub const MAX_STREAM_LINE_BYTES: usize = 16 * 1024 * 1024;
+/// UTF-8 BOM。部分网关（尤其 Windows 系）会在流开头带它，
+/// 不剥掉会让第一条 `data:` 行匹配不上前缀而被静默丢弃（LLM-03）。
+const UTF8_BOM: &[u8] = b"\xEF\xBB\xBF";
 
 /// [`SseFramer::push`] 的失败原因。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -619,6 +622,8 @@ pub struct SseFramer {
     scan_from: usize,
     max_buffer_bytes: usize,
     max_line_bytes: usize,
+    /// 流开头可能带 UTF-8 BOM：只在流起点剥一次（见 [`UTF8_BOM`]）。
+    strip_bom: bool,
     /// 测试专用：换行扫描走过的字节数，用于**确定性地**锁定复杂度
     /// （计时断言在 CI 上不可靠，这里改为直接数扫描步数）。
     #[cfg(test)]
@@ -632,6 +637,7 @@ impl SseFramer {
             scan_from: 0,
             max_buffer_bytes,
             max_line_bytes,
+            strip_bom: true,
             #[cfg(test)]
             scan_steps: 0,
         }
@@ -648,6 +654,14 @@ impl SseFramer {
         // 上限检查放在消费**之后**：正常长流每行都被消费掉，buffer 始终很小，
         // 绝不会被误拦；只有「攒着消费不掉」（无换行洪水）才会触顶。
         self.buffer.extend_from_slice(bytes);
+        // 不足 3 字节时先不判定：被 chunk 切开的 BOM 需要等齐再说，
+        // 否则会把「还没到齐」误判成「不是 BOM」而永久错过。
+        if self.strip_bom && self.buffer.len() >= 3 {
+            if self.buffer.starts_with(UTF8_BOM) {
+                self.buffer.drain(..3);
+            }
+            self.strip_bom = false;
+        }
         let mut lines = Vec::new();
         while let Some(pos) = self.find_newline() {
             if pos > self.max_line_bytes {
@@ -711,6 +725,63 @@ impl SseFramer {
     #[cfg(not(test))]
     #[inline]
     fn tick(&mut self) {}
+}
+
+/// SSE 事件合并器（LLM-03）：把 framer 吐出的文本行汇成「待处理的 `data:` 负载」。
+///
+/// SSE 规范允许一个事件带多条 `data:` 行（按 `\n` 拼接成一个值）；
+/// 也有网关不守规范，在**没有空行分隔**的情况下连发多条各自完整的 `data:`。
+/// 两种情形在行序列上同形，因此：
+///
+/// - 连续的 `data:` 行先按规范用 `\n` 拼接；
+/// - 拼出来的整串能解析为 JSON → 当作**一个**事件（规范路径）；
+/// - 解析不了 → 退化成「每条各自处理」（兼容路径）。
+///
+/// 组在遇到非 `data:` 行（空行、注释、`event:` / `id:` 等字段）时闭合；
+/// 流末尾用 [`SseEventMerger::finish`] 排空，避免丢失没有空行结尾的最后一条。
+#[derive(Debug, Default)]
+struct SseEventMerger {
+    group: Vec<String>,
+}
+
+impl SseEventMerger {
+    /// 喂入一批行，返回本批**可以立即处理**的 `data:` 负载。
+    fn push(&mut self, lines: Vec<String>) -> Vec<String> {
+        let mut out = Vec::new();
+        for line in lines {
+            match line.strip_prefix("data:") {
+                Some(payload) => self.group.push(payload.trim().to_string()),
+                None => self.flush(&mut out),
+            }
+        }
+        out
+    }
+
+    /// 流结束：把残留的事件组当作最后一批吐出。
+    fn finish(&mut self) -> Vec<String> {
+        let mut out = Vec::new();
+        self.flush(&mut out);
+        out
+    }
+
+    fn flush(&mut self, out: &mut Vec<String>) {
+        if self.group.is_empty() {
+            return;
+        }
+        if self.group.len() == 1 {
+            let payload = self.group[0].clone();
+            out.push(format!("data: {payload}"));
+            self.group.clear();
+            return;
+        }
+        let joined = self.group.join("\n");
+        if serde_json::from_str::<Value>(&joined).is_ok() {
+            out.push(format!("data: {joined}"));
+        } else {
+            out.extend(self.group.iter().map(|payload| format!("data: {payload}")));
+        }
+        self.group.clear();
+    }
 }
 
 async fn read_response_body_limited(
@@ -1606,11 +1677,46 @@ impl LlmClient {
             // 缺陷 1：provider 报的结束原因必须在终止片上交给调用方。
             let mut stream_finish_reason: Option<String> = None;
 
+            let mut sse_events = SseEventMerger::default();
             loop {
-                let item = tokio::select! {
+                // 正常批次来自 framer；流结束时排空 merger 里残留的事件组，
+                // 语义与「逐行立即处理」一致（不丢没有空行结尾的最后一条）。
+                let (lines, stream_ended) = tokio::select! {
                     _ = tx.closed() => return,
                     item = timeout(idle_timeout, stream.next()) => match item {
-                        Ok(item) => item,
+                        Ok(Some(item)) => {
+                            let chunk = match item {
+                                Ok(c) => c,
+                                Err(e) => {
+                                    // Once text has reached the caller, never replay this
+                                    // request: that can duplicate visible text and spend.
+                                    tracing::warn!(
+                                        "流式读取出错（模型 {}，已发送 {} 个分片）: {}",
+                                        model,
+                                        if sent_any { ">0" } else { "0" },
+                                        sanitize_diagnostic_text(&e.to_string())
+                                    );
+                                    stream_error = Some("provider stream transport failed".into());
+                                    stream_error_class = Some(ProviderFailureClass::NetworkFailure);
+                                    break;
+                                }
+                            };
+                            match framer.push(&chunk) {
+                                Ok(lines) => (sse_events.push(lines), false),
+                                Err(error) => {
+                                    tracing::warn!(
+                                        "流式分帧失败（模型 {}，已发送 {} 个分片）：{}",
+                                        model,
+                                        if sent_any { ">0" } else { "0" },
+                                        error.describe()
+                                    );
+                                    stream_error = Some(error.describe());
+                                    stream_error_class = Some(ProviderFailureClass::MalformedResponse);
+                                    break;
+                                }
+                            }
+                        }
+                        Ok(None) => (sse_events.finish(), true),
                         Err(_) => {
                             stream_error = Some(format!(
                                 "provider stream stalled longer than {} seconds",
@@ -1621,42 +1727,8 @@ impl LlmClient {
                         }
                     },
                 };
-                let Some(item) = item else {
-                    break;
-                };
-                let chunk = match item {
-                    Ok(c) => c,
-                    Err(e) => {
-                        // Once text has reached the caller, never replay this
-                        // request: that can duplicate visible text and spend.
-                        tracing::warn!(
-                            "流式读取出错（模型 {}，已发送 {} 个分片）: {}",
-                            model,
-                            if sent_any { ">0" } else { "0" },
-                            sanitize_diagnostic_text(&e.to_string())
-                        );
-                        stream_error = Some("provider stream transport failed".into());
-                        stream_error_class = Some(ProviderFailureClass::NetworkFailure);
-                        break;
-                    }
-                };
 
-                let lines = match framer.push(&chunk) {
-                    Ok(lines) => lines,
-                    Err(error) => {
-                        tracing::warn!(
-                            "流式分帧失败（模型 {}，已发送 {} 个分片）：{}",
-                            model,
-                            if sent_any { ">0" } else { "0" },
-                            error.describe()
-                        );
-                        stream_error = Some(error.describe());
-                        stream_error_class = Some(ProviderFailureClass::MalformedResponse);
-                        break;
-                    }
-                };
-
-                // SSE 以行为单位；不完整的尾巴留在 framer 里等下个 chunk。
+                // SSE 以事件组为单位；不完整的尾巴留在 framer / merger 里等下个 chunk 或 EOF。
                 for line in lines {
                     let Some(data) = line.strip_prefix("data:") else {
                         continue;
@@ -1786,7 +1858,7 @@ impl LlmClient {
                         }
                     }
                 }
-                if stream_error.is_some() {
+                if stream_error.is_some() || stream_ended {
                     break;
                 }
             }
@@ -2151,6 +2223,59 @@ mod sse_framer_tests {
             ok_framer.scan_steps()
         );
     }
+
+    #[test]
+    fn strips_utf8_bom_at_stream_start() {
+        let mut framer = SseFramer::new(1 << 20, 1 << 20);
+        let lines = framer.push(b"\xEF\xBB\xBFdata: {\"ok\":true}\n\n").unwrap();
+        assert_eq!(lines, vec!["data: {\"ok\":true}", ""]);
+    }
+
+    #[test]
+    fn strips_utf8_bom_split_across_chunks() {
+        let mut framer = SseFramer::new(1 << 20, 1 << 20);
+        assert!(framer.push(b"\xEF").unwrap().is_empty());
+        assert!(framer.push(b"\xBB").unwrap().is_empty());
+        let lines = framer.push(b"\xBFdata: hello\n").unwrap();
+        assert_eq!(lines, vec!["data: hello"]);
+    }
+
+    #[test]
+    fn preserves_bom_later_in_stream() {
+        let mut framer = SseFramer::new(1 << 20, 1 << 20);
+        let first = framer.push(b"data: first\n").unwrap();
+        assert_eq!(first, vec!["data: first"]);
+        let second = framer.push(b"\xEF\xBB\xBFdata: second\n").unwrap();
+        assert_eq!(second, vec!["\u{FEFF}data: second"]);
+    }
+
+    #[test]
+    fn event_merger_joins_multiline_json_data_on_blank_line() {
+        let mut merger = SseEventMerger::default();
+        let out = merger.push(vec!["data: {\"a\":".into(), "data: 1}".into(), "".into()]);
+        assert_eq!(out, vec!["data: {\"a\":\n1}"]);
+    }
+
+    #[test]
+    fn event_merger_falls_back_for_back_to_back_json_without_blank_lines() {
+        let mut merger = SseEventMerger::default();
+        let out = merger.push(vec![
+            "data: {\"a\":1}".into(),
+            "data: {\"b\":2}".into(),
+            "".into(),
+        ]);
+        assert_eq!(out, vec!["data: {\"a\":1}", "data: {\"b\":2}"]);
+    }
+
+    #[test]
+    fn event_merger_flushes_on_non_data_fields_and_eof() {
+        let mut merger = SseEventMerger::default();
+        assert!(merger.push(vec!["data: {\"x\":1}".into()]).is_empty());
+        let on_comment = merger.push(vec![": keepalive".into()]);
+        assert_eq!(on_comment, vec!["data: {\"x\":1}"]);
+        assert!(merger.push(vec!["data: [DONE]".into()]).is_empty());
+        assert_eq!(merger.finish(), vec!["data: [DONE]"]);
+    }
 }
 
 #[cfg(test)]
@@ -2324,6 +2449,22 @@ mod stream_finish_reason_tests {
         let last = terminal(&chunks);
         assert_eq!(last.finish_reason.as_deref(), Some("length"));
         assert_eq!(last.usage.as_ref().map(|u| u.completion_tokens), Some(3));
+    }
+
+    #[tokio::test]
+    async fn multiline_data_and_leading_bom_stream_end_to_end() {
+        let body = concat!(
+            "\u{FEFF}data: {\"choices\":[{\"delta\":\n",
+            "data: {\"content\":\"hello-bom-multiline\"},\n",
+            "data: \"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let chunks = collect_stream(body).await;
+        let last = terminal(&chunks);
+        assert!(last.error.is_none(), "unexpected error: {:?}", last.error);
+        let text: String = chunks.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(text, "hello-bom-multiline");
+        assert_eq!(last.finish_reason.as_deref(), Some("stop"));
     }
 }
 

@@ -616,38 +616,58 @@ pub struct TokenChunk {
 /// TUI（`streaming:true` + `Auto`）路径下原生工具调用被丢弃，Agent 空转。
 #[derive(Debug, Default, Clone)]
 pub struct ToolCallAccumulator {
-    order: Vec<u32>,
-    calls: std::collections::BTreeMap<u32, ChatToolCall>,
+    order: Vec<(u32, u32)>,
+    calls: std::collections::BTreeMap<(u32, u32), ChatToolCall>,
+    latest_seq: std::collections::BTreeMap<u32, u32>,
 }
 
 impl ToolCallAccumulator {
     /// 合并一批增量片段。
     pub fn push_delta(&mut self, deltas: &[StreamToolCall]) {
         for delta in deltas {
-            let entry = self
-                .calls
-                .entry(delta.index)
-                .or_insert_with(|| ChatToolCall {
-                    id: String::new(),
-                    call_type: "function".to_string(),
-                    function: FunctionCallPayload {
-                        name: String::new(),
-                        arguments: String::new(),
-                    },
-                });
-            if entry.id.is_empty() {
-                if let Some(id) = &delta.id {
-                    if !id.is_empty() {
-                        entry.id = id.clone();
-                    }
-                }
-            }
-            if let Some(name) = delta
+            let mut seq = self.latest_seq.get(&delta.index).copied().unwrap_or(0);
+            let incoming_id = delta.id.as_deref().filter(|id| !id.is_empty());
+            let incoming_name = delta
                 .function
                 .as_ref()
                 .and_then(|f| f.name.as_deref())
-                .filter(|name| !name.is_empty())
-            {
+                .filter(|name| !name.is_empty());
+
+            if let Some(cur) = self.calls.get(&(delta.index, seq)) {
+                let new_id_starts_segment =
+                    incoming_id.is_some_and(|nid| !cur.id.is_empty() && nid != cur.id);
+                let new_name_starts_segment = incoming_id.is_none()
+                    && incoming_name.is_some_and(|nname| {
+                        !cur.function.name.is_empty()
+                            && (nname != cur.function.name
+                                || (!cur.function.arguments.trim().is_empty()
+                                    && serde_json::from_str::<serde_json::Value>(
+                                        &cur.function.arguments,
+                                    )
+                                    .is_ok()))
+                    });
+                if new_id_starts_segment || new_name_starts_segment {
+                    seq = seq.saturating_add(1);
+                }
+            }
+            self.latest_seq.insert(delta.index, seq);
+
+            let key = (delta.index, seq);
+            let is_new = !self.calls.contains_key(&key);
+            let entry = self.calls.entry(key).or_insert_with(|| ChatToolCall {
+                id: String::new(),
+                call_type: "function".to_string(),
+                function: FunctionCallPayload {
+                    name: String::new(),
+                    arguments: String::new(),
+                },
+            });
+            if entry.id.is_empty() {
+                if let Some(id) = incoming_id {
+                    entry.id = id.to_string();
+                }
+            }
+            if let Some(name) = incoming_name {
                 if entry.function.name.is_empty() {
                     entry.function.name = name.to_string();
                 }
@@ -657,8 +677,8 @@ impl ToolCallAccumulator {
                     entry.function.arguments.push_str(args);
                 }
             }
-            if !self.order.contains(&delta.index) {
-                self.order.push(delta.index);
+            if is_new {
+                self.order.push(key);
             }
         }
     }
@@ -687,12 +707,25 @@ impl ToolCallAccumulator {
     ///    只 `warn` —— 截断该由上层按 `finish_reason == "length"` 处理，不是这里。
     pub fn finish(self) -> Vec<ChatToolCall> {
         let mut out = Vec::new();
-        for index in self.order {
-            let Some(mut call) = self.calls.get(&index).cloned() else {
+        for (index, seq) in self.order {
+            let Some(mut call) = self.calls.get(&(index, seq)).cloned() else {
                 continue;
             };
+            // 残缺调用（有 tool_calls 分片但始终没有 function.name）不能透传：
+            // 下游会拿空工具名去派发，表现为「工具不存在」或静默空转。
+            if call.function.name.trim().is_empty() {
+                tracing::warn!(
+                    "流式工具调用缺少 function.name（index={index}，seq={seq}，id={}），已丢弃该分片",
+                    call.id
+                );
+                continue;
+            }
             if call.id.is_empty() {
-                let placeholder = placeholder_call_id(index);
+                let placeholder = if seq == 0 {
+                    placeholder_call_id(index)
+                } else {
+                    format!("call_{index}_seg{seq}")
+                };
                 tracing::warn!(
                     "流式工具调用未携带 id（index={index}，函数 {}）；已补占位 id {placeholder}，\
                      否则下游 role=tool 结果无法与该调用配对",
@@ -722,8 +755,10 @@ impl ToolCallAccumulator {
                         out.push(ChatToolCall {
                             id: if offset == 0 {
                                 id.clone()
-                            } else {
+                            } else if seq == 0 {
                                 format!("call_{index}_{offset}")
+                            } else {
+                                format!("call_{index}_seg{seq}_{offset}")
                             },
                             call_type: call.call_type.clone(),
                             function: FunctionCallPayload {
@@ -1053,6 +1088,69 @@ mod tool_call_accumulator_tests {
             split_merged_tool_arguments("{\"a\":1}  {\"b\":2}"),
             Split::Objects(_)
         ));
+    }
+
+    #[test]
+    fn reused_index_with_new_id_or_name_preserves_second_call() {
+        let mut acc = ToolCallAccumulator::default();
+        acc.push_delta(&[delta(
+            0,
+            Some("call_a"),
+            Some("read"),
+            Some("{\"path\":\"/a\""),
+        )]);
+        acc.push_delta(&[delta(0, None, None, Some("}"))]);
+        acc.push_delta(&[delta(
+            0,
+            Some("call_b"),
+            Some("write"),
+            Some("{\"path\":\"/b\"}"),
+        )]);
+
+        let calls = acc.finish();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].id, "call_a");
+        assert_eq!(calls[0].function.name, "read");
+        assert_eq!(calls[0].function.arguments, "{\"path\":\"/a\"}");
+        assert_eq!(calls[1].id, "call_b");
+        assert_eq!(calls[1].function.name, "write");
+        assert_eq!(calls[1].function.arguments, "{\"path\":\"/b\"}");
+    }
+
+    #[test]
+    fn reused_index_without_id_splits_on_new_function_name() {
+        let mut acc = ToolCallAccumulator::default();
+        acc.push_delta(&[delta(0, None, Some("read"), Some("{\"path\":\"/a\"}"))]);
+        acc.push_delta(&[delta(0, None, Some("bash"), Some("{\"cmd\":\"ls\"}"))]);
+
+        let calls = acc.finish();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].id, "call_0");
+        assert_eq!(calls[0].function.name, "read");
+        assert_eq!(calls[1].id, "call_0_seg1");
+        assert_eq!(calls[1].function.name, "bash");
+        assert_eq!(calls[1].function.arguments, "{\"cmd\":\"ls\"}");
+    }
+
+    #[test]
+    fn repeated_same_id_and_name_does_not_split_single_call() {
+        let mut acc = ToolCallAccumulator::default();
+        acc.push_delta(&[delta(0, Some("call_1"), Some("read"), Some("{\"pa"))]);
+        acc.push_delta(&[delta(0, Some("call_1"), Some("read"), Some("th\":\"/a\"}"))]);
+
+        let calls = acc.finish();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].id, "call_1");
+        assert_eq!(calls[0].function.name, "read");
+        assert_eq!(calls[0].function.arguments, "{\"path\":\"/a\"}");
+    }
+
+    #[test]
+    fn missing_function_name_fragment_is_dropped() {
+        let mut acc = ToolCallAccumulator::default();
+        acc.push_delta(&[delta(0, Some("call_broken"), None, Some("{\"a\":1}"))]);
+        let calls = acc.finish();
+        assert!(calls.is_empty(), "缺少 function.name 的残缺分片必须丢弃");
     }
 }
 

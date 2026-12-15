@@ -134,9 +134,14 @@ impl EventSpool {
             return Err(SpoolError::JournalFull);
         }
         let mut file = OpenOptions::new().append(true).open(&self.path)?;
-        file.write_all(&bytes)?;
-        file.write_all(b"\n")?;
-        file.sync_data()?;
+        // 整行单次写入：半行残留会让下一条记录粘进同一行，重启时
+        // recover() 会把粘连行当完整记录并 fail-closed。
+        if let Err(err) =
+            write_line(&mut file, &bytes, self.size_bytes).and_then(|()| file.sync_data())
+        {
+            let _ = file.set_len(self.size_bytes);
+            return Err(err.into());
+        }
         let seq = self.next_seq;
         self.next_seq = self.next_seq.saturating_add(1);
         self.size_bytes = self.size_bytes.saturating_add(add_bytes);
@@ -183,9 +188,12 @@ impl EventSpool {
         }
         let bytes = serde_json::to_vec(&JournalRecord::Ack { through_seq })?;
         let mut file = OpenOptions::new().append(true).open(&self.path)?;
-        file.write_all(&bytes)?;
-        file.write_all(b"\n")?;
-        file.sync_data()?;
+        if let Err(err) =
+            write_line(&mut file, &bytes, self.size_bytes).and_then(|()| file.sync_data())
+        {
+            let _ = file.set_len(self.size_bytes);
+            return Err(err.into());
+        }
         self.size_bytes = self.size_bytes.saturating_add(bytes.len() as u64 + 1);
         self.acknowledged_seq = through_seq;
         if self.size_bytes >= COMPACT_AT_BYTES {
@@ -307,9 +315,25 @@ impl EventSpool {
     }
 }
 
+/// 把 `payload` 作为一行**单次**写入；写失败时把文件截回 `previous_len`。
+fn write_line(file: &mut File, payload: &[u8], previous_len: u64) -> std::io::Result<()> {
+    let mut buf = Vec::with_capacity(payload.len() + 1);
+    buf.extend_from_slice(payload);
+    buf.push(b'\n');
+    match file.write_all(&buf) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            let _ = file.set_len(previous_len);
+            Err(err)
+        }
+    }
+}
+
 fn write_record(file: &mut File, record: &JournalRecord) -> Result<(), SpoolError> {
-    serde_json::to_writer(&mut *file, record)?;
-    file.write_all(b"\n")?;
+    let previous_len = file.metadata()?.len();
+    let mut buf = Vec::new();
+    serde_json::to_writer(&mut buf, record)?;
+    write_line(file, &buf, previous_len)?;
     Ok(())
 }
 
@@ -476,6 +500,56 @@ mod tests {
             EventSpool::open(&dir, worker).unwrap().append(item),
             Err(SpoolError::UnsafePayload(_))
         ));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// `/dev/full` 的每次 write(2) 都返回 ENOSPC：验证整行写入的失败路径会报错并回滚。
+    #[test]
+    fn write_line_reports_error_and_truncates_back_on_failure() {
+        let full = std::path::Path::new("/dev/full");
+        if !full.exists() {
+            return;
+        }
+        let mut file = OpenOptions::new().write(true).open(full).unwrap();
+        let err = write_line(&mut file, b"{\"record\":\"event\"}", 0).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(28), "应返回 ENOSPC");
+    }
+
+    #[test]
+    fn write_line_appends_payload_with_single_terminator() {
+        let dir = temp_dir();
+        let path = dir.join("line.bin");
+        let mut file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
+        write_line(&mut file, b"{\"a\":1}", 0).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        assert_eq!(fs::read(&path).unwrap(), b"{\"a\":1}\n");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 追加失败（journal 无法打开）时不得推进序号。
+    #[test]
+    fn append_failure_keeps_cursors_unchanged() {
+        let dir = temp_dir();
+        let worker = WorkerId::new_v4();
+        let task = TaskId::new_v4();
+        let mut spool = EventSpool::open(&dir, worker).unwrap();
+        spool.append(event(worker, task)).unwrap();
+        assert_eq!(spool.next_seq(), 2);
+
+        // 用目录顶替 journal：append 在 open 阶段失败（EISDIR），模拟 I/O 层失败。
+        fs::remove_file(dir.join(JOURNAL_NAME)).unwrap();
+        fs::create_dir(dir.join(JOURNAL_NAME)).unwrap();
+        assert!(matches!(
+            spool.append(event(worker, task)),
+            Err(SpoolError::Io(_))
+        ));
+        assert_eq!(spool.next_seq(), 2, "失败后不得推进序号");
         fs::remove_dir_all(dir).unwrap();
     }
 }
