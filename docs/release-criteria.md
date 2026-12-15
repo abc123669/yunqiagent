@@ -15,7 +15,7 @@
 | --- | --- | --- | --- | --- |
 | **P-1** | 真实渠道端到端验收（QQ 官方 / OneBot11） | **A 类（上线必备）** | ❌ 未关闭（阻塞 GA） | 需真实测试账号/群端到端记录（收发 + 主动推送 + 分享 + `[remote_auth]` 确认码提权） |
 | **P-2** | 生活系统（`[life]`）默认策略与首次启动引导 | **A 类（上线必备）** | ⚠️ 软件与引导已落地，待干净真机走查 | `crates/yq-cli/src/onboarding.rs`、`README.md`、`docs/quickstart.md`、`v3_release_criteria_and_onboarding_guard.rs` |
-| **P-3** | 稳定性与长时间连续浸泡 | **A 类（2h/6h 连续长跑必备） + B 类（24h 双机真断电可标注边界）** | ⚠️ 仅完成 5 分钟短档 soak + 单机断连 | `V3-BATCH4-REPORT.md`、`docs/soak-acceptance.md`、`docs/rd-status.md` |
+| **P-3** | 稳定性与长时间连续浸泡 | **A 类（2h/6h 连续长跑必备） + B 类（24h 双机真断电可标注边界）** | ⚠️ 已完成 30 分钟扩展长跑（`stage3_soak` + 伴随 `gateway` + 53 轮网络断连浸泡，0% 错误率）；2h/6h 正式长档待执行 | `V3-BATCH4-REPORT.md`、`V3-BATCH14-REPORT.md`、`docs/soak-acceptance.md`、`docs/rd-status.md` |
 | **P-4** | SPEC §17 性能预算与资源实测 | **A 类（基线脚本与真实采集必备） + B 类（100 万行检索 / 树莓派硬件可标注边界）** | ⚠️ 本地 x86_64 启动/RSS/网关 P99 已过，10k 混合检索超预算已定位，在线 >95% 缓存命中率待实测 | `scripts/perf_baseline.py`、`V3-B10-REPORT.md`、`crates/yq-usage` 缓存命中率报表 |
 | **P-5** | 发布工程（许可、校验和/签名、升级回滚演练） | **A 类（上线必备）** | ⚠️ 许可与单架构打包+SHA256 已就绪，多架构发布核验与真机升级/回滚演练待执行 | `LICENSE-MIT`、`LICENSE-APACHE`、`scripts/package-first-usable.sh`、`docs/release-rollback.md`、`scripts/release-cutover.sh` |
 | **P-6** | 明文上线门槛定义 | **A 类（上线必备）** | ✅ 已关闭 | 本文件 `docs/release-criteria.md` + `v3_release_criteria_and_onboarding_guard.rs` |
@@ -49,8 +49,8 @@
 
 ### A3. 稳定性与长时间连续浸泡（对应 `P-3`）
 
-- [x] **P-3.1 短档浸泡与本机断连演练（前置基线）**：已完成 300s 短档 `stage3_soak`（RSS 恒定 `16,480 kB`、FD 恒定 `14`、PG 连接恒定 `3`、错误率 `0.00%`）及本机 TCP 中继 / `SIGSTOP` / `SIGKILL` 演练（见 `V3-BATCH4-REPORT.md`）。
-- [ ] **P-3.2 连续长跑浸泡验收（至少 2h / 6h）**：在隔离真库 + 3.0.0 真实 Release 二进制上连续运行 `stage3_soak`（`YQ_SOAK_SECONDS=7200` 或 `21600`）并伴随 `gateway`/`serve` 常驻采样，确认内存 RSS、文件描述符 FD、PostgreSQL 连接数与错误率无持续漂移/泄漏，产出可复现采样报告。
+- [x] **P-3.1 短档与 30 分钟扩展浸泡基线**：已完成 300s 短档与 **B14 30 分钟（`1804.471s`）Release 真实二进制扩展浸泡**（`stage3_soak` 361 条观察、RSS 恒定 `8,140 kB`、FD `12`、PG 连接 `3`、错误率 `0.00%`，伴随 Release `gateway` RSS `13,420→13,468 kB`、30/30 探活平均 `1.80 ms`）以及 30 分钟 `stage2_network_smoke.py` 连续 **53 / 53 轮**断连浸泡（见 `V3-BATCH4-REPORT.md`、`V3-BATCH14-REPORT.md`）。
+- [ ] **P-3.2 连续长跑浸泡验收（至少 2h / 6h）**：在隔离真库 + 3.0.0 真实 Release 二进制上连续运行 `scripts/stage3_soak_runner.py`（`--duration-seconds 7200` 或 `21600`）并伴随 `gateway`/`serve` 常驻采样，确认内存 RSS、文件描述符 FD、PostgreSQL 连接数与错误率无持续漂移/泄漏，产出可复现采样报告（当前 B14 实测已达 30 分钟、尚未达 2h 正式门槛，保持未勾选）。
 
 ### A4. 性能预算与可观测基线（对应 `P-4`）
 

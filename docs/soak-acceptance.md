@@ -13,6 +13,16 @@ export YQ_TEST_DATABASE_URL='postgres://yq_test@127.0.0.1:5432/yq_soak_<run_id>'
 export YQ_SOAK_SECONDS=21600   # 7200=2h，21600=6h，86400=24h；合法范围 10..=86400，缺省 12
 
 cargo test --locked -p yq-life --test stage3_soak -- --ignored --nocapture
+
+# 可复现长跑采样入口（支持 Release 二进制 + 伴随常驻 gateway + 间隔指标采集）：
+python3 scripts/stage3_soak_runner.py --self-test
+python3 scripts/stage3_soak_runner.py \
+  --soak-bin target/release/deps/stage3_soak-<hash> \
+  --gateway-bin target/release/yunqiagent \
+  --psql psql \
+  --duration-seconds 7200 \
+  --interval-seconds 60 \
+  --report-out /tmp/stage3_soak_report.json
 ```
 
 约束：
@@ -21,16 +31,33 @@ cargo test --locked -p yq-life --test stage3_soak -- --ignored --nocapture
 - 模型客户端指向 `http://127.0.0.1:1/v1`，不消耗真实 Provider 配额；短测断言 `model_calls=0`。
 - Life 配置在用例内把周期设为 1440 分钟，靠写入观察触发调度，不是用生产默认的 360 分钟周期去“空转等待”。
 
-已执行记录：台账里的驻留调度短测为 **23.140 秒**，处理 4 条可确定忽略的观察，模型调用为零。**2 小时、6 小时、24 小时尚未执行，不能标已验收。**
+已执行记录：
+- 历史短测：23.140 秒（4 条观察，model_calls=0）；
+- B4 短档（`V3-BATCH4-REPORT.md`）：`YQ_SOAK_SECONDS=300`（实跑 304.03s，61 条观察，错误率 0.00%）；
+- B14 扩展长跑（`V3-BATCH14-REPORT.md`）：使用 Release `stage3_soak` + 伴随 Release `yunqiagent gateway` 在隔离 PG16+pgvector 上实跑 `YQ_SOAK_SECONDS=1800`（实跑 **1804.471s / 30m04s**，361 条观察，错误率 `0.00%`，`stage3_soak` RSS 恒定 `8,140 kB` / FD `12` / 线程 `2` / PG 连接 `3`，伴随 `gateway` RSS `13,420→13,468 kB` / FD `12` / 30/30 实时探活平均 `1.80 ms`）。
+- **诚实边界：2 小时（7200s）、6 小时（21600s）、24 小时（86400s）正式长档尚未执行，不能标已验收。**
 
 执行要求：在专用机器或隔离环境由人工启动；跑完后记录开始/结束时间（Asia/Shanghai）、`YQ_SOAK_SECONDS`、库名、通过或失败日志。失败不得删测试或改断言来“通过”。
 
 ## 2. 本机网络演练（不是跨机验收）
 
 ```bash
-python3 scripts/stage2_network_smoke.py
+# 单轮演练
+python3 scripts/stage2_network_smoke.py --master target/release/yunqiagent --worker target/release/yunqiagent-worker --psql psql
 # 可选：--live-claude  使用已授权模型和真实 Claude Code 演练本机分布式闭环
+
+# B14 新增：长跑重复版本（按轮次或时长连续循环，自动采样 Master/Worker RSS/FD/线程/PG连接 并清理临时库）
+python3 scripts/stage2_network_smoke.py --self-test
+python3 scripts/stage2_network_smoke.py \
+  --master target/release/yunqiagent \
+  --worker target/release/yunqiagent-worker \
+  --psql psql \
+  --rounds 0 \
+  --duration-seconds 1800 \
+  --report-out /tmp/stage2_network_soak.json
 ```
+
+已执行记录（B14，`V3-BATCH14-REPORT.md`）：Release 双二进制在隔离 PG16 上连续执行 `1801.599s`（30m02s），完成 **53 / 53 轮全部通过**（159 项分布式任务、错误率 `0.00%`，Master RSS 均值 `12,039 kB` / FD `13–14`，Worker RSS 均值 `6,190 kB` / FD `10`，PG 容器内存 `40.17–41.45 MiB` 无累积）。
 
 这是**本机回环 TCP 中继**上的 Master/Worker 故障演练：断开转发、重启进程、在线/离线取消等。它不是物理拆网，也不是跨主机。不得把该脚本的通过写成“跨物理机器已验收”或“真实断电已验收”。
 

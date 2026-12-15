@@ -67,7 +67,8 @@ cargo test --workspace --locked --no-fail-fast
 ### 3. 短档浸泡、单机断连与 3.0.0 打包实测
 
 - `scripts/package-first-usable.sh --build --target x86_64-unknown-linux-gnu --version 3.0.0`：成功产出 `dist/yunqiagent-3.0.0-linux-x86_64.tar.gz`，双二进制 `--version` 均为 `3.0.0`，10/10 载荷 SHA256 校验通过；
-- `stage3_soak` 可配置短档 `YQ_SOAK_SECONDS=300`：实跑 `304.03s`，61 条观察，`model_calls=0`，错误率 `0.00%`，RSS 恒定 `16,480 kB`，FD 恒定 `14`，PG 连接恒定 `3`（**不等价于 2h/6h/24h 正式长档验收**）；
+- `stage3_soak` 可配置短档 `YQ_SOAK_SECONDS=300`（B4）：实跑 `304.03s`，61 条观察，`model_calls=0`，错误率 `0.00%`，RSS 恒定 `16,480 kB`，FD 恒定 `14`，PG 连接恒定 `3`；
+- B14 30 分钟扩展长跑（`V3-BATCH14-REPORT.md`）：在两台独立隔离 PG16+pgvector 容器上使用 3.0.0 Release 真二进制并行执行：① `scripts/stage3_soak_runner.py --duration-seconds 1800 --gateway-bin target/release/yunqiagent` 实跑 `1804.471s`（30m04s），361 条观察 `model_calls=0`，错误率 `0.00%`，`stage3_soak` RSS 恒定 `8,140 kB`（波动 `0 kB`）/ FD `12` / 线程 `2` / PG 连接 `3`，伴随 `gateway` RSS `13,420→13,468 kB` / FD `12` / 30/30 探活平均 `1.80 ms`；② `scripts/stage2_network_smoke.py --rounds 0 --duration-seconds 1800` 实跑 `1801.599s`（30m02s），完成 **53 / 53 轮**断连重放与在线/离线取消循环（159 项任务，错误率 `0.00%`，Master RSS 均值 `12,039 kB` / Worker RSS 均值 `6,190 kB`）（**均低于 2h 正式门槛，不等价于 2h/6h/24h 正式长档及双物理机断电验收**）；
 - 本机断连演练：`scripts/stage2_network_smoke.py`、Worker `SIGSTOP`/`SIGCONT` 恢复、`SIGKILL` 对账转 `recovering` + `reconcile-task` 拒绝未证明重放、`dist04_cross_machine_drill.py --self-test`、`dist04_power_loss_soak.py --self-test` 全部通过（**不等价于双物理机断电验收**）。
 
 ## 已知风险与未验收边界
