@@ -1,16 +1,16 @@
-# YunqiAgent 第一版可用二进制包
+# YunqiAgent 3.0 多架构二进制发行包
 
-这是命令行和 Worker，不是安装器，也不是 2.0 正式版。解压后两个程序放在同一目录，要一起用、一起换。不要拿这个包去切换生产。
+这是 YunqiAgent 3.0 的命令行主程序与 Worker 二进制发行包（非图形安装器）。解压后两个程序放在同一目录，请配套升级与回退；切换现网前务必先做数据库快照与隔离演练。
 
-工作区版本号是 `0.1.0`。这一包的标记是 `__PACK_TAG__`，用来和旧桌面安装包 `v0.2.18`、源码预发布 `v2.0.0-dev` 分开。DIST-04 的长时间 soak、跨机和断电都还没有验收。
+工作区版本号为 `3.0.0`。这一包的发布标记是 `__PACK_TAG__`。请注意：DIST-04 的跨物理机断连与 2/6/24 小时真实掉电浸泡目前尚未在双机硬件上完成验收。
 
 发布页：<https://github.com/abc123669/yunqiagent/releases/tag/__PACK_TAG__>
 
-上面的标签名和发布链接由打包脚本按 `--version` 或环境变量 `PACK_VERSION` 填入；缺省是 `v0.1.0-first-usable`。
+上面的标签名和发布链接由打包脚本按 `--version` 或环境变量 `PACK_VERSION` 填入；缺省是 `v3.0.0`。
 
 ## 里面有什么
 
-- `yunqiagent`（Windows 上是 `yunqiagent.exe`）：主程序。迁移、配置、Hub、Master 都在这里。Master 是子命令 `master`，不是第三个文件。
+- `yunqiagent`（Windows 上是 `yunqiagent.exe`）：主程序。迁移、配置、REPL、TUI、统一跨端网关（`gateway`）、Hub、Master、Life、人格与记忆审计都在这里。Master 是子命令 `master`，不是第三个文件。
 - `yunqiagent-worker`：本机执行器。连上 Master 之后跑任务。必须和主程序来自同一次发布。
 - `LICENSE-MIT`、`LICENSE-APACHE`：双许可。
 - `docs/quickstart.md`：**最快上手**——三条命令开始对话。想马上聊，读这一页。

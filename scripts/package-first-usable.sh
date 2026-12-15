@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 打第一版可用二进制包。
+# 打 YunqiAgent 3.0 多架构命令行与 Worker 二进制发行包。
 #
 # 包里只有本仓库能编出来的两个程序、两份许可证、docs/first-usable.md、docs/quickstart.md、两个 quickstart 脚本
 # 和中文 PACK-README。没有图形桌面，也不读取 .env。
@@ -18,8 +18,8 @@
 #   i686-pc-windows-msvc|gnu     -> dist/*-windows-x86.zip
 #   aarch64-pc-windows-msvc      -> dist/*-windows-arm64.zip
 #
-# 版本默认 0.1.0-first-usable，可用 --version 或 PACK_VERSION 覆盖。
-# 前缀 v 会去掉，避免文件名变成 vv0.1.0-...。
+# 版本默认 3.0.0，可用 --version 或 PACK_VERSION 覆盖。
+# 前缀 v 会去掉，避免文件名变成 vv3.0.0-...。
 # 成功后把相对路径写到 dist/last-archive.txt。
 
 set -euo pipefail
@@ -29,7 +29,7 @@ umask 022
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 BUILD=0
 TARGET=""
-VERSION="${PACK_VERSION:-0.1.0-first-usable}"
+VERSION="${PACK_VERSION:-3.0.0}"
 
 usage() {
   sed -n '2,19p' "$0" | sed 's/^# \?//'
@@ -174,6 +174,7 @@ if [[ "$CAN_RUN" -eq 1 ]]; then
   worker_help=$("$worker" --help)
   grep -q 'desktop-stdio' <<<"$cli_help"
   grep -q 'tui' <<<"$cli_help"
+  grep -q 'gateway' <<<"$cli_help"
   grep -q 'yunqiagent-worker' <<<"$worker_help"
 else
   echo "交叉编译目标 $TARGET（host=$HOST），跳过本机 --help 运行校验"
@@ -216,7 +217,7 @@ cargo_version=${cargo_version}
 target=${TARGET}
 git=${git_sha}
 binaries=yunqiagent${exe},yunqiagent-worker${exe}
-note=first-usable CLI and worker pack; not the 2.0 release; DIST-04 soak is not accepted
+note=YunqiAgent 3.0 CLI and worker release pack; DIST-04 cross-machine/power-loss soak is not yet accepted
 EOF
 
 STAGE="$stage" "$PY" - <<'PY'

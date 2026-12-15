@@ -1,11 +1,12 @@
 # 多架构二进制打包与 GitHub Release 工作流。
 #
 # pull_request：按多架构矩阵编译并上传 Actions 产物，不发 Release。
-# 推送匹配 v*-first-usable 或 v2.* 的标签：同样多架构编译打包，汇总所有成功产物发布到 GitHub Release。
+# 推送匹配 v3.*、v2.* 或 v*-first-usable 的标签：同样多架构编译打包，汇总所有成功产物发布到 GitHub Release。
 #   只有 event_name == push 且 ref 是标签才会发 Release。
-# workflow_dispatch：只打包上传产物，不发 Release。
+#   正式版标签（如 v3.0.0，不含 `-` 预发布后缀）发布为正式 Release；带 `-` 后缀的标签（如 v3.0.0-rc.1、v2.0.0-dev、v0.1.0-first-usable）自动附加 `--prerelease`。
+# workflow_dispatch：只打包上传产物，不发 Release（可通过 inputs.version 指定打包版本号）。
 #
-# 预发布不会取代 v0.2.18 的 Latest。本工作流不跑 soak，也不改生产。
+# 本工作流不跑 soak，也不改生产。
 
 name: Release packs
 
@@ -21,14 +22,22 @@ on:
       - "crates/**"
       - "Cargo.toml"
       - "Cargo.lock"
+      - "CHANGELOG.md"
       - "docs/first-usable.md"
       - "docs/quickstart.md"
       - "README.md"
   push:
     tags:
-      - "v*-first-usable"
+      - "v3.*"
       - "v2.*"
+      - "v*-first-usable"
   workflow_dispatch:
+    inputs:
+      version:
+        description: "打包版本号（不含或含 v 前缀均可，默认 3.0.0）"
+        required: false
+        default: "3.0.0"
+        type: string
 
 permissions:
   contents: read
@@ -89,7 +98,7 @@ jobs:
       - name: 编译并打包
         shell: bash
         env:
-          PACK_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || '0.1.0-first-usable' }}
+          PACK_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || inputs.version || '3.0.0' }}
         run: bash scripts/package-first-usable.sh --build --target "${{ matrix.target }}"
 
       - name: 上传压缩包
@@ -120,7 +129,7 @@ jobs:
           path: packs
           merge-multiple: true
 
-      - name: 校验并创建预发布
+      - name: 校验并创建 GitHub Release（按 tag 自动判断正式版/预发布）
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -137,9 +146,16 @@ jobs:
             files=(*.tar.gz *.zip)
             sha256sum -- "${files[@]}" > SHA256SUMS
           )
+          release_flags=()
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+            release_flags+=(--prerelease)
+            echo "检测到预发布标签 ${GITHUB_REF_NAME}，自动启用 --prerelease"
+          else
+            echo "检测到正式发布标签 ${GITHUB_REF_NAME}，作为正式 Release 发布"
+          fi
           gh release create "$GITHUB_REF_NAME" \
             "${assets[@]}" \
             packs/SHA256SUMS \
-            --prerelease \
+            "${release_flags[@]}" \
             --title "YunqiAgent ${GITHUB_REF_NAME} · 多架构发行版" \
             --notes-file packaging/RELEASE-NOTES.md
