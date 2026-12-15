@@ -1,6 +1,6 @@
-# 第一版可用：从源码跑 CLI、核心和服务
+# YunqiAgent 3.0.0 可用指南：从源码跑 CLI、Gateway、核心和服务
 
-这一页给朋友用。目标是：不装桌面、不开 TUI，用命令行配上本机数据库，跑通迁移和 Hub 冒烟。可以直接下二进制包，也可以自己编译。
+这一页给朋友与操作员用。目标是：不装桌面、不开 TUI，用命令行配上本机数据库，跑通迁移（`001`–`029`）、Hub 冒烟与 3.0 核心入口（`gateway`、`[vision]`、`[remote_auth]`、`[compaction]`）。可以直接下二进制包，也可以自己编译。
 
 **只想尽快聊上？** 看 [quickstart.md](quickstart.md)：解压二进制包后一条命令起库、迁移、进 REPL。这一页是完整口径（Hub、Worker、Master、服务、已知缺口）。
 
@@ -11,7 +11,7 @@
 ## 在范围内
 
 - 两个二进制。预发布包见下面「二进制包」，也可以从本仓库编译：
-  - `yunqiagent`：`crates/yq-cli`，里面有迁移、配置、记忆、Hub、Master、OneBot / 官方 QQ 服务。
+  - `yunqiagent`：`crates/yq-cli`，里面有迁移（`001`–`029`）、配置、REPL、TUI、统一跨端网关（`gateway`）、记忆与睡眠整理、Hub、Master、Life、人格管理、OneBot / Kenkin / 官方 QQ 服务。
   - `yunqiagent-worker`：`crates/yq-worker`，本机发现执行器，以及连上 Master 之后跑任务。
 - 配置住在家目录的 `config.toml`，或用环境变量临时覆盖。密钥不要进仓库。
 - 本机 PostgreSQL，必须带 pgvector。迁移 `001` 会执行 `CREATE EXTENSION vector`。
@@ -20,35 +20,35 @@
 ## 不在范围内
 
 - 桌面桥 `desktop-stdio` 和全屏 `tui`。它们在二进制里，但不是这条线的前提。
-- 没有 `serve-api` 子命令，仓库里也没有对外的 HTTP API 服务。`serve` 是 OneBot11 WebSocket。`serve-official` 是 QQ 开放平台机器人。Hub 里 OpenCode 标成 `http`，是去连外部已经启动的 `opencode serve`（默认 `http://127.0.0.1:4096`）。那个端口不属于 `yunqiagent`。
+- 没有名为 `serve-api` 的旧子命令；**3.0.0 起对外本地/内网 HTTP + WebSocket 接口统一由 `yunqiagent gateway` 提供**（默认仅监听回环 `127.0.0.1:7430`，监听非回环地址时强制要求非空鉴权令牌，详见下文「服务、Gateway 与 3.0 新入口」）。`serve` 仍是 OneBot11 WebSocket，`serve-official` 仍是 QQ 开放平台机器人；Hub 里 OpenCode 标成 `http`，是去连外部已经启动的 `opencode serve`（默认 `http://127.0.0.1:4096`），那个端口不属于 `yunqiagent`。
 - 二进制包只含上面两个程序、许可证和说明，没有 Linux 图形桌面，也没有 Windows 图形客户端。`desktop-stdio` 仍在 `yunqiagent` 里，给已经另有 Windows 桌面客户端的人做 NDJSON 桥。旧的 [v0.2.18](https://github.com/abc123669/yunqiagent/releases/tag/v0.2.18) AppImage / exe 是另一条桌面源码，不要和这个包混用。台账开头说的「完整包」是当时的源码归档，不是这个发布。
-- `systemd/install-official.sh` 不要跑。它写死了旧主机路径，会把 unit 装进系统目录并立刻重启。发布约束见 [release-rollback.md](release-rollback.md)。
+- `systemd/install-official.sh` 在 3.0.0 已清理旧主机硬编码并改为默认 fail-closed（未传 `--i-understand-override` 拒绝执行，支持 `--dry-run` 与全路径参数化），同时 `systemd/` 已补齐 `yunqiagent-gateway.service` 与 `yunqiagent-worker.service` 模板。但**已有现网服务的升级切换仍禁止未经人工 diff 审查直接覆写系统 unit**，发布约束见 [release-rollback.md](release-rollback.md) 与 [deploy-runbook.md](deploy-runbook.md)。
 - `verify_phase1.sh` 不是这条入口。它假定特定磁盘、代理和本机容器用户。
 - `scripts/release-cutover.sh` 是隔离环境的检查和打印脚本，不是安装器。见下文「和发布脚本的关系」。
 
 ## 二进制包
 
-预发布标签 [`v0.1.0-first-usable`](https://github.com/abc123669/yunqiagent/releases/tag/v0.1.0-first-usable)：
+发行标签 [`v3.0.0`](https://github.com/abc123669/yunqiagent/releases/tag/v3.0.0)（以 Release 页实际上传的多架构产物为准）：
 
-- Linux x86_64：`yunqiagent-0.1.0-first-usable-linux-x86_64.tar.gz`
-- Windows x86_64：`yunqiagent-0.1.0-first-usable-windows-x86_64.zip`
+- Linux x86_64：`yunqiagent-3.0.0-linux-x86_64.tar.gz`（另含可选 `linux-arm64`）
+- Windows x86_64：`yunqiagent-3.0.0-windows-x86_64.zip`（另含可选 `windows-x86` / `windows-arm64`）
 
 解压后先看包里的 `PACK-README.md`。两个程序要来自同一个包。Linux 没有单独的桌面图形程序；`tui` 只是终端界面。Windows 图形客户端不在本仓库，有那套客户端时才用 `desktop-stdio`。Linux 包在 `ubuntu-24.04` 上编译，需要 glibc 2.39 或更新。
 
-工作区版本仍是 `0.1.0`。标签上的 `first-usable` 只表示这一包，不是 2.0 Release，也不会把 DIST-04 标成已验收。它是预发布，不会取代 [v0.2.18](https://github.com/abc123669/yunqiagent/releases/tag/v0.2.18) 在 GitHub 上的 Latest。
+工作区版本现为 `3.0.0`。打包发布不会自动把 DIST-04 标成已验收（双物理机断连与 2/6/24h 真实掉电浸泡仍待硬件验收）。
 
-要自己重打：在仓库根目录运行 [`scripts/package-first-usable.sh`](../scripts/package-first-usable.sh) `--build`。包内 `PACK-README.md` 的标签和发布链接由 `PACK_VERSION` 填入。只有 `git push` 匹配 `v*-first-usable` 的标签时，[`.github/workflows/release-packs.yml`](../.github/workflows/release-packs.yml) 才会发 GitHub Release。Actions 里手动 `workflow_dispatch` 只上传产物，即使点在某个标签上也不发 Release。不要 force-push `main`。
+要自己重打：在仓库根目录运行 [`scripts/package-first-usable.sh`](../scripts/package-first-usable.sh) `--build --version 3.0.0`。包内 `PACK-README.md` 的标签和发布链接由 `--version` 或 `PACK_VERSION`（默认 `3.0.0`）填入。只有 `git push` 匹配 `v3.*`、`v2.*` 或 `v*-first-usable` 的标签时，[`.github/workflows/release-packs.yml`](../.github/workflows/release-packs.yml) 才会发 GitHub Release（正式标签如 `v3.0.0` 发正式 Release，带 `-` 后缀如 `v3.0.0-rc.1` 自动标 `--prerelease`）。Actions 里手动 `workflow_dispatch` 只上传产物，即使点在某个标签上也不发 Release。不要 force-push `main`。
 
 发布步骤：
 
-1. 含该 workflow 的提交就是要标记的那一次提交。
-2. `git tag -a v0.1.0-first-usable <提交> -m "yunqiagent 0.1.0 first-usable packs"`
-3. `git push origin v0.1.0-first-usable`
+1. 含发布变更与门禁通过的提交就是要标记的那一次提交。
+2. `git tag -a v3.0.0 <提交> -m "YunqiAgent 3.0.0 release"`
+3. `git push origin v3.0.0`
 4. 等 Release packs 工作流变绿。资产出现在上面的标签页，旁边有一份压缩包的 `SHA256SUMS`。
 
 ## 准备
 
-1. Rust。根清单 `Cargo.toml` 写的是 `rust-version = "1.85"`，edition 2024。1.83 读不了这份清单。仓库没有 `rust-toolchain` 文件。CI 用 stable，见 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml)。装当前 stable 即可，不必对齐台账里某一次验证用过的编译器小版本。
+1. Rust。仓库根目录已提供 [`rust-toolchain.toml`](../rust-toolchain.toml)，**锁定工具链为 `1.90.0`**（附 `rustfmt`、`clippy` 组件，避免新版 LLVM 在 arm64 树莓派上的已知崩溃）；根清单 `Cargo.toml` 声明 `rust-version = "1.85"`、edition 2024。首次进入仓库由 rustup 自动拉取 `1.90.0`。另：可选特性 `yq-plugin --features wasm`（默认关闭）因 `wasmtime 51` 要求 `rustc >= 1.97`，[`.github/workflows/ci.yml`](../.github/workflows/ci.yml) 仅对该单一步骤临时使用 `1.97.0`。
 2. 带 pgvector 的 PostgreSQL。仓库自带的是 [`docker-compose.yml`](../docker-compose.yml)，镜像名 `pgvector/pgvector:pg17`，端口只绑 `127.0.0.1:5432`。
 3. 一个不会提交进 git 的数据库口令和 LLM 令牌。下面的示例只用占位符。
 
@@ -126,7 +126,7 @@ postgres://yunqi:<你的口令>@127.0.0.1:5432/yunqiagent
 "$YQ" migrate
 ```
 
-成功时打印「数据库迁移完成」。没有 `vector` 扩展时，`001` 会失败，这是预期，换带 pgvector 的库再跑。
+成功时打印内嵌迁移数量（3.0.0 共 29 个迁移：`001`–`029`）和「数据库迁移完成」。没有 `vector` 扩展时，`001` 会失败，这是预期，换带 pgvector 的库再跑。
 
 ## 冒烟
 
@@ -177,18 +177,28 @@ postgres://yunqi:<你的口令>@127.0.0.1:5432/yunqiagent
 
 听一个回环端口不是跨机器验收，也不是断电验收。
 
-## serve，以及并不存在的 serve-api
+## 服务、Gateway 与 3.0 核心入口（以及不存在的 `serve-api`）
 
-仓库里没有名为 `serve-api` 的命令。不要找一个 HTTP 端口来当「API 已就绪」。
+仓库里依然没有名为 `serve-api` 的命令；**3.0.0 起跨端 HTTP + WebSocket API 入口为 `yunqiagent gateway`**。
 
-| 命令 | 实际做什么 | 第一天怎么处理 |
+| 命令 | 实际做什么 | 第一天 / 安全处理建议 |
 | --- | --- | --- |
-| `yunqiagent serve` | OneBot11 服务，外加心跳 | 先别开。模板里的反向端点是 `0.0.0.0:6700`，会听所有网卡。非回环要配 `YQ_ONEBOT_ACCESS_TOKEN`。主机工具只给 `YQ_TRUSTED_ONEBOT_USER_ID` 指向的那个私聊 |
+| `yunqiagent gateway [--bind <addr>] [--token <tok>]` | 统一跨端 HTTP + WebSocket 网关（`/health`、`/api/v1/status`、`/api/v1/sessions`、`/api/v1/sessions/:id/messages`、`/api/v1/chat`、`/api/v1/audit`、`/api/v1/memory/:id/restore`、`/ws`） | 默认监听 `127.0.0.1:7430`。**监听非回环地址时若 `auth_token` 为空会 fail-closed 拒绝启动**；跨机暴露必须配 `--token`、`[gateway].auth_token` 或 `YQ_GATEWAY_TOKEN` 并前置 TLS/Tailscale，建议同时开启 `[hub].interactive_workspace`。同 `session_id` 并发聊天自动走会话互斥锁（返回 HTTP `409` / WS `busy`），HTTP 读超时 15s（`408`）、请求体上限 1 MiB（`413`） |
+| `yunqiagent serve` | OneBot11 服务，外加心跳 | 先别开。模板里的反向端点是 `0.0.0.0:6700`，会听所有网卡。非回环要配 `YQ_ONEBOT_ACCESS_TOKEN`。主机工具默认只给 `YQ_TRUSTED_ONEBOT_USER_ID` 指向的私聊，或按 `[remote_auth]` 分级授权 |
 | `yunqiagent serve-kenkin` | 连 Kenkin 的反向 WebSocket | 需要你自己的令牌，写在 `[kenkin]`，不要提交 |
 | `yunqiagent serve-official --probe` | 用官方机器人凭据取 token 并查机器人信息，然后退出 | 有自己的 AppID / Secret 才跑。成功只说明网关认这个机器人，不是 Life 分享已经送到 QQ |
-| `yunqiagent master` | Worker 的 WebSocket 控制面 | 见上一节，只绑你显式给出的地址 |
+| `yunqiagent master` | Worker 的 WebSocket 控制面（协议 v3） | 见上一节，只绑你显式给出的地址 |
 
 官方机器人凭据放在 `[qq_official]` 的 `app_id` / `client_secret`，或环境变量 `QQ_OPEN_APPID` / `QQ_OPEN_SECRET`。Life 主动私聊收件人是 `YQ_LIFE_OFFICIAL_C2C_OPENID`。这些都留在本机。
+
+### 3.0.0 新增配置段速查（`~/.yunqiagent/config.toml`）
+
+全字段均为 `#[serde(default)]`，老配置文件缺段即可平滑升级：
+
+- **`[gateway]`**：`bind = "127.0.0.1:7430"`、`auth_token = ""`（可用 `YQ_GATEWAY_TOKEN` 或 `--token` 覆盖）、`enable_outbox_push = true`（将 `partner_outbox` 路由到 `gateway` 的主动事件实时推送给 `/ws` 客户端）。
+- **`[vision]`**：`enabled = false`、`detail = "auto"`（`auto` / `low` / `high`）、`max_images = 4`（`1..=8`）。开启后支持 OpenAI Vision `image_url` 与本地图片 base64 编码直传（例如 Gateway `/api/v1/chat` 的 `images` 字段）；未启用或模型不支持视觉时自动优雅降级为文字描述。
+- **`[remote_auth]`**：`admin_users = []`（支持 `user_openid` / `c2c:<openid>` / `private:<qq>` / `<qq>`）、`readonly_tools`（默认 `read`/`search`/`fetch`/`memory`/`todo`/`ask_user`/`persona`）、`confirm_write_tools`（默认 `write`/`edit`/`bash`/`delegate`/`distributed_task`）、`confirm_ttl_secs = 300`。私聊管理员直通只读工具（群聊永不自动提权），写操作通过 `/request-write <tool> <desc>` 生成一次性短码 `CFM-xxxx` 并回复 `/confirm <code>`（或 `确认 <code>`）核销；非授权用户仍保持最小权限（`memory`/`todo`/`ask_user`）。
+- **`[compaction]`**：`enabled = true`、`context_window`、`trigger_tokens`、`target_tokens`、`trigger_ratio = 0.70`、`target_ratio = 0.35`、`masking_trigger_ratio = 0.48`、`masking_min_chars = 500`、`masking_keep_recent = 4`、`keep_recent_messages = 8`、`max_summary_chars = 3200`、`spill_masked_outputs = true`、`spill_dir`、`pre_compaction_flush = true`、`model_windows = {}`；并支持 `YQ_AUTO_COMPACT` / `YQ_AUTO_COMPACT_CONTEXT_WINDOW` / `YQ_AUTO_COMPACT_TRIGGER_TOKENS` / `YQ_AUTO_COMPACT_TARGET_TOKENS` / `YQ_AUTO_COMPACT_TRIGGER_RATIO` / `YQ_AUTO_COMPACT_TARGET_RATIO` / `YQ_AUTO_COMPACT_MASKING_RATIO` / `YQ_AUTO_COMPACT_KEEP_RECENT` / `YQ_AUTO_COMPACT_SPILL_DIR` 覆盖。Stage 1 零模型成本遮罩旧工具输出，Stage 2 压缩前自动提取高价值记忆并做六槽位滚动摘要，迁移 `029` 持久化检查点实现五端跨重启恢复且零污染 KV-cache 固定前缀。
 
 ## 已知缺口
 

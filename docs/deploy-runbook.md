@@ -90,7 +90,7 @@ CARGO_BUILD_JOBS=1 scripts/rebuild-after-sync.sh
 yunqiagent migrate
 ```
 
-新版本会先打一行内嵌清单，再打库里的实际版本：
+新版本会先打一行内嵌清单，再打库里的实际版本（3.0.0 源码共内嵌 29 个迁移 `v1 → v29`；2026-12-11 那次真机实测基线为 `v11 → v23`）：
 
 ```
 内嵌迁移: 23 个（v1 → v23，编译期静态嵌入，改名/删文件都会改变这一行）
@@ -104,20 +104,53 @@ yunqiagent migrate
 
 看到 `库比二进制新` 这一行，说明你装的是旧二进制，回去重装。
 
-## 五、装机与重启
+## 五、装机、systemd 标准模板与重启
+
+仓库 `systemd/` 目录已提供 3.0.0 参数化标准单元模板（含重启熔断 `StartLimitIntervalSec=300` / `StartLimitBurst=5` 与最小权限加固，**无任何旧主机硬编码路径**）：
+
+| 模板文件 | 作用域 | 对应入口与用途 |
+| --- | --- | --- |
+| `systemd/yunqiagent.service` | 系统级 | `yunqiagent serve`（OneBot11 服务） |
+| `systemd/yunqiagent-official.service` | 系统级 | `yunqiagent serve-official`（QQ 开放平台官方机器人） |
+| `systemd/yunqiagent-kenkin.service` | 系统级 | `yunqiagent serve-kenkin`（Kenkin Chat OneBot v11） |
+| `systemd/yunqiagent-gateway.service` | 系统级 | `yunqiagent gateway --bind 127.0.0.1:7430`（3.0 统一跨端 HTTP + WS 网关；非回环强制配置 `YQ_GATEWAY_TOKEN`） |
+| `systemd/yunqiagent-worker.service` | 用户级（`--user`） | `yunqiagent-worker run`（分布式执行器，配合 `KillMode=control-group` 清理进程树） |
+
+**已有生产机升级（仅替换二进制，不动现网 unit）**：
 
 ```bash
 sudo install -m 0755 target/release/yunqiagent /usr/local/bin/yunqiagent
 install -m 0755 target/release/yunqiagent-worker ~/.local/bin/yunqiagent-worker
 
-sudo systemctl restart yunqiagent          # 系统级（serve-official 等）
+sudo systemctl restart yunqiagent          # 系统级（serve-official / gateway 等）
 systemctl --user restart yunqiagent-worker # 用户级 worker
+```
+
+**新机首次安装或经人工 diff 审查后更新 unit**：
+
+`systemd/install-official.sh` 已默认 fail-closed 保护：未显式传入 `--i-understand-override` 时拒绝覆写。务必先用 `--dry-run` 预览渲染后的 unit，再决定是否带 `--backup-dir` 与 `--i-understand-override` 执行：
+
+```bash
+# 1) 预览渲染结果（零写入、不调 systemctl）
+bash systemd/install-official.sh --dry-run \
+  --unit-name yunqiagent-gateway.service \
+  --service-user <低权限用户名> --home-dir <用户家目录> --workspace-dir <工作区目录>
+
+# 2) 确认无误后带备份与显式确认开关安装
+sudo bash systemd/install-official.sh --i-understand-override \
+  --unit-name yunqiagent-gateway.service \
+  --service-user <低权限用户名> --home-dir <用户家目录> --workspace-dir <工作区目录> \
+  --backup-dir /var/backups/yunqiagent-systemd
+
+# 3) 用户级 Worker 安装（同样先 --dry-run，再加 --i-understand-override）
+bash systemd/install-official.sh --user --dry-run --unit-name yunqiagent-worker.service
 ```
 
 重启后确认：
 
 ```bash
 systemctl is-active yunqiagent
+systemctl is-active yunqiagent-gateway     # 若启用了跨端网关
 systemctl --user is-active yunqiagent-worker
 journalctl -u yunqiagent -n 30 --no-pager
 ```

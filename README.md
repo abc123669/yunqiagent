@@ -5,7 +5,7 @@
 ### 让智能跨越时间，让陪伴不止于此。
 
 ![Rust](https://img.shields.io/badge/Rust-核心运行时-DEA584?style=for-the-badge&logo=rust&logoColor=white)
-![Version](https://img.shields.io/badge/Version-2.0--Dev-6366F1?style=for-the-badge)
+![Version](https://img.shields.io/badge/Version-3.0.0-6366F1?style=for-the-badge)
 ![PostgreSQL](https://img.shields.io/badge/PostgreSQL-持久化记忆-4169E1?style=for-the-badge&logo=postgresql&logoColor=white)
 ![AI](https://img.shields.io/badge/AI-Autonomous_Agent-0D9488?style=for-the-badge)
 
@@ -118,31 +118,41 @@ YunqiAgent 的本体专注于认知、记忆、规划、决策与陪伴，将复
 
 <div align="center">
 
-![Tests](https://img.shields.io/badge/Regression_Tests-873_Passed-22C55E?style=flat-square)
-![Database](https://img.shields.io/badge/PostgreSQL_Tests-21_Passed-22C55E?style=flat-square)
-![Protocol](https://img.shields.io/badge/Distributed_Protocol-V2-6366F1?style=flat-square)
-![Status](https://img.shields.io/badge/Status-Active_Development-F59E0B?style=flat-square)
+![Tests](https://img.shields.io/badge/Regression_Tests-1208_Passed-22C55E?style=flat-square)
+![Database](https://img.shields.io/badge/PostgreSQL_Tests-40_Passed-22C55E?style=flat-square)
+![Protocol](https://img.shields.io/badge/Distributed_Protocol-V3-6366F1?style=flat-square)
+![Toolchain](https://img.shields.io/badge/Rust_Toolchain-1.90.0-DEA584?style=flat-square)
+![Status](https://img.shields.io/badge/Status-3.0.0_Release_Prep-0D9488?style=flat-square)
 
 </div>
 
-目前已完成 2.0-D（受约束自主任务委托、经验学习质量评分与行为质量评测、长期生活循环归档与定时提醒）的软件研发与单元测试；跨物理机断电与 2/6/24h 硬件浸泡脚本已就位，待双机实跑验收后即可封版 2.0。
+当前工作区版本已推进至 **`3.0.0`**（19 个 Rust crate，PostgreSQL 迁移 `001`–`029`，仓库根目录 `rust-toolchain.toml` 锁定 `rustc 1.90.0`），已完成伙伴级全量演进（`028_partner_evolution.sql`）、上下文压缩引擎 v2（`029_compaction_checkpoints.sql`）与统一跨端 HTTP + WebSocket 网关安全加固。工作区回归实测 **1208 passed / 0 failed / 41 ignored**，其中全部 **40 条 PostgreSQL+pgvector 真库集成用例**已在独立隔离实例上 **40/40 通过**。
 
-- [x] Rust 核心运行时
-- [x] Master / Worker 分布式执行
-- [x] 持久化任务与故障恢复
-- [x] 长期记忆基础设施
-- [x] 世界模型与目标引擎
-- [x] 原生多轮工具调用
-- [x] Master 独立结果核验
-- [x] 真实 LLM 认知闭环
-- [x] 真实外部 Agent 分布式执行
-- [x] 受约束的自主任务委托（策略白名单 / 配额 / 审批与边界内自动提交）
-- [x] 经验学习与行为质量评测（贝叶斯质量分 / 衰减排序 / 离线行为回归套件）
-- [x] 完整的长期自主生活循环（定时提醒 / 跨端本地通知 / REPL 自动会话归档与 `--continue`）
-- [ ] 跨物理机器与长期耐久验收（脚本已补齐，待双物理机断电与 2/6/24h soak 实跑）
-- [ ] Personal Agent OS
-- [ ] 自适应交互与多设备协同
-- [ ] 跨模型的长期人格与身份连续性
+> **诚实边界**：`DIST-04` 仍为「部分修复 / 未验收」——已完成 5 分钟（300s）短档 `stage3_soak` 与单机断连/强杀演练，但 **2h / 6h / 24h 正式长档 soak、双物理机断连与真实掉电浸泡**尚未在双机硬件验收，全部执行器适配器 `replay_capability` 仍为 `unproven`；`yq-plugin` 仍为独立实验库（未接入运行时，可选 `--features wasm` 需 `rustc >= 1.97`）；`yq-mcp` 属于 3.1 路线图。
+
+- [x] Rust 核心运行时（`3.0.0` / `rust-toolchain.toml` 锁定 `1.90.0`）
+- [x] Master / Worker 分布式执行（协议 v3 租约撤销与启动围栏）
+- [x] 持久化任务与故障恢复（迁移 `001`–`029` 纯追加）
+- [x] 长期记忆基础设施与伙伴级生命周期（冲突自动 `superseded`、睡眠整理、冷归档与一键恢复、三层伙伴记忆、RRF 语境重排）
+- [x] 上下文压缩引擎 v2（`[compaction]` 自适应水位、Stage 1 `[OBS_MASKED]` 观测遮罩 + Stage 2 六槽位摘要、压缩前记忆外溢与跨重启 Epoch 检查点无损恢复）
+- [x] 统一跨端 HTTP + WebSocket 网关（`yunqiagent gateway`：非回环 fail-closed 强鉴权、同会话并发锁、读超时与 1 MiB 限流、`/ws` 实时同步与 `partner_outbox` 主动推送）
+- [x] 多模态视觉桥接（`[vision]` OpenAI Vision `image_url` / 本地图片 base64 编码与非视觉模型优雅降级）
+- [x] 远程聊天本人分级授权（`[remote_auth]` 管理员只读直通 + 写操作 `/request-write` 与 `/confirm <code>` 二次确认门禁）
+- [x] 世界模型、目标引擎与受约束的自主任务委托（策略白名单 / 配额 / 审批、贝叶斯经验质量分、14 项内置行为与伙伴感回归评测 `state eval-report`）
+- [x] 原生多轮工具调用、主动反问 `ask_user`、双轨扮演（`yq-actor`）与自维护人格快照回滚（`persona rollback`）
+- [x] 完整的长期自主生活循环（24h 作息打扰成本模型、定时提醒 `life remind`、跨端主动路由 `partner_outbox`、REPL 自动归档与 `--continue`）
+- [ ] 跨物理机器断连、真实掉电与 2/6/24h 正式长档 soak 验收（`DIST-04` 保持未关闭）
+- [ ] 插件运行时接入（`yq-plugin`）与 MCP 客户端（`yq-mcp`，3.1 路线图）
+- [ ] Personal Agent OS 与多设备深度协同
+
+## 🧭 3.0.0 核心新入口速览
+
+| 入口 / 配置段 | 启动或配置方式 | 关键能力与安全边界 |
+| --- | --- | --- |
+| **跨端网关 (`gateway`)** | `yunqiagent gateway [--bind <addr>] [--token <tok>]`<br>配置 `[gateway]` / `YQ_GATEWAY_TOKEN` | REST（`/health`、`/api/v1/status`、`/api/v1/sessions`、`/api/v1/sessions/:id/messages`、`/api/v1/chat`、`/api/v1/audit`、`/api/v1/memory/:id/restore`）+ `/ws` 实时同步与推送；默认仅听 `127.0.0.1:7430`，监听非回环且 token 为空时 **fail-closed 拒绝启动** |
+| **多模态视觉 (`[vision]`)** | `~/.yunqiagent/config.toml` 配置 `[vision]`（`enabled`、`detail = "auto"`、`max_images = 4`） | 支持 OpenAI Vision `image_url` 与本地图片 base64 直传（如 Gateway `POST /api/v1/chat` 的 `images` 字段）；关闭或模型不支持视觉时自动优雅降级 |
+| **远程分级授权 (`[remote_auth]`)** | `~/.yunqiagent/config.toml` 配置 `[remote_auth]`（`admin_users`、`readonly_tools`、`confirm_write_tools`、`confirm_ttl_secs = 300`） | 私聊管理员默认直通只读工具（群聊永不提权），写/高危工具走 `/request-write <tool> <desc>` 生成一次性 `CFM-xxxx` 确认码，回复 `/confirm <code>`（或 `确认 <code>`）核销 |
+| **自适应压缩 (`[compaction]`)** | `~/.yunqiagent/config.toml` 配置 `[compaction]` 或 `YQ_AUTO_COMPACT*` 环境变量 | 按模型窗口动态计算水位，Stage 1 零成本 `[OBS_MASKED]` 观测遮罩 + Stage 2 压缩前记忆外溢与六槽位摘要，迁移 `029` 持久化检查点五端跨重启无损恢复且零污染 KV-cache 固定区 |
 
 ## 🗺️ Roadmap
 
@@ -153,11 +163,9 @@ YunqiAgent 的本体专注于认知、记忆、规划、决策与陪伴，将复
 | 2.0-B | Cognitive Loop · 认知闭环 | ✅ |
 | 2.0-C | Real Intelligence · 真实模型认知 | ✅ 核心验证 |
 | 2.0-D | Constrained Autonomy · 约束自主 | ✅ 软件完成 |
-| 2.0 Release | Reliable Companion · 长期稳定运行 | 🚧 待双机与长时 soak 验收 |
-| 2.1 | Continuous Growth · 持续成长 | 📋 |
-| 2.2 | Personal Agent OS · 个人智能系统 | 📋 |
-| 2.3 | Adaptive Interface · 自适应交互 | 📋 |
-| 3.0 | Beyond Time · 跨越时间的伙伴 | 🌌 |
+| 3.0.0 | Partner Runtime · 伙伴演进 + 压缩 v2 + 跨端网关 | ✅ 软件与隔离真库完成（`DIST-04` 硬件长跑待双机验收） |
+| 3.1 | Plugin Runtime & MCP Client (`yq-plugin` / `yq-mcp`) | 📋 规划中 |
+| 3.2+ | Personal Agent OS · 多设备深度协同与跨模型人格连续性 | 🌌 长期演进 |
 
 ## 🛠️ Technology Stack
 
@@ -184,7 +192,7 @@ YunqiAgent 的本体专注于认知、记忆、规划、决策与陪伴，将复
 
 ## 从源码跑起来
 
-桌面和 TUI 不是这条线的前提。第一版可用的命令行与 Worker 包在预发布 [v0.1.0-first-usable](https://github.com/abc123669/yunqiagent/releases/tag/v0.1.0-first-usable)（Linux x86_64 的 tar.gz、Windows x86_64 的 zip）。想尽快聊上：解压发布包后跑 `bash scripts/quickstart.sh`（Windows 是 `scripts\quickstart.ps1`），它起库、迁移、问你要模型 API，然后进 REPL——见 [docs/quickstart.md](docs/quickstart.md)。也可以按 [docs/first-usable.md](docs/first-usable.md) 从源码编译 `yunqiagent` 和 `yunqiagent-worker`。本仓库没有单独的 Linux 图形桌面；Windows 图形客户端不在这个包里，已有该客户端时走 `desktop-stdio`。这不是 2.0 正式版。
+桌面和 TUI 不是这条线的前提。3.0.0 命令行主程序与 Worker 多架构发行包见 [v3.0.0](https://github.com/abc123669/yunqiagent/releases/tag/v3.0.0)（Linux x86_64/arm64 的 tar.gz、Windows x86_64/x86/arm64 的 zip，以发布页实际上传产物为准）。想尽快聊上：解压发行包后跑 `bash scripts/quickstart.sh`（Windows 是 `scripts\quickstart.ps1`），它起库、迁移（`001`–`029`）、问你要模型 API，然后进 REPL——见 [docs/quickstart.md](docs/quickstart.md)。也可以按 [docs/first-usable.md](docs/first-usable.md) 使用 `rust-toolchain.toml` 锁定的 `rustc 1.90.0` 从源码编译 `yunqiagent` 和 `yunqiagent-worker`。如需常驻部署，请参考 `systemd/` 下的 3.0 参数化模板与 [docs/deploy-runbook.md](docs/deploy-runbook.md)。本仓库没有单独的 Linux 图形桌面；Windows 图形客户端不在这个包里，已有该客户端时走 `desktop-stdio`。DIST-04 的跨物理机断连与 2/6/24h 真实掉电浸泡仍待双机硬件验收，完整变更见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 🤝 Contributing
 

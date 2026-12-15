@@ -1,0 +1,71 @@
+# ═══════════════════════════════════════════════════════════════
+#  YunqiAgent 3.0 systemd 服务单元模板（统一跨端 HTTP + WebSocket Gateway）
+#
+#  使用前请替换下文模板占位符，或通过参数化安装脚本先预览：
+#    bash systemd/install-official.sh --dry-run \
+#      --unit-name yunqiagent-gateway.service \
+#      --service-user <USER> --home-dir <HOME> --workspace-dir <WORKSPACE>
+#
+#  安全红线（YunqiAgent 3.0.0 fail-closed）：
+#    1. 默认仅绑定本机回环 `127.0.0.1:7430`；如需对局域网或 Tailnet 暴露，
+#       必须先在 @YQ_HOME@/.yunqiagent/service.env 中配置强随机 `YQ_GATEWAY_TOKEN`
+#       （或在 config.toml 的 `[gateway].auth_token` 中配置），否则 gateway 会直接
+#       fail-closed 拒绝启动。
+#    2. Bearer Token 不提供传输加密；跨机访问强烈建议置于 Tailscale 或 TLS 反向代理之后。
+#    3. 强烈建议同时在 config.toml 配置 `[hub].interactive_workspace = "@YQ_WORKSPACE@"`
+#       并维持本 unit 的 ProtectSystem=strict 最小权限配置。
+# ═══════════════════════════════════════════════════════════════
+
+[Unit]
+Description=YunqiAgent 3.0 (Unified HTTP + WebSocket Gateway)
+After=network-online.target
+Wants=network-online.target
+# 重启熔断：5 分钟内连续异常重启超过 5 次即停止
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=@YQ_USER@
+Group=@YQ_GROUP@
+WorkingDirectory=@YQ_HOME@
+
+Environment=RUST_LOG=yq_cli=info,info
+Environment=NO_PROXY=127.0.0.1,localhost
+Environment=no_proxy=127.0.0.1,localhost
+# 建议将 DATABASE_URL、YQ_LLM_API_KEY、YQ_GATEWAY_TOKEN 放入 600 权限的外部环境文件
+EnvironmentFile=-@YQ_HOME@/.yunqiagent/service.env
+
+# 默认监听回环 127.0.0.1:7430；监听非回环地址时务必设置 YQ_GATEWAY_TOKEN
+ExecStart=@YQ_BIN@ gateway --bind 127.0.0.1:7430
+
+Restart=on-failure
+RestartSec=5s
+KillMode=control-group
+
+# ── 资源约束 ──
+MemoryHigh=180M
+MemoryMax=300M
+MemoryAccounting=true
+
+# ── 最小权限安全加固 ──
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictNamespaces=true
+CapabilityBoundingSet=
+UMask=0077
+ReadWritePaths=@YQ_HOME@/.yunqiagent @YQ_WORKSPACE@
+
+# ── 日志 ──
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

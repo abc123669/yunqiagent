@@ -1,60 +1,62 @@
 # ═══════════════════════════════════════════════════════════════
-#  yunqiagent Kenkin Chat 接入服务（好友自研聊天软件，OneBot v11）
+#  YunqiAgent 3.0 systemd 服务单元模板（Kenkin Chat 接入，OneBot v11）
 #
-#  安装：
-#    sudo cp systemd/yunqiagent-kenkin.service /etc/systemd/system/
-#    sudo systemctl daemon-reload
-#    sudo systemctl enable --now yunqiagent-kenkin
+#  使用前请替换下文模板占位符，或通过参数化安装脚本先预览：
+#    bash systemd/install-official.sh --dry-run \
+#      --unit-name yunqiagent-kenkin.service \
+#      --service-user <USER> --home-dir <HOME> --workspace-dir <WORKSPACE>
 #
-#  查看日志：
-#    journalctl -u yunqiagent-kenkin -f
-#
-#  凭据：~/.yunqiagent/config.toml 的 [kenkin] 段（600 权限）
-#
-#  ⚠️ 与 yunqiagent-official.service 是**独立**的两个 bot 通道，
-#    互不影响，可同时运行。
+#  凭据与隔离建议：
+#    - Kenkin 令牌放 @YQ_HOME@/.yunqiagent/config.toml 的 [kenkin] 段（权限 600）。
+#    - 与 yunqiagent-official.service 相互独立，可并行运行。
+#    - 如需为 Kenkin 通道配置网络代理，请在 service.env 中设置 HTTPS_PROXY / NO_PROXY，
+#      切勿把内网 IP 或代理凭据硬编码进仓库模板。
 # ═══════════════════════════════════════════════════════════════
 
 [Unit]
-Description=yunqiagent —— 云栖 AI Agent（Kenkin Chat 接入）
-After=network-online.target docker.service
+Description=YunqiAgent 3.0 (Kenkin Chat OneBot v11 Service)
+After=network-online.target
 Wants=network-online.target
+# 重启熔断：5 分钟内连续异常重启超过 5 次即停止
+StartLimitIntervalSec=300
+StartLimitBurst=5
 
 [Service]
 Type=simple
-User=yq
-Group=yq
-WorkingDirectory=/home/yq
+User=@YQ_USER@
+Group=@YQ_GROUP@
+WorkingDirectory=@YQ_HOME@
 
-# ── 环境 ──
-# 内网网关（192.168.0.99:3020）绕开代理直连；KEN 走代理更稳
-Environment=RUST_LOG=yq_kenkin=info,yq_cli=info,info
-Environment=NO_PROXY=192.168.0.99,127.0.0.1,localhost
-Environment=no_proxy=192.168.0.99,127.0.0.1,localhost
+Environment=RUST_LOG=yq_cli=info,info
+Environment=NO_PROXY=127.0.0.1,localhost
+Environment=no_proxy=127.0.0.1,localhost
+EnvironmentFile=-@YQ_HOME@/.yunqiagent/service.env
 
-ExecStart=/usr/local/bin/yunqiagent serve-kenkin
+ExecStart=@YQ_BIN@ serve-kenkin
 
-# 崩溃自动重启（配合启动循环守卫：连续重启会被记入 restart_history.txt 并告警）
-Restart=always
+Restart=on-failure
 RestartSec=5s
+KillMode=control-group
 
-# ── 内存约束（树莓派 4B / 4GB）──
-MemoryHigh=120M
-MemoryMax=180M
+# ── 资源约束（按宿主机规格调整）──
+MemoryHigh=180M
+MemoryMax=300M
 MemoryAccounting=true
 
-# ── 安全加固 ──
-# 与 official 服务同策略：ProtectSystem=full / ProtectHome=no，
-# 保证 agent 仍能跑 shell 命令 + 读写 home 与 U盘。
+# ── 最小权限安全加固 ──
 NoNewPrivileges=true
 PrivateTmp=true
-ProtectSystem=full
-ProtectHome=no
+ProtectSystem=strict
+ProtectHome=read-only
 ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectControlGroups=true
 RestrictSUIDSGID=true
-ReadWritePaths=/home/yq /mnt/kingston-data
+LockPersonality=true
+RestrictNamespaces=true
+CapabilityBoundingSet=
+UMask=0077
+ReadWritePaths=@YQ_HOME@/.yunqiagent @YQ_WORKSPACE@
 
 # ── 日志 ──
 StandardOutput=journal

@@ -1,4 +1,4 @@
-# YunqiAgent 2.0 开发台账
+# YunqiAgent 2.0 → 3.0.0 开发台账
 
 ## 2026-11-27 源码基线
 
@@ -39,10 +39,10 @@
 | LIFE-01 | P1 | 部分修复 | 官方分享路径把占坑和送达拆开（迁移 023）。同一候选只有一条通知。发送还没开始的过期占坑可以接手；已经进入 attempting，或后续分片失败，都失败关闭，不标 sent，也不整段重发。`logged` 只记意图，不计 `shares_sent`。没有线上渠道验收，也没有 soak |
 | DIST-04 | P1 | 部分修复 | 软件控制已接入，真实断电浸泡未做，不能记为验收通过。协议升到 v3，注册时双方都拒绝非 v3 对端。Master 拒绝续租时发 RevokeLease。连接还在时，未应答续租要满 60 秒才围栏，并且不超过授予的 `lease_expires_at`。断线后停在 `lease_expires_at` 加 15 秒宽限，即使没有 RevokeLease。回执是 LeaseFenced。迁移 022 的 replay_capable 默认 false，当前适配器都是 unproven，确认重放不会把它们重新排队。没有执行证据的 v2 未授权预约仍可自动重领 |
 | HUB-01 | P2 | 第一步 | 默认 `hub submit` 只把任务入队为 queued，不自行启动。serve / `Hub::boot` 的常驻消费者只领取还没有 execution 行的 queued 任务。running、orphaned、recovered_unknown 不自动重放。`--wait` 只做本机验证。工作台的只读一侧（`hub tasks`）2026-12-09 已补全：列全部九种任务状态，并显示失败原因/备注（共享脱敏、单行、按字符截断）；`hub retry` 2026-12-09 补上第一个恢复动作：把 `failed` / `cancelled` / `needs_review` 复制成新的 `queued` 任务，`payload.retry_of` 记来源，原任务一行不改（同轮补上存活检查口径 `states::LIVE_PROCESS`：`starting` / `running` / `recovered_unknown` 一律拒绝，`recovered_unknown` 是 pid 仍存活、只是 Hub 无法接管）；`hub capacity` 2026-12-09 补上动态能力发现的只读一侧（类型 / 启用 / 可路由 / 并发上限 / 活跃 / 可用 / 版本 / 探测时间 / 路径，另列未回填执行器的 auto 领取）；`hub retry --process-dead-confirmed` 2026-12-09 补上重驱动：`recovered_unknown`（pid 仍存活、Hub 无法接管）必须由操作员确认进程已退出才放行，放行前仍实测 pid，`starting` / `running` 不被解锁。本步不把 DIST-04、soak 或跨机断电记为验收通过 |
-| CTX-01 | P2 | 待办 | 已有静态前缀、预算、部分 Provider 备用链。按任务动态工具、缓存命中可观测、成本模型路由和上下文溢出主动压缩尚未统一 |
+| CTX-01 | P2 | 部分修复 | 3.0.0 上下文压缩引擎 v2（迁移 `029_compaction_checkpoints.sql`、`[compaction]` 配置与 `YQ_AUTO_COMPACT*`）已落地自适应水位、Stage 1 `[OBS_MASKED]` 观测遮罩、Stage 2 压缩前记忆外溢与六槽位摘要及五端跨重启检查点恢复（KV-cache 固定区零污染）。按成本自动路由模型、Provider 缓存命中率长期可观测与按任务动态裁剪工具子集尚未统一 |
 | CKP-01 | P2 | 待办 | 本地 JSONL 检查点适用于审计和人工恢复。缺少安全自动重放和完整变更对账。/stop 回滚与工具退出窗口仍需压力测试 |
 | COG-01 | P2 | 第一阶段 | 世界事实和目标已持久化，自动 Observe→Learn、Attention、Experience Learning 和 Life Loop 消费尚未实施 |
-| DOC-01 | P3 | 持续 | 旧 README 的路线图与代码进度有漂移，本表记录实际入口和证据。从源码跑 CLI / 服务的朋友入口是 `docs/first-usable.md`，那一页说明怎么编译和冒烟，不是验收 |
+| DOC-01 | P3 | 已对齐 3.0.0 | 已于 2026-12-15 将 `README.md`、`docs/first-usable.md`、`docs/rd-status.md`、`docs/upgrade-ledger.md`、`docs/quickstart.md`、`docs/deploy-runbook.md` 与 `docs/release-rollback.md` 的版本号（`3.0.0`）、工具链（`rust-toolchain.toml` `1.90.0`）、迁移（`001`–`029`）、测试计数及 `gateway`/`[vision]`/`[remote_auth]`/`[compaction]` 入口全部对齐 3.0.0 源码，并配集成测试 `v3_docs_and_systemd_guard` 守门 |
 
 ## 决策与风险
 
@@ -356,3 +356,52 @@ API 变化与影响面（逐条）：
 
 这不改变以下结论：DIST-04 仍无跨物理机与真实断电 soak；SEC-04 仍无线上入口验收；
 LIFE-01 仍没有平台侧送达回执（网关连上只说明「能发」）；Windows 包仍只有静态检查。
+
+---
+
+## YunqiAgent 3.0.0 发布冲刺升级记录（2026-12-15，`feat/v3.0`）
+
+本节登记 `feat/partner-evolution` → `feat/v3.0` 的全部增量迁移、核心入口、安全加固与实证结果。历史 2.0 台账记录保留原样以供溯源；所有未在真实硬件/线上平台跑通的验收项均保持原状态不变。
+
+### 1. 版本、工具链与迁移（`024`–`029`）
+
+- **版本号与工作区**：根 `Cargo.toml` 的 `[workspace.package].version` 与全部 19 个工作区 crate（含 `Cargo.lock`）已升级为 **`3.0.0`**；`yunqiagent --version`、`yunqiagent-worker --version`、`desktop-stdio` 与 `gateway /health` 均返回 `3.0.0`。发布工作流 `.github/workflows/release-packs.yml` 已支持 `v3.*` 标签并按是否含 `-` 自动判定正式 Release / `--prerelease`。
+- **工具链锁定**：仓库根目录 `rust-toolchain.toml` 锁定 **`rustc 1.90.0`**（附 `rustfmt`、`clippy` 组件），解决新版 LLVM 在 aarch64（树莓派）上的段错误。`yq-plugin --features wasm`（默认关闭）因 `wasmtime 51` 要求 `rustc >= 1.97`，仅在 CI 独立一步临时用 `1.97.0`。
+- **纯追加 SQL 迁移（共 29 个，`001`–`029`）**：
+  - `024_constrained_delegation.sql`：目标级受约束自主委托策略与审批；
+  - `025_experience_quality.sql`：经核验经验的贝叶斯质量分与行为评测运行记录；
+  - `026_life_reminders.sql`：定时提醒调度与投递状态；
+  - `027_actor_runtime.sql`：双轨扮演人格与表达样本持久化；
+  - `028_partner_evolution.sql`：伙伴级全量演进（记忆召回统计分区表外键、冲突自动 `superseded` 与软遗忘冷归档、审计日志、三层伙伴记忆 `memory_anchors`、关系状态、24h 作息直方图 `partner_presence`、主动性决策日志与多端 `partner_outbox`）；
+  - `029_compaction_checkpoints.sql`：长上下文压缩检查点持久化与五端跨重启无损重建。
+
+### 2. 3.0.0 核心新入口与安全加固
+
+- **统一跨端 HTTP + WebSocket 网关（`yunqiagent gateway`）**：
+  - 入口：`yunqiagent gateway [--bind <addr>] [--token <token>]`，配置段 `[gateway]`（默认 `bind = "127.0.0.1:7430"`、`auth_token = ""`、`enable_outbox_push = true`）与环境变量 `YQ_GATEWAY_TOKEN`。
+  - 端点：REST（`/health`、`/api/v1/status`、`/api/v1/sessions`、`/api/v1/sessions/:id/messages`、`/api/v1/chat`、`/api/v1/audit`、`/api/v1/memory/:id/restore`）+ `/ws` 实时同步与 `partner_outbox` 主动推送。
+  - **3.0.0 安全加固**：监听非回环地址且 `auth_token` 为空时 **fail-closed 拒绝启动**；同 `session_id` 并发对话走会话互斥锁返回 HTTP `409 Conflict` / WS `busy`；HTTP 请求头/体 15s 读超时（`408`）与 1 MiB 请求体硬上限（`413`）；所有错误响应统一经过 `yq_redact::redact_secrets` 脱敏。
+- **多模态视觉桥接（`[vision]`）**：配置段 `[vision]`（`enabled = false`、`detail = "auto"`、`max_images = 4`），支持 OpenAI Vision `image_url` 与本地图片 base64 编码直传，关闭或模型不支持视觉时自动优雅降级。
+- **远程聊天本人分级授权（`[remote_auth]`）**：配置段 `[remote_auth]`（`admin_users`、`readonly_tools`、`confirm_write_tools`、`confirm_ttl_secs = 300`），仅私聊生效（群聊永不自动提权），管理员直通只读工具，写操作通过 `/request-write <tool> <desc>` 签发一次性 `CFM-xxxx` 确认码并回复 `/confirm <code>`（或 `确认 <code>`）核销。
+- **上下文压缩引擎 v2（`[compaction]`）**：配置段 `[compaction]` 及 `YQ_AUTO_COMPACT*` 环境变量覆盖；Stage 1 零模型成本 `[OBS_MASKED]` 观测遮罩 + 落盘指针，Stage 2 压缩前记忆外溢 + 六槽位滚动摘要 + 确定性零失败兜底，迁移 `029` 检查点五端跨重启恢复，严守 KV-cache 固定区零污染。
+- **systemd 模板防误执行加固（GAP-11）**：`systemd/install-official.sh` 移除全部旧主机硬编码并改为默认 fail-closed（必须显式传入 `--i-understand-override` 才允许写入与操作 systemd，支持 `--dry-run`、全路径参数化、`--user` 与 `--backup-dir`）；补齐 `systemd/yunqiagent-gateway.service` 与 `systemd/yunqiagent-worker.service` 参数化模板（含重启熔断与最小权限建议）并与 `docs/deploy-runbook.md` 对齐。
+
+### 3. 3.0.0 实证结果汇总（2026-12-15）
+
+- **三道工作区门禁（`rustc 1.90.0`）**：
+  - `cargo --locked fmt --check`：通过（0 diff）；
+  - `cargo clippy --locked --workspace --all-targets -- -D warnings`：通过（0 errors、0 warnings）；
+  - `cargo test --workspace --locked --no-fail-fast`：**1208 passed / 0 failed / 41 ignored**（含 1 项 doctest，含 `v3_docs_and_systemd_guard` 5 项守门测试）。
+- **独立 PostgreSQL 16.15 + pgvector 0.8.7 隔离真库验证（Batch 3）**：
+  - 既有 32 条真库用例（含 `011→029` 升级、并发容量、终态围栏、故障切换、steer 窗口等）+ 新增 `024–029` 伙伴/压缩真库集成测试 8 条（已接入 `.github/workflows/db-tests.yml`），**40 / 40 全部通过**；并借真库测试捕获并修复了 `partner_runtime::build_background_self_note` 3 处生产 SQL Schema 缺陷。
+- **打包、短档浸泡与单机断连演练（Batch 4）**：
+  - `scripts/package-first-usable.sh --build --target x86_64-unknown-linux-gnu --version 3.0.0` 成功产出 `dist/yunqiagent-3.0.0-linux-x86_64.tar.gz`，10/10 载荷 SHA256 校验通过；
+  - `stage3_soak` 短档 `YQ_SOAK_SECONDS=300`（实跑 `304.03s`，61 次观察，`0.00%` 错误率，RSS/FD/PG 连接平稳）；
+  - 单机 `stage2_network_smoke.py`、Worker `SIGSTOP`/`SIGCONT` 与 `SIGKILL` 对账演练通过。
+
+### 4. 3.0.0 保持未关闭的诚实边界
+
+- **DIST-04**：300s 短档 soak 与单机断连模拟**不等价于** 2h/6h/24h 正式长档 soak 与双物理机真实掉电验收，条目保持「部分修复 / 未验收」；所有适配器 `replay_capability` 仍为 `unproven`。
+- **SEC-05**：`shell_guard.rs` + 工作区边界仍是静态意外拦截而非内核级 OS 沙箱；Windows 侧除 Worker 外仍未覆盖全进程树回收。
+- **LIFE-01 / SEC-04**：无真实 QQ / OneBot 平台送达回执与线上入口验收。
+- **实验/路线图项**：`yq-plugin` 未接入运行时（`wasm` feature 需 `rustc >= 1.97`）；`yq-mcp` 在 3.1 路线图；Windows 包仅 CI 编译与静态检查，未在真实 Windows 宿主跑端到端冒烟。

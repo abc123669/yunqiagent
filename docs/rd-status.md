@@ -1,29 +1,38 @@
-# YunqiAgent 2.0 研发状态
+# YunqiAgent 3.0.0 研发状态
 
-本文件是这一阶段的活台账。只记录已经在仓库里发生的事。没有跑过的验收保持未验收。
+本文件是当前阶段的活台账。只记录已经在仓库里发生并经实测的事。没有跑过的验收保持未验收。
 
 ## 基线
 
 - 仓库：https://github.com/abc123669/yunqiagent
-- 分支起点：`main` @ `9e600af77e9f316674c4871907585626b6e44e40`。该提交只是 PR #1 之前的 `v2.0.0-dev` 标签目标，不是当前操作基线。
-- 当前操作基线：合并提交 `68014554ee8a3ffcf9a845d496ba3de97375e248`（短 `6801455`）。发布与回滚见 `docs/release-rollback.md`，soak 与跨机入口见 `docs/soak-acceptance.md`。DIST-04 仍是部分修复，2/6/24h soak 与跨机/断电未验收。
+- 工作区版本：**`3.0.0`**（19 个 Rust crate，PostgreSQL 迁移 `001`–`029` 共 29 个，分布式协议 **v3**）
+- 当前发布冲刺分支：**`feat/v3.0`**（在 `feat/partner-evolution` 基础上完成 3.0.0 封版前冲刺：全量 `rustfmt`、版本与打包流升级至 `3.0.0`、`yunqiagent gateway` 安全加固、40/40 隔离真库验证、5 分钟短档 soak + 单机断连模拟、文档与 `systemd/` 模板对齐）
+- 工具链：仓库根目录 `rust-toolchain.toml` 锁定 **`rustc 1.90.0`**（含 `rustfmt`、`clippy` 组件）；根 `Cargo.toml` 声明 `rust-version = "1.85"`、edition 2024。可选 `yq-plugin --features wasm` 仅在 CI 单一步骤使用 `1.97.0`（因 `wasmtime 51` 要求 `rustc >= 1.97`）。
+- 历史操作基线：`main` @ `6801455`（PR #1 合入协议 v3 与迁移 022）及 `812c670`（2026-12-11 真机 v11→v23 部署实测）。发布与回滚见 `docs/release-rollback.md`，soak 与跨机入口见 `docs/soak-acceptance.md`。
 - 维护署名：云栖。既有版权与上游声明保持原样。
 
-## 目标
+## 3.0.0 核心能力与入口状态
+
+| 模块 / 入口 | 源码位置与配置 | 状态 |
+|---|---|---|
+| **伙伴级演进（迁移 `024`–`028`）** | `024_constrained_delegation.sql` ~ `028_partner_evolution.sql`、`yq-memory` / `yq-actor` / `yq-life` | ✅ 已实现并通过单测与独立 PG16+pgvector 真库集成测试 |
+| **上下文压缩引擎 v2（迁移 `029`）** | `[compaction]` / `YQ_AUTO_COMPACT*`、`crates/yq-core/src/compaction.rs`、`crates/yq-db/src/compaction.rs` | ✅ 已实现（自适应水位 + Stage 1 观测遮罩 + Stage 2 六槽位摘要 + 压缩前记忆外溢 + 五端跨重启恢复），通过不变量压测与真库回归 |
+| **统一跨端网关（`yunqiagent gateway`）** | `[gateway]` / `YQ_GATEWAY_TOKEN`、`crates/yq-cli/src/gateway.rs` | ✅ 已实现并完成 3.0 安全加固（非回环空 token fail-closed 拒启、同会话并发锁 HTTP `409`/WS `busy`、HTTP 15s 读超时与 1 MiB `413` 限流、错误脱敏） |
+| **多模态视觉（`[vision]`）** | `[vision]`（`enabled`/`detail`/`max_images`）、`crates/yq-cli/src/config.rs`、`crates/yq-llm` | ✅ 已实现 OpenAI Vision `image_url` / 本地图片 base64 与非视觉模型优雅降级 |
+| **远程分级授权（`[remote_auth]`）** | `[remote_auth]`、`crates/yq-cli/src/remote_auth.rs`、`/request-write` + `/confirm <code>` | ✅ 已实现私聊管理员只读直通 + 写操作一次性确认码门禁（群聊永不提权）；缺真实线上平台复验 |
+| **systemd 参数化模板与安装保护** | `systemd/install-official.sh`、`systemd/yunqiagent{,-official,-kenkin,-gateway,-worker}.service` | ✅ 已清理旧主机硬编码，默认 fail-closed 要求 `--i-understand-override`，补齐 `gateway`/`worker` 标准模板并与 `docs/deploy-runbook.md` 对齐 |
+
+## 分布式（DIST-01 ~ DIST-04）目标状态
 
 | 目标 | 状态 |
 |---|---|
-| DIST-01 启动围栏：未授权的 v2 预约可以自动重领，已授权或旧协议尝试进入 recovering | 本轮未改规则，相关单元测试仍通过。多机验收原本就未关闭 |
-| DIST-02 事件按连续序号应用 | 本轮未改 ACK 规则 |
-| DIST-03 进程树、续租确认、验收取消 | 仍是部分修复。围栏走原来的子进程终止路径，没有新的跨机器或断电证据 |
-| DIST-04 离线预算、租约撤销通知、可重放标记 | 软件控制已实现并有工作区测试。真实断电浸泡未做，条目保持部分修复 |
-| DIST-04 真实多机断电压力测试 | 未做，未验收 |
+| DIST-01 启动围栏：未授权的 v2 预约可以自动重领，已授权或旧协议尝试进入 recovering | 规则保持不变，相关单测与真库回归通过。多机验收原本就未关闭 |
+| DIST-02 事件按连续序号应用 | ACK 规则保持不变，相关单测与真库回归通过 |
+| DIST-03 进程树、续租确认、验收取消 | 仍是部分修复。Unix 侧 bash/备份/Hub/Worker 已按进程组隔离；Windows 侧仅 Worker 有 Job Object，跨机器和真实掉电未验收 |
+| DIST-04 离线预算、租约撤销通知、可重放标记 | 软件控制与隔离真库回归已全部通过；300s 短档 `stage3_soak` 与本机 TCP 中继/`SIGSTOP`/`SIGKILL` 演练通过；真实双机断电浸泡未做，条目保持**部分修复 / 未验收** |
+| DIST-04 真实多机断电压力测试与 2/6/24h 正式长档 soak | **未做，未验收** |
 
-## 这一变更
-
-调查结论：Master 在续租失败时只写调试日志，Worker 收不到撤销。连接断开后，`active` 里的执行器继续跑，重连循环不会按租约截止。`start_fenced` 只表示这次尝试使用 v2 启动授权，领取时无条件写成 true。`reconcile-task --confirmed-safe-to-replay` 只要还有尝试次数就会重新排队，不区分适配器能不能证明副作用可以重放。
-
-因此做了三件事，而不是把 `start_fenced` 当成可重放：
+## DIST-04 软件控制要点（协议 v3 / 迁移 022）
 
 1. `LeaseRenewed` / `RevokeLease`。匹配的执行器收到撤销后进入 `TaskControl::Fence`，事件种类是 `LeaseFenced`。操作员取消仍是 `ExecutionCancelled`。
 2. `replay_capability`。缺省为 `unproven`。只有字符串 `proven` 写入尝试的 `replay_capable`。确认重放对未证明的尝试返回 `ReplayNotProven`。有执行证据时，`start_fenced` 也不再自动重领。
@@ -31,42 +40,44 @@
 
 当前没有任何适配器标成 `proven`。
 
-## 已执行的验证
+## 已执行的 3.0.0 验证（`feat/v3.0`，2026-12-15）
 
-Rust 工具链：stable 1.100.1。工作区原来的默认工具链 1.83.0 读不了 edition 2024。
+Rust 工具链：`rustc 1.90.0 (1159e78c4 2025-09-14)`（严格遵循 `rust-toolchain.toml`）。
+
+### 1. 工作区三道门禁
 
 ```text
-cargo fmt --all
-cargo test --locked -p yq-distributed -p yq-db -p yq-master -p yq-worker -p yq-hub -- --test-threads=8
-cargo clippy --locked -p yq-distributed -p yq-master -p yq-worker -p yq-hub -p yq-db -p yq-cli --all-targets -- -D warnings
+cargo --locked fmt --check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --workspace --locked --no-fail-fast
 ```
 
-结果：
+实测结果：
+- `cargo --locked fmt --check`：通过（退出码 `0`）
+- `cargo clippy --locked --workspace --all-targets -- -D warnings`：通过（0 errors、0 warnings）
+- `cargo test --workspace --locked --no-fail-fast`：**1208 passed / 0 failed / 41 ignored**（含 1 项 doctest；41 条 ignored = 40 条真库集成用例 + 1 条 `opencode serve` 实机用例）
 
-- `yq-db` 库测试 17 通过。`upgrade_db` 1 条 ignored，未执行。
-- `yq-distributed` 28 通过，0 失败。
-- `yq-hub` 74 通过，4 条 ignored，0 失败。
-- `yq-master` 库测试 11 通过，1 条 ignored。`provider_failover_db` 2 条 ignored，未执行。
-- `yq-worker` 21 通过，0 失败。
-- 上述命令合计 151 通过，0 失败，8 条 ignored。评审后补了连接期间的围栏、验收租约续期，以及围栏回执结算已请求的取消，然后重跑了同一组测试。
-- 补丁后的 `cargo clippy --locked -p yq-worker -p yq-master --all-targets -- -D warnings` 退出码 0。
-- Clippy 以 `-D warnings` 结束，退出码 0。Cargo 仍打印两则原有清单警告：workspace 依赖 `yq-worker` 未使用，`yq-db` 的 `anyhow` 未使用。这两则不是本轮引入的。
+### 2. 独立隔离 PostgreSQL 16 + pgvector 真库集成测试
 
-没有执行全工作区测试，也没有 PostgreSQL。因此不能把以前台账里的 873 项或 21 条真库用例说成本轮又通过了一次。
+在一次性隔离容器（PostgreSQL `16.15` + `vector 0.8.7`，每条用例独立新建并销毁空库）上执行：
+- 既有 32 条真库用例（含 `upgrade_db` `011→029`、`provider_failover_db`、`steer_commands_db`、`capacity_claim_db`、`terminal_state_db`、`scoped_memory_db`、`stage3_soak` 等）：**32 / 32 通过**；
+- 新增 `024–029` 迁移与伙伴/压缩仓储真库集成测试（已接入 `.github/workflows/db-tests.yml`）：**8 / 8 通过**；
+- 合计：**40 / 40 真库集成用例 100% 通过**（0 失败）。
 
-被忽略、且本轮改过断言或迁移默认值、但没有跑到的用例：
+### 3. 短档浸泡、单机断连与 3.0.0 打包实测
 
-- `verified_provider_failover_and_safety_fences_use_database_state`：授权后租约过期仍须保持 recovering；未证明适配器在确认重放时返回 `ReplayNotProven`；把该尝试改成 `replay_capable=true` 后才重新排队。
-- `version_011_upgrades_and_keeps_legacy_reservations_unfenced`：旧尝试的 `replay_capable` 必须保持 false。
+- `scripts/package-first-usable.sh --build --target x86_64-unknown-linux-gnu --version 3.0.0`：成功产出 `dist/yunqiagent-3.0.0-linux-x86_64.tar.gz`，双二进制 `--version` 均为 `3.0.0`，10/10 载荷 SHA256 校验通过；
+- `stage3_soak` 可配置短档 `YQ_SOAK_SECONDS=300`：实跑 `304.03s`，61 条观察，`model_calls=0`，错误率 `0.00%`，RSS 恒定 `16,480 kB`，FD 恒定 `14`，PG 连接恒定 `3`（**不等价于 2h/6h/24h 正式长档验收**）；
+- 本机断连演练：`scripts/stage2_network_smoke.py`、Worker `SIGSTOP`/`SIGCONT` 恢复、`SIGKILL` 对账转 `recovering` + `reconcile-task` 拒绝未证明重放、`dist04_cross_machine_drill.py --self-test`、`dist04_power_loss_soak.py --self-test` 全部通过（**不等价于双物理机断电验收**）。
 
-## 已知风险
+## 已知风险与未验收边界
 
 - 连接还在时，未应答续租满 60 秒会围栏，但不会超过授予租约。断线后的停止点是授予租约加 15 秒宽限，即使没有 `RevokeLease`。这仍然不是物理断开的同一瞬间。
-- 执行器被本地围栏后，Master 要等到 `LeaseFenced` 入库或租约清扫，才会把仍在运行且未请求取消的尝试改成 recovering。已请求取消的围栏回执会把任务标成 cancelled。断电若发生在回执写出之前，Master 只能靠原有租约过期。
-- 非 v3 的 Worker 在注册时被拒绝，到不了会收到 `RevokeLease` 的会话。不能假定旧进程自己停掉执行器。
-- 15 秒只在断线后加在授予租约上。连接还在时不用它切断未应答续租。
-- 进程树在 Windows Job 与 Unix 进程组上的原有终止路径被围栏复用。跨机器和真实断电仍未证明子进程一定退出。
+- 执行器被本地围栏后，Master 要等到 `LeaseFenced` 入库或租约清扫，才会把仍在运行且未请求取消的尝试改成 recovering。断电若发生在回执写出之前，Master 只能靠原有租约过期。
+- 非 v3 的 Worker 在注册时被拒绝，不能假定旧进程自己停掉执行器。Master 与 Worker 必须同版本配对升级/回滚。
+- 进程树在 Windows Job 与 Unix 进程组上的终止路径尚未经双物理机真实掉电证明；Windows 侧除 Worker 外（bash/备份/Hub）仍只收直接子进程。
+- `yq-plugin` 仍为独立实验库（未接入运行时）；`yq-mcp` 属于 3.1 路线图；Windows 发布包尚无真实 Windows 宿主机端到端冒烟证据。
 
 ## 下一入口
 
-先在隔离的 PostgreSQL + pgvector 上跑上面两条 ignored 用例和迁移 022，再做真实多机断电浸泡。浸泡要同时看到 Worker 进程消失、执行器不再写工作区，以及 Master 在租约到期或回执到达后进入 recovering，且未证明适配器不会被自动重放。在那之前不要把 DIST-04 改成已验收。
+在具备专用双物理机硬件窗口时，执行 `scripts/dist04_cross_machine_drill.py` 与 `scripts/dist04_power_loss_soak.py`，并在隔离库完成 2h / 6h / 24h `stage3_soak` 长跑，同时满足 `docs/soak-acceptance.md` 三条硬证据（Worker 进程消失且工作区写入停止、Master 进入 `recovering` 或 `LeaseFenced` 入库、未证明适配器不被自动重放）。在那之前，**绝不把 DIST-04 改成已验收**。

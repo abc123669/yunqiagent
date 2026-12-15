@@ -1,0 +1,70 @@
+# ═══════════════════════════════════════════════════════════════
+#  YunqiAgent 3.0 systemd 服务单元模板（分布式执行器 Worker）
+#
+#  推荐部署方式：用户级 systemd（与 docs/deploy-runbook.md 第五节对齐）
+#    mkdir -p ~/.config/systemd/user ~/.local/bin
+#    install -m 0755 target/release/yunqiagent-worker ~/.local/bin/yunqiagent-worker
+#    cp systemd/yunqiagent-worker.service ~/.config/systemd/user/yunqiagent-worker.service
+#    systemctl --user daemon-reload
+#    systemctl --user enable --now yunqiagent-worker
+#    # 如需无登录会话时开机常驻：sudo loginctl enable-linger "$USER"
+#
+#  亦可通过参数化脚本安装用户级单元（先 --dry-run 预览）：
+#    bash systemd/install-official.sh --user --dry-run \
+#      --unit-name yunqiagent-worker.service
+#
+#  前置准备：
+#    1. 先在 Master 执行 `yunqiagent provision-worker --name <worker-name>` 生成凭据文件。
+#    2. 在本机执行 `yunqiagent-worker init --worker-id <id> --name <name> \
+#         --master-url ws://<tailscale-ip>:7428 --credential-file <path> \
+#         --workspace main=<已存在的受限工作区目录>`。
+#    3. Master 与 Worker 必须来自同一 3.0.0 构建并配对升级/回滚（协议 v3）。
+#
+#  最小权限说明：
+#    - 用户级 unit 以普通低权限用户身份运行，无需 root；凭据与 Provider Key 放
+#      ~/.yunqiagent/worker.env（权限 600），工作区目录在 worker.toml 中显式白名单。
+#    - 若改作系统级部署（/etc/systemd/system/yunqiagent-worker.service）：
+#      1) 补齐 User=<USER>、Group=<GROUP> 并把 %h 替换为绝对路径；
+#      2) 增配 PrivateTmp=true、ProtectSystem=strict、ProtectKernelTunables=true、
+#         ProtectKernelModules=true、ProtectControlGroups=true、RestrictSUIDSGID=true、
+#         ReadWritePaths=<HOME>/.yunqiagent <ALLOWED_WORKSPACES>；
+#      3) 将 [Install] 的 WantedBy 改为 multi-user.target。
+# ═══════════════════════════════════════════════════════════════
+
+[Unit]
+Description=YunqiAgent 3.0 Distributed Worker (User Service)
+After=network-online.target
+Wants=network-online.target
+# 重启熔断：5 分钟内连续异常重启超过 5 次即停止
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+WorkingDirectory=%h
+
+Environment=RUST_LOG=info
+Environment=NO_PROXY=127.0.0.1,localhost
+Environment=no_proxy=127.0.0.1,localhost
+# 可选环境文件（权限 600）：存放执行器所需的 PATH 或 YUNQIAGENT_PROVIDER_KEY 等
+EnvironmentFile=-%h/.yunqiagent/worker.env
+
+# 如需本机回环演练可手动改为 `run --local-only`；生产跨机请走 Tailnet ws://
+ExecStart=%h/.local/bin/yunqiagent-worker run
+
+Restart=on-failure
+RestartSec=5s
+# 停止/重启时清理整个 cgroup 进程树，避免外部编码代理遗留孤儿进程
+KillMode=control-group
+TimeoutStopSec=30s
+
+# ── 用户级可用最小权限加固 ──
+NoNewPrivileges=true
+UMask=0077
+
+# ── 日志 ──
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

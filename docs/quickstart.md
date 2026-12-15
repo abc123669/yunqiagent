@@ -20,16 +20,16 @@
 
 ### 1. 拿到二进制
 
-预发布包：<https://github.com/abc123669/yunqiagent/releases/tag/v0.1.0-first-usable>
+3.0.0 发行包：<https://github.com/abc123669/yunqiagent/releases/tag/v3.0.0>
 
-- Linux：`yunqiagent-0.1.0-first-usable-linux-x86_64.tar.gz`
-- Windows：`yunqiagent-0.1.0-first-usable-windows-x86_64.zip`
+- Linux：`yunqiagent-3.0.0-linux-x86_64.tar.gz`（另含可选 `linux-arm64`）
+- Windows：`yunqiagent-3.0.0-windows-x86_64.zip`（另含可选 `windows-x86` / `windows-arm64`）
 
 解压，进去。包里同时有 `scripts/quickstart.sh`、`scripts/quickstart.ps1` 和这一页。
 
 ```bash
-tar xzf yunqiagent-0.1.0-first-usable-linux-x86_64.tar.gz
-cd yunqiagent-0.1.0-first-usable-linux-x86_64
+tar xzf yunqiagent-3.0.0-linux-x86_64.tar.gz
+cd yunqiagent-3.0.0-linux-x86_64
 ```
 
 ### 2. 跑那一条命令
@@ -123,7 +123,16 @@ bash scripts/quickstart.sh
 ./yunqiagent config            # 打印当前生效值，口令和短密钥都打成 ***
 ```
 
-模板里至少改 `[database].url` 和 `[llm].api_key`。环境变量会盖过文件同名项：`DATABASE_URL`、`YQ_LLM_BASE_URL`、`YQ_LLM_API_KEY`、`YQ_LLM_MODEL`。
+模板里至少改 `[database].url` 和 `[llm].api_key`。环境变量会盖过文件同名项：`DATABASE_URL`、`YQ_LLM_BASE_URL`、`YQ_LLM_API_KEY`、`YQ_LLM_MODEL`、`YQ_GATEWAY_TOKEN`、`YQ_AUTO_COMPACT`。
+
+### 3.0.0 常用扩展入口（可选）
+
+跑通对话后，可按需在 `~/.yunqiagent/config.toml` 或命令行开启以下 3.0 能力：
+
+- **本地/内网跨端网关（`yunqiagent gateway`）**：运行 `./yunqiagent gateway` 默认监听 `127.0.0.1:7430`（提供 `GET /health`、`POST /api/v1/chat`、`/api/v1/status`、`/api/v1/sessions`、`/api/v1/audit`、`/ws`）。如需监听非回环地址，**必须**配置 `--token`、`[gateway].auth_token` 或 `YQ_GATEWAY_TOKEN`，否则 fail-closed 拒绝启动。
+- **多模态视觉（`[vision]`）**：配置 `[vision]`（`enabled = true`、`detail = "auto"`、`max_images = 4`）即可让视觉模型接收 `image_url` / 本地图片 base64；关闭或文本模型自动优雅降级。
+- **远程聊天分级授权（`[remote_auth]`）**：配置 `[remote_auth].admin_users` 后，本人在远程私聊可直接调用只读工具，写操作通过 `/request-write <tool> <desc>` + `/confirm <code>` 二次确认放行（群聊永不自动提权）。
+- **长上下文自适应压缩（`[compaction]`）**：默认开启（迁移 `029` 跨重启无损恢复），可按需在 `[compaction]` 或 `YQ_AUTO_COMPACT*` 调整上下文窗口与水位比例。
 
 Windows 上命令只认 `HOME`。没有 `HOME` 时会把配置写到当前目录的 `.yunqiagent`，所以先设：
 
@@ -195,7 +204,7 @@ cargo build --locked -p yq-cli -p yq-worker
 YQ=target/debug/yunqiagent bash scripts/quickstart.sh
 ```
 
-`rust-version = "1.85"`、edition 2024，装当前 stable 即可。脚本会自动在 `./target/release/`、`./target/debug/` 里找二进制，找不到时用 `YQ=` 指定。
+`rust-toolchain.toml` 已将仓库编译工具链锁定为 **`1.90.0`**（附 `rustfmt`、`clippy`，避免 arm64 上新版 LLVM 崩溃）；根清单声明 `rust-version = "1.85"`、edition 2024。首次进入仓库由 rustup 自动切换至 `1.90.0`。脚本会自动在 `./target/release/`、`./target/debug/` 里找二进制，找不到时用 `YQ=` 指定。
 
 ## 哪些还需要你在真机上确认
 
@@ -206,7 +215,7 @@ YQ=target/debug/yunqiagent bash scripts/quickstart.sh
 > 但**那是另一台机器的结果**，不是你在自己机器上跑通的证据；下面的清单按你的机器重新核对。
 
 1. **Docker 起库**：沙箱里没有 Docker 守护进程，`docker run`、`pg_isready` 轮询、复用已有容器这三段只在逻辑上验证过（`--print-only` 打印的就是会执行的命令）。真机部署用的是已有容器，不是这条路径。
-2. **迁移成功**：沙箱装不了 PostgreSQL（包源被代理挡住）。真机上 v11→v23 全部 success；`migrate` 现在会打印「内嵌迁移 N 个」和「数据库版本 x / N」，一眼能对。
+2. **迁移成功**：3.0.0 内嵌 **29 个**纯追加迁移（`001`–`029`）；40 条真库集成用例（含 `001`→`029` 升级与 `024`–`029` 伙伴/压缩表）已在隔离 PostgreSQL 16 + pgvector 实跑 40/40 通过，但在你自己的机器上仍建议核对 `migrate` 打印的「内嵌迁移 29 个」和「数据库版本 x / 29」。
 3. **真实模型对话**：沙箱没有真实令牌。真机上 official 已连上 QQ 网关、模型就绪，但 `repl` 的端到端回复仍建议你自己说一句确认。
 4. **Windows**：`scripts/quickstart.ps1` 在沙箱里没有 PowerShell 可跑，只做了静态检查。按路径 B 的命令手工跑是更稳的退路。
 5. **全屏 TUI**：`--tui` 需要真终端；沙箱里没有 TTY。
@@ -215,5 +224,5 @@ YQ=target/debug/yunqiagent bash scripts/quickstart.sh
 
 - 这一版 `repl` / `tui` **必须**有 PostgreSQL。需要一个不依赖数据库的纯对话模式，是另一件事，不在这版里。
 - 桌面图形客户端不在本仓库；`desktop-stdio` 是给已有 Windows 客户端做 NDJSON 桥的。
-- `serve` 是 OneBot11 WebSocket，不是 HTTP API；第一天先别开。
+- `serve` 是 OneBot11 WebSocket，不是 HTTP API；第一天先别开。如需本地/内网 HTTP + WebSocket 接口，请使用 `yunqiagent gateway`（默认仅监听 `127.0.0.1:7430`，非回环强制鉴权）。
 - DIST-04 的 soak / 跨机 / 断电，SEC-05 的工作区边界，LIFE-01 的真实 QQ 送达，SEC-04 的线上验收，全部**未关闭**。跑通这一页不代表它们验收了。

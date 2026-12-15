@@ -1,56 +1,66 @@
 # ═══════════════════════════════════════════════════════════════
-#  yunqiagent systemd 服务单元（QQ 服务模式）
+#  YunqiAgent 3.0 systemd 服务单元模板（OneBot11 QQ 服务）
 #
-#  安装：
-#    sudo cp systemd/yunqiagent.service /etc/systemd/system/
-#    sudo systemctl daemon-reload
-#    sudo systemctl enable --now yunqiagent
+#  使用前请替换下文模板占位符，或通过参数化安装脚本先预览：
+#    bash systemd/install-official.sh --dry-run \
+#      --unit-name yunqiagent.service \
+#      --service-user <USER> --home-dir <HOME> --workspace-dir <WORKSPACE>
 #
-#  查看日志：
-#    journalctl -u yunqiagent -f
-#
-#  配置：~/.yunqiagent/config.toml（密钥住此文件，权限 600）
-#  内存上限 MemoryMax=150M 对应 SPEC 第十七节性能目标
+#  安全与最小权限建议：
+#    - 为本服务创建独立低权限 Linux 专用账户（勿用 root）。
+#    - 凭据统一放在 @YQ_HOME@/.yunqiagent/config.toml 或 service.env（权限 600），
+#      绝不把明文令牌写入本 unit 文件。
+#    - OneBot 反向 WS 若监听非回环地址，必须配置 YQ_ONEBOT_ACCESS_TOKEN（SEC-03）。
+#    - 推荐在 config.toml 中配置 [hub].interactive_workspace 与 [remote_auth]
+#      配合本 unit 的 ProtectSystem=strict / ReadWritePaths 形成纵深防御。
 # ═══════════════════════════════════════════════════════════════
 
 [Unit]
-Description=yunqiagent —— 云栖 AI Agent（QQ 服务）
-Documentation=https://git.lt123.cloud/yunqi-dev/yunqiagent
-After=network-online.target docker.service
+Description=YunqiAgent 3.0 (OneBot11 Service)
+After=network-online.target
 Wants=network-online.target
-# 数据库由 docker 容器承载
-Requires=docker.service
+# 重启熔断：5 分钟内连续异常重启超过 5 次即停止，防止崩溃循环打满日志或触发限流
+StartLimitIntervalSec=300
+StartLimitBurst=5
 
 [Service]
 Type=simple
-User=yq
-Group=yq
-WorkingDirectory=/home/yq
+User=@YQ_USER@
+Group=@YQ_GROUP@
+WorkingDirectory=@YQ_HOME@
 
-# 配置与密钥从 ~/.yunqiagent/config.toml 读取（不由 unit 携带明文）
+# 基础日志与外部环境文件（可选；仅由操作员维护，权限 600）
 Environment=RUST_LOG=info
-# 内网网关（192.168.0.99:3020）直连，绕过代理
-Environment=NO_PROXY=192.168.0.99,127.0.0.1,localhost
-Environment=no_proxy=192.168.0.99,127.0.0.1,localhost
+Environment=NO_PROXY=127.0.0.1,localhost
+Environment=no_proxy=127.0.0.1,localhost
+EnvironmentFile=-@YQ_HOME@/.yunqiagent/service.env
 
-ExecStart=/usr/local/bin/yunqiagent serve
+ExecStart=@YQ_BIN@ serve
 
-# 崩溃自动重启
 Restart=on-failure
 RestartSec=5s
+KillMode=control-group
 
-# ── 内存约束（树莓派 4B / 4GB，剩约 1GB）──
-MemoryHigh=120M
-MemoryMax=150M
+# ── 资源约束（按宿主机规格调整；树莓派 4B/4GB 建议维持 150M-256M）──
+MemoryHigh=160M
+MemoryMax=256M
 MemoryAccounting=true
 
-# ── 安全加固 ──
+# ── 最小权限安全加固 ──
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=read-only
-# 唯一可写路径：配置、会话映射、心跳归档、备份
-ReadWritePaths=/home/yq/.yunqiagent
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictNamespaces=true
+CapabilityBoundingSet=
+UMask=0077
+# 仅放行配置/状态目录与显式声明的工作区目录
+ReadWritePaths=@YQ_HOME@/.yunqiagent @YQ_WORKSPACE@
 
 # ── 日志 ──
 StandardOutput=journal
