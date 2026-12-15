@@ -24,7 +24,7 @@
 //!   所以收到就回 `{"code":0}`，处理放到队列里。重投的那一份按 `message_id` 去重。
 //! · **不把投递说成送达**。发消息失败分三类：令牌过期（清缓存重取一次）、
 //!   429/5xx（可重试）、其余 4xx（这一条发不出去，只记一次告警）。
-//! · **不假装听得懂**。这一版只接文字；图片、文件、语音、卡片回一句「看不了」，
+//! · **不假装听得懂**。文字与图片真进模型；文件、语音、卡片回一句「看不了」，
 //!   每条对话重启后只说一次，别把机器人变成复读机。
 //!
 //! ## 边界
@@ -76,12 +76,19 @@ pub enum ApiError {
     Fatal(String),
     Transient(String),
     Rejected(String),
+    /// 附件本身超过本入口收的大小上限。
+    ///
+    /// 单独立一个分支，是为了让调用方说「压小一点再发？」而不是笼统地回一句
+    /// 「没取下来」——对面能从这句话里知道该做什么（换一张、还是重发一次）。
+    TooLarge(String),
 }
 
 impl fmt::Display for ApiError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Fatal(m) | Self::Transient(m) | Self::Rejected(m) => f.write_str(m),
+            Self::Fatal(m) | Self::Transient(m) | Self::Rejected(m) | Self::TooLarge(m) => {
+                f.write_str(m)
+            }
         }
     }
 }
@@ -292,6 +299,106 @@ impl FeishuApi {
     }
 }
 
+impl FeishuApi {
+    /// 按 `image_key` 取一张图（飞书消息里的 `image` 只有这个键）。
+    ///
+    /// 返回 `(字节, MIME)`。MIME 从响应头认（飞书给的是 `image/png` 这类真类型，
+    /// 不像 Telegram 只能靠扩展名猜）；认不出当 jpeg。
+    ///
+    /// 上限在**下载途中**卡：`Content-Length` 是对面报的，内存是自己的。
+    pub async fn download_image(
+        &self,
+        image_key: &str,
+    ) -> std::result::Result<(Vec<u8>, &'static str), ApiError> {
+        self.download_image_inner(image_key, false).await
+    }
+
+    async fn download_image_inner(
+        &self,
+        image_key: &str,
+        retried: bool,
+    ) -> std::result::Result<(Vec<u8>, &'static str), ApiError> {
+        let key = image_key.trim();
+        // `image_key` 要拼进 URL 路径：只放行「像标识」的形状，别让它拼出别的路径
+        // 或带上 `?` / `#` 改掉请求语义。
+        if key.is_empty()
+            || !key
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            return Err(ApiError::Rejected(format!(
+                "飞书给的 image_key 不像图片标识（{} 个字符），拒绝下载",
+                key.chars().count()
+            )));
+        }
+        let token = self.tenant_token().await?;
+        let url = format!("{}/open-apis/im/v1/images/{}?type=message", self.base, key);
+        let response = self
+            .client
+            .get(&url)
+            .bearer_auth(&token)
+            .timeout(Duration::from_secs(30))
+            .send()
+            .await
+            .map_err(|e| ApiError::Transient(format!("下载图片 {}", transport_reason(&e))))?;
+        let status = response.status();
+        if !status.is_success() {
+            // 失败时飞书回的是 JSON（`{"code":…,"msg":…}`），不是二进制。
+            let body = response.text().await.unwrap_or_default();
+            let payload: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+            let code = payload.get("code").and_then(Value::as_i64).unwrap_or(-1);
+            if !retried && TOKEN_STALE_CODES.contains(&code) {
+                *self.token.lock().await = None;
+                return Box::pin(self.download_image_inner(image_key, true)).await;
+            }
+            let message = payload.get("msg").and_then(Value::as_str).unwrap_or("");
+            let http = status.as_u16();
+            return Err(if http == 429 || status.is_server_error() {
+                ApiError::Transient(format!("下载图片 {message}（HTTP {http}）"))
+            } else {
+                ApiError::Rejected(format!(
+                    "下载图片被拒：{message}（code {code} / HTTP {http}）"
+                ))
+            });
+        }
+        let mime = crate::media::image_mime(
+            response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok()),
+        );
+        if let Some(len) = response.content_length()
+            && len > crate::media::MAX_IMAGE_BYTES
+        {
+            return Err(ApiError::TooLarge(crate::media::too_big(
+                "张图",
+                len,
+                crate::media::MAX_IMAGE_BYTES,
+            )));
+        }
+        let mut stream = response.bytes_stream();
+        let mut bytes: Vec<u8> = Vec::new();
+        while let Some(chunk) = futures_util::StreamExt::next(&mut stream).await {
+            let chunk = chunk
+                .map_err(|e| ApiError::Transient(format!("下载图片 {}", transport_reason(&e))))?;
+            if bytes.len() + chunk.len() > crate::media::MAX_IMAGE_BYTES as usize {
+                return Err(ApiError::TooLarge(crate::media::too_big(
+                    "张图",
+                    (bytes.len() + chunk.len()) as u64,
+                    crate::media::MAX_IMAGE_BYTES,
+                )));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        if bytes.is_empty() {
+            return Err(ApiError::Transient(
+                "下载图片得到 0 字节（飞书那边可能是空的）".to_string(),
+            ));
+        }
+        Ok((bytes, mime))
+    }
+}
+
 // ───────────────────────────── 回调事件 ─────────────────────────────
 
 /// 一条回调能表达的三件事：握手、一条消息、我们不关心的东西。
@@ -315,7 +422,9 @@ pub struct MessageEvent {
     pub kind: String,
     /// 文字内容（已经去掉 `@_user_1` 这类占位符）。
     pub text: Option<String>,
-    /// 非文字的消息给一个中文名，用来回一句「看不了 X」。
+    /// 图片的 `image_key`：这一版图片会真的进模型（见 [`FeishuApi::download_image`]）。
+    pub image: Option<String>,
+    /// 非文字、也还不是图片的消息给一个中文名，用来回一句「看不了 X」。
     pub unsupported: Option<String>,
 }
 
@@ -429,14 +538,19 @@ pub fn parse_event(value: &Value, expected_token: &str) -> std::result::Result<E
         return Err(EventError::Bad("缺 message_type"));
     }
 
-    let (text, unsupported) = if kind == "text" {
-        let content = message.get("content").and_then(Value::as_str).unwrap_or("");
+    let content = message.get("content").and_then(Value::as_str).unwrap_or("");
+    let (text, image, unsupported) = if kind == "text" {
         match parse_text_content(content) {
-            Some(text) => (Some(text), None),
+            Some(text) => (Some(text), None, None),
             None => return Err(EventError::Bad("文字消息的 content 不是 {\"text\":…}")),
         }
+    } else if kind == "image" {
+        match parse_image_content(content) {
+            Some(key) => (None, Some(key), None),
+            None => return Err(EventError::Bad("图片消息的 content 里没有 image_key")),
+        }
     } else {
-        (None, Some(kind_label(&kind)))
+        (None, None, Some(kind_label(&kind)))
     };
 
     Ok(Event::Message(MessageEvent {
@@ -445,8 +559,16 @@ pub fn parse_event(value: &Value, expected_token: &str) -> std::result::Result<E
         message_id,
         kind,
         text,
+        image,
         unsupported,
     }))
+}
+
+/// 图片消息的 `content` 也是字符串化的 JSON：`{"image_key":"img_v2_xxx"}`。
+fn parse_image_content(content: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(content).ok()?;
+    let key = value.get("image_key").and_then(Value::as_str)?.trim();
+    (!key.is_empty()).then(|| key.to_string())
 }
 
 /// `content` 是字符串化的 JSON：`{"text":"@_user_1 你好"}`。
@@ -892,10 +1014,16 @@ async fn handle_message(
         return;
     }
 
+    if let Some(image_key) = message.image.as_deref() {
+        handle_image(api, handler, &message, image_key).await;
+        return;
+    }
+
     match message.unsupported.as_deref() {
         Some(kind) if told.insert(message.chat_id.clone()) => {
-            let line =
-                format!("{kind}我还看不了——这一版只接文字。跟我说说那是什么，我照样能帮上忙。");
+            let line = format!(
+                "{kind}我还看不了——这一版只接文字和图片。跟我说说那是什么，我照样能帮上忙。"
+            );
             send_text_chunks(api, &message.chat_id, &line).await;
         }
         Some(kind) => tracing::info!(
@@ -908,6 +1036,71 @@ async fn handle_message(
             message.kind
         ),
     }
+}
+
+/// 处理一条带图的消息：取图 → 交给模型 → 切好发回。
+///
+/// 图只在这一轮用；失败按**哪一步、为什么**分开说（太大 / 没取下来 /
+/// 这条入口不支持看图），不含糊地回一句「出错了」——对面分不清是图的问题
+/// 还是机器人掉了。
+async fn handle_image(
+    api: &FeishuApi,
+    handler: &dyn ChatHandler,
+    message: &MessageEvent,
+    image_key: &str,
+) {
+    let (bytes, mime) = match api.download_image(image_key).await {
+        Ok(value) => value,
+        Err(ApiError::TooLarge(detail)) => {
+            let line = format!("{detail}——压小一点再发？");
+            send_text_chunks(api, &message.chat_id, &line).await;
+            return;
+        }
+        Err(error) => {
+            tracing::warn!(
+                "serve-feishu 取图失败（chat {} / {image_key}）: {error}",
+                message.chat_id
+            );
+            send_text_chunks(
+                api,
+                &message.chat_id,
+                "这张图没取下来（飞书那边没给到），可以再发一次。",
+            )
+            .await;
+            return;
+        }
+    };
+
+    // 图没有说明文字：给一句「看看这张图」，别让模型对着一串字节发呆。
+    let prompt = "看看这张图，说说你看到了什么。";
+    let data_url = crate::media::data_url(mime, &bytes);
+    let label = session_label(&message.chat_id);
+    let reply = match handler
+        .chat_with_images(&label, prompt, std::slice::from_ref(&data_url))
+        .await
+    {
+        Ok(reply) => reply,
+        Err(error) => {
+            tracing::warn!("serve-feishu 看图失败（chat {}）: {error}", message.chat_id);
+            send_text_chunks(
+                api,
+                &message.chat_id,
+                "这张图我这边处理不了（当前模型可能不支持看图）。可以描述一下，我照样能帮上忙。",
+            )
+            .await;
+            return;
+        }
+    };
+    if reply.trim().is_empty() {
+        send_text_chunks(
+            api,
+            &message.chat_id,
+            "（这张图我没看出内容，说一句你想要的，我再来。）",
+        )
+        .await;
+        return;
+    }
+    send_text_chunks(api, &message.chat_id, &reply).await;
 }
 
 /// 按飞书的长度上限把一段回复切成多条（复用 Telegram 的 4000 单元切法：
@@ -925,6 +1118,7 @@ pub async fn send_text_chunks(api: &FeishuApi, chat_id: &str, text: &str) {
 mod tests {
     use super::*;
     use crate::api::ChatFuture;
+    use std::collections::HashMap;
     use std::net::SocketAddr;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -935,13 +1129,37 @@ mod tests {
 
     // ── 一台假的飞书开放平台：记下收到的请求，按脚本回包 ──
 
+    /// `image_key` → (content-type, 二进制本体)。写成别名，省得每处都摆一遍
+    /// 那串尖括号。
+    type ImageTable = Arc<StdMutex<HashMap<String, (&'static str, Vec<u8>)>>>;
+
     struct MockLark {
         base: String,
         seen: Arc<StdMutex<Vec<(String, String)>>>,
         sends: Arc<StdMutex<VecDeque<(u16, String)>>>,
+        /// `image_key` → (content-type, 二进制本体)：图片下载接口回的是**字节**，
+        /// 不是 JSON，所以单独一张表。
+        images: ImageTable,
     }
 
     impl MockLark {
+        /// 挂一张能下载到的图。
+        fn put_image(&self, key: &str, mime: &'static str, bytes: &[u8]) {
+            self.images
+                .lock()
+                .unwrap()
+                .insert(key.to_string(), (mime, bytes.to_vec()));
+        }
+
+        /// 取图请求的路径（带 query），用来核对「真的按 image_key 去取了」。
+        fn image_requests(&self) -> Vec<String> {
+            self.requests()
+                .into_iter()
+                .filter(|(path, _)| path.contains("/im/v1/images/"))
+                .map(|(path, _)| path)
+                .collect()
+        }
+
         fn requests(&self) -> Vec<(String, String)> {
             self.seen.lock().unwrap().clone()
         }
@@ -994,6 +1212,13 @@ mod tests {
         }
     }
 
+    /// `/open-apis/im/v1/images/img_v2_1?type=message` → `img_v2_1`。
+    fn image_key_of(path: &str) -> Option<&str> {
+        let rest = path.split("/im/v1/images/").nth(1)?;
+        let key = rest.split('?').next().unwrap_or("");
+        (!key.is_empty()).then_some(key)
+    }
+
     fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         haystack
             .windows(needle.len())
@@ -1006,8 +1231,10 @@ mod tests {
         let seen: Arc<StdMutex<Vec<(String, String)>>> = Arc::new(StdMutex::new(Vec::new()));
         let sends: Arc<StdMutex<VecDeque<(u16, String)>>> =
             Arc::new(StdMutex::new(VecDeque::new()));
+        let images: ImageTable = Arc::new(StdMutex::new(HashMap::new()));
         let recorder = seen.clone();
         let script = sends.clone();
+        let served_images = images.clone();
         tokio::spawn(async move {
             loop {
                 let Ok((mut socket, _)) = listener.accept().await else {
@@ -1015,6 +1242,7 @@ mod tests {
                 };
                 let recorder = recorder.clone();
                 let script = script.clone();
+                let images = served_images.clone();
                 tokio::spawn(async move {
                     let mut buf = Vec::new();
                     let mut tmp = [0u8; 4096];
@@ -1056,29 +1284,45 @@ mod tests {
                         return;
                     };
                     recorder.lock().unwrap().push((path.clone(), body));
-                    let (status, payload) = if path.contains("tenant_access_token") {
-                        (
-                            200,
-                            json!({
-                                "code": 0,
-                                "msg": "ok",
-                                "tenant_access_token": "t-1",
-                                "expire": 7200,
-                            })
-                            .to_string(),
-                        )
-                    } else {
-                        script
-                            .lock()
-                            .unwrap()
-                            .pop_front()
-                            .unwrap_or((200, json!({ "code": 0, "msg": "ok" }).to_string()))
-                    };
-                    let response = format!(
-                        "HTTP/1.1 {status} OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{payload}",
+                    let (status, content_type, payload): (u16, &str, Vec<u8>) =
+                        if path.contains("tenant_access_token") {
+                            (
+                                200,
+                                "application/json",
+                                json!({
+                                    "code": 0,
+                                    "msg": "ok",
+                                    "tenant_access_token": "t-1",
+                                    "expire": 7200,
+                                })
+                                .to_string()
+                                .into_bytes(),
+                            )
+                        } else if let Some(key) = image_key_of(&path) {
+                            match images.lock().unwrap().get(key) {
+                                Some((mime, bytes)) => (200, *mime, bytes.clone()),
+                                None => (
+                                    404,
+                                    "application/json",
+                                    json!({ "code": 234003, "msg": "image not found" })
+                                        .to_string()
+                                        .into_bytes(),
+                                ),
+                            }
+                        } else {
+                            let (status, payload) = script
+                                .lock()
+                                .unwrap()
+                                .pop_front()
+                                .unwrap_or((200, json!({ "code": 0, "msg": "ok" }).to_string()));
+                            (status, "application/json", payload.into_bytes())
+                        };
+                    let head = format!(
+                        "HTTP/1.1 {status} OK\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
                         payload.len()
                     );
-                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    let _ = socket.write_all(&payload).await;
                     let _ = socket.shutdown().await;
                 });
             }
@@ -1087,6 +1331,7 @@ mod tests {
             base: format!("http://{addr}"),
             seen,
             sends,
+            images,
         }
     }
 
@@ -1094,18 +1339,22 @@ mod tests {
 
     struct Recorder {
         calls: AtomicUsize,
+        image_calls: AtomicUsize,
         reply: String,
         prompts: StdMutex<Vec<String>>,
         sessions: StdMutex<Vec<String>>,
+        images: StdMutex<Vec<Vec<String>>>,
     }
 
     impl Recorder {
         fn new(reply: &str) -> Arc<Self> {
             Arc::new(Self {
                 calls: AtomicUsize::new(0),
+                image_calls: AtomicUsize::new(0),
                 reply: reply.to_string(),
                 prompts: StdMutex::new(Vec::new()),
                 sessions: StdMutex::new(Vec::new()),
+                images: StdMutex::new(Vec::new()),
             })
         }
 
@@ -1120,6 +1369,15 @@ mod tests {
         fn sessions(&self) -> Vec<String> {
             self.sessions.lock().unwrap().clone()
         }
+
+        fn image_calls(&self) -> usize {
+            self.image_calls.load(Ordering::SeqCst)
+        }
+
+        /// 每次带图调用收到的图片（`data:` URL 原文）。
+        fn images(&self) -> Vec<Vec<String>> {
+            self.images.lock().unwrap().clone()
+        }
     }
 
     impl ChatHandler for Recorder {
@@ -1128,6 +1386,21 @@ mod tests {
                 self.calls.fetch_add(1, Ordering::SeqCst);
                 self.prompts.lock().unwrap().push(message.to_string());
                 self.sessions.lock().unwrap().push(session.to_string());
+                Ok(format!("{}|{session}|{message}", self.reply))
+            })
+        }
+
+        fn chat_with_images<'a>(
+            &'a self,
+            session: &'a str,
+            message: &'a str,
+            images: &'a [String],
+        ) -> ChatFuture<'a> {
+            Box::pin(async move {
+                self.image_calls.fetch_add(1, Ordering::SeqCst);
+                self.prompts.lock().unwrap().push(message.to_string());
+                self.sessions.lock().unwrap().push(session.to_string());
+                self.images.lock().unwrap().push(images.to_vec());
                 Ok(format!("{}|{session}|{message}", self.reply))
             })
         }
@@ -1381,14 +1654,15 @@ mod tests {
 
     #[test]
     fn parse_event_names_non_text_kinds() {
-        let body = message_event(CHAT, "om_2", "image", json!({ "image_key": "img_1" }));
+        let body = message_event(CHAT, "om_2", "file", json!({ "file_key": "file_1" }));
         let value: Value = serde_json::from_str(&body).unwrap();
         match parse_event(&value, TOKEN) {
             Ok(Event::Message(message)) => {
                 assert_eq!(message.text, None);
-                assert_eq!(message.unsupported.as_deref(), Some("图片"));
+                assert_eq!(message.image, None);
+                assert_eq!(message.unsupported.as_deref(), Some("文件"));
             }
-            other => panic!("应解析成一条图片消息: {other:?}"),
+            other => panic!("应解析成一条文件消息: {other:?}"),
         }
     }
 
@@ -1528,8 +1802,8 @@ mod tests {
     #[tokio::test]
     async fn non_text_says_cannot_see_it_only_once() {
         let harness = harness("回", vec![CHAT]).await;
-        for id in ["om_img_1", "om_img_2"] {
-            let body = message_event(CHAT, id, "image", json!({ "image_key": "img" }));
+        for id in ["om_file_1", "om_file_2"] {
+            let body = message_event(CHAT, id, "file", json!({ "file_key": "file_v2_1" }));
             assert_eq!(post(harness.addr, "/feishu/event", &body).await.0, 200);
         }
         assert!(
@@ -1539,10 +1813,114 @@ mod tests {
         // 让第二条也有机会（如果它会回）落下来。
         tokio::time::sleep(Duration::from_millis(150)).await;
         let sent = harness.lark.sent_texts();
-        assert_eq!(sent.len(), 1, "每张图都回一句就成了复读机: {sent:?}");
-        assert!(sent[0].contains("图片"));
-        assert!(sent[0].contains("只接文字"));
-        assert_eq!(harness.handler.calls(), 0, "图片不该进模型");
+        assert_eq!(sent.len(), 1, "每个文件都回一句就成了复读机: {sent:?}");
+        assert!(sent[0].contains("文件"), "{sent:?}");
+        assert!(sent[0].contains("只接文字和图片"), "{sent:?}");
+        assert_eq!(harness.handler.calls(), 0, "文件不该进模型");
+    }
+
+    // ── 图片：真的进模型 ──
+
+    #[test]
+    fn image_event_carries_the_key() {
+        let body = message_event(CHAT, "om_img", "image", json!({ "image_key": "img_v2_1" }));
+        let value: Value = serde_json::from_str(&body).unwrap();
+        let event = parse_event(&value, TOKEN).unwrap();
+        let Event::Message(message) = event else {
+            panic!("应该是消息事件");
+        };
+        assert_eq!(message.image.as_deref(), Some("img_v2_1"));
+        assert_eq!(message.text, None);
+        assert_eq!(message.unsupported, None, "图片不再是「看不了」的那一类");
+    }
+
+    #[test]
+    fn image_without_key_is_a_bad_callback() {
+        for content in [json!({}), json!({ "image_key": "  " }), json!("不是 JSON")] {
+            let body = message_event(CHAT, "om_img", "image", content);
+            let value: Value = serde_json::from_str(&body).unwrap();
+            assert!(matches!(
+                parse_event(&value, TOKEN),
+                Err(EventError::Bad(_))
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn image_reaches_the_model_as_a_data_url() {
+        let harness = harness("看到了", vec![CHAT]).await;
+        harness.lark.put_image("img_v2_1", "image/png", b"PNGDATA");
+        let body = message_event(CHAT, "om_img", "image", json!({ "image_key": "img_v2_1" }));
+        assert_eq!(post(harness.addr, "/feishu/event", &body).await.0, 200);
+        assert!(
+            wait_for(|| !harness.lark.sent_texts().is_empty()).await,
+            "回复没发出来"
+        );
+        let images = harness.handler.images();
+        assert_eq!(images.len(), 1, "应该只有一次带图调用: {images:?}");
+        assert_eq!(
+            images[0],
+            vec!["data:image/png;base64,UE5HREFUQQ==".to_string()],
+            "图片要以 data URL 交给模型"
+        );
+        assert_eq!(
+            harness.lark.image_requests(),
+            vec!["/open-apis/im/v1/images/img_v2_1?type=message".to_string()],
+            "要按 image_key 去飞书取图"
+        );
+        let sent = harness.lark.sent_texts();
+        assert!(sent[0].contains("看到了"), "{sent:?}");
+    }
+
+    #[tokio::test]
+    async fn oversized_image_is_refused_before_the_model() {
+        let harness = harness("回", vec![CHAT]).await;
+        let big = vec![0u8; crate::media::MAX_IMAGE_BYTES as usize + 1];
+        harness.lark.put_image("img_big", "image/jpeg", &big);
+        let body = message_event(CHAT, "om_img", "image", json!({ "image_key": "img_big" }));
+        assert_eq!(post(harness.addr, "/feishu/event", &body).await.0, 200);
+        assert!(
+            wait_for(|| !harness.lark.sent_texts().is_empty()).await,
+            "超限也要回一句"
+        );
+        let sent = harness.lark.sent_texts();
+        assert!(sent[0].contains("上限"), "{sent:?}");
+        assert!(sent[0].contains("压小一点"), "{sent:?}");
+        assert_eq!(harness.handler.image_calls(), 0, "超限的图不该进模型");
+    }
+
+    #[tokio::test]
+    async fn download_failure_is_reported_honestly() {
+        let harness = harness("回", vec![CHAT]).await;
+        // 没挂这张图 → 飞书回 404。
+        let body = message_event(CHAT, "om_img", "image", json!({ "image_key": "img_gone" }));
+        assert_eq!(post(harness.addr, "/feishu/event", &body).await.0, 200);
+        assert!(
+            wait_for(|| !harness.lark.sent_texts().is_empty()).await,
+            "取不到也要回一句"
+        );
+        let sent = harness.lark.sent_texts();
+        assert!(sent[0].contains("没取下来"), "{sent:?}");
+        assert_eq!(harness.handler.image_calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn image_key_with_path_characters_is_refused() {
+        let harness = harness("回", vec![CHAT]).await;
+        let api =
+            FeishuApi::with_base(harness.lark.base.clone(), "cli_test", "secret_test").unwrap();
+        for key in ["../secrets", "a/b", "img?type=file", ""] {
+            let error = api.download_image(key).await.unwrap_err();
+            assert!(
+                matches!(error, ApiError::Rejected(_)),
+                "{key} 应该被拒: {error}"
+            );
+        }
+        assert!(
+            harness.lark.image_requests().is_empty(),
+            "被拒的 key 不该发出请求: {:?}",
+            harness.lark.image_requests()
+        );
     }
 
     #[tokio::test]

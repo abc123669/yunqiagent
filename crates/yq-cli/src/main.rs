@@ -34,6 +34,7 @@ mod doctor;
 mod feishu;
 mod gate;
 mod life_cli;
+mod media;
 mod notices;
 mod notify;
 mod persona_cli;

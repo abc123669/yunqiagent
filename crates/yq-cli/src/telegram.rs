@@ -171,7 +171,7 @@ pub struct Photo {
 
 /// 单张图的上限：超过就不往模型送（4 MiB 的 jpeg 已经远超「看一眼」的需要，
 /// base64 之后还要再胖三分之一）。
-pub const MAX_PHOTO_BYTES: u64 = 4 * 1024 * 1024;
+pub const MAX_PHOTO_BYTES: u64 = crate::media::MAX_IMAGE_BYTES;
 
 /// 一段语音留言的最小引用：够 `getFile` 与一次转写就行。
 ///
@@ -623,7 +623,7 @@ impl BotApi {
         }
         if let Some(len) = response.content_length() {
             if len > limit {
-                return Err(BotError::Rejected(too_big(what, len, limit)));
+                return Err(BotError::Rejected(crate::media::too_big(what, len, limit)));
             }
         }
         let mut stream = response.bytes_stream();
@@ -634,7 +634,7 @@ impl BotApi {
                 retry_after: None,
             })?;
             if bytes.len() + chunk.len() > limit as usize {
-                return Err(BotError::Rejected(too_big(
+                return Err(BotError::Rejected(crate::media::too_big(
                     what,
                     (bytes.len() + chunk.len()) as u64,
                     limit,
@@ -660,15 +660,6 @@ impl BotApi {
     }
 }
 
-/// 「太大」的人话说明（带上限本身，别让人猜）。
-fn too_big(what: &str, bytes: u64, limit: u64) -> String {
-    format!(
-        "这{what} {:.1} MB，超过我这边 {:.0} MB 的上限",
-        bytes as f64 / (1024.0 * 1024.0),
-        limit as f64 / (1024.0 * 1024.0)
-    )
-}
-
 /// 按文件扩展名猜 MIME（Telegram 只给路径，不给类型）。
 ///
 /// 认不出的一律当 jpeg：Telegram 的 `photo` 档就是压过的 jpeg，别的形态
@@ -681,41 +672,6 @@ fn photo_mime(path: &str) -> &'static str {
         "gif" => "image/gif",
         _ => "image/jpeg",
     }
-}
-
-/// 组成模型能吃的 `data:` URL。
-fn photo_data_url(mime: &str, bytes: &[u8]) -> String {
-    format!("data:{mime};base64,{}", base64_encode(bytes))
-}
-
-/// 标准 base64（RFC 4648，带 `=` 填充）。
-///
-/// 手写而不是加一个依赖：这是整个图链上唯一需要的编码，
-/// 二十行、可单测，比多一棵依赖树划算。
-fn base64_encode(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let b = [
-            chunk[0],
-            chunk.get(1).copied().unwrap_or(0),
-            chunk.get(2).copied().unwrap_or(0),
-        ];
-        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
-        out.push(ALPHABET[(n >> 18) as usize & 63] as char);
-        out.push(ALPHABET[(n >> 12) as usize & 63] as char);
-        out.push(if chunk.len() > 1 {
-            ALPHABET[(n >> 6) as usize & 63] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            ALPHABET[n as usize & 63] as char
-        } else {
-            '='
-        });
-    }
-    out
 }
 
 /// 允许对话的白名单。
@@ -1021,7 +977,7 @@ async fn handle_photo(
     if photo.file_size > MAX_PHOTO_BYTES {
         let line = format!(
             "{}——压小一点再发？",
-            too_big("张图", photo.file_size, MAX_PHOTO_BYTES)
+            crate::media::too_big("张图", photo.file_size, MAX_PHOTO_BYTES)
         );
         send_chunks(api, message.chat_id, &line, options).await;
         return;
@@ -1051,7 +1007,7 @@ async fn handle_photo(
     } else {
         caption
     };
-    let data_url = photo_data_url(mime, &bytes);
+    let data_url = crate::media::data_url(mime, &bytes);
 
     let label = session_label(message.chat_id);
     let reply = match handler
@@ -1099,7 +1055,7 @@ async fn handle_voice(
     if voice.file_size > MAX_VOICE_BYTES {
         let line = format!(
             "{}——短一点再发？",
-            too_big("段语音", voice.file_size, MAX_VOICE_BYTES)
+            crate::media::too_big("段语音", voice.file_size, MAX_VOICE_BYTES)
         );
         send_chunks(api, message.chat_id, &line, options).await;
         return;
@@ -1631,21 +1587,6 @@ mod tests {
         }});
         let incoming = Update::parse(&update).unwrap().message.unwrap();
         assert!(incoming.photo.is_none(), "空 file_id 不该拿去问 Telegram");
-    }
-
-    #[test]
-    fn base64_matches_the_reference_vectors() {
-        // RFC 4648 的示例向量。
-        assert_eq!(base64_encode(b""), "");
-        assert_eq!(base64_encode(b"f"), "Zg==");
-        assert_eq!(base64_encode(b"fo"), "Zm8=");
-        assert_eq!(base64_encode(b"foo"), "Zm9v");
-        assert_eq!(base64_encode(b"foob"), "Zm9vYg==");
-        assert_eq!(base64_encode(b"fooba"), "Zm9vYmE=");
-        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
-        // 高位字节不能因为符号扩展出错（0xFF / 0x80）。
-        assert_eq!(base64_encode(&[0xFF]), "/w==");
-        assert_eq!(base64_encode(&[0x80, 0x00]), "gAA=");
     }
 
     #[test]
