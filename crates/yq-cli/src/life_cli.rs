@@ -631,7 +631,10 @@ async fn cmd_life_run_once(verbose: bool) -> Result<()> {
 ///   · `serve-official`（官方机器人）→ `OfficialApi` + 最近一次会话的
 ///     scene/openid：真实 HTTP，内部 spawn，sink 立刻返回。
 ///
-/// 两者都没有时传 `Local`：写进本机通知收件箱（`yq notices` 可见）。
+/// 飞书（`serve-feishu`）→ [`FeishuApi`](crate::feishu::FeishuApi)：真实 HTTP，
+/// 按 4000 单元切片后逐条发。
+///
+/// 都没有时传 `Local`：写进本机通知收件箱（`yq notices` 可见）。
 /// 传 `None` 只用于查询态（`life run` 之类无副作用入口）：`notify_sink=None`
 /// 在 yq-life 里记 `outcome=logged`，候选收成 `logged_only`，不计分享配额，
 /// 也不当成已经送达。
@@ -652,6 +655,15 @@ pub enum LifeNotifier {
     Telegram {
         api: crate::telegram::BotApi,
         default_chat: i64,
+    },
+    /// 飞书对话入口的出站口：到点提醒回到**当初设它的那个会话**。
+    ///
+    /// 会话键 `feishu:<chat_id>`（`oc_…` 这类字符串）。`default_chat` 是键缺失
+    /// 或指向别的通道时的落点——取 `--allow-chat` 的第一个：手机上看不到服务器
+    /// 的本机收件箱，宁可落回本人第一个会话，也不要抛错不发。
+    Feishu {
+        api: crate::feishu::FeishuApi,
+        default_chat: String,
     },
     /// 没有远程通道时的兜底：写进本机通知收件箱（`yq notices` 可见）。
     ///
@@ -689,6 +701,8 @@ pub enum SessionTarget {
     Private(i64),
     C2c(String),
     Telegram(i64),
+    /// 飞书会话的 chat_id（`oc_…` 字符串）。
+    Feishu(String),
 }
 
 /// 把会话键解析成具体目标。纯函数，便于单测。
@@ -717,6 +731,8 @@ pub fn parse_session_target(key: &str) -> Option<SessionTarget> {
             .ok()
             .filter(|id| *id != 0)
             .map(SessionTarget::Telegram),
+        // 飞书的 chat_id 不是数字（`oc_…` / `ou_…`），按字符串原样带过去。
+        "feishu" => Some(SessionTarget::Feishu(rest.to_string())),
         _ => None,
     }
 }
@@ -823,6 +839,30 @@ impl LifeNotifier {
                         api.send_message(chat_id, &part)
                             .await
                             .map_err(|e| format!("Telegram 投递失败: {e}"))
+                    }
+                })
+                .await
+            }
+            Self::Feishu { api, default_chat } => {
+                // 会话键是 `feishu:<chat_id>` 时精确回推；终端或别的通道设的提醒
+                // 退回第一个允许的会话（`--allow-chat` 的首项）。
+                let chat_id = match target {
+                    Some(SessionTarget::Feishu(chat_id)) => chat_id,
+                    _ => default_chat.clone(),
+                };
+                if chat_id.trim().is_empty() {
+                    // 没有可用会话时别假装送到：如实报错，交给上层降级落本机收件箱。
+                    return Err("飞书没有可用的回推会话（缺 --allow-chat）".to_string());
+                }
+                let parts = crate::telegram::split_reply(&text);
+                send_parts(&parts, |part| {
+                    let api = api.clone();
+                    let chat_id = chat_id.clone();
+                    let part = part.to_string();
+                    async move {
+                        api.send_text(&chat_id, &part)
+                            .await
+                            .map_err(|e| format!("飞书投递失败: {e}"))
                     }
                 })
                 .await
@@ -1463,6 +1503,11 @@ shares = 2
             parse_session_target("tg:-1001234567890"),
             Some(SessionTarget::Telegram(-1001234567890))
         );
+        // 飞书 chat_id 是 `oc_…` 这类字符串，原样带过去。
+        assert_eq!(
+            parse_session_target("feishu:oc_abc123"),
+            Some(SessionTarget::Feishu("oc_abc123".to_string()))
+        );
         // 官方群的 openid 目前没有出站动作可用：退回缺省目标，而不是发错地方。
         assert_eq!(parse_session_target("qqgroup:F7E0840E"), None);
         for junk in [
@@ -1475,6 +1520,8 @@ shares = 2
             "tg:",
             "tg:0",
             "tg:abc",
+            "feishu:",
+            "feishu:   ",
         ] {
             assert_eq!(parse_session_target(junk), None, "不该解析出目标: {junk}");
         }
