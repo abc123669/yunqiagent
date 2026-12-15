@@ -13,11 +13,13 @@
 //!   - 实时接收跨端会话消息同步（`session_sync`）与主动提醒/分享推送（`proactive_push`）；
 //!   - 支持直接发送 JSON 对话帧 `{"type":"chat","session_id":"...","text":"...","images":[...]}`。
 //!
-//! 默认仅监听回环 `127.0.0.1:7430`；配置 `[gateway].auth_token` 或 `--token` 后，
-//! 所有非 `/health` 请求均强制校验 Bearer Token（恒定时间比对语义）。
+//! 默认仅监听回环 `127.0.0.1:7430`；监听非回环地址时强制要求非空 `auth_token`（fail-closed），
+//! 配置 `[gateway].auth_token` / `--token` / `YQ_GATEWAY_TOKEN` 后所有非 `/health` 请求均强制校验 Bearer Token（恒定时间比对语义）。
 
+use std::collections::HashSet;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use chrono::Utc;
@@ -28,6 +30,7 @@ use sqlx::PgPool;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::broadcast;
+use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::{
     Message as WsMessage,
     handshake::server::{ErrorResponse, Request as WsRequest, Response as WsResponse},
@@ -40,12 +43,94 @@ use yq_memory::Memories;
 use crate::agent::Agent;
 use crate::config::AppConfig;
 
+/// HTTP 请求头+体读取总超时默认值（防慢速连接占满任务）。
+pub const DEFAULT_HTTP_READ_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// HTTP 请求头最大字节数（64 KiB）。
+pub const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
+
+/// HTTP 请求体最大字节数（1 MiB）。
+pub const MAX_HTTP_BODY_BYTES: usize = 1024 * 1024;
+
+/// 按 `session_id` 维度的非阻塞并发互斥锁（防同一会话在 HTTP/WS 并发写 `sessions` 与 `compaction_checkpoints`）。
+#[derive(Debug, Default)]
+pub struct SessionLockRegistry {
+    active: Mutex<HashSet<Uuid>>,
+}
+
+/// 持有某 `session_id` 并发锁的 RAII 守卫，退出或 panic 时自动释放。
+pub struct SessionLockGuard {
+    registry: Arc<SessionLockRegistry>,
+    session_id: Uuid,
+}
+
+impl Drop for SessionLockGuard {
+    fn drop(&mut self) {
+        let mut active = self
+            .registry
+            .active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        active.remove(&self.session_id);
+    }
+}
+
+impl SessionLockRegistry {
+    /// 尝试获取指定 `session_id` 的独占执行权；若该会话正在处理另一轮对话则立即返回 `None`。
+    pub fn try_acquire(self: &Arc<Self>, session_id: Uuid) -> Option<SessionLockGuard> {
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        if active.insert(session_id) {
+            Some(SessionLockGuard {
+                registry: Arc::clone(self),
+                session_id,
+            })
+        } else {
+            None
+        }
+    }
+}
+
 /// 网关运行时共享状态。
 pub struct GatewayState {
     pub pool: Option<PgPool>,
     pub agent: Option<Arc<Agent>>,
     pub auth_token: String,
     pub events_tx: broadcast::Sender<String>,
+    pub session_locks: Arc<SessionLockRegistry>,
+    pub http_read_timeout: Duration,
+    #[cfg(test)]
+    pub test_chat_delay: Option<Duration>,
+}
+
+impl GatewayState {
+    /// 构造带默认安全参数（15s HTTP 读超时、独立会话并发锁）的网关状态。
+    pub fn new(
+        pool: Option<PgPool>,
+        agent: Option<Arc<Agent>>,
+        auth_token: String,
+        events_tx: broadcast::Sender<String>,
+    ) -> Self {
+        Self {
+            pool,
+            agent,
+            auth_token,
+            events_tx,
+            session_locks: Arc::new(SessionLockRegistry::default()),
+            http_read_timeout: DEFAULT_HTTP_READ_TIMEOUT,
+            #[cfg(test)]
+            test_chat_delay: None,
+        }
+    }
+}
+
+/// 校验监听地址与鉴权令牌组合：非回环地址 + 空 token 必须 fail-closed 拒绝启动。
+pub fn validate_gateway_bind_auth(addr: SocketAddr, auth_token: &str) -> Result<()> {
+    if !addr.ip().is_loopback() && auth_token.trim().is_empty() {
+        anyhow::bail!(
+            "安全拒绝启动 gateway：监听非回环地址 {addr} 时必须配置非空 auth_token（请使用 --token、[gateway].auth_token 或 YQ_GATEWAY_TOKEN）"
+        );
+    }
+    Ok(())
 }
 
 /// `POST /api/v1/chat` 请求载荷。
@@ -103,6 +188,27 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+/// 请求级鉴权（含非回环+空 token 的纵深 fail-closed 兜底）。
+fn check_request_auth(
+    local_addr: std::io::Result<SocketAddr>,
+    expected_token: &str,
+    auth_header: Option<&str>,
+    query: Option<&str>,
+) -> std::result::Result<(), u16> {
+    if expected_token.trim().is_empty() {
+        let is_loopback = local_addr.map(|a| a.ip().is_loopback()).unwrap_or(false);
+        if is_loopback {
+            return Ok(());
+        }
+        return Err(403);
+    }
+    if check_bearer_auth(expected_token, auth_header, query) {
+        Ok(())
+    } else {
+        Err(401)
+    }
+}
+
 /// 启动统一 HTTP + WebSocket 网关服务（CLI `yunqiagent gateway` 入口）。
 pub async fn run_gateway(
     bind_override: Option<String>,
@@ -119,18 +225,21 @@ pub async fn run_gateway(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| cfg.gateway.auth_token.clone());
 
+    // 非回环地址 + 空 token 在建库与绑定端口前即 fail-closed 拒绝启动
+    validate_gateway_bind_auth(addr, &auth_token)?;
+
     let pool = crate::pool().await?;
     let memories = Memories::new(pool.clone());
     let prefix = crate::build_static_prefix();
     let agent = Arc::new(crate::build_agent(prefix, memories, Some(pool.clone()))?);
 
     let (events_tx, _) = broadcast::channel::<String>(128);
-    let state = Arc::new(GatewayState {
-        pool: Some(pool.clone()),
-        agent: Some(agent),
-        auth_token: auth_token.clone(),
-        events_tx: events_tx.clone(),
-    });
+    let state = Arc::new(GatewayState::new(
+        Some(pool.clone()),
+        Some(agent),
+        auth_token.clone(),
+        events_tx.clone(),
+    ));
 
     // 后台轮询 `partner_outbox` 中路由到 `gateway` 的主动消息并实时广播给 WS 客户端
     if cfg.gateway.enable_outbox_push {
@@ -174,7 +283,7 @@ pub async fn run_gateway(
     println!("🌐 YunqiAgent 统一跨端网关已启动：http://{addr}  (WebSocket: ws://{addr}/ws)");
     if auth_token.trim().is_empty() {
         println!(
-            "   ⚠️ 未配置 auth_token（建议仅在 127.0.0.1 本机使用，内网暴露请配 --token 或 [gateway].auth_token）"
+            "   ℹ️ 仅回环本机免鉴权模式（监听非回环地址时必须配 --token、[gateway].auth_token 或 YQ_GATEWAY_TOKEN）"
         );
     } else {
         println!("   🔒 已启用 Bearer Token 鉴权");
@@ -185,6 +294,9 @@ pub async fn run_gateway(
 
 /// 在给定 `TcpListener` 上循环接受 HTTP/1.1 与 WebSocket 连接（测试可直接注入 `127.0.0.1:0`）。
 pub async fn serve_listener(listener: TcpListener, state: Arc<GatewayState>) -> Result<()> {
+    let local_addr = listener.local_addr().context("获取 gateway 监听地址失败")?;
+    validate_gateway_bind_auth(local_addr, &state.auth_token)?;
+
     loop {
         let (stream, _peer) = listener.accept().await?;
         let state = Arc::clone(&state);
@@ -196,10 +308,19 @@ pub async fn serve_listener(listener: TcpListener, state: Arc<GatewayState>) -> 
     }
 }
 
-async fn handle_connection(stream: TcpStream, state: Arc<GatewayState>) -> Result<()> {
+async fn handle_connection(mut stream: TcpStream, state: Arc<GatewayState>) -> Result<()> {
+    let read_deadline = Instant::now() + state.http_read_timeout;
     // 窥探请求头判断是否为 WebSocket 升级（不消耗字节，交由 tokio-tungstenite 完成握手）
     let mut peek_buf = [0u8; 4096];
-    let n = stream.peek(&mut peek_buf).await?;
+    let n = match tokio::time::timeout_at(read_deadline, stream.peek(&mut peek_buf)).await {
+        Ok(res) => res?,
+        Err(_) => {
+            let _ =
+                write_json_response(&mut stream, 408, &json!({"error": "request read timeout"}))
+                    .await;
+            return Ok(());
+        }
+    };
     if n == 0 {
         return Ok(());
     }
@@ -210,14 +331,19 @@ async fn handle_connection(stream: TcpStream, state: Arc<GatewayState>) -> Resul
     });
 
     if is_ws {
-        return handle_websocket(stream, state).await;
+        return handle_websocket(stream, state, read_deadline).await;
     }
 
-    handle_http(stream, state).await
+    handle_http(stream, state, read_deadline).await
 }
 
-async fn handle_websocket(stream: TcpStream, state: Arc<GatewayState>) -> Result<()> {
+async fn handle_websocket(
+    stream: TcpStream,
+    state: Arc<GatewayState>,
+    handshake_deadline: Instant,
+) -> Result<()> {
     let expected_token = state.auth_token.clone();
+    let local_addr = stream.local_addr().ok();
     let callback = move |req: &WsRequest,
                          response: WsResponse|
           -> std::result::Result<WsResponse, ErrorResponse> {
@@ -234,17 +360,31 @@ async fn handle_websocket(stream: TcpStream, state: Arc<GatewayState>) -> Result
             .get("authorization")
             .and_then(|v| v.to_str().ok());
         let query = req.uri().query();
-        if !check_bearer_auth(&expected_token, auth_hdr, query) {
+        let addr_res = local_addr.ok_or_else(|| std::io::Error::other("missing local address"));
+        if let Err(code) = check_request_auth(addr_res, &expected_token, auth_hdr, query) {
+            let (status, msg) = if code == 403 {
+                (
+                    StatusCode::FORBIDDEN,
+                    "gateway auth_token required on non-loopback address",
+                )
+            } else {
+                (StatusCode::UNAUTHORIZED, "unauthorized")
+            };
             let resp = Response::builder()
-                .status(StatusCode::UNAUTHORIZED)
-                .body(Some("unauthorized".to_string()))
+                .status(status)
+                .body(Some(msg.to_string()))
                 .unwrap();
             return Err(resp);
         }
         Ok(response)
     };
 
-    let ws_stream = tokio_tungstenite::accept_hdr_async(stream, callback).await?;
+    let ws_stream = tokio::time::timeout_at(
+        handshake_deadline,
+        tokio_tungstenite::accept_hdr_async(stream, callback),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("websocket handshake read timeout"))??;
     let (mut ws_tx, mut ws_rx) = ws_stream.split();
     let mut events_rx = state.events_tx.subscribe();
 
@@ -285,7 +425,7 @@ async fn handle_websocket(stream: TcpStream, state: Arc<GatewayState>) -> Result
                             "chat" => {
                                 match serde_json::from_value::<GatewayChatRequest>(parsed) {
                                     Ok(req) => {
-                                        let resp = execute_gateway_chat(&state, req).await;
+                                        let (_status, resp) = execute_gateway_chat(&state, req).await;
                                         let frame = json!({
                                             "type": "chat_reply",
                                             "timestamp": Utc::now().to_rfc3339(),
@@ -294,7 +434,8 @@ async fn handle_websocket(stream: TcpStream, state: Arc<GatewayState>) -> Result
                                         let _ = ws_tx.send(WsMessage::Text(frame.to_string())).await;
                                     }
                                     Err(e) => {
-                                        let err = json!({"type":"error","message":format!("请求格式错误: {e}")});
+                                        let safe_err = yq_redact::redact_secrets(&e.to_string());
+                                        let err = json!({"type":"error","message":format!("请求格式错误: {safe_err}")});
                                         let _ = ws_tx.send(WsMessage::Text(err.to_string())).await;
                                     }
                                 }
@@ -317,12 +458,23 @@ async fn handle_websocket(stream: TcpStream, state: Arc<GatewayState>) -> Result
     Ok(())
 }
 
-async fn handle_http(mut stream: TcpStream, state: Arc<GatewayState>) -> Result<()> {
+async fn handle_http(
+    mut stream: TcpStream,
+    state: Arc<GatewayState>,
+    read_deadline: Instant,
+) -> Result<()> {
     let mut raw = Vec::with_capacity(2048);
     let mut chunk = [0u8; 4096];
     let header_end;
     loop {
-        let n = stream.read(&mut chunk).await?;
+        let n = match tokio::time::timeout_at(read_deadline, stream.read(&mut chunk)).await {
+            Ok(res) => res?,
+            Err(_) => {
+                write_json_response(&mut stream, 408, &json!({"error": "request read timeout"}))
+                    .await?;
+                return Ok(());
+            }
+        };
         if n == 0 {
             return Ok(());
         }
@@ -331,7 +483,7 @@ async fn handle_http(mut stream: TcpStream, state: Arc<GatewayState>) -> Result<
             header_end = pos + 4;
             break;
         }
-        if raw.len() > 64 * 1024 {
+        if raw.len() > MAX_HTTP_HEADER_BYTES {
             write_json_response(&mut stream, 431, &json!({"error":"headers too large"})).await?;
             return Ok(());
         }
@@ -354,7 +506,25 @@ async fn handle_http(mut stream: TcpStream, state: Arc<GatewayState>) -> Result<
         if let Some((k, v)) = line.split_once(':') {
             let kl = k.trim().to_ascii_lowercase();
             if kl == "content-length" {
-                content_len = v.trim().parse().unwrap_or(0).min(1024 * 1024);
+                match v.trim().parse::<usize>() {
+                    Ok(len) if len > MAX_HTTP_BODY_BYTES => {
+                        return write_json_response(
+                            &mut stream,
+                            413,
+                            &json!({"error": "payload too large", "max_bytes": MAX_HTTP_BODY_BYTES}),
+                        )
+                        .await;
+                    }
+                    Ok(len) => content_len = len,
+                    Err(_) => {
+                        return write_json_response(
+                            &mut stream,
+                            400,
+                            &json!({"error": "invalid content-length"}),
+                        )
+                        .await;
+                    }
+                }
             } else if kl == "authorization" {
                 auth_header = Some(v.trim().to_string());
             }
@@ -362,7 +532,14 @@ async fn handle_http(mut stream: TcpStream, state: Arc<GatewayState>) -> Result<
     }
 
     while raw.len() < header_end + content_len {
-        let n = stream.read(&mut chunk).await?;
+        let n = match tokio::time::timeout_at(read_deadline, stream.read(&mut chunk)).await {
+            Ok(res) => res?,
+            Err(_) => {
+                write_json_response(&mut stream, 408, &json!({"error": "request read timeout"}))
+                    .await?;
+                return Ok(());
+            }
+        };
         if n == 0 {
             break;
         }
@@ -385,8 +562,18 @@ async fn handle_http(mut stream: TcpStream, state: Arc<GatewayState>) -> Result<
         .await;
     }
 
-    if !check_bearer_auth(&state.auth_token, auth_header.as_deref(), query) {
-        return write_json_response(&mut stream, 401, &json!({"error":"unauthorized"})).await;
+    if let Err(code) = check_request_auth(
+        stream.local_addr(),
+        &state.auth_token,
+        auth_header.as_deref(),
+        query,
+    ) {
+        let msg = if code == 403 {
+            "gateway auth_token required on non-loopback address"
+        } else {
+            "unauthorized"
+        };
+        return write_json_response(&mut stream, code, &json!({"error": msg})).await;
     }
 
     match (method, path) {
@@ -492,20 +679,16 @@ async fn handle_http(mut stream: TcpStream, state: Arc<GatewayState>) -> Result<
             let req: GatewayChatRequest = match serde_json::from_slice(body_bytes) {
                 Ok(r) => r,
                 Err(e) => {
+                    let safe_err = yq_redact::redact_secrets(&e.to_string());
                     return write_json_response(
                         &mut stream,
                         400,
-                        &json!({"error": format!("invalid json: {e}")}),
+                        &json!({"error": format!("invalid json: {safe_err}")}),
                     )
                     .await;
                 }
             };
-            let payload = execute_gateway_chat(&state, req).await;
-            let status = if payload.get("error").is_some() {
-                500
-            } else {
-                200
-            };
+            let (status, payload) = execute_gateway_chat(&state, req).await;
             write_json_response(&mut stream, status, &payload).await
         }
         ("GET", "/api/v1/audit") => {
@@ -548,7 +731,8 @@ async fn handle_http(mut stream: TcpStream, state: Arc<GatewayState>) -> Result<
                     .await
                 }
                 Err(e) => {
-                    write_json_response(&mut stream, 500, &json!({"error": e.to_string()})).await
+                    let safe_err = yq_redact::redact_secrets(&e.to_string());
+                    write_json_response(&mut stream, 500, &json!({"error": safe_err})).await
                 }
             }
         }
@@ -556,15 +740,33 @@ async fn handle_http(mut stream: TcpStream, state: Arc<GatewayState>) -> Result<
     }
 }
 
-async fn execute_gateway_chat(state: &GatewayState, req: GatewayChatRequest) -> Value {
-    let (Some(pool), Some(agent)) = (&state.pool, &state.agent) else {
-        return json!({"error": "gateway agent not initialized"});
-    };
+async fn execute_gateway_chat(state: &GatewayState, req: GatewayChatRequest) -> (u16, Value) {
     let session_id = req
         .session_id
         .as_deref()
         .and_then(|s| Uuid::parse_str(s).ok())
         .unwrap_or_else(Uuid::new_v4);
+
+    // 同一 session_id 并发闸门：拿不到锁立即快速返回 409 / busy，避免并发损坏 sessions 与检查点
+    let Some(_session_guard) = state.session_locks.try_acquire(session_id) else {
+        return (
+            409,
+            json!({
+                "session_id": session_id,
+                "busy": true,
+                "error": "session busy: another chat turn is already in progress",
+            }),
+        );
+    };
+
+    #[cfg(test)]
+    if let Some(delay) = state.test_chat_delay {
+        tokio::time::sleep(delay).await;
+    }
+
+    let (Some(pool), Some(agent)) = (&state.pool, &state.agent) else {
+        return (500, json!({"error": "gateway agent not initialized"}));
+    };
     let scope = format!("gateway:{session_id}");
     let memories = Memories::new(pool.clone()).for_conversation(&scope);
     let persona = crate::load_persona();
@@ -622,10 +824,13 @@ async fn execute_gateway_chat(state: &GatewayState, req: GatewayChatRequest) -> 
                 prep.actor_state.mood_valence,
                 true,
             );
-            return json!({
-                "session_id": session_id,
-                "error": in_char,
-            });
+            return (
+                500,
+                json!({
+                    "session_id": session_id,
+                    "error": in_char,
+                }),
+            );
         }
     };
 
@@ -670,12 +875,15 @@ async fn execute_gateway_chat(state: &GatewayState, req: GatewayChatRequest) -> 
         let _ = state.events_tx.send(frame);
     }
 
-    json!({
-        "session_id": session_id,
-        "text": reply.text,
-        "tool_invocations": reply.tool_invocations,
-        "prefix_sha256": reply.prefix_sha256,
-    })
+    (
+        200,
+        json!({
+            "session_id": session_id,
+            "text": reply.text,
+            "tool_invocations": reply.tool_invocations,
+            "prefix_sha256": reply.prefix_sha256,
+        }),
+    )
 }
 
 async fn write_json_response(stream: &mut TcpStream, status: u16, body: &Value) -> Result<()> {
@@ -683,7 +891,11 @@ async fn write_json_response(stream: &mut TcpStream, status: u16, body: &Value) 
         200 => "OK",
         400 => "Bad Request",
         401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
+        408 => "Request Timeout",
+        409 => "Conflict",
+        413 => "Payload Too Large",
         431 => "Request Header Fields Too Large",
         503 => "Service Unavailable",
         _ => "Internal Server Error",
@@ -729,12 +941,12 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (events_tx, _) = broadcast::channel(16);
-        let state = Arc::new(GatewayState {
-            pool: None,
-            agent: None,
-            auth_token: "test-gw-token".to_string(),
+        let state = Arc::new(GatewayState::new(
+            None,
+            None,
+            "test-gw-token".to_string(),
             events_tx,
-        });
+        ));
         let server = tokio::spawn(async move {
             let _ = serve_listener(listener, state).await;
         });
@@ -748,6 +960,7 @@ mod tests {
         s.read_to_string(&mut buf).await.unwrap();
         assert!(buf.starts_with("HTTP/1.1 200 OK"), "{buf}");
         assert!(buf.contains("\"status\":\"ok\""));
+        assert!(buf.contains(&format!("\"version\":\"{}\"", env!("CARGO_PKG_VERSION"))));
 
         // 2) GET /api/v1/status 无 token 返回 401
         let mut s2 = TcpStream::connect(addr).await.unwrap();
@@ -783,6 +996,227 @@ mod tests {
             .unwrap();
         let second = ws.next().await.unwrap().unwrap().into_text().unwrap();
         assert!(second.contains("\"type\":\"pong\""), "{second}");
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn non_loopback_with_empty_token_fails_closed() {
+        // 1) 校验函数对非回环+空/空白 token 全部 fail-closed，对回环或非空 token 放行
+        assert!(validate_gateway_bind_auth("0.0.0.0:7430".parse().unwrap(), "").is_err());
+        assert!(validate_gateway_bind_auth("0.0.0.0:7430".parse().unwrap(), "   ").is_err());
+        assert!(validate_gateway_bind_auth("192.168.1.10:7430".parse().unwrap(), "").is_err());
+        assert!(validate_gateway_bind_auth("[::]:7430".parse().unwrap(), "").is_err());
+        assert!(validate_gateway_bind_auth("0.0.0.0:7430".parse().unwrap(), "strong-tok").is_ok());
+        assert!(validate_gateway_bind_auth("127.0.0.1:7430".parse().unwrap(), "").is_ok());
+        assert!(validate_gateway_bind_auth("[::1]:7430".parse().unwrap(), "").is_ok());
+
+        // 2) serve_listener 绑定非回环 0.0.0.0 且 token 为空时必须立即返回 Err，拒绝进入服务循环
+        let listener = TcpListener::bind("0.0.0.0:0").await.unwrap();
+        let (events_tx, _) = broadcast::channel(16);
+        let state = Arc::new(GatewayState::new(None, None, String::new(), events_tx));
+        let outcome =
+            tokio::time::timeout(Duration::from_millis(250), serve_listener(listener, state)).await;
+        assert!(
+            matches!(outcome, Ok(Err(_))),
+            "非回环监听 + 空 token 必须 fail-closed 立即返回 Err，实际: {outcome:?}"
+        );
+
+        // 3) 请求级纵深校验：非回环 + 空 token 直接返回 403
+        assert_eq!(
+            check_request_auth(Ok("0.0.0.0:7430".parse().unwrap()), "", None, None),
+            Err(403)
+        );
+    }
+
+    #[tokio::test]
+    async fn same_session_concurrent_chat_rejected_with_409() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (events_tx, _) = broadcast::channel(16);
+        let mut raw_state = GatewayState::new(None, None, "test-gw-token".to_string(), events_tx);
+        raw_state.test_chat_delay = Some(Duration::from_millis(200));
+        let state = Arc::new(raw_state);
+        let locks_ref = Arc::clone(&state.session_locks);
+        let server = tokio::spawn(async move {
+            let _ = serve_listener(listener, state).await;
+        });
+
+        let sid = Uuid::new_v4();
+        let other_sid = Uuid::new_v4();
+        let send_chat = |session_id: Uuid| async move {
+            let body = json!({"session_id": session_id.to_string(), "text": "hello"}).to_string();
+            let req = format!(
+                "POST /api/v1/chat HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer test-gw-token\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            s.write_all(req.as_bytes()).await.unwrap();
+            let mut buf = String::new();
+            s.read_to_string(&mut buf).await.unwrap();
+            buf
+        };
+
+        // 同 session_id 并发 + 不同 session_id 并发
+        let (r1, r2, r_other) = tokio::join!(
+            send_chat(sid),
+            async {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                send_chat(sid).await
+            },
+            async {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                send_chat(other_sid).await
+            }
+        );
+
+        let r1_409 = r1.starts_with("HTTP/1.1 409");
+        let r2_409 = r2.starts_with("HTTP/1.1 409");
+        assert!(
+            r1_409 ^ r2_409,
+            "同一 session_id 两条并发对话必须恰好一条返回 409 Conflict，实际:\nr1={r1}\nr2={r2}"
+        );
+        let conflict_resp = if r1_409 { &r1 } else { &r2 };
+        assert!(
+            conflict_resp.contains("\"busy\":true"),
+            "409 响应应含 busy=true: {conflict_resp}"
+        );
+        assert!(
+            !r_other.starts_with("HTTP/1.1 409"),
+            "不同 session_id 不应互相阻塞，实际: {r_other}"
+        );
+
+        // WebSocket 同 session_id 并发同样返回 busy=true
+        let held_guard = locks_ref.try_acquire(sid).expect("首轮结束后应能拿到锁");
+        let mut ws_req = format!("ws://{addr}/ws").into_client_request().unwrap();
+        ws_req
+            .headers_mut()
+            .insert("Authorization", "Bearer test-gw-token".parse().unwrap());
+        let (mut ws, _) = tokio_tungstenite::connect_async(ws_req).await.unwrap();
+        let _hello = ws.next().await.unwrap().unwrap();
+        ws.send(WsMessage::Text(
+            json!({"type": "chat", "session_id": sid.to_string(), "text": "hello"}).to_string(),
+        ))
+        .await
+        .unwrap();
+        let ws_reply = ws.next().await.unwrap().unwrap().into_text().unwrap();
+        assert!(
+            ws_reply.contains("\"busy\":true"),
+            "WS 同会话并发应返回 busy=true，实际: {ws_reply}"
+        );
+        drop(held_guard);
+
+        // 释放后再次请求同一 session_id 不再返回 409
+        let after = send_chat(sid).await;
+        assert!(
+            !after.starts_with("HTTP/1.1 409"),
+            "前序对话结束后会话锁应已释放，实际: {after}"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn http_read_timeout_returns_408_for_slow_client() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (events_tx, _) = broadcast::channel(16);
+        let mut raw_state = GatewayState::new(None, None, "test-gw-token".to_string(), events_tx);
+        raw_state.http_read_timeout = Duration::from_millis(120);
+        let state = Arc::new(raw_state);
+        let server = tokio::spawn(async move {
+            let _ = serve_listener(listener, state).await;
+        });
+
+        // 1) 慢速不完整请求头（缺少 \r\n\r\n）超时返回 408
+        let mut slow_hdr = TcpStream::connect(addr).await.unwrap();
+        slow_hdr
+            .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\n")
+            .await
+            .unwrap();
+        let mut resp_hdr = String::new();
+        let read_hdr = tokio::time::timeout(
+            Duration::from_millis(500),
+            slow_hdr.read_to_string(&mut resp_hdr),
+        )
+        .await;
+        assert!(
+            read_hdr.is_ok(),
+            "服务端必须在读超时内终止慢速请求头连接，不能无限挂起"
+        );
+        assert!(
+            resp_hdr.starts_with("HTTP/1.1 408"),
+            "慢速请求头超时必须返回 408 Request Timeout，实际: {resp_hdr:?}"
+        );
+
+        // 2) 空连接零字节挂起（peek 超时）同样返回 408
+        let mut silent = TcpStream::connect(addr).await.unwrap();
+        let mut resp_silent = String::new();
+        let read_silent = tokio::time::timeout(
+            Duration::from_millis(500),
+            silent.read_to_string(&mut resp_silent),
+        )
+        .await;
+        assert!(
+            read_silent.is_ok(),
+            "服务端必须在读超时内终止零字节静默连接"
+        );
+        assert!(
+            resp_silent.starts_with("HTTP/1.1 408"),
+            "零字节静默连接超时必须返回 408，实际: {resp_silent:?}"
+        );
+
+        // 3) 请求体截断慢速发送同样返回 408
+        let mut slow_body = TcpStream::connect(addr).await.unwrap();
+        slow_body
+            .write_all(
+                b"POST /api/v1/chat HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer test-gw-token\r\nContent-Length: 100\r\n\r\n{\"tex",
+            )
+            .await
+            .unwrap();
+        let mut resp_body = String::new();
+        let read_body = tokio::time::timeout(
+            Duration::from_millis(500),
+            slow_body.read_to_string(&mut resp_body),
+        )
+        .await;
+        assert!(read_body.is_ok(), "服务端必须在读超时内终止慢速请求体连接");
+        assert!(
+            resp_body.starts_with("HTTP/1.1 408"),
+            "慢速请求体超时必须返回 408，实际: {resp_body:?}"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn oversized_http_body_returns_413() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (events_tx, _) = broadcast::channel(16);
+        let state = Arc::new(GatewayState::new(
+            None,
+            None,
+            "test-gw-token".to_string(),
+            events_tx,
+        ));
+        let server = tokio::spawn(async move {
+            let _ = serve_listener(listener, state).await;
+        });
+
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "POST /api/v1/chat HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer test-gw-token\r\nContent-Length: {}\r\n\r\n",
+            MAX_HTTP_BODY_BYTES + 1
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).await.unwrap();
+        assert!(
+            resp.starts_with("HTTP/1.1 413"),
+            "超过 1MiB 的 Content-Length 必须返回 413 Payload Too Large，实际: {resp:?}"
+        );
 
         server.abort();
     }
