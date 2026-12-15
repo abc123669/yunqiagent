@@ -18,6 +18,7 @@ import tempfile
 import threading
 
 from continuity_replay import Capture, Run, invoke
+from isolated_pg import fingerprint
 
 
 @contextmanager
@@ -73,6 +74,8 @@ def version(run):
 
 
 def main():
+    if not __debug__:
+        raise RuntimeError("Run without -O; this test uses assertions.")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--before", type=Path, required=True)
     parser.add_argument("--after", type=Path, required=True)
@@ -93,11 +96,21 @@ def main():
             report["vector"] = first.sql("SELECT extversion FROM pg_extension WHERE extname='vector';")
             source = first.sql("SELECT system_identifier FROM pg_control_system();")
             first.chat("关于旧画室，我决定采用杏黄色。", "repl")
-            first.binary = str(args.after.resolve())
-            pre = int(first.sql("SELECT count(*) FROM sessions;"))
-            first.chat("关于临时色样，我决定用靛蓝。")
-            assert int(first.sql("SELECT count(*) FROM sessions;")) == pre + 2
-            report["before_manual_migration"] = {"schema": version(first), "new_plain_rows": 2}
+            # A binary upgrade may change its static prompt. Compare hashes
+            # within a build, including the same client after the restore.
+            report["legacy_prefixes"] = first.prefixes
+            first = Run(args.after, first.env, first.tmp, first.db, recorder)
+            # Never add unattributed chat to the legacy database. Only the
+            # original client above may have written before the manual upgrade.
+            pre = fingerprint(first)
+            count = len(recorder.captured)
+            request = {"kind": "chat", "session": "778018c8-ac30-4d44-8e84-2027dfdad235",
+                       "input": "关于临时色样，我决定用靛蓝。"}
+            frame = json.loads(first.command("desktop-stdio", data=json.dumps(request) + "\n"))
+            assert frame["type"] == "error" and "pending_migration" in frame["message"]
+            assert len(recorder.captured) == count and fingerprint(first) == pre
+            report["before_manual_migration"] = {"schema": version(first), "new_plain_rows": 0,
+                                                 "model_requests": 0}
             first.command("migrate")
             first.command("migrate")
             report["after_schema"] = version(first)
@@ -142,6 +155,8 @@ def main():
             second.probe("post-restore alias writes newer canonical choice","星河封面定的什么色？",["荷叶绿"],["茶白色","天蓝色"])
             second.chat("关于墨竹装订，已经做完了。")
             second.probe("post-restore closure","现在还有哪些事没做完？",exclude=["先洗毛笔"])
+            assert first.prefixes["desktop"] == second.prefixes["desktop"]
+            report["current_prefixes"] = first.prefixes
             report["checks"] = first.checks + second.checks
             assert all(x["passed"] for x in report["checks"]), report["checks"]
             latest = int(second.sql("SELECT max(turn_no) FROM companion_events"))

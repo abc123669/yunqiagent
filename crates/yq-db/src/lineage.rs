@@ -91,7 +91,7 @@ pub struct Report {
 
 impl Report {
     /// A compatible prefix is safe for the explicit migrator, not a grant
-    /// to upgrade an existing database when opening a notebook.
+    /// to upgrade an existing database when opening an application.
     pub fn require_current(self) -> Result<(), crate::DbError> {
         if !self.compatible() {
             return Err(crate::DbError::Incompatible(self));
@@ -231,7 +231,7 @@ fn classify(rows: &[Row], m: &Markers) -> Report {
     }
 }
 
-/// Stop before normal application use or a SQLx migration on a different family.
+/// Reject a different family but allow prefixes for migration or limited reads.
 pub async fn guard(conn: &mut PgConnection) -> Result<(), crate::DbError> {
     let report = inspect(conn).await?;
     if !report.compatible() {

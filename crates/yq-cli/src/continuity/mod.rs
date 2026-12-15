@@ -49,7 +49,6 @@ pub enum Action {
 
 pub async fn run(action: Action) -> Result<()> {
     let pool = crate::pool().await?;
-    yq_db::run_migrations(&pool).await?;
     let key =
         |text: &str| signals::topic(text).context("话题须为 2–80 个字符，不含换行、引号或指令");
     let rows = match action {

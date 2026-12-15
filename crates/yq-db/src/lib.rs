@@ -49,7 +49,7 @@ pub enum DbError {
     Incompatible(lineage::Report),
 
     #[error(
-        "pending_migration：尚待迁移 {next:03}，手帐不会自动升级。{history} 请先运行 yunqiagent migrate --check，备份原库并确认已指向独立试用库，再显式运行 yunqiagent migrate。"
+        "pending_migration：尚待迁移 {next:03}，此入口不会自动升级数据库。{history} 请先运行 yunqiagent migrate --check，备份原库并确认已指向独立试用库，再显式运行 yunqiagent migrate。"
     )]
     PendingMigration { next: i64, history: lineage::Report },
 

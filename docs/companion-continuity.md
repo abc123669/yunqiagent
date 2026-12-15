@@ -6,7 +6,7 @@
 
 ## 两分钟试用
 
-适用于**单一主人、同一个受控 PostgreSQL 数据库**。构建后先在测试库执行 `yunqiagent migrate`（新增迁移 029）。普通对话仍使用已有的模型配置；命令行 `continuity` 只依赖数据库。
+适用于**单一主人、同一个受控 PostgreSQL 数据库**。先用 `yunqiagent migrate --check` [核对迁移分支](migration-lineage.md)，确认目标是独立的新空库，再执行 `yunqiagent migrate`。缺少迁移时，普通对话和时间线命令不自动补迁，也不再向旧库写入没有来源标记的新对话。普通对话仍使用已有的模型配置；命令行 `continuity` 只依赖数据库。
 
 在 REPL 里先说这几句，一句一轮：
 

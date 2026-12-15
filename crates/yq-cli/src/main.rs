@@ -913,15 +913,21 @@ fn print_cache_prefix(prefix: &StaticPrefix) {
     println!("[cache-prefix] SHA256={}", prefix.sha256());
 }
 
-/// Some local clients use application tables directly without running the
-/// migrator. Do not let them start against a conflicting schema either.
+/// A compatible prefix is not ready for the application. In particular, chat
+/// can reach the model before discovering that an old DB cannot attribute the
+/// turn. Check before offering capabilities, dispatching reminders or chatting.
 pub(crate) async fn pool() -> Result<sqlx::PgPool> {
     let pool = pool_for_schema_check().await?;
-    {
-        let mut conn = pool.acquire().await?;
-        yq_db::lineage::guard(&mut conn).await?;
-    }
+    require_current_schema(&pool).await?;
     Ok(pool)
+}
+
+async fn require_current_schema(pool: &sqlx::PgPool) -> Result<()> {
+    let mut conn = pool.acquire().await?;
+    yq_db::lineage::inspect(&mut conn)
+        .await?
+        .require_current()?;
+    Ok(())
 }
 
 /// Only for preflight or the migrator, which checks the same connection.
@@ -939,9 +945,6 @@ async fn cmd_master(bind: Option<SocketAddr>, local_only: bool) -> Result<()> {
         "请用 --bind 100.x.y.z:7428 或设置 YQ_MASTER_BIND；Master 不会绑定公网/通配接口",
     )?;
     let pool = pool().await?;
-    yq_db::run_migrations(&pool)
-        .await
-        .context("分布式 Master schema migration failed")?;
     let store = yq_master::MasterStore::new(pool);
     if local_only {
         yq_master::ws::serve_local(store, bind).await?
@@ -959,9 +962,6 @@ async fn cmd_provision_worker(display_name: &str) -> Result<()> {
         "Worker name is empty or too long"
     );
     let pool = pool().await?;
-    yq_db::run_migrations(&pool)
-        .await
-        .context("distributed Master schema migration failed")?;
     let worker_id = Uuid::new_v4();
     let mut token = yq_master::MasterStore::new(pool)
         .provision_worker(worker_id, display_name.trim())
@@ -1304,20 +1304,14 @@ fn hub_capabilities_summary(caps: &serde_json::Value) -> String {
 }
 
 async fn cmd_hub(action: HubAction) -> Result<()> {
-    let pool = pool().await?;
+    let pool = pool_for_schema_check().await?;
     cmd_hub_on(&pool, action).await
 }
 
-/// `hub` 子命令的共用入口：先跑一次迁移（幂等），再分派。
-///
-/// 以前只有 `scan` / `submit` / `retry` 各自跑迁移，`executors` / `tasks` /
-/// `events` / `cancel` 不跑 —— 在还没建过表的新库上，这四个子命令会直接抛
-/// SQL「relation "hub_tasks" does not exist」，而不是给出人能读懂的提示。
-/// 迁移文件嵌在二进制里、重复执行无副作用，所以统一提到入口跑一次。
+/// Check the supplied pool before dispatch, including listing and cancellation.
+/// A missing table should produce setup guidance, not an implicit upgrade.
 async fn cmd_hub_on(pool: &sqlx::PgPool, action: HubAction) -> Result<()> {
-    yq_db::run_migrations(pool)
-        .await
-        .context("hub 需要 008_agent_hub 迁移表")?;
+    require_current_schema(pool).await?;
     match action {
         HubAction::Scan { json } => cmd_hub_scan(pool, json).await,
         HubAction::Executors { json } => cmd_hub_executors(pool, json).await,
@@ -1818,8 +1812,8 @@ fn spawn_hub_boot(pool: sqlx::PgPool, cfg: &AppConfig) {
         return;
     }
     tokio::spawn(async move {
-        if let Err(e) = yq_db::run_migrations(&pool).await {
-            tracing::warn!("hub boot 前置迁移失败（跳过 hub，不影响服务）: {}", e);
+        if let Err(e) = require_current_schema(&pool).await {
+            tracing::warn!("hub boot 迁移预检失败（跳过 hub，不影响服务）: {}", e);
             return;
         }
         let hub = yq_hub::Hub::new(pool);
@@ -3896,7 +3890,7 @@ async fn cmd_serve(
             .unwrap_or(yq_db::audit::DEFAULT_AUDIT_RETENTION_DAYS);
         tokio::spawn(async move {
             // 先空跑一拍：把第一次清理推到 24 小时后，
-            // 避免与启动阶段的迁移、连接池建立抢资源。
+            // 避免与启动阶段的预检、连接池建立抢资源。
             let mut ticker = tokio::time::interval(std::time::Duration::from_secs(24 * 60 * 60));
             ticker.tick().await;
             loop {
@@ -6482,7 +6476,7 @@ mod hub_cli_tests {
         let mut cfg = AppConfig::default();
         cfg.hub.enabled = true;
         spawn_hub_boot(pool, &cfg);
-        // 给 spawn 的 boot 协程充分执行机会（迁移失败应在数秒内返回）。
+        // 给 spawn 的 boot 协程充分执行机会（预检失败应在数秒内返回）。
         for _ in 0..10 {
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         }
@@ -6541,11 +6535,8 @@ mod hub_integration_tests {
         );
     }
 
-    /// 新库上 `hub executors` / `tasks` / `events` / `cancel` 必须先迁移再查询。
-    ///
-    /// 这条用例在一个**刚建好、没跑过任何迁移**的空库上走 `cmd_hub_on`：
-    /// 以前这四个子命令不跑迁移，会直接抛 SQL「relation ... does not exist」，
-    /// 而不是给出人能读懂的提示。现在入口统一跑一次迁移。
+    /// Keep the existing CI selector. A fresh database now needs an explicit
+    /// migration between a useful error and successful Hub queries.
     #[tokio::test]
     #[ignore = "requires YQ_TEST_DATABASE_URL pointing at a disposable PostgreSQL database"]
     async fn hub_read_commands_migrate_a_fresh_database() {
@@ -6568,37 +6559,38 @@ mod hub_integration_tests {
             .await
             .expect("连接一次性库失败");
 
-        // 空库：一条表都没有，四个只读/操作子命令都必须先迁移，而不是抛 SQL 错。
-        let run = async {
-            cmd_hub_on(&fresh, HubAction::Executors { json: true }).await?;
-            cmd_hub_on(
-                &fresh,
+        let actions = || {
+            [
+                HubAction::Executors { json: true },
                 HubAction::Tasks {
                     limit: 10,
                     json: true,
                 },
-            )
-            .await?;
-            cmd_hub_on(
-                &fresh,
                 HubAction::Events {
                     task_id: Uuid::new_v4().to_string(),
                     after: 0,
                     limit: 10,
                 },
-            )
-            .await?;
-            cmd_hub_on(
-                &fresh,
                 HubAction::Cancel {
                     task_id: Uuid::new_v4().to_string(),
                 },
-            )
-            .await?;
-            Ok::<(), anyhow::Error>(())
+            ]
         };
-        if let Err(error) = run.await {
-            panic!("新库上 hub 子命令必须先迁移再查询: {error:#}");
+        for action in actions() {
+            let error = cmd_hub_on(&fresh, action).await.unwrap_err();
+            assert!(matches!(
+                error.downcast_ref::<yq_db::DbError>(),
+                Some(yq_db::DbError::PendingMigration { next: 1, .. })
+            ));
+        }
+        let empty: bool = sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations') IS NULL")
+            .fetch_one(&fresh)
+            .await
+            .unwrap();
+        assert!(empty);
+        yq_db::run_migrations(&fresh).await.unwrap();
+        for action in actions() {
+            cmd_hub_on(&fresh, action).await.unwrap();
         }
 
         fresh.close().await;

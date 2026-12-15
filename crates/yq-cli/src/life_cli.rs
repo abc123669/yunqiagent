@@ -303,7 +303,6 @@ pub async fn cmd_life(action: LifeAction) -> Result<()> {
 
 async fn preference_store() -> Result<yq_life::LifeStore> {
     let pool = crate::pool().await?;
-    yq_db::run_migrations(&pool).await?;
     Ok(yq_life::LifeStore::new(pool))
 }
 
@@ -344,7 +343,6 @@ async fn set_topic(topic: &str, change: TopicChange) -> Result<()> {
 
 async fn cmd_life_remind(action: RemindAction) -> Result<()> {
     let pool = crate::pool().await?;
-    yq_db::run_migrations(&pool).await?;
     match action {
         RemindAction::Add {
             due,
@@ -710,9 +708,6 @@ async fn cmd_life_clear(what: &str, yes: bool) -> Result<()> {
 async fn cmd_life_run_once(verbose: bool) -> Result<()> {
     let cfg = AppConfig::load();
     let pool = crate::pool().await?;
-    yq_db::run_migrations(&pool)
-        .await
-        .map_err(|e| anyhow::anyhow!("心迹需要 009 迁移表，migrate 失败: {e}"))?;
 
     let looped = build_plain_loop(&cfg, &pool);
 
@@ -1034,7 +1029,7 @@ fn build_serve_loop(
 /// serve / serve-official 启动接线。
 ///
 /// 返回注入用的句柄：`[life].enabled=false` → `None`（零 DB IO、零 task、
-/// 零成本），与 `spawn_hub_boot` 的关闭态纪律一致。开启时先跑 009 迁移
+/// 零成本），与 `spawn_hub_boot` 的关闭态纪律一致。开启时先只读核对当前迁移版本
 /// 再启动 ticker，全程独立 task，失败只 `warn`，绝不拖垮 serve。
 pub fn wire_life_on_serve(
     cfg: &AppConfig,
@@ -1047,11 +1042,11 @@ pub fn wire_life_on_serve(
     }
     let life = build_serve_loop(cfg, pool, notifier);
     let boot = Arc::clone(&life);
-    let pool_for_migrate = pool.clone();
+    let pool_for_check = pool.clone();
     let hub_enabled = cfg.hub.enabled;
     tokio::spawn(async move {
-        if let Err(e) = yq_db::run_migrations(&pool_for_migrate).await {
-            tracing::warn!("life boot 前置迁移失败（跳过心迹，不影响服务）: {e}");
+        if let Err(e) = crate::require_current_schema(&pool_for_check).await {
+            tracing::warn!("life boot 迁移预检失败（跳过心迹，不影响服务）: {e}");
             return;
         }
         match boot.start() {
@@ -1591,7 +1586,7 @@ shares = 2
         let looped =
             wire_life_on_serve(&cfg, &lazy_pool(), None).expect("enabled=true 必须给出句柄");
         assert!(looped.config().enabled);
-        // 给 spawn 的 boot 协程充分执行机会（迁移失败应在数秒内返回）
+        // 给 spawn 的 boot 协程充分执行机会（预检失败应在数秒内返回）
         for _ in 0..10 {
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         }
