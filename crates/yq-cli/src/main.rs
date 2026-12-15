@@ -3964,13 +3964,17 @@ async fn cmd_serve(
                     .and_then(|authority| authority.parse::<SocketAddr>().ok())
                     .is_some_and(|address| address.ip().is_loopback())
             }));
-    if trusted_gateway {
-        let trusted = std::env::var("YQ_TRUSTED_ONEBOT_USER_ID")
+    let trusted_session = if trusted_gateway {
+        std::env::var("YQ_TRUSTED_ONEBOT_USER_ID")
             .ok()
             .and_then(|value| value.trim().parse::<i64>().ok())
             .filter(|value| *value > 0)
-            .map(|id| format!("private:{id}"));
-        store = store.with_trusted_private_session(trusted);
+            .map(|id| format!("private:{id}"))
+    } else {
+        None
+    };
+    if trusted_session.is_some() {
+        store = store.with_trusted_private_session(trusted_session.clone());
     }
     // P4 采集：默认开启（纯后台 INSERT，失败只 warn），关闭态零状态。
     // scope 前缀按通道区分，会话键沿用 SessionStore 的 LRU 键。
@@ -4057,12 +4061,81 @@ async fn cmd_serve(
 
     let policy = TriggerPolicy::default();
     let mut self_id: i64 = 0;
+    let mut hb_ack_seq: u64 = 0;
     let burst_debouncer = partner_runtime::AsyncBurstDebouncer::new(1_200);
     let persona_shared = Arc::new(load_persona());
     let channel_label = if use_kenkin { "kenkin" } else { "onebot" };
     let confirm_gate = Arc::new(tokio::sync::Mutex::new(
         crate::remote_auth::RemoteConfirmGate::default(),
     ));
+
+    // ── 跨端 Outbox 主动推送消费（partner_outbox -> OneBot 出站队列，非阻塞）──
+    {
+        let outbox_pool = pool.clone();
+        let outbox_actions = actions.clone();
+        let outbox_channel = channel_label.to_string();
+        let fallback_group = app_cfg.qq.heartbeat_group;
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(2));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                let Ok(msgs) =
+                    yq_life::outbox::claim_outbox_for_channel(&outbox_pool, &outbox_channel, 10)
+                        .await
+                else {
+                    continue;
+                };
+                for m in msgs {
+                    let fb = events_group_cache().or(fallback_group);
+                    match build_onebot_outbox_actions(&m.target, &m.body, fb, m.id) {
+                        Ok(out_actions) => {
+                            let mut send_err: Option<String> = None;
+                            for act in out_actions {
+                                if let Err(e) = outbox_actions.send(act).await {
+                                    send_err = Some(format!("OneBot 出站队列发送失败: {e}"));
+                                    break;
+                                }
+                            }
+                            if let Some(err) = send_err {
+                                tracing::warn!(
+                                    outbox_id = m.id,
+                                    channel = %outbox_channel,
+                                    target = %m.target,
+                                    error = %err,
+                                    "OneBot Outbox 主动消息投递失败"
+                                );
+                                let _ =
+                                    yq_life::outbox::mark_outbox_failed(&outbox_pool, m.id, &err)
+                                        .await;
+                            } else {
+                                tracing::info!(
+                                    outbox_id = m.id,
+                                    channel = %outbox_channel,
+                                    target = %m.target,
+                                    kind = %m.kind,
+                                    "已投递 OneBot Outbox 主动消息"
+                                );
+                                let _ = yq_life::outbox::mark_outbox_delivered(&outbox_pool, m.id)
+                                    .await;
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                outbox_id = m.id,
+                                channel = %outbox_channel,
+                                target = %m.target,
+                                error = %err,
+                                "OneBot Outbox 目标不可解析，标记失败"
+                            );
+                            let _ =
+                                yq_life::outbox::mark_outbox_failed(&outbox_pool, m.id, &err).await;
+                        }
+                    }
+                }
+            }
+        });
+    }
 
     loop {
         // 1) 非阻塞取心跳产出（绝不 await，绝不阻塞消息处理）
@@ -4104,6 +4177,35 @@ async fn cmd_serve(
 
         if let Some(id) = event.self_id {
             self_id = id;
+        }
+
+        // 2a) OneBot v11 心跳元事件（meta_event: heartbeat）→ 非阻塞回发 get_status 心跳回执
+        if event.is_heartbeat() {
+            hb_ack_seq = hb_ack_seq.wrapping_add(1);
+            let echo = format!("hb-ack-{hb_ack_seq}");
+            tracing::info!(
+                self_id,
+                interval_ms = ?event.interval,
+                echo = %echo,
+                "收到 OneBot 心跳事件，回发 get_status 心跳回执"
+            );
+            if let Err(e) = actions.try_send(yq_onebot::Action::get_status().with_echo(echo)) {
+                tracing::warn!("发送 OneBot 心跳回执失败: {}", e);
+            }
+            continue;
+        }
+
+        // 2b) OneBot v11 撤回通知（notice: group_recall / friend_recall）→ 记录审计日志，不触发回复
+        if event.is_recall() {
+            tracing::info!(
+                notice_type = ?event.notice_type,
+                message_id = ?event.message_id,
+                user_id = ?event.user_id,
+                group_id = ?event.group_id,
+                operator_id = ?event.operator_id,
+                "收到 OneBot 消息撤回通知"
+            );
+            continue;
         }
 
         // 3) 触发判定
@@ -4218,6 +4320,59 @@ async fn cmd_serve(
                 )
             } else {
                 "⚠️ 当前账号未列入 [remote_auth].admin_users，无法申请远程写操作确认码。".into()
+            };
+            let action = match msg.kind {
+                yq_qq::MessageKind::Group => {
+                    yq_onebot::Action::send_group_msg(msg.group_id.unwrap_or(0), notice)
+                }
+                yq_qq::MessageKind::Private => {
+                    yq_onebot::Action::send_private_msg(msg.user_id, notice)
+                }
+            };
+            let _ = actions.send(action).await;
+            continue;
+        }
+
+        // 4c) 管理员私聊受控撤回指令（`/recall <message_id>` -> OneBot `delete_msg`；群聊与陌生人永拒绝）
+        if let Some(rest) = msg.text.trim().strip_prefix("/recall ") {
+            let tier = crate::remote_auth::resolve_remote_tier(
+                &key,
+                trusted_session.as_deref(),
+                &app_cfg.remote_auth,
+            );
+            let authorized = matches!(
+                tier,
+                crate::remote_auth::RemoteTier::AdminReadonly
+                    | crate::remote_auth::RemoteTier::TrustedOwner
+            );
+            let notice = if !authorized {
+                "⚠️ 当前会话无权执行消息撤回（仅限管理员私聊）。".to_string()
+            } else if let Some(mid) = rest.trim().parse::<i64>().ok().filter(|id| *id > 0) {
+                let echo = format!("recall-{mid}");
+                let _ = yq_memory::write_audit(
+                    &pool,
+                    &key,
+                    "remote_recall",
+                    "onebot",
+                    "delete_msg",
+                    Some(&key),
+                    &format!("recall message_id={mid}"),
+                    serde_json::json!({"message_id": mid}),
+                    false,
+                )
+                .await;
+                if let Err(e) = actions
+                    .send(yq_onebot::Action::delete_msg(mid).with_echo(echo))
+                    .await
+                {
+                    tracing::warn!(message_id = mid, "发送 delete_msg 失败: {}", e);
+                    format!("⚠️ 提交撤回失败（message_id={mid}）：{e}")
+                } else {
+                    tracing::info!(session = %key, message_id = mid, "已发出 OneBot delete_msg 撤回请求");
+                    format!("🗑️ 已提交撤回请求（message_id={mid}）。")
+                }
+            } else {
+                "⚠️ 用法：/recall <正整数 message_id>".to_string()
             };
             let action = match msg.kind {
                 yq_qq::MessageKind::Group => {
@@ -5803,12 +5958,72 @@ async fn compress_history(key: &str, store: &Arc<tokio::sync::Mutex<SessionStore
     }
 }
 
-/// 最近活跃群号缓存（心跳投递目标）。
+/// 将 `partner_outbox` 的目标与正文转换为 OneBot11 出站动作列表（支持私聊、群聊与默认群兜底）。
+fn build_onebot_outbox_actions(
+    target: &str,
+    body: &str,
+    fallback_group: Option<i64>,
+    outbox_id: i64,
+) -> Result<Vec<yq_onebot::Action>, String> {
+    let trimmed = target.trim();
+    let parts = yq_qq::format_reply(body);
+    if let Some(uid_str) = trimmed
+        .strip_prefix("user:")
+        .or_else(|| trimmed.strip_prefix("private:"))
+    {
+        let uid = uid_str
+            .trim()
+            .parse::<i64>()
+            .ok()
+            .filter(|id| *id > 0)
+            .ok_or_else(|| format!("无效私聊目标 `{trimmed}`"))?;
+        return Ok(parts
+            .into_iter()
+            .enumerate()
+            .map(|(idx, part)| {
+                yq_onebot::Action::send_private_msg(uid, part)
+                    .with_echo(format!("outbox-{outbox_id}-{idx}"))
+            })
+            .collect());
+    }
+    if let Some(gid_str) = trimmed.strip_prefix("group:") {
+        let gid = gid_str
+            .trim()
+            .parse::<i64>()
+            .ok()
+            .filter(|id| *id > 0)
+            .ok_or_else(|| format!("无效群聊目标 `{trimmed}`"))?;
+        return Ok(parts
+            .into_iter()
+            .enumerate()
+            .map(|(idx, part)| {
+                yq_onebot::Action::send_group_msg(gid, part)
+                    .with_echo(format!("outbox-{outbox_id}-{idx}"))
+            })
+            .collect());
+    }
+    if let Some(gid) = fallback_group.filter(|id| *id > 0) {
+        return Ok(parts
+            .into_iter()
+            .enumerate()
+            .map(|(idx, part)| {
+                yq_onebot::Action::send_group_msg(gid, part)
+                    .with_echo(format!("outbox-{outbox_id}-{idx}"))
+            })
+            .collect());
+    }
+    Err(format!(
+        "OneBot Outbox 目标 `{trimmed}` 不可解析且未配置 YQ_HEARTBEAT_GROUP / [qq].heartbeat_group"
+    ))
+}
+
+/// 最近活跃群号缓存（心跳与主动分享投递目标：环境变量优先，其次 `[qq].heartbeat_group`）。
 pub(crate) fn events_group_cache() -> Option<i64> {
-    // 简化实现：由环境变量指定心跳目标群
     std::env::var("YQ_HEARTBEAT_GROUP")
         .ok()
         .and_then(|s| s.trim().parse::<i64>().ok())
+        .filter(|id| *id > 0)
+        .or_else(|| AppConfig::load().qq.heartbeat_group.filter(|id| *id > 0))
 }
 
 /// 从缓存的群号中取目标。
@@ -7293,5 +7508,29 @@ mod hub_integration_tests {
         // 收尾：取消并给 --wait 一点时间收口（这一条可能已经自己终态）。
         let _ = hub.manager.cancel_task(free_id).await;
         let _ = tokio::time::timeout(std::time::Duration::from_secs(20), &mut second).await;
+    }
+
+    #[test]
+    fn build_onebot_outbox_actions_routes_private_group_and_fallback() {
+        let priv_acts =
+            build_onebot_outbox_actions("user:10001", "早安，这是一条主动分享", None, 11)
+                .expect("private route");
+        assert_eq!(priv_acts.len(), 1);
+        assert_eq!(priv_acts[0].action, "send_private_msg");
+        assert_eq!(priv_acts[0].params["user_id"], 10001);
+        assert_eq!(priv_acts[0].echo.as_deref(), Some("outbox-11-0"));
+
+        let grp_acts = build_onebot_outbox_actions("group:931409187", "群主动分享", None, 12)
+            .expect("group route");
+        assert_eq!(grp_acts.len(), 1);
+        assert_eq!(grp_acts[0].action, "send_group_msg");
+        assert_eq!(grp_acts[0].params["group_id"], 931409187);
+
+        let fb_acts = build_onebot_outbox_actions("", "兜底群分享", Some(931409187), 13)
+            .expect("fallback route");
+        assert_eq!(fb_acts[0].action, "send_group_msg");
+        assert_eq!(fb_acts[0].params["group_id"], 931409187);
+
+        assert!(build_onebot_outbox_actions("", "无目标", None, 14).is_err());
     }
 }

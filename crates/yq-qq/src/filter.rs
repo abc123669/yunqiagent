@@ -87,12 +87,16 @@ impl TriggerPolicy {
 
         if event.is_group() {
             if self.require_mention_in_group {
-                if is_mentioned(raw, self_id) {
+                if is_mentioned(raw, self_id) || is_mentioned_in_segments(event, self_id) {
                     return TriggerDecision::Respond {
                         kind: TriggerKind::Group,
                     };
                 }
-                if self.respond_prefix_in_group && self.has_command_prefix(raw) {
+                if self.respond_prefix_in_group
+                    && (self.has_command_prefix(raw)
+                        || first_text_segment(event)
+                            .is_some_and(|seg| self.has_command_prefix(&seg)))
+                {
                     return TriggerDecision::Respond {
                         kind: TriggerKind::Group,
                     };
@@ -128,6 +132,38 @@ pub fn is_mentioned(raw: &str, self_id: i64) -> bool {
     raw.contains(&needle)
 }
 
+/// 判断 OneBot11 `message` 数组段中是否包含 `@self_id`。
+pub fn is_mentioned_in_segments(event: &Event, self_id: i64) -> bool {
+    let Some(items) = event.message.as_ref().and_then(|v| v.as_array()) else {
+        return false;
+    };
+    let self_str = self_id.to_string();
+    items.iter().any(|seg| {
+        seg.get("type").and_then(|v| v.as_str()) == Some("at")
+            && seg.get("data").and_then(|d| d.get("qq")).is_some_and(|qq| {
+                qq.as_str() == Some(self_str.as_str()) || qq.as_i64() == Some(self_id)
+            })
+    })
+}
+
+fn first_text_segment(event: &Event) -> Option<String> {
+    let items = event.message.as_ref().and_then(|v| v.as_array())?;
+    for seg in items {
+        if seg.get("type").and_then(|v| v.as_str()) == Some("text") {
+            if let Some(t) = seg
+                .get("data")
+                .and_then(|d| d.get("text"))
+                .and_then(|v| v.as_str())
+            {
+                if !t.trim().is_empty() {
+                    return Some(t.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
 /// 从原始消息（CQ 码形式）中剥离 @ 机器人的片段与首尾空白。
 pub fn strip_mention(raw: &str, self_id: i64) -> String {
     let needle = format!("[CQ:at,qq={}]", self_id);
@@ -143,13 +179,12 @@ mod tests {
         Event {
             post_type: "message".to_string(),
             message_type: Some("group".to_string()),
-            sub_type: None,
             user_id: Some(10001),
             group_id: Some(931409187),
             self_id: Some(1905278430),
-            message: None,
             raw_message: Some(raw.to_string()),
             message_id: Some(1),
+            ..Event::default()
         }
     }
 
@@ -157,13 +192,11 @@ mod tests {
         Event {
             post_type: "message".to_string(),
             message_type: Some("private".to_string()),
-            sub_type: None,
             user_id: Some(10001),
-            group_id: None,
             self_id: Some(1905278430),
-            message: None,
             raw_message: Some(raw.to_string()),
             message_id: Some(2),
+            ..Event::default()
         }
     }
 
@@ -223,5 +256,32 @@ mod tests {
     fn strip_mention_removes_at_segment() {
         let cleaned = strip_mention("[CQ:at,qq=1905278430] 帮我看看", 1905278430);
         assert_eq!(cleaned, "帮我看看");
+    }
+
+    #[test]
+    fn group_message_with_array_at_segment_triggers() {
+        let policy = TriggerPolicy::default();
+        let ev = Event {
+            post_type: "message".to_string(),
+            message_type: Some("group".to_string()),
+            user_id: Some(10001),
+            group_id: Some(931409187),
+            self_id: Some(1905278430),
+            message: Some(serde_json::json!([
+                {"type": "at", "data": {"qq": "1905278430"}},
+                {"type": "image", "data": {"file": "demo.png"}},
+                {"type": "text", "data": {"text": " 看图"}}
+            ])),
+            raw_message: Some(String::new()),
+            message_id: Some(3),
+            ..Event::default()
+        };
+        let d = policy.decide(&ev, 1905278430);
+        assert_eq!(
+            d,
+            TriggerDecision::Respond {
+                kind: TriggerKind::Group
+            }
+        );
     }
 }

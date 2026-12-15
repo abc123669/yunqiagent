@@ -13,7 +13,7 @@
 
 | 缺口编号 | 主题 | 门槛分级 | 当前真实状态（2026-12-15） | 已有证据 / 跟踪文档 |
 | --- | --- | --- | --- | --- |
-| **P-1** | 真实渠道端到端验收（QQ 官方 / OneBot11） | **A 类（上线必备）** | ❌ 未关闭（阻塞 GA） | 需真实测试账号/群端到端记录（收发 + 主动推送 + 分享 + `[remote_auth]` 确认码提权） |
+| **P-1** | 真实渠道端到端验收（QQ 官方 / OneBot11） | **A 类（上线必备）** | ⚠️ B17 已在隔离 HOME + 隔离 PG16+pgvector + 真实 LLM（`LongCat-2.5`）上通过 OneBot v11 协议级反向 WS 端到端全链路 `10/10`（收发/图片/撤回/心率回执/主动分享/定时提醒/`/request-write`+`/confirm`/故障降级）；真实 QQ 小号/测试群实机复验因缺独立测试小号与 `napcatf` 离线保持待执行（阻塞 GA） | `scripts/onebot_v11_e2e_acceptance.py`、`docs/channel-acceptance-checklist.md`、`V3-B17-REPORT.md` |
 | **P-2** | 生活系统（`[life]`）默认策略与首次启动引导 | **A 类（上线必备）** | ⚠️ 软件与引导已落地，待干净真机走查 | `crates/yq-cli/src/onboarding.rs`、`README.md`、`docs/quickstart.md`、`v3_release_criteria_and_onboarding_guard.rs` |
 | **P-3** | 稳定性与长时间连续浸泡 | **A 类（2h/6h 连续长跑必备） + B 类（24h 双机真断电可标注边界）** | ⚠️ 已完成 30 分钟扩展长跑（`stage3_soak` + 伴随 `gateway` + 53 轮网络断连浸泡，0% 错误率）；2h/6h 正式长档待执行 | `V3-BATCH4-REPORT.md`、`V3-BATCH14-REPORT.md`、`docs/soak-acceptance.md`、`docs/rd-status.md` |
 | **P-4** | SPEC §17 性能预算与资源实测 | **A 类（基线脚本与真实采集必备） + B 类（100 万行检索 / 树莓派硬件可标注边界）** | ⚠️ 本地 x86_64 启动/空闲与负载 RSS/PG RSS/网关 P99/心跳精度/端到端 10 轮 LCP 稳态 96.0% 已实测达标，25k 检索超预算已通过 `EXPLAIN (ANALYZE, BUFFERS)` 实证定位（主瓶颈为 `rec` CTE 缺索引 + `work_mem=2MB` 溢出）；外网真实 Provider 缓存命中率待实测 | `scripts/perf_baseline.py`、`V3-B10-REPORT.md`、`V3-B15-REPORT.md`、`crates/yq-usage` 缓存命中率报表 |

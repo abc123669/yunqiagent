@@ -10,7 +10,7 @@
 use serde::{Deserialize, Serialize};
 
 /// OneBot11 事件（仅解析本阶段需要的字段）。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Event {
     /// 事件类型（message / notice / request / meta_event）
     pub post_type: String,
@@ -46,6 +46,26 @@ pub struct Event {
     /// 消息 ID
     #[serde(default)]
     pub message_id: Option<i64>,
+
+    /// 通知类型（如 group_recall / friend_recall），仅 post_type=notice 时有
+    #[serde(default)]
+    pub notice_type: Option<String>,
+
+    /// 操作者 QQ 号（如群消息撤回操作者）
+    #[serde(default)]
+    pub operator_id: Option<i64>,
+
+    /// 元事件类型（如 heartbeat / lifecycle），仅 post_type=meta_event 时有
+    #[serde(default)]
+    pub meta_event_type: Option<String>,
+
+    /// 心跳间隔毫秒（仅 meta_event_type=heartbeat 时有）
+    #[serde(default)]
+    pub interval: Option<u64>,
+
+    /// 心跳状态对象（仅 meta_event_type=heartbeat 时有）
+    #[serde(default)]
+    pub status: Option<serde_json::Value>,
 }
 
 impl Event {
@@ -62,6 +82,20 @@ impl Event {
     /// 是否私聊消息。
     pub fn is_private(&self) -> bool {
         self.message_type.as_deref() == Some("private")
+    }
+
+    /// 是否为消息撤回通知（群撤回或私聊撤回）。
+    pub fn is_recall(&self) -> bool {
+        self.post_type == "notice"
+            && matches!(
+                self.notice_type.as_deref(),
+                Some("group_recall" | "friend_recall")
+            )
+    }
+
+    /// 是否为 OneBot v11 心跳元事件。
+    pub fn is_heartbeat(&self) -> bool {
+        self.post_type == "meta_event" && self.meta_event_type.as_deref() == Some("heartbeat")
     }
 }
 
@@ -87,6 +121,13 @@ pub struct SendPrivateMsg {
     /// 是否忽略机器人自身
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_escape: Option<bool>,
+}
+
+/// 撤回消息动作参数（OneBot11 `delete_msg`）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeleteMsg {
+    /// 待撤回的消息 ID
+    pub message_id: i64,
 }
 
 /// 通用动作封装（OneBot11 action 格式）。
@@ -126,6 +167,25 @@ impl Action {
         Self {
             action: "send_private_msg".to_string(),
             params: serde_json::to_value(p).unwrap_or(serde_json::Value::Null),
+            echo: None,
+        }
+    }
+
+    /// 构造 `delete_msg` 动作（撤回消息）。
+    pub fn delete_msg(message_id: i64) -> Self {
+        let p = DeleteMsg { message_id };
+        Self {
+            action: "delete_msg".to_string(),
+            params: serde_json::to_value(p).unwrap_or(serde_json::Value::Null),
+            echo: None,
+        }
+    }
+
+    /// 构造 `get_status` 动作（OneBot11 运行状态 / 心跳回执探测）。
+    pub fn get_status() -> Self {
+        Self {
+            action: "get_status".to_string(),
+            params: serde_json::json!({}),
             echo: None,
         }
     }
@@ -173,4 +233,42 @@ pub fn split_message(text: &str, max_chars: usize) -> Vec<String> {
         .chunks(max_chars)
         .map(|c| c.iter().collect::<String>())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_recall_notice_and_heartbeat_meta_event() {
+        let recall: Event = serde_json::from_str(
+            r#"{"post_type":"notice","notice_type":"group_recall","group_id":931409187,"user_id":10001,"operator_id":10001,"message_id":42,"self_id":1905278430}"#,
+        )
+        .expect("recall notice");
+        assert!(recall.is_recall());
+        assert!(!recall.is_message());
+        assert_eq!(recall.operator_id, Some(10001));
+        assert_eq!(recall.message_id, Some(42));
+
+        let hb: Event = serde_json::from_str(
+            r#"{"post_type":"meta_event","meta_event_type":"heartbeat","self_id":1905278430,"interval":5000,"status":{"online":true,"good":true}}"#,
+        )
+        .expect("heartbeat meta_event");
+        assert!(hb.is_heartbeat());
+        assert!(!hb.is_recall());
+        assert_eq!(hb.interval, Some(5000));
+    }
+
+    #[test]
+    fn builds_delete_msg_and_get_status_actions() {
+        let del = Action::delete_msg(9001).with_echo("recall-9001");
+        assert_eq!(del.action, "delete_msg");
+        assert_eq!(del.params["message_id"], 9001);
+        assert_eq!(del.echo.as_deref(), Some("recall-9001"));
+
+        let st = Action::get_status().with_echo("hb-ack-1");
+        assert_eq!(st.action, "get_status");
+        assert_eq!(st.params, serde_json::json!({}));
+        assert_eq!(st.echo.as_deref(), Some("hb-ack-1"));
+    }
 }

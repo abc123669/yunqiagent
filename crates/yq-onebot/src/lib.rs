@@ -9,6 +9,7 @@ pub mod protocol;
 pub mod ws;
 
 pub use protocol::{
-    Action, ApiResponse, Event, MAX_MESSAGE_CHARS, SendGroupMsg, SendPrivateMsg, split_message,
+    Action, ApiResponse, DeleteMsg, Event, MAX_MESSAGE_CHARS, SendGroupMsg, SendPrivateMsg,
+    split_message,
 };
 pub use ws::{ActionStream, EventStream, Mode, OneBotConnection, connect};

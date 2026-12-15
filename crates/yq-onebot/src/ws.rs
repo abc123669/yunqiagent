@@ -155,6 +155,17 @@ async fn forward_loop(
                         if event_tx.send(ev).await.is_err() {
                             break;
                         }
+                    } else if let Some(resp) = parse_response(&text) {
+                        if resp.is_ok() {
+                            tracing::debug!(echo = ?resp.echo, "OneBot 正向 API 回执成功");
+                        } else {
+                            tracing::warn!(
+                                status = %resp.status,
+                                retcode = resp.retcode,
+                                echo = ?resp.echo,
+                                "OneBot 正向 API 回执失败"
+                            );
+                        }
                     }
                 }
                 Ok(WsMessage::Close(_)) | Err(_) => break,
@@ -230,6 +241,17 @@ async fn reverse_loop(
                         if let Ok(event) = serde_json::from_str::<Event>(&text) {
                             if event_tx.send(event).await.is_err() {
                                 return Ok(());
+                            }
+                        } else if let Some(resp) = parse_response(&text) {
+                            if resp.is_ok() {
+                                tracing::debug!(echo = ?resp.echo, "OneBot 反向 API 回执成功");
+                            } else {
+                                tracing::warn!(
+                                    status = %resp.status,
+                                    retcode = resp.retcode,
+                                    echo = ?resp.echo,
+                                    "OneBot 反向 API 回执失败"
+                                );
                             }
                         }
                     }
