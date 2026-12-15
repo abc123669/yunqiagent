@@ -201,6 +201,8 @@ postgres://yunqi:<你的口令>@127.0.0.1:5432/yunqiagent
 
 `serve-telegram` 是同一套对话本体的另一条传输：长轮询 `getUpdates` 拉消息、按 chat 分会话（标签 `tg:<chat_id>`，重启后仍落回同一行历史）、回复按 4000 个 UTF-16 单元切片发回（尽量断在换行处）。文字直接进模型；**图片也看得见**（挑最大那一档取下来，按 `data:` URL 随消息交给模型，说明文字在 caption 里；超过 4 MiB 先挡、下载途中再按实际字节卡一次；取图失败、模型不支持看图、图太大各说一句实话）。**语音留言**配了转写端点 `YQ_STT_URL`（OpenAI 兼容的 `POST /v1/audio/transcriptions`，可选 `YQ_STT_API_KEY` / `YQ_STT_MODEL`，默认 `whisper-1`，另可给 `YQ_STT_LANGUAGE`）就先转成文字再进模型——交给模型的那句带「（语音留言转写）」标记，识别误差由模型按上下文兜；上限 20 MiB，太大 / 没取下来 / 这一段转不了 / 接口这会儿不通各说一句实话。没配转写端点时语音只说一句「语音我还不会转成字」。视频、贴纸这类仍只说一句「这个我还看不了」，**每条对话重启后只说一次**（每段语音都回一句就成了复读机），文字、图片或语音再进来才重新上膛；未授权对话连这句都不回，图也一张不取、音频一段不取。令牌出现在 Bot API 的 URL 路径里，所以错误信息只描述「哪一步、什么原因」，不带 URL；令牌被拒（401/404）直接退出，限流与 5xx 按 `retry_after` 或指数退避重试。到点提醒会**回推到设它的那条对话**（会话键 `tg:<chat_id>`）；终端或别的通道设的提醒落到 `--allow-chat` 的第一个 chat，发送失败则降级落本机收件箱（`yq notices` / `GET /v1/notices`），不会静默丢掉。
 
+`serve-feishu` 是国内手机上的那条入口：飞书开放平台把事件订阅回调 POST 到 `http://127.0.0.1:8790/feishu/event`，我们**先回 200 再干活**（飞书只等 3 秒，模型一轮常常十几秒），处理交给有界队列，重投的同一条消息按 `message_id` 去重。会话标签 `feishu:<chat_id>`，与 `serve-api` / `serve-telegram` 共用同一张 `sessions` 表、同一份 todo、同一条记忆检索——换个入口接着聊，历史不会断。两道边界都是必填：`--allow-chat <chat_id>` 至少一个、`--verification-token`（或 `YQ_FEISHU_VERIFICATION_TOKEN`）不能空，缺任一直接拒绝启动；未授权对话连「没权限」都不回，只记一行日志。默认只监听回环地址（飞书要求回调是 HTTPS，对外请套一层 Caddy / nginx），确实要直接监听非回环地址得显式加 `--allow-public-bind`。这一版只接文字：图片、文件、语音、卡片回一句「看不了 X，这一版只接文字」，**每条对话重启后只说一次**。到点提醒这一版还回不到飞书（落本机收件箱 `yq notices`），下一步再接。`tenant_access_token` 缓存到过期前 5 分钟，过期码（99991661 / 99991663 / 99991668 / 99991677）清缓存重取一次再把这条消息发出去；错误信息只描述「哪一步、什么原因」，不带 URL、不带 body（body 里有 `app_secret`）。Ctrl-C 退出前会把队列里已经进来的话处理完（最多等 10 秒），再按 `feishu:` 前缀写会话归档。
+
 | 命令 | 实际做什么 | 第一天怎么处理 |
 | --- | --- | --- |
 | `yunqiagent serve` | OneBot11 服务，外加心跳 | 先别开。模板里的反向端点是 `0.0.0.0:6700`，会听所有网卡。非回环要配 `YQ_ONEBOT_ACCESS_TOKEN`。主机工具只给 `YQ_TRUSTED_ONEBOT_USER_ID` 指向的那个私聊 |
@@ -208,6 +210,7 @@ postgres://yunqi:<你的口令>@127.0.0.1:5432/yunqiagent
 | `yunqiagent serve-official --probe` | 用官方机器人凭据取 token 并查机器人信息，然后退出 | 有自己的 AppID / Secret 才跑。成功只说明网关认这个机器人，不是 Life 分享已经送到 QQ |
 | `yunqiagent serve-api` | 本机回环上的 HTTP 对话接口（`POST /v1/chat`、`GET /healthz`、`GET /v1/notices` 收件箱） | 先 `export YQ_API_TOKEN=$(openssl rand -hex 24)`；非回环地址默认会被拒绝启动，要对外请同时配 `--tls-cert` / `--tls-key` |
 | `yunqiagent serve-telegram` | Telegram 机器人入口：手机上加机器人就能对话，与 `serve-api` 共用同一个 Agent、同一张 `sessions` 表 | 先 `export YQ_TELEGRAM_TOKEN=123456:AA…`，并**至少给一个 `--allow-chat <chat_id>`**；不给白名单直接拒绝启动（机器人背后挂着 `bash` 与文件工具）。重启后会先丢弃停机期间积压的消息，不重放 |
+| `yunqiagent serve-feishu` | 飞书机器人入口：手机飞书里跟应用机器人说话，与 `serve-api` / `serve-telegram` 共用同一个 Agent、同一张 `sessions` 表 | 先把 App ID / Secret 放进 `YQ_FEISHU_APP_ID` / `YQ_FEISHU_APP_SECRET`（或 `--secret-file`），把飞书后台「事件订阅」里的 Verification Token 放进 `YQ_FEISHU_VERIFICATION_TOKEN`，并**至少给一个 `--allow-chat <chat_id>`**；缺白名单或缺令牌都直接拒绝启动（机器人背后挂着 `bash` 与文件工具）。回调地址必须 HTTPS，对外套反向代理，本进程只监听回环 |
 | `yunqiagent master` | Worker 的 WebSocket 控制面 | 见上一节，只绑你显式给出的地址 |
 
 官方机器人凭据放在 `[qq_official]` 的 `app_id` / `client_secret`，或环境变量 `QQ_OPEN_APPID` / `QQ_OPEN_SECRET`。Life 主动私聊收件人是 `YQ_LIFE_OFFICIAL_C2C_OPENID`。这些都留在本机。
