@@ -32,6 +32,7 @@ mod gate;
 mod gateway;
 mod life_cli;
 mod notify;
+mod onboarding;
 mod partner_runtime;
 mod persona_cli;
 mod remote_auth;
@@ -266,6 +267,9 @@ enum Command {
         /// 生成配置模板到 ~/.yunqiagent/config.toml（已存在则不覆盖）
         #[arg(long)]
         init: bool,
+        /// 配合 --init 使用：在生成的模板中一键开启生活系统（[life].enabled = true）
+        #[arg(long, requires = "init")]
+        enable_life: bool,
     },
 
     /// 查看或人工确认对账单机 Agent 持久化检查点（崩溃后受控恢复，绝不自动重放副作用）
@@ -645,7 +649,7 @@ async fn main() -> Result<()> {
         Command::Life { action } => life_cli::cmd_life(action).await,
         Command::Usage { action } => usage_cli::cmd_usage(action).await,
         Command::Persona { action } => persona_cli::cmd_persona(action),
-        Command::Config { init } => cmd_config(init),
+        Command::Config { init, enable_life } => cmd_config(init, enable_life),
         Command::ServeOfficial { probe } => cmd_serve_official(probe).await,
         Command::Checkpoint {
             dir,
@@ -683,13 +687,14 @@ async fn main() -> Result<()> {
     }
 }
 
-/// `config --init`：生成配置模板（照 Hermes 章法，配置住家目录）。
-fn cmd_config(init: bool) -> Result<()> {
+/// `config --init [--enable-life]`：生成配置模板（照 Hermes 章法，配置住家目录）。
+fn cmd_config(init: bool, enable_life: bool) -> Result<()> {
     let path = AppConfig::default_path();
 
     if !init {
         // 不带 --init：只展示当前生效的配置（密钥遮蔽）
         let cfg = AppConfig::load();
+        let cfg_state = onboarding::inspect_config_state(&path, &cfg);
         println!("配置文件: {}", path.display());
         println!(
             "  是否存在: {}",
@@ -705,6 +710,20 @@ fn cmd_config(init: bool) -> Result<()> {
         println!("LLM api_key: {}", mask_secret(&cfg.llm.api_key));
         println!("QQ mode: {}  端点: {}", cfg.qq.mode, cfg.qq.endpoint);
         println!("心跳: {}", cfg.qq.heartbeat);
+        println!(
+            "生活系统 ([life]): {}",
+            if cfg_state.life_enabled {
+                "已开启（[life].enabled = true；随时可关：`yunqiagent life disable`）"
+            } else {
+                "已关闭（默认 [life].enabled = false；一键开启：`yunqiagent life enable`）"
+            }
+        );
+        if cfg_state.is_empty_config() {
+            println!(
+                "\n{}",
+                onboarding::render_empty_config_guide(&cfg_state, "config")
+            );
+        }
         return Ok(());
     }
 
@@ -719,12 +738,7 @@ fn cmd_config(init: bool) -> Result<()> {
     }
 
     let cfg = AppConfig::default();
-    let text = format!(
-        "# yunqiagent 配置（照 Hermes 章法：配置与代码分离）\n\
-         # 权限应为 600。密钥只住此文件，绝不进项目目录。\n\
-         # 生成后请把 [llm].api_key 填成你的 NewAPI 调用令牌。\n\n{}",
-        cfg.to_toml_string()
-    );
+    let text = onboarding::render_config_template(&cfg, enable_life);
 
     std::fs::write(&path, &text).context("写入配置失败")?;
 
@@ -735,8 +749,10 @@ fn cmd_config(init: bool) -> Result<()> {
         let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
     }
 
-    println!("✅ 已生成配置模板: {}", path.display());
-    println!("   请编辑 [llm].api_key 后即可运行 repl / serve。");
+    print!(
+        "{}",
+        onboarding::render_config_init_guide(&path, enable_life)
+    );
     Ok(())
 }
 
@@ -1012,6 +1028,7 @@ fn print_cache_prefix(prefix: &StaticPrefix) {
 /// 建立连接池（配置来自 ~/.yunqiagent/config.toml，回退环境变量）。
 pub(crate) async fn pool() -> Result<sqlx::PgPool> {
     let cfg = AppConfig::load();
+    onboarding::ensure_startup_config_ready(&cfg, false, "database")?;
     let pool = yq_db::connect(&cfg.database.url).await.context(
         "无法连接数据库，请检查 DATABASE_URL 或 ~/.yunqiagent/config.toml 的 [database].url",
     )?;
@@ -2877,10 +2894,14 @@ mod maintenance_tests {
 /// 合并/优化掉），差点被误判成没编进去。这里直接读编译期内嵌的静态清单，
 /// 再把库里的实际版本一起打出来，两个数字一对就知道新鲜不新鲜。
 async fn cmd_migrate() -> Result<()> {
+    let app_cfg = AppConfig::load();
+    onboarding::ensure_startup_config_ready(&app_cfg, false, "migrate")?;
+
     let embedded = embedded_migration_summary();
     println!("{embedded}");
 
     let pool = pool().await?;
+    let was_empty_db = onboarding::is_unmigrated_db(&pool).await;
     yq_db::run_migrations(&pool).await?;
 
     let applied: Option<(Option<i64>, i64)> = sqlx::query_as(
@@ -2894,6 +2915,10 @@ async fn cmd_migrate() -> Result<()> {
         migration_state_line(applied, yq_db::MIGRATOR.iter().map(|m| m.version).max())
     );
     println!("✅ 数据库迁移完成");
+    if was_empty_db {
+        let cfg_state = onboarding::inspect_config_state(&AppConfig::default_path(), &app_cfg);
+        print!("{}", onboarding::render_first_migrate_guide(&cfg_state));
+    }
     Ok(())
 }
 
@@ -3145,12 +3170,16 @@ async fn cmd_tui(debug_cache_prefix: bool) -> Result<()> {
     }
 
     let cfg = AppConfig::load();
+    onboarding::ensure_startup_config_ready(&cfg, true, "tui")?;
     cfg.validate()?;
     // cfg.llm 即将被 Agent 拿走（部分移动），先取采集开关（含 env 覆盖）
     let usage_on = cfg.usage_enabled();
     // `[hub].interactive_workspace` 非空时，TUI 与 REPL 一样收进该目录。
     let boundary = interactive_boundary(&cfg)?;
     let pool = pool().await?;
+    if let Some(banner) = onboarding::check_db_onboarding(&pool, &cfg).await? {
+        eprintln!("{banner}");
+    }
     let memories = Memories::new(pool.clone());
     // 抓取回调要在 `cfg.llm` 被部分移动之前构造。
     let fetcher = fetcher_for(&cfg);
@@ -3539,9 +3568,11 @@ async fn cmd_repl(
     }
 
     let app_cfg = AppConfig::load();
+    onboarding::ensure_startup_config_ready(&app_cfg, true, "repl")?;
     let llm_cfg = app_cfg.llm.clone();
 
     let pool = pool().await?;
+    let db_onboarding_banner = onboarding::check_db_onboarding(&pool, &app_cfg).await?;
     let memories = Memories::new(pool.clone());
 
     // 记忆仓储先建好再构造 Agent —— memory 工具需要它
@@ -3586,6 +3617,9 @@ async fn cmd_repl(
         println!("  （管道输入：空行分隔多行消息）");
     }
     println!("═══════════════════════════════════════════");
+    if let Some(banner) = db_onboarding_banner {
+        println!("{banner}");
+    }
 
     let stdin = io::stdin();
     let mut input_src = ReplInput::new(stdin.lock().lines(), mode);
@@ -3885,7 +3919,11 @@ async fn cmd_serve(
 
     let llm_cfg = app_cfg.llm.clone();
 
+    onboarding::ensure_startup_config_ready(&app_cfg, true, "serve")?;
     let pool = pool().await?;
+    if let Some(banner) = onboarding::check_db_onboarding(&pool, &app_cfg).await? {
+        println!("{banner}");
+    }
     let memories = Memories::new(pool.clone());
 
     // ── R18：每会话一个 Agent 实例 ──
@@ -4555,7 +4593,11 @@ async fn cmd_serve_official(probe: bool) -> Result<()> {
     }
 
     // ── 正式服务：连网关 + 处理事件 ──
+    onboarding::ensure_startup_config_ready(&app_cfg, true, "serve-official")?;
     let pool = pool().await?;
+    if let Some(banner) = onboarding::check_db_onboarding(&pool, &app_cfg).await? {
+        println!("{banner}");
+    }
     let memories = Memories::new(pool.clone());
 
     // ── R18：每会话一个 Agent 实例（与 serve 路径同一套 SessionStore）──

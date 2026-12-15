@@ -20,12 +20,15 @@ pub struct DatabaseConfig {
     pub url: String,
 }
 
+/// 默认占位数据库连接串（仅用于模板；真实运行前须替换为有效库连接串或通过 `DATABASE_URL` 覆盖）。
+pub const DEFAULT_PLACEHOLDER_DB_URL: &str = "postgres://<用户名>:<密码>@127.0.0.1:5432/yunqiagent";
+
 impl Default for DatabaseConfig {
     fn default() -> Self {
         Self {
             // 占位默认值；实际凭据请通过 `yunqiagent config --init` 写入
             // ~/.yunqiagent/config.toml 的 [database].url，或用 DATABASE_URL 环境变量覆盖。
-            url: "postgres://<用户名>:<密码>@127.0.0.1:5432/yunqiagent".to_string(),
+            url: DEFAULT_PLACEHOLDER_DB_URL.to_string(),
         }
     }
 }

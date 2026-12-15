@@ -99,6 +99,8 @@ export YW=target/debug/yunqiagent-worker
 
 `[hub]` 默认 `enabled = false`。第一天保持关闭。`serve` 在它为 false 时不会拉起 Hub 常驻消费者。`default_workspace` 留空时，Life 和 `companion_delegate` 用进程当前目录当边界；当前目录若是文件系统根 `/`，这两条委派会直接失败。要试这条边界时，把它设成一个已经存在、而且不是 `/` 的目录。操作员自己的 `hub submit` 不走这条边界。
 
+`[life]`（生活系统 / 心迹）同样默认 `enabled = false`（零后台唤醒与费用、无遥测；空配置或空库首启会自动打印引导）；如需开启可执行 `"$YQ" life enable`（或 `"$YQ" config --init --enable-life`），随时可用 `"$YQ" life disable` 或 `YQ_LIFE_ENABLED=false` 关闭、`"$YQ" life clear all --yes` 清空记录。完整的上线必备项与可标注边界清单见 [`docs/release-criteria.md`](release-criteria.md)。
+
 也可以不写文件，用环境变量。名称和 `.env.example` 一致，复制后自己改，不要把填好的 `.env` 提交：
 
 - `DATABASE_URL`

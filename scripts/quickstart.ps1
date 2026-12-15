@@ -1,4 +1,4 @@
-# yunqiagent 一条命令开始对话（Windows PowerShell）。
+﻿# yunqiagent 一条命令开始对话（Windows PowerShell）。
 #
 # 做四件事：找到二进制 → 起一个只监听 127.0.0.1 的 Postgres（Docker，带 pgvector）
 # → 跑数据库迁移 → 问你要模型 API 信息，然后进 REPL（或 -Tui）。
@@ -156,5 +156,7 @@ if (-not $NoMigrate) {
     if ($LASTEXITCODE -ne 0) { Die '迁移失败。没有 vector 扩展时 001 会失败——换带 pgvector 的库（镜像 pgvector/pgvector:pg17 自带）。' }
 }
 
+Say '提示：生活系统 [life] 默认关闭（enabled = false，无后台唤醒/费用、无遥测）。'
+Say "     如需固定配置与开启主动陪伴：先运行 $YqBin config --init，再运行 $YqBin life enable（随时可 $YqBin life disable 关闭）。"
 Step "进入 $Mode（Ctrl-D 或 /exit 退出）"
 & $YqBin $Mode

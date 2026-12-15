@@ -197,5 +197,7 @@ if [[ $MIGRATE -eq 1 ]]; then
 fi
 
 # ── 6. 开始对话 ────────────────────────────────────────────────
+say "提示：生活系统 [life] 默认关闭（enabled = false，无后台唤醒/费用、无遥测）。"
+say "     如需固定配置与开启主动陪伴：先运行 $YQ_BIN config --init，再运行 $YQ_BIN life enable（随时可 $YQ_BIN life disable 关闭）。"
 step "进入 $MODE（Ctrl-D 或 /exit 退出）"
 exec "$YQ_BIN" "$MODE"

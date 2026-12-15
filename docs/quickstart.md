@@ -116,14 +116,26 @@ bash scripts/quickstart.sh
 
 ## 想固定下来：写配置文件
 
-脚本不写配置文件，每次靠环境变量。要固定，用模板：
+脚本不写配置文件，每次靠环境变量。若直接运行 `./yunqiagent config` / `repl` / `migrate` / `gateway` 且检测到空配置或空库，程序会自动打印**首次启动引导**（包含生成模板、开启生活系统与隐私可关闭声明）。要固定配置，用模板：
 
 ```bash
-./yunqiagent config --init     # 写到 $HOME/.yunqiagent/config.toml，已存在不覆盖
-./yunqiagent config            # 打印当前生效值，口令和短密钥都打成 ***
+./yunqiagent config --init                  # 写到 $HOME/.yunqiagent/config.toml（权限 0600，已存在不覆盖；默认 [life].enabled = false）
+./yunqiagent config --init --enable-life    # 可选：生成模板同时一键开启生活系统（[life].enabled = true）
+./yunqiagent config                         # 打印当前生效值（含 [life] 状态），口令和短密钥都打成 ***
 ```
 
-模板里至少改 `[database].url` 和 `[llm].api_key`。环境变量会盖过文件同名项：`DATABASE_URL`、`YQ_LLM_BASE_URL`、`YQ_LLM_API_KEY`、`YQ_LLM_MODEL`、`YQ_GATEWAY_TOKEN`、`YQ_AUTO_COMPACT`。
+模板里至少改 `[database].url` 和 `[llm].api_key`。环境变量会盖过文件同名项：`DATABASE_URL`、`YQ_LLM_BASE_URL`、`YQ_LLM_API_KEY`、`YQ_LLM_MODEL`、`YQ_GATEWAY_TOKEN`、`YQ_AUTO_COMPACT`、`YQ_LIFE_ENABLED`。
+
+### 生活系统（`[life]`）默认策略、一键开启与隐私边界
+
+- **出厂默认策略**：`[life].enabled = false`（默认关闭）。在未经你主动开启前，不会在后台定时唤醒、不会主动联网或发消息，也不产生任何后台 Token 费用与 DB IO（`AppConfig`、`LifeConfig` 与默认配置模板保持完全一致）。
+- **如何开启与受控试跑**：
+  - 生成配置模板后，一键开启：`./yunqiagent life enable`（或在初始化时直接运行 `./yunqiagent config --init --enable-life`）；
+  - 建议先跑一轮受控试跑 `./yunqiagent life run-once` 验证数据库与模型可用，再用 `./yunqiagent life status` 查看今日唤醒与预算用量；常驻服务需重启 `yunqiagent serve` / `serve-official` 生效。
+- **隐私边界与随时可关闭声明**：
+  - **本地可控、无遥测**：记忆、会话、心迹与所有凭据只保存在你自己的 PostgreSQL 与本机 `~/.yunqiagent/config.toml`（Unix 权限 `0600`），绝不向第三方上报遥测，密钥绝不进项目目录；
+  - **联网与外发边界**：开启 `[life]` 后，后台探索仅以只读 GET 请求访问 `[life].whitelist` 白名单公开域名，并受每日唤醒/调用/Token/分享上限（`[life.caps]`）与勿扰窗（`[life.quiet_hours]`）硬约束；对外主动分享需显式配置收件人；
+  - **随时关闭与清空**：执行 `./yunqiagent life disable`（或设置环境变量 `YQ_LIFE_ENABLED=false`）即可立即关闭，关闭态零后台唤醒、零 DB IO、零模型调用；如需清除历史心迹记录，执行 `./yunqiagent life clear all --yes`。
 
 ### 3.0.0 常用扩展入口（可选）
 
@@ -227,4 +239,4 @@ YQ=target/debug/yunqiagent bash scripts/quickstart.sh
 - 这一版 `repl` / `tui` **必须**有 PostgreSQL。需要一个不依赖数据库的纯对话模式，是另一件事，不在这版里。
 - 桌面图形客户端不在本仓库；`desktop-stdio` 是给已有 Windows 客户端做 NDJSON 桥的。
 - `serve` 是 OneBot11 WebSocket，不是 HTTP API；第一天先别开。如需本地/内网 HTTP + WebSocket 接口，请使用 `yunqiagent gateway`（默认仅监听 `127.0.0.1:7430`，非回环强制鉴权）。
-- DIST-04 的 soak / 跨机 / 断电，SEC-05 的工作区边界，LIFE-01 的真实 QQ 送达，SEC-04 的线上验收，全部**未关闭**。跑通这一页不代表它们验收了。
+- DIST-04 的 soak / 跨机 / 断电，SEC-05 的工作区边界，LIFE-01 的真实 QQ 送达，SEC-04 的线上验收，全部**未关闭**。跑通这一页不代表它们验收了；完整的「上线必备项与可标注边界项」逐条清单见 [`docs/release-criteria.md`](release-criteria.md)。

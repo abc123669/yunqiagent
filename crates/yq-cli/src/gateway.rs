@@ -333,7 +333,11 @@ pub async fn run_gateway(
     // 非回环地址 + 空 token 在建库与绑定端口前即 fail-closed 拒绝启动
     validate_gateway_bind_auth(addr, &auth_token)?;
 
+    crate::onboarding::ensure_startup_config_ready(&cfg, true, "gateway")?;
     let pool = crate::pool().await?;
+    if let Some(banner) = crate::onboarding::check_db_onboarding(&pool, &cfg).await? {
+        println!("{banner}");
+    }
     let memories = Memories::new(pool.clone());
     let prefix = crate::build_static_prefix();
     let agent = Arc::new(crate::build_agent(prefix, memories, Some(pool.clone()))?);

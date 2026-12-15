@@ -1,0 +1,103 @@
+# YunqiAgent 3.0.0 上线门槛清单（Release Criteria）
+
+> **核心判定口径**：**代码闭环 ≠ 产品可上线**。本清单依据 [`docs/PRODUCT-GAPS.md`](PRODUCT-GAPS.md) 的 `P-1`..`P-7` 制定，将所有条目严格划分为 **A 类：上线必备项（Release Blockers）** 与 **B 类：可标注边界项（Documentable Known Boundaries）**。
+>
+> **诚实勾选铁律**：
+> 1. 任何勾选为 `[x]` 的条目，必须附带仓库内可复现的真实证据（脚本、报告、门禁数字、真库/真机/真渠道日志）；
+> 2. 尚未完成真机、真库或真渠道实测的条目必须保持 `[ ]`，**严禁**将沙箱推理、单测夹具或短档模拟伪装为生产验收通过；
+> 3. **正式生产上线（GA）放行条件**：全部 **A 类上线必备项** 均为 `[x]`，且全部 **B 类可标注边界项** 均已在文档、发行说明与首次启动引导中完成诚实声明并通过自动化守门。任一 A 类条目为 `[ ]` 时，仅允许作为 **RC / 内部受限预发布**。
+
+---
+
+## 一、P-1..P-7 缺口映射总览
+
+| 缺口编号 | 主题 | 门槛分级 | 当前真实状态（2026-12-15） | 已有证据 / 跟踪文档 |
+| --- | --- | --- | --- | --- |
+| **P-1** | 真实渠道端到端验收（QQ 官方 / OneBot11） | **A 类（上线必备）** | ❌ 未关闭（阻塞 GA） | 需真实测试账号/群端到端记录（收发 + 主动推送 + 分享 + `[remote_auth]` 确认码提权） |
+| **P-2** | 生活系统（`[life]`）默认策略与首次启动引导 | **A 类（上线必备）** | ⚠️ 软件与引导已落地，待干净真机走查 | `crates/yq-cli/src/onboarding.rs`、`README.md`、`docs/quickstart.md`、`v3_release_criteria_and_onboarding_guard.rs` |
+| **P-3** | 稳定性与长时间连续浸泡 | **A 类（2h/6h 连续长跑必备） + B 类（24h 双机真断电可标注边界）** | ⚠️ 仅完成 5 分钟短档 soak + 单机断连 | `V3-BATCH4-REPORT.md`、`docs/soak-acceptance.md`、`docs/rd-status.md` |
+| **P-4** | SPEC §17 性能预算与资源实测 | **A 类（基线脚本与真实采集必备） + B 类（100 万行检索 / 树莓派硬件可标注边界）** | ⚠️ 本地 x86_64 启动/RSS/网关 P99 已过，10k 混合检索超预算已定位，在线 >95% 缓存命中率待实测 | `scripts/perf_baseline.py`、`V3-B10-REPORT.md`、`crates/yq-usage` 缓存命中率报表 |
+| **P-5** | 发布工程（许可、校验和/签名、升级回滚演练） | **A 类（上线必备）** | ⚠️ 许可与单架构打包+SHA256 已就绪，多架构发布核验与真机升级/回滚演练待执行 | `LICENSE-MIT`、`LICENSE-APACHE`、`scripts/package-first-usable.sh`、`docs/release-rollback.md`、`scripts/release-cutover.sh` |
+| **P-6** | 明文上线门槛定义 | **A 类（上线必备）** | ✅ 已关闭 | 本文件 `docs/release-criteria.md` + `v3_release_criteria_and_onboarding_guard.rs` |
+| **P-7** | P2 长尾事项收口决策（MCP / Hub 心跳 / 检查点 / zhparser） | **A 类（决策与最小闭环必备） + B 类（3.1 延后项可标注边界）** | ✅ 3.0.0 决策与最小闭环已收口 | `docs/mcp-roadmap.md`、`V3-B8-REPORT.md`、`V3-B9-REPORT.md`、`docs/chinese-retrieval-eval.md` |
+
+---
+
+## 二、A 类：上线必备项（Release Blockers · 全部 `[x]` 方可正式 GA）
+
+### A0. 工程质量与安全前置门禁（基线必备）
+
+- [x] **A0.1 工具链锁定与静态门禁零告警**：`rust-toolchain.toml` 锁定 `rustc 1.90.0`；`cargo --locked fmt --check` 与 `cargo clippy --locked --workspace --all-targets -- -D warnings` 退出码均为 `0`（0 errors / 0 warnings）。
+- [x] **A0.2 全工作区自动化测试全绿**：`cargo test --workspace --locked --no-fail-fast` 全量通过（0 failed），覆盖单元、集成与文档/边界守门测试。
+- [x] **A0.3 隔离真实 PostgreSQL + pgvector 集成验证**：40/40 条真库集成用例在独立隔离 PG16 + pgvector 实例上通过，迁移 `001`–`029` 纯追加幂等（见 `docs/rd-status.md`、`V3-BATCH3-REPORT.md`）。
+- [x] **A0.4 能力面与伙伴感回归闭环**：12 个原生工具、四路 RRF 记忆与重排、睡眠整理、上下文压缩 v2（迁移 `029`）、跨端 `gateway` 非回环 fail-closed 强鉴权、14 项伙伴感评测（`state eval-report`）全部闭环（见 `docs/capability-gaps.md`）。
+- [x] **A0.5 凭据脱敏与最小权限底线**：日志、错误 Display、检查点 JSONL、审计表与诊断路径统一经 `yq-redact` 脱敏；配置文件自动设置 `0600` 权限；仓库与发行包零明文密钥。
+
+### A1. 真实渠道端到端验收（对应 `P-1`）
+
+- [ ] **P-1.1 真实 QQ 官方或 OneBot11 收发闭环**：使用真实测试账号/测试群跑通「发送消息 → 真实模型回复 → 记忆入库 → 后续跨轮召回」，留存脱敏日志与截图证据。
+- [ ] **P-1.2 主动推送与生活分享真实送达（`LIFE-01`）**：真实渠道验收定时提醒（`yunqiagent life remind`）、`partner_outbox` 路由投递与 `[life]` 主动分享送达，确认显式收件人隔离与勿扰窗生效。
+- [ ] **P-1.3 远程分级授权真实平台复验（`[remote_auth]` / `SEC-04`）**：在真实私聊验收管理员只读直通、写操作 `/request-write <tool> <desc>` → `/confirm <code>` 二次确认放行，并在真实群聊验证永不提权。
+- [ ] **P-1.4 真实渠道故障与断线恢复抽检**：实测网关断线重连、上游 429/5xx 退避及错误日志脱敏，确认不泄漏令牌或入站私密正文。
+
+### A2. 生活系统（`[life]`）与首次启动引导（对应 `P-2`）
+
+- [x] **P-2.1 `[life]` 默认策略明确且文档源码一致**：`AppConfig`、`LifeConfig`、`README.md`、`docs/quickstart.md`、`docs/first-usable.md` 与默认配置模板统一约定 **`[life].enabled = false`（出厂默认关闭）**，关闭态零后台唤醒、零 DB IO、零意外费用与外发。
+- [x] **P-2.2 首次启动引导落地（空配置 / 空库）**：检测到空配置（缺少 `config.toml` 且未配置数据库/模型凭据）或空库（未迁移空库 / 新建零会话零记忆空库）时，CLI 自动输出中文引导，明确涵盖：① 配置模板生成（`yunqiagent config --init` 与一键开启模板 `yunqiagent config --init --enable-life`）；② 如何开启生活系统（`yunqiagent life enable` + `yunqiagent life run-once`）；③ 隐私边界（数据仅存本地 PostgreSQL 与 `~/.yunqiagent/`、无遥测、仅只读抓取白名单域名、受日预算与勿扰窗约束）与随时可关闭/清空声明（`yunqiagent life disable`、`YQ_LIFE_ENABLED=false`、`yunqiagent life clear all --yes`），并由 `v3_release_criteria_and_onboarding_guard.rs` 自动化守门。
+- [x] **P-2.3 一键开关与配置原子写入**：`yunqiagent life enable` / `yunqiagent life disable` 采用临时文件 + `0600` + `rename` 文本级改写 `[life].enabled`，保留用户手写注释与密钥排版。
+- [ ] **P-2.4 干净环境新手首启真机走查**：在无 `~/.yunqiagent/`、无既有数据库的干净机器上，严格按 `docs/quickstart.md` 完整执行「启动引导 → 建库迁移 → 首轮真实模型对话 → 开启 `[life]` 试跑 → 关闭 `[life]`」，留存完整实操记录。
+
+### A3. 稳定性与长时间连续浸泡（对应 `P-3`）
+
+- [x] **P-3.1 短档浸泡与本机断连演练（前置基线）**：已完成 300s 短档 `stage3_soak`（RSS 恒定 `16,480 kB`、FD 恒定 `14`、PG 连接恒定 `3`、错误率 `0.00%`）及本机 TCP 中继 / `SIGSTOP` / `SIGKILL` 演练（见 `V3-BATCH4-REPORT.md`）。
+- [ ] **P-3.2 连续长跑浸泡验收（至少 2h / 6h）**：在隔离真库 + 3.0.0 真实 Release 二进制上连续运行 `stage3_soak`（`YQ_SOAK_SECONDS=7200` 或 `21600`）并伴随 `gateway`/`serve` 常驻采样，确认内存 RSS、文件描述符 FD、PostgreSQL 连接数与错误率无持续漂移/泄漏，产出可复现采样报告。
+
+### A4. 性能预算与可观测基线（对应 `P-4`）
+
+- [x] **P-4.1 可复现采集脚本与观测能力落地**：`scripts/perf_baseline.py`、`perf_retrieval_bench`、页大小无关 `/proc/self/status` `VmRSS` 采集，以及 `yunqiagent usage` 缓存命中率展示（兼容 OpenAI / Anthropic 口径且不伪造 `0%`）全部落地并配自动化自检（见 `V3-B10-REPORT.md`）。
+- [x] **P-4.2 本地 x86_64 启动、空闲内存与网关非 LLM 延迟实测达标**：实测 Release `yunqiagent --version` 冷启动 `3.047 ms` / 热 P99 `2.990 ms`（预算 `<200 ms`）；`gateway` 空闲 RSS `12.605 MB` / 并发负载峰值 `13.023 MB`（预算 `<80 MB`）；隔离 PG16+pgvector RSS `55.7 MiB`（预算 `<150 MB`）；网关非 LLM HTTP 路由+鉴权+查库 `P99 = 9.305 ms`（预算 `<10 ms`）；固定前缀 `SHA256` 10/10 轮 100% 字节恒定（见 `V3-B10-REPORT.md`）。
+- [ ] **P-4.3 真实上游 Provider 连续多轮缓存命中率 >95% 实测**：在真实模型网关上连续对话 ≥10 轮，以 `yunqiagent usage today` / `by-model` 实测 `cache_read_tokens` 命中率并核验是否达到 SPEC §17 `>95%` 目标，留存脱敏报表。
+
+### A5. 发布工程与运维可恢复性（对应 `P-5`）
+
+- [x] **P-5.1 开源许可定案与全仓库一致**：统一采用 `MIT OR Apache-2.0` 双许可，根目录 `LICENSE-MIT`、`LICENSE-APACHE`、根 `Cargo.toml` 与全部 19 个 crate 清单完全一致，且打包脚本自动随包附带两份许可文本。
+- [x] **P-5.2 打包流水线、内部 SHA256SUMS 与 systemd 防误装加固**：`scripts/package-first-usable.sh` 已实测产出 3.0.0 发行包与载荷 `SHA256SUMS`（10/10 校验通过，见 `V3-BATCH4-REPORT.md`）；`systemd/` 3.0 标准模板已去硬编码并启用 `--i-understand-override` fail-closed 保护。
+- [ ] **P-5.3 多架构发布资产总 `SHA256SUMS` 与发布校验核验**：正式发布标签产出的多架构压缩包（至少 Linux `x86_64` / `arm64`）统一生成并离线验通总 `SHA256SUMS`（如启用 GPG / cosign 签名则同步验证签名）。
+- [ ] **P-5.4 真机隔离实例升级与回滚全流程演练**：按 `docs/release-rollback.md` 与 `scripts/release-cutover.sh`，在隔离实例真实完整演练一次「旧版快照备份 → 3.0.0 迁移升级 → 新版探活」和一次「快照恢复 → 旧版配对回滚 → 旧二进制拒接已迁移库反向验证」，留存可追溯操作记录。
+
+### A6. 上线门槛明文定义（对应 `P-6`）
+
+- [x] **P-6.1 明文上线门槛文档落地与守门**：本文件 `docs/release-criteria.md` 定义了「必备项 / 可标注边界项」两级清单并与 `docs/PRODUCT-GAPS.md`（`P-1`..`P-7`）逐条对齐，由 `crates/yq-cli/tests/v3_release_criteria_and_onboarding_guard.rs` 持续校验防漂移。
+
+### A7. P2 长尾事项决策与最小闭环（对应 `P-7`）
+
+- [x] **P-7.1 MCP 客户端（`yq-mcp` / GAP-12）正式决策**：明文决定不纳入 3.0.0 / 3.0.x，归入 3.1 路线图与 `yq-plugin` 扩展运行时一并交付；全仓库文档与运行时配置诚实对齐（见 `docs/mcp-roadmap.md`、`V3-B11-REPORT.md`）。
+- [x] **P-7.2 Hub 实时心跳与容量探活（GAP-13）**：`Hub::boot` 接入 60s 后台心跳与 `hub capacity --live` 只读实时探活（见 `V3-B8-REPORT.md`）。
+- [x] **P-7.3 检查点受控人工对账（GAP-14）**：`checkpoint inspect` 与 `checkpoint reconcile --confirm` + CAS 乐观锁与脱敏审计落盘闭环，严守绝不自动重放未决副作用（见 `V3-B9-REPORT.md`）。
+- [x] **P-7.4 中文检索 `zhparser` / `pg_trgm` 取舍评估（GAP-16）**：在隔离 PG16 + pgvector 上完成 40 记忆 × 20 查询实测对照，决定 3.0.0 保持零定制 `pgvector` 镜像 + Rust CJK bigram 第四路 + HNSW 向量路，`zhparser` 收敛为可选自建镜像优化项（见 `docs/chinese-retrieval-eval.md`）。
+
+---
+
+## 三、B 类：可标注边界项（允许带诚实声明上线，严禁伪装已通过）
+
+以下条目不阻塞 3.0.0 单机/小规模个人伙伴上线，但**必须**在 `README.md`、`docs/rd-status.md`、`docs/quickstart.md`、`packaging/RELEASE-NOTES.md`、`packaging/PACK-README.md` 及对应运行路径中清晰告知用户真实边界与降级/退出方案：
+
+- [x] **B-1 `DIST-04` 双物理机真断电、24h 超长浸泡与 `replay_capability = unproven`**：当前全部执行器适配器 `replay_capability` 保持 `unproven`，`reconcile-task` 拒绝自动重放，仅允许人工清理现场后提交新任务；跨物理机断电与 24h 浸泡明确标注「未验收」（见 `docs/rd-status.md`、`docs/release-rollback.md`）。
+- [x] **B-2 `yq-plugin`（GAP-09）与 `yq-mcp`（GAP-12）延后至 3.1**：3.0.0 主二进制不自动加载 `plugins/`，也不包含 `crates/yq-mcp` 或加载 `mcp_servers.toml`；可选 `yq-plugin --features wasm` 与主工具链 `1.90.0` 隔离（见 `docs/mcp-roadmap.md`）。
+- [x] **B-3 Windows 平台为实验性支持（GAP-10）**：CLI 与 Worker 已统一按 `HOME` → `USERPROFILE` 解析配置目录，但尚无真实 Windows 宿主机端到端冒烟，且 Windows Job Object 进程树回收仅覆盖 `yunqiagent-worker`（主程序 `bash`/备份/Hub 仍只回收直接子进程）。
+- [x] **B-4 OpenCode 与 Hermes 执行器适配器为实验性支持（GAP-13）**：OpenCode 已锁定本地 HTTP/SSE 夹具并清空 `TODO-实测`，两者均尚未在真实上游二进制完成端到端验收。
+- [x] **B-5 记忆大规模检索延迟与 `zhparser` 非默认依赖（对应 `P-4` / `P-7`）**：实测 10,000 行混合向量检索 `P99 = 96.358 ms`（超过 SPEC §17 的 100 万行 `<10 ms` 远景预算，已定位 `vec` CTE 距离过滤与 `subwin` 缺 `id DESC` 索引两个根因，归入 3.0.x 性能专项）；无向量模式超过 500 行冷窗口中文词面召回下降，生产中文环境推荐配置中文/多语嵌入模型或按 `docs/chinese-retrieval-eval.md` 选用自建 `zhparser` 镜像；树莓派 `aarch64` 实机启动/内存尚待硬件实测。
+- [x] **B-6 强依赖 PostgreSQL + pgvector 与无内置图形桌面**：本版无零库/SQLite 纯对话模式，也不包含 Linux/Windows 图形桌面程序（终端使用 `repl`/`tui`，跨端使用 `gateway`，已有 Windows 桌面客户端走 `desktop-stdio`）。
+
+---
+
+## 四、当前 3.0.0 上线放行判定快照（2026-12-15）
+
+- **当前结论**：**暂未达到正式 GA（生产全面上线）门槛**；当前状态为 **3.0.0 RC / 隔离预发布就绪**。
+- **剩余阻塞 GA 的 A 类必备项（共 9 条未勾选 `[ ]`）**：
+  1. `P-1.1` ~ `P-1.4`：真实 QQ 官方 / OneBot11 渠道端到端验收（收发、主动推送/分享、远程确认码提权、故障恢复抽检）；
+  2. `P-2.4`：干净无配置/无库环境的真机新手首启走查记录；
+  3. `P-3.2`：至少 2h / 6h 隔离真库 + 真实二进制连续长跑浸泡采样报告；
+  4. `P-4.3`：真实上游 Provider 连续 ≥10 轮对话缓存命中率实测；
+  5. `P-5.3` ~ `P-5.4`：多架构发布资产总 `SHA256SUMS` 核验，以及真机隔离实例升级与回滚各演练一次。
+- **签发规则**：每关闭一项，须先在对应报告或 `docs/rd-status.md` 落档可复现证据，再将本文件对应条目由 `- [ ]` 更新为 `- [x]`，严禁空口打勾。
