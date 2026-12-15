@@ -219,6 +219,13 @@ pub enum RemindAction {
     },
     /// 取消一条待触发提醒
     Cancel { id: uuid::Uuid },
+    /// 把一条还没到点的提醒改到新时刻（同一条，不新建）
+    Reschedule {
+        /// 要改的提醒 id
+        id: uuid::Uuid,
+        /// 新的触发时间（如 +10m、in 2h、2026-12-13T09:00:00+08:00）
+        due: String,
+    },
     /// 立即派发当前已到点的本地提醒
     Flush,
 }
@@ -292,6 +299,36 @@ async fn cmd_life_remind(action: RemindAction) -> Result<()> {
                 serde_json::to_string_pretty(&serde_json::json!({
                     "id": id,
                     "cancelled": cancelled,
+                }))?
+            );
+        }
+        RemindAction::Reschedule { id, due } => {
+            // 原行还在不在、是不是还没到点：这两条决定「能不能改」，先读再写。
+            let existing = yq_life::reminders::get_reminder(&pool, id)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("没有找到提醒 {id}"))?;
+            anyhow::ensure!(
+                existing.status == "pending",
+                "提醒 {id} 当前状态是 {}，只有还没到点的提醒能改期",
+                existing.status
+            );
+            let now = chrono::Utc::now();
+            let parsed =
+                yq_life::reminders::parse_due_time(&due, now).map_err(anyhow::Error::msg)?;
+            let due_at = yq_life::reminders::align_repeat_due(
+                parsed,
+                existing.repeat_rule.as_deref(),
+                now,
+                &chrono::Local,
+            );
+            anyhow::ensure!(due_at > now, "新时刻 `{due}` 已经过去了，要改到未来");
+            let moved = yq_life::reminders::reschedule_reminder(&pool, id, due_at).await?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "id": id,
+                    "rescheduled": moved,
+                    "due_at": due_at,
                 }))?
             );
         }

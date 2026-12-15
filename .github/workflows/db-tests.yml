@@ -84,7 +84,8 @@ jobs:
                     yq_hub_store yq_hub_boot yq_hub_routing yq_hub_wait_cli \
                     yq_life_share_claim yq_life_notify_retry yq_life_reminders \
                     yq_life_reminder_claim yq_life_reminder_stale yq_life_reminder_route \
-                    yq_life_reminder_repeat yq_life_reminder_both yq_memory_scoped yq_cli_doctor; do
+                    yq_life_reminder_repeat yq_life_reminder_both yq_life_reminder_reschedule \
+                    yq_memory_scoped yq_cli_doctor; do
             psql -h 127.0.0.1 -U postgres -d postgres -c "CREATE DATABASE $db;"
           done
 
@@ -171,6 +172,14 @@ jobs:
         env:
           YQ_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/yq_life_reminders
         run: cargo test --locked -p yq-life --lib -- --ignored --exact tests::due_reminders_deliver_once_against_real_db --nocapture --test-threads=1
+
+      # 改期：pending 的提醒只挪 due_at（内容 / 渠道 / 重复规则 / 会话键不动），
+      # 已送达与已撤销的一律拒绝 —— 改期不是「复活」。
+      # 守的是模型侧「晚十分钟」「改成十点半」这个入口（取消再新建会换 id、丢重复规则）。
+      - name: reschedule_moves_pending_reminder_and_refuses_settled_ones_against_real_db（改期只动时间）
+        env:
+          YQ_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/yq_life_reminder_reschedule
+        run: cargo test --locked -p yq-life --lib -- --ignored --exact tests::reschedule_moves_pending_reminder_and_refuses_settled_ones_against_real_db --nocapture --test-threads=1
 
       # 并发投递：两个入口同时 flush 时每条提醒只能被投一次（先抢占、再投递），
       # 否则用户在 REPL / TUI / --watch / 心迹同时跑时会收到重复通知

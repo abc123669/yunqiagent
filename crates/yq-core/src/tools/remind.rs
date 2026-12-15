@@ -34,7 +34,7 @@ use super::{Tool, ToolDefinition};
 use crate::error::ToolError;
 
 /// 参数 JSON Schema —— 编译期字面量，直接进固定区。
-pub const REMIND_INPUT_SCHEMA: &str = r#"{"type":"object","properties":{"action":{"type":"string","enum":["add","list","cancel"],"description":"add=设一条提醒；list=看看还有哪些没到点；cancel=撤掉一条"},"content":{"type":"string","description":"到点要说的话（1..=500 字符），如「给妈妈打电话」"},"when":{"type":"string","description":"什么时候提醒：+15m / in 2h / 1d，或带时区偏移的 RFC3339（如 2026-12-14T09:00:00+08:00）。相对时长按本机当前时间算"},"channel":{"type":"string","enum":["local","qq","both"],"description":"投递渠道，缺省跟随入口：终端入口缺省 local（落本机通知收件箱，yq notices / TUI 都能看到），远程入口（QQ / 官方私聊 / Telegram）缺省 qq（到点回推当前聊天，推不出去降级落本地收件箱）"},"repeat":{"type":"string","enum":["none","daily","weekdays"],"description":"重复：none=只响一次（缺省），daily=每天同一钟点，weekdays=每个工作日（跳过周六周日，适合「每天上班提醒我打卡」）。重复提醒到点响完自动推下一次，不用重设"},"id":{"type":"string","description":"cancel 要撤的提醒 id（UUID，从 list 结果里拿）"},"all":{"type":"boolean","description":"list 时是否连已送达、已取消的一起列，缺省只看未到点"},"limit":{"type":"integer","description":"list 条数上限 1..=50，缺省 10"}},"required":["action"]}"#;
+pub const REMIND_INPUT_SCHEMA: &str = r#"{"type":"object","properties":{"action":{"type":"string","enum":["add","list","cancel","reschedule"],"description":"add=设一条提醒；list=看看还有哪些没到点；cancel=撤掉一条；reschedule=把一条还没到点的提醒改到新时刻（同一条，不新建）"},"content":{"type":"string","description":"到点要说的话（1..=500 字符），如「给妈妈打电话」"},"when":{"type":"string","description":"什么时候提醒：+15m / in 2h / 1d，或带时区偏移的 RFC3339（如 2026-12-14T09:00:00+08:00）。相对时长按本机当前时间算；reschedule 用它给新的时刻"},"channel":{"type":"string","enum":["local","qq","both"],"description":"投递渠道，缺省跟随入口：终端入口缺省 local（落本机通知收件箱，yq notices / TUI 都能看到），远程入口（QQ / 官方私聊 / Telegram）缺省 qq（到点回推当前聊天，推不出去降级落本地收件箱）"},"repeat":{"type":"string","enum":["none","daily","weekdays"],"description":"重复：none=只响一次（缺省），daily=每天同一钟点，weekdays=每个工作日（跳过周六周日，适合「每天上班提醒我打卡」）。重复提醒到点响完自动推下一次，不用重设"},"id":{"type":"string","description":"cancel / reschedule 要操作的提醒 id（UUID，从 list 结果里拿）"},"all":{"type":"boolean","description":"list 时是否连已送达、已取消的一起列，缺省只看未到点"},"limit":{"type":"integer","description":"list 条数上限 1..=50，缺省 10"}},"required":["action"]}"#;
 
 /// 未接线时的描述（诚实披露）。
 pub const REMIND_PLACEHOLDER_DESCRIPTION: &str =
@@ -97,6 +97,11 @@ pub enum RemindOp {
     List { all: bool, limit: i64 },
     /// 撤销一条待触发提醒。
     Cancel { id: String },
+    /// 把一条**还没到点**的提醒改到新时刻（同一条，不新建）。
+    ///
+    /// 用户说「晚十分钟」「别九点了，改成十点半」时走这里：取消再新建会换掉
+    /// id、丢掉重复规则，列表里还会留一条已取消的残行。`when` 与 add 同格式。
+    Reschedule { id: String, when: String },
 }
 
 /// 提醒回调：`Ok(人话结果)` = 后端已落库；`Err(原因)` = 解析/写库失败。
@@ -305,8 +310,26 @@ pub fn parse_op_with_default(args: &Value, default_channel: &str) -> Result<Remi
                 .ok_or(ToolError::MissingArgument("id"))?;
             Ok(RemindOp::Cancel { id: id.to_string() })
         }
+        "reschedule" => {
+            let id = args
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or(ToolError::MissingArgument("id"))?;
+            let when = args
+                .get("when")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or(ToolError::MissingArgument("when"))?;
+            Ok(RemindOp::Reschedule {
+                id: id.to_string(),
+                when: when.to_string(),
+            })
+        }
         other => Err(ToolError::InvalidArguments(format!(
-            "未知 action `{other}`：可用 add / list / cancel"
+            "未知 action `{other}`：可用 add / list / cancel / reschedule"
         ))),
     }
 }
@@ -590,13 +613,13 @@ mod tests {
     }
 
     #[test]
-    fn schema_lists_three_actions_and_requires_action() {
+    fn schema_lists_four_actions_and_requires_action() {
         let schema: Value =
             serde_json::from_str(REMIND_INPUT_SCHEMA).expect("schema 必须合法 JSON");
         assert_eq!(schema["required"], json!(["action"]));
         assert_eq!(
             schema["properties"]["action"]["enum"],
-            json!(["add", "list", "cancel"])
+            json!(["add", "list", "cancel", "reschedule"])
         );
         assert_eq!(
             schema["properties"]["channel"]["enum"],
@@ -606,6 +629,60 @@ mod tests {
         assert_eq!(
             schema["properties"]["repeat"]["enum"],
             json!(["none", "daily", "weekdays"])
+        );
+    }
+
+    #[test]
+    fn reschedule_needs_id_and_when_and_keeps_them_verbatim() {
+        let op = parse_op(&json!({
+            "action": "reschedule",
+            "id": "  6f1a2b3c-0000-4000-8000-000000000000  ",
+            "when": " +10m "
+        }))
+        .expect("应解析成功");
+        assert_eq!(
+            op,
+            RemindOp::Reschedule {
+                id: "6f1a2b3c-0000-4000-8000-000000000000".into(),
+                when: "+10m".into(),
+            }
+        );
+        // 改期必须知道改哪一条与改到什么时候：缺一项就说清楚缺什么，
+        // 别让模型猜「是不是已经改好了」。
+        assert!(matches!(
+            parse_op(&json!({"action": "reschedule", "when": "+10m"})),
+            Err(ToolError::MissingArgument("id"))
+        ));
+        assert!(matches!(
+            parse_op(&json!({"action": "reschedule", "id": "abc"})),
+            Err(ToolError::MissingArgument("when"))
+        ));
+        assert!(matches!(
+            parse_op(&json!({"action": "reschedule", "id": "  ", "when": "+10m"})),
+            Err(ToolError::MissingArgument("id"))
+        ));
+    }
+
+    #[tokio::test]
+    async fn reschedule_reaches_the_backend_without_a_session_key() {
+        let (scheduler, seen) = recording_scheduler();
+        let key: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
+        let tool = RemindTool::with_remote_flag_and_session(
+            Some(scheduler),
+            Arc::new(AtomicBool::new(true)),
+            Arc::clone(&key),
+        );
+        *key.lock().unwrap() = Some("private:9".to_string());
+        tool.execute(json!({"action": "reschedule", "id": "p1", "when": "in 2h"}))
+            .await
+            .expect("应成功");
+        // 改期只动 due_at：不新建行，因此不带会话键（它已存在库里那一行上）。
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            &[RemindOp::Reschedule {
+                id: "p1".into(),
+                when: "in 2h".into(),
+            }]
         );
     }
 }
