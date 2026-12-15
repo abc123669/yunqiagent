@@ -90,11 +90,11 @@ pub async fn build_background_self_note(
         .max(now - ChronoDuration::hours(24));
     let mut notes: Vec<String> = Vec::new();
 
-    // 1) Life 近期活动
+    // 1) Life 近期活动（009_life_loop.sql：时间列为 started_at / finished_at，无 created_at）
     if let Ok(rows) = sqlx::query_as::<_, (String, String)>(
         "SELECT kind, summary FROM life_activities
-         WHERE created_at > $1 AND summary <> ''
-         ORDER BY created_at DESC LIMIT 3",
+         WHERE COALESCE(finished_at, started_at) > $1 AND summary <> ''
+         ORDER BY COALESCE(finished_at, started_at) DESC LIMIT 3",
     )
     .bind(cutoff)
     .fetch_all(pool)
@@ -108,10 +108,10 @@ pub async fn build_background_self_note(
         }
     }
 
-    // 2) 近期已投递的定时提醒
+    // 2) 近期已投递的定时提醒（026_life_reminders.sql：终态为 delivered，而非 sent）
     if let Ok(rows) = sqlx::query_as::<_, (String,)>(
         "SELECT content FROM life_reminders
-         WHERE status = 'sent' AND delivered_at IS NOT NULL AND delivered_at > $1
+         WHERE status = 'delivered' AND delivered_at IS NOT NULL AND delivered_at > $1
          ORDER BY delivered_at DESC LIMIT 2",
     )
     .bind(cutoff)
@@ -126,10 +126,10 @@ pub async fn build_background_self_note(
         }
     }
 
-    // 3) Hub 近期完结的委派任务
-    if let Ok(rows) = sqlx::query_as::<_, (String, String, String)>(
+    // 3) Hub 近期完结的委派任务（008_agent_hub.sql：id 为 UUID，成功态为 succeeded）
+    if let Ok(rows) = sqlx::query_as::<_, (uuid::Uuid, String, String)>(
         "SELECT id, status, goal FROM hub_tasks
-         WHERE status IN ('completed', 'failed') AND finished_at IS NOT NULL AND finished_at > $1
+         WHERE status IN ('succeeded', 'failed') AND finished_at IS NOT NULL AND finished_at > $1
          ORDER BY finished_at DESC LIMIT 3",
     )
     .bind(cutoff)
@@ -138,7 +138,7 @@ pub async fn build_background_self_note(
     {
         for (id, status, goal) in rows {
             let brief: String = goal.trim().chars().take(70).collect();
-            let state_zh = if status == "completed" {
+            let state_zh = if status == "succeeded" {
                 "已完成"
             } else {
                 "执行失败"
@@ -507,5 +507,176 @@ mod tests {
         assert_eq!(normalize_presence_channel("kenkin"), "kenkin");
         assert_eq!(normalize_presence_channel("gateway"), "gateway");
         assert_eq!(normalize_presence_channel("unknown_xyz"), "repl");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires YQ_TEST_DATABASE_URL pointing at a fresh disposable PostgreSQL database"]
+    async fn record_user_presence_updates_24h_histogram_and_counts_in_real_db() {
+        let url = std::env::var("YQ_TEST_DATABASE_URL").expect("set YQ_TEST_DATABASE_URL");
+        let pool = yq_db::connect(&url).await.unwrap();
+        yq_db::run_migrations(&pool).await.unwrap();
+
+        // 首次写入 hour=9，二次同小时更新 hour=9，三次跨小时更新 hour=21
+        record_user_presence(&pool, "gateway", "gw:client-1", 9).await;
+        record_user_presence(&pool, "gateway", "gw:client-1", 9).await;
+        record_user_presence(&pool, "gateway", "gw:client-2", 21).await;
+
+        let (target, msg_count, hist): (String, i64, Vec<i32>) = sqlx::query_as(
+            "SELECT target, message_count, hour_histogram
+             FROM partner_presence WHERE channel = 'gateway'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("record_user_presence 必须成功写入 partner_presence");
+
+        assert_eq!(target, "gw:client-2");
+        assert_eq!(msg_count, 3);
+        assert_eq!(hist.len(), 24);
+        assert_eq!(hist[9], 2, "local_hour=9 对应直方图桶必须累计为 2");
+        assert_eq!(hist[21], 1, "local_hour=21 对应直方图桶必须累计为 1");
+        assert_eq!(hist.iter().sum::<i32>(), 3);
+
+        let profile = yq_life::interruptibility::load_circadian_profile(&pool)
+            .await
+            .unwrap();
+        assert_eq!(profile.total_messages(), 3);
+        assert_eq!(profile.hour_histogram[9], 2);
+        assert_eq!(profile.hour_histogram[21], 1);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires YQ_TEST_DATABASE_URL pointing at a fresh disposable PostgreSQL database"]
+    async fn build_background_self_note_reads_life_reminders_and_hub_tasks_in_real_db() {
+        let url = std::env::var("YQ_TEST_DATABASE_URL").expect("set YQ_TEST_DATABASE_URL");
+        let pool = yq_db::connect(&url).await.unwrap();
+        yq_db::run_migrations(&pool).await.unwrap();
+
+        let now = Utc::now();
+
+        // 1) 插入一条 Life 活动（真实 schema：kind/outcome/started_at）
+        sqlx::query(
+            "INSERT INTO life_activities (wake_id, kind, summary, outcome, started_at, finished_at)
+             VALUES ($1, 'browse', '读完了 pgvector 索引优化笔记', 'ok', now(), now())",
+        )
+        .bind(uuid::Uuid::new_v4())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // 2) 插入一条通过真实 reminders 仓储投递完成的提醒（status='delivered'）
+        let rem = yq_life::reminders::create_reminder(
+            &pool,
+            Some("sess:bg"),
+            "local",
+            "提醒复核 v3.0 数据库集成报告",
+            now - ChronoDuration::minutes(1),
+        )
+        .await
+        .unwrap();
+        let tmp_dir =
+            std::env::temp_dir().join(format!("yq_batch3_bg_notices_{}", uuid::Uuid::new_v4()));
+        let flushed = yq_life::reminders::flush_due_reminders(&pool, None, &tmp_dir, now)
+            .await
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        assert_eq!(flushed, 1);
+        let _ = rem.id;
+
+        // 3) 插入一条真实 schema 的 hub_tasks 终态记录（id=UUID, status='succeeded'）
+        let hub_task_id = uuid::Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO hub_tasks (id, goal, workspace, executor, status, finished_at)
+             VALUES ($1, '跑通迁移 024-029 真库测试', '/tmp', 'codex-cli', 'succeeded', now())",
+        )
+        .bind(hub_task_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let note = build_background_self_note(&pool, Some(now - ChronoDuration::minutes(10)), now)
+            .await
+            .expect("三条后台活动均存在，应聚合出后台上下文");
+
+        assert!(
+            note.contains("读完了 pgvector 索引优化笔记"),
+            "应包含 life_activities，实际:\n{note}"
+        );
+        assert!(
+            note.contains("提醒复核 v3.0 数据库集成报告"),
+            "应包含已投递的 life_reminders（status='delivered'），实际:\n{note}"
+        );
+        assert!(
+            note.contains("跑通迁移 024-029 真库测试") && note.contains("已完成"),
+            "应包含已成功的 hub_tasks（status='succeeded'），实际:\n{note}"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires YQ_TEST_DATABASE_URL pointing at a fresh disposable PostgreSQL database"]
+    async fn persist_and_resume_compaction_checkpoint_round_trip_in_real_db() {
+        let url = std::env::var("YQ_TEST_DATABASE_URL").expect("set YQ_TEST_DATABASE_URL");
+        let pool = yq_db::connect(&url).await.unwrap();
+        yq_db::run_migrations(&pool).await.unwrap();
+
+        let session_id = uuid::Uuid::new_v4();
+        for i in 1..=6 {
+            let role = if i % 2 == 1 { "user" } else { "assistant" };
+            sqlx::query("INSERT INTO sessions (session_id, role, content) VALUES ($1, $2, $3)")
+                .bind(session_id)
+                .bind(role)
+                .bind(format!("turn-{i}"))
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        let prior_max = yq_db::compaction::latest_session_row_id(&pool, session_id)
+            .await
+            .unwrap();
+        let payload = crate::agent::CompactionCheckpointPayload {
+            epoch: 1,
+            summary_text: "【早期对话摘要】已完成 024-029 迁移设计".into(),
+            structured_summary: yq_core::compaction::StructuredSummary::default(),
+            evicted_count: 4,
+            retained_persisted_count: 2,
+            previous_cursor_row_id: None,
+            before_tokens: 9000,
+            after_tokens: 2400,
+            masked_count: 1,
+            flushed_memories: 2,
+            used_llm: false,
+            model_name: "deterministic".into(),
+        };
+        crate::agent::persist_compaction_checkpoint(
+            &pool, session_id, "gateway", &payload, prior_max,
+        )
+        .await;
+
+        // 模拟跨重启后又有新轮次写入
+        sqlx::query(
+            "INSERT INTO sessions (session_id, role, content) VALUES ($1, 'user', 'turn-7')",
+        )
+        .bind(session_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let resumed = crate::agent::load_resumable_session_history(&pool, session_id, 40).await;
+        // 应包含：Epoch 摘要消息 + 保留尾部 2 条（turn-5, turn-6）+ 增量 1 条（turn-7）
+        assert!(
+            resumed
+                .iter()
+                .any(|m| m.content.contains("已完成 024-029 迁移设计")),
+            "恢复历史必须包含持久化 Epoch 摘要，实际: {resumed:?}"
+        );
+        assert!(
+            resumed.iter().any(|m| m.content == "turn-5")
+                && resumed.iter().any(|m| m.content == "turn-6")
+                && resumed.iter().any(|m| m.content == "turn-7"),
+            "恢复历史必须精确包含保留尾部与增量消息"
+        );
+        assert!(
+            !resumed.iter().any(|m| m.content == "turn-1"),
+            "已被摘要覆盖的早期行不应重复加载"
+        );
     }
 }
