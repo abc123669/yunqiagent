@@ -15,7 +15,7 @@ import subprocess
 import time
 
 from continuity_replay import invoke
-from isolated_pg import isolated_pg
+from isolated_pg import fingerprint as public_rows, isolated_pg
 from migration_lineage_smoke import REPEAT_HASH, check, database, history, prefix
 
 
@@ -170,12 +170,15 @@ def recover(cluster):
     event("PASS watcher kill + second PG restart: one deadline, original check-in, dismissal survives restart")
 
 
-def fingerprint(r):
-    names = ("companion_reviews", "companion_path_log", "companion_paths", "companion_steps",
-             "companion_checkins", "companion_notes", "companion_drafts", "companion_tickets")
-    return history(r), r.sql(";\n".join(
-        f"SELECT md5(coalesce(jsonb_agg(t ORDER BY to_jsonb(t)::text)::text,'[]')) FROM {name} t"
-        for name in names))
+def fingerprint(r, *, sequences=True):
+    return history(r), public_rows(r, sequences=sequences)
+
+
+def recovered_target(r, before):
+    # Immediate recovery can advance PG sequence caches even with no clients.
+    # Compare rows across recovery and include sequences before the name swap.
+    assert fingerprint(r, sequences=False) == before
+    return fingerprint(r)
 
 
 def switch(cluster, previous, main_sql):
@@ -192,11 +195,14 @@ def switch(cluster, previous, main_sql):
         (9999,'synthetic future',now(),true,decode(repeat('ab',48),'hex'),0)""")
     check(future, "unknown_version")
     cases["unknown_version"] = future
+    old = database(cluster, "other_old")
     if previous:
-        old = database(cluster, "other_old")
+        invoke([str(previous), "migrate"], old.env, old.tmp)
         invoke([str(previous), "companion", "start", "旧版山路", "检查拍摄日期"], old.env, old.tmp)
-        assert check(old, "companion_3")["verified_through"] == 43
-        cases["pending_migration"] = old
+    else:
+        prefix(old, through=43)
+    assert check(old, "companion_3")["verified_through"] == 43
+    cases["pending_migration"] = old
     if main_sql:
         other = database(cluster, "other_main")
         prefix(other)
@@ -210,22 +216,23 @@ def switch(cluster, previous, main_sql):
         running = []
         for i, (reason, incoming) in enumerate(cases.items()):
             r = database(cluster, f"watch_{i}", seed.db)
-            digest = history if reason == "main_repeat_029" else fingerprint
-            before = digest(incoming)
+            before = fingerprint(incoming, sequences=False)
             p = stack.enter_context(watch(r))
-            running.append((r, p, incoming, reason, digest, before))
+            running.append((r, p, incoming, reason, before))
         for r, p, *_ in running:
             until(p, lambda: reviews(r) == "first_step:ready\n1\nfirst_step")
         event(f"{len(cases)} active watchers before PG immediate stop and isolated same-name database switches")
         restart(cluster)
-        for r, _, incoming, *_ in running:
+        recovered = {}
+        for r, _, incoming, reason, before in running:
+            recovered[reason] = recovered_target(incoming, before)
             cluster.sql(f"ALTER DATABASE {r.db} RENAME TO original_{r.db}; ALTER DATABASE {incoming.db} RENAME TO {r.db}")
-        for r, p, _, reason, digest, before in running:
+        for r, p, _, reason, _ in running:
             out, err = p.communicate(timeout=15)
             assert p.returncode == 1 and reason in err, (reason, p.returncode)
             assert r.env["PGPASSWORD"] not in out + err and "合成山路" not in out + err
             assert sum(json.loads(row)["created"] for row in out.splitlines()) == 1
-            assert digest(r) == before, reason
+            assert fingerprint(r) == recovered[reason], reason
             event(f"PASS {reason}: rejected before writing to the replacement; original watcher exit 1")
 
 

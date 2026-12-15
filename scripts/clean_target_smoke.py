@@ -8,23 +8,10 @@ import concurrent.futures
 import contextlib
 import json
 from pathlib import Path
-import re
 import subprocess
 
-from isolated_pg import isolated_pg
+from isolated_pg import fingerprint, isolated_pg
 from migration_lineage_smoke import database
-
-
-def fingerprint(r):
-    """Compare all synthetic public data, history and sequence states, not files."""
-    names = r.sql("""SELECT relname FROM pg_class
-        WHERE relnamespace='public'::regnamespace AND NOT relispartition
-        AND relkind IN ('r','p','S') ORDER BY relname""").splitlines()
-    assert all(re.fullmatch('[a-z0-9_]+', name) for name in names)
-    values = r.sql(";\n".join(
-        f"SELECT md5(coalesce(jsonb_agg(t ORDER BY to_jsonb(t)::text)::text,'[]')) "
-        f"FROM (SELECT * FROM public.{name}) t" for name in names))
-    return names, values
 
 
 @contextlib.contextmanager

@@ -13,7 +13,7 @@ import secrets
 import subprocess
 
 from continuity_replay import Run, invoke
-from isolated_pg import dsn, isolated_pg
+from isolated_pg import dsn, fingerprint as contents, isolated_pg
 
 
 SOURCES = Path(__file__).resolve().parents[1] / "crates/yq-db/migrations"
@@ -81,6 +81,7 @@ def prefix(r, through=28):
 def pending(r, next_version):
     # No terminal, model or real owner is required, including on error paths.
     # Run with a writable login so an accidental migrator actually succeeds.
+    before = contents(r)
     for args in ((), ("desk",), ("home",), ("today",), ("show", "1"), ("inbox",),
                  ("note",), ("start", "试用", "试读"), ("watch",), ("studio", "tick"),
                  ("studio", "prepare", "1", "--confirm", "preview")):
@@ -91,6 +92,7 @@ def pending(r, next_version):
             assert hint in p.stderr, (r.db, args, hint)
         assert all(x not in p.stdout + p.stderr for x in
                    (r.env["PGPASSWORD"], "postgresql://", "试用手记", "合成提醒正文"))
+    assert contents(r) == before, r.db
 
 
 def restore_copy(cluster, original):
@@ -190,7 +192,7 @@ def exercise(cluster, main_sql):
     readonly.sql("ALTER DATABASE readonly_db SET default_transaction_read_only=on")
     assert readonly.sql("SHOW transaction_read_only") == "on"
     assert json.loads(readonly.command("companion", "--json", "home"))
-    assert history(readonly) == before
+    assert history(readonly) == before and contents(readonly) == contents(new)
     # The audit role cannot read application rows or create a ledger.
     token = secrets.token_hex(32)
     new.sql(f"CREATE ROLE auditor LOGIN NOINHERIT PASSWORD '{token}'")
@@ -212,11 +214,12 @@ def exercise(cluster, main_sql):
     previous = database(cluster, "previous")
     prefix(previous, through=43)
     assert check(previous, "companion_3")["next"] == 44
-    old = history(previous)
+    old = contents(previous)
     pending(previous, 44)
     assert "current" in json.loads(previous.command("companion", "--json", "return"))
-    assert history(previous) == old
-    print("PASS no implicit notebook migration on empty/028/043; 043 return and current read-only home")
+    assert contents(previous) == old
+    print("PASS 11 notebook commands each on empty/028/043; 043 return and current read-only home; "
+          "all public table and sequence fingerprints unchanged")
     other = database(cluster, "main_158", shared.db)
     ddl = main_sql or "ALTER TABLE life_reminders ADD COLUMN repeat_rule text;"
     other.sql("BEGIN;\n" + ddl + f"""

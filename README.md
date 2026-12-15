@@ -30,7 +30,13 @@
 ```bash
 # 在已配置 DATABASE_URL 的专用 PostgreSQL + pgvector 测试库上
 cargo build --locked -p yq-cli
-./target/debug/yunqiagent migrate --check && ./target/debug/yunqiagent migrate
+./target/debug/yunqiagent migrate --check
+```
+
+看到检查通过先停一下：旧库也可能通过。首次试用请核对连接指向**单独的新空库**，预检为 `empty`，再执行：
+
+```bash
+./target/debug/yunqiagent migrate
 ./target/debug/yunqiagent companion desk
 ```
 

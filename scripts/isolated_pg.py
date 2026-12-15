@@ -6,6 +6,7 @@ SCRAM logins and a temporary HOME prevent use of a user's database or config.
 import contextlib
 import os
 from pathlib import Path
+import re
 import secrets
 import socket
 import tempfile
@@ -15,6 +16,19 @@ from continuity_replay import Run, invoke
 
 def dsn(port, role, password, database="postgres"):
     return f"postgresql://{role}:{password}@127.0.0.1:{port}/{database}?sslmode=disable"
+
+
+def fingerprint(r, *, sequences=True):
+    """Compare all synthetic public data, history and sequence states, not files."""
+    kinds = "'r','p','S'" if sequences else "'r','p'"
+    names = r.sql(f"""SELECT relname FROM pg_class
+        WHERE relnamespace='public'::regnamespace AND NOT relispartition
+        AND relkind IN ({kinds}) ORDER BY relname""").splitlines()
+    assert all(re.fullmatch('[a-z0-9_]+', name) for name in names)
+    values = r.sql(";\n".join(
+        f"SELECT md5(coalesce(jsonb_agg(t ORDER BY to_jsonb(t)::text)::text,'[]')) "
+        f"FROM (SELECT * FROM public.{name}) t" for name in names))
+    return names, values
 
 
 @contextlib.contextmanager

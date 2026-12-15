@@ -6,13 +6,19 @@
 
 ## 从一件小事开始
 
-用仓库固定工具链构建，按 [快速开始](quickstart.md) 配好专用测试库的 `DATABASE_URL`。数据库角色需能建表、创建或使用 vector 扩展。已有本版本二进制时，先读 [迁移分支说明](migration-lineage.md) 并运行 `migrate --check`。main 的重复提醒 029 不能与这里的时间线 029 混迁。
+用仓库固定工具链构建，手动配好专用测试库的 `DATABASE_URL`。仅试用手帐时不要运行[一键启动脚本](quickstart.md)，脚本会执行迁移并启动对话。数据库角色需能建表、创建或使用 vector 扩展。已有本版本二进制时，先读 [迁移分支说明](migration-lineage.md) 并运行 `migrate --check`。main 的重复提醒 029 不能与这里的时间线 029 混迁。
 
 ```bash
-cargo build --locked -p yq-cli -p yq-worker
+cargo build --locked -p yq-cli
 export PATH="$PWD/target/debug:$PATH"
 yunqiagent --version
-yunqiagent migrate --check && yunqiagent migrate
+yunqiagent migrate --check
+```
+
+**预检成功不等于这是空库。** 请不要把两条命令用 `&&` 连起来。首次试用须确认目标为独立的新库且报告为 `empty`。若使用旧版库，请先按[迁移分支说明](migration-lineage.md)另做备份和隔离演练。手帐提示 `pending_migration` 时没有自动升级。
+
+```bash
+yunqiagent migrate
 yunqiagent companion desk
 ```
 
@@ -103,7 +109,7 @@ yunqiagent companion watch --seconds 60
 
 ### 从第一句话起就不用模型
 
-升级到 043 后，即使模型不可用，也可以在 `yunqiagent companion desk` 中从录入到结清一件小事。F2 用于看手帐，收起后再输入命令。每次只输入一行：
+显式迁移到当前版本后，即使模型不可用，也可以在 `yunqiagent companion desk` 中从录入到结清一件小事。F2 用于看手帐，收起后再输入命令。每次只输入一行：
 
 ```text
 /记下 关于潮汐手记，我还要核对蓝色票根。

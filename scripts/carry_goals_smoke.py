@@ -13,8 +13,8 @@ import secrets
 import subprocess
 import uuid
 
-from clean_target_smoke import busy, fingerprint
-from isolated_pg import dsn, isolated_pg
+from clean_target_smoke import busy
+from isolated_pg import dsn, fingerprint, isolated_pg
 from migration_lineage_smoke import REPEAT_HASH, check, database, prefix, restore_copy
 
 

@@ -13,7 +13,9 @@ import signal
 import subprocess
 import threading
 
-from companion_watch_smoke import blocked, command, event, fingerprint, hold_log, restart, stop, until
+from companion_watch_smoke import (
+    blocked, command, event, fingerprint, hold_log, recovered_target, restart, stop, until,
+)
 from continuity_replay import Capture
 from isolated_pg import isolated_pg
 from migration_lineage_smoke import database
@@ -106,8 +108,9 @@ def exercise(cluster, mode):
         control, switched, interrupted = running
         interrupted.kill()
         assert interrupted.wait(timeout=5) == -signal.SIGKILL
-        before = fingerprint(right)
+        rows = fingerprint(right, sequences=False)
         restart(cluster)
+        before = recovered_target(right, rows)
         cluster.sql(f"""ALTER DATABASE {left.db} RENAME TO archived_{mode};
                         ALTER DATABASE {right.db} RENAME TO {left.db}""")
         release.set()
