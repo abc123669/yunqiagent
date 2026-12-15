@@ -137,6 +137,28 @@ pub enum StoreError {
     Connect(String),
 }
 
+impl yq_distributed::ClassifyError for StoreError {
+    fn error_category(&self) -> yq_distributed::ErrorCategory {
+        use yq_distributed::{ErrorCategory, classify_error_text};
+        match self {
+            Self::Sqlx(err) => ErrorCategory::parse(yq_db::classify_sqlx_error_category(err))
+                .unwrap_or(ErrorCategory::Permanent),
+            Self::Connect(msg) => {
+                let classified = classify_error_text(msg);
+                if classified == ErrorCategory::Permanent {
+                    ErrorCategory::Transient
+                } else {
+                    classified
+                }
+            }
+            Self::IllegalTransition { .. }
+            | Self::TaskNotFound(_)
+            | Self::ExecutionNotFound(_)
+            | Self::ExecutorNotFound(_) => ErrorCategory::Permanent,
+        }
+    }
+}
+
 /// `hub_executors` 行。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExecutorRow {

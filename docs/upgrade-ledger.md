@@ -29,7 +29,7 @@
 | SEC-03 | P0 | 修复，需线上验收 | OneBot 反向 WS 忽略 token，断连后写循环会阻塞重连。握手鉴权、非回环配置检查、消息大小上限和双向结束处理已接入 |
 | DIST-01 | P0 | 修复，需多机验收 | Worker 原先在 Master 接受前启动。租约 v2 分离分配和执行授权。未授过权的 v2 预约才会被自动重领，旧协议遗留和已授权任务保留为 recovering |
 | DIST-02 | P1 | 修复，需多机验收 | 事件缺口后的终态原先能越序生效，数据库应用失败仍可能推进 ACK。现仅对连续序列应用，SQL 错误随事务回滚，持久结果是执行终态的传输入口 |
-| ERR-01 | P1 | 待办 | 现有 LLM、Core、Master 和 DB 各有错误类型，恢复策略分散在各自入口。统一错误类别、严重度、跨通道 Correlation ID 和用户回执仍待实现 |
+| ERR-01 | P1 | 已实现（B6 闭环） | 已于 2026-12-15 在 `yq-distributed::diagnostic`（并经 `yq-core::error` 重导出与任务局部作用域透传）定义 6 类统一错误分类（`Transient` / `Permanent` / `Auth` / `PolicyDenied` / `RateLimited` / `ContextOverflow`）、严重度（`ErrorSeverity`）、请求级 `CorrelationId` 生成/透传约定（`X-Correlation-Id` / `YQ_CORRELATION_ID`）与脱敏回执 `ErrorReceipt`；`yq-core`、`yq-db`、`yq-llm`、`yq-master`、`yq-hub` 与 `yq-cli`（REPL / Gateway HTTP+WS / QQ / Agent / Hub 委派与重试）已统一接入映射、同一 `correlation_id` 串联与 `yq-redact` 脱敏守门单测 |
 | CONC-01 | P1 | 修复 | 同会话并发重置 /stop、journal，覆盖工具状态和历史。第二条正在处理的会话消息收到忙反馈。总并发闸门保留，取消等待修复潜在丢唤醒 |
 | SEC-04 | P1 | 修复 | 官方 QQ 后台分享目标由最近会话改成显式收件人，仅该私聊自动读取心迹上下文。令牌片段和入站正文停止写控制台。Hub 适配器输出、执行事件、Worker 诊断与 LLM 诊断统一走共享 `yq-redact`（键值、引号多词值、方案词、URL 凭据，且保留多行原文排版）。检查点 JSONL 在 `CheckpointStore::save` 落盘前走同一份脱敏，不回写已有文件；`checkpoint` 命令打印 provider 和备注时再过一遍。工具证据 `[TOOL_TRACE]` 以及 `op_audit` 的 target、error_summary、backup_path 在写入前脱敏。控制台侧的进度行、工具调用解析失败片段、`YQ_DEBUG_RAW` 落盘、Agent/LLM 错误 Display、Hub 取消失败日志和 OneBot 连接 URL 同样走 `yq-redact`。同轮回灌给模型的工具结果原文和会话正文不在这条范围。没有线上或 soak 验收 |
 | MEM-01 | P1 | 修复，需真库验收 | 工具从有限范围寻找唯一条目、先查后写导致并发重复和覆盖修改。按作用域和 kind 串行精确去重，唯一匹配在数据库查找，更新和删除携带快照条件 |

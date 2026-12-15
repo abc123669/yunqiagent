@@ -19,7 +19,11 @@ pub mod prompt;
 pub mod text;
 pub mod tools;
 
-pub use error::{CoreError, ToolError};
+pub use error::{
+    CORRELATION_ID_ENV, CORRELATION_ID_HEADER, ClassifyError, CoreError, CorrelationId,
+    ErrorCategory, ErrorReceipt, ErrorSeverity, Recovery, ToolError, classify_error_text,
+    classify_io_error, current_correlation_id, current_or_new_correlation_id, with_correlation_id,
+};
 pub use message::{Message, Role, ToolCall, ToolResult};
 pub use ops::{BackupConfig, BackupQueue, DangerOp, OpType};
 pub use persona::{

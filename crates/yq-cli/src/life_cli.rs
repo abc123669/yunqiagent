@@ -765,6 +765,7 @@ fn build_serve_loop(
                     } else {
                         spec.source
                     },
+                    correlation_id: yq_core::current_correlation_id().map(|c| c.into_string()),
                 };
                 hub.manager
                     .spawn_task(request)

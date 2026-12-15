@@ -49,6 +49,49 @@ pub enum DbError {
     MissingDatabaseUrl,
 }
 
+/// 将 `sqlx::Error` 映射到统一错误分类标识（与 `ErrorCategory::as_str` 严格对齐）。
+pub fn classify_sqlx_error_category(err: &sqlx::Error) -> &'static str {
+    match err {
+        sqlx::Error::PoolTimedOut
+        | sqlx::Error::PoolClosed
+        | sqlx::Error::Io(_)
+        | sqlx::Error::WorkerCrashed => "transient",
+        sqlx::Error::Database(db_err) => match db_err.code().as_deref() {
+            Some("28000" | "28P01") => "auth",
+            Some("42501") => "policy_denied",
+            Some(code)
+                if code.starts_with("08")
+                    || code.starts_with("53")
+                    || matches!(code, "40001" | "40P01" | "57P01" | "57P02" | "57P03") =>
+            {
+                "transient"
+            }
+            _ => "permanent",
+        },
+        _ => "permanent",
+    }
+}
+
+impl DbError {
+    /// 返回与统一错误分类 `ErrorCategory::as_str` 对齐的类别名。
+    pub fn category_name(&self) -> &'static str {
+        match self {
+            Self::Pool(err) => classify_sqlx_error_category(err),
+            Self::Migrate(_) | Self::MissingDatabaseUrl => "permanent",
+        }
+    }
+
+    /// 是否属于瞬时故障（可退避重试）。
+    pub fn is_transient(&self) -> bool {
+        self.category_name() == "transient"
+    }
+
+    /// 脱敏后的错误文本（防连接串口令泄漏）。
+    pub fn redacted_message(&self) -> String {
+        yq_redact::redact_secrets(&self.to_string())
+    }
+}
+
 /// 连接池默认最大连接数 —— 与 SPEC 第五节 `max_connections = 20` 对齐。
 pub const DEFAULT_MAX_CONNECTIONS: u32 = 20;
 
@@ -479,5 +522,26 @@ mod tests {
     fn expected_specs_reject_invalid_month_without_panicking() {
         assert!(expected_partition_specs(2027, 0).is_empty());
         assert!(expected_partition_specs(2027, 13).is_empty());
+    }
+
+    #[test]
+    fn db_error_classification_and_redaction() {
+        assert_eq!(DbError::MissingDatabaseUrl.category_name(), "permanent");
+        assert!(!DbError::MissingDatabaseUrl.is_transient());
+
+        let timeout_err = DbError::Pool(sqlx::Error::PoolTimedOut);
+        assert_eq!(timeout_err.category_name(), "transient");
+        assert!(timeout_err.is_transient());
+
+        let row_not_found = DbError::Pool(sqlx::Error::RowNotFound);
+        assert_eq!(row_not_found.category_name(), "permanent");
+
+        let url_secret_err = DbError::Pool(sqlx::Error::Io(std::io::Error::other(
+            "failed to connect postgres://yunqi:SuperSecretPass123@127.0.0.1:5432/yunqiagent",
+        )));
+        assert_eq!(url_secret_err.category_name(), "transient");
+        let redacted = url_secret_err.redacted_message();
+        assert!(!redacted.contains("SuperSecretPass123"), "{redacted}");
+        assert!(redacted.contains("[REDACTED]"), "{redacted}");
     }
 }

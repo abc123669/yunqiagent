@@ -17,6 +17,12 @@ pub enum ConfineError {
     Escape(String),
 }
 
+impl crate::diagnostic::ClassifyError for ConfineError {
+    fn error_category(&self) -> crate::diagnostic::ErrorCategory {
+        crate::diagnostic::ErrorCategory::PolicyDenied
+    }
+}
+
 /// 已规范化的工作区根。`open` 拒绝文件系统根，因为那不再是边界。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceBoundary {

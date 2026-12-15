@@ -27,6 +27,7 @@ mod checkpoint;
 mod config;
 mod delivery;
 mod desktop;
+mod diagnostics;
 mod gate;
 mod gateway;
 mod life_cli;
@@ -425,6 +426,9 @@ enum HubAction {
         /// 幂等键（同键重复提交返回既有 task id）
         #[arg(long)]
         idempotency_key: Option<String>,
+        /// 请求级关联 ID（可跨 REPL / Gateway / Hub 串联；缺省自动生成 UUIDv4）
+        #[arg(long, env = "YQ_CORRELATION_ID")]
+        correlation_id: Option<String>,
         /// 本机验证：领取这一条尚未开始的 queued 任务并等待终态。
         /// 满载时轮询等空位，直到领到为止、任务被取消或进入其它终态。
         /// 默认关闭。不扫描其它任务，也不重放 running / orphaned / recovered_unknown。
@@ -1126,6 +1130,7 @@ fn hub_submit_request(
         timeout_seconds: None,
         idempotency_key,
         source: "cli".into(),
+        correlation_id: yq_core::current_correlation_id().map(|c| c.into_string()),
     }
 }
 
@@ -1223,6 +1228,7 @@ async fn cmd_hub_on(pool: &sqlx::PgPool, action: HubAction) -> Result<()> {
             workspace,
             model,
             idempotency_key,
+            correlation_id,
             wait,
             json,
         } => {
@@ -1237,7 +1243,9 @@ async fn cmd_hub_on(pool: &sqlx::PgPool, action: HubAction) -> Result<()> {
             if goal.trim().is_empty() {
                 anyhow::bail!("任务目标不能为空");
             }
-            let request = hub_submit_request(goal, executor, workspace, model, idempotency_key);
+            let cid = yq_core::CorrelationId::from_incoming(correlation_id.as_deref());
+            let mut request = hub_submit_request(goal, executor, workspace, model, idempotency_key);
+            request.correlation_id = Some(cid.into_string());
             // `[hub].interactive_workspace` 非空时，workspace 也收进这条边界。
             let boundary = interactive_boundary(&AppConfig::load())?;
             cmd_hub_submit(
@@ -1424,7 +1432,7 @@ fn warn_missing_executor_env(executor: &str) {
 /// 的常驻消费者领取；`--wait` 是本机验证的显式开关，只驱动这一条任务。
 async fn cmd_hub_submit(
     pool: &sqlx::PgPool,
-    request: yq_hub::SubmitRequest,
+    mut request: yq_hub::SubmitRequest,
     wait: bool,
     json_output: bool,
 ) -> Result<()> {
@@ -1435,11 +1443,21 @@ async fn cmd_hub_submit(
     if wait {
         warn_missing_executor_env(&request.executor);
     }
+    let cid = yq_core::CorrelationId::from_incoming(request.correlation_id.as_deref());
+    request.correlation_id = Some(cid.as_str().to_string());
     let hub = yq_hub::Hub::new(pool.clone());
     let start = std::time::Instant::now();
     let task_id = submit_hub_request(&hub.manager, request, wait)
         .await
         .context("任务提交失败")?;
+    let effective_cid = hub
+        .store
+        .get_task(task_id)
+        .await
+        .ok()
+        .flatten()
+        .map(|t| yq_hub::task_correlation_id(&t))
+        .unwrap_or_else(|| cid.into_string());
     let elapsed_ms = start.elapsed().as_millis();
     if !wait {
         let status = hub
@@ -1449,6 +1467,7 @@ async fn cmd_hub_submit(
             .context("任务状态查询失败")?;
         if !json_output {
             println!("Task ID: {task_id}");
+            println!("Correlation ID: {effective_cid}");
             println!("提交耗时: {elapsed_ms} ms（只入队，未启动执行）");
             match status {
                 Some(status) => println!("状态: {}", status.as_str()),
@@ -1467,6 +1486,7 @@ async fn cmd_hub_submit(
                 "{}",
                 serde_json::json!({
                     "task_id": task_id,
+                    "correlation_id": effective_cid,
                     "elapsed_ms": elapsed_ms,
                     "terminal": status.is_some_and(yq_hub::TaskStatus::is_terminal),
                     "status": status.map(yq_hub::TaskStatus::as_str),
@@ -1478,6 +1498,7 @@ async fn cmd_hub_submit(
     }
     if !json_output {
         println!("Task ID: {task_id}");
+        println!("Correlation ID: {effective_cid}");
         println!("提交耗时: {elapsed_ms} ms（已入队；--wait 只领取这一条尚未开始的任务）");
     }
     // --wait：轮询到终态（仅用于本机验证；serve 内提交不需要）。
@@ -1498,6 +1519,7 @@ async fn cmd_hub_submit(
                         "{}",
                         serde_json::json!({
                             "task_id": task_id,
+                            "correlation_id": effective_cid,
                             "elapsed_ms": elapsed_ms,
                             "terminal": true,
                             "status": status.as_str(),
@@ -1506,7 +1528,10 @@ async fn cmd_hub_submit(
                         })
                     );
                 } else {
-                    println!("任务 {task_id} 终态: {}", status.as_str());
+                    println!(
+                        "任务 {task_id} 终态: {} (cid={effective_cid})",
+                        status.as_str()
+                    );
                 }
                 return Ok(());
             }
@@ -1807,6 +1832,9 @@ fn delegate_submit_request(
         timeout_seconds: None,
         idempotency_key: None,
         source: "companion_delegate".into(),
+        correlation_id: req
+            .correlation_id
+            .or_else(|| yq_core::current_correlation_id().map(|c| c.into_string())),
     }
 }
 
@@ -3426,44 +3454,62 @@ async fn cmd_repl(
         };
 
         // 3) 调用 Agent（流式回调直接打印；动态区尾部带完整伙伴上下文，绝不污染固定区）
+        let turn_cid = yq_core::CorrelationId::generate();
+        let turn_span = tracing::info_span!(
+            "repl_turn",
+            correlation_id = %turn_cid,
+            session_id = %session_id
+        );
         print!("🤖 ");
         io::stdout().flush().ok();
 
-        let reply = match agent
-            .respond_with_context(
-                &history,
-                &injected,
-                Some(prep.dynamic_context.as_str()),
-                input,
-                |delta| {
-                    print!("{}", delta);
-                    io::stdout().flush().ok();
-                },
-                |progress| {
-                    // REPL：把每轮进度直接打印（同一终端，不会刷屏）
-                    if let Some(text) = progress.render(true) {
-                        println!("\n   {}", text.replace('\n', "\n   "));
-                    }
-                },
-                crate::stop::StopSignal::new(),
+        let turn_result = {
+            use tracing::Instrument as _;
+            yq_core::with_correlation_id(
+                turn_cid.clone(),
+                agent.respond_with_context(
+                    &history,
+                    &injected,
+                    Some(prep.dynamic_context.as_str()),
+                    input,
+                    |delta| {
+                        print!("{}", delta);
+                        io::stdout().flush().ok();
+                    },
+                    |progress| {
+                        // REPL：把每轮进度直接打印（同一终端，不会刷屏）
+                        if let Some(text) = progress.render(true) {
+                            println!("\n   {}", text.replace('\n', "\n   "));
+                        }
+                    },
+                    crate::stop::StopSignal::new(),
+                ),
             )
+            .instrument(turn_span)
             .await
-        {
+        };
+        let reply = match turn_result {
             Ok(r) => {
                 consecutive_errors = 0;
                 r
             }
             Err(e) => {
                 consecutive_errors = consecutive_errors.saturating_add(1);
-                let raw_err = yq_redact::redact_secrets(&e.to_string());
-                tracing::error!("REPL 调用模型失败: {}", raw_err);
-                let in_char = partner_runtime::render_partner_fault(
-                    &raw_err,
+                let (receipt, rendered) = diagnostics::format_repl_error_receipt(
+                    &e,
+                    &turn_cid,
                     &persona,
                     prep.actor_state.mood_valence,
-                    true,
                 );
-                println!("\n{in_char}");
+                tracing::error!(
+                    correlation_id = %receipt.correlation_id,
+                    session_id = %session_id,
+                    error_category = %receipt.category,
+                    error_severity = %receipt.severity,
+                    "REPL 调用模型失败: {}",
+                    receipt.message
+                );
+                println!("\n{rendered}");
                 continue;
             }
         };
@@ -3475,9 +3521,10 @@ async fn cmd_repl(
 
         if debug_cache_prefix {
             println!(
-                "   [cache] prefix={} 工具调用={} 次",
+                "   [cache] prefix={} 工具调用={} 次 cid={}",
                 &reply.prefix_sha256[..8.min(reply.prefix_sha256.len())],
-                reply.tool_invocations
+                reply.tool_invocations,
+                reply.correlation_id
             );
         }
 
@@ -4064,43 +4111,62 @@ async fn cmd_serve(
                     vec![prep.memory_block.clone()]
                 };
 
-                // 5c) 调 Agent（带动态区伙伴上下文，绝不污染固定区）
-                let reply = match agent
-                    .respond_with_context(
-                        &history,
-                        &injected,
-                        Some(prep.dynamic_context.as_str()),
-                        &merged_text,
-                        |_| {},
-                        |progress| {
-                            if let Some(text) = progress.render(false) {
-                                tracing::info!(
-                                    "进度: {}",
-                                    yq_redact::redact_secrets(&text.replace('\n', " | "))
-                                );
-                            }
-                        },
-                        signal,
+                // 5c) 调 Agent（带动态区伙伴上下文，绝不污染固定区，串联请求级 correlation_id）
+                let turn_cid = yq_core::CorrelationId::generate();
+                let turn_span = tracing::info_span!(
+                    "qq_onebot_turn",
+                    correlation_id = %turn_cid,
+                    session_id = %session_id
+                );
+                let turn_result = {
+                    use tracing::Instrument as _;
+                    yq_core::with_correlation_id(
+                        turn_cid.clone(),
+                        agent.respond_with_context(
+                            &history,
+                            &injected,
+                            Some(prep.dynamic_context.as_str()),
+                            &merged_text,
+                            |_| {},
+                            |progress| {
+                                if let Some(text) = progress.render(false) {
+                                    tracing::info!(
+                                        correlation_id = %turn_cid,
+                                        "进度: {}",
+                                        yq_redact::redact_secrets(&text.replace('\n', " | "))
+                                    );
+                                }
+                            },
+                            signal,
+                        ),
                     )
+                    .instrument(turn_span)
                     .await
-                {
+                };
+                let reply = match turn_result {
                     Ok(r) => r,
                     Err(e) => {
-                        let raw_err = yq_redact::redact_secrets(&e.to_string());
-                        tracing::error!("Agent 调用失败: {}", raw_err);
-                        let in_char = partner_runtime::render_partner_fault(
-                            &raw_err,
+                        let (receipt, rendered) = diagnostics::format_qq_error_receipt(
+                            &e,
+                            &turn_cid,
                             &persona,
                             prep.actor_state.mood_valence,
-                            false,
+                        );
+                        tracing::error!(
+                            correlation_id = %receipt.correlation_id,
+                            session_id = %session_id,
+                            error_category = %receipt.category,
+                            error_severity = %receipt.severity,
+                            "Agent 调用失败: {}",
+                            receipt.message
                         );
                         let action = match msg_owned.kind {
                             yq_qq::MessageKind::Group => yq_onebot::Action::send_group_msg(
                                 msg_owned.group_id.unwrap_or(0),
-                                in_char,
+                                rendered,
                             ),
                             yq_qq::MessageKind::Private => {
-                                yq_onebot::Action::send_private_msg(msg_owned.user_id, in_char)
+                                yq_onebot::Action::send_private_msg(msg_owned.user_id, rendered)
                             }
                         };
                         let _ = actions.send(action).await;
@@ -4828,23 +4894,38 @@ async fn handle_official_message(
 
     let verbose = verbose_flag.load(std::sync::atomic::Ordering::Relaxed);
 
-    let result = agent
-        .respond_with_context(
-            &history,
-            &injected,
-            Some(prep.dynamic_context.as_str()),
-            &text,
-            |_| {},
-            |progress| {
-                if let Some(t) = progress.render(verbose) {
-                    if progress_tx.try_send(t).is_err() {
-                        tracing::debug!("进度队列已满，丢弃一条进度");
+    let turn_cid = yq_core::CorrelationId::generate();
+    let turn_span = tracing::info_span!(
+        "qq_official_turn",
+        correlation_id = %turn_cid,
+        session_id = %session_id
+    );
+    let result = {
+        use tracing::Instrument as _;
+        yq_core::with_correlation_id(
+            turn_cid.clone(),
+            agent.respond_with_context(
+                &history,
+                &injected,
+                Some(prep.dynamic_context.as_str()),
+                &text,
+                |_| {},
+                |progress| {
+                    if let Some(t) = progress.render(verbose) {
+                        if progress_tx.try_send(t).is_err() {
+                            tracing::debug!(
+                                correlation_id = %turn_cid,
+                                "进度队列已满，丢弃一条进度"
+                            );
+                        }
                     }
-                }
-            },
-            stop_signal,
+                },
+                stop_signal,
+            ),
         )
-        .await;
+        .instrument(turn_span)
+        .await
+    };
 
     drop(progress_tx);
     let _ = sender.await;
@@ -4852,15 +4933,21 @@ async fn handle_official_message(
     let reply = match result {
         Ok(r) => r,
         Err(e) => {
-            let raw_err = yq_redact::redact_secrets(&e.to_string());
-            tracing::error!("Agent 调用失败: {}", raw_err);
-            let in_char = partner_runtime::render_partner_fault(
-                &raw_err,
+            let (receipt, rendered) = diagnostics::format_qq_error_receipt(
+                &e,
+                &turn_cid,
                 &persona,
                 prep.actor_state.mood_valence,
-                false,
             );
-            let notice = yq_qq::markdown_to_plain(&in_char);
+            tracing::error!(
+                correlation_id = %receipt.correlation_id,
+                session_id = %session_id,
+                error_category = %receipt.category,
+                error_severity = %receipt.severity,
+                "Agent 调用失败: {}",
+                receipt.message
+            );
+            let notice = yq_qq::markdown_to_plain(&rendered);
             let body = yq_qqofficial::api::SendMessageBody::reply(
                 &notice,
                 &msg.message_id,
@@ -6394,6 +6481,7 @@ mod hub_cli_tests {
             yq_core::tools::delegate::DelegateRequest {
                 goal: "把 README 翻译成中文".into(),
                 context: Some("仓库在 /srv/yunqi".into()),
+                correlation_id: None,
             },
             "/workspace",
         );
@@ -6406,6 +6494,86 @@ mod hub_cli_tests {
         assert!(req.timeout_seconds.is_none());
     }
 
+    #[tokio::test]
+    async fn repl_or_gateway_turn_correlation_id_propagates_through_delegate_to_hub_events() {
+        use yq_core::Tool as _;
+        use yq_core::tools::delegate::{BoxFuture, DelegateTool};
+        use yq_hub::HubStore as _;
+
+        let store = Arc::new(yq_hub::store::InMemoryStore::new());
+        let manager = Arc::new(yq_hub::Manager::new(store.clone()));
+        let manager_for_tool = Arc::clone(&manager);
+
+        let delegator: yq_core::tools::delegate::DelegateFn = Arc::new(move |req| {
+            let mgr = Arc::clone(&manager_for_tool);
+            Box::pin(async move {
+                let mut submit = delegate_submit_request(req, "/tmp");
+                // 用不存在的执行器触发完整的入队 -> 监督 -> start_failed 落库闭环，验证同 correlation_id 与分类
+                submit.executor = "unknown-exec".into();
+                mgr.spawn_task(submit)
+                    .await
+                    .map(|id| id.to_string())
+                    .map_err(|e| e.to_string())
+            }) as BoxFuture<'static, Result<String, String>>
+        });
+
+        let tool = DelegateTool::with_delegator(delegator);
+        let turn_cid = yq_core::CorrelationId::parse("cid-repl-to-hub-chain-01").unwrap();
+
+        let out = yq_core::with_correlation_id(
+            turn_cid.clone(),
+            tool.execute(serde_json::json!({
+                "goal": "排查构建失败原因",
+                "context": "来自 REPL/Gateway 回合"
+            })),
+        )
+        .await
+        .expect("delegate 工具应提交成功并返回 task_id");
+
+        let first_line = out.lines().next().unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(first_line).unwrap();
+        let task_id = Uuid::parse_str(parsed["task_id"].as_str().unwrap()).unwrap();
+
+        for _ in 0..80 {
+            if store
+                .task_status(task_id)
+                .await
+                .unwrap()
+                .is_some_and(yq_hub::TaskStatus::is_terminal)
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        let task = store.get_task(task_id).await.unwrap().unwrap();
+        assert_eq!(
+            yq_hub::task_correlation_id(&task),
+            "cid-repl-to-hub-chain-01",
+            "REPL/Gateway 回合的 correlation_id 必须经 DelegateTool 透传至 Hub 任务"
+        );
+        let events = store.events_after(task_id, 0, 50).await.unwrap();
+        assert!(!events.is_empty());
+        for ev in &events {
+            assert_eq!(
+                ev.data.get("correlation_id").and_then(|v| v.as_str()),
+                Some("cid-repl-to-hub-chain-01"),
+                "Hub 事件 {} ({}) 必须与上游回合共享同一 correlation_id: {}",
+                ev.seq,
+                ev.kind,
+                ev.data
+            );
+        }
+        let start_failed = events.iter().find(|e| e.kind == "start_failed").unwrap();
+        assert_eq!(
+            start_failed
+                .data
+                .get("error_category")
+                .and_then(|v| v.as_str()),
+            Some("permanent")
+        );
+    }
+
     #[test]
     fn delegate_submit_request_without_context_keeps_goal_verbatim() {
         // 空/None context 不得往 goal 里注入"背景："尾巴（污染执行器输入）。
@@ -6414,6 +6582,7 @@ mod hub_cli_tests {
                 yq_core::tools::delegate::DelegateRequest {
                     goal: "跑测试".into(),
                     context: ctx.clone(),
+                    correlation_id: None,
                 },
                 ".",
             );

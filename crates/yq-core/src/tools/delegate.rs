@@ -31,6 +31,8 @@ pub struct DelegateRequest {
     pub goal: String,
     /// 可选背景信息
     pub context: Option<String>,
+    /// 透传自当前 REPL / Gateway / QQ / Agent 请求作用域的关联 ID。
+    pub correlation_id: Option<String>,
 }
 
 /// 委派回调：`Ok(task_id)` = Hub 已受理（提交即返回语义，不等待执行完成）。
@@ -200,6 +202,7 @@ impl Tool for DelegateTool {
         let request = DelegateRequest {
             goal: goal.to_string(),
             context,
+            correlation_id: crate::error::current_correlation_id().map(|c| c.into_string()),
         };
         match delegator(request).await {
             Ok(task_id) => Ok(format!(

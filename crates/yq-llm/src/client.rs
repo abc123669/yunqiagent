@@ -41,7 +41,10 @@ use futures_util::StreamExt;
 use serde_json::Value;
 use tokio::{sync::mpsc, time::timeout};
 
-use yq_core::truncate_with_marker;
+use yq_core::{
+    CORRELATION_ID_HEADER, ClassifyError, ErrorCategory, current_correlation_id,
+    truncate_with_marker,
+};
 
 use crate::config::LlmConfig;
 pub use crate::types::ProviderFailureClass;
@@ -160,9 +163,41 @@ impl FailureSignal {
     }
 }
 
+impl ClassifyError for FailureSignal {
+    fn error_category(&self) -> ErrorCategory {
+        match self {
+            Self::Connect | Self::Timeout | Self::Request => ErrorCategory::Transient,
+            Self::Status(401) => ErrorCategory::Auth,
+            Self::Status(403) => ErrorCategory::PolicyDenied,
+            Self::Status(429) => ErrorCategory::RateLimited,
+            Self::Status(408 | 500 | 502 | 503 | 504 | 529) => ErrorCategory::Transient,
+            Self::Provider(class) => class.error_category(),
+            Self::Status(_) | Self::Body | Self::Decode | Self::Other => ErrorCategory::Permanent,
+        }
+    }
+}
+
 /// Semantic upstream failure categories used by retry and provider fallback.
 /// The response body is considered alongside HTTP status because some gateways
 /// encode quota exhaustion as 403/429 or return an error object with HTTP 200.
+impl ClassifyError for ProviderFailureClass {
+    fn error_category(&self) -> ErrorCategory {
+        match self {
+            Self::Authentication => ErrorCategory::Auth,
+            Self::Permission | Self::SafetyRefusal => ErrorCategory::PolicyDenied,
+            Self::RateLimited | Self::QuotaExhausted => ErrorCategory::RateLimited,
+            Self::ContextLength => ErrorCategory::ContextOverflow,
+            Self::Overloaded | Self::ServerFault | Self::NetworkFailure => ErrorCategory::Transient,
+            Self::Billing
+            | Self::NonTransientServerFault
+            | Self::ModelUnavailable
+            | Self::InvalidRequest
+            | Self::MalformedResponse
+            | Self::Unknown => ErrorCategory::Permanent,
+        }
+    }
+}
+
 impl ProviderFailureClass {
     fn is_retryable(self) -> bool {
         matches!(
@@ -933,6 +968,22 @@ pub enum LlmError {
     StreamClosed,
 }
 
+impl ClassifyError for LlmError {
+    fn error_category(&self) -> ErrorCategory {
+        match self {
+            Self::Http(err) => FailureSignal::of_reqwest(err).error_category(),
+            Self::Timeout | Self::StreamInterrupted(_) | Self::StreamClosed => {
+                ErrorCategory::Transient
+            }
+            Self::Status { status, body } => {
+                classify_provider_failure(*status, body).error_category()
+            }
+            Self::BudgetExceeded { .. } => ErrorCategory::RateLimited,
+            Self::Config(_) | Self::Parse(_) => ErrorCategory::Permanent,
+        }
+    }
+}
+
 impl LlmError {
     fn provider_failure_class(&self) -> ProviderFailureClass {
         match self {
@@ -1216,17 +1267,19 @@ impl LlmClient {
             budget.reserve_attempt()?;
 
             // RequestBuilder 不可复用（send 会消费掉），每次尝试重新构造。
-            let resp = timeout(
-                cfg.timeout(),
-                self.http
-                    .post(&endpoint)
-                    .bearer_auth(&cfg.api_key)
-                    .json(request)
-                    .send(),
-            )
-            .await
-            .map_err(|_| LlmError::Timeout)
-            .and_then(|response| response.map_err(LlmError::Http));
+            let correlation_id = current_correlation_id();
+            let mut req_builder = self
+                .http
+                .post(&endpoint)
+                .bearer_auth(&cfg.api_key)
+                .json(request);
+            if let Some(ref cid) = correlation_id {
+                req_builder = req_builder.header(CORRELATION_ID_HEADER, cid.as_str());
+            }
+            let resp = timeout(cfg.timeout(), req_builder.send())
+                .await
+                .map_err(|_| LlmError::Timeout)
+                .and_then(|response| response.map_err(LlmError::Http));
 
             match resp {
                 Ok(r) => {
@@ -1274,7 +1327,10 @@ impl LlmClient {
                     let signal = FailureSignal::of(&err);
                     if signal.is_retryable() && should_retry_attempt(attempt) {
                         let delay = effective_delay(attempt, retry_after, jitter_seed());
+                        let cid_str = correlation_id.as_ref().map(|c| c.as_str()).unwrap_or("-");
                         tracing::warn!(
+                            correlation_id = cid_str,
+                            error_category = %err.error_category(),
                             "模型 {} 返回 {}，{}（第 {}/{} 次尝试，{}ms 后重试）",
                             cfg.model,
                             status,
@@ -3967,5 +4023,112 @@ mod resilience_tests {
         );
         let e = LlmError::Http(err);
         assert!(e.is_fallback_worthy(), "传输错误同样值得降级");
+    }
+
+    #[test]
+    fn llm_error_maps_all_six_unified_categories() {
+        assert_eq!(LlmError::Timeout.error_category(), ErrorCategory::Transient);
+        assert_eq!(
+            LlmError::Config("bad url".into()).error_category(),
+            ErrorCategory::Permanent
+        );
+        assert_eq!(
+            LlmError::Status {
+                status: 401,
+                body: r#"{"error":{"message":"invalid_api_key"}}"#.into(),
+            }
+            .error_category(),
+            ErrorCategory::Auth
+        );
+        assert_eq!(
+            LlmError::Status {
+                status: 403,
+                body: r#"{"error":{"message":"content_policy violation"}}"#.into(),
+            }
+            .error_category(),
+            ErrorCategory::PolicyDenied
+        );
+        assert_eq!(
+            LlmError::Status {
+                status: 429,
+                body: r#"{"error":{"message":"rate limit exceeded"}}"#.into(),
+            }
+            .error_category(),
+            ErrorCategory::RateLimited
+        );
+        assert_eq!(
+            LlmError::Status {
+                status: 400,
+                body: r#"{"error":{"message":"maximum context length exceeded"}}"#.into(),
+            }
+            .error_category(),
+            ErrorCategory::ContextOverflow
+        );
+        assert_eq!(
+            LlmError::BudgetExceeded { limit: 10 }.error_category(),
+            ErrorCategory::RateLimited
+        );
+    }
+
+    #[tokio::test]
+    async fn llm_client_propagates_correlation_id_header_over_http_and_redacts_error_body() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen_header = Arc::new(tokio::sync::Mutex::new(String::new()));
+        let seen_clone = Arc::clone(&seen_header);
+
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let n = socket.read(&mut buf).await.unwrap();
+            let req_text = String::from_utf8_lossy(&buf[..n]).into_owned();
+            *seen_clone.lock().await = req_text;
+            let body = r#"{"error":{"message":"invalid_api_key api_key=sk-llm-secret123456789012345678901234"}}"#;
+            let resp = format!(
+                "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            socket.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let cfg = LlmConfig {
+            base_url: format!("http://{addr}/v1"),
+            api_key: "sk-client-secret123456789012345678901234".into(),
+            model: "test-model".into(),
+            timeout_secs: 5,
+            ..LlmConfig::default()
+        };
+        let client = LlmClient::new(cfg).unwrap();
+        let req = ChatRequest {
+            model: "test-model".into(),
+            messages: vec![crate::types::ChatMessage::user("hi")],
+            temperature: Some(0.0),
+            max_tokens: Some(16),
+            stream: Some(false),
+            stream_options: None,
+            tools: Vec::new(),
+            tool_choice: None,
+        };
+        let cid = yq_core::CorrelationId::parse("cid-llm-wire-007").unwrap();
+        let err = yq_core::with_correlation_id(cid.clone(), client.complete(req))
+            .await
+            .expect_err("401 必须返回错误");
+        server.await.unwrap();
+
+        let captured = seen_header.lock().await.to_ascii_lowercase();
+        assert!(
+            captured.contains("x-correlation-id: cid-llm-wire-007"),
+            "LlmClient 必须透传 X-Correlation-Id 请求头，实际请求:\n{captured}"
+        );
+        assert_eq!(err.error_category(), ErrorCategory::Auth);
+        let msg = err.to_string();
+        assert!(
+            !msg.contains("sk-llm-secret123456789012345678901234"),
+            "LLM 错误响应体必须经过脱敏，实际: {msg}"
+        );
     }
 }

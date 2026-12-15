@@ -122,6 +122,24 @@ pub enum ExecutorError {
     Timeout,
 }
 
+impl crate::diagnostic::ClassifyError for ExecutorError {
+    fn error_category(&self) -> crate::diagnostic::ErrorCategory {
+        use crate::diagnostic::{ErrorCategory, classify_error_text};
+        match self {
+            Self::AuthenticationRequired { .. } => ErrorCategory::Auth,
+            Self::ApprovalUnavailable { .. } => ErrorCategory::PolicyDenied,
+            Self::Timeout => ErrorCategory::Transient,
+            Self::StartFailed { message } | Self::ProcessFailed { message } => {
+                classify_error_text(message)
+            }
+            Self::NotInstalled { .. }
+            | Self::Unsupported { .. }
+            | Self::RecoveryUnsupported { .. }
+            | Self::UnknownExecution { .. } => ErrorCategory::Permanent,
+        }
+    }
+}
+
 #[async_trait]
 pub trait AgentExecutor: Send + Sync {
     /// Probe the installed executable and report only capabilities confirmed

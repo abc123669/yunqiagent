@@ -59,6 +59,46 @@ pub enum MasterError {
     ReplayNotProven,
 }
 
+impl yq_distributed::ClassifyError for MasterError {
+    fn error_category(&self) -> yq_distributed::ErrorCategory {
+        use yq_distributed::ErrorCategory;
+        match self {
+            Self::UnauthenticatedWorker | Self::WorkerIdentityMismatch => ErrorCategory::Auth,
+            Self::ReconciliationRequired
+            | Self::ReplayNotProven
+            | Self::InventoryMismatch
+            | Self::ProviderIncompatible => ErrorCategory::PolicyDenied,
+            Self::StaleLease => ErrorCategory::Transient,
+            Self::Database(err) => match err {
+                sqlx::Error::PoolTimedOut
+                | sqlx::Error::PoolClosed
+                | sqlx::Error::Io(_)
+                | sqlx::Error::WorkerCrashed => ErrorCategory::Transient,
+                sqlx::Error::Database(db_err) => match db_err.code().as_deref() {
+                    Some("28000" | "28P01") => ErrorCategory::Auth,
+                    Some("42501") => ErrorCategory::PolicyDenied,
+                    Some(code)
+                        if code.starts_with("08")
+                            || code.starts_with("53")
+                            || matches!(code, "40001" | "40P01" | "57P01" | "57P02" | "57P03") =>
+                    {
+                        ErrorCategory::Transient
+                    }
+                    _ => ErrorCategory::Permanent,
+                },
+                _ => ErrorCategory::Permanent,
+            },
+            Self::ProtocolVersion { .. }
+            | Self::IdempotencyConflict
+            | Self::InvalidTask(_)
+            | Self::InvalidEvent(_)
+            | Self::InvalidLeaseDuration
+            | Self::DependencyCycle(_)
+            | Self::NotRecovering => ErrorCategory::Permanent,
+        }
+    }
+}
+
 /// Result of reconciling one `recovering` task back into the normal state
 /// machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3037,5 +3077,42 @@ mod tests {
         assert!(TaskStatus::Recovering.can_transition_to(&TaskStatus::Queued));
         assert!(TaskStatus::Recovering.can_transition_to(&TaskStatus::Failed));
         assert!(!TaskStatus::Failed.can_transition_to(&TaskStatus::Queued));
+    }
+
+    #[test]
+    fn master_error_maps_to_unified_categories() {
+        use yq_distributed::{ClassifyError, ErrorCategory};
+        assert_eq!(
+            MasterError::UnauthenticatedWorker.error_category(),
+            ErrorCategory::Auth
+        );
+        assert_eq!(
+            MasterError::WorkerIdentityMismatch.error_category(),
+            ErrorCategory::Auth
+        );
+        assert_eq!(
+            MasterError::ReplayNotProven.error_category(),
+            ErrorCategory::PolicyDenied
+        );
+        assert_eq!(
+            MasterError::ReconciliationRequired.error_category(),
+            ErrorCategory::PolicyDenied
+        );
+        assert_eq!(
+            MasterError::StaleLease.error_category(),
+            ErrorCategory::Transient
+        );
+        assert_eq!(
+            MasterError::Database(sqlx::Error::PoolTimedOut).error_category(),
+            ErrorCategory::Transient
+        );
+        assert_eq!(
+            MasterError::ProtocolVersion {
+                actual: 2,
+                required: 3
+            }
+            .error_category(),
+            ErrorCategory::Permanent
+        );
     }
 }

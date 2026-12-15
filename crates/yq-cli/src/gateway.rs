@@ -38,10 +38,12 @@ use tokio_tungstenite::tungstenite::{
 };
 use uuid::Uuid;
 use yq_core::message::ImageAttachment;
+use yq_core::{CORRELATION_ID_HEADER, CorrelationId, ErrorCategory};
 use yq_memory::Memories;
 
 use crate::agent::Agent;
 use crate::config::AppConfig;
+use crate::diagnostics;
 
 /// HTTP 请求头+体读取总超时默认值（防慢速连接占满任务）。
 pub const DEFAULT_HTTP_READ_TIMEOUT: Duration = Duration::from_secs(15);
@@ -141,6 +143,9 @@ pub struct GatewayChatRequest {
     pub text: String,
     #[serde(default)]
     pub images: Vec<String>,
+    /// 可选请求级关联 ID（WS 帧或 HTTP JSON 体透传；HTTP 头 `X-Correlation-Id` 优先）。
+    #[serde(default)]
+    pub correlation_id: Option<String>,
 }
 
 /// 广播给所有在线 WS 客户端的事件帧。
@@ -315,9 +320,13 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<GatewayState>) -> R
     let n = match tokio::time::timeout_at(read_deadline, stream.peek(&mut peek_buf)).await {
         Ok(res) => res?,
         Err(_) => {
-            let _ =
-                write_json_response(&mut stream, 408, &json!({"error": "request read timeout"}))
-                    .await;
+            let cid = CorrelationId::generate();
+            let body = diagnostics::gateway_error_json(
+                ErrorCategory::Transient,
+                &cid,
+                "request read timeout",
+            );
+            let _ = write_json_response(&mut stream, 408, &cid, &body).await;
             return Ok(());
         }
     };
@@ -344,13 +353,25 @@ async fn handle_websocket(
 ) -> Result<()> {
     let expected_token = state.auth_token.clone();
     let local_addr = stream.local_addr().ok();
+    let captured_cid: Arc<Mutex<Option<CorrelationId>>> = Arc::new(Mutex::new(None));
+    let captured_cid_cb = Arc::clone(&captured_cid);
     let callback = move |req: &WsRequest,
-                         response: WsResponse|
+                         mut response: WsResponse|
           -> std::result::Result<WsResponse, ErrorResponse> {
+        let incoming_cid = req
+            .headers()
+            .get("x-correlation-id")
+            .and_then(|v| v.to_str().ok())
+            .and_then(CorrelationId::parse);
+        let handshake_cid = incoming_cid.clone().unwrap_or_else(CorrelationId::generate);
+        if let Ok(mut guard) = captured_cid_cb.lock() {
+            *guard = incoming_cid;
+        }
         let path = req.uri().path();
         if path != "/ws" {
             let resp = Response::builder()
                 .status(StatusCode::NOT_FOUND)
+                .header(CORRELATION_ID_HEADER, handshake_cid.as_str())
                 .body(Some("only /ws supports WebSocket".to_string()))
                 .unwrap();
             return Err(resp);
@@ -372,9 +393,13 @@ async fn handle_websocket(
             };
             let resp = Response::builder()
                 .status(status)
+                .header(CORRELATION_ID_HEADER, handshake_cid.as_str())
                 .body(Some(msg.to_string()))
                 .unwrap();
             return Err(resp);
+        }
+        if let Ok(val) = handshake_cid.as_str().parse() {
+            response.headers_mut().insert(CORRELATION_ID_HEADER, val);
         }
         Ok(response)
     };
@@ -387,6 +412,10 @@ async fn handle_websocket(
     .map_err(|_| anyhow::anyhow!("websocket handshake read timeout"))??;
     let (mut ws_tx, mut ws_rx) = ws_stream.split();
     let mut events_rx = state.events_tx.subscribe();
+    let handshake_cid = captured_cid.lock().ok().and_then(|g| g.clone());
+    let hello_cid = handshake_cid
+        .clone()
+        .unwrap_or_else(CorrelationId::generate);
 
     let hello = GatewayPushEvent {
         event_type: "hello".into(),
@@ -394,6 +423,7 @@ async fn handle_websocket(
         payload: json!({
             "service": "yunqiagent-gateway",
             "version": env!("CARGO_PKG_VERSION"),
+            "correlation_id": hello_cid.as_str(),
         }),
     };
     let _ = ws_tx
@@ -417,31 +447,71 @@ async fn handle_websocket(
                 match incoming {
                     Some(Ok(WsMessage::Text(txt))) => {
                         let parsed: Value = serde_json::from_str(&txt).unwrap_or_else(|_| json!({}));
+                        let frame_cid = parsed
+                            .get("correlation_id")
+                            .and_then(Value::as_str)
+                            .and_then(CorrelationId::parse)
+                            .or_else(|| handshake_cid.clone())
+                            .unwrap_or_else(CorrelationId::generate);
                         match parsed.get("type").and_then(|v| v.as_str()).unwrap_or("") {
                             "ping" => {
-                                let pong = json!({"type":"pong","timestamp":Utc::now().to_rfc3339()});
+                                let pong = json!({
+                                    "type": "pong",
+                                    "timestamp": Utc::now().to_rfc3339(),
+                                    "correlation_id": frame_cid.as_str(),
+                                });
                                 let _ = ws_tx.send(WsMessage::Text(pong.to_string())).await;
                             }
                             "chat" => {
                                 match serde_json::from_value::<GatewayChatRequest>(parsed) {
                                     Ok(req) => {
-                                        let (_status, resp) = execute_gateway_chat(&state, req).await;
+                                        let chat_cid = req
+                                            .correlation_id
+                                            .as_deref()
+                                            .and_then(CorrelationId::parse)
+                                            .unwrap_or_else(|| frame_cid.clone());
+                                        let (_status, resp) =
+                                            execute_gateway_chat(&state, req, chat_cid.clone()).await;
                                         let frame = json!({
                                             "type": "chat_reply",
                                             "timestamp": Utc::now().to_rfc3339(),
+                                            "correlation_id": chat_cid.as_str(),
                                             "payload": resp,
                                         });
                                         let _ = ws_tx.send(WsMessage::Text(frame.to_string())).await;
                                     }
                                     Err(e) => {
-                                        let safe_err = yq_redact::redact_secrets(&e.to_string());
-                                        let err = json!({"type":"error","message":format!("请求格式错误: {safe_err}")});
+                                        let msg = format!("请求格式错误: {e}");
+                                        let mut err = diagnostics::gateway_error_json(
+                                            ErrorCategory::Permanent,
+                                            &frame_cid,
+                                            &msg,
+                                        );
+                                        if let Some(obj) = err.as_object_mut() {
+                                            let redacted = obj
+                                                .get("error")
+                                                .cloned()
+                                                .unwrap_or(Value::String(String::new()));
+                                            obj.insert("type".into(), Value::String("error".into()));
+                                            obj.insert("message".into(), redacted);
+                                        }
                                         let _ = ws_tx.send(WsMessage::Text(err.to_string())).await;
                                     }
                                 }
                             }
                             _ => {
-                                let err = json!({"type":"error","message":"unsupported ws frame type"});
+                                let mut err = diagnostics::gateway_error_json(
+                                    ErrorCategory::Permanent,
+                                    &frame_cid,
+                                    "unsupported ws frame type",
+                                );
+                                if let Some(obj) = err.as_object_mut() {
+                                    obj.insert("type".into(), Value::String("error".into()));
+                                    obj.insert(
+                                        "message".into(),
+                                        Value::String("unsupported ws frame type".into()),
+                                    );
+                                }
                                 let _ = ws_tx.send(WsMessage::Text(err.to_string())).await;
                             }
                         }
@@ -470,8 +540,13 @@ async fn handle_http(
         let n = match tokio::time::timeout_at(read_deadline, stream.read(&mut chunk)).await {
             Ok(res) => res?,
             Err(_) => {
-                write_json_response(&mut stream, 408, &json!({"error": "request read timeout"}))
-                    .await?;
+                let cid = CorrelationId::generate();
+                let body = diagnostics::gateway_error_json(
+                    ErrorCategory::Transient,
+                    &cid,
+                    "request read timeout",
+                );
+                write_json_response(&mut stream, 408, &cid, &body).await?;
                 return Ok(());
             }
         };
@@ -484,7 +559,13 @@ async fn handle_http(
             break;
         }
         if raw.len() > MAX_HTTP_HEADER_BYTES {
-            write_json_response(&mut stream, 431, &json!({"error":"headers too large"})).await?;
+            let cid = CorrelationId::generate();
+            let body = diagnostics::gateway_error_json(
+                ErrorCategory::Permanent,
+                &cid,
+                "headers too large",
+            );
+            write_json_response(&mut stream, 431, &cid, &body).await?;
             return Ok(());
         }
     }
@@ -500,33 +581,49 @@ async fn handle_http(
         None => (target, None),
     };
 
-    let mut content_len = 0usize;
+    let mut content_len_header: Option<String> = None;
     let mut auth_header: Option<String> = None;
+    let mut cid_header: Option<String> = None;
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
             let kl = k.trim().to_ascii_lowercase();
             if kl == "content-length" {
-                match v.trim().parse::<usize>() {
-                    Ok(len) if len > MAX_HTTP_BODY_BYTES => {
-                        return write_json_response(
-                            &mut stream,
-                            413,
-                            &json!({"error": "payload too large", "max_bytes": MAX_HTTP_BODY_BYTES}),
-                        )
-                        .await;
-                    }
-                    Ok(len) => content_len = len,
-                    Err(_) => {
-                        return write_json_response(
-                            &mut stream,
-                            400,
-                            &json!({"error": "invalid content-length"}),
-                        )
-                        .await;
-                    }
-                }
+                content_len_header = Some(v.trim().to_string());
             } else if kl == "authorization" {
                 auth_header = Some(v.trim().to_string());
+            } else if kl == "x-correlation-id" {
+                cid_header = Some(v.trim().to_string());
+            }
+        }
+    }
+
+    let header_cid_explicit = cid_header.as_deref().and_then(CorrelationId::parse);
+    let cid = header_cid_explicit
+        .clone()
+        .unwrap_or_else(CorrelationId::generate);
+
+    let mut content_len = 0usize;
+    if let Some(cl_val) = content_len_header {
+        match cl_val.parse::<usize>() {
+            Ok(len) if len > MAX_HTTP_BODY_BYTES => {
+                let mut body = diagnostics::gateway_error_json(
+                    ErrorCategory::Permanent,
+                    &cid,
+                    "payload too large",
+                );
+                if let Some(obj) = body.as_object_mut() {
+                    obj.insert("max_bytes".into(), json!(MAX_HTTP_BODY_BYTES));
+                }
+                return write_json_response(&mut stream, 413, &cid, &body).await;
+            }
+            Ok(len) => content_len = len,
+            Err(_) => {
+                let body = diagnostics::gateway_error_json(
+                    ErrorCategory::Permanent,
+                    &cid,
+                    "invalid content-length",
+                );
+                return write_json_response(&mut stream, 400, &cid, &body).await;
             }
         }
     }
@@ -535,8 +632,12 @@ async fn handle_http(
         let n = match tokio::time::timeout_at(read_deadline, stream.read(&mut chunk)).await {
             Ok(res) => res?,
             Err(_) => {
-                write_json_response(&mut stream, 408, &json!({"error": "request read timeout"}))
-                    .await?;
+                let body = diagnostics::gateway_error_json(
+                    ErrorCategory::Transient,
+                    &cid,
+                    "request read timeout",
+                );
+                write_json_response(&mut stream, 408, &cid, &body).await?;
                 return Ok(());
             }
         };
@@ -552,11 +653,13 @@ async fn handle_http(
         return write_json_response(
             &mut stream,
             200,
+            &cid,
             &json!({
                 "status": "ok",
                 "service": "yunqiagent-gateway",
                 "version": env!("CARGO_PKG_VERSION"),
                 "timestamp": Utc::now().to_rfc3339(),
+                "correlation_id": cid.as_str(),
             }),
         )
         .await;
@@ -568,12 +671,16 @@ async fn handle_http(
         auth_header.as_deref(),
         query,
     ) {
-        let msg = if code == 403 {
-            "gateway auth_token required on non-loopback address"
+        let (category, msg) = if code == 403 {
+            (
+                ErrorCategory::PolicyDenied,
+                "gateway auth_token required on non-loopback address",
+            )
         } else {
-            "unauthorized"
+            (ErrorCategory::Auth, "unauthorized")
         };
-        return write_json_response(&mut stream, code, &json!({"error": msg})).await;
+        let body = diagnostics::gateway_error_json(category, &cid, msg);
+        return write_json_response(&mut stream, code, &cid, &body).await;
     }
 
     match (method, path) {
@@ -609,6 +716,7 @@ async fn handle_http(
             write_json_response(
                 &mut stream,
                 200,
+                &cid,
                 &json!({
                     "persona": {
                         "name": persona.name,
@@ -619,13 +727,20 @@ async fn handle_http(
                     "pending_outbox": pending_outbox,
                     "recent_audit_count": audit_entries,
                     "ws_clients": state.events_tx.receiver_count(),
+                    "correlation_id": cid.as_str(),
                 }),
             )
             .await
         }
         ("GET", "/api/v1/sessions") => {
             let Some(pool) = &state.pool else {
-                return write_json_response(&mut stream, 200, &json!({"sessions":[]})).await;
+                return write_json_response(
+                    &mut stream,
+                    200,
+                    &cid,
+                    &json!({"sessions":[], "correlation_id": cid.as_str()}),
+                )
+                .await;
             };
             let rows: Vec<(Uuid, chrono::DateTime<Utc>)> = sqlx::query_as(
                 "SELECT DISTINCT ON (session_id) session_id, created_at
@@ -638,22 +753,34 @@ async fn handle_http(
                 .into_iter()
                 .map(|(id, ts)| json!({"session_id": id, "last_message_at": ts}))
                 .collect();
-            write_json_response(&mut stream, 200, &json!({"sessions": list})).await
+            write_json_response(
+                &mut stream,
+                200,
+                &cid,
+                &json!({"sessions": list, "correlation_id": cid.as_str()}),
+            )
+            .await
         }
         ("GET", p) if p.starts_with("/api/v1/sessions/") && p.ends_with("/messages") => {
             let id_str = p
                 .trim_start_matches("/api/v1/sessions/")
                 .trim_end_matches("/messages");
             let Ok(session_id) = Uuid::parse_str(id_str) else {
-                return write_json_response(
-                    &mut stream,
-                    400,
-                    &json!({"error":"invalid session_id"}),
-                )
-                .await;
+                let body = diagnostics::gateway_error_json(
+                    ErrorCategory::Permanent,
+                    &cid,
+                    "invalid session_id",
+                );
+                return write_json_response(&mut stream, 400, &cid, &body).await;
             };
             let Some(pool) = &state.pool else {
-                return write_json_response(&mut stream, 200, &json!({"messages":[]})).await;
+                return write_json_response(
+                    &mut stream,
+                    200,
+                    &cid,
+                    &json!({"messages":[], "correlation_id": cid.as_str()}),
+                )
+                .await;
             };
             let rows: Vec<(String, String, chrono::DateTime<Utc>)> = sqlx::query_as(
                 "SELECT role, COALESCE(content, ''), created_at
@@ -671,7 +798,8 @@ async fn handle_http(
             write_json_response(
                 &mut stream,
                 200,
-                &json!({"session_id": session_id, "messages": msgs}),
+                &cid,
+                &json!({"session_id": session_id, "messages": msgs, "correlation_id": cid.as_str()}),
             )
             .await
         }
@@ -679,46 +807,58 @@ async fn handle_http(
             let req: GatewayChatRequest = match serde_json::from_slice(body_bytes) {
                 Ok(r) => r,
                 Err(e) => {
-                    let safe_err = yq_redact::redact_secrets(&e.to_string());
-                    return write_json_response(
-                        &mut stream,
-                        400,
-                        &json!({"error": format!("invalid json: {safe_err}")}),
-                    )
-                    .await;
+                    let msg = format!("invalid json: {e}");
+                    let body =
+                        diagnostics::gateway_error_json(ErrorCategory::Permanent, &cid, &msg);
+                    return write_json_response(&mut stream, 400, &cid, &body).await;
                 }
             };
-            let (status, payload) = execute_gateway_chat(&state, req).await;
-            write_json_response(&mut stream, status, &payload).await
+            let effective_cid = header_cid_explicit
+                .or_else(|| req.correlation_id.as_deref().and_then(CorrelationId::parse))
+                .unwrap_or(cid);
+            let (status, payload) = execute_gateway_chat(&state, req, effective_cid.clone()).await;
+            write_json_response(&mut stream, status, &effective_cid, &payload).await
         }
         ("GET", "/api/v1/audit") => {
             let Some(pool) = &state.pool else {
-                return write_json_response(&mut stream, 200, &json!({"entries":[]})).await;
+                return write_json_response(
+                    &mut stream,
+                    200,
+                    &cid,
+                    &json!({"entries":[], "correlation_id": cid.as_str()}),
+                )
+                .await;
             };
             let entries = yq_memory::recent_audit(pool, None, 30)
                 .await
                 .unwrap_or_default();
-            write_json_response(&mut stream, 200, &json!({"entries": entries})).await
+            write_json_response(
+                &mut stream,
+                200,
+                &cid,
+                &json!({"entries": entries, "correlation_id": cid.as_str()}),
+            )
+            .await
         }
         ("POST", p) if p.starts_with("/api/v1/memory/") && p.ends_with("/restore") => {
             let id_str = p
                 .trim_start_matches("/api/v1/memory/")
                 .trim_end_matches("/restore");
             let Ok(mem_id) = id_str.parse::<i64>() else {
-                return write_json_response(
-                    &mut stream,
-                    400,
-                    &json!({"error":"invalid memory id"}),
-                )
-                .await;
+                let body = diagnostics::gateway_error_json(
+                    ErrorCategory::Permanent,
+                    &cid,
+                    "invalid memory id",
+                );
+                return write_json_response(&mut stream, 400, &cid, &body).await;
             };
             let Some(pool) = &state.pool else {
-                return write_json_response(
-                    &mut stream,
-                    503,
-                    &json!({"error":"database unavailable"}),
-                )
-                .await;
+                let body = diagnostics::gateway_error_json(
+                    ErrorCategory::Transient,
+                    &cid,
+                    "database unavailable",
+                );
+                return write_json_response(&mut stream, 503, &cid, &body).await;
             };
             let memories = Memories::new(pool.clone());
             match memories.restore(mem_id, "gateway_api").await {
@@ -726,37 +866,81 @@ async fn handle_http(
                     write_json_response(
                         &mut stream,
                         200,
-                        &json!({"memory_id": mem_id, "restored": restored}),
+                        &cid,
+                        &json!({
+                            "memory_id": mem_id,
+                            "restored": restored,
+                            "correlation_id": cid.as_str(),
+                        }),
                     )
                     .await
                 }
                 Err(e) => {
-                    let safe_err = yq_redact::redact_secrets(&e.to_string());
-                    write_json_response(&mut stream, 500, &json!({"error": safe_err})).await
+                    let any_err = anyhow::Error::from(e);
+                    let category = diagnostics::classify_anyhow_error(&any_err);
+                    let status = category.default_http_status();
+                    let body =
+                        diagnostics::gateway_error_json(category, &cid, &any_err.to_string());
+                    tracing::error!(
+                        correlation_id = %cid,
+                        error_category = %category,
+                        error_severity = %category.default_severity(),
+                        "gateway memory restore failed: {}",
+                        yq_redact::redact_secrets(&any_err.to_string())
+                    );
+                    write_json_response(&mut stream, status, &cid, &body).await
                 }
             }
         }
-        _ => write_json_response(&mut stream, 404, &json!({"error":"not found"})).await,
+        _ => {
+            let body = diagnostics::gateway_error_json(ErrorCategory::Permanent, &cid, "not found");
+            write_json_response(&mut stream, 404, &cid, &body).await
+        }
     }
 }
 
-async fn execute_gateway_chat(state: &GatewayState, req: GatewayChatRequest) -> (u16, Value) {
+async fn execute_gateway_chat(
+    state: &GatewayState,
+    req: GatewayChatRequest,
+    correlation_id: CorrelationId,
+) -> (u16, Value) {
+    use tracing::Instrument as _;
     let session_id = req
         .session_id
         .as_deref()
         .and_then(|s| Uuid::parse_str(s).ok())
         .unwrap_or_else(Uuid::new_v4);
+    let span = tracing::info_span!(
+        "gateway_chat",
+        correlation_id = %correlation_id,
+        session_id = %session_id
+    );
+    yq_core::with_correlation_id(
+        correlation_id.clone(),
+        execute_gateway_chat_inner(state, req, session_id, correlation_id),
+    )
+    .instrument(span)
+    .await
+}
 
+async fn execute_gateway_chat_inner(
+    state: &GatewayState,
+    req: GatewayChatRequest,
+    session_id: Uuid,
+    correlation_id: CorrelationId,
+) -> (u16, Value) {
     // 同一 session_id 并发闸门：拿不到锁立即快速返回 409 / busy，避免并发损坏 sessions 与检查点
     let Some(_session_guard) = state.session_locks.try_acquire(session_id) else {
-        return (
-            409,
-            json!({
-                "session_id": session_id,
-                "busy": true,
-                "error": "session busy: another chat turn is already in progress",
-            }),
+        let mut body = diagnostics::gateway_error_json(
+            ErrorCategory::Transient,
+            &correlation_id,
+            "session busy: another chat turn is already in progress",
         );
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("session_id".into(), json!(session_id));
+            obj.insert("busy".into(), json!(true));
+        }
+        return (409, body);
     };
 
     #[cfg(test)]
@@ -765,7 +949,15 @@ async fn execute_gateway_chat(state: &GatewayState, req: GatewayChatRequest) -> 
     }
 
     let (Some(pool), Some(agent)) = (&state.pool, &state.agent) else {
-        return (500, json!({"error": "gateway agent not initialized"}));
+        let mut body = diagnostics::gateway_error_json(
+            ErrorCategory::Permanent,
+            &correlation_id,
+            "gateway agent not initialized",
+        );
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("session_id".into(), json!(session_id));
+        }
+        return (500, body);
     };
     let scope = format!("gateway:{session_id}");
     let memories = Memories::new(pool.clone()).for_conversation(&scope);
@@ -824,13 +1016,21 @@ async fn execute_gateway_chat(state: &GatewayState, req: GatewayChatRequest) -> 
                 prep.actor_state.mood_valence,
                 true,
             );
-            return (
-                500,
-                json!({
-                    "session_id": session_id,
-                    "error": in_char,
-                }),
+            let receipt = diagnostics::build_anyhow_receipt(&e, &correlation_id, &in_char);
+            tracing::error!(
+                correlation_id = %receipt.correlation_id,
+                session_id = %session_id,
+                error_category = %receipt.category,
+                error_severity = %receipt.severity,
+                "gateway chat failed: {}",
+                receipt.message
             );
+            let status = diagnostics::gateway_http_status_for_chat_error(receipt.category);
+            let mut body = receipt.to_json();
+            if let Some(obj) = body.as_object_mut() {
+                obj.insert("session_id".into(), json!(session_id));
+            }
+            return (status, body);
         }
     };
 
@@ -869,6 +1069,7 @@ async fn execute_gateway_chat(state: &GatewayState, req: GatewayChatRequest) -> 
             "user_text": req.text,
             "reply_text": reply.text,
             "days_known": prep.relationship.days_known(Utc::now()),
+            "correlation_id": reply.correlation_id,
         }),
     };
     if let Ok(frame) = serde_json::to_string(&sync) {
@@ -882,11 +1083,17 @@ async fn execute_gateway_chat(state: &GatewayState, req: GatewayChatRequest) -> 
             "text": reply.text,
             "tool_invocations": reply.tool_invocations,
             "prefix_sha256": reply.prefix_sha256,
+            "correlation_id": reply.correlation_id,
         }),
     )
 }
 
-async fn write_json_response(stream: &mut TcpStream, status: u16, body: &Value) -> Result<()> {
+async fn write_json_response(
+    stream: &mut TcpStream,
+    status: u16,
+    correlation_id: &CorrelationId,
+    body: &Value,
+) -> Result<()> {
     let reason = match status {
         200 => "OK",
         400 => "Bad Request",
@@ -896,7 +1103,10 @@ async fn write_json_response(stream: &mut TcpStream, status: u16, body: &Value) 
         408 => "Request Timeout",
         409 => "Conflict",
         413 => "Payload Too Large",
+        422 => "Unprocessable Entity",
+        429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
+        502 => "Bad Gateway",
         503 => "Service Unavailable",
         _ => "Internal Server Error",
     };
@@ -904,6 +1114,7 @@ async fn write_json_response(stream: &mut TcpStream, status: u16, body: &Value) 
     let resp = format!(
         "HTTP/1.1 {status} {reason}\r\n\
          Content-Type: application/json; charset=utf-8\r\n\
+         {CORRELATION_ID_HEADER}: {correlation_id}\r\n\
          Content-Length: {}\r\n\
          Connection: close\r\n\r\n{}",
         payload.len(),
@@ -1216,6 +1427,124 @@ mod tests {
         assert!(
             resp.starts_with("HTTP/1.1 413"),
             "超过 1MiB 的 Content-Length 必须返回 413 Payload Too Large，实际: {resp:?}"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn gateway_propagates_correlation_id_and_unified_error_category() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (events_tx, _) = broadcast::channel(16);
+        let state = Arc::new(GatewayState::new(
+            None,
+            None,
+            "test-gw-token".to_string(),
+            events_tx,
+        ));
+        let server = tokio::spawn(async move {
+            let _ = serve_listener(listener, state).await;
+        });
+
+        // 1) GET /health 透传客户端 X-Correlation-Id 到响应头和 JSON 体
+        let cid_health = "cid-gw-health-001";
+        let mut s1 = TcpStream::connect(addr).await.unwrap();
+        s1.write_all(
+            format!(
+                "GET /health HTTP/1.1\r\nHost: localhost\r\nX-Correlation-Id: {cid_health}\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut buf1 = String::new();
+        s1.read_to_string(&mut buf1).await.unwrap();
+        assert!(
+            buf1.to_ascii_lowercase()
+                .contains(&format!("x-correlation-id: {cid_health}")),
+            "HTTP 响应头必须回传 X-Correlation-Id，实际:\n{buf1}"
+        );
+        assert!(
+            buf1.contains(&format!("\"correlation_id\":\"{cid_health}\"")),
+            "HTTP 响应体必须包含 correlation_id，实际:\n{buf1}"
+        );
+
+        // 2) 未鉴权请求返回 401，携带同一 correlation_id 及 error_category=auth
+        let cid_auth = "cid-gw-auth-002";
+        let mut s2 = TcpStream::connect(addr).await.unwrap();
+        s2.write_all(
+            format!(
+                "GET /api/v1/status HTTP/1.1\r\nHost: localhost\r\nX-Correlation-Id: {cid_auth}\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut buf2 = String::new();
+        s2.read_to_string(&mut buf2).await.unwrap();
+        assert!(buf2.starts_with("HTTP/1.1 401"), "{buf2}");
+        assert!(
+            buf2.contains(&format!("\"correlation_id\":\"{cid_auth}\"")),
+            "401 错误回执必须携带 correlation_id，实际:\n{buf2}"
+        );
+        assert!(
+            buf2.contains("\"error_category\":\"auth\""),
+            "401 错误回执必须标记 error_category=auth，实际:\n{buf2}"
+        );
+
+        // 3) 非法 JSON 返回 400，携带同一 correlation_id、error_category=permanent 且脱敏凭据
+        let cid_bad = "cid-gw-badjson-003";
+        let bad_body = "{\"text\": sk-secret123456789012345678901234";
+        let mut s3 = TcpStream::connect(addr).await.unwrap();
+        s3.write_all(
+            format!(
+                "POST /api/v1/chat HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer test-gw-token\r\nX-Correlation-Id: {cid_bad}\r\nContent-Length: {}\r\n\r\n{}",
+                bad_body.len(),
+                bad_body
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut buf3 = String::new();
+        s3.read_to_string(&mut buf3).await.unwrap();
+        assert!(buf3.starts_with("HTTP/1.1 400"), "{buf3}");
+        assert!(
+            buf3.contains(&format!("\"correlation_id\":\"{cid_bad}\"")),
+            "400 错误回执必须携带 correlation_id，实际:\n{buf3}"
+        );
+        assert!(
+            buf3.contains("\"error_category\":\"permanent\""),
+            "400 错误回执必须标记 error_category=permanent，实际:\n{buf3}"
+        );
+        assert!(
+            !buf3.contains("sk-secret123456789012345678901234"),
+            "错误回执不得泄露凭据，实际:\n{buf3}"
+        );
+
+        // 4) WS chat 帧携带 correlation_id，回执帧必须原样串联返回
+        let cid_ws = "cid-gw-ws-004";
+        let mut ws_req = format!("ws://{addr}/ws").into_client_request().unwrap();
+        ws_req
+            .headers_mut()
+            .insert("Authorization", "Bearer test-gw-token".parse().unwrap());
+        let (mut ws, _) = tokio_tungstenite::connect_async(ws_req).await.unwrap();
+        let _hello = ws.next().await.unwrap().unwrap();
+        ws.send(WsMessage::Text(
+            json!({
+                "type": "chat",
+                "text": "hello",
+                "correlation_id": cid_ws,
+            })
+            .to_string(),
+        ))
+        .await
+        .unwrap();
+        let ws_reply = ws.next().await.unwrap().unwrap().into_text().unwrap();
+        assert!(
+            ws_reply.contains(&format!("\"correlation_id\":\"{cid_ws}\"")),
+            "WS chat_reply 必须串联同一 correlation_id，实际:\n{ws_reply}"
         );
 
         server.abort();

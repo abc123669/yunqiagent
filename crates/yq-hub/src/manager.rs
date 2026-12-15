@@ -31,6 +31,7 @@ use uuid::Uuid;
 use yq_distributed::executor::{
     AgentExecutor, ExecutionId, ExecutionRequest, ExecutionState, ExecutorEvent,
 };
+use yq_distributed::{ClassifyError, CorrelationId, ErrorCategory, classify_error_text};
 
 use crate::adapters::agy::AntigravityAdapter;
 use crate::adapters::codex::CodexAdapter;
@@ -92,6 +93,8 @@ pub struct SubmitRequest {
     pub timeout_seconds: Option<u64>,
     pub idempotency_key: Option<String>,
     pub source: String,
+    /// 请求级关联 ID（由 REPL/Gateway/QQ/CLI 透传；留空则在入队时自动生成 UUIDv4）。
+    pub correlation_id: Option<String>,
 }
 
 impl SubmitRequest {
@@ -137,6 +140,7 @@ pub fn submit_request(goal: &str, workspace: &str, executor: &str) -> SubmitRequ
         timeout_seconds: None,
         idempotency_key: None,
         source: "hub".into(),
+        correlation_id: None,
     }
 }
 
@@ -500,10 +504,12 @@ impl Manager {
             });
         }
         let new_id = Uuid::new_v4();
+        let inherited_cid = task_correlation_id(&task);
         let mut payload = json!({
             "timeout_seconds": task.payload.get("timeout_seconds").and_then(Value::as_u64),
             "model": task.model.clone(),
             "retry_of": task_id,
+            "correlation_id": inherited_cid,
         });
         if replayed_recovered_unknown {
             payload["retry_confirmed_process_dead"] = json!(true);
@@ -613,10 +619,19 @@ impl Manager {
 
     async fn insert_submission(&self, request: &SubmitRequest) -> Result<SubmitResult, StoreError> {
         let task_id = Uuid::new_v4();
+        let correlation_id = CorrelationId::from_incoming(request.correlation_id.as_deref());
         let payload = json!({
             "timeout_seconds": request.timeout_seconds,
             "model": request.model,
+            "correlation_id": correlation_id.as_str(),
         });
+        tracing::info!(
+            correlation_id = %correlation_id,
+            task_id = %task_id,
+            executor = %request.executor,
+            source = %request.source,
+            "hub task submitted"
+        );
         let new_task = NewTask {
             id: task_id,
             goal: request.goal.clone(),
@@ -1064,6 +1079,7 @@ impl HubRuntime {
             return Ok(());
         }
         let mut request = submit_request_from_task(&task);
+        let correlation_id = task_correlation_id(&task);
         if crate::routing::is_auto_selection(&request.executor) {
             match decide_executor(
                 self.store.as_ref(),
@@ -1079,6 +1095,8 @@ impl HubRuntime {
                         Ok(limits) => limits,
                         Err(error) => {
                             tracing::warn!(
+                                correlation_id = %correlation_id,
+                                error_category = %error.error_category(),
                                 "hub task {task_id} 读取容量口径失败，收回尚未启动的领取: {error}"
                             );
                             self.release_unstarted_claim_with_retry(task_id, execution_row_id)
@@ -1099,13 +1117,16 @@ impl HubRuntime {
                                     format!("{}；容量锁内改选 {}", plan.summary, selected);
                             }
                             plan.selected = selected.clone();
-                            let data = crate::routing::plan_to_json(&plan);
+                            let mut data = crate::routing::plan_to_json(&plan);
+                            attach_event_context(&mut data, &correlation_id, None);
                             if let Err(error) = self
                                 .store
                                 .set_task_routing(task_id, &selected, data.clone())
                                 .await
                             {
                                 tracing::warn!(
+                                    correlation_id = %correlation_id,
+                                    error_category = %error.error_category(),
                                     "hub task {task_id} 路由回填失败（继续按选中执行）: {error}"
                                 );
                             }
@@ -1125,12 +1146,17 @@ impl HubRuntime {
                         }
                         Ok(ExecutorReservation::NotReservable) => {
                             tracing::debug!(
+                                correlation_id = %correlation_id,
                                 "hub task {task_id} 的领取行已不是可预留的 starting，不启动适配器"
                             );
                             return Ok(());
                         }
                         Err(error) => {
-                            tracing::warn!("hub task {task_id} 按执行器预留失败: {error}");
+                            tracing::warn!(
+                                correlation_id = %correlation_id,
+                                error_category = %error.error_category(),
+                                "hub task {task_id} 按执行器预留失败: {error}"
+                            );
                             self.release_unstarted_claim_with_retry(task_id, execution_row_id)
                                 .await;
                             return Ok(());
@@ -1160,12 +1186,18 @@ impl HubRuntime {
                         "no_executor",
                         message,
                         data,
+                        &correlation_id,
+                        ErrorCategory::Permanent,
                     )
                     .await;
                     return Ok(());
                 }
                 Err(error) => {
-                    let message = format!("路由决策失败（读 hub_* 表出错）: {error}");
+                    let category = error.error_category();
+                    let message = format!(
+                        "路由决策失败（读 hub_* 表出错）: {}",
+                        crate::adapters::sanitize_diagnostic(&error.to_string())
+                    );
                     fail_claimed(
                         &self.store,
                         task_id,
@@ -1173,6 +1205,8 @@ impl HubRuntime {
                         "routing_error",
                         message.clone(),
                         json!({"error": message}),
+                        &correlation_id,
+                        category,
                     )
                     .await;
                     return Ok(());
@@ -1196,6 +1230,8 @@ impl HubRuntime {
                 "start_failed",
                 message,
                 json!({"executor": executor}),
+                &correlation_id,
+                ErrorCategory::Permanent,
             )
             .await;
             return Ok(());
@@ -1206,6 +1242,7 @@ impl HubRuntime {
                     request.workspace = pinned.to_string_lossy().into_owned();
                 }
                 Err(error) => {
+                    let category = error.error_category();
                     let message = format!("无人值守工作目录被拒绝: {error}");
                     fail_claimed(
                         &self.store,
@@ -1214,6 +1251,8 @@ impl HubRuntime {
                         "workdir_rejected",
                         message.clone(),
                         json!({"workspace": request.workspace, "error": message}),
+                        &correlation_id,
+                        category,
                     )
                     .await;
                     return Ok(());
@@ -1229,13 +1268,74 @@ impl HubRuntime {
             executor,
             execution_request,
             execution_row_id,
+            correlation_id,
         )
         .await
     }
 }
 
+/// 读取任务关联 ID（优先取 `payload.correlation_id`，历史旧任务回退为 `task.id`）。
+pub fn task_correlation_id(task: &crate::store::TaskRow) -> String {
+    task.payload
+        .get("correlation_id")
+        .and_then(Value::as_str)
+        .and_then(CorrelationId::parse)
+        .map(CorrelationId::into_string)
+        .unwrap_or_else(|| task.id.to_string())
+}
+
+/// 递归脱敏 JSON 值里的全部字符串（用于失败事件防凭据落库）。
+fn redact_json_strings(value: &mut Value) {
+    match value {
+        Value::String(s) => *s = crate::adapters::redact_secrets(s),
+        Value::Array(items) => {
+            for item in items {
+                redact_json_strings(item);
+            }
+        }
+        Value::Object(map) => {
+            for child in map.values_mut() {
+                redact_json_strings(child);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// 给事件 JSON 载荷统一附加 `correlation_id`（以及失败场景的 `error_category`/`error_severity`/`error_code`）。
+fn attach_event_context(data: &mut Value, correlation_id: &str, category: Option<ErrorCategory>) {
+    if !data.is_object() {
+        *data = json!({ "payload": data.take() });
+    }
+    if category.is_some() {
+        redact_json_strings(data);
+    }
+    if let Some(object) = data.as_object_mut() {
+        object.insert(
+            "correlation_id".into(),
+            Value::String(correlation_id.to_string()),
+        );
+        if let Some(cat) = category {
+            object.insert(
+                "error_category".into(),
+                Value::String(cat.as_str().to_string()),
+            );
+            object.insert(
+                "error_severity".into(),
+                Value::String(cat.default_severity().as_str().to_string()),
+            );
+            object.insert("error_code".into(), Value::String(cat.code().to_string()));
+        }
+    }
+}
+
 fn submit_request_from_task(task: &crate::store::TaskRow) -> SubmitRequest {
     let timeout_seconds = task.payload.get("timeout_seconds").and_then(Value::as_u64);
+    let correlation_id = task
+        .payload
+        .get("correlation_id")
+        .and_then(Value::as_str)
+        .map(str::to_string);
     SubmitRequest {
         goal: task.goal.clone(),
         workspace: task.workspace.clone(),
@@ -1244,12 +1344,14 @@ fn submit_request_from_task(task: &crate::store::TaskRow) -> SubmitRequest {
         timeout_seconds,
         idempotency_key: task.idempotency_key.clone(),
         source: task.source.clone(),
+        correlation_id,
     }
 }
 
 /// 领取之后无法启动：执行行落 failed，任务落 Failed。留下 starting 行会让
 /// 下次启动把一个没跑起来的任务标成 orphaned，但更直接的是这里就终态，
 /// 两种做法都不重放。
+#[allow(clippy::too_many_arguments)]
 async fn fail_claimed(
     store: &Arc<dyn HubStore>,
     task_id: Uuid,
@@ -1257,12 +1359,24 @@ async fn fail_claimed(
     kind: &str,
     message: String,
     mut data: Value,
+    correlation_id: &str,
+    category: ErrorCategory,
 ) {
+    let safe_message = crate::adapters::sanitize_diagnostic(&message);
     if let Some(object) = data.as_object_mut() {
         object
             .entry("error")
-            .or_insert_with(|| Value::String(message.clone()));
+            .or_insert_with(|| Value::String(safe_message.clone()));
     }
+    attach_event_context(&mut data, correlation_id, Some(category));
+    tracing::warn!(
+        correlation_id = %correlation_id,
+        task_id = %task_id,
+        event_kind = kind,
+        error_category = %category,
+        error_severity = %category.default_severity(),
+        "hub task failed before/during claim: {safe_message}"
+    );
     let _ = store
         .update_execution(
             execution_row_id,
@@ -1270,7 +1384,7 @@ async fn fail_claimed(
             None,
             None,
             None,
-            Some(message.clone()),
+            Some(safe_message.clone()),
             false,
         )
         .await;
@@ -1279,7 +1393,8 @@ async fn fail_claimed(
     // 的唯一解释吞掉，操作员只看到一条没有原因的 failed 任务。这条路径上
     // 没有事件循环的待写队列，所以退避重试到落库为止。
     persist_event_until_durable(store, task_id, seq, kind, data).await;
-    persist_status_until_durable(store, task_id, TaskStatus::Failed, None, Some(message)).await;
+    persist_status_until_durable(store, task_id, TaskStatus::Failed, None, Some(safe_message))
+        .await;
 }
 
 /// 把一条事件写进 `hub_task_events`，直到成功为止（退避 50ms 起、1s 封顶）。
@@ -1506,6 +1621,7 @@ pub async fn decide_executor(
 }
 
 /// 执行协程主体。写库错误只告警不 panic（本机库抖动不许拖垮子进程）。
+#[allow(clippy::too_many_arguments)]
 async fn run_task(
     store: Arc<dyn HubStore>,
     adapter: Arc<dyn HubExecutor>,
@@ -1514,6 +1630,7 @@ async fn run_task(
     executor: String,
     request: ExecutionRequest,
     execution_row_id: Uuid,
+    correlation_id: String,
 ) -> Result<(), StoreError> {
     // 超时上限必须在 request 被 move 进 adapter 前取走。
     let ceiling = Duration::from_secs(
@@ -1527,7 +1644,16 @@ async fn run_task(
     let handle = match adapter.start(request).await {
         Ok(handle) => handle,
         Err(error) => {
+            let category = error.error_category();
             let message = crate::adapters::sanitize_diagnostic(&error.to_string());
+            tracing::warn!(
+                correlation_id = %correlation_id,
+                task_id = %task_id,
+                executor = %executor,
+                error_category = %category,
+                error_severity = %category.default_severity(),
+                "hub adapter start failed: {message}"
+            );
             let _ = store
                 .update_execution(
                     execution_row_id,
@@ -1540,16 +1666,11 @@ async fn run_task(
                 )
                 .await;
             let seq = store.last_event_seq(task_id).await? + 1;
+            let mut data = json!({"executor": executor, "error": message});
+            attach_event_context(&mut data, &correlation_id, Some(category));
             // 启动就失败时事件循环还没建起来：这条 start_failed 是任务为什么
             // 失败的唯一解释，一次写库抖动不能把它吞掉（以前是 `.ok()`）。
-            persist_event_until_durable(
-                &store,
-                task_id,
-                seq,
-                "start_failed",
-                json!({"executor": executor, "error": message}),
-            )
-            .await;
+            persist_event_until_durable(&store, task_id, seq, "start_failed", data).await;
             persist_status_until_durable(&store, task_id, TaskStatus::Failed, None, Some(message))
                 .await;
             return Ok(());
@@ -1598,7 +1719,8 @@ async fn run_task(
             "started",
             json!({"execution_id": execution_id.to_string(),
                    "external_session_id": handle.external_session_id,
-                   "pid": pid}),
+                   "pid": pid,
+                   "correlation_id": correlation_id}),
         )
         .await?;
 
@@ -1627,6 +1749,7 @@ async fn run_task(
         let terminal_event_seen = absorb_adapter_events(
             &store,
             task_id,
+            &correlation_id,
             &mut cursor,
             &mut durable_seq,
             &mut pending,
@@ -1674,13 +1797,19 @@ async fn run_task(
                     );
                 }
                 durable_seq += 1;
+                let mut timeout_data = json!({"ceiling_seconds": ceiling.as_secs()});
+                attach_event_context(
+                    &mut timeout_data,
+                    &correlation_id,
+                    Some(ErrorCategory::Transient),
+                );
                 stage_event(
                     &store,
                     task_id,
                     &mut pending,
                     durable_seq,
                     "watchdog_timeout".to_string(),
-                    json!({"ceiling_seconds": ceiling.as_secs()}),
+                    timeout_data,
                 )
                 .await;
             }
@@ -1695,6 +1824,7 @@ async fn run_task(
         &store,
         adapter.as_ref(),
         task_id,
+        &correlation_id,
         execution_id,
         &mut cursor,
         &mut durable_seq,
@@ -1722,17 +1852,21 @@ async fn run_task(
         "exit_code": exit_code,
         "execution_id": execution_id.to_string(),
         "state": state_name,
+        "correlation_id": correlation_id,
     });
     let error_text = matches!(task_status, TaskStatus::Failed | TaskStatus::Cancelled)
         .then(|| format!("executor {executor} ended in state {state_name} (exit {exit_code:?})"));
     durable_seq += 1;
+    let mut final_data = json!({"state": state_name, "exit_code": exit_code});
+    let final_category = (task_status == TaskStatus::Failed).then_some(ErrorCategory::Permanent);
+    attach_event_context(&mut final_data, &correlation_id, final_category);
     stage_event(
         &store,
         task_id,
         &mut pending,
         durable_seq,
         "final".to_string(),
-        json!({"state": state_name, "exit_code": exit_code}),
+        final_data,
     )
     .await;
     // 进程还活着就不要丢掉待写队列。库恢复之前一直按序重试；
@@ -1819,9 +1953,11 @@ async fn stage_event(
 ///
 /// 遇到 completed / failed 只记终态，不中断本批：同一批里终态之后若还有
 /// 事件，提前 break 会把它们留在已前移的 cursor 之外。
+#[allow(clippy::too_many_arguments)]
 async fn absorb_adapter_events(
     store: &Arc<dyn HubStore>,
     task_id: Uuid,
+    correlation_id: &str,
     cursor: &mut u64,
     durable_seq: &mut i64,
     pending: &mut std::collections::VecDeque<(i64, String, Value)>,
@@ -1832,7 +1968,12 @@ async fn absorb_adapter_events(
     for (seq, event) in drained {
         *cursor = (*cursor).max(seq);
         *durable_seq += 1;
-        let (kind, data) = event_to_row(&event);
+        let (kind, mut data) = event_to_row(&event);
+        let category = match &event {
+            ExecutorEvent::Failed { message, .. } => Some(classify_error_text(message)),
+            _ => None,
+        };
+        attach_event_context(&mut data, correlation_id, category);
         stage_event(store, task_id, pending, *durable_seq, kind, data).await;
         if let ExecutorEvent::Completed {
             exit_code: code, ..
@@ -1856,6 +1997,7 @@ async fn drain_remaining_adapter_events(
     store: &Arc<dyn HubStore>,
     adapter: &dyn HubExecutor,
     task_id: Uuid,
+    correlation_id: &str,
     execution_id: ExecutionId,
     cursor: &mut u64,
     durable_seq: &mut i64,
@@ -1873,6 +2015,7 @@ async fn drain_remaining_adapter_events(
         absorb_adapter_events(
             store,
             task_id,
+            correlation_id,
             cursor,
             durable_seq,
             pending,
@@ -1932,6 +2075,7 @@ pub mod tests_support {
             timeout_seconds: Some(5),
             idempotency_key: Some(tag.into()),
             source: "hub".into(),
+            correlation_id: None,
         };
         submit.to_execution_request(Uuid::new_v4())
     }
@@ -2618,6 +2762,7 @@ mod tests {
                 timeout_seconds: Some(5),
                 idempotency_key: None,
                 source: "test".into(),
+                correlation_id: None,
             })
             .await
             .unwrap();
@@ -2999,6 +3144,7 @@ mod tests {
                 timeout_seconds: Some(30),
                 idempotency_key: None,
                 source: "hub".into(),
+                correlation_id: None,
             })
             .await
             .unwrap();
@@ -3071,6 +3217,7 @@ mod tests {
                 timeout_seconds: None,
                 idempotency_key: None,
                 source: "hub".into(),
+                correlation_id: None,
             })
             .await
             .unwrap();
@@ -3134,6 +3281,7 @@ mod tests {
                 timeout_seconds: None,
                 idempotency_key: None,
                 source: "hub".into(),
+                correlation_id: None,
             })
             .await
             .unwrap();
@@ -3167,6 +3315,7 @@ mod tests {
                 timeout_seconds: None,
                 idempotency_key: None,
                 source: "hub".into(),
+                correlation_id: None,
             })
             .await
             .unwrap();
@@ -3200,6 +3349,7 @@ mod tests {
                 timeout_seconds: None,
                 idempotency_key: None,
                 source: "hub".into(),
+                correlation_id: None,
             })
             .await
             .unwrap();
@@ -3262,6 +3412,7 @@ mod tests {
                 timeout_seconds: None,
                 idempotency_key: None,
                 source: "hub".into(),
+                correlation_id: None,
             })
             .await
             .unwrap();
@@ -4292,6 +4443,7 @@ mod tests {
         let terminal = absorb_adapter_events(
             &store,
             task_id,
+            "cid-absorb-test",
             &mut cursor,
             &mut durable_seq,
             &mut pending,
@@ -4345,6 +4497,7 @@ mod tests {
         let terminal = absorb_adapter_events(
             &store,
             task_id,
+            "cid-absorb-test",
             &mut cursor,
             &mut durable_seq,
             &mut pending,
@@ -4396,6 +4549,7 @@ mod tests {
             &store,
             &fake,
             task_id,
+            "cid-drain-test",
             handle.execution_id,
             &mut cursor,
             &mut durable_seq,
@@ -4479,5 +4633,168 @@ mod tests {
         assert_eq!(disabled.limit, None);
         assert_eq!(disabled.free, None);
         assert_eq!(unassigned, 1);
+    }
+
+    #[tokio::test]
+    async fn hub_task_and_events_carry_correlation_id_and_error_category() {
+        let store = Arc::new(InMemoryStore::new());
+        let fake = Arc::new(FakeExecutor::new(vec![
+            ExecutorEvent::TextDelta {
+                text: "working".into(),
+            },
+            ExecutorEvent::Completed {
+                summary: "ok".into(),
+                exit_code: 0,
+            },
+        ]));
+        let manager = Manager::with_adapters(store.clone(), fake.clone(), fake.clone());
+
+        // 1) 成功路径：任务 payload、每条事件与终态结果均串联同一 correlation_id
+        let ok_task_id = manager
+            .spawn_task(submit_request("trace success", "/tmp", "codex-cli"))
+            .await
+            .unwrap();
+        for _ in 0..80 {
+            if store
+                .task_status(ok_task_id)
+                .await
+                .unwrap()
+                .is_some_and(TaskStatus::is_terminal)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let ok_task = store.get_task(ok_task_id).await.unwrap().unwrap();
+        let cid = ok_task
+            .payload
+            .get("correlation_id")
+            .and_then(Value::as_str)
+            .expect("hub_tasks.payload 必须写入 correlation_id");
+        assert!(!cid.is_empty());
+        let ok_events = store.events_after(ok_task_id, 0, 100).await.unwrap();
+        assert!(!ok_events.is_empty());
+        for ev in &ok_events {
+            assert_eq!(
+                ev.data.get("correlation_id").and_then(Value::as_str),
+                Some(cid),
+                "事件 {} ({}) 必须串联同一 correlation_id，实际: {}",
+                ev.seq,
+                ev.kind,
+                ev.data
+            );
+        }
+
+        // 2) 失败路径（未知执行器）：事件携带同一 correlation_id 及统一 error_category=permanent
+        let fail_task_id = manager
+            .spawn_task(submit_request("trace fail", "/tmp", "unknown-exec"))
+            .await
+            .unwrap();
+        for _ in 0..80 {
+            if store
+                .task_status(fail_task_id)
+                .await
+                .unwrap()
+                .is_some_and(TaskStatus::is_terminal)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let fail_task = store.get_task(fail_task_id).await.unwrap().unwrap();
+        let fail_cid = fail_task
+            .payload
+            .get("correlation_id")
+            .and_then(Value::as_str)
+            .expect("失败任务的 payload 也必须保留 correlation_id");
+        let fail_events = store.events_after(fail_task_id, 0, 100).await.unwrap();
+        let start_failed = fail_events
+            .iter()
+            .find(|e| e.kind == "start_failed")
+            .expect("应落盘 start_failed 事件");
+        assert_eq!(
+            start_failed
+                .data
+                .get("correlation_id")
+                .and_then(Value::as_str),
+            Some(fail_cid)
+        );
+        assert_eq!(
+            start_failed
+                .data
+                .get("error_category")
+                .and_then(Value::as_str),
+            Some("permanent")
+        );
+    }
+
+    #[tokio::test]
+    async fn hub_propagates_explicit_correlation_id_through_retry_and_redacts_failure() {
+        let store = Arc::new(InMemoryStore::new());
+        let fake = Arc::new(FakeExecutor::new(vec![ExecutorEvent::Failed {
+            message: "upstream 429 rate limit api_key=sk-hub-secret123456789012345678901234".into(),
+            class: "rate_limited".into(),
+        }]));
+        let manager = Manager::with_adapters(store.clone(), fake.clone(), fake.clone());
+
+        let mut req = submit_request("trace explicit cid", "/tmp", "codex-cli");
+        req.correlation_id = Some("cid-hub-explicit-99".into());
+        let task_id = manager.spawn_task(req).await.unwrap();
+        for _ in 0..80 {
+            if store
+                .task_status(task_id)
+                .await
+                .unwrap()
+                .is_some_and(TaskStatus::is_terminal)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let task = store.get_task(task_id).await.unwrap().unwrap();
+        assert_eq!(task_correlation_id(&task), "cid-hub-explicit-99");
+        let events = store.events_after(task_id, 0, 100).await.unwrap();
+        let failed_ev = events
+            .iter()
+            .find(|e| e.kind == "failed")
+            .expect("应落盘 failed 事件");
+        assert_eq!(
+            failed_ev.data.get("correlation_id").and_then(Value::as_str),
+            Some("cid-hub-explicit-99")
+        );
+        assert_eq!(
+            failed_ev.data.get("error_category").and_then(Value::as_str),
+            Some("rate_limited")
+        );
+        assert!(
+            !failed_ev
+                .data
+                .to_string()
+                .contains("sk-hub-secret123456789012345678901234"),
+            "Hub 失败事件不得泄露凭据，实际: {}",
+            failed_ev.data
+        );
+
+        // retry_task 必须沿用原任务的 correlation_id
+        let retried = manager
+            .retry_task_with(task_id, RetryOptions::default())
+            .await
+            .unwrap();
+        let retried_task = store.get_task(retried.task_id).await.unwrap().unwrap();
+        assert_eq!(task_correlation_id(&retried_task), "cid-hub-explicit-99");
+
+        // StoreError 统一分类映射校验
+        assert_eq!(
+            StoreError::Sqlx(sqlx::Error::PoolTimedOut).error_category(),
+            ErrorCategory::Transient
+        );
+        assert_eq!(
+            StoreError::Connect("password authentication failed".into()).error_category(),
+            ErrorCategory::Auth
+        );
+        assert_eq!(
+            StoreError::TaskNotFound(Uuid::new_v4()).error_category(),
+            ErrorCategory::Permanent
+        );
     }
 }

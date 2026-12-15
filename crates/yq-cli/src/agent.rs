@@ -161,6 +161,8 @@ pub struct AgentReply {
     pub compaction_note: Option<String>,
     /// 本回合若产出了新的 Epoch 压缩摘要，携带供持久化至 PostgreSQL 的检查点载荷。
     pub compaction_checkpoint: Option<CompactionCheckpointPayload>,
+    /// 本轮对话的请求级关联 ID（与 REPL / Gateway / QQ / LLM / Hub 委派串联）。
+    pub correlation_id: String,
 }
 
 impl AgentReply {
@@ -1149,6 +1151,42 @@ impl Agent {
         memories: &[String],
         extra_context: Option<&str>,
         user: &str,
+        on_delta: F,
+        on_progress: H,
+        stop: crate::stop::StopSignal,
+    ) -> Result<AgentReply>
+    where
+        F: FnMut(&str),
+        H: FnMut(&RoundProgress),
+    {
+        use tracing::Instrument as _;
+        let correlation_id = yq_core::current_or_new_correlation_id();
+        let span = tracing::info_span!("agent_turn", correlation_id = %correlation_id);
+        yq_core::with_correlation_id(
+            correlation_id.clone(),
+            self.respond_with_context_inner(
+                correlation_id,
+                history,
+                memories,
+                extra_context,
+                user,
+                on_delta,
+                on_progress,
+                stop,
+            ),
+        )
+        .instrument(span)
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn respond_with_context_inner<F, H>(
+        &self,
+        correlation_id: yq_core::CorrelationId,
+        history: &[Message],
+        memories: &[String],
+        extra_context: Option<&str>,
+        user: &str,
         mut on_delta: F,
         mut on_progress: H,
         stop: crate::stop::StopSignal,
@@ -2041,6 +2079,7 @@ impl Agent {
             compacted_history: compacted_base,
             compaction_note,
             compaction_checkpoint,
+            correlation_id: correlation_id.into_string(),
         })
     }
 
@@ -5010,6 +5049,7 @@ mod tests {
             compacted_history: None,
             compaction_note: None,
             compaction_checkpoint: None,
+            correlation_id: "cid-test-1".to_string(),
         };
         assert_eq!(
             r.history_text(),
@@ -5027,6 +5067,7 @@ mod tests {
             compacted_history: None,
             compaction_note: None,
             compaction_checkpoint: None,
+            correlation_id: "cid-test-2".to_string(),
         };
         assert_eq!(r2.history_text(), "你好");
     }

@@ -18,6 +18,10 @@ pub use confine::{
     ConfineError, WorkspaceBoundary, confine_path, pin_unattended_workdir, unattended_hub_source,
     unattended_workspace,
 };
+pub use diagnostic::{
+    CORRELATION_ID_ENV, CORRELATION_ID_HEADER, ClassifyError, CorrelationId, ErrorCategory,
+    ErrorReceipt, ErrorSeverity, OperationDiagnostic, Recovery, classify_error_text,
+};
 
 /// Master and Worker must both speak this version. Registration fails closed
 /// when the peer does not. v3 adds `LeaseRenewed` and `RevokeLease`; a mixed
