@@ -16,7 +16,7 @@
 | **P-1** | 真实渠道端到端验收（QQ 官方 / OneBot11） | **A 类（上线必备）** | ❌ 未关闭（阻塞 GA） | 需真实测试账号/群端到端记录（收发 + 主动推送 + 分享 + `[remote_auth]` 确认码提权） |
 | **P-2** | 生活系统（`[life]`）默认策略与首次启动引导 | **A 类（上线必备）** | ⚠️ 软件与引导已落地，待干净真机走查 | `crates/yq-cli/src/onboarding.rs`、`README.md`、`docs/quickstart.md`、`v3_release_criteria_and_onboarding_guard.rs` |
 | **P-3** | 稳定性与长时间连续浸泡 | **A 类（2h/6h 连续长跑必备） + B 类（24h 双机真断电可标注边界）** | ⚠️ 已完成 30 分钟扩展长跑（`stage3_soak` + 伴随 `gateway` + 53 轮网络断连浸泡，0% 错误率）；2h/6h 正式长档待执行 | `V3-BATCH4-REPORT.md`、`V3-BATCH14-REPORT.md`、`docs/soak-acceptance.md`、`docs/rd-status.md` |
-| **P-4** | SPEC §17 性能预算与资源实测 | **A 类（基线脚本与真实采集必备） + B 类（100 万行检索 / 树莓派硬件可标注边界）** | ⚠️ 本地 x86_64 启动/RSS/网关 P99 已过，10k 混合检索超预算已定位，在线 >95% 缓存命中率待实测 | `scripts/perf_baseline.py`、`V3-B10-REPORT.md`、`crates/yq-usage` 缓存命中率报表 |
+| **P-4** | SPEC §17 性能预算与资源实测 | **A 类（基线脚本与真实采集必备） + B 类（100 万行检索 / 树莓派硬件可标注边界）** | ⚠️ 本地 x86_64 启动/空闲与负载 RSS/PG RSS/网关 P99/心跳精度/端到端 10 轮 LCP 稳态 96.0% 已实测达标，25k 检索超预算已通过 `EXPLAIN (ANALYZE, BUFFERS)` 实证定位（主瓶颈为 `rec` CTE 缺索引 + `work_mem=2MB` 溢出）；外网真实 Provider 缓存命中率待实测 | `scripts/perf_baseline.py`、`V3-B10-REPORT.md`、`V3-B15-REPORT.md`、`crates/yq-usage` 缓存命中率报表 |
 | **P-5** | 发布工程（许可、校验和/签名、升级回滚演练） | **A 类（上线必备）** | ⚠️ 许可与单架构打包+SHA256 已就绪，多架构发布核验与真机升级/回滚演练待执行 | `LICENSE-MIT`、`LICENSE-APACHE`、`scripts/package-first-usable.sh`、`docs/release-rollback.md`、`scripts/release-cutover.sh` |
 | **P-6** | 明文上线门槛定义 | **A 类（上线必备）** | ✅ 已关闭 | 本文件 `docs/release-criteria.md` + `v3_release_criteria_and_onboarding_guard.rs` |
 | **P-7** | P2 长尾事项收口决策（MCP / Hub 心跳 / 检查点 / zhparser） | **A 类（决策与最小闭环必备） + B 类（3.1 延后项可标注边界）** | ✅ 3.0.0 决策与最小闭环已收口 | `docs/mcp-roadmap.md`、`V3-B8-REPORT.md`、`V3-B9-REPORT.md`、`docs/chinese-retrieval-eval.md` |
@@ -54,8 +54,8 @@
 
 ### A4. 性能预算与可观测基线（对应 `P-4`）
 
-- [x] **P-4.1 可复现采集脚本与观测能力落地**：`scripts/perf_baseline.py`、`perf_retrieval_bench`、页大小无关 `/proc/self/status` `VmRSS` 采集，以及 `yunqiagent usage` 缓存命中率展示（兼容 OpenAI / Anthropic 口径且不伪造 `0%`）全部落地并配自动化自检（见 `V3-B10-REPORT.md`）。
-- [x] **P-4.2 本地 x86_64 启动、空闲内存与网关非 LLM 延迟实测达标**：实测 Release `yunqiagent --version` 冷启动 `3.047 ms` / 热 P99 `2.990 ms`（预算 `<200 ms`）；`gateway` 空闲 RSS `12.605 MB` / 并发负载峰值 `13.023 MB`（预算 `<80 MB`）；隔离 PG16+pgvector RSS `55.7 MiB`（预算 `<150 MB`）；网关非 LLM HTTP 路由+鉴权+查库 `P99 = 9.305 ms`（预算 `<10 ms`）；固定前缀 `SHA256` 10/10 轮 100% 字节恒定（见 `V3-B10-REPORT.md`）。
+- [x] **P-4.1 可复现采集脚本与观测能力落地**：`scripts/perf_baseline.py`、`perf_retrieval_bench`（含 P50/P90/P95/P99/直方图与 `EXPLAIN (ANALYZE, BUFFERS)` 分 CTE 拆解）、`perf_heartbeat_jitter`、页大小无关 `/proc/self/status` `VmRSS` 采集，以及 `gateway` + `yunqiagent usage` 缓存命中率落库与展示（兼容 OpenAI / Anthropic 口径且不伪造 `0%`）全部落地并配自动化守门（见 `V3-B10-REPORT.md`、`V3-B15-REPORT.md`）。
+- [x] **P-4.2 本地 x86_64 启动、空闲/负载内存、非 LLM 延迟、心跳精度与端到端 LCP 实测达标**：B15 在 SPEC §5 调优隔离 PG16+pgvector 与 Release 二进制上实测：`yunqiagent --version` 冷启动 `2.820 ms` / 热 P99 `3.246 ms`（`config` 空目录热 P99 `3.137 ms`，`gateway` 就绪 `52.504 ms`，预算 `<200 ms`）；`gateway` 空闲 RSS `12.992 MB` / 240 请求 8 并发峰值 `13.566 MB`（0 错误，预算 `<80 MB` / `MemoryMax=150M`）；隔离 PG16+pgvector 空闲 `45.91 MiB` / 25k 行 1024 维 HNSW 后 `124.3 MiB`（预算 `<150 MB`）；网关非 LLM HTTP 路由+鉴权+查库 `P99 = 8.547 ms`（预算 `<10 ms`）；`yq-heartbeat::spawn` 10 轮实测最大绝对抖动 `4.410 ms`（预算 `±1000 ms`）；真实 `gateway` 10 轮连续对话 `StaticPrefix` 与 `tools` 均 `10/10` 字节恒定、稳态 2~10 轮 LCP 缓存命中率 `96.01%`（含冷首轮 `86.78%` 与 `yunqiagent usage` 报表 `86.8%` 精确对齐，见 `V3-B15-REPORT.md`）。
 - [ ] **P-4.3 真实上游 Provider 连续多轮缓存命中率 >95% 实测**：在真实模型网关上连续对话 ≥10 轮，以 `yunqiagent usage today` / `by-model` 实测 `cache_read_tokens` 命中率并核验是否达到 SPEC §17 `>95%` 目标，留存脱敏报表。
 
 ### A5. 发布工程与运维可恢复性（对应 `P-5`）
@@ -86,7 +86,7 @@
 - [x] **B-2 `yq-plugin`（GAP-09）与 `yq-mcp`（GAP-12）延后至 3.1**：3.0.0 主二进制不自动加载 `plugins/`，也不包含 `crates/yq-mcp` 或加载 `mcp_servers.toml`；可选 `yq-plugin --features wasm` 与主工具链 `1.90.0` 隔离（见 `docs/mcp-roadmap.md`）。
 - [x] **B-3 Windows 平台为实验性支持（GAP-10）**：CLI 与 Worker 已统一按 `HOME` → `USERPROFILE` 解析配置目录，但尚无真实 Windows 宿主机端到端冒烟，且 Windows Job Object 进程树回收仅覆盖 `yunqiagent-worker`（主程序 `bash`/备份/Hub 仍只回收直接子进程）。
 - [x] **B-4 OpenCode 与 Hermes 执行器适配器为实验性支持（GAP-13）**：OpenCode 已锁定本地 HTTP/SSE 夹具并清空 `TODO-实测`，两者均尚未在真实上游二进制完成端到端验收。
-- [x] **B-5 记忆大规模检索延迟与 `zhparser` 非默认依赖（对应 `P-4` / `P-7`）**：实测 10,000 行混合向量检索 `P99 = 96.358 ms`（超过 SPEC §17 的 100 万行 `<10 ms` 远景预算，已定位 `vec` CTE 距离过滤与 `subwin` 缺 `id DESC` 索引两个根因，归入 3.0.x 性能专项）；无向量模式超过 500 行冷窗口中文词面召回下降，生产中文环境推荐配置中文/多语嵌入模型或按 `docs/chinese-retrieval-eval.md` 选用自建 `zhparser` 镜像；树莓派 `aarch64` 实机启动/内存尚待硬件实测。
+- [x] **B-5 记忆大规模检索延迟与 `zhparser` 非默认依赖（对应 `P-4` / `P-7`）**：B15 在 SPEC §5 参数隔离 PG16+pgvector 上实测至 25,000 行混合向量检索 `P99 = 25.650 ms`（10,000 行 `P99 = 54.331 ms`，超过 SPEC §17 的 100 万行 `<10 ms` 远景预算），经 `EXPLAIN (ANALYZE, BUFFERS)` 实证定位主瓶颈为 `rec` CTE（`ORDER BY created_at DESC, importance DESC` 缺索引触发 16 分区 Seq Scan 耗时 `9.808 ms` 并与 `WindowAgg` 在 `work_mem=2MB` 下溢出 `475` 临时页）及 1k–10k 量级 `vec` CTE 预编译通用计划与距离过滤耦合（`subwin` 已走主键倒序仅 `0.180 ms`，见 `V3-B15-REPORT.md`，归入 3.0.x 性能专项）；无向量模式超过 500 行冷窗口中文词面召回下降，生产中文环境推荐配置中文/多语嵌入模型或按 `docs/chinese-retrieval-eval.md` 选用自建 `zhparser` 镜像；树莓派 `aarch64` 实机启动/内存尚待硬件实测。
 - [x] **B-6 强依赖 PostgreSQL + pgvector 与无内置图形桌面**：本版无零库/SQLite 纯对话模式，也不包含 Linux/Windows 图形桌面程序（终端使用 `repl`/`tui`，跨端使用 `gateway`，已有 Windows 桌面客户端走 `desktop-stdio`）。
 
 ---

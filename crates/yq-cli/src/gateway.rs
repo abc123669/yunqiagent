@@ -341,6 +341,12 @@ pub async fn run_gateway(
     let memories = Memories::new(pool.clone());
     let prefix = crate::build_static_prefix();
     let agent = Arc::new(crate::build_agent(prefix, memories, Some(pool.clone()))?);
+    if cfg.usage_enabled() {
+        agent.set_usage_recorder(crate::usage_cli::make_companion_recorder(
+            pool.clone(),
+            "gateway".to_string(),
+        ));
+    }
 
     let (events_tx, _) = broadcast::channel::<String>(128);
     let state = Arc::new(GatewayState::new(

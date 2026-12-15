@@ -6,6 +6,7 @@
 //! - 真库模式（仅限本地回环一次性隔离测试库，绝不触碰生产库）：
 //!   `YQ_TEST_DATABASE_URL="postgres://..." cargo run --release --locked -p yq-memory --example perf_retrieval_bench -- --mode db --rows 1000,10000 --queries 50 --with-vectors`
 
+use std::collections::BTreeMap;
 use std::time::Instant;
 
 use chrono::{Duration, Utc};
@@ -22,10 +23,12 @@ struct LatencyStats {
     queries: usize,
     min_ms: f64,
     p50_ms: f64,
+    p90_ms: f64,
     p95_ms: f64,
     p99_ms: f64,
     max_ms: f64,
     mean_ms: f64,
+    histogram_ms: BTreeMap<String, usize>,
 }
 
 #[derive(Serialize)]
@@ -52,9 +55,28 @@ struct DbScaleResult {
 }
 
 #[derive(Serialize)]
+struct CteExplainSummary {
+    name: &'static str,
+    execution_ms: Option<f64>,
+    planning_ms: Option<f64>,
+    uses_hnsw_index: bool,
+    seq_scan_count: usize,
+    temp_written_blocks: usize,
+    plan_excerpt: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct ExplainBreakdown {
+    row_count: usize,
+    full_4route: CteExplainSummary,
+    per_cte: Vec<CteExplainSummary>,
+}
+
+#[derive(Serialize)]
 struct DbReport {
     mode: &'static str,
     scales: Vec<DbScaleResult>,
+    explain_breakdown: Option<ExplainBreakdown>,
 }
 
 const SAMPLE_CORPUS: &[&str] = &[
@@ -85,19 +107,52 @@ const SAMPLE_QUERIES: &[&str] = &[
     "凌晨备份队列 tar zstd",
 ];
 
+fn build_histogram(samples: &[f64]) -> BTreeMap<String, usize> {
+    let mut hist = BTreeMap::new();
+    for key in [
+        "<1ms", "1-5ms", "5-10ms", "10-25ms", "25-50ms", "50-100ms", ">=100ms",
+    ] {
+        hist.insert(key.to_string(), 0usize);
+    }
+    for &ms in samples {
+        let bucket = if ms < 1.0 {
+            "<1ms"
+        } else if ms < 5.0 {
+            "1-5ms"
+        } else if ms < 10.0 {
+            "5-10ms"
+        } else if ms < 25.0 {
+            "10-25ms"
+        } else if ms < 50.0 {
+            "25-50ms"
+        } else if ms < 100.0 {
+            "50-100ms"
+        } else {
+            ">=100ms"
+        };
+        if let Some(cnt) = hist.get_mut(bucket) {
+            *cnt += 1;
+        }
+    }
+    hist
+}
+
 fn summarize(samples: &[f64]) -> LatencyStats {
     let mut sorted = samples.to_vec();
     sorted.sort_by(|a, b| a.total_cmp(b));
     let n = sorted.len();
+    let histogram_ms = build_histogram(&sorted);
     if n == 0 {
         return LatencyStats {
             queries: 0,
             min_ms: 0.0,
             p50_ms: 0.0,
+            p90_ms: 0.0,
             p95_ms: 0.0,
             p99_ms: 0.0,
             max_ms: 0.0,
             mean_ms: 0.0,
+            histogram_ms,
         };
     }
     let pct = |p: f64| -> f64 {
@@ -109,10 +164,12 @@ fn summarize(samples: &[f64]) -> LatencyStats {
         queries: n,
         min_ms: round3(sorted[0]),
         p50_ms: round3(pct(0.50)),
+        p90_ms: round3(pct(0.90)),
         p95_ms: round3(pct(0.95)),
         p99_ms: round3(pct(0.99)),
         max_ms: round3(sorted[n - 1]),
         mean_ms: round3(mean),
+        histogram_ms,
     }
 }
 
@@ -411,9 +468,271 @@ async fn run_db(
         });
     }
 
+    let explain_breakdown = if current_rows > 0 {
+        Some(run_explain_breakdown(&pool, current_rows, with_vectors).await?)
+    } else {
+        None
+    };
+
     Ok(DbReport {
         mode: "db",
         scales: results,
+        explain_breakdown,
+    })
+}
+
+fn parse_explain_ms(lines: &[String], prefix: &str) -> Option<f64> {
+    for line in lines {
+        if let Some(rest) = line.trim().strip_prefix(prefix) {
+            if let Some(num) = rest.trim().strip_suffix("ms") {
+                if let Ok(v) = num.trim().parse::<f64>() {
+                    return Some(round3(v));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_temp_written_blocks(lines: &[String]) -> usize {
+    for line in lines {
+        if let Some(pos) = line.find("temp ") {
+            let tail = &line[pos..];
+            if let Some(wpos) = tail.find("written=") {
+                let num_str: String = tail[wpos + "written=".len()..]
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect();
+                if let Ok(v) = num_str.parse::<usize>() {
+                    return v;
+                }
+            }
+        }
+    }
+    0
+}
+
+fn summarize_explain(name: &'static str, lines: Vec<String>) -> CteExplainSummary {
+    let execution_ms = parse_explain_ms(&lines, "Execution Time:");
+    let planning_ms = parse_explain_ms(&lines, "Planning Time:");
+    let uses_hnsw_index = lines
+        .iter()
+        .any(|l| l.contains("Index Scan") && (l.contains("_embedding_idx") || l.contains("hnsw")));
+    let seq_scan_count = lines.iter().filter(|l| l.contains("Seq Scan")).count();
+    let temp_written_blocks = parse_temp_written_blocks(&lines);
+    let plan_excerpt = lines.into_iter().take(28).collect();
+    CteExplainSummary {
+        name,
+        execution_ms,
+        planning_ms,
+        uses_hnsw_index,
+        seq_scan_count,
+        temp_written_blocks,
+        plan_excerpt,
+    }
+}
+
+async fn run_explain_breakdown(
+    pool: &sqlx::PgPool,
+    row_count: usize,
+    with_vectors: bool,
+) -> Result<ExplainBreakdown, Box<dyn std::error::Error>> {
+    let q = SAMPLE_QUERIES[0];
+    let qv_text: Option<String> = with_vectors.then(|| vec_literal(&deterministic_unit_vec(0)));
+    let scope: Option<&str> = None;
+    let emb_model: Option<&str> = None;
+
+    // 1) 与 Searcher::fetch_candidates 完全一致的四路 CTE 计划
+    let full_lines: Vec<String> = sqlx::query_scalar(
+        r#"
+        EXPLAIN (ANALYZE, BUFFERS, FORMAT TEXT)
+        WITH vec AS (
+            SELECT id, kind, content, COALESCE(importance, 0.5) AS importance, created_at,
+                   COALESCE(meta->>'verification' = 'unverified', FALSE) AS unverified,
+                   COALESCE(meta->>'lifecycle' = 'superseded', FALSE) AS superseded, 0 AS route,
+                   row_number() OVER (ORDER BY embedding <=> CAST($2::text AS vector)) AS route_rank
+            FROM memories
+            WHERE CAST($2::text AS vector) IS NOT NULL AND embedding IS NOT NULL
+              AND (expires_at IS NULL OR expires_at > now())
+              AND ($5::text IS NULL OR scope = $5)
+              AND ($6::text IS NULL OR embedding_model=$6)
+              AND (embedding <=> CAST($2::text AS vector)) <= 0.60
+            ORDER BY embedding <=> CAST($2::text AS vector)
+            LIMIT $3
+        ),
+        ft AS (
+            SELECT id, kind, content, COALESCE(importance, 0.5) AS importance, created_at,
+                   COALESCE(meta->>'verification' = 'unverified', FALSE) AS unverified,
+                   COALESCE(meta->>'lifecycle' = 'superseded', FALSE) AS superseded, 1 AS route,
+                   row_number() OVER (ORDER BY ts_rank(fts, plainto_tsquery('simple', $1)) DESC) AS route_rank
+            FROM memories
+            WHERE fts @@ plainto_tsquery('simple', $1)
+              AND (expires_at IS NULL OR expires_at > now())
+              AND ($5::text IS NULL OR scope = $5)
+            ORDER BY ts_rank(fts, plainto_tsquery('simple', $1)) DESC
+            LIMIT $3
+        ),
+        rec AS (
+            SELECT id, kind, content, COALESCE(importance, 0.5) AS importance, created_at,
+                   COALESCE(meta->>'verification' = 'unverified', FALSE) AS unverified,
+                   COALESCE(meta->>'lifecycle' = 'superseded', FALSE) AS superseded, 2 AS route,
+                   row_number() OVER (ORDER BY created_at DESC, importance DESC) AS route_rank
+            FROM memories
+            WHERE (expires_at IS NULL OR expires_at > now())
+              AND ($5::text IS NULL OR scope = $5)
+            ORDER BY created_at DESC, importance DESC
+            LIMIT $3
+        ),
+        subwin AS (
+            SELECT id, kind, content, COALESCE(importance, 0.5) AS importance, created_at,
+                   COALESCE(meta->>'verification' = 'unverified', FALSE) AS unverified,
+                   COALESCE(meta->>'lifecycle' = 'superseded', FALSE) AS superseded, 3 AS route,
+                   row_number() OVER (ORDER BY id DESC) AS route_rank
+            FROM memories
+            WHERE (expires_at IS NULL OR expires_at > now())
+              AND ($5::text IS NULL OR scope = $5)
+            ORDER BY id DESC
+            LIMIT $4
+        )
+        SELECT id, kind, content, importance, created_at, route, route_rank, unverified, superseded
+        FROM (
+            SELECT * FROM vec
+            UNION ALL
+            SELECT * FROM ft
+            UNION ALL
+            SELECT * FROM rec
+            UNION ALL
+            SELECT * FROM subwin
+        ) AS merged
+        "#,
+    )
+    .bind(q)
+    .bind(qv_text.as_deref())
+    .bind(50i64)
+    .bind(500i64)
+    .bind(scope)
+    .bind(emb_model)
+    .fetch_all(pool)
+    .await?;
+
+    let mut per_cte = Vec::new();
+
+    // 2) 分 CTE 实测：vec_current（现状）与 vec_outer_filtered_hnsw_ab（外层过滤 HNSW A/B 对照）
+    if let Some(ref qv) = qv_text {
+        let vec_cur: Vec<String> = sqlx::query_scalar(
+            r#"
+            EXPLAIN (ANALYZE, BUFFERS, FORMAT TEXT)
+            SELECT id, kind, content, COALESCE(importance, 0.5) AS importance, created_at,
+                   row_number() OVER (ORDER BY embedding <=> CAST($1::text AS vector)) AS route_rank
+            FROM memories
+            WHERE CAST($1::text AS vector) IS NOT NULL AND embedding IS NOT NULL
+              AND (expires_at IS NULL OR expires_at > now())
+              AND ($3::text IS NULL OR scope = $3)
+              AND ($4::text IS NULL OR embedding_model=$4)
+              AND (embedding <=> CAST($1::text AS vector)) <= 0.60
+            ORDER BY embedding <=> CAST($1::text AS vector)
+            LIMIT $2
+            "#,
+        )
+        .bind(qv.as_str())
+        .bind(50i64)
+        .bind(scope)
+        .bind(emb_model)
+        .fetch_all(pool)
+        .await?;
+        per_cte.push(summarize_explain("vec_current", vec_cur));
+
+        let vec_ab: Vec<String> = sqlx::query_scalar(
+            r#"
+            EXPLAIN (ANALYZE, BUFFERS, FORMAT TEXT)
+            SELECT id, kind, content, importance, created_at,
+                   row_number() OVER (ORDER BY dist ASC) AS route_rank
+            FROM (
+                SELECT id, kind, content, COALESCE(importance, 0.5) AS importance, created_at,
+                       expires_at, scope, embedding_model,
+                       (embedding <=> CAST($1::text AS vector)) AS dist
+                FROM memories
+                WHERE embedding IS NOT NULL
+                ORDER BY embedding <=> CAST($1::text AS vector)
+                LIMIT $2
+            ) AS inner_hnsw
+            WHERE (expires_at IS NULL OR expires_at > now())
+              AND ($3::text IS NULL OR scope = $3)
+              AND ($4::text IS NULL OR embedding_model = $4)
+              AND dist <= 0.60
+            ORDER BY dist ASC
+            LIMIT $2
+            "#,
+        )
+        .bind(qv.as_str())
+        .bind(50i64)
+        .bind(scope)
+        .bind(emb_model)
+        .fetch_all(pool)
+        .await?;
+        per_cte.push(summarize_explain("vec_outer_filtered_hnsw_ab", vec_ab));
+    }
+
+    // 3) ft CTE
+    let ft_lines: Vec<String> = sqlx::query_scalar(
+        r#"
+        EXPLAIN (ANALYZE, BUFFERS, FORMAT TEXT)
+        SELECT id, kind, content, COALESCE(importance, 0.5) AS importance, created_at
+        FROM memories
+        WHERE fts @@ plainto_tsquery('simple', $1)
+          AND (expires_at IS NULL OR expires_at > now())
+          AND ($3::text IS NULL OR scope = $3)
+        ORDER BY ts_rank(fts, plainto_tsquery('simple', $1)) DESC
+        LIMIT $2
+        "#,
+    )
+    .bind(q)
+    .bind(50i64)
+    .bind(scope)
+    .fetch_all(pool)
+    .await?;
+    per_cte.push(summarize_explain("ft", ft_lines));
+
+    // 4) rec CTE
+    let rec_lines: Vec<String> = sqlx::query_scalar(
+        r#"
+        EXPLAIN (ANALYZE, BUFFERS, FORMAT TEXT)
+        SELECT id, kind, content, COALESCE(importance, 0.5) AS importance, created_at
+        FROM memories
+        WHERE (expires_at IS NULL OR expires_at > now())
+          AND ($2::text IS NULL OR scope = $2)
+        ORDER BY created_at DESC, importance DESC
+        LIMIT $1
+        "#,
+    )
+    .bind(50i64)
+    .bind(scope)
+    .fetch_all(pool)
+    .await?;
+    per_cte.push(summarize_explain("rec", rec_lines));
+
+    // 5) subwin CTE（现状：ORDER BY id DESC LIMIT 500）
+    let subwin_lines: Vec<String> = sqlx::query_scalar(
+        r#"
+        EXPLAIN (ANALYZE, BUFFERS, FORMAT TEXT)
+        SELECT id, kind, content, COALESCE(importance, 0.5) AS importance, created_at
+        FROM memories
+        WHERE (expires_at IS NULL OR expires_at > now())
+          AND ($2::text IS NULL OR scope = $2)
+        ORDER BY id DESC
+        LIMIT $1
+        "#,
+    )
+    .bind(500i64)
+    .bind(scope)
+    .fetch_all(pool)
+    .await?;
+    per_cte.push(summarize_explain("subwin", subwin_lines));
+
+    Ok(ExplainBreakdown {
+        row_count,
+        full_4route: summarize_explain("full_4route", full_lines),
+        per_cte,
     })
 }
 
