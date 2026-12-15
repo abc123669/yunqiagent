@@ -19,23 +19,26 @@
 //! SQL 只负责取各路候选，融合在 Rust 侧完成，
 //! 从而避免把复杂加权写死在 SQL 里（难测、难改）。
 //!
-//! ## 中文全文检索为什么是坏的，以及第四路为什么存在
+//! ## 中文全文检索现状与第四路（子串 bigram）取舍口径（GAP-16）
 //!
-//! 实测：官方 pgvector 镜像不含 zhparser / pg_trgm，`to_tsvector('simple',
-//! '用户偏好设置')` 把整句中文当作**一个词元**，于是
-//! `fts @@ plainto_tsquery('simple','用户')` 恒为 false —— 全文路对中文完全失效。
-//! 在向量路也没有 embedding 写入的现状下，检索实际退化为纯时间排序。
+//! 实测（PostgreSQL 16/17 官方 `pgvector/pgvector` 镜像）：
+//! - 官方镜像自带 `vector` 与内置 contrib 扩展 `pg_trgm`，但**不含**需自行编译
+//!   SCWS 的 `zhparser` 扩展；
+//! - `to_tsvector('simple', '用户偏好设置')` 会把连续中文当作单个词元，导致
+//!   `fts @@ plainto_tsquery('simple', '用户')` 恒为 `false`（全文路仅对英文/空格分词有效）；
+//! - 内置 `pg_trgm` 需要连续 ≥3 字符的 trigram，对连续中文长句里的 2 字高频词
+//!   （如「偏好」「咖啡」「备份」「猫粮」）召回极弱，且受数据库 locale 影响。
 //!
-//! 第四路（子串路）不依赖任何 PG 扩展：把最近 [`CJK_SUBSTRING_WINDOW`] 行
-//! 拉进 Rust，用字符 bigram 集合的重叠率打分并参与 RRF 融合。
+//! 因此 3.0.0 保留「通用零定制 `pgvector` 镜像 + Rust 侧字符 bigram 子串路（第四路）与
+//! pgvector HNSW 语义向量路（第一路）」的混合 RRF 方案，将 `zhparser` 定位为
+//! **可选自建镜像优化项**（详见 `docs/chinese-retrieval-eval.md`；历史迁移
+//! `001_init.sql` 保持只读不可变，以保证既有部署的 sqlx checksum 兼容）。
 //!
-//! **上限与替换点**：`CJK_SUBSTRING_WINDOW = 500`（按 id 倒序的窗口扫描）
-//! 在个人记忆量级（< 1 万行）足够；更早/更冷的记录可能漏召。
-//! TODO(阶段四): 一旦镜像装上 zhparser 或 pg_trgm，应把本路替换为服务端
-//! `to_tsvector('chinese_zh', ...)` / `content %% $1` 索引查询，删掉
-//! [`substring_overlap_score`] 与 [`CJK_SUBSTRING_WINDOW`]（窗口扫描随数据量
-//! 增长会成为瓶颈）。切换点集中在 [`Searcher::search`] 里 `substring_ranks`
-//! 一处，其余融合逻辑无需改动。
+//! **上限与演进点**：`CJK_SUBSTRING_WINDOW = 500`（按 id 倒序扫描最近 500 行）
+//! 覆盖个人高频热记忆；超出 500 行的冷历史记忆由向量路（HNSW 全表索引）兜底。
+//! 当单库记忆超过 1 万行且未启用向量索引时，再评估按需引入 `pg_trgm` GIN 索引
+//! （面向 ≥3 字子串）或自建 `zhparser` 镜像；切换点集中在 [`Searcher::search`]
+//! 的 `substring_ranks` 一处，其余 RRF 融合逻辑无需改动。
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -54,9 +57,8 @@ pub const DECAY_HALF_LIFE_DAYS: f64 = 30.0;
 
 /// 子串路（第四路）扫描窗口：按 id 倒序拉最近这么多行进 Rust 打分。
 ///
-/// 500 行在个人记忆量级（< 1 万）足够覆盖常用记录；上限之外更旧的记录
-/// 可能漏召 —— 装上 zhparser/pg_trgm 后应改用服务端索引查询替换本路
-/// （见模块头的 TODO(阶段四)）。
+/// 500 行覆盖个人记忆热窗口；超出窗口的冷记录由 pgvector HNSW 语义向量路兜底
+/// （zhparser / pg_trgm 取舍与实测召回数据见 `docs/chinese-retrieval-eval.md`）。
 pub const CJK_SUBSTRING_WINDOW: i64 = 500;
 
 /// 四路权重（向量 / 全文 / 时间 / 子串）。
@@ -296,9 +298,9 @@ fn is_cjk(c: char) -> bool {
 ///   · 单个 CJK 字符独立成段时保留单字词元（否则整段无词元可匹配）
 ///   · 其余字符（标点、空白）一律作为分隔符丢弃
 ///
-/// 为什么 bigram：官方镜像没有 zhparser/pg_trgm，PG 侧 `simple` 配置把整句
-/// 中文当一个词元，全文路对中文恒不命中（实测 `@@` 为 f）。字符 bigram 是
-/// 无扩展依赖、可纯单测的替代方案；错序词（如"好喜"匹配"喜欢"）自然不命中。
+/// 为什么 bigram：PG 侧 `simple` 配置把连续中文当一个词元，全文路对中文恒不命中；
+/// `pg_trgm` 对句内 2 字中文词召回弱，而 `zhparser` 需要定制镜像。字符 bigram 是
+/// 零定制镜像、可纯单测的热窗口词面方案；错序词（如"好喜"匹配"喜欢"）自然不命中。
 pub fn bigrams(s: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut ascii_word = String::new();
@@ -495,8 +497,8 @@ impl Searcher {
             ),
             subwin AS (
                 -- 子串路窗口：id 倒序（分区表上 id 全局递增，等价于插入序）。
-                -- 不在 SQL 里按 bigram 过滤：参数个数不定，LIKE 拼接不可扩展，
-                -- 且无 pg_trgm 索引可用；拉窗口进 Rust 打分（见模块头上限说明）。
+                -- 不在 SQL 里按 bigram 过滤：参数个数不定，LIKE 拼接不可扩展；
+                -- 拉热窗口进 Rust 打分，冷历史由 vec 路 HNSW 兜底（见 docs/chinese-retrieval-eval.md）。
                 SELECT id, kind, content, COALESCE(importance, 0.5) AS importance, created_at,
                        COALESCE(meta->>'verification' = 'unverified', FALSE) AS unverified,
                        COALESCE(meta->>'lifecycle' = 'superseded', FALSE) AS superseded, 3 AS route,

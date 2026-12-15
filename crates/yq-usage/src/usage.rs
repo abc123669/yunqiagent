@@ -331,10 +331,59 @@ pub struct UsageTotals {
     pub by_confidence: Vec<(Confidence, i64)>,
 }
 
+/// 计算上游 prompt 缓存命中率（`[0.0, 1.0]`，纯函数）。
+///
+/// 纪律（与全 crate「unknown 绝不显示为 0」一致）：
+/// - `cache_read_tokens` 为 `None`（上游未上报缓存明细）→ `None`（渲染「未知」，绝不假装 0%）；
+/// - 自动兼容两种上游计账口径：
+///   1. **分离口径**（Anthropic / Claude Code：`cache_write_tokens.is_some()` 或 `cache_read > input`）：
+///      总提示 token = `input + cache_read + cache_write`，命中率 = `cache_read / total_prompt`；
+///   2. **包含口径**（OpenAI 兼容：`input_tokens = prompt_tokens` 已含 `cached_tokens`，`cache_write_tokens = None`）：
+///      总提示 token = `input_tokens`，命中率 = `cache_read / input_tokens`；
+/// - 分母为 0 或任一关键输入为负时返回 `None`。
+pub fn compute_cache_hit_rate(
+    input_tokens: Option<i64>,
+    cache_read_tokens: Option<i64>,
+    cache_write_tokens: Option<i64>,
+) -> Option<f64> {
+    let cache_read = cache_read_tokens?;
+    if cache_read < 0 {
+        return None;
+    }
+    let input = input_tokens.unwrap_or(0);
+    if input < 0 {
+        return None;
+    }
+    let cache_write = cache_write_tokens.unwrap_or(0);
+    if cache_write < 0 {
+        return None;
+    }
+
+    let denom = if cache_write_tokens.is_some() || cache_read > input {
+        input.checked_add(cache_read)?.checked_add(cache_write)?
+    } else {
+        input_tokens?
+    };
+
+    if denom <= 0 {
+        return None;
+    }
+    Some((cache_read as f64 / denom as f64).clamp(0.0, 1.0))
+}
+
 impl UsageTotals {
     /// 聚合结果为空（窗口内无行 / 数据未知）。
     pub fn is_empty(&self) -> bool {
         self.record_count.unwrap_or(0) == 0
+    }
+
+    /// 窗口内 prompt 缓存命中率（`[0.0, 1.0]`；缺明细返回 `None`）。
+    pub fn cache_hit_rate(&self) -> Option<f64> {
+        compute_cache_hit_rate(
+            self.input_tokens,
+            self.cache_read_tokens,
+            self.cache_write_tokens,
+        )
     }
 }
 
@@ -349,6 +398,17 @@ pub struct UsageGroupTotals {
     pub cache_read_tokens: Option<i64>,
     pub cache_write_tokens: Option<i64>,
     pub total_tokens: Option<i64>,
+}
+
+impl UsageGroupTotals {
+    /// 分组内 prompt 缓存命中率（`[0.0, 1.0]`；缺明细返回 `None`）。
+    pub fn cache_hit_rate(&self) -> Option<f64> {
+        compute_cache_hit_rate(
+            self.input_tokens,
+            self.cache_read_tokens,
+            self.cache_write_tokens,
+        )
+    }
 }
 
 /// 四分量加法：全 None → None（未知绝不折算成 0）。
@@ -1095,5 +1155,28 @@ mod tests {
             assert!(m1 <= a, "月首不晚于今日首刻");
             assert!(b < m2 || (b - m2).num_days() < 1, "日窗口不能越出月窗口");
         }
+    }
+
+    #[test]
+    fn cache_hit_rate_handles_openai_anthropic_zero_and_unknown() {
+        // OpenAI 包含口径：prompt_tokens=100000 含 cached=96000
+        let openai = compute_cache_hit_rate(Some(100_000), Some(96_000), None).unwrap();
+        assert!((openai - 0.96).abs() < 1e-9);
+
+        // OpenAI 冷启动真 0%：上游明确上报 cached_tokens=0
+        let cold = compute_cache_hit_rate(Some(10_000), Some(0), None).unwrap();
+        assert!((cold - 0.0).abs() < 1e-9);
+
+        // Anthropic 分离口径：5000 + 30000 + 8000 = 43000
+        let claude = compute_cache_hit_rate(Some(5_000), Some(30_000), Some(8_000)).unwrap();
+        assert!((claude - (30_000.0 / 43_000.0)).abs() < 1e-9);
+
+        // 缺少 cache_read → None（未知绝不伪造为 0）
+        assert_eq!(compute_cache_hit_rate(Some(10_000), None, None), None);
+        assert_eq!(compute_cache_hit_rate(None, None, None), None);
+        // 分母为 0 → None
+        assert_eq!(compute_cache_hit_rate(Some(0), Some(0), None), None);
+        // 负值防御 → None
+        assert_eq!(compute_cache_hit_rate(Some(100), Some(-1), None), None);
     }
 }

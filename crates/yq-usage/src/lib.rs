@@ -33,7 +33,7 @@ pub use claude_usage::{ClaudeRunInfo, record_claude_run};
 pub use codex_quota::{CodexQuota, QuotaProbeError};
 pub use usage::{
     NewQuotaSnapshot, NewUsageRecord, NumericUsd, PricingRow, QuotaSnapshotRow, UsageError,
-    UsageGroupTotals, UsageRecordRow, UsageStore, UsageTotals,
+    UsageGroupTotals, UsageRecordRow, UsageStore, UsageTotals, compute_cache_hit_rate,
 };
 
 // ─────────────────────────── 封闭枚举（与 010 CHECK 一致） ───────────────────────────
@@ -255,6 +255,14 @@ pub fn usd_or_unknown(value: Option<f64>) -> String {
     }
 }
 
+/// 百分比或"未知"（`value` 取 `[0.0, 1.0]`；None 一律渲染"未知"，真 0.0 渲染 "0.0%"）。
+pub fn pct_or_unknown(value: Option<f64>) -> String {
+    match value {
+        Some(v) => format!("{:.1}%", v * 100.0),
+        None => "未知".to_string(),
+    }
+}
+
 /// 聚合结果 → 中文报表文本（CLI `usage today|month` 共用渲染器）。
 /// 主线在 yq-cli 直接调用；None 一律渲染"未知"。
 pub fn render_usage_report(title: &str, t: &usage::UsageTotals) -> String {
@@ -266,6 +274,7 @@ pub fn render_usage_report(title: &str, t: &usage::UsageTotals) -> String {
     let _ = writeln!(out, "输出 token: {}", num_or_unknown(t.output_tokens));
     let _ = writeln!(out, "缓存读    : {}", num_or_unknown(t.cache_read_tokens));
     let _ = writeln!(out, "缓存写    : {}", num_or_unknown(t.cache_write_tokens));
+    let _ = writeln!(out, "缓存命中率: {}", pct_or_unknown(t.cache_hit_rate()));
     let _ = writeln!(out, "总 token  : {}", num_or_unknown(t.total_tokens));
     let _ = writeln!(out, "成本合计  : {}", usd_or_unknown(t.cost_usd));
     if !t.cost_by_basis.is_empty() {
@@ -300,11 +309,12 @@ pub fn render_group_report(title: &str, rows: &[usage::UsageGroupTotals]) -> Str
         let key = r.key.clone().unwrap_or_else(|| "（未标注）".to_string());
         let _ = writeln!(
             out,
-            "{key}: {} 条 | token 总 {} | 输入 {} | 输出 {}",
+            "{key}: {} 条 | token 总 {} | 输入 {} | 输出 {} | 缓存命中 {}",
             num_or_unknown(r.record_count),
             num_or_unknown(r.total_tokens),
             num_or_unknown(r.input_tokens),
-            num_or_unknown(r.output_tokens)
+            num_or_unknown(r.output_tokens),
+            pct_or_unknown(r.cache_hit_rate()),
         );
     }
     out

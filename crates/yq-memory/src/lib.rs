@@ -10,6 +10,7 @@
 //! 阶段一提供：写入、按 kind/scope 过滤查询。检索（RRF 融合）见 `search` 模块。
 
 pub mod embedding;
+pub mod eval;
 pub mod lifecycle;
 pub mod rerank;
 pub mod search;

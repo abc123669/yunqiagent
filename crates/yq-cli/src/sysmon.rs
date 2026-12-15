@@ -32,13 +32,46 @@ pub struct MemorySnapshot {
 }
 
 impl MemorySnapshot {
+    /// 从 Linux `/proc/<pid>/status` 文本解析 `VmRSS` / `VmSize`（纯函数，与内核页大小无关）。
+    ///
+    /// 相比 `/proc/self/statm` 假定 4KB 页，树莓派 5（aarch64 16KB 页）与 64KB 页内核上
+    /// `/proc/self/status` 直接以 `kB` 报告，避免 4x / 16x 误报。
+    pub fn parse_proc_status(text: &str) -> Option<Self> {
+        let mut rss_kb: Option<f64> = None;
+        let mut vsz_kb: Option<f64> = None;
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("VmRSS:") {
+                rss_kb = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|v| v.parse::<f64>().ok());
+            } else if let Some(rest) = line.strip_prefix("VmSize:") {
+                vsz_kb = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|v| v.parse::<f64>().ok());
+            }
+        }
+        let rss_kb = rss_kb?;
+        Some(Self {
+            rss_mb: rss_kb / 1024.0,
+            vsz_mb: vsz_kb.unwrap_or(0.0) / 1024.0,
+        })
+    }
+
     /// 采集当前进程的内存占用。
     ///
-    /// 优先读 `/proc/self/statm`（Linux，无依赖）；失败则返回默认值
+    /// Linux 下优先读 `/proc/self/status`（与页大小无关，兼容树莓派 16KB 页），
+    /// 不可用时回退 `/proc/self/statm`；失败则返回默认值
     /// （**绝不因为采集失败而影响主服务**）。
     pub fn capture() -> Self {
         #[cfg(target_os = "linux")]
         {
+            if let Ok(text) = std::fs::read_to_string("/proc/self/status") {
+                if let Some(snap) = Self::parse_proc_status(&text) {
+                    return snap;
+                }
+            }
             if let Ok(text) = std::fs::read_to_string("/proc/self/statm") {
                 let nums: Vec<u64> = text
                     .split_whitespace()
@@ -46,7 +79,7 @@ impl MemorySnapshot {
                     .collect();
                 // statm 前两项：size（虚拟）、resident（常驻），单位是页
                 if nums.len() >= 2 {
-                    let page_kb = 4.0; // aarch64/x86 常见 4KB 页
+                    let page_kb = 4.0; // 回退估算：常见 4KB 页
                     return Self {
                         vsz_mb: (nums[0] as f64 * page_kb) / 1024.0,
                         rss_mb: (nums[1] as f64 * page_kb) / 1024.0,
@@ -264,6 +297,22 @@ mod tests {
         p.push(format!("yq_sysmon_test_{}_{}.txt", tag, std::process::id()));
         let _ = std::fs::remove_file(&p);
         p
+    }
+
+    #[test]
+    fn memory_snapshot_parse_proc_status_is_page_size_independent() {
+        let sample = "\
+Name:\tyunqiagent
+State:\tS (sleeping)
+VmSize:\t  131072 kB
+VmRSS:\t   24576 kB
+Threads:\t8
+";
+        let snap = MemorySnapshot::parse_proc_status(sample).expect("应解析出 VmRSS 与 VmSize");
+        assert!((snap.rss_mb - 24.0).abs() < 1e-6);
+        assert!((snap.vsz_mb - 128.0).abs() < 1e-6);
+
+        assert!(MemorySnapshot::parse_proc_status("Name:\tfoo\n").is_none());
     }
 
     #[test]
