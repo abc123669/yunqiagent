@@ -7,8 +7,8 @@
 #    yq-heartbeat 非阻塞心跳调度
 #    yq-onebot    OneBot11 协议层
 #    yq-qq        QQ 业务层（路由、权限、格式）
-#    yq-plugin    wasmtime + 外部进程宿主
-#    yq-mcp       MCP client（仅客户端）
+#    yq-plugin    wasmtime + 外部进程宿主（3.0.0 实验性独立库，未接入运行时）
+#    yq-mcp       MCP client（仅客户端；GAP-12 决策：不纳入 3.0.x，归入 3.1 路线图）
 #    yq-llm       模型路由、流式、KV-cache 友好组装
 # ═══════════════════════════════════════════════════════════════
 

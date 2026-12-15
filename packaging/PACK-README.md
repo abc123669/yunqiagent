@@ -49,9 +49,10 @@ powershell -ExecutionPolicy Bypass -File scripts\quickstart.ps1   # Windows
 
 配置目录统一按 **`HOME` → `USERPROFILE`** 回退顺序解析（`<home>/.yunqiagent/config.toml` / `worker.toml`）：Windows 上不设 `HOME` 时，主程序（`yunqiagent`）与 Worker（`yunqiagent-worker`）均会自动落到 `%USERPROFILE%\.yunqiagent\`，不再出现配置分叉；如需显式覆盖配置根目录，可自行设置 `HOME`。
 
-> **3.0.0 诚实边界（GAP-09 / GAP-10）**：
+> **3.0.0 诚实边界（GAP-09 / GAP-10 / GAP-12）**：
 > - **Windows 为实验性支持**：Windows 发行包与 `scripts/quickstart.ps1` 目前仅经过 CI 编译与静态检查，尚未在真实 Windows 宿主机完成端到端冒烟；进程树回收（Job Object）在 Windows 侧目前仅覆盖 `yunqiagent-worker`，主程序 `bash` 工具、备份与 Hub 适配器仍只回收直接子进程。
 > - **`yq-plugin` 为实验性独立库（未接入运行时）**：3.0.0 主二进制不自动加载 `plugins/`，插件运行时热插拔规划在 3.1；可选 `--features wasm` 需 `rustc >= 1.97`（与主工作区锁定的 `1.90.0` 隔离）。
+> - **`yq-mcp`（MCP 客户端，GAP-12）不纳入 3.0.0 / 3.0.x**：3.0.0 不包含 MCP 客户端且不加载 `mcp_servers.toml`，正式归入 **3.1** 路线图与 `yq-plugin` 扩展运行时一并交付（详见仓库 `docs/mcp-roadmap.md`）。
 
 Linux 包在 GitHub 的 `ubuntu-24.04` 上用 `x86_64-unknown-linux-gnu` 编译，需要 glibc 2.39 或更新（Ubuntu 24.04 这一代）。更旧的系统会无法启动。Windows 包用 MSVC。若提示缺少 `VCRUNTIME140.dll`，安装微软 Visual C++ 2015–2022 可再发行组件。
 

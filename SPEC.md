@@ -272,6 +272,8 @@ WASM 轨（推荐，安全）：
 
 ## 十二、MCP 集成（仅客户端）
 
+> **3.0.0 / 3.0.x 实现状态（GAP-12 决策声明）**：经 B11 架构与安全评估，`yq-mcp` **不纳入 3.0.0 / 3.0.x**，正式归入 **3.1 路线图**（与 `yq-plugin` 运行时热插拔统一在 3.1 扩展运行时中交付，详见 `docs/mcp-roadmap.md`）。3.0.0 / 3.0.x 工作区不含 `crates/yq-mcp`，主程序**不会读取或加载 `mcp_servers.toml`**。3.1 落地时将同步满足 `stdio` + `Streamable HTTP` 传输、动态区工具注入（`StaticPrefix` SHA256 零污染）、`[remote_auth]` / `WorkspaceBoundary` 安全策略与全平台进程树回收准入条件。
+
 · 实现 MCP client 协议
 · 支持 stdio 和 HTTP 两种 transport
 · 启动时读 mcp_servers.toml，连接已配置的 server
@@ -315,8 +317,8 @@ yunqiagent/
 │   ├── yq-tui/             # ratatui
 │   ├── yq-onebot/          # OneBot11 协议层
 │   ├── yq-qq/              # QQ 业务层（路由、权限、格式）
-│   ├── yq-plugin/          # wasmtime + 外部进程宿主
-│   ├── yq-mcp/             # MCP client
+│   ├── yq-plugin/          # wasmtime + 外部进程宿主（3.0.0 实验性独立库，3.1 接入运行时）
+│   ├── yq-mcp/             # MCP client（GAP-12：3.1 路线图，3.0.0 / 3.0.x 未包含）
 │   ├── yq-llm/             # 模型路由、流式、KV-cache 友好组装
 │   └── yq-cli/             # 主二进制
 ├── migrations/
@@ -342,7 +344,7 @@ yunqiagent/
 · 阶段一：workspace 骨架 + yq-db（迁移 + PG 调优）+ yq-memory 基础读写 + yq-cli 最小 REPL
 · 阶段二：yq-core 五工具 + yq-tui 流式 + 记忆注入/写入闭环 + KV-cache 前缀验证报告
 · 阶段三：yq-heartbeat（非阻塞）+ yq-onebot + yq-qq + systemd + 备份队列
-· 阶段四：yq-plugin（WASM + 外部进程）+ 子代理 + 混合检索 RRF + yq-mcp + 首批插件
+· 阶段四：yq-plugin（WASM + 外部进程，3.0.0 为实验性独立库，运行时接入延后至 3.1）+ 子代理 + 混合检索 RRF + yq-mcp（GAP-12 延后至 3.1 路线图）+ 首批插件
 · 阶段五：可观测性 + 性能调优（criterion）+ 树莓派实测
 
 每阶段结束：可运行 + 测试通过 + 文档更新 + 性能数据。

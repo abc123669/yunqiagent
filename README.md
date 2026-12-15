@@ -128,7 +128,7 @@ YunqiAgent 的本体专注于认知、记忆、规划、决策与陪伴，将复
 
 当前工作区版本已推进至 **`3.0.0`**（19 个 Rust crate，PostgreSQL 迁移 `001`–`029`，仓库根目录 `rust-toolchain.toml` 锁定 `rustc 1.90.0`），已完成伙伴级全量演进（`028_partner_evolution.sql`）、上下文压缩引擎 v2（`029_compaction_checkpoints.sql`）与统一跨端 HTTP + WebSocket 网关安全加固。工作区回归实测 **1208 passed / 0 failed / 41 ignored**，其中全部 **40 条 PostgreSQL+pgvector 真库集成用例**已在独立隔离实例上 **40/40 通过**。
 
-> **诚实边界**：`DIST-04` 仍为「部分修复 / 未验收」——已完成 5 分钟（300s）短档 `stage3_soak` 与单机断连/强杀演练，但 **2h / 6h / 24h 正式长档 soak、双物理机断连与真实掉电浸泡**尚未在双机硬件验收，全部执行器适配器 `replay_capability` 仍为 `unproven`；`yq-plugin` 在 3.0.0 定位为实验性独立库组件（未接入运行时，延后至 3.1；可选 `--features wasm` 需 `rustc >= 1.97`，与 `rust-toolchain.toml` `1.90.0` 隔离）；`yq-mcp` 属于 3.1 路线图；**Windows 为实验性支持**（已统一 CLI/Worker `HOME` → `USERPROFILE` 配置回退，但无真实 Windows 宿主机端到端冒烟证据，且 Windows Job Object 进程树回收仅覆盖 `yunqiagent-worker`）。
+> **诚实边界**：`DIST-04` 仍为「部分修复 / 未验收」——已完成 5 分钟（300s）短档 `stage3_soak` 与单机断连/强杀演练，但 **2h / 6h / 24h 正式长档 soak、双物理机断连与真实掉电浸泡**尚未在双机硬件验收，全部执行器适配器 `replay_capability` 仍为 `unproven`；`yq-plugin` 在 3.0.0 定位为实验性独立库组件（未接入运行时，延后至 3.1；可选 `--features wasm` 需 `rustc >= 1.97`，与 `rust-toolchain.toml` `1.90.0` 隔离）；**`yq-mcp`（GAP-12）不纳入 3.0.0 / 3.0.x，正式归入 3.1 路线图**（3.0.0 不含 `crates/yq-mcp` 且不加载 `mcp_servers.toml`，评估依据与 3.1 准入条件见 [docs/mcp-roadmap.md](docs/mcp-roadmap.md)）；**Windows 为实验性支持**（已统一 CLI/Worker `HOME` → `USERPROFILE` 配置回退，但无真实 Windows 宿主机端到端冒烟证据，且 Windows Job Object 进程树回收仅覆盖 `yunqiagent-worker`）。
 
 - [x] Rust 核心运行时（`3.0.0` / `rust-toolchain.toml` 锁定 `1.90.0`）
 - [x] Master / Worker 分布式执行（协议 v3 租约撤销与启动围栏）
@@ -142,7 +142,7 @@ YunqiAgent 的本体专注于认知、记忆、规划、决策与陪伴，将复
 - [x] 原生多轮工具调用、主动反问 `ask_user`、双轨扮演（`yq-actor`）与自维护人格快照回滚（`persona rollback`）
 - [x] 完整的长期自主生活循环（24h 作息打扰成本模型、定时提醒 `life remind`、跨端主动路由 `partner_outbox`、REPL 自动归档与 `--continue`）
 - [ ] 跨物理机器断连、真实掉电与 2/6/24h 正式长档 soak 验收（`DIST-04` 保持未关闭）
-- [ ] 插件运行时接入（`yq-plugin`）与 MCP 客户端（`yq-mcp`，3.1 路线图）
+- [ ] 插件运行时接入（`yq-plugin`，GAP-09）与 MCP 客户端（`yq-mcp`，GAP-12 正式归入 3.1 路线图，详见 [docs/mcp-roadmap.md](docs/mcp-roadmap.md)）
 - [ ] Personal Agent OS 与多设备深度协同
 
 ## 🧭 3.0.0 核心新入口速览

@@ -76,7 +76,7 @@ cargo test --workspace --locked --no-fail-fast
 - 执行器被本地围栏后，Master 要等到 `LeaseFenced` 入库或租约清扫，才会把仍在运行且未请求取消的尝试改成 recovering。断电若发生在回执写出之前，Master 只能靠原有租约过期。
 - 非 v3 的 Worker 在注册时被拒绝，不能假定旧进程自己停掉执行器。Master 与 Worker 必须同版本配对升级/回滚。
 - 进程树在 Windows Job 与 Unix 进程组上的终止路径尚未经双物理机真实掉电证明；Windows 侧除 Worker 外（bash/备份/Hub）仍只收直接子进程。
-- `yq-plugin` 在 3.0.0 定位为实验性独立库组件（未接入运行时，热插拔接入延后至 3.1；可选 `--features wasm` 需 `rustc >= 1.97`，与工作区 `1.90.0` 隔离）；`yq-mcp` 属于 3.1 路线图；**Windows 为实验性支持**（CLI/Worker 配置目录已统一按 `HOME` → `USERPROFILE` 回退，但发布包与 `scripts/quickstart.ps1` 尚无真实 Windows 宿主机端到端冒烟证据，且 Windows Job Object 进程树回收仅覆盖 `yunqiagent-worker`）；**OpenCode 与 Hermes 适配器在 3.0.0 为实验性支持**（OpenCode 已清空 `TODO-实测` 并完成本地 HTTP/SSE 夹具锁定，但本机无真实 `opencode` / `hermes` 上游二进制实跑证据；`Hub::boot` 已接入 60s 后台心跳与 `hub capacity --live` 只读实时探活）。
+- `yq-plugin` 在 3.0.0 定位为实验性独立库组件（未接入运行时，热插拔接入延后至 3.1；可选 `--features wasm` 需 `rustc >= 1.97`，与工作区 `1.90.0` 隔离）；**`yq-mcp`（GAP-12）正式决策不纳入 3.0.0 / 3.0.x，归入 3.1 路线图**（不含 `crates/yq-mcp` 且不加载 `mcp_servers.toml`，评估依据与 3.1 准入条件见 `docs/mcp-roadmap.md`）；**Windows 为实验性支持**（CLI/Worker 配置目录已统一按 `HOME` → `USERPROFILE` 回退，但发布包与 `scripts/quickstart.ps1` 尚无真实 Windows 宿主机端到端冒烟证据，且 Windows Job Object 进程树回收仅覆盖 `yunqiagent-worker`）；**OpenCode 与 Hermes 适配器在 3.0.0 为实验性支持**（OpenCode 已清空 `TODO-实测` 并完成本地 HTTP/SSE 夹具锁定，但本机无真实 `opencode` / `hermes` 上游二进制实跑证据；`Hub::boot` 已接入 60s 后台心跳与 `hub capacity --live` 只读实时探活）。
 
 ## 下一入口
 

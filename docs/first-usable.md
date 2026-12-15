@@ -26,6 +26,7 @@
 - `verify_phase1.sh` 不是这条入口。它假定特定磁盘、代理和本机容器用户。
 - `scripts/release-cutover.sh` 是隔离环境的检查和打印脚本，不是安装器。见下文「和发布脚本的关系」。
 - **插件系统（`yq-plugin`，GAP-09）**：在 3.0.0 中定位为**实验性独立库组件**，**未接入 `yunqiagent` 主运行时**（不会自动扫描或加载 `plugins/`），运行时热插拔接入计划于 3.1。可选 `--features wasm` 因 `wasmtime 51` 要求 `rustc >= 1.97`，默认关闭且与工作区 `rust-toolchain.toml`（`1.90.0`）隔离。
+- **MCP 客户端（`yq-mcp`，GAP-12）**：经 B11 架构与安全评估，**不纳入 3.0.0 / 3.0.x**，正式归入 **3.1 路线图**与 `yq-plugin` 运行时热插拔一并交付（3.0.0 仓库不含 `crates/yq-mcp`，不会读取或加载 `mcp_servers.toml`，详见 [mcp-roadmap.md](mcp-roadmap.md)）。
 - **Windows 实验性支持（GAP-10）**：3.0.0 已统一 CLI 与 Worker 的 `HOME` → `USERPROFILE` 配置目录回退顺序，但 Windows 发行包与 `scripts/quickstart.ps1` 仅经过 CI 编译与静态检查，尚未在真实 Windows 宿主机完成端到端冒烟；且 Windows 进程树 Job Object 回收目前仅覆盖 `yunqiagent-worker`，主程序 `bash` 工具、备份命令与 `yq-hub` 在 Windows 上仍只回收直接子进程。
 
 ## 二进制包

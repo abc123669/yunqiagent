@@ -52,7 +52,7 @@ YunqiAgent 3.0.0 marks the evolution from a single-machine assistant (`0.1.0`) i
 ### Known Boundaries
 
 - **DIST-04 hardware soak**: cross-machine disconnect drill and 2h/6h/24h real power-loss soak have not yet been executed on dual physical hosts; all executor adapters currently remain `replay_capability = unproven`.
-- **Experimental / Roadmap crates (`GAP-09`)**: `yq-plugin` is retained in 3.0.0 as an experimental standalone library crate (not wired into `yunqiagent` runtime; hot-plug integration is deferred to 3.1; optional `--features wasm` uses `wasmtime 51` requiring `rustc >= 1.97`, isolated from the workspace `1.90.0` pin in `rust-toolchain.toml`); `yq-mcp` client remains on the 3.1 roadmap.
+- **Experimental / Roadmap crates (`GAP-09` / `GAP-12`)**: `yq-plugin` is retained in 3.0.0 as an experimental standalone library crate (not wired into `yunqiagent` runtime; hot-plug integration is deferred to 3.1; optional `--features wasm` uses `wasmtime 51` requiring `rustc >= 1.97`, isolated from the workspace `1.90.0` pin in `rust-toolchain.toml`); `yq-mcp` client (`GAP-12`) is formally excluded from 3.0.0 / 3.0.x and deferred to the 3.1 roadmap alongside `yq-plugin` runtime wiring (`mcp_servers.toml` is not loaded in 3.0.0; see `docs/mcp-roadmap.md`).
 - **Windows experimental support (`GAP-10`)**: CLI and Worker now share unified `HOME` → `USERPROFILE` config fallback, but Windows release packs and `scripts/quickstart.ps1` have only undergone CI builds and static checks (no real Windows host smoke test yet), and Windows Job Object process-tree cleanup currently covers only `yunqiagent-worker` (not `yq-core` bash/backup or `yq-hub`).
 
 ---
