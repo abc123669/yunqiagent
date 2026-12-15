@@ -21,19 +21,42 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
 
 use tokio::sync::Notify;
 
+/// `/stop` 回滚前等待在途工具退出窗口的默认上限。
+pub const DEFAULT_STOP_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// 中断信号（可克隆，跨 task 共享）。
 ///
-/// 组合了「标志位」（轮询用）与「通知」（立即唤醒用）：
+/// 组合了「标志位」（轮询用）、「通知」（立即唤醒用）与「在途工具计数/排空屏障」：
 ///   · 轮次/工具边界处 `is_stopped()` 轮询
 ///   · 等待中的 `select!` 用 `wait()` 立即响应
+///   · 工具进入执行前通过 `enter_tool()` 登记在途守卫，`/stop` 回滚前调用
+///     `wait_drained()` 等待所有在途工具完全退出，消除退出竞态窗口
 #[derive(Clone)]
 pub struct StopSignal {
     flag: Arc<AtomicBool>,
     notify: Arc<Notify>,
+    in_flight: Arc<AtomicUsize>,
+    drained_notify: Arc<Notify>,
+}
+
+/// 在途工具执行守卫（RAII）：离开作用域（正常返回、取消或 unwind）自动减计数，
+/// 归零时唤醒等待排空的 `/stop` 回滚流程。
+pub struct InFlightGuard {
+    in_flight: Arc<AtomicUsize>,
+    drained_notify: Arc<Notify>,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if self.in_flight.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.drained_notify.notify_waiters();
+        }
+    }
 }
 
 impl StopSignal {
@@ -42,6 +65,8 @@ impl StopSignal {
         Self {
             flag: Arc::new(AtomicBool::new(false)),
             notify: Arc::new(Notify::new()),
+            in_flight: Arc::new(AtomicUsize::new(0)),
+            drained_notify: Arc::new(Notify::new()),
         }
     }
 
@@ -60,6 +85,43 @@ impl StopSignal {
     /// 复位（新一轮开始时调用）。
     pub fn reset(&self) {
         self.flag.store(false, Ordering::SeqCst);
+    }
+
+    /// 登记一个正在执行中的工具调用，返回 RAII 守卫。
+    pub fn enter_tool(&self) -> InFlightGuard {
+        self.in_flight.fetch_add(1, Ordering::SeqCst);
+        InFlightGuard {
+            in_flight: Arc::clone(&self.in_flight),
+            drained_notify: Arc::clone(&self.drained_notify),
+        }
+    }
+
+    /// 当前仍在途的工具调用数量。
+    pub fn in_flight(&self) -> usize {
+        self.in_flight.load(Ordering::SeqCst)
+    }
+
+    /// 等待所有在途工具退出（直到 `in_flight() == 0` 或超时）。
+    ///
+    /// 返回 `true` 表示所有在途工具均已确定性退出；`false` 表示超过 `timeout`
+    /// 仍有未响应中断的工具滞留。
+    pub async fn wait_drained(&self, timeout: Duration) -> bool {
+        if self.in_flight() == 0 {
+            return true;
+        }
+        tokio::time::timeout(timeout, async {
+            loop {
+                let notified = self.drained_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.in_flight() == 0 {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .is_ok()
     }
 
     /// 等待中断发生（供 `select!` 使用）。
@@ -133,6 +195,60 @@ impl OpJournal {
     /// 取出全部记录（不消费）。
     pub fn records(&self) -> &[OpRecord] {
         &self.records
+    }
+
+    /// 原子消费全部记录（回滚路径专用，避免并发 `/stop` 重复回滚或 `clear()` 误删迟到记录）。
+    pub fn take_all(&mut self) -> OpJournal {
+        OpJournal {
+            records: std::mem::take(&mut self.records),
+        }
+    }
+}
+
+/// 确定性 `/stop` 中断与回滚结果。
+#[derive(Debug)]
+pub struct StopRollbackOutcome {
+    /// 回滚前所有在途工具是否都已在超时内退出。
+    pub drained: bool,
+    /// 若排空超时，当前仍滞留的在途工具数。
+    pub remaining_in_flight: usize,
+    /// 本次回滚是否实际消费到操作记录。
+    pub had_operations: bool,
+    /// 回滚明细报告。
+    pub report: RollbackReport,
+}
+
+/// 确定性执行「触发 `/stop` → 串行化回滚闸 → 等待在途工具排空 → 原子消费日志 → 逆序回滚」。
+///
+/// 消除三类并发退出竞态：
+/// 1. 在途工具尚未退出就回滚，导致工具尾写覆盖刚恢复的文件；
+/// 2. 多个并发 `/stop` 同时快照同一份日志导致重复恢复/删除报错；
+/// 3. `snapshot()` 与 `clear()` 之间非原子窗口丢失在途工具刚提交的记录。
+pub async fn stop_and_rollback(
+    signal: &StopSignal,
+    journal: &std::sync::Mutex<OpJournal>,
+    rollback_lock: &tokio::sync::Mutex<()>,
+    drain_timeout: Duration,
+) -> StopRollbackOutcome {
+    signal.trigger();
+    let _serial = rollback_lock.lock().await;
+    let drained = signal.wait_drained(drain_timeout).await;
+    let remaining_in_flight = signal.in_flight();
+    let drained_journal = {
+        let mut guard = journal.lock().unwrap_or_else(|e| e.into_inner());
+        guard.take_all()
+    };
+    let had_operations = !drained_journal.is_empty();
+    let report = if had_operations {
+        rollback(&drained_journal).await
+    } else {
+        RollbackReport::default()
+    };
+    StopRollbackOutcome {
+        drained,
+        remaining_in_flight,
+        had_operations,
+        report,
     }
 }
 
@@ -244,7 +360,7 @@ async fn restore_from_backup(backup: &Path, target: &Path) -> Result<(), String>
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
 
     let cmd = format!(
-        "zstd -d -c {} | tar -C {} -xf -",
+        "set -o pipefail; zstd -d -c {} | tar -C {} -xf -",
         shell_quote(&backup.to_string_lossy()),
         shell_quote(&parent.to_string_lossy()),
     );
@@ -625,5 +741,331 @@ mod tests {
             "单目标备份上限不该超过 500MB"
         );
         assert!(crate::agent::MAX_BACKUP_TARGET_MB >= 10, "也不该小到没意义");
+    }
+
+    /// 辅助：用与 `yq-core::ops` 相同的 `tar | zstd` 格式创建测试备份。
+    async fn make_tar_zst_backup(parent: &Path, name: &str, backup: &Path) -> bool {
+        let cmd = format!(
+            "set -o pipefail; tar -C {} -cf - {} | zstd -q -3 -o {}",
+            shell_quote(&parent.to_string_lossy()),
+            shell_quote(name),
+            shell_quote(&backup.to_string_lossy()),
+        );
+        match tokio::process::Command::new("bash")
+            .arg("-c")
+            .arg(&cmd)
+            .status()
+            .await
+        {
+            Ok(st) => st.success() && backup.exists(),
+            Err(_) => false,
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_rollback_waits_for_inflight_tool_exit_window_deterministically() {
+        let dir = std::env::temp_dir().join(format!(
+            "yq_stop_drain_barrier_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let new_file = dir.join("late_created.txt");
+        let journal = Arc::new(std::sync::Mutex::new(OpJournal::new()));
+        let rollback_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let signal = StopSignal::new();
+
+        let started = Arc::new(tokio::sync::Notify::new());
+        let started_t = Arc::clone(&started);
+        let signal_t = signal.clone();
+        let journal_t = Arc::clone(&journal);
+        let target_t = new_file.clone();
+
+        let worker = tokio::spawn(async move {
+            let _guard = signal_t.enter_tool();
+            started_t.notify_one();
+            // 模拟工具在 /stop 退出窗口内有 25ms 收尾才退出并写盘
+            signal_t.wait().await;
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            journal_t.lock().unwrap().push(OpRecord {
+                op_type: "write".into(),
+                target: target_t.to_string_lossy().to_string(),
+                backup_path: PathBuf::new(),
+                existed_before: false,
+            });
+            std::fs::write(&target_t, "dirty-after-stop").unwrap();
+        });
+
+        started.notified().await;
+        let outcome =
+            stop_and_rollback(&signal, &journal, &rollback_lock, Duration::from_secs(2)).await;
+        worker.await.unwrap();
+
+        assert!(outcome.drained, "回滚必须等到在途工具完全退出");
+        assert_eq!(outcome.remaining_in_flight, 0);
+        assert!(outcome.had_operations);
+        assert_eq!(outcome.report.deleted, 1);
+        assert!(outcome.report.is_clean());
+        assert!(
+            !new_file.exists(),
+            "带排空屏障的 /stop 回滚必须彻底清除退出窗口内新建的文件"
+        );
+        assert!(journal.lock().unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// GAP-14 压力测试：多工具并发退出窗口 × 24 轮 × 并发重复 /stop 风暴，验证回滚 100% 确定性。
+    #[tokio::test]
+    async fn stress_multi_tool_concurrent_exit_window_and_duplicate_stop_storm() {
+        let root = std::env::temp_dir().join(format!(
+            "yq_stop_stress_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+
+        // 先探测环境是否有 tar + zstd
+        let probe_file = root.join("probe.txt");
+        let probe_bak = root.join("probe.tar.zst");
+        std::fs::write(&probe_file, "probe").unwrap();
+        let has_tar_zstd = make_tar_zst_backup(&root, "probe.txt", &probe_bak).await;
+
+        const ROUNDS: usize = 24;
+        const TOOLS_PER_ROUND: usize = 6;
+        const STOP_CALLERS: usize = 4;
+
+        for round in 0..ROUNDS {
+            let round_dir = root.join(format!("r{round}"));
+            std::fs::create_dir_all(&round_dir).unwrap();
+
+            let signal = StopSignal::new();
+            let journal = Arc::new(std::sync::Mutex::new(OpJournal::new()));
+            let rollback_lock = Arc::new(tokio::sync::Mutex::new(()));
+            let ready = Arc::new(tokio::sync::Barrier::new(TOOLS_PER_ROUND + 1));
+
+            // 预建 2 个既有文件（若环境支持 tar/zstd 则做真备份）+ 4 个新建文件目标
+            let mut existing_targets = Vec::new();
+            let mut new_targets = Vec::new();
+            let mut handles = Vec::new();
+
+            for i in 0..TOOLS_PER_ROUND {
+                let sig = signal.clone();
+                let j = Arc::clone(&journal);
+                let b = Arc::clone(&ready);
+                let delay_ms = ((round * 7 + i * 3) % 15) as u64;
+
+                if has_tar_zstd && i < 2 {
+                    let fname = format!("existing_{i}.txt");
+                    let target = round_dir.join(&fname);
+                    let bak = round_dir.join(format!("existing_{i}.tar.zst"));
+                    let original = format!("ORIGINAL-r{round}-f{i}");
+                    std::fs::write(&target, &original).unwrap();
+                    assert!(make_tar_zst_backup(&round_dir, &fname, &bak).await);
+                    existing_targets.push((target.clone(), original));
+
+                    handles.push(tokio::spawn(async move {
+                        let _g = sig.enter_tool();
+                        // 执行前先登记快照，再并发进入写窗口
+                        j.lock().unwrap().push(OpRecord {
+                            op_type: "edit".into(),
+                            target: target.to_string_lossy().to_string(),
+                            backup_path: bak,
+                            existed_before: true,
+                        });
+                        b.wait().await;
+                        tokio::select! {
+                            biased;
+                            _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {
+                                let _ = std::fs::write(&target, format!("MUTATED-r{round}-f{i}"));
+                            }
+                            _ = sig.wait() => {
+                                // 模拟子进程/写缓冲在收到中断后短暂收尾再退出
+                                tokio::time::sleep(Duration::from_millis(delay_ms % 5)).await;
+                                let _ = std::fs::write(&target, format!("TAIL-WRITE-r{round}-f{i}"));
+                            }
+                        }
+                    }));
+                } else {
+                    let target = round_dir.join(format!("created_{i}.txt"));
+                    new_targets.push(target.clone());
+
+                    handles.push(tokio::spawn(async move {
+                        let _g = sig.enter_tool();
+                        j.lock().unwrap().push(OpRecord {
+                            op_type: "write".into(),
+                            target: target.to_string_lossy().to_string(),
+                            backup_path: PathBuf::new(),
+                            existed_before: false,
+                        });
+                        b.wait().await;
+                        tokio::select! {
+                            biased;
+                            _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {
+                                let _ = std::fs::write(&target, format!("NEW-r{round}-f{i}"));
+                            }
+                            _ = sig.wait() => {
+                                tokio::time::sleep(Duration::from_millis(delay_ms % 4)).await;
+                                let _ = std::fs::write(&target, format!("NEW-TAIL-r{round}-f{i}"));
+                            }
+                        }
+                    }));
+                }
+            }
+
+            // 等待全部工具进入在途窗口，错峰触发并发 /stop 风暴
+            ready.wait().await;
+            if round % 3 != 0 {
+                tokio::time::sleep(Duration::from_millis((round % 5) as u64)).await;
+            }
+
+            let mut stop_tasks = Vec::new();
+            for _ in 0..STOP_CALLERS {
+                let s = signal.clone();
+                let j = Arc::clone(&journal);
+                let l = Arc::clone(&rollback_lock);
+                stop_tasks.push(tokio::spawn(async move {
+                    stop_and_rollback(&s, &j, &l, Duration::from_secs(3)).await
+                }));
+            }
+
+            let mut total_had_ops = 0usize;
+            for st in stop_tasks {
+                let out = st.await.unwrap();
+                assert!(out.drained, "round {round}: /stop 必须等在途工具全部排空");
+                assert_eq!(out.remaining_in_flight, 0);
+                assert!(
+                    out.report.is_clean(),
+                    "round {round}: 并发 /stop 不得出现回滚失败: {:?}",
+                    out.report.failures
+                );
+                if out.had_operations {
+                    total_had_ops += 1;
+                }
+            }
+            for h in handles {
+                h.await.unwrap();
+            }
+
+            assert_eq!(
+                total_had_ops, 1,
+                "round {round}: 并发 /stop 风暴下必须恰好由 1 个调用者原子消费日志并执行回滚"
+            );
+            assert!(
+                journal.lock().unwrap().is_empty(),
+                "round {round}: 回滚后 journal 必须为空"
+            );
+            for (path, orig) in &existing_targets {
+                let got = std::fs::read_to_string(path).unwrap();
+                assert_eq!(
+                    &got,
+                    orig,
+                    "round {round}: 既有文件 {} 必须精确恢复原始字节",
+                    path.display()
+                );
+            }
+            for path in &new_targets {
+                assert!(
+                    !path.exists(),
+                    "round {round}: 新建文件 {} 必须被确定性删除",
+                    path.display()
+                );
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 边界测试：多层修改同一文件（v0 → v1 → v2）及「新建后二次编辑」的严格 LIFO 回滚。
+    #[tokio::test]
+    async fn rollback_multilayer_same_file_is_strictly_lifo() {
+        let dir = std::env::temp_dir().join(format!(
+            "yq_stop_lifo_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let existing = dir.join("config.toml");
+        let bak_v0 = dir.join("config_v0.tar.zst");
+        let bak_v1 = dir.join("config_v1.tar.zst");
+        std::fs::write(&existing, "version=0\n").unwrap();
+        if !make_tar_zst_backup(&dir, "config.toml", &bak_v0).await {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        std::fs::write(&existing, "version=1\n").unwrap();
+        assert!(make_tar_zst_backup(&dir, "config.toml", &bak_v1).await);
+        std::fs::write(&existing, "version=2\n").unwrap();
+
+        // 同时模拟「新建 temp.txt → 再次编辑 temp.txt」
+        let created = dir.join("temp.txt");
+        let bak_created_v1 = dir.join("temp_v1.tar.zst");
+        std::fs::write(&created, "first").unwrap();
+        assert!(make_tar_zst_backup(&dir, "temp.txt", &bak_created_v1).await);
+        std::fs::write(&created, "second").unwrap();
+
+        let mut j = OpJournal::new();
+        j.push(OpRecord {
+            op_type: "edit".into(),
+            target: existing.to_string_lossy().to_string(),
+            backup_path: bak_v0,
+            existed_before: true,
+        });
+        j.push(OpRecord {
+            op_type: "edit".into(),
+            target: existing.to_string_lossy().to_string(),
+            backup_path: bak_v1,
+            existed_before: true,
+        });
+        j.push(OpRecord {
+            op_type: "write".into(),
+            target: created.to_string_lossy().to_string(),
+            backup_path: PathBuf::new(),
+            existed_before: false,
+        });
+        j.push(OpRecord {
+            op_type: "edit".into(),
+            target: created.to_string_lossy().to_string(),
+            backup_path: bak_created_v1,
+            existed_before: true,
+        });
+
+        let report = rollback(&j).await;
+        assert!(report.is_clean(), "{:?}", report.failures);
+        assert_eq!(report.restored, 3);
+        assert_eq!(report.deleted, 1);
+        assert_eq!(std::fs::read_to_string(&existing).unwrap(), "version=0\n");
+        assert!(
+            !created.exists(),
+            "新建后又被编辑的文件逆序回滚后必须被删除"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 边界测试：忽略 StopSignal 的卡死工具触发排空超时时，必须诚实报告 `drained=false` 且不永久挂起。
+    #[tokio::test]
+    async fn stop_and_rollback_reports_drain_timeout_honestly() {
+        let signal = StopSignal::new();
+        let journal = std::sync::Mutex::new(OpJournal::new());
+        let rollback_lock = tokio::sync::Mutex::new(());
+
+        // 模拟一个尚未释放的在途工具守卫
+        let _stuck_guard = signal.enter_tool();
+        let outcome =
+            stop_and_rollback(&signal, &journal, &rollback_lock, Duration::from_millis(40)).await;
+        assert!(!outcome.drained, "在途守卫未释放时必须诚实报告排空超时");
+        assert_eq!(outcome.remaining_in_flight, 1);
+        assert!(signal.is_stopped());
     }
 }

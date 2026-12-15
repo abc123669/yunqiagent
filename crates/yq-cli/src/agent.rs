@@ -491,6 +491,8 @@ pub struct Agent {
     backup_queue: yq_core::ops::BackupQueue,
     /// 本会话的可回滚操作日志（供 `/stop` 回滚）
     journal: Arc<std::sync::Mutex<crate::stop::OpJournal>>,
+    /// 串行化本会话并发 `/stop` 回滚的异步锁（消除并发回滚与清理窗口竞态）
+    rollback_lock: Arc<tokio::sync::Mutex<()>>,
     /// 是否启用操作前备份（关闭可省 IO，但 /stop 无法回滚）
     backup_enabled: bool,
     /// 数据库连接池（仅用于工具调用审计）。
@@ -714,6 +716,7 @@ impl Agent {
             usage: Arc::new(std::sync::Mutex::new(UsageStats::default())),
             backup_queue,
             journal: Arc::new(std::sync::Mutex::new(crate::stop::OpJournal::new())),
+            rollback_lock: Arc::new(tokio::sync::Mutex::new(())),
             backup_enabled: true,
             pool,
             memories,
@@ -737,7 +740,8 @@ impl Agent {
     }
 
     pub fn restrict_remote_tools(&mut self) {
-        self.tools.retain(&["memory", "todo", "ask_user"]);
+        self.tools
+            .retain(&["memory", "todo", "ask_user", "timezone"]);
         self.native_tools = build_tools_array(&self.tools.definitions());
     }
 
@@ -759,7 +763,8 @@ impl Agent {
         }
     }
 
-    /// 取本会话的操作日志快照（供 `/stop` 回滚）。
+    /// 取本会话的操作日志快照（供单测与诊断观测；生产 `/stop` 走 `stop_and_rollback` 原子消费）。
+    #[cfg(test)]
     pub fn journal_snapshot(&self) -> crate::stop::OpJournal {
         let mut out = crate::stop::OpJournal::new();
         if let Ok(j) = self.journal.lock() {
@@ -775,6 +780,16 @@ impl Agent {
         if let Ok(mut j) = self.journal.lock() {
             j.clear();
         }
+    }
+
+    /// 确定性执行 `/stop` 中断、等待在途工具退出排空并原子消费操作日志逆序回滚。
+    pub async fn stop_and_rollback(
+        &self,
+        signal: &crate::stop::StopSignal,
+        drain_timeout: std::time::Duration,
+    ) -> crate::stop::StopRollbackOutcome {
+        crate::stop::stop_and_rollback(signal, &self.journal, &self.rollback_lock, drain_timeout)
+            .await
     }
 
     /// 无边界时原样使用调用方给出的路径。有边界时先展开 `~` 再收进工作区，
@@ -1811,6 +1826,36 @@ impl Agent {
                 let run: Vec<ToolCallItem> = items[idx..end].to_vec();
                 idx = end;
 
+                // 写类工具执行前落一条 `pending_tool` 检查点：若进程崩溃于工具中途，
+                // 恢复侧会精确看到「已开始但结果未知」的工具，必须经人工对账确认，绝不自动重放。
+                if !run_is_readonly && run.len() == 1 {
+                    if let Ok(mut guard) = self.checkpoint.lock() {
+                        if let Some(store) = guard.as_mut() {
+                            let pending = crate::checkpoint::ToolCallSummary::new(
+                                &run[0].call.tool,
+                                run[0].call.arguments.to_string(),
+                                "unknown",
+                            );
+                            let mut rec =
+                                crate::checkpoint::record(store.task_id(), "executing", Vec::new());
+                            let (retained, total_tools) =
+                                truncate_checkpoint_tools(&checkpoint_tools);
+                            rec.completed_tools = retained;
+                            rec.pending_tool = Some(pending);
+                            rec.output_tokens_used = output_tokens_used;
+                            if let Ok(cfg) = self.llm.snapshot() {
+                                rec.provider = format!("{}:{}", cfg.base_url, cfg.model);
+                            }
+                            rec.note = Some(format!(
+                                "正在执行 {}（{}）",
+                                run[0].call.tool,
+                                checkpoint_note(tool_invocations, total_tools)
+                            ));
+                            let _ = store.save(&rec);
+                        }
+                    }
+                }
+
                 // ── 执行本组：每个分支内部都与 stop 竞争（保持 /stop 立即生效）──
                 let outcomes: Vec<ExecOutcome> = if run.len() == 1 {
                     // 单条（含全部写类工具）：串行路径
@@ -1833,6 +1878,7 @@ impl Agent {
 
                 // ── 按顺序落账：备份日志 / 审计 / 证据串 / 进度通知 / 历史回写 ──
                 let mut await_user_question: Option<String> = None;
+                let mut interrupted_pending: Option<crate::checkpoint::ToolCallSummary> = None;
                 for (it, out) in run.iter().zip(outcomes.iter()) {
                     let result = &out.result;
                     let was_interrupted = out.interrupted;
@@ -1848,12 +1894,8 @@ impl Agent {
                         }
                     }
 
-                    // 备份登记内存日志（供 /stop 回滚）
-                    if let Some(record) = &out.snapshot {
-                        if let Ok(mut j) = self.journal.lock() {
-                            j.push(record.clone());
-                        }
-                    }
+                    // 快照已在 `prepare_and_execute` 执行真实工具前预先登记进 `self.journal`，
+                    // 保证 `/stop` 排空屏障后绝不遗漏任何在途写操作的回滚记录。
 
                     // 重复调用统计（与旧版口径一致：连续相同调用计数）
                     let fp = call_fingerprint(&it.call);
@@ -1920,11 +1962,19 @@ impl Agent {
 
                     // 检查点摘要（仅在启用持久化检查点时累积，避免无谓开销）
                     if self.checkpoint.lock().map(|g| g.is_some()).unwrap_or(false) {
-                        checkpoint_tools.push(crate::checkpoint::ToolCallSummary::new(
-                            &it.call.tool,
-                            it.call.arguments.to_string(),
-                            if result.is_error { "error" } else { "ok" },
-                        ));
+                        if was_interrupted {
+                            interrupted_pending = Some(crate::checkpoint::ToolCallSummary::new(
+                                &it.call.tool,
+                                it.call.arguments.to_string(),
+                                "unknown",
+                            ));
+                        } else {
+                            checkpoint_tools.push(crate::checkpoint::ToolCallSummary::new(
+                                &it.call.tool,
+                                it.call.arguments.to_string(),
+                                if result.is_error { "error" } else { "ok" },
+                            ));
+                        }
                     }
                 }
 
@@ -1935,12 +1985,17 @@ impl Agent {
                 // 已完成的外部副作用不会被自动重放（`pending_tool` 需人工对账）。
                 if let Ok(mut guard) = self.checkpoint.lock() {
                     if let Some(store) = guard.as_mut() {
-                        let mut rec =
-                            crate::checkpoint::record(store.task_id(), "executing", Vec::new());
+                        let phase = if interrupted_pending.is_some() || stop.is_stopped() {
+                            "interrupted"
+                        } else {
+                            "executing"
+                        };
+                        let mut rec = crate::checkpoint::record(store.task_id(), phase, Vec::new());
                         // R22a：只保留最近 MAX_CHECKPOINT_TOOLS_RETAINED 条，
                         // 单条记录有界 → 每轮克隆有界（否则整段循环 O(n²)）。
                         let (retained, total_tools) = truncate_checkpoint_tools(&checkpoint_tools);
                         rec.completed_tools = retained;
+                        rec.pending_tool = interrupted_pending.clone();
                         rec.output_tokens_used = output_tokens_used;
                         if let Ok(cfg) = self.llm.snapshot() {
                             rec.provider = format!("{}:{}", cfg.base_url, cfg.model);
@@ -2363,9 +2418,21 @@ impl Agent {
             };
         }
 
+        // 进入在途工具窗口：RAII 守卫覆盖快照、执行与取消退出全过程，
+        // 保证 `/stop` 回滚必等本调用彻底退出后才碰磁盘。
+        let _in_flight = stop.enter_tool();
+        if stop.is_stopped() {
+            return ExecOutcome {
+                result: ToolOutcome {
+                    content: "（执行被 /stop 中断）".to_string(),
+                    is_error: true,
+                },
+                snapshot: None,
+                interrupted: true,
+            };
+        }
+
         // ── 危险操作：执行前做快照备份（供 /stop 回滚）──
-        //
-        // 这里**只登记内存日志**（调用方负责 push），落库由审计统一负责。
         let snapshot = match self.snapshot_before(call).await {
             Ok(snapshot) => snapshot,
             Err(reason) => {
@@ -2380,14 +2447,33 @@ impl Agent {
             }
         };
 
-        // 预置结果（参数非法）：跳过真实执行，直接当失败回传。
-        // 仍先做快照登记以保持流程一致（preset 必为失败，无副作用）。
+        // 预置结果（参数非法）：跳过真实执行，直接当失败回传（无磁盘副作用，不进 journal）。
         if let Some(p) = preset {
             return ExecOutcome {
                 result: p,
                 snapshot,
                 interrupted: false,
             };
+        }
+
+        // 若快照期间已触发 /stop，直接中止，不再启动工具副作用。
+        if stop.is_stopped() {
+            return ExecOutcome {
+                result: ToolOutcome {
+                    content: "（执行被 /stop 中断）".to_string(),
+                    is_error: true,
+                },
+                snapshot,
+                interrupted: true,
+            };
+        }
+
+        // 在真正执行工具写副作用**之前**把快照预先写入 journal，
+        // 避免工具在 `/stop` 退出窗口内已修改磁盘但回滚快照尚未入账的竞态。
+        if let Some(ref record) = snapshot {
+            if let Ok(mut j) = self.journal.lock() {
+                j.push(record.clone());
+            }
         }
 
         // 与中断信号竞争（立即停止，不等执行跑完）

@@ -176,6 +176,7 @@ impl Default for RemoteAuthConfig {
                 "todo".into(),
                 "ask_user".into(),
                 "persona".into(),
+                "timezone".into(),
             ],
             confirm_write_tools: vec![
                 "write".into(),

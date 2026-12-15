@@ -268,7 +268,7 @@ enum Command {
         init: bool,
     },
 
-    /// 查看单机 Agent 持久化检查点（崩溃后可恢复进度）
+    /// 查看或人工确认对账单机 Agent 持久化检查点（崩溃后受控恢复，绝不自动重放副作用）
     Checkpoint {
         /// 检查点目录（默认 ~/.yunqiagent/checkpoints）
         #[arg(long)]
@@ -279,6 +279,9 @@ enum Command {
         /// 每个任务最多显示多少条
         #[arg(long, default_value_t = 5)]
         limit: usize,
+        /// 可选子命令：`inspect`（只读对账分析）或 `reconcile`（人工确认对账落盘）
+        #[command(subcommand)]
+        action: Option<CheckpointAction>,
     },
 
     /// 启动统一本地/内网 HTTP + WebSocket 跨端网关（实时会话同步、主动推送、状态与审计查询）
@@ -296,6 +299,70 @@ enum Command {
 enum ProposalReview {
     Accept,
     Reject,
+}
+
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum CheckpointDispositionArg {
+    /// 未决工具副作用已人工核实生效（记入已完成清单，不重放）
+    Applied,
+    /// 未决工具未生效或已人工回滚清理（清除未决标记，不自动重放）
+    #[value(name = "not-applied", alias = "not_applied")]
+    NotApplied,
+    /// 中止该检查点任务，不再恢复
+    Aborted,
+}
+
+impl From<CheckpointDispositionArg> for crate::checkpoint::PendingDisposition {
+    fn from(arg: CheckpointDispositionArg) -> Self {
+        match arg {
+            CheckpointDispositionArg::Applied => Self::Applied,
+            CheckpointDispositionArg::NotApplied => Self::NotApplied,
+            CheckpointDispositionArg::Aborted => Self::Aborted,
+        }
+    }
+}
+
+#[derive(Subcommand, Debug)]
+enum CheckpointAction {
+    /// 只读分析单个任务的最新检查点、撕裂行计数、未决工具与对账要求（不写磁盘）
+    Inspect {
+        /// 检查点目录（默认 ~/.yunqiagent/checkpoints）
+        #[arg(long)]
+        dir: Option<std::path::PathBuf>,
+        /// 目标任务 ID
+        #[arg(long)]
+        task_id: String,
+        /// 输出结构化 JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// 人工确认对账并追加受控恢复记录（必须提供 --operator、--evidence 与 --confirm；绝不自动重放副作用）
+    Reconcile {
+        /// 检查点目录（默认 ~/.yunqiagent/checkpoints）
+        #[arg(long)]
+        dir: Option<std::path::PathBuf>,
+        /// 目标任务 ID
+        #[arg(long)]
+        task_id: String,
+        /// 若最新检查点含未决工具（结果未知），必填其人工核实处置结论
+        #[arg(long, value_enum)]
+        pending_disposition: Option<CheckpointDispositionArg>,
+        /// 可选 CAS 保护：期望的源检查点 occurred_at_ms，防止并发变更导致陈旧对账
+        #[arg(long)]
+        expected_ms: Option<u64>,
+        /// 执行核实与确认的操作员标识
+        #[arg(long)]
+        operator: String,
+        /// 现场核实证据/说明（落盘前经 yq-redact 自动脱敏）
+        #[arg(long)]
+        evidence: String,
+        /// 显式人工确认开关；不传则 fail-closed 仅提示并拒绝落盘
+        #[arg(long)]
+        confirm: bool,
+        /// 输出结构化 JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -584,7 +651,34 @@ async fn main() -> Result<()> {
             dir,
             task_id,
             limit,
-        } => cmd_checkpoint(dir, task_id, limit),
+            action,
+        } => match action {
+            None => cmd_checkpoint(dir, task_id, limit),
+            Some(CheckpointAction::Inspect {
+                dir: sub_dir,
+                task_id: sub_task_id,
+                json,
+            }) => cmd_checkpoint_inspect(sub_dir.or(dir), &sub_task_id, json),
+            Some(CheckpointAction::Reconcile {
+                dir: sub_dir,
+                task_id: sub_task_id,
+                pending_disposition,
+                expected_ms,
+                operator,
+                evidence,
+                confirm,
+                json,
+            }) => cmd_checkpoint_reconcile(
+                sub_dir.or(dir),
+                &sub_task_id,
+                pending_disposition.map(Into::into),
+                expected_ms,
+                &operator,
+                &evidence,
+                confirm,
+                json,
+            ),
+        },
         Command::Gateway { bind, token } => gateway::run_gateway(bind, token).await,
     }
 }
@@ -646,6 +740,16 @@ fn cmd_config(init: bool) -> Result<()> {
     Ok(())
 }
 
+fn resolve_checkpoint_dir(dir: Option<std::path::PathBuf>) -> std::path::PathBuf {
+    dir.or_else(|| {
+        std::env::var("YQ_CHECKPOINT_DIR")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(std::path::PathBuf::from)
+    })
+    .unwrap_or_else(|| AppConfig::home_dir().join(crate::checkpoint::DEFAULT_CHECKPOINT_DIR))
+}
+
 /// `checkpoint`：查看单机 Agent 持久化检查点（崩溃后可恢复进度）。
 ///
 /// 纯查看命令：只读加载，不会创建检查点文件。
@@ -654,14 +758,7 @@ fn cmd_checkpoint(
     task_id: Option<String>,
     limit: usize,
 ) -> Result<()> {
-    let dir = dir
-        .or_else(|| {
-            std::env::var("YQ_CHECKPOINT_DIR")
-                .ok()
-                .filter(|v| !v.trim().is_empty())
-                .map(std::path::PathBuf::from)
-        })
-        .unwrap_or_else(|| AppConfig::home_dir().join(crate::checkpoint::DEFAULT_CHECKPOINT_DIR));
+    let dir = resolve_checkpoint_dir(dir);
 
     if !dir.exists() {
         println!("检查点目录不存在: {}", dir.display());
@@ -710,12 +807,109 @@ fn cmd_checkpoint(
                     pending.tool
                 );
             }
+            if let Some(recon) = &rec.reconciliation {
+                println!(
+                    "      ✓ 人工对账: operator={} confirmed={} disposition={} evidence={}",
+                    yq_redact::redact_secrets(&recon.operator),
+                    recon.confirmed_by_human,
+                    recon
+                        .pending_disposition
+                        .map(|d| d.as_str())
+                        .unwrap_or("none"),
+                    yq_redact::redact_secrets(&recon.evidence),
+                );
+            }
         }
         shown += 1;
     }
     if shown == 0 {
         println!("没有匹配的检查点任务。");
     }
+    Ok(())
+}
+
+/// `checkpoint inspect`：只读分析任务检查点、撕裂行与人工对账要求（不写盘）。
+fn cmd_checkpoint_inspect(
+    dir: Option<std::path::PathBuf>,
+    task_id: &str,
+    json: bool,
+) -> Result<()> {
+    crate::checkpoint::validate_task_id(task_id)?;
+    let dir = resolve_checkpoint_dir(dir);
+    let path = dir.join(format!("{task_id}.jsonl"));
+    if !path.exists() {
+        anyhow::bail!("未找到任务检查点文件: {}", path.display());
+    }
+    let inspection = crate::checkpoint::inspect_file(&path, task_id)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&inspection)?);
+        return Ok(());
+    }
+
+    println!("== 检查点只读对账视图: {} ==", inspection.task_id);
+    println!("  文件: {}", path.display());
+    println!(
+        "  行数统计: 总计 {} / 有效 {} / 撕裂跳过 {}",
+        inspection.total_lines, inspection.valid_records, inspection.corrupted_lines
+    );
+    println!("  恢复状态: {:?}", inspection.status);
+    println!(
+        "  自动重放策略: {}（绝不自动重放外部副作用）",
+        inspection.auto_replay_policy
+    );
+    if let Some(ref latest) = inspection.latest {
+        println!(
+            "  最新记录: occurred_at_ms={} phase={} completed_tools={} output_tokens={}",
+            latest.occurred_at_ms,
+            latest.phase,
+            latest.completed_tools.len(),
+            latest.output_tokens_used
+        );
+        if let Some(ref pending) = latest.pending_tool {
+            println!(
+                "  ⚠️ 未决工具: {} | outcome={} | args={}",
+                pending.tool,
+                pending.outcome,
+                yq_redact::redact_secrets(&pending.arguments_preview)
+            );
+            println!(
+                "  下一步：请人工核实现场后执行 `yunqiagent checkpoint reconcile --task-id {} --expected-ms {} --pending-disposition applied|not-applied|aborted --operator <你> --evidence <核实依据> --confirm`",
+                task_id, latest.occurred_at_ms
+            );
+        }
+    }
+    Ok(())
+}
+
+/// `checkpoint reconcile`：人工确认对账并追加受控恢复记录（fail-closed）。
+#[allow(clippy::too_many_arguments)]
+fn cmd_checkpoint_reconcile(
+    dir: Option<std::path::PathBuf>,
+    task_id: &str,
+    pending_disposition: Option<crate::checkpoint::PendingDisposition>,
+    expected_ms: Option<u64>,
+    operator: &str,
+    evidence: &str,
+    confirm: bool,
+    json: bool,
+) -> Result<()> {
+    let dir = resolve_checkpoint_dir(dir);
+    let req = crate::checkpoint::ReconcileRequest {
+        expected_occurred_at_ms: expected_ms,
+        pending_disposition,
+        operator: operator.to_string(),
+        evidence: evidence.to_string(),
+        confirmed: confirm,
+    };
+    let reconciled = crate::checkpoint::reconcile_checkpoint(&dir, task_id, &req)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&reconciled)?);
+        return Ok(());
+    }
+    println!(
+        "✓ 检查点人工确认对账已落盘: task_id={} phase={} occurred_at_ms={}（未自动重放任何历史副作用）",
+        reconciled.task_id, reconciled.phase, reconciled.occurred_at_ms
+    );
     Ok(())
 }
 
@@ -2515,37 +2709,45 @@ impl SessionStore {
 /// **只作用于传入的这一个会话的 Agent**（R18 的关键语义）：取该实例自己的
 /// journal 快照逆序回滚，然后清空它——其他会话的备份记录不受波及。
 /// 该会话从未建过 Agent（没发过普通消息）时返回无操作文案。
-async fn stop_rollback_notice(agent: Option<&Agent>) -> String {
+async fn stop_rollback_notice(agent: Option<&Agent>, signal: &crate::stop::StopSignal) -> String {
+    signal.trigger();
     let Some(agent) = agent else {
         return "已中断当前任务（本轮没有需要回滚的操作）。".to_string();
     };
-    let journal = agent.journal_snapshot();
-    let report = if journal.is_empty() {
-        None
+    let outcome = agent
+        .stop_and_rollback(signal, crate::stop::DEFAULT_STOP_DRAIN_TIMEOUT)
+        .await;
+    let drain_note = if outcome.drained {
+        String::new()
     } else {
-        Some(crate::stop::rollback(&journal).await)
+        format!(
+            "\n（注意：等待在途工具退出超时，仍有 {} 个操作未确认完全退出，请人工复核现场）",
+            outcome.remaining_in_flight
+        )
     };
-    agent.clear_journal();
 
-    match &report {
-        Some(r) => format!(
-            "已中断当前任务。\n回滚结果：{}{}",
-            r.summary(),
-            if r.is_clean() {
-                String::new()
-            } else {
-                format!(
-                    "\n（失败项：{}）",
-                    r.failures
-                        .iter()
-                        .map(|(t, e)| format!("{} — {}", t, e))
-                        .collect::<Vec<_>>()
-                        .join("；")
-                )
-            }
-        ),
-        None => "已中断当前任务（本轮没有需要回滚的操作）。".to_string(),
+    if !outcome.had_operations {
+        return format!("已中断当前任务（本轮没有需要回滚的操作）。{drain_note}");
     }
+
+    let r = &outcome.report;
+    format!(
+        "已中断当前任务。\n回滚结果：{}{}{}",
+        r.summary(),
+        if r.is_clean() {
+            String::new()
+        } else {
+            format!(
+                "\n（失败项：{}）",
+                r.failures
+                    .iter()
+                    .map(|(t, e)| format!("{} — {}", t, e))
+                    .collect::<Vec<_>>()
+                    .join("；")
+            )
+        },
+        drain_note
+    )
 }
 
 /// 把会话键压平成合法文件名（检查点 task_id 用）。
@@ -3898,8 +4100,7 @@ async fn cmd_serve(
                 // 锁外回滚（备份恢复可能跑 shell，慢路径不占共享锁）
                 (signal, s.agent_ref(&key))
             };
-            signal.trigger();
-            let notice = stop_rollback_notice(agent_opt.as_deref()).await;
+            let notice = stop_rollback_notice(agent_opt.as_deref(), &signal).await;
             let plain = yq_qq::markdown_to_plain(&notice);
             let action = match msg.kind {
                 yq_qq::MessageKind::Group => {
@@ -4574,8 +4775,7 @@ async fn cmd_serve_official(probe: bool) -> Result<()> {
                 let signal = s.signal_for(&key);
                 (signal, s.agent_ref(&key))
             };
-            signal.trigger();
-            let notice = stop_rollback_notice(agent_opt.as_deref()).await;
+            let notice = stop_rollback_notice(agent_opt.as_deref(), &signal).await;
             let plain = yq_qq::markdown_to_plain(&notice);
             let body = yq_qqofficial::api::SendMessageBody::reply(
                 &plain,
@@ -6187,7 +6387,9 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn stop_notice_without_agent_says_nothing_rolled_back() {
         // 会话从没发过普通消息（没有 Agent 实例）时 /stop 不得 panic
-        let notice = stop_rollback_notice(None).await;
+        let signal = crate::stop::StopSignal::new();
+        let notice = stop_rollback_notice(None, &signal).await;
+        assert!(signal.is_stopped(), "无 Agent 时也必须触发 StopSignal");
         assert!(notice.contains("已中断"), "实得: {notice}");
         assert!(notice.contains("没有需要回滚"), "实得: {notice}");
     }

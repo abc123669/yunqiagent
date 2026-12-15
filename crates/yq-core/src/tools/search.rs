@@ -27,9 +27,9 @@ use super::{Tool, ToolDefinition};
 use crate::error::ToolError;
 
 /// 参数 JSON Schema —— 编译期字面量，直接进固定区。
-pub const SEARCH_INPUT_SCHEMA: &str = r#"{"type":"object","properties":{"path":{"type":"string","description":"检索起点目录，默认当前目录（须在工作区内）"},"name":{"type":"string","description":"按文件名匹配的子串（大小写不敏感）"},"content":{"type":"string","description":"按文件内容匹配的子串（大小写不敏感）"},"max_results":{"type":"integer","description":"最多返回多少条命中，默认 50，上限 200"}},"required":[]}"#;
+pub const SEARCH_INPUT_SCHEMA: &str = r#"{"type":"object","properties":{"path":{"type":"string","description":"检索起点目录，默认当前目录（须在工作区内）"},"name":{"type":"string","description":"按文件名匹配的子串或正则（默认大小写不敏感纯子串）"},"content":{"type":"string","description":"按文件内容匹配的子串或正则（默认大小写不敏感纯子串）"},"regex":{"type":"boolean","description":"是否将 name 与 content 按正则表达式匹配，默认 false（纯子串）"},"case_sensitive":{"type":"boolean","description":"是否区分大小写，默认 false（大小写不敏感）"},"max_results":{"type":"integer","description":"最多返回多少条命中，默认 50，上限 200"}},"required":[]}"#;
 
-pub const DESCRIPTION: &str = "在工作区里按文件名或文件内容找东西（纯子串、大小写不敏感）。name 与 content 至少给一个；不跟随符号链接，大文件与二进制跳过";
+pub const DESCRIPTION: &str = "在工作区里按文件名或文件内容找东西（默认纯子串大小写不敏感，可传 regex=true 开启线性时间正则匹配、case_sensitive=true 区分大小写）。name 与 content 至少给一个；不跟随符号链接，大文件与二进制跳过";
 
 /// 单文件读取上限：超过即跳过（正文检索不读大文件）。
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
@@ -55,41 +55,92 @@ const SKIP_DIRS: &[&str] = &[
     ".svn",
 ];
 
-/// 检索条件（三者组合，`name`/`content` 至少一个非空）。
+/// 检索条件（`name`/`content` 至少一个非空；可选开启正则与大小写敏感）。
 #[derive(Debug, Clone, Default)]
 pub struct SearchQuery {
     pub name: Option<String>,
     pub content: Option<String>,
+    pub regex: bool,
+    pub case_sensitive: bool,
 }
 
-impl SearchQuery {
-    /// 大小写不敏感的子串匹配：文件名命中 name，或正文行命中 content。
-    fn name_matches(&self, file_name: &str) -> bool {
-        match self.name.as_deref() {
-            None => false,
-            Some(needle) => contains_ci(file_name, needle),
+enum PatternMatcher {
+    Substring {
+        needle: String,
+        case_sensitive: bool,
+    },
+    Regex(super::regex_engine::Regex),
+}
+
+impl PatternMatcher {
+    fn compile(pattern: &str, is_regex: bool, case_sensitive: bool) -> Result<Self, String> {
+        if is_regex {
+            let re = super::regex_engine::Regex::compile(pattern, !case_sensitive)?;
+            Ok(Self::Regex(re))
+        } else {
+            Ok(Self::Substring {
+                needle: if case_sensitive {
+                    pattern.to_string()
+                } else {
+                    pattern.to_lowercase()
+                },
+                case_sensitive,
+            })
         }
     }
 
-    fn content_needle(&self) -> Option<&str> {
-        self.content.as_deref().filter(|s| !s.is_empty())
-    }
-
-    fn is_empty(&self) -> bool {
-        self.name.is_none() && self.content.is_none()
+    fn is_match(&self, hay: &str) -> bool {
+        match self {
+            Self::Substring {
+                needle,
+                case_sensitive,
+            } => {
+                if needle.is_empty() {
+                    return false;
+                }
+                if *case_sensitive {
+                    hay.contains(needle.as_str())
+                } else {
+                    hay.to_lowercase().contains(needle.as_str())
+                }
+            }
+            Self::Regex(re) => re.is_match(hay),
+        }
     }
 }
 
-/// ASCII 大小写不敏感的子串判断（needle 是用户输入，可能含非 ASCII：
-/// 非 ASCII 部分按原样比较，中文检索照常可用）。
-fn contains_ci(hay: &str, needle: &str) -> bool {
-    if needle.is_empty() {
-        // 空串匹配一切：调用方已过滤，这里只防御
-        return false;
+struct CompiledQuery {
+    name: Option<PatternMatcher>,
+    content: Option<PatternMatcher>,
+}
+
+impl CompiledQuery {
+    fn compile(query: &SearchQuery) -> Result<Self, String> {
+        let name = match query.name.as_deref().filter(|s| !s.is_empty()) {
+            Some(p) => Some(PatternMatcher::compile(
+                p,
+                query.regex,
+                query.case_sensitive,
+            )?),
+            None => None,
+        };
+        let content = match query.content.as_deref().filter(|s| !s.is_empty()) {
+            Some(p) => Some(PatternMatcher::compile(
+                p,
+                query.regex,
+                query.case_sensitive,
+            )?),
+            None => None,
+        };
+        Ok(Self { name, content })
     }
-    let hay_lower = hay.to_lowercase();
-    let needle_lower = needle.to_lowercase();
-    hay_lower.contains(&needle_lower)
+}
+
+impl SearchQuery {
+    fn is_empty(&self) -> bool {
+        self.name.as_deref().filter(|s| !s.is_empty()).is_none()
+            && self.content.as_deref().filter(|s| !s.is_empty()).is_none()
+    }
 }
 
 /// 一条命中。
@@ -112,10 +163,17 @@ pub struct ScanStats {
     pub truncated_by_files: bool,
 }
 
-/// 在 `root` 下按 `query` 检索，返回命中与统计。
+/// 在 `root` 下按 `query` 检索，返回命中与统计（若正则非法则返回空结果；工具入口已前置校验）。
 ///
 /// 同步实现（由调用方放进 `spawn_blocking`），不跟随符号链接。
 pub fn scan(root: &Path, query: &SearchQuery, max_results: usize) -> (Vec<Hit>, ScanStats) {
+    let Ok(compiled) = CompiledQuery::compile(query) else {
+        return (Vec::new(), ScanStats::default());
+    };
+    scan_compiled(root, &compiled, max_results)
+}
+
+fn scan_compiled(root: &Path, query: &CompiledQuery, max_results: usize) -> (Vec<Hit>, ScanStats) {
     let mut hits = Vec::new();
     let mut stats = ScanStats::default();
     let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
@@ -164,14 +222,17 @@ pub fn scan(root: &Path, query: &SearchQuery, max_results: usize) -> (Vec<Hit>, 
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or_default();
-            if query.name_matches(file_name) {
+            if query.name.as_ref().is_some_and(|m| m.is_match(file_name)) {
                 hits.push(Hit {
                     path: rel.clone(),
                     line: None,
                     snippet: rel.clone(),
                 });
+                if hits.len() >= max_results {
+                    return (hits, stats);
+                }
             }
-            if let Some(needle) = query.content_needle() {
+            if let Some(content_matcher) = query.content.as_ref() {
                 if meta.len() > MAX_FILE_BYTES {
                     stats.files_skipped_big += 1;
                     continue;
@@ -184,7 +245,7 @@ pub fn scan(root: &Path, query: &SearchQuery, max_results: usize) -> (Vec<Hit>, 
                         }
                         let text = String::from_utf8_lossy(&bytes);
                         for (idx, line) in text.lines().enumerate() {
-                            if contains_ci(line, needle) {
+                            if content_matcher.is_match(line) {
                                 hits.push(Hit {
                                     path: rel.clone(),
                                     line: Some(idx + 1),
@@ -263,12 +324,19 @@ impl Tool for SearchTool {
                 .and_then(|v| v.as_str())
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty()),
+            regex: args.get("regex").and_then(|v| v.as_bool()).unwrap_or(false),
+            case_sensitive: args
+                .get("case_sensitive")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
         };
         if query.is_empty() {
             return Err(ToolError::InvalidArguments(
                 "name 与 content 至少要给一个".into(),
             ));
         }
+        let compiled = CompiledQuery::compile(&query)
+            .map_err(|e| ToolError::InvalidArguments(format!("非法正则表达式: {e}")))?;
         let raw_path = args
             .get("path")
             .and_then(|v| v.as_str())
@@ -289,9 +357,10 @@ impl Tool for SearchTool {
             .unwrap_or(DEFAULT_MAX_RESULTS);
 
         let display_root = root_display(&root);
-        let (hits, stats) = tokio::task::spawn_blocking(move || scan(&root, &query, max_results))
-            .await
-            .map_err(|e| ToolError::Other(format!("检索任务失败: {e}")))?;
+        let (hits, stats) =
+            tokio::task::spawn_blocking(move || scan_compiled(&root, &compiled, max_results))
+                .await
+                .map_err(|e| ToolError::Other(format!("检索任务失败: {e}")))?;
 
         let mut out = String::new();
         if hits.is_empty() {
@@ -373,6 +442,7 @@ mod tests {
             &SearchQuery {
                 name: None,
                 content: Some("TARGET_HERE".into()),
+                ..SearchQuery::default()
             },
             50,
         );
@@ -391,6 +461,7 @@ mod tests {
             &SearchQuery {
                 name: Some("readme".into()),
                 content: None,
+                ..SearchQuery::default()
             },
             50,
         );
@@ -411,6 +482,7 @@ mod tests {
             &SearchQuery {
                 name: None,
                 content: Some("needle".into()),
+                ..SearchQuery::default()
             },
             50,
         );
@@ -429,6 +501,7 @@ mod tests {
             &SearchQuery {
                 name: None,
                 content: Some("needle".into()),
+                ..SearchQuery::default()
             },
             50,
         );
@@ -447,6 +520,7 @@ mod tests {
             &SearchQuery {
                 name: None,
                 content: Some("hit".into()),
+                ..SearchQuery::default()
             },
             3,
         );
@@ -489,5 +563,55 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("越界"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn regex_mode_supports_patterns_case_sensitivity_and_rejects_invalid_regex() {
+        let dir = scratch("regex-unit");
+        std::fs::write(
+            dir.join("mod_01.rs"),
+            "fn Alpha_1() {}\nfn alpha_2() {}\n// literal [a-z]+ text\n",
+        )
+        .unwrap();
+
+        let tool = SearchTool::with_boundary(None);
+
+        // 默认 regex=false 仍把 `[a-z]+` 当字面量匹配，不破坏向后兼容
+        let lit = tool
+            .execute(serde_json::json!({
+                "path": dir.to_str().unwrap(),
+                "content": "[a-z]+"
+            }))
+            .await
+            .unwrap();
+        assert!(lit.contains("mod_01.rs:3:"), "{lit}");
+        assert!(!lit.contains("mod_01.rs:1:"), "{lit}");
+
+        // regex=true + case_sensitive=true 区分大小写
+        let cs = tool
+            .execute(serde_json::json!({
+                "path": dir.to_str().unwrap(),
+                "content": r"^fn\s+Alpha_\d+",
+                "regex": true,
+                "case_sensitive": true
+            }))
+            .await
+            .unwrap();
+        assert!(cs.contains("mod_01.rs:1:"), "{cs}");
+        assert!(!cs.contains("mod_01.rs:2:"), "{cs}");
+
+        // 非法正则明确返回 InvalidArguments
+        let err = tool
+            .execute(serde_json::json!({
+                "path": dir.to_str().unwrap(),
+                "content": "(unclosed",
+                "regex": true
+            }))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ToolError::InvalidArguments(_)), "{err:?}");
+        assert!(err.to_string().contains("非法正则表达式"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

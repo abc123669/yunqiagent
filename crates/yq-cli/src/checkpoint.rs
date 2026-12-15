@@ -30,7 +30,7 @@
 //! 全部是进程内状态，崩溃即丢。本模块提供第一个真实可用的持久化检查点基础。
 
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -40,12 +40,50 @@ use serde::{Deserialize, Serialize};
 /// 默认检查点目录（相对用户配置目录）。
 pub const DEFAULT_CHECKPOINT_DIR: &str = "checkpoints";
 
+/// 人工对未决工具的核实处置结论。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PendingDisposition {
+    /// 人工核实：该工具的外部副作用已生效；记入已完成清单，恢复时绝不重放。
+    Applied,
+    /// 人工核实：该工具未生效或已人工清理回滚；清除未决标记，交由后续新任务决定（不自动重放）。
+    NotApplied,
+    /// 人工决定：中止该检查点任务，不再恢复。
+    Aborted,
+}
+
+impl PendingDisposition {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Applied => "applied",
+            Self::NotApplied => "not_applied",
+            Self::Aborted => "aborted",
+        }
+    }
+}
+
+/// 人工确认对账留痕（追加写入 JSONL，落盘前经 `yq-redact` 脱敏）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReconciliationEntry {
+    /// 被对账的源检查点 `occurred_at_ms`（防陈旧快照 TOCTOU）。
+    pub reconciled_occurred_at_ms: u64,
+    /// 执行核实与确认的操作员标识。
+    pub operator: String,
+    /// 若源检查点含 `pending_tool`，此处记录人工核实结论；无未决工具时为 `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_disposition: Option<PendingDisposition>,
+    /// 操作员填写的现场核实证据/说明（必填）。
+    pub evidence: String,
+    /// 必须由人工显式 `--confirm` 确认为 `true`。
+    pub confirmed_by_human: bool,
+}
+
 /// 单条检查点记录。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CheckpointRecord {
     /// 任务标识（同一任务的多次检查点共享）。
     pub task_id: String,
-    /// 当前阶段（如 `planning` / `executing` / `verifying`）。
+    /// 当前阶段（如 `planning` / `executing` / `interrupted` / `reconciled` / `completed` / `aborted`）。
     pub phase: String,
     /// 事件发生时间（Unix 毫秒）。
     pub occurred_at_ms: u64,
@@ -62,6 +100,9 @@ pub struct CheckpointRecord {
     /// 人类可读备注（如「正在执行 bash」）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// 人工确认对账记录（向后兼容旧 JSONL：缺省为 `None`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reconciliation: Option<ReconciliationEntry>,
 }
 
 /// 工具调用摘要。
@@ -128,7 +169,26 @@ impl CheckpointStore {
         std::fs::create_dir_all(&dir)?;
         let task_id = task_id.into();
         let path = dir.join(format!("{task_id}.jsonl"));
-        let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        // 若已有文件因崩溃残留未以 `\n` 结尾的撕裂末行，追加前先补一个换行符，
+        // 避免新写入的合法 JSON 行与撕裂残片粘连在同一行导致无法解析。
+        let needs_leading_newline = match File::open(&path) {
+            Ok(mut existing) => match existing.metadata().map(|m| m.len()) {
+                Ok(len) if len > 0 => {
+                    existing.seek(SeekFrom::End(-1))?;
+                    let mut last = [0u8; 1];
+                    existing.read_exact(&mut last)?;
+                    last[0] != b'\n'
+                }
+                _ => false,
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e),
+        };
+        let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
+        if needs_leading_newline {
+            file.write_all(b"\n")?;
+            file.sync_data()?;
+        }
         Ok(Self {
             dir,
             task_id,
@@ -248,7 +308,333 @@ pub fn record(task_id: &str, phase: &str, todo: Vec<String>) -> CheckpointRecord
         provider: String::new(),
         output_tokens_used: 0,
         note: None,
+        reconciliation: None,
     }
+}
+
+/// 恢复状态分类（只读对账视图）。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckpointRecoveryStatus {
+    /// 文件不存在或无任何可解析的完整记录。
+    Empty,
+    /// 任务已正常完结（`phase == "completed"` 且无未决工具）。
+    AlreadyCompleted,
+    /// 任务已由人工明确中止（`phase == "aborted"`）。
+    Aborted,
+    /// 存在结果未知的 `pending_tool`，必须由人工核实现场并显式指定处置结论。
+    NeedsPendingVerification,
+    /// 无未决工具但处于未完成阶段，需人工确认对账后才可标记 `reconciled`。
+    ReadyForConfirmation,
+    /// 已通过人工确认对账（`phase == "reconciled"`），不会自动重放历史副作用。
+    Reconciled,
+}
+
+/// 检查点只读对账报告（不创建、不修改任何文件）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CheckpointInspection {
+    pub task_id: String,
+    pub total_lines: usize,
+    pub valid_records: usize,
+    pub corrupted_lines: usize,
+    pub status: CheckpointRecoveryStatus,
+    pub latest: Option<CheckpointRecord>,
+    pub done_todo: Vec<String>,
+    pub pending_todo: Vec<String>,
+    pub auto_replay_policy: String,
+}
+
+/// 人工确认对账请求。
+#[derive(Debug, Clone)]
+pub struct ReconcileRequest {
+    /// 可选 CAS 期望时间戳：若期间有新检查点写入则拒绝陈旧对账。
+    pub expected_occurred_at_ms: Option<u64>,
+    /// 对未决工具的处置结论（源检查点有 `pending_tool` 时必填，无时必须为 `None`）。
+    pub pending_disposition: Option<PendingDisposition>,
+    /// 操作员标识。
+    pub operator: String,
+    /// 现场核实证据/说明（不可为空）。
+    pub evidence: String,
+    /// 是否携带显式人工确认（`--confirm`）；为 `false` 一律 fail-closed 拒绝落盘。
+    pub confirmed: bool,
+}
+
+/// 检查点对账错误（fail-closed，拒绝所有不安全或歧义状态）。
+#[derive(Debug)]
+pub enum ReconcileError {
+    InvalidTaskId(String),
+    NotFound(String),
+    EmptyCheckpoint(String),
+    AlreadyTerminal { phase: String },
+    ConfirmationRequired,
+    MissingPendingDisposition { tool: String },
+    UnexpectedPendingDisposition,
+    MissingOperator,
+    MissingEvidence,
+    StaleCheckpoint { expected_ms: u64, actual_ms: u64 },
+    Io(std::io::Error),
+}
+
+impl std::fmt::Display for ReconcileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidTaskId(id) => write!(f, "非法 task_id（禁止路径穿越或空值）: {id}"),
+            Self::NotFound(id) => write!(f, "未找到任务检查点文件: {id}"),
+            Self::EmptyCheckpoint(id) => write!(f, "检查点文件无有效记录，无法对账: {id}"),
+            Self::AlreadyTerminal { phase } => {
+                write!(f, "任务已处于终态（phase={phase}），不允许重复对账恢复")
+            }
+            Self::ConfirmationRequired => {
+                write!(f, "对账落盘必须显式人工确认（请复核现状后附加 --confirm）")
+            }
+            Self::MissingPendingDisposition { tool } => write!(
+                f,
+                "最新检查点存在未决工具 `{tool}`（结果未知），必须提供 --pending-disposition applied|not-applied|aborted"
+            ),
+            Self::UnexpectedPendingDisposition => write!(
+                f,
+                "最新检查点不存在未决工具，不应传 --pending-disposition（请核对 task_id 是否选错）"
+            ),
+            Self::MissingOperator => write!(f, "必须提供非空 --operator 操作员标识"),
+            Self::MissingEvidence => write!(f, "必须提供非空 --evidence 现场核实证据"),
+            Self::StaleCheckpoint {
+                expected_ms,
+                actual_ms,
+            } => write!(
+                f,
+                "检查点已变化（期望 occurred_at_ms={expected_ms}，实际={actual_ms}），请重新 inspect 后再对账"
+            ),
+            Self::Io(e) => write!(f, "检查点 I/O 失败: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for ReconcileError {}
+
+impl From<std::io::Error> for ReconcileError {
+    fn from(err: std::io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+/// 校验 `task_id` 合法性：防止路径穿越（`..`、`/`、`\`、NUL、空串）。
+pub fn validate_task_id(task_id: &str) -> Result<(), ReconcileError> {
+    let trimmed = task_id.trim();
+    if trimmed.is_empty()
+        || trimmed != task_id
+        || trimmed.contains("..")
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+    {
+        return Err(ReconcileError::InvalidTaskId(task_id.to_string()));
+    }
+    Ok(())
+}
+
+/// 只读检查某个任务检查点文件，返回对账状态、撕裂行计数与待办拆分。
+pub fn inspect_file(
+    path: impl AsRef<Path>,
+    task_id: &str,
+) -> std::io::Result<CheckpointInspection> {
+    let mut total_lines = 0usize;
+    let mut valid_records = 0usize;
+    let mut corrupted_lines = 0usize;
+    let mut latest: Option<CheckpointRecord> = None;
+
+    match File::open(path.as_ref()) {
+        Ok(file) => {
+            for line in BufReader::new(file).lines() {
+                let line = line?;
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                total_lines += 1;
+                match serde_json::from_str::<CheckpointRecord>(trimmed) {
+                    Ok(mut rec) => {
+                        rec.provider = yq_redact::redact_secrets(&rec.provider);
+                        if let Some(note) = rec.note.as_deref() {
+                            rec.note = Some(yq_redact::redact_secrets(note));
+                        }
+                        valid_records += 1;
+                        latest = Some(rec);
+                    }
+                    Err(_) => {
+                        corrupted_lines += 1;
+                    }
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+
+    let status = match &latest {
+        None => CheckpointRecoveryStatus::Empty,
+        Some(rec) => {
+            if rec.pending_tool.is_some() {
+                CheckpointRecoveryStatus::NeedsPendingVerification
+            } else if rec.phase == "completed" {
+                CheckpointRecoveryStatus::AlreadyCompleted
+            } else if rec.phase == "aborted" {
+                CheckpointRecoveryStatus::Aborted
+            } else if rec.phase == "reconciled" && rec.reconciliation.is_some() {
+                CheckpointRecoveryStatus::Reconciled
+            } else {
+                CheckpointRecoveryStatus::ReadyForConfirmation
+            }
+        }
+    };
+
+    let (mut done_todo, mut pending_todo) = (Vec::new(), Vec::new());
+    if let Some(ref rec) = latest {
+        for item in &rec.todo {
+            if item.trim_start().starts_with("[x]") || item.trim_start().starts_with("[X]") {
+                done_todo.push(item.clone());
+            } else {
+                pending_todo.push(item.clone());
+            }
+        }
+    }
+
+    Ok(CheckpointInspection {
+        task_id: task_id.to_string(),
+        total_lines,
+        valid_records,
+        corrupted_lines,
+        status,
+        latest,
+        done_todo,
+        pending_todo,
+        auto_replay_policy: "never_auto_replay_side_effects".to_string(),
+    })
+}
+
+/// 人工确认对账主流程（fail-closed）：校验全部边界条件后，以 append-only + fsync + 脱敏
+/// 追加一条 `reconciled` 或 `aborted` 记录，绝不覆写历史记录，也绝不自动重放副作用。
+pub fn reconcile_checkpoint(
+    dir: impl AsRef<Path>,
+    task_id: &str,
+    req: &ReconcileRequest,
+) -> Result<CheckpointRecord, ReconcileError> {
+    validate_task_id(task_id)?;
+    let path = dir.as_ref().join(format!("{task_id}.jsonl"));
+    if !path.exists() {
+        return Err(ReconcileError::NotFound(task_id.to_string()));
+    }
+
+    let inspection = inspect_file(&path, task_id)?;
+    let Some(latest) = inspection.latest else {
+        return Err(ReconcileError::EmptyCheckpoint(task_id.to_string()));
+    };
+
+    match inspection.status {
+        CheckpointRecoveryStatus::AlreadyCompleted | CheckpointRecoveryStatus::Aborted => {
+            return Err(ReconcileError::AlreadyTerminal {
+                phase: latest.phase.clone(),
+            });
+        }
+        CheckpointRecoveryStatus::Empty => {
+            return Err(ReconcileError::EmptyCheckpoint(task_id.to_string()));
+        }
+        CheckpointRecoveryStatus::NeedsPendingVerification
+        | CheckpointRecoveryStatus::ReadyForConfirmation
+        | CheckpointRecoveryStatus::Reconciled => {}
+    }
+
+    if let Some(expected) = req.expected_occurred_at_ms {
+        if latest.occurred_at_ms != expected {
+            return Err(ReconcileError::StaleCheckpoint {
+                expected_ms: expected,
+                actual_ms: latest.occurred_at_ms,
+            });
+        }
+    }
+
+    let operator = req.operator.trim();
+    if operator.is_empty() {
+        return Err(ReconcileError::MissingOperator);
+    }
+    let evidence = req.evidence.trim();
+    if evidence.is_empty() {
+        return Err(ReconcileError::MissingEvidence);
+    }
+
+    match (&latest.pending_tool, req.pending_disposition) {
+        (Some(pending), None) => {
+            return Err(ReconcileError::MissingPendingDisposition {
+                tool: pending.tool.clone(),
+            });
+        }
+        (None, Some(_)) => {
+            return Err(ReconcileError::UnexpectedPendingDisposition);
+        }
+        _ => {}
+    }
+
+    if !req.confirmed {
+        return Err(ReconcileError::ConfirmationRequired);
+    }
+
+    let mut completed_tools = latest.completed_tools.clone();
+    let (next_phase, note) = match (&latest.pending_tool, req.pending_disposition) {
+        (Some(pending), Some(PendingDisposition::Applied)) => {
+            let mut promoted = pending.clone();
+            promoted.outcome = "reconciled_applied".to_string();
+            completed_tools.push(promoted);
+            (
+                "reconciled".to_string(),
+                format!(
+                    "人工确认对账完成：未决工具 `{}` 已生效并记入已完成清单，不自动重放",
+                    pending.tool
+                ),
+            )
+        }
+        (Some(pending), Some(PendingDisposition::NotApplied)) => (
+            "reconciled".to_string(),
+            format!(
+                "人工确认对账完成：未决工具 `{}` 未生效/已清理，已清除未决标记（不自动重放）",
+                pending.tool
+            ),
+        ),
+        (Some(pending), Some(PendingDisposition::Aborted)) => (
+            "aborted".to_string(),
+            format!(
+                "人工确认中止任务：未决工具 `{}` 处置为 aborted",
+                pending.tool
+            ),
+        ),
+        (None, None) => (
+            "reconciled".to_string(),
+            "人工确认对账完成：无未决工具，已确认恢复边界（不自动重放历史副作用）".to_string(),
+        ),
+        _ => unreachable!("pending_tool 与 pending_disposition 组合已前置校验"),
+    };
+
+    let now = CheckpointStore::now_ms().max(latest.occurred_at_ms.saturating_add(1));
+    let reconciled = CheckpointRecord {
+        task_id: task_id.to_string(),
+        phase: next_phase,
+        occurred_at_ms: now,
+        todo: latest.todo.clone(),
+        completed_tools,
+        pending_tool: None,
+        provider: latest.provider.clone(),
+        output_tokens_used: latest.output_tokens_used,
+        note: Some(note),
+        reconciliation: Some(ReconciliationEntry {
+            reconciled_occurred_at_ms: latest.occurred_at_ms,
+            operator: yq_redact::redact_secrets(operator),
+            pending_disposition: req.pending_disposition,
+            evidence: yq_redact::redact_secrets(evidence),
+            confirmed_by_human: true,
+        }),
+    };
+
+    let store = CheckpointStore::open(dir, task_id)?;
+    store.save(&reconciled)?;
+    Ok(reconciled)
 }
 
 /// 便捷：把 todo 列表渲染为检查点用的字符串形式。
@@ -454,5 +840,241 @@ mod tests {
             "{}",
             loaded.completed_tools[0].arguments_preview
         );
+    }
+
+    #[test]
+    fn validate_task_id_blocks_path_traversal_and_empty() {
+        for bad in ["", "   ", "../evil", "a/b", "a\\b", " lead", "a\0b"] {
+            assert!(
+                matches!(validate_task_id(bad), Err(ReconcileError::InvalidTaskId(_))),
+                "`{bad}` 必须被拒绝"
+            );
+        }
+        assert!(validate_task_id("task_2026-12-15.1").is_ok());
+    }
+
+    #[test]
+    fn inspect_and_reconcile_enforce_all_human_confirmation_boundaries() {
+        let dir = temp_dir("reconcile-boundaries");
+        let store = CheckpointStore::open(&dir, "task-rec").unwrap();
+        let mut rec = record(
+            "task-rec",
+            "interrupted",
+            vec!["[x] 读取配置".into(), "[ ] 写入新配置".into()],
+        );
+        rec.occurred_at_ms = 1_700_000_123_000;
+        rec.completed_tools
+            .push(ToolCallSummary::new("read", r#"{"path":"a.toml"}"#, "ok"));
+        rec.pending_tool = Some(ToolCallSummary::new(
+            "write",
+            r#"{"path":"b.toml"}"#,
+            "unknown",
+        ));
+        store.save(&rec).unwrap();
+
+        // 追加一条撕裂行，验证 inspect 能如实计数并跳过
+        {
+            let mut f = OpenOptions::new().append(true).open(store.path()).unwrap();
+            f.write_all(b"{\"task_id\":\"task-rec\",\"phase\":\"torn")
+                .unwrap();
+        }
+
+        let insp = inspect_file(store.path(), "task-rec").unwrap();
+        assert_eq!(insp.total_lines, 2);
+        assert_eq!(insp.valid_records, 1);
+        assert_eq!(insp.corrupted_lines, 1);
+        assert_eq!(
+            insp.status,
+            CheckpointRecoveryStatus::NeedsPendingVerification
+        );
+        assert_eq!(insp.done_todo, vec!["[x] 读取配置"]);
+        assert_eq!(insp.pending_todo, vec!["[ ] 写入新配置"]);
+
+        // 1) 未带 --confirm 拒绝
+        let err = reconcile_checkpoint(
+            &dir,
+            "task-rec",
+            &ReconcileRequest {
+                expected_occurred_at_ms: Some(1_700_000_123_000),
+                pending_disposition: Some(PendingDisposition::Applied),
+                operator: "alice".into(),
+                evidence: "verified file sha256".into(),
+                confirmed: false,
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, ReconcileError::ConfirmationRequired));
+
+        // 2) 缺 pending_disposition 拒绝
+        let err = reconcile_checkpoint(
+            &dir,
+            "task-rec",
+            &ReconcileRequest {
+                expected_occurred_at_ms: None,
+                pending_disposition: None,
+                operator: "alice".into(),
+                evidence: "verified".into(),
+                confirmed: true,
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            ReconcileError::MissingPendingDisposition { .. }
+        ));
+
+        // 3) 陈旧 expected_occurred_at_ms 拒绝
+        let err = reconcile_checkpoint(
+            &dir,
+            "task-rec",
+            &ReconcileRequest {
+                expected_occurred_at_ms: Some(999),
+                pending_disposition: Some(PendingDisposition::Applied),
+                operator: "alice".into(),
+                evidence: "verified".into(),
+                confirmed: true,
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, ReconcileError::StaleCheckpoint { .. }));
+
+        // 4) 空 evidence / 空 operator 拒绝
+        let err = reconcile_checkpoint(
+            &dir,
+            "task-rec",
+            &ReconcileRequest {
+                expected_occurred_at_ms: None,
+                pending_disposition: Some(PendingDisposition::Applied),
+                operator: "alice".into(),
+                evidence: "   ".into(),
+                confirmed: true,
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, ReconcileError::MissingEvidence));
+
+        // 5) 合法 Applied 确认落盘：pending_tool 升格进 completed_tools 且凭据脱敏
+        let reconciled = reconcile_checkpoint(
+            &dir,
+            "task-rec",
+            &ReconcileRequest {
+                expected_occurred_at_ms: Some(1_700_000_123_000),
+                pending_disposition: Some(PendingDisposition::Applied),
+                operator: "alice".into(),
+                evidence: "核实 b.toml 已写入，已移除 api_key=sk-secret99999999999999999999".into(),
+                confirmed: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(reconciled.phase, "reconciled");
+        assert!(reconciled.pending_tool.is_none());
+        assert_eq!(reconciled.completed_tools.len(), 2);
+        assert_eq!(reconciled.completed_tools[1].tool, "write");
+        assert_eq!(reconciled.completed_tools[1].outcome, "reconciled_applied");
+        let entry = reconciled.reconciliation.as_ref().unwrap();
+        assert!(entry.confirmed_by_human);
+        assert_eq!(entry.pending_disposition, Some(PendingDisposition::Applied));
+        assert!(!entry.evidence.contains("sk-secret99999999999999999999"));
+
+        let insp_after = inspect_file(store.path(), "task-rec").unwrap();
+        assert_eq!(insp_after.status, CheckpointRecoveryStatus::Reconciled);
+
+        // 6) 已无 pending_tool 时再传 pending_disposition 必须被拒
+        let err = reconcile_checkpoint(
+            &dir,
+            "task-rec",
+            &ReconcileRequest {
+                expected_occurred_at_ms: None,
+                pending_disposition: Some(PendingDisposition::NotApplied),
+                operator: "alice".into(),
+                evidence: "recheck".into(),
+                confirmed: true,
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, ReconcileError::UnexpectedPendingDisposition));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reconcile_not_applied_and_aborted_and_terminal_rejection() {
+        let dir = temp_dir("reconcile-modes");
+
+        // A) NotApplied：清除 pending_tool 但不记入 completed_tools
+        let s1 = CheckpointStore::open(&dir, "task-na").unwrap();
+        let mut r1 = record("task-na", "executing", vec!["[ ] step1".into()]);
+        r1.pending_tool = Some(ToolCallSummary::new(
+            "bash",
+            r#"{"command":"ls"}"#,
+            "unknown",
+        ));
+        s1.save(&r1).unwrap();
+        let out1 = reconcile_checkpoint(
+            &dir,
+            "task-na",
+            &ReconcileRequest {
+                expected_occurred_at_ms: None,
+                pending_disposition: Some(PendingDisposition::NotApplied),
+                operator: "bob".into(),
+                evidence: "命令未产生文件变更".into(),
+                confirmed: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(out1.phase, "reconciled");
+        assert!(out1.pending_tool.is_none());
+        assert!(out1.completed_tools.is_empty());
+
+        // B) Aborted：进入终态后再次对账必须拒绝
+        let s2 = CheckpointStore::open(&dir, "task-abort").unwrap();
+        let mut r2 = record("task-abort", "executing", vec![]);
+        r2.pending_tool = Some(ToolCallSummary::new("edit", "{}", "unknown"));
+        s2.save(&r2).unwrap();
+        let out2 = reconcile_checkpoint(
+            &dir,
+            "task-abort",
+            &ReconcileRequest {
+                expected_occurred_at_ms: None,
+                pending_disposition: Some(PendingDisposition::Aborted),
+                operator: "bob".into(),
+                evidence: "改为人工处理".into(),
+                confirmed: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(out2.phase, "aborted");
+        let err = reconcile_checkpoint(
+            &dir,
+            "task-abort",
+            &ReconcileRequest {
+                expected_occurred_at_ms: None,
+                pending_disposition: None,
+                operator: "bob".into(),
+                evidence: "again".into(),
+                confirmed: true,
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, ReconcileError::AlreadyTerminal { .. }));
+
+        // C) 已 completed 的任务同样不允许对账
+        let s3 = CheckpointStore::open(&dir, "task-done").unwrap();
+        s3.save(&record("task-done", "completed", vec![])).unwrap();
+        let err = reconcile_checkpoint(
+            &dir,
+            "task-done",
+            &ReconcileRequest {
+                expected_occurred_at_ms: None,
+                pending_disposition: None,
+                operator: "bob".into(),
+                evidence: "again".into(),
+                confirmed: true,
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, ReconcileError::AlreadyTerminal { .. }));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

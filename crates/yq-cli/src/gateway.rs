@@ -92,6 +92,99 @@ impl SessionLockRegistry {
     }
 }
 
+/// `GET /api/v1/sessions/:id/messages` 返回的单条消息行。
+#[derive(Debug, Clone)]
+pub struct GatewaySessionMessage {
+    pub id: i64,
+    pub role: String,
+    pub content: String,
+    pub created_at: chrono::DateTime<Utc>,
+}
+
+/// 解析 `?limit=<n>` 查询参数（未传时返回 `None`，传值则收束到 `1..=500`）。
+fn parse_messages_limit(query: Option<&str>) -> Option<i64> {
+    let q = query?;
+    for pair in q.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == "limit" {
+                if let Ok(parsed) = v.trim().parse::<i64>() {
+                    return Some(parsed.clamp(1, 500));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 将 `compaction_checkpoints` 最新记录渲染为网关 API JSON 摘要对象。
+fn render_compaction_summary_json(cp: &yq_db::compaction::CompactionCheckpointRecord) -> Value {
+    json!({
+        "epoch": cp.epoch,
+        "surface": cp.surface,
+        "summary_text": cp.summary_text,
+        "summary_json": cp.summary_json,
+        "last_session_row_id": cp.last_session_row_id,
+        "evicted_count": cp.evicted_count,
+        "before_tokens": cp.before_tokens,
+        "after_tokens": cp.after_tokens,
+        "masked_count": cp.masked_count,
+        "flushed_memories": cp.flushed_memories,
+        "used_llm": cp.used_llm,
+        "model_name": cp.model_name,
+        "created_at": cp.created_at,
+    })
+}
+
+/// 组装 `GET /api/v1/sessions/:id/messages` 响应载荷，与对话侧 `load_resumable_session_history`
+/// 保持对称：当存在最新压缩检查点时返回 `compaction_summary` 且仅返回游标 `id > last_session_row_id`
+/// 之后的增量消息（零重复、零断档）。
+pub fn build_session_messages_response(
+    session_id: Uuid,
+    checkpoint: Option<&yq_db::compaction::CompactionCheckpointRecord>,
+    rows: &[GatewaySessionMessage],
+    explicit_limit: Option<i64>,
+    cid: &CorrelationId,
+) -> Value {
+    let after_id = checkpoint
+        .map(|cp| cp.last_session_row_id)
+        .unwrap_or(0)
+        .max(0);
+    let effective_limit = explicit_limit.unwrap_or(if after_id > 0 { 200 } else { 50 }) as usize;
+
+    let filtered: Vec<&GatewaySessionMessage> = if after_id > 0 {
+        rows.iter()
+            .filter(|r| r.id > after_id)
+            .take(effective_limit)
+            .collect()
+    } else {
+        let skip = rows.len().saturating_sub(effective_limit);
+        rows.iter().skip(skip).collect()
+    };
+
+    let msgs: Vec<Value> = filtered
+        .into_iter()
+        .map(|m| {
+            json!({
+                "id": m.id,
+                "role": m.role,
+                "content": m.content,
+                "created_at": m.created_at,
+            })
+        })
+        .collect();
+
+    let compaction_summary = checkpoint
+        .map(render_compaction_summary_json)
+        .unwrap_or(Value::Null);
+
+    json!({
+        "session_id": session_id,
+        "messages": msgs,
+        "compaction_summary": compaction_summary,
+        "correlation_id": cid.as_str(),
+    })
+}
+
 /// 网关运行时共享状态。
 pub struct GatewayState {
     pub pool: Option<PgPool>,
@@ -102,6 +195,11 @@ pub struct GatewayState {
     pub http_read_timeout: Duration,
     #[cfg(test)]
     pub test_chat_delay: Option<Duration>,
+    #[cfg(test)]
+    pub test_session_fixture: Option<(
+        Option<yq_db::compaction::CompactionCheckpointRecord>,
+        Vec<GatewaySessionMessage>,
+    )>,
 }
 
 impl GatewayState {
@@ -121,6 +219,8 @@ impl GatewayState {
             http_read_timeout: DEFAULT_HTTP_READ_TIMEOUT,
             #[cfg(test)]
             test_chat_delay: None,
+            #[cfg(test)]
+            test_session_fixture: None,
         }
     }
 }
@@ -773,35 +873,95 @@ async fn handle_http(
                 );
                 return write_json_response(&mut stream, 400, &cid, &body).await;
             };
-            let Some(pool) = &state.pool else {
-                return write_json_response(
-                    &mut stream,
-                    200,
+            let explicit_limit = parse_messages_limit(query);
+
+            #[cfg(test)]
+            if let Some((ref cp, ref rows)) = state.test_session_fixture {
+                let payload = build_session_messages_response(
+                    session_id,
+                    cp.as_ref(),
+                    rows,
+                    explicit_limit,
                     &cid,
-                    &json!({"messages":[], "correlation_id": cid.as_str()}),
-                )
-                .await;
+                );
+                return write_json_response(&mut stream, 200, &cid, &payload).await;
+            }
+
+            let Some(pool) = &state.pool else {
+                let payload =
+                    build_session_messages_response(session_id, None, &[], explicit_limit, &cid);
+                return write_json_response(&mut stream, 200, &cid, &payload).await;
             };
-            let rows: Vec<(String, String, chrono::DateTime<Utc>)> = sqlx::query_as(
-                "SELECT role, COALESCE(content, ''), created_at
-                 FROM (SELECT id, role, content, created_at FROM sessions WHERE session_id = $1 ORDER BY id DESC LIMIT 50) t
-                 ORDER BY id ASC",
-            )
-            .bind(session_id)
-            .fetch_all(pool)
-            .await
-            .unwrap_or_default();
-            let msgs: Vec<Value> = rows
+
+            let checkpoint = match yq_db::compaction::load_latest_checkpoint(pool, session_id).await
+            {
+                Ok(cp) => cp,
+                Err(e) => {
+                    tracing::warn!(
+                        correlation_id = %cid,
+                        session_id = %session_id,
+                        "gateway 读取最新压缩检查点失败（将回退仅返回原始消息）: {}",
+                        yq_redact::redact_secrets(&e.to_string())
+                    );
+                    None
+                }
+            };
+            let after_id = checkpoint
+                .as_ref()
+                .map(|cp| cp.last_session_row_id)
+                .unwrap_or(0)
+                .max(0);
+            let query_limit = explicit_limit.unwrap_or(if after_id > 0 { 200 } else { 50 });
+
+            let raw_rows: Vec<(i64, String, String, chrono::DateTime<Utc>)> = if after_id > 0 {
+                sqlx::query_as(
+                    "SELECT id, role, COALESCE(content, ''), created_at
+                     FROM sessions
+                     WHERE session_id = $1 AND id > $2
+                     ORDER BY id ASC
+                     LIMIT $3",
+                )
+                .bind(session_id)
+                .bind(after_id)
+                .bind(query_limit)
+                .fetch_all(pool)
+                .await
+                .unwrap_or_default()
+            } else {
+                sqlx::query_as(
+                    "SELECT id, role, COALESCE(content, ''), created_at
+                     FROM (
+                         SELECT id, role, content, created_at
+                         FROM sessions
+                         WHERE session_id = $1
+                         ORDER BY id DESC
+                         LIMIT $2
+                     ) t
+                     ORDER BY id ASC",
+                )
+                .bind(session_id)
+                .bind(query_limit)
+                .fetch_all(pool)
+                .await
+                .unwrap_or_default()
+            };
+            let rows: Vec<GatewaySessionMessage> = raw_rows
                 .into_iter()
-                .map(|(role, content, ts)| json!({"role": role, "content": content, "created_at": ts}))
+                .map(|(id, role, content, created_at)| GatewaySessionMessage {
+                    id,
+                    role,
+                    content,
+                    created_at,
+                })
                 .collect();
-            write_json_response(
-                &mut stream,
-                200,
+            let payload = build_session_messages_response(
+                session_id,
+                checkpoint.as_ref(),
+                &rows,
+                explicit_limit,
                 &cid,
-                &json!({"session_id": session_id, "messages": msgs, "correlation_id": cid.as_str()}),
-            )
-            .await
+            );
+            write_json_response(&mut stream, 200, &cid, &payload).await
         }
         ("POST", "/api/v1/chat") => {
             let req: GatewayChatRequest = match serde_json::from_slice(body_bytes) {
@@ -1546,6 +1706,141 @@ mod tests {
             ws_reply.contains(&format!("\"correlation_id\":\"{cid_ws}\"")),
             "WS chat_reply 必须串联同一 correlation_id，实际:\n{ws_reply}"
         );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn session_messages_endpoint_returns_compaction_summary_field() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (events_tx, _) = broadcast::channel(16);
+        let state = Arc::new(GatewayState::new(
+            None,
+            None,
+            "test-gw-token".to_string(),
+            events_tx,
+        ));
+        let server = tokio::spawn(async move {
+            let _ = serve_listener(listener, state).await;
+        });
+
+        let sid = Uuid::new_v4();
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "GET /api/v1/sessions/{sid}/messages HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer test-gw-token\r\n\r\n"
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).await.unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+        assert!(
+            resp.contains("\"compaction_summary\":null"),
+            "无压缩检查点时 compaction_summary 应显式为 null，实际:\n{resp}"
+        );
+        assert!(
+            resp.contains(&format!("\"session_id\":\"{sid}\"")),
+            "响应必须包含 session_id，实际:\n{resp}"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn session_messages_returns_latest_compaction_summary_and_incremental_rows() {
+        let sid = Uuid::new_v4();
+        let now = Utc::now();
+        let cp = yq_db::compaction::CompactionCheckpointRecord {
+            id: 9,
+            session_id: sid,
+            surface: "gateway".into(),
+            epoch: 3,
+            summary_text: "## 当前目标\n完成 3.0 B9 交付".into(),
+            summary_json: json!({"goal": "完成 3.0 B9 交付", "decisions": ["零新增外部依赖"]}),
+            last_session_row_id: 102,
+            evicted_count: 18,
+            before_tokens: 14000,
+            after_tokens: 3200,
+            masked_count: 4,
+            flushed_memories: 2,
+            used_llm: true,
+            model_name: "deepseek-chat".into(),
+            created_at: now,
+        };
+        let rows = vec![
+            GatewaySessionMessage {
+                id: 101,
+                role: "user".into(),
+                content: "已被摘要覆盖的旧消息".into(),
+                created_at: now,
+            },
+            GatewaySessionMessage {
+                id: 102,
+                role: "assistant".into(),
+                content: "边界游标行（已覆盖）".into(),
+                created_at: now,
+            },
+            GatewaySessionMessage {
+                id: 103,
+                role: "user".into(),
+                content: "增量问题一".into(),
+                created_at: now,
+            },
+            GatewaySessionMessage {
+                id: 104,
+                role: "assistant".into(),
+                content: "增量答复一".into(),
+                created_at: now,
+            },
+        ];
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (events_tx, _) = broadcast::channel(16);
+        let mut raw_state = GatewayState::new(None, None, "test-gw-token".to_string(), events_tx);
+        raw_state.test_session_fixture = Some((Some(cp), rows));
+        let state = Arc::new(raw_state);
+        let server = tokio::spawn(async move {
+            let _ = serve_listener(listener, state).await;
+        });
+
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "GET /api/v1/sessions/{sid}/messages?limit=10 HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer test-gw-token\r\nX-Correlation-Id: cid-msg-cp-1\r\n\r\n"
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = String::new();
+        s.read_to_string(&mut raw).await.unwrap();
+        assert!(raw.starts_with("HTTP/1.1 200"), "{raw}");
+        let body_str = raw.split("\r\n\r\n").nth(1).unwrap_or("");
+        let body: Value = serde_json::from_str(body_str).expect("合法 JSON 响应");
+
+        assert_eq!(body["session_id"], sid.to_string());
+        assert_eq!(body["correlation_id"], "cid-msg-cp-1");
+        assert_eq!(body["compaction_summary"]["epoch"], 3);
+        assert_eq!(body["compaction_summary"]["last_session_row_id"], 102);
+        assert_eq!(body["compaction_summary"]["evicted_count"], 18);
+        assert!(
+            body["compaction_summary"]["summary_text"]
+                .as_str()
+                .unwrap()
+                .contains("完成 3.0 B9 交付")
+        );
+        assert_eq!(
+            body["compaction_summary"]["summary_json"]["goal"],
+            "完成 3.0 B9 交付"
+        );
+
+        let msgs = body["messages"].as_array().unwrap();
+        assert_eq!(
+            msgs.len(),
+            2,
+            "只应返回 id > last_session_row_id 的增量消息: {msgs:?}"
+        );
+        assert_eq!(msgs[0]["id"], 103);
+        assert_eq!(msgs[0]["content"], "增量问题一");
+        assert_eq!(msgs[1]["id"], 104);
+        assert_eq!(msgs[1]["content"], "增量答复一");
 
         server.abort();
     }

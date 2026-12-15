@@ -12,21 +12,21 @@ SEC-05 静态旁路清理转到补齐能力上限，这份文档就是那次转�
 
 ## 一、工具面
 
-**现状**：注册表固定十二个工具 —— `read` / `write` / `edit` / `bash` / `delegate` /
-`memory` / `todo` / `distributed_task` / `persona` / `fetch` / `search` / `ask_user`
+**现状**：注册表固定十三个工具 —— `read` / `write` / `edit` / `bash` / `delegate` /
+`memory` / `todo` / `distributed_task` / `persona` / `fetch` / `search` / `ask_user` / `timezone`
 （`crates/yq-core/src/tools/mod.rs`）。顺序写死、schema 是编译期字面量，进固定区。
 远程聊天已支持 `[remote_auth]` 分级授权：非授权用户走 `render_for_remote_chat` 最小权限
-（`memory` / `todo` / `ask_user`），经配置认证的管理员/本人走 `render_for_remote_admin_readonly`
+（`memory` / `todo` / `ask_user` / `timezone`），经配置认证的管理员/本人走 `render_for_remote_admin_readonly`
 开放只读工具，写操作与高危动作走显式二次确认门禁（`crates/yq-cli/src/remote_auth.rs`）。
 
 **缺口与完成状态**
 
 | 缺口 | 代码位置 | 状态 / 剩余演进 |
 |---|---|---|
-| ~~前台没有联网取页能力~~（2026-12-12 已补：`fetch` 工具接真抓取，白名单与 `<untrusted>` 包裹和后台 `explore` 共用 `yq_core::net`，见 `crates/yq-core/src/tools/fetch.rs`、`crates/yq-core/src/net.rs`） | `crates/yq-life/src/explore.rs` | 剩「取页结果本地短缓存」：同一链接重复抓取仍会再发一次请求 |
+| ~~前台没有联网取页能力~~（2026-12-12 已补 `fetch`；2026-12-15 B9 补齐同 URL 短时本地缓存默认 60s TTL、容量淘汰、`bypass_cache` 与错误不缓存，见 `crates/yq-core/src/tools/fetch.rs`） | `crates/yq-core/src/tools/fetch.rs`、`crates/yq-life/src/explore.rs` | 已闭环 |
 | ~~没有「向用户提问」的通道~~（2026-12-13 已补：`ask_user` 工具 `[tool 11]`，支持 REPL `/dev/tty` 实时提问回调与 QQ / Kenkin / TUI / 网关异步澄清停顿，见 `crates/yq-core/src/tools/ask_user.rs`） | `crates/yq-core/src/tools/ask_user.rs`、`crates/yq-cli/src/agent.rs` | 已闭环 |
-| ~~没有文件检索工具（按名/按内容）~~（2026-12-12 已补：`search` 工具，纯 Rust 遍历、不跟随符号链接、跳过 .git/target 与大文件与二进制，见 `crates/yq-core/src/tools/search.rs`） | `crates/yq-core/src/tools/search.rs` | 剩「可选正则模式」：目前为纯子串大小写不敏感检索 |
-| ~~没有时间注入~~（2026-12-11 已补；2026-12-13 升级为完整时间流逝间隔感知 `GapBucket`，仅进动态区尾部，固定区字节不变） | `crates/yq-core/src/prompt/clock.rs`、`crates/yq-actor/src/presence.rs` | 剩「独立时区换算工具」 |
+| ~~没有文件检索工具（按名/按内容）~~（2026-12-12 已补 `search`；2026-12-15 B9 补齐可选 `regex=true` 零依赖线性时间 Thompson NFA 正则模式与 `case_sensitive`，见 `crates/yq-core/src/tools/search.rs`、`regex_engine.rs`） | `crates/yq-core/src/tools/search.rs`、`crates/yq-core/src/tools/regex_engine.rs` | 已闭环 |
+| ~~没有时间注入与独立时区换算~~（2026-12-13 升级动态区时间流逝间隔感知；2026-12-15 B9 补齐 `[tool 12] timezone` 独立纯 Rust 时区换算工具，支持 IANA/中英文别名/夏令时/Unix/多目标换算） | `crates/yq-core/src/prompt/clock.rs`、`crates/yq-core/src/tools/timezone.rs` | 已闭环 |
 | ~~多模态视觉（看图/截图）桥接缺失~~（2026-12-13 已补：消息模型 `ImageAttachment` + OpenAI Vision `image_url` 协议 + `[vision]` 配置与纯文本优雅降级） | `crates/yq-core/src/message.rs`、`crates/yq-llm/src/types.rs`、`crates/yq-llm/src/assemble.rs` | 已闭环（默认关闭，开启 `[vision].enabled = true` 或 `YQ_LLM_VISION_ENABLED=true` 生效） |
 
 ## 二、长期记忆与跨会话上下文

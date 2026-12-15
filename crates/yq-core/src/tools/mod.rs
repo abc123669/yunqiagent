@@ -16,8 +16,10 @@ pub mod edit;
 pub mod fetch;
 pub mod memory;
 pub mod read;
+mod regex_engine;
 pub mod search;
 pub mod shell_guard;
+pub mod timezone;
 pub mod todo;
 pub mod write;
 
@@ -250,8 +252,8 @@ impl ToolRegistry {
         Self::with_all_tools(memories, master, delegator, boundary, fetcher, None)
     }
 
-    /// 全量工具构造（固定顺序 0..=11，末尾追加 `ask_user` 主动反问工具，
-    /// 前 11 个工具的索引与定义字节完全不变）。
+    /// 全量工具构造（固定顺序 0..=12，末尾追加 `timezone` 独立时区换算工具，
+    /// 前 12 个工具的索引与顺序完全不变）。
     pub fn with_all_tools(
         memories: yq_memory::Memories,
         master: Option<yq_master::MasterStore>,
@@ -273,6 +275,7 @@ impl ToolRegistry {
         reg.tools
             .push(Box::new(search::SearchTool::with_boundary(search_boundary)));
         reg.tools.push(Box::new(ask_user::AskUserTool::new(asker)));
+        reg.tools.push(Box::new(timezone::TimezoneTool::new()));
         reg
     }
 
@@ -297,11 +300,14 @@ impl ToolRegistry {
         format!(
             "[tool 0] name=memory\ndescription=检索和维护当前会话记忆。\ninput_schema={}\n\
              [tool 1] name=todo\ndescription=维护当前会话的任务清单。\ninput_schema={}\n\
-             [tool 2] name=ask_user\ndescription={}\ninput_schema={}\n",
+             [tool 2] name=ask_user\ndescription={}\ninput_schema={}\n\
+             [tool 3] name=timezone\ndescription={}\ninput_schema={}\n",
             memory::MEMORY_SCHEMA,
             todo::TODO_SCHEMA,
             ask_user::ASK_USER_DESCRIPTION,
             ask_user::ASK_USER_SCHEMA,
+            timezone::TIMEZONE_DESCRIPTION,
+            timezone::TIMEZONE_INPUT_SCHEMA,
         )
     }
 
@@ -313,8 +319,9 @@ impl ToolRegistry {
              [tool 2] name=todo\ndescription=维护当前会话的任务清单。\ninput_schema={}\n\
              [tool 3] name=persona\ndescription={}\ninput_schema={}\n\
              [tool 4] name=fetch\ndescription={}\ninput_schema={}\n\
-             [tool 5] name=search\ndescription=在工作区里按文件名或文件内容找东西（只读）。\ninput_schema={}\n\
-             [tool 6] name=ask_user\ndescription={}\ninput_schema={}\n",
+             [tool 5] name=search\ndescription=在工作区里按文件名或文件内容找东西（只读，支持可选正则）。\ninput_schema={}\n\
+             [tool 6] name=ask_user\ndescription={}\ninput_schema={}\n\
+             [tool 7] name=timezone\ndescription={}\ninput_schema={}\n",
             read::ReadTool::default().definition().input_schema,
             memory::MEMORY_SCHEMA,
             todo::TODO_SCHEMA,
@@ -325,6 +332,8 @@ impl ToolRegistry {
             search::SEARCH_SCHEMA_FOR_PREFIX,
             ask_user::ASK_USER_DESCRIPTION,
             ask_user::ASK_USER_SCHEMA,
+            timezone::TIMEZONE_DESCRIPTION,
+            timezone::TIMEZONE_INPUT_SCHEMA,
         )
     }
 
@@ -461,7 +470,7 @@ impl ToolRegistry {
         // Index 10 is the local file search tool (pure Rust，跨平台行为一致).
         out.push_str("[tool 10] name=search\n");
         out.push_str("description=");
-        out.push_str("在工作区里按文件名或文件内容找东西（纯子串、大小写不敏感）。name 与 content 至少给一个；不跟随符号链接，大文件与二进制跳过");
+        out.push_str(search::DESCRIPTION);
         out.push('\n');
         out.push_str("input_schema=");
         out.push_str(search::SEARCH_SCHEMA_FOR_PREFIX);
@@ -474,6 +483,15 @@ impl ToolRegistry {
         out.push('\n');
         out.push_str("input_schema=");
         out.push_str(ask_user::ASK_USER_SCHEMA);
+        out.push('\n');
+
+        // Index 12 is the pure-Rust timezone conversion tool (`timezone`).
+        out.push_str("[tool 12] name=timezone\n");
+        out.push_str("description=");
+        out.push_str(timezone::TIMEZONE_DESCRIPTION);
+        out.push('\n');
+        out.push_str("input_schema=");
+        out.push_str(timezone::TIMEZONE_INPUT_SCHEMA);
         out.push('\n');
 
         out
@@ -517,12 +535,16 @@ mod registry_tests {
         assert!(rendered.contains("[tool 9] name=fetch\n"), "{rendered}");
         // 索引 10 = search：同样只能追加，不重排前面的工具
         assert!(rendered.contains("[tool 10] name=search\n"), "{rendered}");
-        // 索引 11 = ask_user：追加在末尾，前 11 个工具顺序不变
+        // 索引 11 = ask_user，索引 12 = timezone：均追加在末尾，前序工具顺序不变
         assert!(rendered.contains("[tool 11] name=ask_user\n"), "{rendered}");
-        assert!(!rendered.contains("[tool 12]"), "{rendered}");
+        assert!(rendered.contains("[tool 12] name=timezone\n"), "{rendered}");
+        assert!(!rendered.contains("[tool 13]"), "{rendered}");
         let persona_at = rendered.find("[tool 8] name=persona").expect("persona");
         let fetch_at = rendered.find("[tool 9] name=fetch").expect("fetch");
+        let ask_at = rendered.find("[tool 11] name=ask_user").expect("ask_user");
+        let tz_at = rendered.find("[tool 12] name=timezone").expect("timezone");
         assert!(persona_at < fetch_at);
+        assert!(ask_at < tz_at);
     }
 }
 
