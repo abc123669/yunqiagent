@@ -4027,6 +4027,28 @@ async fn cmd_serve_feishu(
         sessions: tokio::sync::Mutex::new(ApiSessions::new(API_SESSION_CAP)),
     });
 
+    // 语音转写与 Telegram 侧同一套：配了 `YQ_STT_URL` 就把语音留言转成文字再进
+    // 模型，没配就逐字回到旧行为（回一句「还不会转成字」），不假装听懂了。
+    let stt = match stt::SttConfig::from_env() {
+        Some(cfg) => match stt::Transcriber::new(cfg) {
+            Ok(transcriber) => {
+                println!(
+                    "  语音留言：先转成文字再交给模型（{}）",
+                    transcriber.describe()
+                );
+                Some(Arc::new(transcriber))
+            }
+            Err(e) => {
+                println!("  语音留言：转写端点没启用（{e}）");
+                None
+            }
+        },
+        None => {
+            println!("  语音留言：还不会转成字（配 YQ_STT_URL 可开，见 docs/first-usable.md）");
+            None
+        }
+    };
+
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .with_context(|| format!("监听 {addr} 失败（端口被占用？）"))?;
@@ -4037,7 +4059,7 @@ async fn cmd_serve_feishu(
     println!("  应用: {app_id}");
     println!("  回调地址: http://{local}/feishu/event（飞书要求 HTTPS，对外请套反向代理）");
     println!("  允许的会话: {} 个 chat_id，其余一律不回应", gate.len());
-    println!("  只接文字；图片 / 文件 / 语音回一句「看不了」");
+    println!("  文字、图片、语音都能进模型；文件 / 卡片回一句「看不了」");
     println!("  到点提醒回推到设它的会话（失败降级本机收件箱 yq notices）");
     println!("  Ctrl-C 退出并写会话归档");
     println!("═══════════════════════════════════════════");
@@ -4047,7 +4069,7 @@ async fn cmd_serve_feishu(
         api,
         handler.clone(),
         gate,
-        feishu::ServerOptions::new(verification_token),
+        feishu::ServerOptions::new(verification_token).with_transcriber(stt),
         async {
             let _ = tokio::signal::ctrl_c().await;
         },

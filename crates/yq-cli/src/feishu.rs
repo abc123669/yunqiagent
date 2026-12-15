@@ -24,13 +24,14 @@
 //!   所以收到就回 `{"code":0}`，处理放到队列里。重投的那一份按 `message_id` 去重。
 //! · **不把投递说成送达**。发消息失败分三类：令牌过期（清缓存重取一次）、
 //!   429/5xx（可重试）、其余 4xx（这一条发不出去，只记一次告警）。
-//! · **不假装听得懂**。文字与图片真进模型；文件、语音、卡片回一句「看不了」，
+//! · **不假装听得懂**。文字、图片、语音都真进模型（语音要先配转写端点
+//!   `YQ_STT_URL`，没配就如实说「还不会转成字」）；文件与卡片回一句「看不了」，
 //!   每条对话重启后只说一次，别把机器人变成复读机。
 //!
 //! ## 边界
 //!
-//! 到点提醒这一版还回不到飞书（`LifeNotifier` 只有 OneBot / 官方 QQ / Telegram），
-//! 设下的提醒落本机收件箱（`yq notices`），下一步再接回来。
+//! 到点提醒回推到设它的那条会话（`feishu:<chat_id>`），失败降级落本机收件箱；
+//! 加密回调（后台开了 `Encrypt Key`）明确不支持，而不是装着能处理。
 //! 飞书要求回调地址是 HTTPS，本进程只监听明文 HTTP：对外请在前面套一层反向代理
 //! （Caddy / nginx），并保留校验令牌。监听非回环地址要显式加 `--allow-public-bind`。
 
@@ -299,103 +300,176 @@ impl FeishuApi {
     }
 }
 
+/// 语音留言的上限（20 MiB，与 Telegram 侧同一个数）。
+///
+/// 一段十秒的语音不到 100 KB；到这个数以上只可能是长录音或别的东西，
+/// 转写模型也吃不下。挡在下载前，别先把几十兆拉进内存再报错。
+pub const MAX_AUDIO_BYTES: u64 = 20 * 1024 * 1024;
+
+/// 要拼进 URL 路径的标识（`image_key` / `file_key` / `message_id`）：只放行
+/// 「像标识」的形状，别让它拼出别的路径，或带上 `?` / `#` 改掉请求语义。
+///
+/// 这些值都来自**飞书回调里的字符串**，不是我们自己的常量。
+fn check_resource_id(value: &str, what: &str, label: &str) -> std::result::Result<(), ApiError> {
+    if !value.is_empty()
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Ok(());
+    }
+    Err(ApiError::Rejected(format!(
+        "飞书给的 {what} 不像{label}标识（{} 个字符），拒绝下载",
+        value.chars().count()
+    )))
+}
+
 impl FeishuApi {
     /// 按 `image_key` 取一张图（飞书消息里的 `image` 只有这个键）。
     ///
     /// 返回 `(字节, MIME)`。MIME 从响应头认（飞书给的是 `image/png` 这类真类型，
     /// 不像 Telegram 只能靠扩展名猜）；认不出当 jpeg。
-    ///
-    /// 上限在**下载途中**卡：`Content-Length` 是对面报的，内存是自己的。
     pub async fn download_image(
         &self,
         image_key: &str,
     ) -> std::result::Result<(Vec<u8>, &'static str), ApiError> {
-        self.download_image_inner(image_key, false).await
+        let key = image_key.trim();
+        check_resource_id(key, "image_key", "图片")?;
+        let path = format!("/open-apis/im/v1/images/{key}?type=message");
+        let (bytes, content_type) = self
+            .fetch_resource(&path, "图片", "张图", crate::media::MAX_IMAGE_BYTES)
+            .await?;
+        Ok((bytes, crate::media::image_mime(content_type.as_deref())))
     }
 
-    async fn download_image_inner(
+    /// 按 `file_key` 取一段语音留言（音频本体挂在**消息**上，不是全局资源）。
+    ///
+    /// 飞书的语音消息 `content` 只有 `{"file_key":…,"duration":…}`，本体要走
+    /// `GET /open-apis/im/v1/messages/{message_id}/resources/{file_key}?type=file`。
+    /// 所以这里比图片多一个 `message_id`——两个都要拼进路径，两个都要查形状。
+    pub async fn download_audio(
         &self,
-        image_key: &str,
-        retried: bool,
-    ) -> std::result::Result<(Vec<u8>, &'static str), ApiError> {
-        let key = image_key.trim();
-        // `image_key` 要拼进 URL 路径：只放行「像标识」的形状，别让它拼出别的路径
-        // 或带上 `?` / `#` 改掉请求语义。
-        if key.is_empty()
-            || !key
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-        {
-            return Err(ApiError::Rejected(format!(
-                "飞书给的 image_key 不像图片标识（{} 个字符），拒绝下载",
-                key.chars().count()
-            )));
-        }
-        let token = self.tenant_token().await?;
-        let url = format!("{}/open-apis/im/v1/images/{}?type=message", self.base, key);
-        let response = self
-            .client
-            .get(&url)
-            .bearer_auth(&token)
-            .timeout(Duration::from_secs(30))
-            .send()
-            .await
-            .map_err(|e| ApiError::Transient(format!("下载图片 {}", transport_reason(&e))))?;
-        let status = response.status();
-        if !status.is_success() {
-            // 失败时飞书回的是 JSON（`{"code":…,"msg":…}`），不是二进制。
-            let body = response.text().await.unwrap_or_default();
-            let payload: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
-            let code = payload.get("code").and_then(Value::as_i64).unwrap_or(-1);
-            if !retried && TOKEN_STALE_CODES.contains(&code) {
-                *self.token.lock().await = None;
-                return Box::pin(self.download_image_inner(image_key, true)).await;
+        message_id: &str,
+        file_key: &str,
+    ) -> std::result::Result<Vec<u8>, ApiError> {
+        let message = message_id.trim();
+        let key = file_key.trim();
+        check_resource_id(message, "message_id", "语音")?;
+        check_resource_id(key, "file_key", "语音")?;
+        let path = format!("/open-apis/im/v1/messages/{message}/resources/{key}?type=file");
+        let (bytes, _) = self
+            .fetch_resource(&path, "语音", "段语音", MAX_AUDIO_BYTES)
+            .await?;
+        Ok(bytes)
+    }
+
+    /// 带令牌取一段二进制资源（图片与语音共用这一条）。
+    ///
+    /// `label` 进错误信息（「下载图片…」/「下载语音…」），`what` 进「太大」那句
+    /// 人话（「这张图 5.2 MB…」/「这段语音 30 MB…」）。失败时飞书回的是 JSON
+    /// （`{"code","msg"}`）而不是二进制，所以按 `code` 分类：过期码清缓存重取
+    /// 一次，429 / 5xx 可重试，其余 4xx 是「这一件取不到」。
+    ///
+    /// 上限在**下载途中**按实际字节卡：`Content-Length` 是对面报的数，内存是自己的。
+    async fn fetch_resource(
+        &self,
+        path: &str,
+        label: &'static str,
+        what: &'static str,
+        limit: u64,
+    ) -> std::result::Result<(Vec<u8>, Option<String>), ApiError> {
+        let url = format!("{}{}", self.base, path);
+        let mut attempt = 0;
+        loop {
+            let token = self.tenant_token().await?;
+            let response = self
+                .client
+                .get(&url)
+                .bearer_auth(&token)
+                .timeout(Duration::from_secs(30))
+                .send()
+                .await
+                .map_err(|e| {
+                    ApiError::Transient(format!("下载{label} {}", transport_reason(&e)))
+                })?;
+            let status = response.status();
+            if !status.is_success() {
+                let body = response.text().await.unwrap_or_default();
+                let payload: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                let code = payload.get("code").and_then(Value::as_i64).unwrap_or(-1);
+                if attempt == 0 && TOKEN_STALE_CODES.contains(&code) {
+                    *self.token.lock().await = None;
+                    attempt += 1;
+                    continue;
+                }
+                let message = payload.get("msg").and_then(Value::as_str).unwrap_or("");
+                let http = status.as_u16();
+                return Err(if http == 429 || status.is_server_error() {
+                    ApiError::Transient(format!("下载{label} {message}（HTTP {http}）"))
+                } else {
+                    ApiError::Rejected(format!(
+                        "下载{label}被拒：{message}（code {code} / HTTP {http}）"
+                    ))
+                });
             }
-            let message = payload.get("msg").and_then(Value::as_str).unwrap_or("");
-            let http = status.as_u16();
-            return Err(if http == 429 || status.is_server_error() {
-                ApiError::Transient(format!("下载图片 {message}（HTTP {http}）"))
-            } else {
-                ApiError::Rejected(format!(
-                    "下载图片被拒：{message}（code {code} / HTTP {http}）"
-                ))
-            });
-        }
-        let mime = crate::media::image_mime(
-            response
+            let content_type = response
                 .headers()
                 .get(reqwest::header::CONTENT_TYPE)
-                .and_then(|value| value.to_str().ok()),
-        );
-        if let Some(len) = response.content_length()
-            && len > crate::media::MAX_IMAGE_BYTES
-        {
-            return Err(ApiError::TooLarge(crate::media::too_big(
-                "张图",
-                len,
-                crate::media::MAX_IMAGE_BYTES,
-            )));
-        }
-        let mut stream = response.bytes_stream();
-        let mut bytes: Vec<u8> = Vec::new();
-        while let Some(chunk) = futures_util::StreamExt::next(&mut stream).await {
-            let chunk = chunk
-                .map_err(|e| ApiError::Transient(format!("下载图片 {}", transport_reason(&e))))?;
-            if bytes.len() + chunk.len() > crate::media::MAX_IMAGE_BYTES as usize {
-                return Err(ApiError::TooLarge(crate::media::too_big(
-                    "张图",
-                    (bytes.len() + chunk.len()) as u64,
-                    crate::media::MAX_IMAGE_BYTES,
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string);
+            // 飞书的错误**也会**用 HTTP 200 回，正文是一段 `{"code":…,"msg":…}`。
+            // 只看状态码就会把这段 JSON 当成图片 / 音频存下来（图链以前就是这样，
+            // 结果是模型收到一段坏图）。所以按 content-type 再多看一眼。
+            let looks_like_json = content_type
+                .as_deref()
+                .map(|value| {
+                    value
+                        .trim_start()
+                        .to_ascii_lowercase()
+                        .starts_with("application/json")
+                })
+                .unwrap_or(false);
+            if looks_like_json {
+                let body = response.text().await.unwrap_or_default();
+                let payload: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                let code = payload.get("code").and_then(Value::as_i64).unwrap_or(-1);
+                if attempt == 0 && TOKEN_STALE_CODES.contains(&code) {
+                    *self.token.lock().await = None;
+                    attempt += 1;
+                    continue;
+                }
+                let message = payload.get("msg").and_then(Value::as_str).unwrap_or("");
+                return Err(ApiError::Rejected(format!(
+                    "下载{label}被拒：{message}（code {code}）"
                 )));
             }
-            bytes.extend_from_slice(&chunk);
+            if let Some(len) = response.content_length()
+                && len > limit
+            {
+                return Err(ApiError::TooLarge(crate::media::too_big(what, len, limit)));
+            }
+            let mut stream = response.bytes_stream();
+            let mut bytes: Vec<u8> = Vec::new();
+            while let Some(chunk) = futures_util::StreamExt::next(&mut stream).await {
+                let chunk = chunk.map_err(|e| {
+                    ApiError::Transient(format!("下载{label} {}", transport_reason(&e)))
+                })?;
+                if bytes.len() + chunk.len() > limit as usize {
+                    return Err(ApiError::TooLarge(crate::media::too_big(
+                        what,
+                        (bytes.len() + chunk.len()) as u64,
+                        limit,
+                    )));
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            if bytes.is_empty() {
+                return Err(ApiError::Transient(format!(
+                    "下载{label}得到 0 字节（飞书那边可能是空的）"
+                )));
+            }
+            return Ok((bytes, content_type));
         }
-        if bytes.is_empty() {
-            return Err(ApiError::Transient(
-                "下载图片得到 0 字节（飞书那边可能是空的）".to_string(),
-            ));
-        }
-        Ok((bytes, mime))
     }
 }
 
@@ -424,7 +498,10 @@ pub struct MessageEvent {
     pub text: Option<String>,
     /// 图片的 `image_key`：这一版图片会真的进模型（见 [`FeishuApi::download_image`]）。
     pub image: Option<String>,
-    /// 非文字、也还不是图片的消息给一个中文名，用来回一句「看不了 X」。
+    /// 语音的 `file_key`：配了转写端点就先转成文字再进模型
+    ///（见 [`FeishuApi::download_audio`] 与 [`crate::stt`]）。
+    pub audio: Option<String>,
+    /// 既不是文字、也不是图片和语音的消息给一个中文名，用来回一句「看不了 X」。
     pub unsupported: Option<String>,
 }
 
@@ -539,18 +616,25 @@ pub fn parse_event(value: &Value, expected_token: &str) -> std::result::Result<E
     }
 
     let content = message.get("content").and_then(Value::as_str).unwrap_or("");
-    let (text, image, unsupported) = if kind == "text" {
+    let (text, image, audio, unsupported) = if kind == "text" {
         match parse_text_content(content) {
-            Some(text) => (Some(text), None, None),
+            Some(text) => (Some(text), None, None, None),
             None => return Err(EventError::Bad("文字消息的 content 不是 {\"text\":…}")),
         }
     } else if kind == "image" {
         match parse_image_content(content) {
-            Some(key) => (None, Some(key), None),
+            Some(key) => (None, Some(key), None, None),
             None => return Err(EventError::Bad("图片消息的 content 里没有 image_key")),
         }
+    } else if kind == "audio" {
+        // 语音消息也只有一句 `{"file_key":…,"duration":…}`；没有键就是坏回调，
+        // 别让它掉进「看不了」那一类——那会让配了转写端点的人也收不到音频。
+        match parse_audio_content(content) {
+            Some(key) => (None, None, Some(key), None),
+            None => return Err(EventError::Bad("语音消息的 content 里没有 file_key")),
+        }
     } else {
-        (None, None, Some(kind_label(&kind)))
+        (None, None, None, Some(kind_label(&kind)))
     };
 
     Ok(Event::Message(MessageEvent {
@@ -560,6 +644,7 @@ pub fn parse_event(value: &Value, expected_token: &str) -> std::result::Result<E
         kind,
         text,
         image,
+        audio,
         unsupported,
     }))
 }
@@ -568,6 +653,13 @@ pub fn parse_event(value: &Value, expected_token: &str) -> std::result::Result<E
 fn parse_image_content(content: &str) -> Option<String> {
     let value: Value = serde_json::from_str(content).ok()?;
     let key = value.get("image_key").and_then(Value::as_str)?.trim();
+    (!key.is_empty()).then(|| key.to_string())
+}
+
+/// 语音消息的 `content` 同上：`{"file_key":"file_v2_xxx","duration":3000}`。
+fn parse_audio_content(content: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(content).ok()?;
+    let key = value.get("file_key").and_then(Value::as_str)?.trim();
     (!key.is_empty()).then(|| key.to_string())
 }
 
@@ -687,6 +779,11 @@ pub struct ServerOptions {
     pub head_timeout: Duration,
     /// 单条回调正文的上限。飞书的回调都很小，256 KiB 已经宽松。
     pub max_body: usize,
+    /// 语音转写端点：配了就把语音留言转成文字再进模型，没配就如实说不会。
+    ///
+    /// 放在参数里而不是全局读环境，是为了让测试能注入一台假转写接口，
+    /// 也让「这个入口到底会不会转写」在启动横幅与构造点上一眼可见。
+    pub transcriber: Option<Arc<crate::stt::Transcriber>>,
 }
 
 impl ServerOptions {
@@ -695,7 +792,14 @@ impl ServerOptions {
             verification_token: into_trimmed(verification_token),
             head_timeout: Duration::from_secs(10),
             max_body: 256 * 1024,
+            transcriber: None,
         }
+    }
+
+    /// 接上语音转写（不接就是「语音只回一句实话」）。
+    pub fn with_transcriber(mut self, transcriber: Option<Arc<crate::stt::Transcriber>>) -> Self {
+        self.transcriber = transcriber;
+        self
     }
 }
 
@@ -741,7 +845,13 @@ where
 
     let (jobs, receiver) = mpsc::channel::<MessageEvent>(JOB_QUEUE);
     let (close, watcher) = watch::channel(false);
-    let worker = tokio::spawn(worker_loop(api.clone(), handler, receiver, watcher));
+    let worker = tokio::spawn(worker_loop(
+        api.clone(),
+        handler,
+        receiver,
+        watcher,
+        options.transcriber.clone(),
+    ));
 
     let state = Arc::new(State {
         api,
@@ -947,6 +1057,7 @@ async fn worker_loop(
     handler: Arc<dyn ChatHandler>,
     mut jobs: mpsc::Receiver<MessageEvent>,
     mut close: watch::Receiver<bool>,
+    transcriber: Option<Arc<crate::stt::Transcriber>>,
 ) {
     let mut told: HashSet<String> = HashSet::new();
     loop {
@@ -956,14 +1067,30 @@ async fn worker_loop(
                 let closing = changed.is_err() || *close.borrow();
                 if closing {
                     while let Ok(message) = jobs.try_recv() {
-                        handle_message(&api, handler.as_ref(), message, &mut told).await;
+                        handle_message(
+                            &api,
+                            handler.as_ref(),
+                            message,
+                            &mut told,
+                            transcriber.as_deref(),
+                        )
+                        .await;
                     }
                     return;
                 }
             }
             received = jobs.recv() => {
                 match received {
-                    Some(message) => handle_message(&api, handler.as_ref(), message, &mut told).await,
+                    Some(message) => {
+                        handle_message(
+                            &api,
+                            handler.as_ref(),
+                            message,
+                            &mut told,
+                            transcriber.as_deref(),
+                        )
+                        .await
+                    }
                     None => return,
                 }
             }
@@ -977,6 +1104,7 @@ async fn handle_message(
     handler: &dyn ChatHandler,
     message: MessageEvent,
     told: &mut HashSet<String>,
+    transcriber: Option<&crate::stt::Transcriber>,
 ) {
     let text = message
         .text
@@ -1016,6 +1144,34 @@ async fn handle_message(
 
     if let Some(image_key) = message.image.as_deref() {
         handle_image(api, handler, &message, image_key).await;
+        return;
+    }
+
+    if let Some(file_key) = message.audio.as_deref() {
+        match transcriber {
+            Some(transcriber) => {
+                // 说上一段语音就算重新上膛：下次再发一段，还要照常处理。
+                told.remove(&message.chat_id);
+                handle_audio(api, handler, transcriber, &message, file_key).await;
+            }
+            None => {
+                // 没配转写端点：每对话只说一次实话，别把「听不懂」变成复读。
+                if told.insert(message.chat_id.clone()) {
+                    send_text_chunks(
+                        api,
+                        &message.chat_id,
+                        "语音我还不会转成字（这台机器没配转写端点 YQ_STT_URL）——打字告我，\
+                         或者发文字，我照样能帮上忙。",
+                    )
+                    .await;
+                } else {
+                    tracing::info!(
+                        "serve-feishu 再次忽略语音（chat {}）—— 已经提醒过一次",
+                        message.chat_id
+                    );
+                }
+            }
+        }
         return;
     }
 
@@ -1103,6 +1259,95 @@ async fn handle_image(
     send_text_chunks(api, &message.chat_id, &reply).await;
 }
 
+/// 处理一段语音留言：取音频 → 转成文字 → 交给模型 → 切好发回。
+///
+/// 与 Telegram 侧同一条链（同一个 [`crate::stt::Transcriber`]、同一句
+/// 「（语音留言转写）」标记），差别只在「怎么把音频取回来」：飞书的语音本体
+/// 挂在消息资源上，要带 `message_id` 去要。
+///
+/// 失败按**哪一步、为什么**分开说：太大 / 没取下来 / 这一段转不了 /
+/// 接口这会儿不通——对面能据此决定是「说短点」还是「等一下再说」。
+async fn handle_audio(
+    api: &FeishuApi,
+    handler: &dyn ChatHandler,
+    transcriber: &crate::stt::Transcriber,
+    message: &MessageEvent,
+    file_key: &str,
+) {
+    let bytes = match api.download_audio(&message.message_id, file_key).await {
+        Ok(bytes) => bytes,
+        Err(ApiError::TooLarge(detail)) => {
+            let line = format!("{detail}——短一点再发？");
+            send_text_chunks(api, &message.chat_id, &line).await;
+            return;
+        }
+        Err(error) => {
+            tracing::warn!(
+                "serve-feishu 取语音失败（chat {} / {file_key}）: {error}",
+                message.chat_id
+            );
+            send_text_chunks(
+                api,
+                &message.chat_id,
+                "这段语音没取下来（飞书那边没给到），可以再发一次。",
+            )
+            .await;
+            return;
+        }
+    };
+
+    // 飞书的语音是 opus / ogg 容器：转写网关按扩展名认格式时 `.ogg` 最稳。
+    let transcript = match transcriber
+        .transcribe(&bytes, "voice.ogg", "audio/ogg")
+        .await
+    {
+        Ok(text) => text,
+        Err(error) => {
+            tracing::warn!("serve-feishu 转写失败（chat {}）: {error}", message.chat_id);
+            let line = match error {
+                crate::stt::SttError::Rejected(_) => {
+                    "这段语音没转成（可能太短、太吵或者格式不认）。打字告诉我，我照样能帮上忙。"
+                }
+                crate::stt::SttError::Transient(_) => {
+                    "语音转写这会儿不通，稍后再发一次也行；急着说的话直接打字也可以。"
+                }
+            };
+            send_text_chunks(api, &message.chat_id, line).await;
+            return;
+        }
+    };
+
+    // 标一句「这是语音转写」：模型据此容忍识别误差，也知道刚才是「说」的不是「打」的。
+    let prompt = format!("（语音留言转写）{transcript}");
+    let label = session_label(&message.chat_id);
+    let reply = match handler.chat(&label, &prompt).await {
+        Ok(reply) => reply,
+        Err(error) => {
+            tracing::warn!(
+                "serve-feishu 处理语音失败（chat {}）: {error}",
+                message.chat_id
+            );
+            send_text_chunks(
+                api,
+                &message.chat_id,
+                "刚才那段语音没处理成（内部错误），可以再说一次或者打字。",
+            )
+            .await;
+            return;
+        }
+    };
+    if reply.trim().is_empty() {
+        send_text_chunks(
+            api,
+            &message.chat_id,
+            "（这段语音我没接出内容，再说一次或者换个说法？）",
+        )
+        .await;
+        return;
+    }
+    send_text_chunks(api, &message.chat_id, &reply).await;
+}
+
 /// 按飞书的长度上限把一段回复切成多条（复用 Telegram 的 4000 单元切法：
 /// 飞书文字上限更大，切小一点只有好处——手机上更好读）。
 pub async fn send_text_chunks(api: &FeishuApi, chat_id: &str, text: &str) {
@@ -1133,6 +1378,9 @@ mod tests {
     /// 那串尖括号。
     type ImageTable = Arc<StdMutex<HashMap<String, (&'static str, Vec<u8>)>>>;
 
+    /// `file_key` → 语音本体（飞书的语音没有 content-type 之分，一律按字节回）。
+    type AudioTable = Arc<StdMutex<HashMap<String, Vec<u8>>>>;
+
     struct MockLark {
         base: String,
         seen: Arc<StdMutex<Vec<(String, String)>>>,
@@ -1140,6 +1388,10 @@ mod tests {
         /// `image_key` → (content-type, 二进制本体)：图片下载接口回的是**字节**，
         /// 不是 JSON，所以单独一张表。
         images: ImageTable,
+        /// 语音资源：`GET /im/v1/messages/{id}/resources/{file_key}?type=file`。
+        audios: AudioTable,
+        /// 语音资源请求的脚本化回包（先弹出来的先用）：过期码、404 之类。
+        audio_script: Arc<StdMutex<VecDeque<(u16, String)>>>,
     }
 
     impl MockLark {
@@ -1149,6 +1401,31 @@ mod tests {
                 .lock()
                 .unwrap()
                 .insert(key.to_string(), (mime, bytes.to_vec()));
+        }
+
+        /// 挂一段能下载到的语音。
+        fn put_audio(&self, key: &str, bytes: &[u8]) {
+            self.audios
+                .lock()
+                .unwrap()
+                .insert(key.to_string(), bytes.to_vec());
+        }
+
+        /// 脚本化下一条语音资源请求的（HTTP 状态，body）。
+        fn push_audio_reply(&self, status: u16, body: &str) {
+            self.audio_script
+                .lock()
+                .unwrap()
+                .push_back((status, body.to_string()));
+        }
+
+        /// 取语音的请求路径（带 query）：核对「真的带着 message_id 去要了」。
+        fn audio_requests(&self) -> Vec<String> {
+            self.requests()
+                .into_iter()
+                .filter(|(path, _)| path.contains("/resources/"))
+                .map(|(path, _)| path)
+                .collect()
         }
 
         /// 取图请求的路径（带 query），用来核对「真的按 image_key 去取了」。
@@ -1175,7 +1452,7 @@ mod tests {
         fn sent_texts(&self) -> Vec<String> {
             self.requests()
                 .into_iter()
-                .filter(|(path, _)| path.contains("/im/v1/messages"))
+                .filter(|(path, _)| path.starts_with("/open-apis/im/v1/messages?"))
                 .map(|(_, body)| {
                     let value: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
                     let content = value.get("content").and_then(Value::as_str).unwrap_or("{}");
@@ -1192,7 +1469,7 @@ mod tests {
         fn sent_receive_ids(&self) -> Vec<String> {
             self.requests()
                 .into_iter()
-                .filter(|(path, _)| path.contains("/im/v1/messages"))
+                .filter(|(path, _)| path.starts_with("/open-apis/im/v1/messages?"))
                 .filter_map(|(_, body)| {
                     let value: Value = serde_json::from_str(&body).ok()?;
                     value
@@ -1210,6 +1487,13 @@ mod tests {
                 .unwrap()
                 .push_back((200, json!({ "code": code, "msg": msg }).to_string()));
         }
+    }
+
+    /// `/open-apis/im/v1/messages/om_x/resources/file_v2_1?type=file` → `file_v2_1`。
+    fn resource_key_of(path: &str) -> Option<&str> {
+        let rest = path.split("/resources/").nth(1)?;
+        let key = rest.split('?').next().unwrap_or("");
+        (!key.is_empty()).then_some(key)
     }
 
     /// `/open-apis/im/v1/images/img_v2_1?type=message` → `img_v2_1`。
@@ -1232,9 +1516,14 @@ mod tests {
         let sends: Arc<StdMutex<VecDeque<(u16, String)>>> =
             Arc::new(StdMutex::new(VecDeque::new()));
         let images: ImageTable = Arc::new(StdMutex::new(HashMap::new()));
+        let audios: AudioTable = Arc::new(StdMutex::new(HashMap::new()));
+        let audio_script: Arc<StdMutex<VecDeque<(u16, String)>>> =
+            Arc::new(StdMutex::new(VecDeque::new()));
         let recorder = seen.clone();
         let script = sends.clone();
         let served_images = images.clone();
+        let served_audios = audios.clone();
+        let served_audio_script = audio_script.clone();
         tokio::spawn(async move {
             loop {
                 let Ok((mut socket, _)) = listener.accept().await else {
@@ -1243,6 +1532,8 @@ mod tests {
                 let recorder = recorder.clone();
                 let script = script.clone();
                 let images = served_images.clone();
+                let audios = served_audios.clone();
+                let audio_script = served_audio_script.clone();
                 tokio::spawn(async move {
                     let mut buf = Vec::new();
                     let mut tmp = [0u8; 4096];
@@ -1284,39 +1575,55 @@ mod tests {
                         return;
                     };
                     recorder.lock().unwrap().push((path.clone(), body));
-                    let (status, content_type, payload): (u16, &str, Vec<u8>) =
-                        if path.contains("tenant_access_token") {
-                            (
-                                200,
-                                "application/json",
-                                json!({
-                                    "code": 0,
-                                    "msg": "ok",
-                                    "tenant_access_token": "t-1",
-                                    "expire": 7200,
-                                })
-                                .to_string()
-                                .into_bytes(),
-                            )
-                        } else if let Some(key) = image_key_of(&path) {
-                            match images.lock().unwrap().get(key) {
-                                Some((mime, bytes)) => (200, *mime, bytes.clone()),
+                    let (status, content_type, payload): (u16, &str, Vec<u8>) = if path
+                        .contains("tenant_access_token")
+                    {
+                        (
+                            200,
+                            "application/json",
+                            json!({
+                                "code": 0,
+                                "msg": "ok",
+                                "tenant_access_token": "t-1",
+                                "expire": 7200,
+                            })
+                            .to_string()
+                            .into_bytes(),
+                        )
+                    } else if let Some(key) = resource_key_of(&path) {
+                        let scripted = audio_script.lock().unwrap().pop_front();
+                        match scripted {
+                            Some((status, body)) => (status, "application/json", body.into_bytes()),
+                            None => match audios.lock().unwrap().get(key) {
+                                Some(bytes) => (200, "application/octet-stream", bytes.clone()),
                                 None => (
                                     404,
                                     "application/json",
-                                    json!({ "code": 234003, "msg": "image not found" })
+                                    json!({ "code": 234004, "msg": "file not found" })
                                         .to_string()
                                         .into_bytes(),
                                 ),
-                            }
-                        } else {
-                            let (status, payload) = script
-                                .lock()
-                                .unwrap()
-                                .pop_front()
-                                .unwrap_or((200, json!({ "code": 0, "msg": "ok" }).to_string()));
-                            (status, "application/json", payload.into_bytes())
-                        };
+                            },
+                        }
+                    } else if let Some(key) = image_key_of(&path) {
+                        match images.lock().unwrap().get(key) {
+                            Some((mime, bytes)) => (200, *mime, bytes.clone()),
+                            None => (
+                                404,
+                                "application/json",
+                                json!({ "code": 234003, "msg": "image not found" })
+                                    .to_string()
+                                    .into_bytes(),
+                            ),
+                        }
+                    } else {
+                        let (status, payload) = script
+                            .lock()
+                            .unwrap()
+                            .pop_front()
+                            .unwrap_or((200, json!({ "code": 0, "msg": "ok" }).to_string()));
+                        (status, "application/json", payload.into_bytes())
+                    };
                     let head = format!(
                         "HTTP/1.1 {status} OK\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
                         payload.len()
@@ -1332,7 +1639,63 @@ mod tests {
             seen,
             sends,
             images,
+            audios,
+            audio_script,
         }
+    }
+
+    /// 起一台只回一次的假转写接口（OpenAI 兼容的 `/v1/audio/transcriptions`）。
+    async fn spawn_stt(status: u16, reply: &'static str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            loop {
+                let read = socket.read(&mut tmp).await.unwrap_or(0);
+                if read == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..read]);
+                let Some(end) = find(&buf, b"\r\n\r\n") else {
+                    continue;
+                };
+                let head = String::from_utf8_lossy(&buf[..end]).to_string();
+                let length = head
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().ok())?
+                    })
+                    .unwrap_or(0);
+                while buf.len() < end + 4 + length {
+                    let read = socket.read(&mut tmp).await.unwrap_or(0);
+                    if read == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..read]);
+                }
+                break;
+            }
+            let response = format!(
+                "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+                reply.len()
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.flush().await;
+        });
+        format!("http://{addr}/v1/audio/transcriptions")
+    }
+
+    fn transcribing(url: &str) -> Arc<crate::stt::Transcriber> {
+        let cfg = crate::stt::SttConfig::resolve(|key| match key {
+            "YQ_STT_URL" => Some(url.to_string()),
+            _ => None,
+        })
+        .expect("给了地址就该有配置");
+        Arc::new(crate::stt::Transcriber::new(cfg).unwrap())
     }
 
     // ── 记账用的假对话处理器 ──
@@ -1435,6 +1798,15 @@ mod tests {
         message_event(chat_id, message_id, "text", json!({ "text": text }))
     }
 
+    fn audio_event(chat_id: &str, message_id: &str, file_key: &str) -> String {
+        message_event(
+            chat_id,
+            message_id,
+            "audio",
+            json!({ "file_key": file_key, "duration": 3000 }),
+        )
+    }
+
     // ── 起服务、发请求、等结果 ──
 
     struct Harness {
@@ -1445,13 +1817,22 @@ mod tests {
     }
 
     async fn harness(reply: &str, allow: Vec<&str>) -> Harness {
+        harness_with_stt(reply, allow, None).await
+    }
+
+    /// 同上，但可以挂一台转写端点（`None` = 这台机器没配 `YQ_STT_URL`）。
+    async fn harness_with_stt(
+        reply: &str,
+        allow: Vec<&str>,
+        transcriber: Option<Arc<crate::stt::Transcriber>>,
+    ) -> Harness {
         let lark = spawn_lark().await;
         let api = FeishuApi::with_base(lark.base.clone(), "cli_test", "secret_test").unwrap();
         let handler = Recorder::new(reply);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let gate = ChatGate::new(allow);
-        let options = ServerOptions::new(TOKEN);
+        let options = ServerOptions::new(TOKEN).with_transcriber(transcriber);
         let (stop, stop_rx) = tokio::sync::oneshot::channel::<()>();
         let serve_handler: Arc<dyn ChatHandler> = handler.clone();
         tokio::spawn(async move {
@@ -1921,6 +2302,173 @@ mod tests {
             "被拒的 key 不该发出请求: {:?}",
             harness.lark.image_requests()
         );
+    }
+
+    // ── 语音留言：取音频 → 转写 → 进模型 ──
+
+    #[test]
+    fn audio_event_carries_the_key() {
+        let body = audio_event(CHAT, "om_voice", "file_v2_1");
+        let value: Value = serde_json::from_str(&body).unwrap();
+        let Event::Message(message) = parse_event(&value, TOKEN).unwrap() else {
+            panic!("应该是消息事件");
+        };
+        assert_eq!(message.audio.as_deref(), Some("file_v2_1"));
+        assert_eq!(message.text, None);
+        assert_eq!(message.image, None);
+        assert_eq!(message.unsupported, None, "语音不再是「看不了」的那一类");
+    }
+
+    #[test]
+    fn audio_without_key_is_a_bad_callback() {
+        for content in [json!({}), json!({ "file_key": "   " }), json!("不是 JSON")] {
+            let body = message_event(CHAT, "om_voice", "audio", content);
+            let value: Value = serde_json::from_str(&body).unwrap();
+            assert!(matches!(
+                parse_event(&value, TOKEN),
+                Err(EventError::Bad(_))
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn voice_is_transcribed_then_reaches_the_model() {
+        let stt_url = spawn_stt(200, r#"{"text":"明天九点提醒我交报告"}"#).await;
+        let harness = harness_with_stt("记下了", vec![CHAT], Some(transcribing(&stt_url))).await;
+        harness.lark.put_audio("file_v2_1", b"OGGDATA");
+
+        let body = audio_event(CHAT, "om_voice", "file_v2_1");
+        assert_eq!(post(harness.addr, "/feishu/event", &body).await.0, 200);
+        assert!(
+            wait_for(|| !harness.lark.sent_texts().is_empty()).await,
+            "回复没发出来"
+        );
+
+        let prompts = harness.handler.prompts();
+        assert_eq!(
+            prompts.len(),
+            1,
+            "语音转写后应该恰好进模型一次: {prompts:?}"
+        );
+        assert!(
+            prompts[0].starts_with("（语音留言转写）"),
+            "要标明这是转写来的: {prompts:?}"
+        );
+        assert!(prompts[0].contains("明天九点提醒我交报告"), "{prompts:?}");
+        assert_eq!(harness.handler.image_calls(), 0, "语音不该走看图那条路");
+        assert_eq!(
+            harness.lark.audio_requests(),
+            vec!["/open-apis/im/v1/messages/om_voice/resources/file_v2_1?type=file".to_string()],
+            "要按 message_id + file_key 去飞书取音频"
+        );
+        let sent = harness.lark.sent_texts();
+        assert!(sent[0].contains("记下了"), "{sent:?}");
+    }
+
+    #[tokio::test]
+    async fn voice_without_a_transcriber_says_so_only_once() {
+        let harness = harness("回", vec![CHAT]).await;
+        harness.lark.put_audio("file_v2_1", b"OGGDATA");
+        for id in ["om_v1", "om_v2"] {
+            let body = audio_event(CHAT, id, "file_v2_1");
+            assert_eq!(post(harness.addr, "/feishu/event", &body).await.0, 200);
+        }
+        assert!(
+            wait_for(|| !harness.lark.sent_texts().is_empty()).await,
+            "没配转写也要回一句"
+        );
+        // 等第二条也处理完（如果会回第二句，这里就能看见）。
+        let _ = wait_for(|| harness.handler.calls() > 0).await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let sent = harness.lark.sent_texts();
+        assert_eq!(sent.len(), 1, "每对话重启后只说一次: {sent:?}");
+        assert!(sent[0].contains("还不会转成字"), "{sent:?}");
+        assert_eq!(harness.handler.calls(), 0, "没转写就别惊动模型");
+        assert_eq!(
+            harness.lark.audio_requests().len(),
+            0,
+            "配不上转写就别白下载音频"
+        );
+    }
+
+    #[tokio::test]
+    async fn voice_download_failure_is_reported_honestly() {
+        let stt_url = spawn_stt(200, r#"{"text":"不该走到这里"}"#).await;
+        let harness = harness_with_stt("回", vec![CHAT], Some(transcribing(&stt_url))).await;
+        // 没挂这段音频 → 飞书回 404。
+        let body = audio_event(CHAT, "om_voice", "file_gone");
+        assert_eq!(post(harness.addr, "/feishu/event", &body).await.0, 200);
+        assert!(
+            wait_for(|| !harness.lark.sent_texts().is_empty()).await,
+            "取不到也要回一句"
+        );
+        let sent = harness.lark.sent_texts();
+        assert!(sent[0].contains("没取下来"), "{sent:?}");
+        assert_eq!(harness.handler.calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn expired_token_is_refreshed_for_audio_download() {
+        let harness = harness("回", vec![CHAT]).await;
+        let api =
+            FeishuApi::with_base(harness.lark.base.clone(), "cli_test", "secret_test").unwrap();
+        // 第一次下载回「令牌过期」，重取令牌后同一条请求再发一遍才拿到字节。
+        harness
+            .lark
+            .push_audio_reply(200, r#"{"code":99991663,"msg":"token invalid"}"#);
+        harness.lark.put_audio("file_v2_1", b"OGGDATA");
+
+        let bytes = api.download_audio("om_voice", "file_v2_1").await.unwrap();
+        assert_eq!(bytes, b"OGGDATA");
+        assert_eq!(harness.lark.token_requests(), 2, "过期要重取一次令牌");
+        assert_eq!(
+            harness.lark.audio_requests().len(),
+            2,
+            "同一条请求要再发一遍"
+        );
+    }
+
+    #[tokio::test]
+    async fn audio_ids_with_path_characters_are_refused() {
+        let harness = harness("回", vec![CHAT]).await;
+        let api =
+            FeishuApi::with_base(harness.lark.base.clone(), "cli_test", "secret_test").unwrap();
+        for (message, key) in [
+            ("../secrets", "file_v2_1"),
+            ("om_1", "a/b"),
+            ("om_1", "file?type=image"),
+            ("om_1", ""),
+            ("", "file_v2_1"),
+        ] {
+            let error = api.download_audio(message, key).await.unwrap_err();
+            assert!(
+                matches!(error, ApiError::Rejected(_)),
+                "{message} / {key} 应该被拒: {error}"
+            );
+        }
+        assert!(
+            harness.lark.audio_requests().is_empty(),
+            "被拒的标识不该发出请求: {:?}",
+            harness.lark.audio_requests()
+        );
+    }
+
+    #[tokio::test]
+    async fn oversized_voice_is_refused_before_transcription() {
+        let stt_url = spawn_stt(200, r#"{"text":"不该走到这里"}"#).await;
+        let harness = harness_with_stt("回", vec![CHAT], Some(transcribing(&stt_url))).await;
+        let big = vec![0u8; MAX_AUDIO_BYTES as usize + 1];
+        harness.lark.put_audio("file_big", &big);
+        let body = audio_event(CHAT, "om_voice", "file_big");
+        assert_eq!(post(harness.addr, "/feishu/event", &body).await.0, 200);
+        assert!(
+            wait_for(|| !harness.lark.sent_texts().is_empty()).await,
+            "超限也要回一句"
+        );
+        let sent = harness.lark.sent_texts();
+        assert!(sent[0].contains("上限"), "{sent:?}");
+        assert!(sent[0].contains("短一点"), "{sent:?}");
+        assert_eq!(harness.handler.calls(), 0, "超限的语音不该进模型");
     }
 
     #[tokio::test]
