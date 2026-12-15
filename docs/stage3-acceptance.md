@@ -23,7 +23,7 @@
 | Codex CLI | 退出 0，文件逐字符匹配 | 51.937 s | 328029 | 555 | 6400 |
 | Claude Code | 退出 0，文件逐字符匹配 | 12.687 s | 4183 | 414 | 0 |
 
-两者的 Token 是各客户端回执统计，计量定义未独立核实。单个测试不足以比较单位成本或推断一般性能。没有以 Codex 的异常高输入用量重复运行同一用例。OpenCode 和 Hermes 的可执行程序未在本次 PATH 探测中发现。脚本 scripts/stage3_executor_smoke.py 支持按执行器复跑。
+两者的 Token 是各客户端回执统计，计量定义未独立核实。单个测试不足以比较单位成本或推断一般性能。没有以 Codex 的异常高输入用量重复运行同一用例。OpenCode 和 Hermes 的可执行程序未在本次 PATH 探测中发现，因此在 3.0.0 中**明确标注为实验性适配器**（OpenCode 已通过本地回环 HTTP/SSE 夹具锁定全部协议与事件映射并清空 `TODO-实测`，Hermes 保留在 Worker 侧；两者均不得记为真实二进制端到端已验收）。脚本 scripts/stage3_executor_smoke.py 支持按执行器复跑。
 
 ## 记忆、经验和资源控制
 

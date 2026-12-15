@@ -37,11 +37,13 @@ use std::sync::Arc;
 
 use sqlx::PgPool;
 
-pub use manager::ExecutorCapacity;
 pub use manager::{
-    AUTO_EXECUTOR, Manager, NO_EXECUTOR_MARKER, ProcessLiveness, RetryOptions, RetryOutcome,
-    RetryRejected, RouteDecision, SubmitRequest, SystemLiveness, TakeoverDecision, TakeoverReport,
-    decide_executor, decide_takeover, event_to_row, submit_request, task_correlation_id,
+    AUTO_EXECUTOR, EXECUTOR_HEARTBEAT_INTERVAL_SECS, EXECUTOR_HEARTBEAT_STALE_SECS,
+    ExecutorCapacity, ExecutorProbeOutcome, ExecutorProbeStatus, ExecutorProber, HeartbeatReport,
+    Manager, NO_EXECUTOR_MARKER, ProcessLiveness, RetryOptions, RetryOutcome, RetryRejected,
+    RouteDecision, SubmitRequest, SystemExecutorProber, SystemLiveness, TakeoverDecision,
+    TakeoverReport, decide_executor, decide_takeover, event_to_row, submit_request,
+    task_correlation_id,
 };
 pub use routing::{
     NoExecutorAvailable, NoopClassifier, OutcomeStats, RouteClassifier, RouteMode, RouteOutcome,
@@ -91,6 +93,11 @@ impl Hub {
         // orphaned / recovered_unknown 之前看到旧行；那些行本来也不是
         // queued，但顺序固定为「先封存、再领新的」。
         self.manager.spawn_queued_consumer();
+        // 拉起常驻执行器后台心跳：定期刷新存活执行器的 hub_executors.updated_at。
+        self.manager
+            .spawn_executor_heartbeat(std::time::Duration::from_secs(
+                EXECUTOR_HEARTBEAT_INTERVAL_SECS,
+            ));
         Ok((scanned.len(), report))
     }
 }

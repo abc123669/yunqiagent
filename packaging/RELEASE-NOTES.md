@@ -2,7 +2,7 @@
 
 YunqiAgent 3.0.0 是从单机助手跃升为**长期伙伴级自主运行时**的里程碑版本，提供 `yunqiagent` 主程序与 `yunqiagent-worker` 执行器多架构二进制包。
 
-> ⚠️ **诚实边界**：3.0.0 已交付伙伴级演进、上下文压缩引擎 v2 与统一跨端网关安全加固，但 **DIST-04 的跨物理机断连与 2/6/24 小时真实掉电浸泡**尚未在双物理机硬件上完成验收；`yq-plugin` 在 3.0.0 定位为**实验性独立库组件**（未接入运行时，延后至 3.1；可选 `--features wasm` 需 `rustc >= 1.97`，与工作区 `rust-toolchain.toml` `1.90.0` 隔离）；**Windows 发行包为实验性支持**（已统一 CLI/Worker `HOME` → `USERPROFILE` 回退，但尚未在真实 Windows 宿主机完成端到端冒烟，且 Windows Job Object 进程树回收目前仅覆盖 `yunqiagent-worker`）。生产切换前请先备份 PostgreSQL 并在隔离实例验证迁移（`001`–`029` 纯追加）。
+> ⚠️ **诚实边界**：3.0.0 已交付伙伴级演进、上下文压缩引擎 v2 与统一跨端网关安全加固，但 **DIST-04 的跨物理机断连与 2/6/24 小时真实掉电浸泡**尚未在双物理机硬件上完成验收；`yq-plugin` 在 3.0.0 定位为**实验性独立库组件**（未接入运行时，延后至 3.1；可选 `--features wasm` 需 `rustc >= 1.97`，与工作区 `rust-toolchain.toml` `1.90.0` 隔离）；**Windows 发行包为实验性支持**（已统一 CLI/Worker `HOME` → `USERPROFILE` 回退，但尚未在真实 Windows 宿主机完成端到端冒烟，且 Windows Job Object 进程树回收目前仅覆盖 `yunqiagent-worker`）；**OpenCode 与 Hermes 执行器适配器为实验性支持**（OpenCode 已锁定本地 HTTP/SSE 协议夹具并清空 `TODO-实测`，两者尚未在真实上游二进制完成端到端验收；Hub 已补充后台执行器心跳与 `hub capacity --live` 实时探活）。生产切换前请先备份 PostgreSQL 并在隔离实例验证迁移（`001`–`029` 纯追加）。
 
 ## 核心更新（相对 0.1.0）
 

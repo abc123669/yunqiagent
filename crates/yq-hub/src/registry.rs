@@ -352,6 +352,22 @@ pub fn is_known_executor(id: &str) -> bool {
     KNOWN.iter().any(|spec| spec.id == id)
 }
 
+/// 执行器适配器的 3.0.0 成熟度与真机验收状态（诚实口径，不把夹具冒充真机）。
+///
+/// - `verified`: 已在本机真实可执行程序上完成端到端验收；
+/// - `verified_worker_only`: Worker 侧已真机验收，本机 Hub 无专用适配器；
+/// - `experimental`: 协议与本地夹具已锁定，尚未在真实上游二进制上完成端到端验收；
+/// - `experimental_worker_only`: Worker 侧实现且尚未经真实上游二进制端到端验收。
+pub fn adapter_maturity(executor_id: &str) -> &'static str {
+    match executor_id {
+        "codex-cli" | "antigravity" => "verified",
+        "claude-code" => "verified_worker_only",
+        "hermes" => "experimental_worker_only",
+        "opencode" | "deepseek-harness" => "experimental",
+        _ => "experimental",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -430,6 +446,13 @@ mod tests {
         assert!(is_known_executor("codex-cli"));
         assert!(is_known_executor("antigravity"));
         assert!(!is_known_executor("cursor-agent"));
+        assert_eq!(adapter_maturity("codex-cli"), "verified");
+        assert_eq!(adapter_maturity("antigravity"), "verified");
+        assert_eq!(adapter_maturity("claude-code"), "verified_worker_only");
+        assert_eq!(adapter_maturity("opencode"), "experimental");
+        assert_eq!(adapter_maturity("hermes"), "experimental_worker_only");
+        assert_eq!(adapter_maturity("deepseek-harness"), "experimental");
+        assert_eq!(adapter_maturity("unknown-agent"), "experimental");
     }
 
     #[tokio::test]

@@ -1,18 +1,20 @@
-//! OpenCode serve HTTP 适配器。
+//! OpenCode serve HTTP 适配器（**实验性**）。
 //!
 //! 官方接口（https://opencode.ai/docs/server/，调研 §1 已核实）：
-//!   · `POST /session {directory}`           建会话
+//!   · `POST /session?directory=...`（同时附 `x-opencode-directory` 头与 JSON body）建会话
 //!   · `POST /session/:id/prompt_async`      204 立返（正合提交即返回不变量）
-//!   · `GET  /event`                          SSE 事件流
+//!   · `GET  /event`                          SSE 事件流（支持多行 `data:` 拼接、`:` 心跳注释与 `sessionID` 隔离）
 //!   · `GET  /global/health`                  健康检查
 //!   · 鉴权：`OPENCODE_SERVER_PASSWORD` 启用 HTTP Basic（默认用户 opencode）。
 //!     **密码只经环境变量 `YQ_HUB_OPENCODE_PASSWORD` 传入本进程，绝不落库。**
 //!
 //! 诚实边界：
+//!   · **实验性适配器**：本机已完成 HTTP 控制面（`/global/health`、`/session`、
+//!     `/session/:id/prompt_async`）与标准 SSE（多行 `data:`、`:` 心跳注释、跨 session 隔离、
+//!     EOF 尾帧冲刷）的本地回环夹具锁定，但尚未在真实 `opencode serve` 上游二进制完成端到端验收；
 //!   · OpenCode serve 没有 per-session kill 语义 → `cancel` 只标记状态并关闭
 //!     事件流，远端 session 继续跑完（capabilities.cancel = false 已如实声明）；
-//!   · SSE 事件 schema 官方未逐字段承诺 → 解析对未知事件类型保守映射（不 panic），
-//!     字段拿不准处标 TODO-实测，单测内置官方示例形态 JSON 样本 + 未知字段样本。
+//!   · SSE 事件解析对未知事件类型与缺省字段保持保守映射（静默忽略、绝不 panic）。
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -36,6 +38,8 @@ use crate::registry;
 /// 密码环境变量（只读进程环境；不落库、不进事件）。
 pub const PASSWORD_ENV: &str = "YQ_HUB_OPENCODE_PASSWORD";
 pub const DEFAULT_BASE_URL: &str = "http://127.0.0.1:4096";
+/// 适配器成熟度标记：本地 HTTP/SSE 夹具已锁定，尚未经真实 `opencode serve` 二进制端到端验收。
+pub const ADAPTER_MATURITY: &str = "experimental";
 
 /// run 的内部状态。
 #[derive(Debug)]
@@ -116,6 +120,107 @@ fn take_complete_lines(buffer: &mut String) -> Vec<String> {
     lines
 }
 
+/// 标准 SSE（WHATWG EventSource）帧解码器。
+///
+/// 锁定以下本机可验证的 SSE 协议形态：
+///   · 注释/心跳行（以 `:` 开头，如 `: heartbeat` / `: ping`）静默跳过；
+///   · 多行 `data:` 字段按规范去掉 `data:` 后至多一个前导空格并以 `\n` 拼接；
+///   · 空行触发当前事件帧派发；EOF 前调用 [`Self::finish`] 冲刷未遇尾空行的末帧；
+///   · `event:` / `id:` / `retry:` 等元字段按规范消费，不破坏 JSON 载荷提取。
+#[derive(Debug, Default)]
+struct SseFrameDecoder {
+    data_lines: Vec<String>,
+}
+
+impl SseFrameDecoder {
+    fn push_line(&mut self, line: &str) -> Option<String> {
+        if line.is_empty() {
+            return self.flush();
+        }
+        if line.starts_with(':') {
+            return None;
+        }
+        if let Some(rest) = line.strip_prefix("data:") {
+            let value = rest.strip_prefix(' ').unwrap_or(rest);
+            self.data_lines.push(value.to_string());
+        }
+        None
+    }
+
+    fn flush(&mut self) -> Option<String> {
+        if self.data_lines.is_empty() {
+            return None;
+        }
+        let payload = self.data_lines.join("\n");
+        self.data_lines.clear();
+        let trimmed = payload.trim();
+        if trimmed.is_empty() || trimmed == "[DONE]" {
+            None
+        } else {
+            Some(payload)
+        }
+    }
+
+    fn finish(&mut self, remaining_tail: &mut String) -> Option<String> {
+        if !remaining_tail.is_empty() {
+            let tail = std::mem::take(remaining_tail);
+            let _ = self.push_line(tail.trim_end_matches('\r'));
+        }
+        self.flush()
+    }
+}
+
+/// 从 `POST /session` JSON 响应中提取非空会话 ID。
+///
+/// 锁定兼容路径：`id`（官方主字段）→ `sessionID`（OpenCode SDK camelCase）→
+/// `session_id`（snake_case 变体）→ `/info/id` → `/data/id`。
+pub fn extract_session_id(body: &Value) -> Option<&str> {
+    for pointer in ["/id", "/sessionID", "/session_id", "/info/id", "/data/id"] {
+        if let Some(id) = body
+            .pointer(pointer)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(id);
+        }
+    }
+    None
+}
+
+/// 构造 `POST /session/:id/prompt_async` 请求体。
+///
+/// 锁定官方形态：`{ "parts": [{ "type": "text", "text": prompt }] }`；
+/// 当提供 `provider_id + model_id` 或 `provider/model` 复合模型名时附带
+/// `"model": { "providerID", "modelID" }`，缺 `providerID` 时保守省略，避免发送非法字段。
+pub fn build_prompt_async_body(
+    prompt: &str,
+    provider_id: Option<&str>,
+    model_id: Option<&str>,
+) -> Value {
+    let mut payload = serde_json::json!({
+        "parts": [{ "type": "text", "text": prompt }]
+    });
+    let resolved_model = match (
+        provider_id.map(str::trim).filter(|s| !s.is_empty()),
+        model_id.map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        (Some(provider), Some(model)) => Some((provider, model)),
+        (None, Some(combined)) => combined
+            .split_once('/')
+            .map(|(p, m)| (p.trim(), m.trim()))
+            .filter(|(p, m)| !p.is_empty() && !m.is_empty()),
+        _ => None,
+    };
+    if let Some((provider, model)) = resolved_model {
+        payload["model"] = serde_json::json!({
+            "providerID": provider,
+            "modelID": model,
+        });
+    }
+    payload
+}
+
 impl OpenCodeAdapter {
     pub fn new(base_url: Option<String>) -> Self {
         Self {
@@ -170,10 +275,14 @@ impl OpenCodeAdapter {
         if let Some((user, password)) = self.credentials() {
             request = request.basic_auth(user, Some(password));
         }
-        // 官方建议 directory 走 query 参数或 x-opencode-directory 头
-        //（#23607 历史 bug；TODO-实测：验证目标版本已修复，否则登记版本下限）。
+        // 同时经由 `?directory=` 查询参数、`x-opencode-directory` 请求头与 JSON body
+        // 传递工作目录，兼容 OpenCode #23607 前后的服务端版本。
+        if !directory.is_empty() {
+            request = request
+                .query(&[("directory", directory)])
+                .header("x-opencode-directory", directory);
+        }
         let response = request
-            .header("x-opencode-directory", directory)
             .json(&serde_json::json!({ "directory": directory }))
             .send()
             .await
@@ -192,18 +301,20 @@ impl OpenCodeAdapter {
             .map_err(|error| ExecutorError::StartFailed {
                 message: format!("POST /session 非 JSON: {}", error),
             })?;
-        // TODO-实测：官方示例中 session id 字段名为 id；容忍 session_id 变体。
-        let id = body
-            .get("id")
-            .or_else(|| body.get("session_id"))
-            .and_then(Value::as_str)
-            .ok_or_else(|| ExecutorError::StartFailed {
-                message: "POST /session 响应缺 id 字段".into(),
-            })?;
+        let id = extract_session_id(&body).ok_or_else(|| ExecutorError::StartFailed {
+            message: "POST /session 响应缺有效会话 id 字段（id/sessionID/session_id）".into(),
+        })?;
         Ok(id.to_string())
     }
 
-    async fn prompt_async(&self, session_id: &str, prompt: &str) -> Result<(), ExecutorError> {
+    async fn prompt_async(
+        &self,
+        session_id: &str,
+        directory: &str,
+        prompt: &str,
+        provider_id: Option<&str>,
+        model_id: Option<&str>,
+    ) -> Result<(), ExecutorError> {
         let mut request = self.http.post(format!(
             "{}/session/{}/prompt_async",
             self.base_url, session_id
@@ -211,17 +322,20 @@ impl OpenCodeAdapter {
         if let Some((user, password)) = self.credentials() {
             request = request.basic_auth(user, Some(password));
         }
-        // 官方 body：{ parts: [{ type: "text", text }] }
-        // TODO-实测：parts 内 model/agent 字段的可选形态。
-        let response = request
-            .json(&serde_json::json!({
-                "parts": [{ "type": "text", "text": prompt }]
-            }))
-            .send()
-            .await
-            .map_err(|error| ExecutorError::StartFailed {
-                message: format!("prompt_async 失败: {}", error),
-            })?;
+        if !directory.is_empty() {
+            request = request
+                .query(&[("directory", directory)])
+                .header("x-opencode-directory", directory);
+        }
+        let body = build_prompt_async_body(prompt, provider_id, model_id);
+        let response =
+            request
+                .json(&body)
+                .send()
+                .await
+                .map_err(|error| ExecutorError::StartFailed {
+                    message: format!("prompt_async 失败: {}", error),
+                })?;
         if !response.status().is_success() {
             return Err(ExecutorError::StartFailed {
                 message: format!("prompt_async -> {}", response.status()),
@@ -278,10 +392,10 @@ impl OpenCodeAdapter {
                     .await;
                     break 'pump;
                 }
-                // SSE：逐行 data: {...}（eventsource 语义的手动子集；
-                // TODO-实测：多行 data 拼接与心跳注释行的真实形态）。
+                // 标准 SSE 帧解码：支持多行 data: 拼接、`:` 心跳注释行与 EOF 尾帧冲刷。
                 let mut stream = response.bytes_stream();
                 let mut buffer = String::new();
+                let mut decoder = SseFrameDecoder::default();
                 loop {
                     tokio::select! {
                         _ = &mut shutdown_rx => {
@@ -297,6 +411,11 @@ impl OpenCodeAdapter {
                         }
                         chunk = stream.next() => {
                             let Some(chunk) = chunk else {
+                                if let Some(payload) = decoder.finish(&mut buffer) {
+                                    if apply_sse_payload(&runs, execution_id, &session_id, &payload).await {
+                                        break 'pump;
+                                    }
+                                }
                                 fail(&runs, execution_id, "sse_eof", "OpenCode SSE stream ended before a terminal event").await;
                                 break;
                             };
@@ -309,46 +428,10 @@ impl OpenCodeAdapter {
                             };
                             buffer.push_str(&String::from_utf8_lossy(&bytes));
                             for line in take_complete_lines(&mut buffer) {
-                                let Some(payload) = line.strip_prefix("data:") else { continue };
-                                let payload = payload.trim();
-                                if payload.is_empty() || payload == "[DONE]" { continue; }
-                                let Ok(value) = serde_json::from_str::<Value>(payload) else {
-                                    tracing::debug!("opencode SSE 非 JSON 行，跳过");
+                                let Some(payload) = decoder.push_line(&line) else {
                                     continue;
                                 };
-                                let events = map_opencode_event(&value, &session_id);
-                                if events.is_empty() { continue; }
-                                let mut terminal = false;
-                                {
-                                    let mut guard = runs.lock().await;
-                                    let record = guard.entry(execution_id).or_default();
-                                    record.last_output_at = Some(Utc::now());
-                                    for event in events {
-                                        let is_terminal = matches!(
-                                            event,
-                                            ExecutorEvent::Completed { .. }
-                                                | ExecutorEvent::Failed { .. }
-                                        );
-                                        let seq = record.events.len() as u64 + 1;
-                                        match &event {
-                                            ExecutorEvent::Completed { exit_code, .. } => {
-                                                record.exit_code = Some(*exit_code);
-                                                record.state = if *exit_code == 0 {
-                                                    ExecutionState::Completed
-                                                } else {
-                                                    ExecutionState::Failed
-                                                };
-                                            }
-                                            ExecutorEvent::Failed { .. } => {
-                                                record.state = ExecutionState::Failed;
-                                            }
-                                            _ => record.state = ExecutionState::Running,
-                                        }
-                                        record.events.push((seq, event));
-                                        terminal |= is_terminal;
-                                    }
-                                }
-                                if terminal {
+                                if apply_sse_payload(&runs, execution_id, &session_id, &payload).await {
                                     break 'pump;
                                 }
                             }
@@ -361,6 +444,51 @@ impl OpenCodeAdapter {
             streams.lock().await.remove(&execution_id);
         });
     }
+}
+
+/// 解析单条 SSE 帧 JSON 并写入运行记录；若产出终态事件返回 `true`。
+async fn apply_sse_payload(
+    runs: &Arc<Mutex<HashMap<ExecutionId, RunRecord>>>,
+    execution_id: ExecutionId,
+    session_id: &str,
+    payload: &str,
+) -> bool {
+    let Ok(value) = serde_json::from_str::<Value>(payload) else {
+        tracing::debug!("opencode SSE 非 JSON 帧，跳过");
+        return false;
+    };
+    let events = map_opencode_event(&value, session_id);
+    if events.is_empty() {
+        return false;
+    }
+    let mut terminal = false;
+    let mut guard = runs.lock().await;
+    let record = guard.entry(execution_id).or_default();
+    record.last_output_at = Some(Utc::now());
+    for event in events {
+        let is_terminal = matches!(
+            event,
+            ExecutorEvent::Completed { .. } | ExecutorEvent::Failed { .. }
+        );
+        let seq = record.events.len() as u64 + 1;
+        match &event {
+            ExecutorEvent::Completed { exit_code, .. } => {
+                record.exit_code = Some(*exit_code);
+                record.state = if *exit_code == 0 {
+                    ExecutionState::Completed
+                } else {
+                    ExecutionState::Failed
+                };
+            }
+            ExecutorEvent::Failed { .. } => {
+                record.state = ExecutionState::Failed;
+            }
+            _ => record.state = ExecutionState::Running,
+        }
+        record.events.push((seq, event));
+        terminal |= is_terminal;
+    }
+    terminal
 }
 
 async fn fail(
@@ -382,49 +510,157 @@ async fn fail(
     ));
 }
 
-/// SSE payload → 事件集。**保守映射**：官方未逐字段承诺 schema，未知类型
-/// 一律忽略（返回空 Vec）而不是 panic；字段名拿不准处见 TODO-实测。
-///
-/// 已知形态（官方文档示例）：
-///   · `{"type":"message.updated", ...}` 消息文本 part
-///   · `{"type":"session.idle"}` / `{"type":"session.updated"...}` 会话状态
-///   · `{"type":"permission.updated"}` 审批请求
-///   · `{"type":"error", ...}`
+/// 提取事件携带的 `sessionID`（若存在）。用于 `GET /event` 全局流上的跨会话隔离。
+fn event_session_id(value: &Value) -> Option<&str> {
+    for pointer in [
+        "/properties/sessionID",
+        "/properties/session_id",
+        "/properties/part/sessionID",
+        "/properties/part/session_id",
+        "/properties/info/sessionID",
+        "/properties/info/session_id",
+        "/sessionID",
+        "/session_id",
+    ] {
+        if let Some(id) = value
+            .pointer(pointer)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(id);
+        }
+    }
+    if value
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|t| t.starts_with("session."))
+    {
+        if let Some(id) = value
+            .pointer("/properties/info/id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(id);
+        }
+    }
+    None
+}
+
+/// 从 `permission.updated` / `permission.asked` 事件提取选项集合（脱敏；未提供时返回空 Vec）。
+fn extract_permission_choices(value: &Value) -> Vec<String> {
+    let Some(items) = value
+        .pointer("/properties/options")
+        .or_else(|| value.pointer("/properties/choices"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut choices = Vec::new();
+    for item in items {
+        let candidate = item.as_str().or_else(|| {
+            ["id", "value", "label", "name"]
+                .iter()
+                .find_map(|key| item.get(*key).and_then(Value::as_str))
+        });
+        if let Some(raw) = candidate.map(str::trim).filter(|s| !s.is_empty()) {
+            choices.push(redact_secrets(raw));
+        }
+    }
+    choices
+}
+
+/// 从 `error` / `session.error` 事件提取诊断文本（覆盖嵌套 `data.message` 与扁平 `message`）。
+fn extract_error_message(value: &Value) -> &str {
+    for pointer in [
+        "/properties/error/data/message",
+        "/properties/error/message",
+        "/properties/message",
+        "/error/data/message",
+        "/error/message",
+        "/properties/error",
+    ] {
+        if let Some(msg) = value
+            .pointer(pointer)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return msg;
+        }
+    }
+    "unknown"
+}
+
+/// SSE payload → 事件集。**保守映射**：
+///   · 跨会话隔离：若事件带 `sessionID` 且与本地跟踪的 `session_id` 不一致，一律忽略；
+///   · 已知形态已按官方文档与本地回环夹具锁定：
+///     - `session.idle` / `session.status(idle)` → `Completed(0)`
+///     - `message.part.updated` / `message.part.delta` / `message.updated` →
+///       按 `properties.delta` → `properties.part.text` → `properties.part.content` →
+///       `properties.text` → `properties.message.text` 优先级提取文本并脱敏
+///     - `permission.updated` / `permission.asked` → `ApprovalRequired`（提取 `options`/`choices`）
+///     - `error` / `session.error` → `Failed(opencode_error)`
+///     - `server.connected` / `server.heartbeat` / 未知类型 → 保守忽略、绝不 panic。
 pub fn map_opencode_event(value: &Value, session_id: &str) -> Vec<ExecutorEvent> {
     let mut out = Vec::new();
-    // 顶层或嵌套 info 里都可能出现 type；取第一处非空。
+    if let Some(ev_sid) = event_session_id(value) {
+        if ev_sid != session_id {
+            return out;
+        }
+    }
+    // 顶层或嵌套 properties 里都可能出现 type；取第一处非空。
     let kind = value
         .get("type")
         .and_then(Value::as_str)
         .or_else(|| value.pointer("/properties/type").and_then(Value::as_str))
         .unwrap_or("");
     match kind {
-        // 会话身份：props.sessionID 与本地跟踪的 session 对齐。
-        "session.updated" | "session.idle" => {
-            if kind == "session.idle" {
+        "session.idle" => {
+            out.push(ExecutorEvent::Completed {
+                exit_code: 0,
+                summary: format!("opencode session idle: {}", session_id),
+            });
+        }
+        "session.status" => {
+            let status_type = value
+                .pointer("/properties/status/type")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if status_type == "idle" {
                 out.push(ExecutorEvent::Completed {
                     exit_code: 0,
                     summary: format!("opencode session idle: {}", session_id),
                 });
             }
         }
-        "message.updated" | "message.part.updated" => {
-            // TODO-实测：part 文本的准确路径（示例见过 properties.part.text）。
-            let text = value
-                .pointer("/properties/part/text")
-                .and_then(Value::as_str)
-                .or_else(|| value.pointer("/properties/text").and_then(Value::as_str))
-                .unwrap_or("");
+        "session.updated" | "server.connected" | "server.heartbeat" => {
+            // 非终态状态更新与服务端心跳：保持流活跃但不生成冗余业务事件。
+        }
+        "message.updated" | "message.part.updated" | "message.part.delta" => {
+            // 优先增量 `properties.delta`，其次回退到 part.text / part.content / text / message.text。
+            let text = [
+                "/properties/delta",
+                "/properties/part/text",
+                "/properties/part/content",
+                "/properties/text",
+                "/properties/message/text",
+            ]
+            .iter()
+            .find_map(|ptr| value.pointer(ptr).and_then(Value::as_str))
+            .unwrap_or("");
             if !text.is_empty() {
                 out.push(ExecutorEvent::TextDelta {
                     text: redact_secrets(text),
                 });
             }
         }
-        "permission.updated" => {
+        "permission.updated" | "permission.asked" => {
             out.push(ExecutorEvent::ApprovalRequired {
                 request_id: value
                     .pointer("/properties/id")
+                    .or_else(|| value.pointer("/properties/permissionID"))
                     .and_then(Value::as_str)
                     .unwrap_or("n/a")
                     .to_string(),
@@ -434,18 +670,13 @@ pub fn map_opencode_event(value: &Value, session_id: &str) -> Vec<ExecutorEvent>
                         .map(Value::to_string)
                         .unwrap_or_default(),
                 ),
-                choices: vec![], // TODO-实测：官方 options 字段的取值集合
+                choices: extract_permission_choices(value),
             });
         }
-        "error" => {
+        "error" | "session.error" => {
             out.push(ExecutorEvent::Failed {
                 class: "opencode_error".to_string(),
-                message: sanitize_diagnostic(
-                    value
-                        .pointer("/properties/error/message")
-                        .and_then(Value::as_str)
-                        .unwrap_or("unknown"),
-                ),
+                message: sanitize_diagnostic(extract_error_message(value)),
             });
         }
         _ => {
@@ -499,7 +730,22 @@ impl AgentExecutor for OpenCodeAdapter {
                 },
             );
         }
-        self.prompt_async(&session_id, &request.task.goal).await?;
+        let provider_id = request
+            .provider_id
+            .as_deref()
+            .or(request.task.preferred_provider.as_deref());
+        let model_id = request
+            .model_id
+            .as_deref()
+            .or(request.task.preferred_model.as_deref());
+        self.prompt_async(
+            &session_id,
+            &directory,
+            &request.task.goal,
+            provider_id,
+            model_id,
+        )
+        .await?;
         self.spawn_event_pump(execution_id, session_id.clone())
             .await;
         Ok(ExecutionHandle {
@@ -597,7 +843,23 @@ impl AgentExecutor for OpenCodeAdapter {
                 },
             );
         }
-        self.prompt_async(&session_id, &request.task.goal).await?;
+        let directory = request.task.workdir.clone();
+        let provider_id = request
+            .provider_id
+            .as_deref()
+            .or(request.task.preferred_provider.as_deref());
+        let model_id = request
+            .model_id
+            .as_deref()
+            .or(request.task.preferred_model.as_deref());
+        self.prompt_async(
+            &session_id,
+            &directory,
+            &request.task.goal,
+            provider_id,
+            model_id,
+        )
+        .await?;
         self.spawn_event_pump(execution_id, session_id.clone())
             .await;
         Ok(ExecutionHandle {
@@ -675,7 +937,7 @@ mod tests {
 
     #[test]
     fn unknown_event_types_never_panic() {
-        // TODO-实测锁定前：未知字段/未知类型必须只被忽略。
+        // 契约不变量：未知字段与未知事件类型必须始终被保守忽略、绝不 panic。
         let samples = [
             r#"{"type":"totally.new.event","properties":{"weird":{"nested":[1,2,3]}}}"#,
             r#"{"unexpected":"shape"}"#,
@@ -879,6 +1141,63 @@ mod tests {
         assert!(
             !adapter.streams.lock().await.contains_key(&id),
             "关停后不应留下 sender"
+        );
+    }
+
+    #[test]
+    fn sse_frame_decoder_joins_multiline_data_and_skips_heartbeat_comments() {
+        let mut decoder = SseFrameDecoder::default();
+        assert_eq!(decoder.push_line(": heartbeat"), None);
+        assert_eq!(decoder.push_line("event: message"), None);
+        assert_eq!(decoder.push_line("id: 42"), None);
+        assert_eq!(decoder.push_line("data: {\"a\":"), None);
+        assert_eq!(decoder.push_line("data: 1}"), None);
+        assert_eq!(decoder.push_line(""), Some("{\"a\":\n1}".to_string()));
+        assert_eq!(decoder.push_line("data: [DONE]"), None);
+        assert_eq!(decoder.push_line(""), None);
+        let mut tail = String::from("data: {\"final\":true}");
+        assert_eq!(
+            decoder.finish(&mut tail),
+            Some("{\"final\":true}".to_string())
+        );
+        assert!(tail.is_empty());
+    }
+
+    #[test]
+    fn session_id_and_prompt_async_body_contracts_are_locked() {
+        assert_eq!(
+            extract_session_id(&event(r#"{"id":"ses_a"}"#)),
+            Some("ses_a")
+        );
+        assert_eq!(
+            extract_session_id(&event(r#"{"sessionID":"ses_b"}"#)),
+            Some("ses_b")
+        );
+        assert_eq!(
+            extract_session_id(&event(r#"{"session_id":"ses_c"}"#)),
+            Some("ses_c")
+        );
+        assert_eq!(
+            extract_session_id(&event(r#"{"info":{"id":"ses_d"}}"#)),
+            Some("ses_d")
+        );
+        assert_eq!(extract_session_id(&event(r#"{"id":"   "}"#)), None);
+
+        assert_eq!(
+            build_prompt_async_body("hello", None, None),
+            serde_json::json!({ "parts": [{ "type": "text", "text": "hello" }] })
+        );
+        assert_eq!(
+            build_prompt_async_body("hello", None, Some("openai/gpt-5")),
+            serde_json::json!({
+                "parts": [{ "type": "text", "text": "hello" }],
+                "model": { "providerID": "openai", "modelID": "gpt-5" }
+            })
+        );
+        assert_eq!(
+            build_prompt_async_body("hello", None, Some("gpt-5-without-provider")),
+            serde_json::json!({ "parts": [{ "type": "text", "text": "hello" }] }),
+            "缺少 providerID 时不伪造 model 字段"
         );
     }
 

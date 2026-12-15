@@ -399,8 +399,11 @@ enum HubAction {
         json: bool,
     },
 
-    /// 执行器的并发上限与实时占用（只读快照，不改任何状态）
+    /// 执行器的并发上限与占用（默认读静态注册快照；传 `--live` 实时探活，均只读不改状态）
     Capacity {
+        /// 实时探测各已登记执行器的可达性（CLI 探路径+版本，HTTP 探 /global/health；只读不写库）
+        #[arg(long)]
+        live: bool,
         /// 输出机器可读 JSON
         #[arg(long)]
         json: bool,
@@ -1203,7 +1206,7 @@ async fn cmd_hub_on(pool: &sqlx::PgPool, action: HubAction) -> Result<()> {
     match action {
         HubAction::Scan { json } => cmd_hub_scan(pool, json).await,
         HubAction::Executors { json } => cmd_hub_executors(pool, json).await,
-        HubAction::Capacity { json } => cmd_hub_capacity(pool, json).await,
+        HubAction::Capacity { live, json } => cmd_hub_capacity(pool, live, json).await,
         HubAction::Submit {
             goal,
             goal_stdin,
@@ -1304,19 +1307,33 @@ async fn cmd_hub_executors(pool: &sqlx::PgPool, json_output: bool) -> Result<()>
     Ok(())
 }
 
-/// `hub capacity`：执行器的并发上限与实时占用（只读快照）。
+/// `hub capacity`：执行器的并发上限与占用。
 ///
-/// 数据源是 [`yq_hub::Manager::capacity_snapshot`]：`hub_executors` 的注册行 +
-/// 路由策略的并发上限 + 当前 `starting` / `running` 执行行。它不改任何状态，
-/// 也不参与领取决策（真正派发仍走 `claim_unstarted_queued_within_capacity`
-/// 那个事务）。
-async fn cmd_hub_capacity(pool: &sqlx::PgPool, json_output: bool) -> Result<()> {
+/// - 默认模式走 [`yq_hub::Manager::capacity_snapshot`]：只读 `hub_executors` 静态注册快照 +
+///   路由策略并发上限 + 当前 `starting` / `running` 执行行，显式标注是否超过心跳新鲜阈值；
+/// - `--live` 模式走 [`yq_hub::Manager::capacity_snapshot_live`]：仍只读不写库，额外对各
+///   已登记执行器执行实时探活（CLI 探路径/版本，HTTP 探 `/global/health`）。
+///
+/// 两者均不修改状态、也不参与领取决策（真正派发仍走 `claim_unstarted_queued_within_capacity`
+/// 的事务级 advisory 锁）。
+async fn cmd_hub_capacity(pool: &sqlx::PgPool, live: bool, json_output: bool) -> Result<()> {
     let hub = yq_hub::Hub::new(pool.clone());
-    let (rows, unassigned) = hub.manager.capacity_snapshot().await?;
+    let (rows, unassigned) = if live {
+        hub.manager.capacity_snapshot_live().await?
+    } else {
+        hub.manager.capacity_snapshot().await?
+    };
+    let snapshot_mode = if live {
+        "live_probe"
+    } else {
+        "static_registry_snapshot"
+    };
     if json_output {
         println!(
             "{}",
             serde_json::json!({
+                "snapshot_mode": snapshot_mode,
+                "heartbeat_stale_threshold_secs": yq_hub::EXECUTOR_HEARTBEAT_STALE_SECS,
                 "executors": rows,
                 "unassigned_auto_claims": unassigned,
             })
@@ -1324,15 +1341,38 @@ async fn cmd_hub_capacity(pool: &sqlx::PgPool, json_output: bool) -> Result<()> 
         return Ok(());
     }
     println!(
-        "{:<14} {:<7} {:<6} {:<7} {:<6} {:<6} {:<6} {:<12} {:<21} {}",
-        "名称", "类型", "启用", "可路由", "上限", "活跃", "可用", "版本", "探测(UTC)", "路径"
+        "{:<14} {:<6} {:<5} {:<6} {:<5} {:<5} {:<5} {:<10} {:<10} {:<12} {:<21} {}",
+        "名称",
+        "类型",
+        "启用",
+        "可路由",
+        "上限",
+        "活跃",
+        "可用",
+        "探活/状态",
+        "成熟度",
+        "版本",
+        "探测(UTC)",
+        "路径"
     );
-    println!("{}", "-".repeat(118));
+    println!("{}", "-".repeat(138));
     for row in &rows {
         let limit = row.limit.map_or_else(|| "-".to_string(), |v| v.to_string());
         let free = row.free.map_or_else(|| "-".to_string(), |v| v.to_string());
+        let probe_label = match row.probe_status {
+            yq_hub::ExecutorProbeStatus::StaticSnapshot => "静态快照",
+            yq_hub::ExecutorProbeStatus::StaleSnapshot => "快照过旧",
+            yq_hub::ExecutorProbeStatus::LiveAlive => "实时可达",
+            yq_hub::ExecutorProbeStatus::LiveUnreachable => "实时不可达",
+        };
+        let maturity_label = match row.adapter_maturity {
+            "verified" => "已验证",
+            "verified_worker_only" => "仅Worker",
+            "experimental_worker_only" => "实验(Worker)",
+            _ => "实验性",
+        };
         println!(
-            "{:<14} {:<7} {:<6} {:<7} {:<6} {:<6} {:<6} {:<12} {:<21} {}",
+            "{:<14} {:<6} {:<5} {:<6} {:<5} {:<5} {:<5} {:<10} {:<10} {:<12} {:<21} {}",
             row.name,
             row.kind,
             if row.enabled { "是" } else { "否" },
@@ -1340,10 +1380,15 @@ async fn cmd_hub_capacity(pool: &sqlx::PgPool, json_output: bool) -> Result<()> 
             limit,
             row.active,
             free,
+            probe_label,
+            maturity_label,
             row.version,
             row.registered_at.format("%Y-%m-%d %H:%M:%S"),
             row.path,
         );
+        if let Some(detail) = &row.live_detail {
+            println!("    └─ 实时探活诊断: {detail}");
+        }
     }
     if rows.is_empty() {
         println!("（注册表为空：先跑 `hub scan`；探测不到不会注册）");
@@ -1353,9 +1398,18 @@ async fn cmd_hub_capacity(pool: &sqlx::PgPool, json_output: bool) -> Result<()> 
     println!(
         "上限来自路由策略常量（hub_executors 没有并发列）；只统计 starting / running 执行行。"
     );
-    println!(
-        "版本 / 探测(UTC) / 路径 是 `hub scan` 时的快照，注册表不会自己失效：探测时间过旧或路径已失效时，可用位要按过时信息看待。"
-    );
+    if live {
+        println!(
+            "当前为 `--live` 实时探活模式（只读不写库）；常驻 `Hub::boot` 每 {}s 后台心跳刷新健康执行器的 updated_at。",
+            yq_hub::EXECUTOR_HEARTBEAT_INTERVAL_SECS
+        );
+    } else {
+        println!(
+            "当前为静态注册快照（非实时探活；心跳过期阈值 {}s）：传 `--live` 可立即实时探活，常驻 `Hub::boot` 会按 {}s 周期后台刷新 updated_at。",
+            yq_hub::EXECUTOR_HEARTBEAT_STALE_SECS,
+            yq_hub::EXECUTOR_HEARTBEAT_INTERVAL_SECS
+        );
+    }
     Ok(())
 }
 

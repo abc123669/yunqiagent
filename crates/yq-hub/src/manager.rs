@@ -37,11 +37,18 @@ use crate::adapters::agy::AntigravityAdapter;
 use crate::adapters::codex::CodexAdapter;
 use crate::adapters::dsh::DshHeadlessAdapter;
 use crate::adapters::opencode::OpenCodeAdapter;
+use crate::adapters::sanitize_diagnostic;
+use crate::registry;
 use crate::routing::{NoopClassifier, RouteClassifier, RoutePolicy};
 use crate::store::{
-    CapacityLimits, EventRow, ExecutionRow, ExecutorReservation, HubStore, NewTask, PgStore,
-    StoreError, SubmitResult, TaskStatus,
+    CapacityLimits, EventRow, ExecutionRow, ExecutorReservation, ExecutorRow, HubStore, NewTask,
+    PgStore, StoreError, SubmitResult, TaskStatus,
 };
+
+/// 常驻 `Hub::boot` 执行器后台心跳默认探活周期（秒）。
+pub const EXECUTOR_HEARTBEAT_INTERVAL_SECS: u64 = 60;
+/// `hub_executors.updated_at` 超过该阈值（秒）即标记快照过旧（`stale = true`）。
+pub const EXECUTOR_HEARTBEAT_STALE_SECS: i64 = 300;
 
 /// `hub_executions.state` 的字面量集合（TEXT 列不加 CHECK，见 008 注释）。
 pub mod states {
@@ -270,12 +277,108 @@ pub struct Manager {
     dsh: Arc<dyn HubExecutor>,
     agy: Arc<dyn HubExecutor>,
     liveness: Arc<dyn ProcessLiveness>,
+    prober: Arc<dyn ExecutorProber>,
     active: Arc<Mutex<HashMap<Uuid, ActiveRun>>>,
     /// P2 智能路由：分类器接口（第一期默认 NoopClassifier = 纯规则层；
     /// 第二期 LLM 分类器经 [`Manager::with_classifier`] 插入，签名不变）。
     classifier: Arc<dyn RouteClassifier>,
     /// 路由策略（权重/并发上限/窗口；默认值保守，可注入调参）。
     policy: RoutePolicy,
+}
+
+/// 执行器快照的新鲜度与实时探活状态。
+///
+/// 明确区分「只读注册表静态快照」与「实时探活（`hub capacity --live`）」，
+/// 避免把过时的 `hub scan` 注册行误认为在线容量。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutorProbeStatus {
+    /// 未执行实时探活，仅展示 `hub_executors` 静态注册快照（`updated_at` 在新鲜窗口内）。
+    StaticSnapshot,
+    /// 未执行实时探活，且 `hub_executors.updated_at` 已超过心跳过期阈值。
+    StaleSnapshot,
+    /// 本次实时探活确认执行器可达（CLI 可执行并响应版本探针，或 HTTP `/global/health` 返回 2xx）。
+    LiveAlive,
+    /// 本次实时探活失败（二进制丢失/超时，或 HTTP 健康检查不可达）。
+    LiveUnreachable,
+}
+
+/// 单次执行器实时探活结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecutorProbeOutcome {
+    pub alive: bool,
+    pub version: Option<String>,
+    pub detail: Option<String>,
+}
+
+/// 执行器实时探活抽象（生产走 [`SystemExecutorProber`]，测试可注入确定性假探针）。
+#[async_trait]
+pub trait ExecutorProber: Send + Sync {
+    async fn probe(&self, row: &ExecutorRow) -> ExecutorProbeOutcome;
+}
+
+/// 默认系统探针：CLI 走有界 `--version` 探测；HTTP（OpenCode）走 `/global/health`。
+#[derive(Debug, Default)]
+pub struct SystemExecutorProber;
+
+#[async_trait]
+impl ExecutorProber for SystemExecutorProber {
+    async fn probe(&self, row: &ExecutorRow) -> ExecutorProbeOutcome {
+        if row.kind.eq_ignore_ascii_case("http") {
+            let adapter = OpenCodeAdapter::new(None);
+            return match adapter.health().await {
+                Ok(body) => {
+                    let version = body
+                        .get("version")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    ExecutorProbeOutcome {
+                        alive: true,
+                        version,
+                        detail: None,
+                    }
+                }
+                Err(error) => ExecutorProbeOutcome {
+                    alive: false,
+                    version: None,
+                    detail: Some(sanitize_diagnostic(&error.to_string())),
+                },
+            };
+        }
+        let path = std::path::Path::new(&row.path);
+        let probed = if row.name == "deepseek-harness" {
+            crate::adapters::dsh::probe_path_version(path).await
+        } else {
+            registry::probe_path(path).await
+        };
+        match probed {
+            Some((_path, version)) => ExecutorProbeOutcome {
+                alive: true,
+                version: Some(version),
+                detail: None,
+            },
+            None => ExecutorProbeOutcome {
+                alive: false,
+                version: None,
+                detail: Some(sanitize_diagnostic(&format!(
+                    "executable probe failed or timed out: {}",
+                    row.path
+                ))),
+            },
+        }
+    }
+}
+
+/// 一次后台心跳探活的汇总报告（[`Manager::heartbeat_executors_once`]）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HeartbeatReport {
+    pub checked_at: chrono::DateTime<chrono::Utc>,
+    /// 本次探活通过并已刷新 `hub_executors.updated_at` 的执行器名列表。
+    pub refreshed: Vec<String>,
+    /// 本次探活失败的执行器 `(name, sanitized_detail)`；不自动删除或改写 `enabled`。
+    pub unreachable: Vec<(String, String)>,
 }
 
 /// 一个执行器的容量/可用性快照（`hub capacity` 的行）。
@@ -294,13 +397,25 @@ pub struct ExecutorCapacity {
     pub free: Option<usize>,
     /// 探测到的可执行文件路径（`hub scan` 时的快照）。
     pub path: String,
-    /// 探测到的版本字符串（`hub scan` 时的快照）。
+    /// 探测到的版本字符串（静态模式取注册表快照，`--live` 探活成功时可反映实时版本）。
     pub version: String,
-    /// 注册表行最后一次被 `hub scan` 更新的时间（UTC）。
+    /// 注册表行最后一次被 `hub scan` 或常驻心跳刷新的时间（UTC）。
     ///
     /// 它是「这份能力/路径/版本是什么时候探测的」的证据：二进制被删、
-    /// 升级或改名后，注册表不会自己失效，只有这个时间能提示快照已经过时。
+    /// 升级或改名后，若无常驻心跳刷新或 `--live` 实时探活，注册表不会自己失效。
     pub registered_at: chrono::DateTime<chrono::Utc>,
+    /// 距离 `registered_at` 经过的秒数。
+    pub snapshot_age_secs: i64,
+    /// 注册快照是否已超过心跳过期阈值（[`EXECUTOR_HEARTBEAT_STALE_SECS`]），或实时探活不可达。
+    pub stale: bool,
+    /// 快照来源与实时探活状态。
+    pub probe_status: ExecutorProbeStatus,
+    /// 若本次执行了 `--live` 实时探活，记录探活时间（UTC）；静态模式为 `None`。
+    pub live_checked_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// 实时探活失败时的脱敏诊断摘要；成功或静态模式为 `None`。
+    pub live_detail: Option<String>,
+    /// 执行器适配器的 3.0.0 成熟度与真机验收状态（如 `verified` / `experimental`）。
+    pub adapter_maturity: &'static str,
 }
 
 /// 工作台恢复动作被拒绝的原因。
@@ -356,6 +471,7 @@ impl Manager {
             dsh: Arc::new(DshHeadlessAdapter::new()),
             agy: Arc::new(AntigravityAdapter::new()),
             liveness: Arc::new(SystemLiveness),
+            prober: Arc::new(SystemExecutorProber),
             active: Arc::new(Mutex::new(HashMap::new())),
             classifier: Arc::new(NoopClassifier),
             policy: RoutePolicy::default(),
@@ -375,6 +491,7 @@ impl Manager {
             dsh: Arc::new(DshHeadlessAdapter::new()),
             agy: Arc::new(AntigravityAdapter::new()),
             liveness: Arc::new(SystemLiveness),
+            prober: Arc::new(SystemExecutorProber),
             active: Arc::new(Mutex::new(HashMap::new())),
             classifier: Arc::new(NoopClassifier),
             policy: RoutePolicy::default(),
@@ -393,6 +510,12 @@ impl Manager {
 
     pub fn with_liveness(mut self, liveness: Arc<dyn ProcessLiveness>) -> Self {
         self.liveness = liveness;
+        self
+    }
+
+    /// 注入执行器实时探活实现（用于测试确定性模拟可达/不可达与心跳刷新）。
+    pub fn with_prober(mut self, prober: Arc<dyn ExecutorProber>) -> Self {
+        self.prober = prober;
         self
     }
 
@@ -824,18 +947,18 @@ impl Manager {
         Ok(report)
     }
 
-    /// 执行器的容量/可用性快照（`hub capacity` 的数据源，HUB-01 的只读一侧）。
+    /// 执行器的容量/可用性快照（`hub capacity` 默认只读静态快照模式）。
     ///
     /// 口径与领取事务里的 `CapacityLimits` 一致：活跃执行行按执行器名
     /// 归位；已领取但还没回填执行器的 `auto` 行不摊到具体执行器上，而是作为
     /// 第二个返回值单独给出 —— 它们是「已经花掉、还没落地」的并发位。
     ///
-    /// 只读：不动状态机、不写执行行、不占锁。
-    ///
-    /// 每行同时带上 `path` / `version` / `registered_at` —— 注册表是
-    /// `hub scan` 时的快照，二进制被删、升级或改名后它不会自己失效，只有
-    /// 探测时间能让操作员判断「可用位」是不是基于过时信息。
+    /// 只读：不动状态机、不写执行行、不占锁、不启动子进程/HTTP 探测。
+    /// 每行显式给出 `snapshot_age_secs` / `stale` / `probe_status`（`StaticSnapshot` 或
+    /// `StaleSnapshot`）与 `adapter_maturity`，避免把过时的注册快照误作实时容量。
+    /// 需要立即探活时调用 [`Self::capacity_snapshot_live`]。
     pub async fn capacity_snapshot(&self) -> Result<(Vec<ExecutorCapacity>, usize), StoreError> {
+        let now = chrono::Utc::now();
         let executors = self.store.list_executors().await?;
         let active = self
             .store
@@ -861,6 +984,14 @@ impl Manager {
                     None
                 };
                 let active = used.get(&row.name).copied().unwrap_or(0);
+                let snapshot_age_secs = (now - row.updated_at).num_seconds().max(0);
+                let stale = snapshot_age_secs > EXECUTOR_HEARTBEAT_STALE_SECS;
+                let probe_status = if stale {
+                    ExecutorProbeStatus::StaleSnapshot
+                } else {
+                    ExecutorProbeStatus::StaticSnapshot
+                };
+                let adapter_maturity = registry::adapter_maturity(&row.name);
                 ExecutorCapacity {
                     name: row.name,
                     kind: row.kind,
@@ -872,10 +1003,200 @@ impl Manager {
                     path: row.path,
                     version: row.version,
                     registered_at: row.updated_at,
+                    snapshot_age_secs,
+                    stale,
+                    probe_status,
+                    live_checked_at: None,
+                    live_detail: None,
+                    adapter_maturity,
                 }
             })
             .collect();
         Ok((snapshot, unassigned))
+    }
+
+    /// 执行器的实时探活容量快照（`hub capacity --live`）。
+    ///
+    /// 保持**只读不写库**纪律（不改动 `hub_executors`、`hub_tasks` 或 `hub_executions`），
+    /// 并行对已登记执行器调用 [`ExecutorProber::probe`]，在返回行中填写真实
+    /// `probe_status`（`LiveAlive` / `LiveUnreachable`）、`live_checked_at` 与脱敏诊断。
+    pub async fn capacity_snapshot_live(
+        &self,
+    ) -> Result<(Vec<ExecutorCapacity>, usize), StoreError> {
+        let executors = self.store.list_executors().await?;
+        let active = self
+            .store
+            .list_executions_in_states(&["starting", "running"])
+            .await?;
+        let mut used: HashMap<String, usize> = HashMap::new();
+        let mut unassigned = 0usize;
+        for row in &active {
+            if crate::routing::is_auto_selection(&row.executor) {
+                unassigned += 1;
+            } else {
+                *used.entry(row.executor.clone()).or_default() += 1;
+            }
+        }
+        let outcomes = futures_util::future::join_all(
+            executors
+                .iter()
+                .map(|row| async { self.prober.probe(row).await }),
+        )
+        .await;
+        let checked_at = chrono::Utc::now();
+        let snapshot = executors
+            .into_iter()
+            .zip(outcomes)
+            .map(|(row, outcome)| {
+                let routable = row.enabled && self.policy.is_supported(&row.name);
+                let limit = if routable {
+                    Some(self.policy.concurrency_for(&row.kind))
+                } else {
+                    None
+                };
+                let active = used.get(&row.name).copied().unwrap_or(0);
+                let snapshot_age_secs = (checked_at - row.updated_at).num_seconds().max(0);
+                let (probe_status, stale, live_detail) = if outcome.alive {
+                    (ExecutorProbeStatus::LiveAlive, false, None)
+                } else {
+                    (
+                        ExecutorProbeStatus::LiveUnreachable,
+                        true,
+                        outcome.detail.map(|detail| sanitize_diagnostic(&detail)),
+                    )
+                };
+                let version = outcome.version.unwrap_or(row.version);
+                let adapter_maturity = registry::adapter_maturity(&row.name);
+                ExecutorCapacity {
+                    name: row.name,
+                    kind: row.kind,
+                    enabled: row.enabled,
+                    routable,
+                    limit,
+                    active,
+                    free: limit.map(|limit| limit.saturating_sub(active)),
+                    path: row.path,
+                    version,
+                    registered_at: row.updated_at,
+                    snapshot_age_secs,
+                    stale,
+                    probe_status,
+                    live_checked_at: Some(checked_at),
+                    live_detail,
+                    adapter_maturity,
+                }
+            })
+            .collect();
+        Ok((snapshot, unassigned))
+    }
+
+    /// 单轮后台执行器心跳探活（供 [`Self::spawn_executor_heartbeat`] 与测试调用）。
+    ///
+    /// - 探活通过：刷新 `hub_executors.updated_at` 与版本（保留人工 `enabled` 位不被覆盖）；
+    /// - 探活失败：不刷新 `updated_at`（让 `snapshot_age_secs` 自然老化并标 `stale`），
+    ///   不自动删除或强改 `enabled`，并将脱敏诊断记入 `HeartbeatReport::unreachable`。
+    pub async fn heartbeat_executors_once(&self) -> Result<HeartbeatReport, StoreError> {
+        let executors = self.store.list_executors().await?;
+        let outcomes = futures_util::future::join_all(
+            executors
+                .iter()
+                .map(|row| async { self.prober.probe(row).await }),
+        )
+        .await;
+        let checked_at = chrono::Utc::now();
+        let mut refreshed = Vec::new();
+        let mut unreachable = Vec::new();
+        for (mut row, outcome) in executors.into_iter().zip(outcomes) {
+            if outcome.alive {
+                if let Some(version) = outcome.version {
+                    row.version = version;
+                }
+                row.updated_at = checked_at;
+                self.store.upsert_executor(&row).await?;
+                refreshed.push(row.name);
+            } else {
+                let detail = sanitize_diagnostic(
+                    outcome
+                        .detail
+                        .as_deref()
+                        .unwrap_or("executor heartbeat probe failed"),
+                );
+                unreachable.push((row.name, detail));
+            }
+        }
+        Ok(HeartbeatReport {
+            checked_at,
+            refreshed,
+            unreachable,
+        })
+    }
+
+    /// 常驻执行器心跳循环（由 [`crate::Hub::boot`] 拉起）。
+    ///
+    /// 定期对已登记执行器执行有界探活并刷新健康执行器的 `hub_executors.updated_at`，
+    /// 使常驻运行态下的 `hub capacity` 具备真实心跳新鲜度，而不必依赖单次 `hub scan`。
+    pub fn spawn_executor_heartbeat(&self, interval: Duration) {
+        let store = Arc::clone(&self.store);
+        let prober = Arc::clone(&self.prober);
+        let interval = interval.max(Duration::from_secs(1));
+        tokio::spawn(async move {
+            tracing::info!(
+                interval_secs = interval.as_secs(),
+                "hub executor heartbeat loop started"
+            );
+            loop {
+                tokio::time::sleep(interval).await;
+                let executors = match store.list_executors().await {
+                    Ok(rows) => rows,
+                    Err(error) => {
+                        tracing::warn!("hub executor heartbeat list_executors failed: {error}");
+                        continue;
+                    }
+                };
+                if executors.is_empty() {
+                    continue;
+                }
+                let outcomes = futures_util::future::join_all(
+                    executors
+                        .iter()
+                        .map(|row| async { prober.probe(row).await }),
+                )
+                .await;
+                let mut refreshed = 0usize;
+                let mut unreachable = 0usize;
+                let checked_at = chrono::Utc::now();
+                for (mut row, outcome) in executors.into_iter().zip(outcomes) {
+                    if outcome.alive {
+                        if let Some(version) = outcome.version {
+                            row.version = version;
+                        }
+                        row.updated_at = checked_at;
+                        if let Err(error) = store.upsert_executor(&row).await {
+                            tracing::warn!(
+                                executor = %row.name,
+                                "hub executor heartbeat upsert failed: {error}"
+                            );
+                        } else {
+                            refreshed += 1;
+                        }
+                    } else {
+                        unreachable += 1;
+                        tracing::debug!(
+                            executor = %row.name,
+                            detail = %sanitize_diagnostic(
+                                outcome.detail.as_deref().unwrap_or("unreachable")
+                            ),
+                            "hub executor heartbeat probe unreachable"
+                        );
+                    }
+                }
+                tracing::debug!(
+                    refreshed,
+                    unreachable,
+                    "hub executor heartbeat cycle completed"
+                );
+            }
+        });
     }
 }
 

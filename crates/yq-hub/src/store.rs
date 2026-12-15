@@ -1194,8 +1194,23 @@ impl ExecutorRecord {
 }
 
 /// 容量闸门的固定 advisory 锁键（`yqhubcap` 的 ASCII）。所有
-/// [`PgStore::claim_unstarted_queued_within_capacity`] 调用共用它，把
-/// 「数活跃执行 → 插入 starting 行」串行化。
+/// [`PgStore::claim_unstarted_queued_within_capacity`] 与
+/// [`PgStore::reserve_executor_for_starting_claim`] 调用共用它，把
+/// 「数活跃执行 → 插入/预留 starting 行」串行化。
+///
+/// ## `hub_executions` DB 级唯一约束评估结论（GAP-13 / HUB-01）
+///
+/// 1. **禁止添加执行器维度唯一约束**（如 `UNIQUE (executor) WHERE state IN ('starting', 'running')`）：
+///    - `RoutePolicy::concurrency_http = 2`（以及可配置的 `concurrency_cli >= 2`）要求同一执行器
+///      合法并存多条活跃行（见 `capacity_claim_db::concurrent_reservations_spread_across_executor_slots`）；
+///    - 自动路由领取在预留回填前可合法并存多条 `executor = 'auto'` 的 `starting` 行；
+///    - 显式指定执行器的提交（`!is_auto_selection`）按设计跳过自动路由并发策略。
+///
+///    因此「按容量 N 串行化」在 PostgreSQL 侧最稳妥的机制仍是本事务级 advisory 锁。
+/// 2. **任务维度活跃唯一约束**（`UNIQUE (task_id) WHERE state IN ('starting', 'running')`）：
+///    生产写入已统一经 `claim_unstarted_in_tx`（先 `SELECT ... FROM hub_tasks FOR UPDATE` 再查重），
+///    且 3.0.0 迁移集已封板在 `001`–`029`（40/40 真库用例验证通过），故 3.0.0 不追加破坏性或
+///    升级风险迁移，留作 3.0.x/3.1 可选的 `CREATE UNIQUE INDEX CONCURRENTLY` 纵深防御项。
 const HUB_CAPACITY_ADVISORY_KEY: i64 = 0x7971_6875_6263_6170;
 
 /// 领取的核心 SQL：锁任务行 → 确认 `queued` 且没有执行行 → 插入 `starting`
@@ -1266,11 +1281,20 @@ impl InMemoryStore {
         Self::default()
     }
 
-    /// 让接下来 `times` 次 `append_event` 返回错误，用于验证事件补写重试。
+    /// 测试用故障注入：还剩多少次 `append_event` 要故意失败（0 = 正常）。
     #[doc(hidden)]
     pub fn fail_next_appends(&self, times: usize) {
         self.append_failures
             .store(times, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// 测试用时间注入：覆盖已注册执行器的 `updated_at`，模拟过旧心跳快照。
+    #[doc(hidden)]
+    pub fn set_executor_updated_at(&self, name: &str, updated_at: DateTime<Utc>) {
+        let mut state = self.state.lock().expect("store lock");
+        if let Some(row) = state.executors.get_mut(name) {
+            row.updated_at = updated_at;
+        }
     }
 }
 
