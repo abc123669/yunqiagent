@@ -105,6 +105,7 @@ def reviews(r):
 
 def interrupt(cluster):
     r = database(cluster, "interrupted")
+    r.command("migrate")
     command(r, "start", "纸上日落", "选封面")
     with hold_log(r), watch(r) as p:
         until(p, lambda: blocked(r))
@@ -125,6 +126,7 @@ def interrupt(cluster):
 
 def recover(cluster):
     r = database(cluster, "recovery")
+    r.command("migrate")
     path = command(r, "start", "旧日画册", "核对样本")
     note = command(r, "note", data="关于样本票据，我还要核对蓝色票根。\n")
     due = stamp(6)
@@ -179,6 +181,7 @@ def fingerprint(r):
 def switch(cluster, previous, main_sql):
     # The same DSN can resolve to a restored copy after a PostgreSQL outage.
     seed = database(cluster, "seed_db")
+    seed.command("migrate")
     command(seed, "start", "合成山路", "挑一张底图")
     cases = {}
     clone = database(cluster, "other_current", seed.db)

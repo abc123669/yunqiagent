@@ -1,9 +1,7 @@
 //! A watch or an in-flight draft can outlive its PostgreSQL connection.
 //! Recheck *every new physical connection*, including those used after a
 //! successful pulse. A check on a different connection would not protect it.
-use super::{
-    DbError, lineage, migrate_connection, pool_options, set_timeout, statement_timeout_secs,
-};
+use super::{DbError, lineage, pool_options, set_timeout, statement_timeout_secs};
 use sqlx::{PgConnection, PgPool};
 use tokio::sync::mpsc;
 
@@ -21,14 +19,14 @@ async fn target(conn: &mut PgConnection) -> Result<Target, sqlx::Error> {
     .await
 }
 
-/// Migrate once at startup, then retire the bootstrap pool. The caller must
+/// Check without migrating at startup, then retire the bootstrap pool. The caller must
 /// stop on a rejection; SQLx otherwise retries after_connect errors.
 /// An unavailable database cannot be checked and never supplies a connection,
 /// but it is not positive evidence of a switch. Let transient failures retry.
 pub async fn pinned_pool(bootstrap: PgPool) -> Result<(PgPool, mpsc::Receiver<String>), DbError> {
     let original = {
         let mut conn = bootstrap.acquire().await?;
-        migrate_connection(&mut conn).await?;
+        lineage::inspect(&mut conn).await?.require_current()?;
         target(&mut conn).await?
     };
     let options = bootstrap.connect_options();
@@ -42,10 +40,8 @@ pub async fn pinned_pool(bootstrap: PgPool) -> Result<(PgPool, mpsc::Receiver<St
             Box::pin(async move {
                 set_timeout(conn, secs).await?;
                 let history = lineage::inspect(conn).await?;
-                let reason = if !history.compatible() {
-                    history.to_string()
-                } else if let Some(next) = history.next {
-                    format!("pending_migration：目标尚待迁移 {next:03}，重连时不会自动升级")
+                let reason = if let Err(error) = history.require_current() {
+                    error.to_string()
                 } else if target(conn).await? != original {
                     "target_changed：数据库或模式已更换".into()
                 } else {

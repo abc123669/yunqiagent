@@ -57,6 +57,7 @@ def prepare(r, mode, topic, server):
     r.env.update(YQ_LLM_API_KEY="synthetic-local-fixture", YQ_LLM_TIMEOUT_SECS="30",
                  YQ_LLM_BASE_URL=f"http://127.0.0.1:{server.server_port}/v1",
                  YQ_LLM_MODEL="recorder-A", TOKIO_WORKER_THREADS="2")
+    r.command("migrate")
     path = command(r, "start", topic, "给" + topic + "写一段解说")["id"]
     assert path == 1
     if mode == "prepare":

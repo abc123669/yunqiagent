@@ -63,11 +63,11 @@ def expect_block(r, *args):
     raise AssertionError("Expected an incompatible migration to be rejected")
 
 
-def prefix(r):
+def prefix(r, through=28):
     r.sql(LEDGER)
     for path in sorted(SOURCES.glob("*.sql")):
         version = int(path.name.split("_")[0])
-        if version > 28:
+        if version > through:
             continue
         body = path.read_bytes()
         digest = hashlib.sha384(body).hexdigest()
@@ -76,6 +76,21 @@ def prefix(r):
             VALUES ({version},'fixture',TRUE,decode('{digest}','hex'),0); COMMIT;""")
     r.sql("""INSERT INTO life_reminders(content,due_at)
              VALUES('合成提醒正文',now()+interval '2 days')""")
+
+
+def pending(r, next_version):
+    # No terminal, model or real owner is required, including on error paths.
+    # Run with a writable login so an accidental migrator actually succeeds.
+    for args in ((), ("desk",), ("home",), ("today",), ("show", "1"), ("inbox",),
+                 ("note",), ("start", "试用", "试读"), ("watch",), ("studio", "tick"),
+                 ("studio", "prepare", "1", "--confirm", "preview")):
+        p = subprocess.run([r.binary, "companion", *args], input="试用手记\n",
+                           env=r.env, cwd=r.tmp, text=True, capture_output=True, timeout=8)
+        assert p.returncode == 1, (r.db, args, p.returncode)
+        for hint in ("pending_migration", f"{next_version:03}", "migrate --check", "yunqiagent migrate。"):
+            assert hint in p.stderr, (r.db, args, hint)
+        assert all(x not in p.stdout + p.stderr for x in
+                   (r.env["PGPASSWORD"], "postgresql://", "试用手记", "合成提醒正文"))
 
 
 def restore_copy(cluster, original):
@@ -97,6 +112,8 @@ def check_main(other):
     assert wrong["next"] is None
     expect_block(other, "migrate")
     expect_block(other, "companion", "home")
+    expect_block(other, "companion", "return")
+    expect_block(other, "companion", "studio", "tick")
     expect_block(other, "life", "remind", "list")
     desktop = json.loads(other.command("desktop-stdio", data='{"kind":"today"}\n'))
     assert desktop["type"] == "error" and "main_repeat_029" in desktop["message"]
@@ -163,11 +180,17 @@ def restore_both(cluster, other, shared):
 def exercise(cluster, main_sql):
     new = database(cluster, "new_db")
     assert check(new, "empty")["next"] == 1
+    pending(new, 1)
     assert not new.sql("SELECT to_regclass('_sqlx_migrations')")
     new.command("migrate")
     current = check(new, "companion_3")
     assert current["next"] is None and current["verified_through"] == current["target"]
     before = history(new)
+    readonly = database(cluster, "readonly_db", new.db)
+    readonly.sql("ALTER DATABASE readonly_db SET default_transaction_read_only=on")
+    assert readonly.sql("SHOW transaction_read_only") == "on"
+    assert json.loads(readonly.command("companion", "--json", "home"))
+    assert history(readonly) == before
     # The audit role cannot read application rows or create a ledger.
     token = secrets.token_hex(32)
     new.sql(f"CREATE ROLE auditor LOGIN NOINHERIT PASSWORD '{token}'")
@@ -184,6 +207,16 @@ def exercise(cluster, main_sql):
     prefix(shared)
     before = history(shared)
     assert check(shared, "shared_pre_029")["next"] == 29 and before == history(shared)
+    pending(shared, 29)
+    assert history(shared) == before
+    previous = database(cluster, "previous")
+    prefix(previous, through=43)
+    assert check(previous, "companion_3")["next"] == 44
+    old = history(previous)
+    pending(previous, 44)
+    assert "current" in json.loads(previous.command("companion", "--json", "return"))
+    assert history(previous) == old
+    print("PASS no implicit notebook migration on empty/028/043; 043 return and current read-only home")
     other = database(cluster, "main_158", shared.db)
     ddl = main_sql or "ALTER TABLE life_reminders ADD COLUMN repeat_rule text;"
     other.sql("BEGIN;\n" + ddl + f"""

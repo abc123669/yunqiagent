@@ -43,6 +43,7 @@ def busy(r):
 
 def exercise(cluster):
     original = database(cluster, "original")
+    original.command("migrate")
     original.command("companion", "start", "候鸟手册", "合成手帐地图")
     original.command("companion", "vault", "key", "private.yqvault-key")
     args = ["private.yqvault", "--key", "private.yqvault-key"]

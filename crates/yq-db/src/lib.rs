@@ -48,6 +48,11 @@ pub enum DbError {
     #[error("迁移预检已阻止写入：{0}")]
     Incompatible(lineage::Report),
 
+    #[error(
+        "pending_migration：尚待迁移 {next:03}，手帐不会自动升级。{history} 请先运行 yunqiagent migrate --check，备份原库并确认已指向独立试用库，再显式运行 yunqiagent migrate。"
+    )]
+    PendingMigration { next: i64, history: lineage::Report },
+
     /// 缺少 DATABASE_URL 环境变量
     #[error("未找到环境变量 DATABASE_URL，请检查 .env 或部署配置")]
     MissingDatabaseUrl,

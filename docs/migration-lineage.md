@@ -18,6 +18,8 @@ yunqiagent migrate --check --json
 - `verified_through` 是从第一项起逐项校验通过的最后版本，不是数据库宣称的最高版本。`target` 是本程序内嵌的最高版本。冲突时 `next` 一律为空，`conflict_at` 仅在能定位时提供。
 - 预检只代表一个时刻的快照；不取得长时间维护锁。**不要让两个发布分支连同一库并发迁移**。真正执行迁移时仍会经过 SQLx 的锁与校验。预检不替代备份、恢复演练、权限检查、扩展版本检查或对全部对象的审计。
 
+**打开手帐不会替你选定升级。** 即使是空库，或可兼容的 028、043 前缀，普通 `companion` 命令遇到后续迁移也会报 `pending_migration` 并退出，不初始化、不补迁。先用 `migrate --check` 确认目标，备份并切换到独立试用库，确认无误再显式运行 `yunqiagent migrate`。只读 `companion return` 仍可在具备所需表的旧版库（如 043）使用；`vault restore` 独立校验目标，不能代为迁移。此约束仅针对 `companion`，不要推断其他程序或命令也不迁移。
+
 ## 根据结果选择路径
 
 | 状态 | 接下来做什么 |
@@ -69,10 +71,10 @@ python3 -B scripts/migration_lineage_smoke.py --main-158-sql target/main-158-029
 
 ### 驻留中的断连与换库
 
-`companion watch`（含 `--studio`）、`companion studio prepare` 和 `companion studio tick` 仅启动时按原规则迁移。在同一条执行迁移的连接上，记录数据库及当前模式的本地对象编号（OID）。随后每条新物理连接在进入池前重新只读核对账本和对象编号：
+`companion watch`（含 `--studio`）、`companion studio prepare` 和 `companion studio tick` 启动和重连均不运行迁移。在启动时通过只读预检的同一条连接上，记录数据库及当前模式的本地对象编号（OID）。随后每条新物理连接在进入池前重新只读核对账本和对象编号：
 
 - 临时断连不会当作换库。当前连接无法通过核对就不交给业务使用；失败的回顾轮次不进入工作室。已提交的跟进、回应和预约以库内状态为准，不以进程标准输出为准。
-- 已确认不兼容、缺少迁移（`pending_migration`），或同集群内同名替换了数据库或模式（`target_changed`），停止当前操作并返回非零退出码。先确认连接和备份，再在隔离副本用 `migrate --check` 检查；不要不经核实自动拉起进程，因为新启动会按正常规则迁移。
+- 已确认不兼容、缺少迁移（`pending_migration`），或同集群内同名替换了数据库或模式（`target_changed`），停止当前操作并返回非零退出码。先确认连接和备份，再在隔离副本用 `migrate --check` 检查；不要不经核实自动拉起进程，以免对错误目标继续工作。
 - 此保护只针对上述三个入口的新连接，不监控已建立连接上的并发改库，不证明跨集群身份（不同集群可能重用 OID），也不适用于透明切换后端的事务级连接代理。不能判别同一库内原地回退的数据。拿旧备份启动新进程前仍要核对已消费的授权。
 
 可复现实验（非 root Unix，带 pgvector 的 PostgreSQL 和 `initdb`、`pg_ctl`、`psql` 在 PATH 中）：

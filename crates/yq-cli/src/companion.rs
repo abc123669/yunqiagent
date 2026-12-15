@@ -154,7 +154,7 @@ pub async fn run(action: Option<Action>, json: bool, version: Option<i64>) -> Re
         println!("{}", serde_json::to_string_pretty(&value)?);
         return Ok(());
     }
-    let pool = crate::pool().await?;
+    let pool = crate::pool_for_schema_check().await?;
     let action = action.unwrap_or(Action::Today);
     if let Action::Watch { seconds, .. } = action {
         watch::validate(seconds)?;
@@ -178,16 +178,19 @@ pub async fn run(action: Option<Action>, json: bool, version: Option<i64>) -> Re
             res = dispatch(pool, action, json, version) => res,
         };
     }
-    // A return is a read. Restore must never migrate a destination before
-    // validating the file, owner confirmation and empty-target requirement.
-    if !matches!(
-        action,
-        Action::Return { .. }
+    // A return can read an older compatible schema. Restore checks its
+    // own target inside the operation. Neither should migrate at startup.
+    {
+        let mut conn = pool.acquire().await?;
+        match &action {
+            Action::Return { .. }
             | Action::Vault {
-                action: vault::Action::Restore { .. }
-            }
-    ) {
-        yq_db::run_migrations(&pool).await?;
+                action: vault::Action::Restore { .. },
+            } => yq_db::lineage::guard(&mut conn).await?,
+            _ => yq_db::lineage::inspect(&mut conn)
+                .await?
+                .require_current()?,
+        }
     }
     dispatch(pool, action, json, version).await
 }

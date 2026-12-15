@@ -90,6 +90,21 @@ pub struct Report {
 }
 
 impl Report {
+    /// A compatible prefix is safe for the explicit migrator, not a grant
+    /// to upgrade an existing database when opening a notebook.
+    pub fn require_current(self) -> Result<(), crate::DbError> {
+        if !self.compatible() {
+            return Err(crate::DbError::Incompatible(self));
+        }
+        if let Some(next) = self.next {
+            return Err(crate::DbError::PendingMigration {
+                next,
+                history: self,
+            });
+        }
+        Ok(())
+    }
+
     pub fn compatible(&self) -> bool {
         matches!(self.state, State::Empty | State::Shared | State::Companion)
     }
