@@ -82,7 +82,10 @@ jobs:
         run: |
           for db in yq_upgrade_011 yq_provider_failover yq_hub_terminal yq_master_steer yq_hub_capacity \
                     yq_hub_store yq_hub_boot yq_hub_routing yq_hub_wait_cli \
-                    yq_life_share_claim yq_life_notify_retry; do
+                    yq_life_share_claim yq_life_notify_retry \
+                    yq_mig_024_029 yq_compaction_029 yq_partner_lifecycle \
+                    yq_life_024_025 yq_life_026_028 \
+                    yq_cli_presence yq_cli_bg_note yq_cli_compaction; do
             psql -h 127.0.0.1 -U postgres -d postgres -c "CREATE DATABASE $db;"
           done
 
@@ -161,3 +164,44 @@ jobs:
         env:
           YQ_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/yq_hub_routing
         run: cargo test --locked -p yq-hub --lib -- --ignored --exact routing::tests::decide_executor_reads_real_store_snapshots --nocapture --test-threads=1
+
+      # ── 3.0 迁移 024–029 真库集成覆盖 ──────────────────────────────
+      - name: migrations_024_029_apply_idempotently（024–029 升级幂等、约束与分区外键级联）
+        env:
+          YQ_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/yq_mig_024_029
+        run: cargo test --locked -p yq-db --test migrations_024_029_db -- --ignored --exact migrations_024_029_apply_idempotently_and_enforce_schema_constraints --nocapture --test-threads=1
+
+      - name: compaction_checkpoints_029（029 压缩检查点 UPSERT 与游标增量恢复）
+        env:
+          YQ_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/yq_compaction_029
+        run: cargo test --locked -p yq-db --test migrations_024_029_db -- --ignored --exact compaction_checkpoints_upsert_cursor_and_incremental_reload --nocapture --test-threads=1
+
+      - name: partner_lifecycle_028（028 召回统计、冲突降权/待审、冷归档恢复与压缩外溢）
+        env:
+          YQ_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/yq_partner_lifecycle
+        run: cargo test --locked -p yq-memory --test partner_lifecycle_db -- --ignored --exact memory_lifecycle_recall_conflict_supersede_archive_and_restore --nocapture --test-threads=1
+
+      - name: delegation_024_experience_025（024 受约束委托/草案审批 + 025 经验质量分/评测落库）
+        env:
+          YQ_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/yq_life_024_025
+        run: cargo test --locked -p yq-life --test migrations_024_028_life_db -- --ignored --exact delegation_024_and_experience_quality_025_round_trip --nocapture --test-threads=1
+
+      - name: reminders_026_actor_027_partner_028（026 提醒 + 027 扮演态 + 028 锚点/默契/Outbox 并发领取与改道）
+        env:
+          YQ_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/yq_life_026_028
+        run: cargo test --locked -p yq-life --test migrations_024_028_life_db -- --ignored --exact reminders_026_and_actor_partner_027_028_round_trip --nocapture --test-threads=1
+
+      - name: partner_presence_24h_histogram（028 partner_presence 24h 作息直方图更新）
+        env:
+          YQ_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/yq_cli_presence
+        run: cargo test --locked -p yq-cli --bin yunqiagent -- --ignored --exact partner_runtime::tests::record_user_presence_updates_24h_histogram_and_counts_in_real_db --nocapture --test-threads=1
+
+      - name: background_self_note（前后台同一个我：life_activities / life_reminders / hub_tasks 聚合）
+        env:
+          YQ_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/yq_cli_bg_note
+        run: cargo test --locked -p yq-cli --bin yunqiagent -- --ignored --exact partner_runtime::tests::build_background_self_note_reads_life_reminders_and_hub_tasks_in_real_db --nocapture --test-threads=1
+
+      - name: cli_compaction_checkpoint_round_trip（029 五端统一压缩检查点落库与跨重启恢复）
+        env:
+          YQ_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/yq_cli_compaction
+        run: cargo test --locked -p yq-cli --bin yunqiagent -- --ignored --exact partner_runtime::tests::persist_and_resume_compaction_checkpoint_round_trip_in_real_db --nocapture --test-threads=1
