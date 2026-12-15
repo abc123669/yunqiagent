@@ -35,6 +35,9 @@ pub use format::{
     format_reply_with_limit, split_for_qq,
 };
 pub use markdown::markdown_to_plain;
-pub use router::{IncomingMessage, MessageKind, Router};
+pub use router::{
+    IncomingMessage, MessageKind, RecallCommand, RecallKind, RecallNotice, Router,
+    parse_recall_command,
+};
 pub use sanitize::{SanitizeVerdict, sanitize_or_replace};
 pub use session::SessionMap;

@@ -12,4 +12,4 @@ pub use protocol::{
     Action, ApiResponse, DeleteMsg, Event, MAX_MESSAGE_CHARS, SendGroupMsg, SendPrivateMsg,
     split_message,
 };
-pub use ws::{ActionStream, EventStream, Mode, OneBotConnection, connect};
+pub use ws::{ActionStream, EventStream, Mode, OneBotConnection, ResponseStream, connect};

@@ -36,6 +36,7 @@ mod gateway;
 mod life_cli;
 mod notify;
 mod onboarding;
+mod onebot_recall;
 mod partner_runtime;
 mod persona_cli;
 mod remote_auth;
@@ -2486,6 +2487,11 @@ struct SessionStore {
     remote_auth: crate::config::RemoteAuthConfig,
     /// 上下文压缩配置（`[compaction]`，按会话透传给 Agent）。
     compaction: yq_core::compaction::CompactionConfig,
+    /// OneBot 撤回接线（仅 `cmd_serve` 注入；挂载 `recall_message` 工具到管理员私聊 Agent）。
+    onebot_recall: Option<(
+        crate::onebot_recall::OneBotRecallTracker,
+        tokio::sync::mpsc::Sender<yq_onebot::Action>,
+    )>,
 }
 
 impl SessionStore {
@@ -2538,6 +2544,7 @@ impl SessionStore {
             usage_wire: None,
             interactive_boundary: None,
             fetcher: None,
+            onebot_recall: None,
         }
     }
 
@@ -2581,6 +2588,16 @@ impl SessionStore {
     /// 注入 `[compaction]` 长上下文两阶段压缩配置。
     fn with_compaction(mut self, cfg: yq_core::compaction::CompactionConfig) -> Self {
         self.compaction = cfg;
+        self
+    }
+
+    /// 注入 OneBot 撤回追踪器与动作发送端，仅向管理员/受信私聊会话挂载 `recall_message` 工具。
+    fn with_onebot_recall(
+        mut self,
+        tracker: crate::onebot_recall::OneBotRecallTracker,
+        actions: tokio::sync::mpsc::Sender<yq_onebot::Action>,
+    ) -> Self {
+        self.onebot_recall = Some((tracker, actions));
         self
     }
 
@@ -2636,6 +2653,24 @@ impl SessionStore {
             }
             crate::remote_auth::RemoteTier::Guest => {
                 agent.restrict_remote_tools();
+            }
+        }
+        // 仅在 OneBot 管理员私聊或受信本人私聊会话挂载受控 `recall_message` 工具，
+        // 群聊与陌生人永不暴露（工具内部仍保留二次纵深权限校验）。
+        if matches!(
+            tier,
+            crate::remote_auth::RemoteTier::AdminReadonly
+                | crate::remote_auth::RemoteTier::TrustedOwner
+        ) {
+            if let Some((ref tracker, ref actions)) = self.onebot_recall {
+                agent.append_tool(Box::new(crate::onebot_recall::OneBotRecallTool::new(
+                    key.to_string(),
+                    self.trusted_private_session.clone(),
+                    self.remote_auth.clone(),
+                    tracker.clone(),
+                    actions.clone(),
+                    Some(self.pool.clone()),
+                )));
             }
         }
         let agent = Arc::new(agent);
@@ -3981,8 +4016,6 @@ async fn cmd_serve(
     if app_cfg.usage_enabled() {
         store = store.with_usage_wire(pool.clone(), "serve".to_string());
     }
-    let store = Arc::new(tokio::sync::Mutex::new(store));
-
     // 会话映射（群/私聊 → agent 会话 UUID）
     let mut session_map = SessionMap::open(yq_home().join("sessions.json"));
 
@@ -3995,6 +4028,20 @@ async fn cmd_serve(
     let conn = connect_with_token(mode, &endpoint, bearer).await?;
     let mut events = conn.events;
     let actions = conn.actions.clone();
+    let mut api_responses = conn.responses;
+    let recall_tracker = crate::onebot_recall::OneBotRecallTracker::new();
+    // 后台非阻塞消费 OneBot ApiResponse：登记机器人出站消息 ID 与 delete_msg 回执
+    {
+        let tracker = recall_tracker.clone();
+        tokio::spawn(async move {
+            while let Some(resp) = api_responses.recv().await {
+                tracker.record_api_response(&resp);
+            }
+        });
+    }
+
+    store = store.with_onebot_recall(recall_tracker.clone(), actions.clone());
+    let store = Arc::new(tokio::sync::Mutex::new(store));
 
     println!("═══════════════════════════════════════════");
     println!("  yunqiagent QQ 服务");
@@ -4195,16 +4242,16 @@ async fn cmd_serve(
             continue;
         }
 
-        // 2b) OneBot v11 撤回通知（notice: group_recall / friend_recall）→ 记录审计日志，不触发回复
+        // 2b) OneBot v11 撤回通知（notice: group_recall / friend_recall）→
+        //     经事件分发链路落盘会话撤回台账与 partner_audit_log，不触发误回复或未授权 delete_msg
         if event.is_recall() {
-            tracing::info!(
-                notice_type = ?event.notice_type,
-                message_id = ?event.message_id,
-                user_id = ?event.user_id,
-                group_id = ?event.group_id,
-                operator_id = ?event.operator_id,
-                "收到 OneBot 消息撤回通知"
-            );
+            let _ = crate::onebot_recall::dispatch_recall_notice(
+                &event,
+                self_id,
+                &recall_tracker,
+                Some(&pool),
+            )
+            .await;
             continue;
         }
 
@@ -4333,47 +4380,18 @@ async fn cmd_serve(
             continue;
         }
 
-        // 4c) 管理员私聊受控撤回指令（`/recall <message_id>` -> OneBot `delete_msg`；群聊与陌生人永拒绝）
-        if let Some(rest) = msg.text.trim().strip_prefix("/recall ") {
-            let tier = crate::remote_auth::resolve_remote_tier(
-                &key,
-                trusted_session.as_deref(),
-                &app_cfg.remote_auth,
-            );
-            let authorized = matches!(
-                tier,
-                crate::remote_auth::RemoteTier::AdminReadonly
-                    | crate::remote_auth::RemoteTier::TrustedOwner
-            );
-            let notice = if !authorized {
-                "⚠️ 当前会话无权执行消息撤回（仅限管理员私聊）。".to_string()
-            } else if let Some(mid) = rest.trim().parse::<i64>().ok().filter(|id| *id > 0) {
-                let echo = format!("recall-{mid}");
-                let _ = yq_memory::write_audit(
-                    &pool,
-                    &key,
-                    "remote_recall",
-                    "onebot",
-                    "delete_msg",
-                    Some(&key),
-                    &format!("recall message_id={mid}"),
-                    serde_json::json!({"message_id": mid}),
-                    false,
-                )
-                .await;
-                if let Err(e) = actions
-                    .send(yq_onebot::Action::delete_msg(mid).with_echo(echo))
-                    .await
-                {
-                    tracing::warn!(message_id = mid, "发送 delete_msg 失败: {}", e);
-                    format!("⚠️ 提交撤回失败（message_id={mid}）：{e}")
-                } else {
-                    tracing::info!(session = %key, message_id = mid, "已发出 OneBot delete_msg 撤回请求");
-                    format!("🗑️ 已提交撤回请求（message_id={mid}）。")
-                }
-            } else {
-                "⚠️ 用法：/recall <正整数 message_id>".to_string()
-            };
+        // 4c) 管理员私聊受控撤回指令（`/recall <message_id|last>` -> OneBot `delete_msg`；群聊与陌生人永拒绝）
+        if let Some(notice) = crate::onebot_recall::dispatch_recall_command(
+            &msg,
+            &key,
+            trusted_session.as_deref(),
+            &app_cfg.remote_auth,
+            &recall_tracker,
+            &actions,
+            Some(&pool),
+        )
+        .await
+        {
             let action = match msg.kind {
                 yq_qq::MessageKind::Group => {
                     yq_onebot::Action::send_group_msg(msg.group_id.unwrap_or(0), notice)
@@ -4391,6 +4409,7 @@ async fn cmd_serve(
             let debouncer = burst_debouncer.clone();
             let store = store.clone();
             let actions = actions.clone();
+            let recall_tracker = recall_tracker.clone();
             let pool = pool.clone();
             let memories = memories.for_conversation(&key);
             let persona = Arc::clone(&persona_shared);
@@ -4571,7 +4590,7 @@ async fn cmd_serve(
                                     );
                                 }
                             },
-                            signal,
+                            signal.clone(),
                         ),
                     )
                     .instrument(turn_span)
@@ -4655,20 +4674,32 @@ async fn cmd_serve(
                 );
                 for (b_idx, bubble) in bubbles.iter().enumerate() {
                     if b_idx > 0 && bubble.delay_ms > 0 {
-                        tokio::time::sleep(std::time::Duration::from_millis(
-                            bubble.delay_ms.min(2000),
-                        ))
-                        .await;
+                        tokio::select! {
+                            _ = tokio::time::sleep(std::time::Duration::from_millis(
+                                bubble.delay_ms.min(2000),
+                            )) => {}
+                            _ = signal.wait() => {
+                                tracing::info!(session = %key_owned, "收到中断信号，停止发送剩余气泡");
+                                return;
+                            }
+                        }
+                    }
+                    if signal.is_stopped() {
+                        tracing::info!(session = %key_owned, "会话已中断，跳过剩余气泡");
+                        return;
                     }
                     let parts = yq_qq::format_reply(&bubble.text);
                     for part in parts {
+                        let echo = recall_tracker.register_outbound_echo(&key_owned);
                         let action = match msg_owned.kind {
                             yq_qq::MessageKind::Group => yq_onebot::Action::send_group_msg(
                                 msg_owned.group_id.unwrap_or(0),
                                 part,
-                            ),
+                            )
+                            .with_echo(echo),
                             yq_qq::MessageKind::Private => {
                                 yq_onebot::Action::send_private_msg(msg_owned.user_id, part)
+                                    .with_echo(echo)
                             }
                         };
                         if let Err(e) = actions.send(action).await {

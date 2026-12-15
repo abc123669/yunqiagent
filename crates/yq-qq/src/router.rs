@@ -45,6 +45,98 @@ pub struct IncomingMessage {
     pub message_id: Option<i64>,
 }
 
+/// 撤回通知来源类型（OneBot11 `group_recall` / `friend_recall`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecallKind {
+    /// 群消息撤回
+    Group,
+    /// 好友私聊消息撤回
+    Friend,
+}
+
+/// 已结构化的 OneBot11 消息撤回通知会话事件。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecallNotice {
+    /// 撤回来源（群 / 好友私聊）
+    pub kind: RecallKind,
+    /// 群号（仅群撤回有值）
+    pub group_id: Option<i64>,
+    /// 被撤回消息的原作者 QQ 号
+    pub user_id: Option<i64>,
+    /// 执行撤回的操作者 QQ 号（好友私聊撤回缺省时回落为 `user_id`）
+    pub operator_id: Option<i64>,
+    /// 被撤回的消息 ID
+    pub message_id: i64,
+    /// 机器人自身 QQ 号
+    pub self_id: Option<i64>,
+}
+
+impl RecallNotice {
+    /// 对应的会话键（与 `IncomingMessage::session_key` 保持严格一致）。
+    pub fn session_key(&self) -> String {
+        match self.kind {
+            RecallKind::Group => format!("group:{}", self.group_id.unwrap_or(0)),
+            RecallKind::Friend => format!("private:{}", self.user_id.unwrap_or(0)),
+        }
+    }
+
+    /// 规范化的 OneBot11 `notice_type` 字符串。
+    pub fn notice_type(&self) -> &'static str {
+        match self.kind {
+            RecallKind::Group => "group_recall",
+            RecallKind::Friend => "friend_recall",
+        }
+    }
+
+    /// 被撤回消息是否属于机器人自身发出的消息。
+    pub fn is_bot_message(&self, bot_self_id: i64) -> bool {
+        bot_self_id > 0 && self.user_id == Some(bot_self_id)
+    }
+}
+
+/// `/recall` 指令解析结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecallCommand {
+    /// 明确指定待撤回的正整数 `message_id`
+    MessageId(i64),
+    /// 撤回当前会话中机器人最近发出的那条消息（`/recall last` / `latest` / `上一条`）
+    LastSelfMessage,
+    /// 参数缺失或非法（仍由撤回指令链拦截，绝不泄漏到 LLM）
+    Invalid(String),
+}
+
+/// 解析 `/recall` 指令（大小写不敏感，允许空格或制表符分隔，词边界严格校验）。
+///
+/// - `"/recall 5003"` / `"/RECALL\t5003"` → `Some(RecallCommand::MessageId(5003))`
+/// - `"/recall last"` / `"/recall latest"` / `"/recall 上一条"` → `Some(RecallCommand::LastSelfMessage)`
+/// - `"/recall"` / `"/recall abc"` / `"/recall 0"` → `Some(RecallCommand::Invalid(...))`
+/// - `"/recaller 5003"` / 普通聊天文本 → `None`
+pub fn parse_recall_command(text: &str) -> Option<RecallCommand> {
+    let trimmed = text.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.starts_with("/recall") {
+        return None;
+    }
+    let after = &trimmed["/recall".len()..];
+    if !after.is_empty() && !after.chars().next().is_some_and(char::is_whitespace) {
+        return None;
+    }
+    let arg = after.trim();
+    if arg.is_empty() {
+        return Some(RecallCommand::Invalid(String::new()));
+    }
+    let arg_lower = arg.to_ascii_lowercase();
+    if matches!(arg_lower.as_str(), "last" | "latest" | "上一条") {
+        return Some(RecallCommand::LastSelfMessage);
+    }
+    if let Ok(mid) = arg.parse::<i64>() {
+        if mid > 0 {
+            return Some(RecallCommand::MessageId(mid));
+        }
+    }
+    Some(RecallCommand::Invalid(arg.to_string()))
+}
+
 impl IncomingMessage {
     /// 会话键（用于 `SessionMap`）。
     ///
@@ -99,6 +191,36 @@ impl Router {
     /// 是否需要忽略空文本（如只 @ 了机器人没说别的）。
     pub fn is_empty_text(msg: &IncomingMessage) -> bool {
         msg.text.trim().is_empty()
+    }
+
+    /// 将 OneBot11 撤回通知（`notice: group_recall | friend_recall`）规整为类型化会话事件。
+    pub fn build_recall(event: &Event) -> Option<RecallNotice> {
+        if !event.is_recall() {
+            return None;
+        }
+        let message_id = event.message_id.filter(|id| *id > 0)?;
+        match event.notice_type.as_deref()? {
+            "group_recall" => Some(RecallNotice {
+                kind: RecallKind::Group,
+                group_id: event.group_id.filter(|id| *id > 0),
+                user_id: event.user_id.filter(|id| *id > 0),
+                operator_id: event.operator_id.filter(|id| *id > 0),
+                message_id,
+                self_id: event.self_id.filter(|id| *id > 0),
+            }),
+            "friend_recall" => {
+                let user_id = event.user_id.filter(|id| *id > 0);
+                Some(RecallNotice {
+                    kind: RecallKind::Friend,
+                    group_id: None,
+                    user_id,
+                    operator_id: event.operator_id.filter(|id| *id > 0).or(user_id),
+                    message_id,
+                    self_id: event.self_id.filter(|id| *id > 0),
+                })
+            }
+            _ => None,
+        }
     }
 }
 
@@ -258,5 +380,69 @@ mod tests {
         let msg = Router::build(&ev, MessageKind::Private).unwrap();
         assert_eq!(msg.text, "[图片: arch.png] 帮我总结这张架构图");
         assert!(!msg.text.contains("sig=xyz"));
+    }
+
+    #[test]
+    fn build_recall_maps_group_and_friend_notices_to_session_events() {
+        let group_ev = Event {
+            post_type: "notice".to_string(),
+            notice_type: Some("group_recall".to_string()),
+            group_id: Some(931409187),
+            user_id: Some(20002),
+            operator_id: Some(10001),
+            message_id: Some(7777),
+            self_id: Some(9900010001),
+            ..Event::default()
+        };
+        let notice = Router::build_recall(&group_ev).expect("group recall notice");
+        assert_eq!(notice.kind, RecallKind::Group);
+        assert_eq!(notice.notice_type(), "group_recall");
+        assert_eq!(notice.session_key(), "group:931409187");
+        assert_eq!(notice.operator_id, Some(10001));
+        assert_eq!(notice.message_id, 7777);
+        assert!(!notice.is_bot_message(9900010001));
+
+        let friend_ev = Event {
+            post_type: "notice".to_string(),
+            notice_type: Some("friend_recall".to_string()),
+            user_id: Some(10001),
+            message_id: Some(8888),
+            self_id: Some(9900010001),
+            ..Event::default()
+        };
+        let friend_notice = Router::build_recall(&friend_ev).expect("friend recall notice");
+        assert_eq!(friend_notice.kind, RecallKind::Friend);
+        assert_eq!(friend_notice.session_key(), "private:10001");
+        assert_eq!(friend_notice.operator_id, Some(10001));
+    }
+
+    #[test]
+    fn parse_recall_command_handles_variants_and_rejects_unrelated_prefixes() {
+        assert_eq!(
+            parse_recall_command("/recall 5003"),
+            Some(RecallCommand::MessageId(5003))
+        );
+        assert_eq!(
+            parse_recall_command("  /RECALL\t 5004  "),
+            Some(RecallCommand::MessageId(5004))
+        );
+        assert_eq!(
+            parse_recall_command("/recall last"),
+            Some(RecallCommand::LastSelfMessage)
+        );
+        assert_eq!(
+            parse_recall_command("/recall 上一条"),
+            Some(RecallCommand::LastSelfMessage)
+        );
+        assert_eq!(
+            parse_recall_command("/recall"),
+            Some(RecallCommand::Invalid(String::new()))
+        );
+        assert_eq!(
+            parse_recall_command("/recall 0"),
+            Some(RecallCommand::Invalid("0".to_string()))
+        );
+        assert_eq!(parse_recall_command("/recaller 5003"), None);
+        assert_eq!(parse_recall_command("帮我撤回上一条"), None);
     }
 }

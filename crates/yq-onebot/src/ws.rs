@@ -40,12 +40,17 @@ pub type EventStream = mpsc::Receiver<Event>;
 /// 动作流（待发送到 OneBot 的动作）。
 pub type ActionStream = mpsc::Receiver<Action>;
 
+/// API 回执流（从 OneBot 收到的动作响应，例如发消息返回的 `message_id` 或 `delete_msg` 结果）。
+pub type ResponseStream = mpsc::Receiver<ApiResponse>;
+
 /// OneBot 连接句柄。
 pub struct OneBotConnection {
     /// 收到的事件流
     pub events: EventStream,
     /// 待发送动作的发送端
     pub actions: mpsc::Sender<Action>,
+    /// 收到的 API 回执流（非阻塞投递，不消费也不会阻塞 WS 读循环）
+    pub responses: ResponseStream,
     /// 模式
     pub mode: Mode,
 }
@@ -67,13 +72,14 @@ pub async fn connect_with_token(
 ) -> Result<OneBotConnection> {
     let (event_tx, event_rx) = mpsc::channel::<Event>(64);
     let (action_tx, action_rx) = mpsc::channel::<Action>(64);
+    let (resp_tx, resp_rx) = mpsc::channel::<ApiResponse>(64);
 
     match mode {
         Mode::Forward => {
             let url = endpoint.to_string();
             let token = token.clone();
             tokio::spawn(async move {
-                if let Err(e) = forward_loop(&url, token, event_tx, action_rx).await {
+                if let Err(e) = forward_loop(&url, token, event_tx, action_rx, resp_tx).await {
                     tracing::error!("正向 WS 连接结束: {}", console_text(&format!("{e:#}")));
                 }
             });
@@ -91,7 +97,7 @@ pub async fn connect_with_token(
                 .await
                 .with_context(|| format!("无法监听反向 WS 地址: {addr}"))?;
             tokio::spawn(async move {
-                if let Err(e) = reverse_loop(listener, token, event_tx, action_rx).await {
+                if let Err(e) = reverse_loop(listener, token, event_tx, action_rx, resp_tx).await {
                     tracing::error!("反向 WS 服务结束: {}", console_text(&format!("{e:#}")));
                 }
             });
@@ -101,6 +107,7 @@ pub async fn connect_with_token(
     Ok(OneBotConnection {
         events: event_rx,
         actions: action_tx,
+        responses: resp_rx,
         mode,
     })
 }
@@ -119,6 +126,7 @@ async fn forward_loop(
     bearer_token: Option<String>,
     event_tx: mpsc::Sender<Event>,
     mut action_rx: ActionStream,
+    resp_tx: mpsc::Sender<ApiResponse>,
 ) -> Result<()> {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
@@ -166,6 +174,7 @@ async fn forward_loop(
                                 "OneBot 正向 API 回执失败"
                             );
                         }
+                        let _ = resp_tx.try_send(resp);
                     }
                 }
                 Ok(WsMessage::Close(_)) | Err(_) => break,
@@ -205,6 +214,7 @@ async fn reverse_loop(
     token: Option<String>,
     event_tx: mpsc::Sender<Event>,
     mut action_rx: ActionStream,
+    resp_tx: mpsc::Sender<ApiResponse>,
 ) -> Result<()> {
     tracing::info!(address = %listener.local_addr()?, "反向 WS 服务已监听");
     loop {
@@ -253,6 +263,7 @@ async fn reverse_loop(
                                     "OneBot 反向 API 回执失败"
                                 );
                             }
+                            let _ = resp_tx.try_send(resp);
                         }
                     }
                     Some(Ok(WsMessage::Ping(payload))) => {
@@ -296,8 +307,15 @@ mod tests {
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let (events, mut receiver) = mpsc::channel(4);
         let (_sender, actions) = mpsc::channel(4);
+        let (resp_tx, mut resp_rx) = mpsc::channel(4);
         let token = "ephemeral-test-token";
-        let server = tokio::spawn(reverse_loop(listener, Some(token.into()), events, actions));
+        let server = tokio::spawn(reverse_loop(
+            listener,
+            Some(token.into()),
+            events,
+            actions,
+            resp_tx,
+        ));
 
         let attempt = tokio_tungstenite::connect_async(url.as_str()).await;
         assert!(
@@ -329,6 +347,22 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(event.user_id, Some(7));
+            let api_resp = serde_json::json!({
+                "status": "ok",
+                "retcode": 0,
+                "data": {"message_id": 5003},
+                "echo": "msg-1"
+            });
+            client
+                .send(WsMessage::Text(api_resp.to_string()))
+                .await
+                .unwrap();
+            let got_resp = tokio::time::timeout(Duration::from_secs(3), resp_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(got_resp.echo.as_deref(), Some("msg-1"));
+            assert_eq!(got_resp.message_id(), Some(5003));
             client.close(None).await.unwrap();
         }
         server.abort();

@@ -17,7 +17,8 @@ SEC-05 静态旁路清理转到补齐能力上限，这份文档就是那次转�
 （`crates/yq-core/src/tools/mod.rs`）。顺序写死、schema 是编译期字面量，进固定区。
 远程聊天已支持 `[remote_auth]` 分级授权：非授权用户走 `render_for_remote_chat` 最小权限
 （`memory` / `todo` / `ask_user` / `timezone`），经配置认证的管理员/本人走 `render_for_remote_admin_readonly`
-开放只读工具，写操作与高危动作走显式二次确认门禁（`crates/yq-cli/src/remote_auth.rs`）。
+开放只读工具，写操作与高危动作走显式二次确认门禁（`crates/yq-cli/src/remote_auth.rs`）；
+OneBot `serve` 管理员私聊会话额外挂载受控渠道工具 `recall_message`（与 `/recall <id|last>` 共享权限与审计闭环，见 `crates/yq-cli/src/onebot_recall.rs`），群聊与非授权用户绝不暴露。
 
 **缺口与完成状态**
 

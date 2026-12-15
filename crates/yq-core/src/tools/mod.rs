@@ -298,6 +298,17 @@ impl ToolRegistry {
             .retain(|tool| allowed.contains(&tool.definition().name));
     }
 
+    /// 在当前实例末尾追加一个渠道专属工具（如 OneBot 管理员私聊 `recall_message`）。
+    ///
+    /// 仅作用于当前会话的 `ToolRegistry` 实例，不改变全局固定区 `0..=12` 核心工具顺序；
+    /// 同名工具不重复追加。
+    pub fn push_tool(&mut self, tool: Box<dyn Tool>) {
+        let name = tool.definition().name;
+        if !self.tools.iter().any(|t| t.definition().name == name) {
+            self.tools.push(tool);
+        }
+    }
+
     /// Fixed prefix for remote chat that has no host execution authority.
     pub fn render_for_remote_chat() -> String {
         format!(

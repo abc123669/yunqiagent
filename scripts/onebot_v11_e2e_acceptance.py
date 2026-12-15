@@ -129,7 +129,13 @@ class ControllableLlmState:
             ]
             last_user = str(user_msgs[-1]) if user_msgs else ""
             clean_preview = last_user[:40].replace("。", " ").replace("\n", " ").strip()
-            reply = f"收到测试消息：{clean_preview}（本地测试模型应答正常）"
+            if "架构图" in last_user:
+                reply = (
+                    f"收到测试消息：{clean_preview}（本地测试模型应答正常）\n"
+                    "看起来层次挺清晰的，需要我帮你逐层分析各模块吗？"
+                )
+            else:
+                reply = f"收到测试消息：{clean_preview}（本地测试模型应答正常）"
             return (
                 200,
                 {
@@ -446,6 +452,38 @@ class OneBotV11ReverseClient:
                         f"Observed {desc}: action={item.action} params={item.params}"
                     )
             await asyncio.sleep(0.1)
+
+    async def wait_until_quiet(
+        self,
+        cursor: int,
+        predicate: Any,
+        quiet_duration: float = 2.4,
+        max_wait: float = 7.5,
+    ) -> list[RecordedAction]:
+        """Drain trailing multi-bubble replies until no matching action arrives for `quiet_duration`."""
+        start = time.monotonic()
+        last_activity = start
+        seen_idx = cursor
+        drained: list[RecordedAction] = []
+        while True:
+            now = time.monotonic()
+            for item in self.actions[seen_idx:]:
+                if predicate(item):
+                    drained.append(item)
+                    last_activity = now
+            seen_idx = len(self.actions)
+            if (now - last_activity) >= quiet_duration or (now - start) >= max_wait:
+                return drained
+            remaining = min(
+                quiet_duration - (now - last_activity),
+                max_wait - (now - start),
+                0.2,
+            )
+            self._action_event.clear()
+            try:
+                await asyncio.wait_for(self._action_event.wait(), timeout=max(0.02, remaining))
+            except asyncio.TimeoutError:
+                pass
 
 
 # ─────────────────────────── DB & Process Helpers ───────────────────────────
@@ -899,11 +937,21 @@ async def run_e2e_suite(args: argparse.Namespace) -> int:
 
         await run_scenario(results, "S4", "图片段消息注入与敏感查询参数脱敏", s4_image_message())
 
-        # ── S5: Recall notice + `/recall <id>` -> `delete_msg` API + permission guard ──
+        # ── S5: Recall notice + `/recall <id|last>` -> `delete_msg` API + permission guard ──
         async def s5_recall_notice_and_delete_msg() -> dict[str, Any]:
-            # Settle briefly so any multi-bubble reply from prior turn finishes before negative assertion
-            await asyncio.sleep(0.6)
-            # 5a) Inject inbound group_recall notice -> must NOT produce spurious reply
+            # Drain any trailing multi-bubble replies from S4 (per-bubble sleep is capped at 2000ms
+            # in main.rs, so quiet_duration=2.4s strictly exceeds a single bubble interval).
+            cur_drain = client.mark_cursor()
+            drained_tail = await client.wait_until_quiet(
+                cur_drain,
+                lambda a: a.action in ("send_group_msg", "send_private_msg")
+                and "[心跳]" not in str(a.params.get("message", "")),
+                quiet_duration=2.4,
+                max_wait=7.5,
+            )
+
+            # 5a) Inject inbound group_recall notice -> must NOT produce spurious reply/delete_msg,
+            #     and must persist structured audit row `onebot_recall_notice` in partner_audit_log.
             cur_notice = client.mark_cursor()
             await client.inject_event(
                 client.build_recall_notice(
@@ -920,8 +968,20 @@ async def run_e2e_suite(args: argparse.Namespace) -> int:
                 duration=2.0,
                 desc="unexpected action on recall notice",
             )
+            notice_audit_cnt = int(
+                run_psql(
+                    args.pg_container,
+                    args.pg_user,
+                    args.pg_db,
+                    "SELECT count(*) FROM partner_audit_log WHERE action = 'onebot_recall_notice';",
+                    args.database_url,
+                )
+            )
+            assert notice_audit_cnt >= 1, (
+                "Expected partner_audit_log row for onebot_recall_notice"
+            )
 
-            # 5b) Group / guest `/recall` must be denied and MUST NOT emit delete_msg
+            # 5b) Group (even by admin) AND guest private `/recall` must be denied with zero delete_msg
             cur_deny = client.mark_cursor()
             await client.inject_event(
                 client.build_group_message(TEST_GROUP_ID, ADMIN_USER_ID, "/recall 5001")
@@ -936,6 +996,22 @@ async def run_e2e_suite(args: argparse.Namespace) -> int:
             assert not any(
                 a.action == "delete_msg" for a in client.actions[cur_deny:]
             ), "Group /recall must never emit delete_msg!"
+
+            cur_guest_deny = client.mark_cursor()
+            await client.inject_event(
+                client.build_private_message(GUEST_USER_ID, "/recall 5001")
+            )
+            guest_deny_act = await client.wait_for_action(
+                cur_guest_deny,
+                lambda a: a.action == "send_private_msg"
+                and a.params.get("user_id") == GUEST_USER_ID
+                and "无权执行消息撤回" in str(a.params.get("message", "")),
+                timeout=8.0,
+                desc="guest private /recall denial message",
+            )
+            assert not any(
+                a.action == "delete_msg" for a in client.actions[cur_guest_deny:]
+            ), "Guest private /recall must never emit delete_msg!"
 
             # 5c) Admin private `/recall <id>` must emit `delete_msg` + audit row
             target_mid = sent_private_msg_id or 5001
@@ -957,6 +1033,33 @@ async def run_e2e_suite(args: argparse.Namespace) -> int:
                 timeout=8.0,
                 desc="recall confirmation reply",
             )
+
+            # 5d) Admin private `/recall last` must resolve latest tracked bot message_id -> delete_msg
+            cur_last = client.mark_cursor()
+            await client.inject_event(
+                client.build_private_message(ADMIN_USER_ID, "/recall last")
+            )
+            del_last_act = await client.wait_for_action(
+                cur_last,
+                lambda a: a.action == "delete_msg"
+                and isinstance(a.params.get("message_id"), int)
+                and int(a.params["message_id"]) > 0
+                and int(a.params["message_id"]) != target_mid,
+                timeout=8.0,
+                desc="delete_msg API call from admin private /recall last",
+            )
+            last_mid = int(del_last_act.params["message_id"])
+            assert del_last_act.echo == f"recall-{last_mid}", (
+                f"Expected echo recall-{last_mid}, got {del_last_act.echo!r}"
+            )
+            confirm_last_act = await client.wait_for_action(
+                cur_last,
+                lambda a: a.action == "send_private_msg"
+                and f"message_id={last_mid}" in str(a.params.get("message", "")),
+                timeout=8.0,
+                desc="recall last confirmation reply",
+            )
+
             audit_cnt = int(
                 run_psql(
                     args.pg_container,
@@ -966,14 +1069,22 @@ async def run_e2e_suite(args: argparse.Namespace) -> int:
                     args.database_url,
                 )
             )
-            assert audit_cnt >= 1, "Expected partner_audit_log row for remote_recall"
+            assert audit_cnt >= 2, (
+                f"Expected >=2 partner_audit_log rows for remote_recall, got {audit_cnt}"
+            )
             return {
+                "drained_prior_bubbles": len(drained_tail),
                 "inbound_recall_notice_ignored": True,
+                "partner_audit_log_recall_notice_rows": notice_audit_cnt,
                 "group_recall_denied": str(deny_act.params.get("message", "")),
+                "guest_recall_denied": str(guest_deny_act.params.get("message", "")),
                 "delete_msg_action": del_act.action,
                 "delete_msg_params": del_act.params,
                 "delete_msg_echo": del_act.echo,
                 "confirm_reply": str(confirm_act.params.get("message", "")),
+                "delete_last_msg_id": last_mid,
+                "delete_last_echo": del_last_act.echo,
+                "confirm_last_reply": str(confirm_last_act.params.get("message", "")),
                 "partner_audit_log_remote_recall_rows": audit_cnt,
             }
 
@@ -1431,7 +1542,36 @@ def run_self_test() -> int:
         finally:
             srv.shutdown()
 
-        print("onebot_v11_e2e_acceptance.py self-test OK (4/4 checks passed)")
+        # 5) wait_until_quiet drains delayed actions cleanly before returning
+        async def check_wait_until_quiet() -> None:
+            sim2 = OneBotV11ReverseClient("ws://127.0.0.1:1", "tok", tmp / "trace2.jsonl")
+
+            async def delayed_emit() -> None:
+                await asyncio.sleep(0.08)
+                sim2.actions.append(
+                    RecordedAction(
+                        ts=utc_iso(),
+                        action="send_private_msg",
+                        params={"user_id": ADMIN_USER_ID, "message": "bubble-2"},
+                        echo="msg-2",
+                        assigned_message_id=5015,
+                    )
+                )
+                sim2._action_event.set()
+
+            t = asyncio.create_task(delayed_emit())
+            drained = await sim2.wait_until_quiet(
+                0,
+                lambda a: a.action == "send_private_msg",
+                quiet_duration=0.18,
+                max_wait=1.0,
+            )
+            await t
+            assert len(drained) == 1 and drained[0].assigned_message_id == 5015
+
+        asyncio.run(check_wait_until_quiet())
+
+        print("onebot_v11_e2e_acceptance.py self-test OK (5/5 checks passed)")
         return 0
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

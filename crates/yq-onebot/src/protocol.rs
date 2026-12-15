@@ -218,6 +218,20 @@ impl ApiResponse {
     pub fn is_ok(&self) -> bool {
         self.status == "ok" && self.retcode == 0
     }
+
+    /// 提取成功回执中的正整数 `data.message_id`（供出站消息追踪与 `/recall last` 使用）。
+    pub fn message_id(&self) -> Option<i64> {
+        if !self.is_ok() {
+            return None;
+        }
+        self.data
+            .get("message_id")
+            .and_then(|v| {
+                v.as_i64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+            })
+            .filter(|id| *id > 0)
+    }
 }
 
 /// 单条消息最大字符数（QQ 风控）。
@@ -270,5 +284,32 @@ mod tests {
         assert_eq!(st.action, "get_status");
         assert_eq!(st.params, serde_json::json!({}));
         assert_eq!(st.echo.as_deref(), Some("hb-ack-1"));
+    }
+
+    #[test]
+    fn extracts_positive_message_id_from_ok_api_response_only() {
+        let ok_num: ApiResponse = serde_json::from_str(
+            r#"{"status":"ok","retcode":0,"data":{"message_id":5003},"echo":"msg-1"}"#,
+        )
+        .unwrap();
+        assert_eq!(ok_num.message_id(), Some(5003));
+
+        let ok_str: ApiResponse = serde_json::from_str(
+            r#"{"status":"ok","retcode":0,"data":{"message_id":"5004"},"echo":"msg-2"}"#,
+        )
+        .unwrap();
+        assert_eq!(ok_str.message_id(), Some(5004));
+
+        let failed: ApiResponse = serde_json::from_str(
+            r#"{"status":"failed","retcode":100,"data":{"message_id":5005},"echo":"msg-3"}"#,
+        )
+        .unwrap();
+        assert_eq!(failed.message_id(), None);
+
+        let non_pos: ApiResponse = serde_json::from_str(
+            r#"{"status":"ok","retcode":0,"data":{"message_id":0},"echo":"msg-4"}"#,
+        )
+        .unwrap();
+        assert_eq!(non_pos.message_id(), None);
     }
 }

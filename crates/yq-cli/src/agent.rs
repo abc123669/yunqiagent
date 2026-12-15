@@ -754,6 +754,13 @@ impl Agent {
         self.native_tools = build_tools_array(&self.tools.definitions());
     }
 
+    /// 在当前会话 Agent 末尾追加一个渠道专属工具（例如 OneBot 管理员私聊的 `recall_message`），
+    /// 并同步刷新原生 function-calling schema。
+    pub fn append_tool(&mut self, tool: Box<dyn yq_core::tools::Tool>) {
+        self.tools.push_tool(tool);
+        self.native_tools = build_tools_array(&self.tools.definitions());
+    }
+
     /// 为本轮任务启用持久化检查点。
     ///
     /// 启用后，每次工具调用完成都会 fsync 一条检查点；进程崩溃后可从最后一条
