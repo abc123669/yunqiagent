@@ -84,7 +84,7 @@ jobs:
                     yq_hub_store yq_hub_boot yq_hub_routing yq_hub_wait_cli \
                     yq_life_share_claim yq_life_notify_retry yq_life_reminders \
                     yq_life_reminder_claim yq_life_reminder_stale yq_life_reminder_route \
-                    yq_life_reminder_repeat yq_life_reminder_both yq_memory_scoped; do
+                    yq_life_reminder_repeat yq_life_reminder_both yq_memory_scoped yq_cli_doctor; do
             psql -h 127.0.0.1 -U postgres -d postgres -c "CREATE DATABASE $db;"
           done
 
@@ -221,3 +221,10 @@ jobs:
         env:
           YQ_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/yq_memory_scoped
         run: cargo test --locked -p yq-memory --test scoped_memory_db -- --ignored --nocapture --test-threads=1
+
+      # `yq doctor` 的库内三项（连接 / pgvector / 迁移版本）：空库先迁移，再断言三项
+      # 全绿。自检自称「没问题」这件事要由真库背书，不然查询写错也会一直显示通过。
+      - name: doctor_reports_green_on_a_real_migrated_database（自检三项全绿）
+        env:
+          YQ_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/yq_cli_doctor
+        run: cargo test --locked -p yq-cli --bin yunqiagent -- --ignored --exact doctor::tests::doctor_reports_green_on_a_real_migrated_database --nocapture --test-threads=1
