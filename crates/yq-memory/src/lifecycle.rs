@@ -98,7 +98,13 @@ pub struct Conflict {
 
 type PredicateSpec = (&'static str, &'static str, bool, bool, bool);
 type ArchiveRow = (DateTime<Utc>, String, Option<String>, String, f32, String);
-type SupersedeRow = (DateTime<Utc>, String, Option<String>, f32, serde_json::Value);
+type SupersedeRow = (
+    DateTime<Utc>,
+    String,
+    Option<String>,
+    f32,
+    serde_json::Value,
+);
 
 /// 谓词表：(字面, 谓词根, 极性, 是否排他, 是否显式改口)。
 ///
@@ -187,7 +193,8 @@ fn split_triple(text: &str) -> Option<Triple> {
             let better = match best {
                 None => true,
                 Some((bpos, bentry)) => {
-                    pos < bpos || (pos == bpos && entry.0.chars().count() > bentry.0.chars().count())
+                    pos < bpos
+                        || (pos == bpos && entry.0.chars().count() > bentry.0.chars().count())
                 }
             };
             if better {
@@ -366,13 +373,23 @@ impl ArchiveReason {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum PlannedAction {
-    Archive { id: i64, reason: ArchiveReason },
-    Supersede { old: i64, new: i64, conflict: Conflict },
+    Archive {
+        id: i64,
+        reason: ArchiveReason,
+    },
+    Supersede {
+        old: i64,
+        new: i64,
+        conflict: Conflict,
+    },
 }
 
 /// 遗忘评分：重要度 × 时间衰减（30 天半衰）× 召回加成。越低越该忘。
 pub fn forgetting_score(item: &LifecycleItem, now: DateTime<Utc>) -> f64 {
-    let anchor = item.last_recalled_at.unwrap_or(item.created_at).max(item.created_at);
+    let anchor = item
+        .last_recalled_at
+        .unwrap_or(item.created_at)
+        .max(item.created_at);
     let idle_days = ((now - anchor).num_seconds() as f64 / 86_400.0).max(0.0);
     let decay = 0.5_f64.powf(idle_days / 30.0);
     let recall_boost = 1.0 + (f64::from(item.recall_count.max(0)) + 1.0).ln() * 0.5;
@@ -1034,7 +1051,11 @@ impl Memories {
             "memory",
             &old_id.to_string(),
             scope.as_deref(),
-            &format!("与 #{new_id} 冲突（{}）：{}", conflict.kind.as_str(), conflict.subject),
+            &format!(
+                "与 #{new_id} 冲突（{}）：{}",
+                conflict.kind.as_str(),
+                conflict.subject
+            ),
             json!({
                 "memory_id": old_id,
                 "superseded_by": new_id,
@@ -1344,7 +1365,9 @@ mod tests {
     #[test]
     fn non_exclusive_or_unrelated_facts_are_not_conflicts() {
         assert!(detect_contradiction("用户喜欢狗", "用户喜欢猫").is_none());
-        assert!(detect_contradiction("项目使用 PostgreSQL 16", "树莓派 4B，aarch64 架构").is_none());
+        assert!(
+            detect_contradiction("项目使用 PostgreSQL 16", "树莓派 4B，aarch64 架构").is_none()
+        );
         assert!(detect_contradiction("用户住在杭州", "用户住在杭州").is_none());
         assert!(detect_contradiction("同事住在上海", "用户住在杭州").is_none());
         assert!(detect_contradiction("用户住在杭州西湖区", "用户住在杭州").is_none());
@@ -1354,7 +1377,11 @@ mod tests {
     fn plan_supersedes_older_conflicting_fact_and_respects_confirmed() {
         let older = item(1, "用户住在杭州", 0.7, 10);
         let newer = item(2, "用户住在上海", 0.6, 1);
-        let plan = plan_consolidation(&[older.clone(), newer], &ConsolidationPolicy::default(), Utc::now());
+        let plan = plan_consolidation(
+            &[older.clone(), newer],
+            &ConsolidationPolicy::default(),
+            Utc::now(),
+        );
         assert!(matches!(
             plan.as_slice(),
             [PlannedAction::Supersede { old: 1, new: 2, .. }]
@@ -1366,8 +1393,15 @@ mod tests {
             ..older
         };
         let newer = item(3, "用户住在上海", 0.6, 1);
-        let plan = plan_consolidation(&[confirmed, newer], &ConsolidationPolicy::default(), Utc::now());
-        assert!(plan.iter().all(|a| !matches!(a, PlannedAction::Supersede { .. })));
+        let plan = plan_consolidation(
+            &[confirmed, newer],
+            &ConsolidationPolicy::default(),
+            Utc::now(),
+        );
+        assert!(
+            plan.iter()
+                .all(|a| !matches!(a, PlannedAction::Supersede { .. }))
+        );
     }
 
     #[test]
@@ -1457,11 +1491,17 @@ mod tests {
             "叫我阿云就好",
         ]);
         let contents: Vec<&str> = facts.iter().map(|f| f.content.as_str()).collect();
-        assert!(contents.contains(&"用户最近在准备驾照科目二"), "{contents:?}");
+        assert!(
+            contents.contains(&"用户最近在准备驾照科目二"),
+            "{contents:?}"
+        );
         assert!(contents.contains(&"用户不喜欢喝咖啡"));
         assert!(contents.contains(&"用户住在杭州"));
         assert!(contents.contains(&"用户希望被称呼为阿云就好"));
-        assert!(!contents.iter().any(|c| c.contains("编程")), "助手的话不提炼");
+        assert!(
+            !contents.iter().any(|c| c.contains("编程")),
+            "助手的话不提炼"
+        );
         assert!(!contents.iter().any(|c| c.contains("hunter2")));
         assert!(!contents.iter().any(|c| c.contains("猫")), "转述不提炼");
         assert!(!contents.iter().any(|c| c.contains("什么")), "问句不提炼");

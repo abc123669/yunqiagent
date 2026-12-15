@@ -97,19 +97,31 @@ pub fn read_the_room(
             .map(str::trim)
             .filter(|l| !l.is_empty())
             .collect();
-        let multi_short_burst = latest_lines.len() >= 2
-            && latest_lines.iter().all(|l| l.chars().count() <= 18);
+        let multi_short_burst =
+            latest_lines.len() >= 2 && latest_lines.iter().all(|l| l.chars().count() <= 18);
         let avg_chars = recent_slice
             .iter()
             .map(|s| s.chars().count())
             .sum::<usize>()
             / recent_slice.len();
-        multi_short_burst || (recent_slice.len() >= 2 && avg_chars <= 14) || latest.chars().count() <= 10
+        multi_short_burst
+            || (recent_slice.len() >= 2 && avg_chars <= 14)
+            || latest.chars().count() <= 10
     };
 
     let frustration_kw = [
-        "报错", "又失败", "崩溃", "炸了", "烦死", "搞不定", "卡死了", "救命", "怎么又", "error",
-        "panic", "failed",
+        "报错",
+        "又失败",
+        "崩溃",
+        "炸了",
+        "烦死",
+        "搞不定",
+        "卡死了",
+        "救命",
+        "怎么又",
+        "error",
+        "panic",
+        "failed",
     ];
     let latest_frustrated = recent_slice.first().is_some_and(|s| {
         let lower = s.to_ascii_lowercase();
@@ -165,7 +177,9 @@ impl RoomReading {
             }
             (GapBucket::LongAbsence, Some(m)) => {
                 let days = (m / 1440).max(3);
-                format!("距上次互动已经过了 {days} 天：自然表达一句久违重逢的亲切感，别盘问为什么没来。")
+                format!(
+                    "距上次互动已经过了 {days} 天：自然表达一句久违重逢的亲切感，别盘问为什么没来。"
+                )
             }
             _ => "直接自然回应即可。".to_string(),
         };

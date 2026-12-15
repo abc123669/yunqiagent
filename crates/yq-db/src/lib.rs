@@ -331,7 +331,9 @@ mod tests {
             "partner_outbox",
         ] {
             assert!(
-                migration.sql.contains(&format!("CREATE TABLE IF NOT EXISTS {table}")),
+                migration
+                    .sql
+                    .contains(&format!("CREATE TABLE IF NOT EXISTS {table}")),
                 "028 缺少表 {table}"
             );
         }
@@ -364,7 +366,12 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("\n");
             let upper = executable.to_ascii_uppercase();
-            for banned in ["DROP TABLE", "TRUNCATE", "DELETE FROM", "ALTER TABLE MEMORIES "] {
+            for banned in [
+                "DROP TABLE",
+                "TRUNCATE",
+                "DELETE FROM",
+                "ALTER TABLE MEMORIES ",
+            ] {
                 assert!(
                     !upper.contains(banned),
                     "迁移 {} 含禁止语句 {banned}",
@@ -376,7 +383,10 @@ mod tests {
         let mut sorted = versions.clone();
         sorted.sort_unstable();
         assert_eq!(versions, sorted, "迁移必须按版本顺序内嵌");
-        assert!(versions.windows(2).all(|w| w[1] == w[0] + 1), "迁移版本不得跳号");
+        assert!(
+            versions.windows(2).all(|w| w[1] == w[0] + 1),
+            "迁移版本不得跳号"
+        );
     }
 
     #[test]

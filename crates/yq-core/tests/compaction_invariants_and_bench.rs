@@ -18,7 +18,8 @@ use yq_core::compaction::{
     apply_compaction_result, build_compaction_prompt, deterministic_fallback_compact,
     estimate_message_tokens, estimate_messages_tokens, extract_pre_compaction_memories,
     is_valid_split_point, mask_old_observations, parse_existing_epoch_meta, plan_compaction,
-    prepare_compaction_pipeline_with_spill, reconstruct_history_with_checkpoint, resolve_watermarks,
+    prepare_compaction_pipeline_with_spill, reconstruct_history_with_checkpoint,
+    resolve_watermarks,
 };
 use yq_core::message::{ImageAttachment, Message, Role, ToolCall, ToolResult};
 use yq_core::persona::Persona;
@@ -272,7 +273,10 @@ fn prop_hysteresis_prevents_immediate_next_turn_thrashing() {
             None,
         );
         let CompactionDecision::NeedsSemanticCompaction { plan, .. } = decision else {
-            panic!("模型 {model} 超出 trigger_tokens={} 后应触发 Stage 2 压缩", wm.trigger_tokens);
+            panic!(
+                "模型 {model} 超出 trigger_tokens={} 后应触发 Stage 2 压缩",
+                wm.trigger_tokens
+            );
         };
 
         let summary = deterministic_fallback_compact(&plan, cfg.max_summary_chars);
@@ -296,7 +300,9 @@ fn prop_hysteresis_prevents_immediate_next_turn_thrashing() {
         // 下一轮追加正常用户+助手回复，绝对不能立刻再次触发 Stage 2 压缩（无抖动重压）
         let mut next_hist = compacted.messages;
         next_hist.push(Message::user("好的，接下来我们继续检查第二项配置。"));
-        next_hist.push(Message::assistant("明白，第二项配置检查通过，没有任何异常。"));
+        next_hist.push(Message::assistant(
+            "明白，第二项配置检查通过，没有任何异常。",
+        ));
 
         let next_decision = prepare_compaction_pipeline_with_spill(
             &next_hist,
@@ -308,7 +314,10 @@ fn prop_hysteresis_prevents_immediate_next_turn_thrashing() {
             None,
         );
         assert!(
-            !matches!(next_decision, CompactionDecision::NeedsSemanticCompaction { .. }),
+            !matches!(
+                next_decision,
+                CompactionDecision::NeedsSemanticCompaction { .. }
+            ),
             "模型 {model}: 滞回不变量破坏！刚压缩完下一轮就立刻抖动触发 Stage 2"
         );
     }
@@ -354,7 +363,9 @@ fn prop_two_stage_pipeline_always_masks_before_semantic_compaction() {
                     l * 13 + t
                 ));
             }
-            body.push_str("error[E0425]: cannot find value `ctx` in crates/yq-core/src/compaction.rs\n");
+            body.push_str(
+                "error[E0425]: cannot find value `ctx` in crates/yq-core/src/compaction.rs\n",
+            );
             hist.push(Message::tool(ToolResult {
                 tool_call_id: cid,
                 tool_name: "bash".into(),
@@ -387,7 +398,8 @@ fn prop_two_stage_pipeline_always_masks_before_semantic_compaction() {
                 assert_eq!(second.masked_count, 0, "Stage 1 观测遮罩必须幂等");
             }
             CompactionDecision::NeedsSemanticCompaction { masking, plan, .. } => {
-                let m = masking.expect("存在大块旧工具输出时，进入 Stage 2 前必须先执行 Stage 1 遮罩");
+                let m =
+                    masking.expect("存在大块旧工具输出时，进入 Stage 2 前必须先执行 Stage 1 遮罩");
                 assert!(m.masked_count > 0);
                 assert!(m.masked_entries_reduction_ratio() >= 0.70);
                 assert_no_orphan_tools(&plan.retained_tail, &format!("trial {trial} stage2 tail"));
@@ -437,8 +449,7 @@ fn prop_cross_restart_checkpoint_recovery_is_semantically_equivalent() {
     let in_mem_before: Vec<Message> = persisted_rows.iter().map(|(_, m)| m.clone()).collect();
     let plan = plan_compaction(&in_mem_before, 200, 100, &cfg, false).expect("应触发压缩");
     let summary = deterministic_fallback_compact(&plan, cfg.max_summary_chars);
-    let compacted =
-        apply_compaction_result(plan, summary, 200, 100, cfg.max_summary_chars, false);
+    let compacted = apply_compaction_result(plan, summary, 200, 100, cfg.max_summary_chars, false);
 
     // 计算持久化检查点游标（与 yq_db::compaction::compute_cursor_from_row_ids 语义一致）
     let all_ids: Vec<i64> = persisted_rows.iter().map(|(id, _)| *id).collect();
@@ -530,7 +541,15 @@ fn prop_kv_cache_static_prefix_zero_pollution_across_compaction_epochs() {
             )));
         }
         if let CompactionDecision::NeedsSemanticCompaction { plan, .. } =
-            prepare_compaction_pipeline_with_spill(&hist, 100, 50, "deepseek-chat", &cfg, false, None)
+            prepare_compaction_pipeline_with_spill(
+                &hist,
+                100,
+                50,
+                "deepseek-chat",
+                &cfg,
+                false,
+                None,
+            )
         {
             let summary = deterministic_fallback_compact(&plan, cfg.max_summary_chars);
             let compacted =
@@ -813,7 +832,10 @@ fn empirical_benchmark_50_turn_and_10_epoch_after_refactor() {
         ("用户偏好", "我特别喜欢用 Rust 和 PostgreSQL 构建高可靠系统"),
         ("称呼偏好", "叫我云栖架构师"),
         ("核心路径", "crates/yq-core/src/compaction.rs"),
-        ("核心迁移", "crates/yq-db/migrations/029_compaction_checkpoints.sql"),
+        (
+            "核心迁移",
+            "crates/yq-db/migrations/029_compaction_checkpoints.sql",
+        ),
         (
             "关键决策",
             "决定采用两阶段压缩管线先做ObservationMasking再做语义摘要",
@@ -864,14 +886,8 @@ fn empirical_benchmark_50_turn_and_10_epoch_after_refactor() {
                 }
             }
             let summary = deterministic_fallback_compact(&plan, tight_cfg.max_summary_chars);
-            let compacted = apply_compaction_result(
-                plan,
-                summary,
-                100,
-                50,
-                tight_cfg.max_summary_chars,
-                false,
-            );
+            let compacted =
+                apply_compaction_result(plan, summary, 100, 50, tight_cfg.max_summary_chars, false);
             epochs_done = compacted.epoch;
             epoch_hist = compacted.messages;
         }
@@ -904,7 +920,10 @@ fn empirical_benchmark_50_turn_and_10_epoch_after_refactor() {
 
     println!("=== 10-EPOCH ROLLING RETENTION (AFTER REFACTOR) ===");
     println!("10epoch_completed: {epochs_done}");
-    println!("10epoch_flushed_memory_items: {}", flushed_long_term_memory.len());
+    println!(
+        "10epoch_flushed_memory_items: {}",
+        flushed_long_term_memory.len()
+    );
     println!(
         "10epoch_retained_in_summary_only: {retained_in_summary_only}/{} ({:.1}%)",
         probe_keywords.len(),

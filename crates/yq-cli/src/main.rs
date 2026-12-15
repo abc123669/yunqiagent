@@ -2813,7 +2813,10 @@ async fn cmd_mem(action: MemAction) -> Result<()> {
             if rows.is_empty() {
                 println!("（当前没有冷归档记忆）");
             } else {
-                println!("冷归档记忆（共 {} 条，可用 `yunqiagent mem restore <id>` 一键恢复）：", rows.len());
+                println!(
+                    "冷归档记忆（共 {} 条，可用 `yunqiagent mem restore <id>` 一键恢复）：",
+                    rows.len()
+                );
                 for r in rows {
                     println!(
                         "  id={} [{}] 归档时间={} 原因={} | {}",
@@ -2828,7 +2831,9 @@ async fn cmd_mem(action: MemAction) -> Result<()> {
         }
         MemAction::Restore { id } => {
             if memories.restore(id, "cli").await? {
-                println!("✅ 已一键恢复记忆 id={id}（原重要度与生效状态已恢复，审计日志已标记回滚）。");
+                println!(
+                    "✅ 已一键恢复记忆 id={id}（原重要度与生效状态已恢复，审计日志已标记回滚）。"
+                );
             } else {
                 println!("未找到可恢复的冷归档或降权记忆 id={id}。");
             }
@@ -3866,11 +3871,7 @@ async fn cmd_serve(
             continue;
         }
         if let Some(rest) = msg.text.trim().strip_prefix("/request-write ") {
-            let tier = crate::remote_auth::resolve_remote_tier(
-                &key,
-                None,
-                &app_cfg.remote_auth,
-            );
+            let tier = crate::remote_auth::resolve_remote_tier(&key, None, &app_cfg.remote_auth);
             let notice = if tier == crate::remote_auth::RemoteTier::AdminReadonly {
                 let mut parts = rest.trim().splitn(2, ' ');
                 let tool = parts.next().unwrap_or("write");
@@ -3919,7 +3920,11 @@ async fn cmd_serve(
             tokio::spawn(async move {
                 // 5.0) 连发合并防抖：日常短句在 1200ms 窗口内自动聚合，明确任务立即冲刷放行
                 let Some(merged_text) = debouncer
-                    .submit(&key_owned, &msg_owned.text, initial_route.bypass_timing_gate)
+                    .submit(
+                        &key_owned,
+                        &msg_owned.text,
+                        initial_route.bypass_timing_gate,
+                    )
                     .await
                 else {
                     return;
@@ -3948,9 +3953,10 @@ async fn cmd_serve(
                             msg_owned.group_id.unwrap_or(0),
                             SESSION_BUSY_TEXT,
                         ),
-                        yq_qq::MessageKind::Private => {
-                            yq_onebot::Action::send_private_msg(msg_owned.user_id, SESSION_BUSY_TEXT)
-                        }
+                        yq_qq::MessageKind::Private => yq_onebot::Action::send_private_msg(
+                            msg_owned.user_id,
+                            SESSION_BUSY_TEXT,
+                        ),
                     };
                     let _ = actions.send(action).await;
                     return;

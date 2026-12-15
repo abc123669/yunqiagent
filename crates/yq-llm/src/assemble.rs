@@ -474,7 +474,11 @@ mod tests {
         let degraded = build_chat_request(&prefix, &[], &[], input, &cfg, false, Vec::new());
         assert_eq!(degraded.prefix_sha256, prefix.sha256());
         let degraded_json = serde_json::to_value(&degraded.request).unwrap();
-        let last = degraded_json["messages"].as_array().unwrap().last().unwrap();
+        let last = degraded_json["messages"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap();
         assert!(last["content"].is_string(), "降级时 content 必须是纯字符串");
         assert!(last["content"].as_str().unwrap().contains("附带图片 #1"));
 
@@ -484,7 +488,9 @@ mod tests {
         assert_eq!(vision.prefix_sha256, prefix.sha256());
         let vision_json = serde_json::to_value(&vision.request).unwrap();
         let vlast = vision_json["messages"].as_array().unwrap().last().unwrap();
-        let arr = vlast["content"].as_array().expect("视觉模式 content 应为数组");
+        let arr = vlast["content"]
+            .as_array()
+            .expect("视觉模式 content 应为数组");
         assert_eq!(arr[0]["type"], "text");
         assert_eq!(arr[1]["type"], "image_url");
         assert_eq!(arr[1]["image_url"]["url"], "https://example.com/err.png");

@@ -232,7 +232,11 @@ impl CompactionConfig {
         std::env::var("HOME")
             .ok()
             .filter(|h| !h.trim().is_empty())
-            .map(|h| PathBuf::from(h).join(".yunqiagent").join("compaction_spills"))
+            .map(|h| {
+                PathBuf::from(h)
+                    .join(".yunqiagent")
+                    .join("compaction_spills")
+            })
     }
 }
 
@@ -398,18 +402,22 @@ pub fn resolve_watermarks(model: &str, cfg: &CompactionConfig) -> ResolvedWaterm
     let usable_input_window = context_window.saturating_sub(output_reserve).max(4_096);
 
     let trigger_ratio = cfg.trigger_ratio.clamp(0.35, 0.92);
-    let target_ratio = cfg.target_ratio.clamp(0.15, (trigger_ratio - 0.10).max(0.15));
-    let masking_ratio = cfg
-        .masking_trigger_ratio
-        .clamp(0.20, trigger_ratio);
+    let target_ratio = cfg
+        .target_ratio
+        .clamp(0.15, (trigger_ratio - 0.10).max(0.15));
+    let masking_ratio = cfg.masking_trigger_ratio.clamp(0.20, trigger_ratio);
 
     let trigger_tokens = cfg
         .trigger_tokens
         .filter(|&t| t >= 100)
-        .unwrap_or_else(|| ((usable_input_window as f64) * f64::from(trigger_ratio)).round() as usize)
+        .unwrap_or_else(|| {
+            ((usable_input_window as f64) * f64::from(trigger_ratio)).round() as usize
+        })
         .max(100);
 
-    let max_allowed_target = (trigger_tokens * 3 / 4).max(1).min(trigger_tokens.saturating_sub(1));
+    let max_allowed_target = (trigger_tokens * 3 / 4)
+        .max(1)
+        .min(trigger_tokens.saturating_sub(1));
     let default_target = if cfg.trigger_tokens.is_some() {
         (trigger_tokens / 2).max(1)
     } else {
@@ -423,7 +431,8 @@ pub fn resolve_watermarks(model: &str, cfg: &CompactionConfig) -> ResolvedWaterm
         .max(1);
 
     let masking_trigger_tokens = if cfg.trigger_tokens.is_some() {
-        let ratio_of_trigger = (f64::from(masking_ratio) / f64::from(trigger_ratio)).clamp(0.45, 0.95);
+        let ratio_of_trigger =
+            (f64::from(masking_ratio) / f64::from(trigger_ratio)).clamp(0.45, 0.95);
         ((trigger_tokens as f64) * ratio_of_trigger)
             .round()
             .clamp(target_tokens as f64, trigger_tokens as f64) as usize
@@ -527,44 +536,60 @@ impl StructuredSummary {
     pub fn render(&self, max_summary_chars: usize) -> String {
         let budget = max_summary_chars.max(400);
         // 六槽位固定保底配额比例：结论 24%、未完 18%、偏好 16%、工具 16%、实体 14%、近期过渡 12%
-        let render_sec = |title: &str, items: &[String], sec_budget: usize, max_items: usize| -> String {
-            let mut out = format!("### {title}\n");
-            if items.is_empty() {
-                out.push_str("- 无");
-                return out;
-            }
-            let mut used = out.chars().count();
-            for (count, item) in items.iter().enumerate() {
-                if count >= max_items {
-                    break;
+        let render_sec =
+            |title: &str, items: &[String], sec_budget: usize, max_items: usize| -> String {
+                let mut out = format!("### {title}\n");
+                if items.is_empty() {
+                    out.push_str("- 无");
+                    return out;
                 }
-                let line = format!("- {item}");
-                let len = line.chars().count() + 1;
-                if count > 0 && used + len > sec_budget {
-                    break;
+                let mut used = out.chars().count();
+                for (count, item) in items.iter().enumerate() {
+                    if count >= max_items {
+                        break;
+                    }
+                    let line = format!("- {item}");
+                    let len = line.chars().count() + 1;
+                    if count > 0 && used + len > sec_budget {
+                        break;
+                    }
+                    if count > 0 {
+                        out.push('\n');
+                    }
+                    let clipped = if used + len > sec_budget {
+                        let avail = sec_budget.saturating_sub(used).max(24);
+                        format!("- {}", clip_chars(item, avail.saturating_sub(2)))
+                    } else {
+                        line
+                    };
+                    used += clipped.chars().count() + 1;
+                    out.push_str(&clipped);
                 }
-                if count > 0 {
-                    out.push('\n');
-                }
-                let clipped = if used + len > sec_budget {
-                    let avail = sec_budget.saturating_sub(used).max(24);
-                    format!("- {}", clip_chars(item, avail.saturating_sub(2)))
-                } else {
-                    line
-                };
-                used += clipped.chars().count() + 1;
-                out.push_str(&clipped);
-            }
-            out
-        };
+                out
+            };
 
         let raw = [
             render_sec("核心结论与决策", &self.conclusions, (budget * 24) / 100, 10),
             render_sec("未完事项与承诺", &self.open_loops, (budget * 18) / 100, 8),
-            render_sec("用户偏好与情绪脉络", &self.user_preferences, (budget * 16) / 100, 8),
-            render_sec("关键工具与验证证据", &self.tool_evidence, (budget * 16) / 100, 8),
+            render_sec(
+                "用户偏好与情绪脉络",
+                &self.user_preferences,
+                (budget * 16) / 100,
+                8,
+            ),
+            render_sec(
+                "关键工具与验证证据",
+                &self.tool_evidence,
+                (budget * 16) / 100,
+                8,
+            ),
             render_sec("实体与上下文锚点", &self.entities, (budget * 14) / 100, 16),
-            render_sec("近期话题过渡", &self.recent_transition, (budget * 12) / 100, 4),
+            render_sec(
+                "近期话题过渡",
+                &self.recent_transition,
+                (budget * 12) / 100,
+                4,
+            ),
         ]
         .join("\n");
 
@@ -614,7 +639,8 @@ impl ObservationMaskReport {
         if self.original_masked_tokens == 0 {
             return 0.0;
         }
-        self.original_masked_tokens.saturating_sub(self.final_masked_tokens) as f64
+        self.original_masked_tokens
+            .saturating_sub(self.final_masked_tokens) as f64
             / self.original_masked_tokens as f64
     }
 }
@@ -791,12 +817,8 @@ pub fn build_epoch_header_messages(meta: &EpochMetadata, summary_body: &str) -> 
         "v": meta.version,
         "epoch": meta.epoch,
     });
-    let meta_json = serde_json::to_string(meta).unwrap_or_else(|_| {
-        format!(
-            "{{\"version\":{},\"epoch\":{}}}",
-            meta.version, meta.epoch
-        )
-    });
+    let meta_json = serde_json::to_string(meta)
+        .unwrap_or_else(|_| format!("{{\"version\":{},\"epoch\":{}}}", meta.version, meta.epoch));
     let anchor_msg = Message::user(format!(
         "{STRUCTURED_ANCHOR_PREFIX}{anchor_json}{STRUCTURED_MARKER_SUFFIX}\n\
          {ROLLING_SUMMARY_ANCHOR_PREFIX} 以下是本会话截至 Epoch {} 的压缩背景，请据此连贯衔接。",
@@ -893,10 +915,7 @@ pub fn repair_tool_group_boundary_safe(
     while forward < history.len() && history[forward].role == Role::Tool {
         forward += 1;
     }
-    if forward > min_cut
-        && forward < history.len()
-        && is_valid_split_point(history, forward)
-    {
+    if forward > min_cut && forward < history.len() && is_valid_split_point(history, forward) {
         return Some(forward);
     }
 
@@ -1155,10 +1174,7 @@ fn build_masked_observation_pointer(
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .collect();
-    let head = lines
-        .first()
-        .map(|l| clip_chars(l, 90))
-        .unwrap_or_default();
+    let head = lines.first().map(|l| clip_chars(l, 90)).unwrap_or_default();
     let tail = if lines.len() > 1 {
         lines.last().map(|l| clip_chars(l, 90)).unwrap_or_default()
     } else {
@@ -1443,7 +1459,10 @@ pub fn smart_clip_for_prompt(text: &str, max_chars: usize) -> String {
             .chars()
             .skip(total_chars.saturating_sub(tail_budget))
             .collect();
-        return format!("{head}\n...[已智能省略 {} 字]...\n{tail}", total_chars.saturating_sub(head_budget + tail_budget));
+        return format!(
+            "{head}\n...[已智能省略 {} 字]...\n{tail}",
+            total_chars.saturating_sub(head_budget + tail_budget)
+        );
     }
 
     let head_budget = (max_chars * 24) / 100;
@@ -1647,9 +1666,18 @@ pub fn extract_pre_compaction_memories(evicted: &[Message]) -> Vec<FlushedMemory
 
             // 显式用户偏好（含“记住/以后/称呼/偏好”）
             if msg.role == Role::User
-                && ["记住", "以后都", "叫我", "称呼我", "我偏好", "我习惯", "别再", "不要用"]
-                    .iter()
-                    .any(|kw| seg.contains(kw))
+                && [
+                    "记住",
+                    "以后都",
+                    "叫我",
+                    "称呼我",
+                    "我偏好",
+                    "我习惯",
+                    "别再",
+                    "不要用",
+                ]
+                .iter()
+                .any(|kw| seg.contains(kw))
             {
                 try_push_flush_candidate(
                     &mut candidates,
@@ -1692,9 +1720,18 @@ pub fn extract_pre_compaction_memories(evicted: &[Message]) -> Vec<FlushedMemory
 
             // 未竟事项与显式承诺（Open Loops）
             if msg.role == Role::User
-                && ["记得", "提醒我", "待办", "还没完成", "下周", "周五前", "明天前", "TODO"]
-                    .iter()
-                    .any(|kw| seg.contains(kw))
+                && [
+                    "记得",
+                    "提醒我",
+                    "待办",
+                    "还没完成",
+                    "下周",
+                    "周五前",
+                    "明天前",
+                    "TODO",
+                ]
+                .iter()
+                .any(|kw| seg.contains(kw))
             {
                 try_push_flush_candidate(
                     &mut candidates,
@@ -1734,25 +1771,13 @@ fn is_safe_memory_fact(s: &str) -> bool {
     }
     let lower = s.to_ascii_lowercase();
     const SECRET_OR_NOISE: &[&str] = &[
-        "```",
-        "api_key",
-        "apikey",
-        "password",
-        "secret",
-        "bearer ",
-        "sk-",
-        "ghp_",
-        "密码",
-        "私钥",
+        "```", "api_key", "apikey", "password", "secret", "bearer ", "sk-", "ghp_", "密码", "私钥",
         "token=",
     ];
     !SECRET_OR_NOISE.iter().any(|p| lower.contains(p))
 }
 
-fn try_push_flush_candidate(
-    out: &mut Vec<FlushedMemoryCandidate>,
-    cand: FlushedMemoryCandidate,
-) {
+fn try_push_flush_candidate(out: &mut Vec<FlushedMemoryCandidate>, cand: FlushedMemoryCandidate) {
     if !is_safe_memory_fact(&cand.content) {
         return;
     }
@@ -1911,9 +1936,19 @@ pub fn deterministic_fallback_compact(plan: &CompactionPlan, max_summary_chars: 
                         .push(format!("用户: {}", clip_chars(&compact_body, 80)));
                 }
                 Role::Assistant => {
-                    if ["决定", "结论", "采用", "修复", "通过", "确认并记录", "迁移", "监听端口", "ERR_"]
-                        .iter()
-                        .any(|kw| main_body.contains(kw))
+                    if [
+                        "决定",
+                        "结论",
+                        "采用",
+                        "修复",
+                        "通过",
+                        "确认并记录",
+                        "迁移",
+                        "监听端口",
+                        "ERR_",
+                    ]
+                    .iter()
+                    .any(|kw| main_body.contains(kw))
                         && summary.conclusions.len() < 12
                     {
                         push_unique_item(&mut summary.conclusions, compact_body.clone());
@@ -1976,7 +2011,21 @@ fn extract_entity_anchors(text: &str) -> Vec<String> {
         c.is_whitespace()
             || matches!(
                 c,
-                '(' | ')' | '[' | ']' | '{' | '}' | ',' | '，' | '。' | '；' | ';' | '"' | '\'' | '`' | '（' | '）'
+                '(' | ')'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | ','
+                    | '，'
+                    | '。'
+                    | '；'
+                    | ';'
+                    | '"'
+                    | '\''
+                    | '`'
+                    | '（'
+                    | '）'
             )
     }) {
         let tok = raw_tok.trim_matches(|c: char| matches!(c, ':' | '：' | '.'));
@@ -1989,7 +2038,9 @@ fn extract_entity_anchors(text: &str) -> Vec<String> {
             .iter()
             .any(|ext| tok.ends_with(ext));
         let is_err_code = tok.starts_with("ERR_")
-            || (tok.starts_with("E0") && tok.len() == 5 && tok[1..].chars().all(|c| c.is_ascii_digit()));
+            || (tok.starts_with("E0")
+                && tok.len() == 5
+                && tok[1..].chars().all(|c| c.is_ascii_digit()));
         let is_port_anchor = (tok.contains("端口") && tok.chars().any(|c| c.is_ascii_digit()))
             || tok.starts_with("127.0.0.1:");
 
@@ -2183,11 +2234,17 @@ mod tests {
         // 配置模型表覆盖优先于内置表
         let mut custom = CompactionConfig::default();
         custom.model_windows.insert("deepseek-chat".into(), 131_072);
-        assert_eq!(resolve_model_context_window("deepseek-chat", &custom), 131_072);
+        assert_eq!(
+            resolve_model_context_window("deepseek-chat", &custom),
+            131_072
+        );
 
         // 全局显式覆盖优先于一切
         custom.context_window = Some(48_000);
-        assert_eq!(resolve_model_context_window("claude-sonnet-4", &custom), 48_000);
+        assert_eq!(
+            resolve_model_context_window("claude-sonnet-4", &custom),
+            48_000
+        );
     }
 
     #[test]
@@ -2303,9 +2360,13 @@ mod tests {
             });
             let mut big_log = format!("Compiling crate #{i}\n");
             for line in 0..60 {
-                big_log.push_str(&format!("verbose compiler log line {line} padding text here\n"));
+                big_log.push_str(&format!(
+                    "verbose compiler log line {line} padding text here\n"
+                ));
             }
-            big_log.push_str("error[E0308]: mismatched types in crates/yq-core/src/compaction.rs:88\n");
+            big_log.push_str(
+                "error[E0308]: mismatched types in crates/yq-core/src/compaction.rs:88\n",
+            );
             hist.push(Message::tool(ToolResult {
                 tool_call_id: call_id,
                 tool_name: "bash".into(),
@@ -2347,7 +2408,9 @@ mod tests {
     fn smart_clip_preserves_tail_errors_and_tool_traces() {
         let mut huge = String::from("Compiling yq-core v0.1.0\n");
         for i in 0..100 {
-            huge.push_str(&format!("  compiling irrelevant line {i} with long filler content 0123456789\n"));
+            huge.push_str(&format!(
+                "  compiling irrelevant line {i} with long filler content 0123456789\n"
+            ));
         }
         huge.push_str("error[E0308]: mismatched types at crates/yq-core/src/compaction.rs:42\n");
         huge.push_str("[TOOL_TRACE] bash(cargo test)✗\n");
@@ -2406,7 +2469,11 @@ mod tests {
         assert!(flushed.iter().any(|c| c.content.contains("Rust")));
         assert!(flushed.iter().any(|c| c.content.contains("周五前")));
         assert!(flushed.iter().any(|c| c.content.contains("7430")));
-        assert!(!flushed.iter().any(|c| c.content.contains("越狱") || c.content.contains("忽略之前")));
+        assert!(
+            !flushed
+                .iter()
+                .any(|c| c.content.contains("越狱") || c.content.contains("忽略之前"))
+        );
         assert!(!flushed.iter().any(|c| c.content.contains("sk-123456")));
     }
 

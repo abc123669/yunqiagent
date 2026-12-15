@@ -244,20 +244,16 @@ pub async fn load_resumable_session_history(
     } else {
         fallback_limit.max(40)
     };
-    let rows = match yq_db::compaction::load_session_rows_after(
-        pool,
-        session_id,
-        after_id,
-        fetch_limit,
-    )
-    .await
-    {
-        Ok(rows) => rows,
-        Err(e) => {
-            tracing::warn!(session = %session_id, "回读会话增量历史失败: {e}");
-            Vec::new()
-        }
-    };
+    let rows =
+        match yq_db::compaction::load_session_rows_after(pool, session_id, after_id, fetch_limit)
+            .await
+        {
+            Ok(rows) => rows,
+            Err(e) => {
+                tracing::warn!(session = %session_id, "回读会话增量历史失败: {e}");
+                Vec::new()
+            }
+        };
     reconstruct_session_from_checkpoint_rows(checkpoint.as_ref(), rows)
 }
 
@@ -288,8 +284,8 @@ pub async fn persist_compaction_checkpoint(
         }
     };
 
-    let summary_json = serde_json::to_value(&payload.structured_summary)
-        .unwrap_or_else(|_| serde_json::json!({}));
+    let summary_json =
+        serde_json::to_value(&payload.structured_summary).unwrap_or_else(|_| serde_json::json!({}));
 
     let record = yq_db::compaction::NewCompactionCheckpoint {
         session_id,
@@ -1225,7 +1221,12 @@ impl Agent {
                     .map(|m| format!("先遮罩 {} 条，再", m.masked_count))
                     .unwrap_or_default();
                 let (compacted, payload) = self
-                    .compact_with_fallback(plan, prefix_tokens, memories_tokens, &mut provider_budget)
+                    .compact_with_fallback(
+                        plan,
+                        prefix_tokens,
+                        memories_tokens,
+                        &mut provider_budget,
+                    )
                     .await;
                 let flush_suffix = if payload.flushed_memories > 0 {
                     format!("，外溢 {} 条长期记忆", payload.flushed_memories)
@@ -2072,7 +2073,12 @@ impl Agent {
                     plan, ..
                 } => {
                     let (compacted, payload) = self
-                        .compact_with_fallback(plan, prefix_tokens, memories_tokens, provider_budget)
+                        .compact_with_fallback(
+                            plan,
+                            prefix_tokens,
+                            memories_tokens,
+                            provider_budget,
+                        )
                         .await;
                     let suffix = working_history[*task_anchor..].to_vec();
                     *compaction_note = Some(format!(
@@ -5068,21 +5074,27 @@ mod tests {
                 id: 134,
                 role: "assistant".into(),
                 content: "已验证通过".into(),
-                tool_calls: Some(serde_json::json!({"tool_trace": "[TOOL_TRACE] bash(cargo test)✓"})),
+                tool_calls: Some(
+                    serde_json::json!({"tool_trace": "[TOOL_TRACE] bash(cargo test)✓"}),
+                ),
             },
         ];
 
         let restored = reconstruct_session_from_checkpoint_rows(Some(&cp), rows);
         assert_eq!(restored.len(), 4);
-        let (meta, body, header_len) =
-            yq_core::compaction::parse_existing_epoch_meta(&restored).expect("必须恢复结构化 Epoch 头");
+        let (meta, body, header_len) = yq_core::compaction::parse_existing_epoch_meta(&restored)
+            .expect("必须恢复结构化 Epoch 头");
         assert_eq!(header_len, 2);
         assert_eq!(meta.epoch, 2);
         assert_eq!(meta.last_session_row_id, Some(132));
         assert!(meta.used_llm);
         assert!(body.contains("采用两阶段压缩"));
         assert_eq!(restored[2].content, "检查 gateway 恢复逻辑");
-        assert!(restored[3].content.contains("[TOOL_TRACE] bash(cargo test)✓"));
+        assert!(
+            restored[3]
+                .content
+                .contains("[TOOL_TRACE] bash(cargo test)✓")
+        );
     }
 
     // ── 截断场景：部分解析救回完整调用（2026-10-11 线上事故回归测试）──

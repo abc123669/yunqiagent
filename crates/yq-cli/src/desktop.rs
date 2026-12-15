@@ -134,16 +134,7 @@ async fn request() -> Result<()> {
     let persona = crate::load_persona();
     let scope = format!("desktop:{session}");
     let prep = crate::partner_runtime::prepare_partner_turn(
-        &pool,
-        &memories,
-        &persona,
-        &scope,
-        "desktop",
-        &scope,
-        &input,
-        &history,
-        false,
-        0,
+        &pool, &memories, &persona, &scope, "desktop", &scope, &input, &history, false, 0,
     )
     .await;
     let injected = if prep.memory_block.trim().is_empty() {
@@ -177,8 +168,14 @@ async fn request() -> Result<()> {
         }
     }?;
     if let Some(ref cp) = reply.compaction_checkpoint {
-        crate::agent::persist_compaction_checkpoint(&pool, session, "desktop", cp, prior_max_row_id)
-            .await;
+        crate::agent::persist_compaction_checkpoint(
+            &pool,
+            session,
+            "desktop",
+            cp,
+            prior_max_row_id,
+        )
+        .await;
     }
     // Store a completed turn together. Retrying a failed request does not duplicate its user message.
     let mut tx = pool.begin().await?;

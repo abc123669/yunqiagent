@@ -68,7 +68,10 @@ pub struct CircadianProfile {
 
 impl CircadianProfile {
     pub fn total_messages(&self) -> i64 {
-        self.hour_histogram.iter().map(|&v| i64::from(v.max(0))).sum()
+        self.hour_histogram
+            .iter()
+            .map(|&v| i64::from(v.max(0)))
+            .sum()
     }
 
     /// 指定小时（0..=23）占全天活跃的比例。样本不足 20 条时返回均匀基准 `1/24`。
@@ -126,13 +129,19 @@ pub struct InterruptibilityInput {
 /// 打扰评估裁决。
 #[derive(Debug, Clone, PartialEq)]
 pub enum InterruptibilityDecision {
-    Send { cost: f32, reason: String },
+    Send {
+        cost: f32,
+        reason: String,
+    },
     Defer {
         defer_minutes: i64,
         cost: f32,
         reason: String,
     },
-    Suppress { cost: f32, reason: String },
+    Suppress {
+        cost: f32,
+        reason: String,
+    },
 }
 
 impl InterruptibilityDecision {
@@ -146,9 +155,9 @@ impl InterruptibilityDecision {
 
     pub fn cost(&self) -> f32 {
         match self {
-            Self::Send { cost, .. }
-            | Self::Defer { cost, .. }
-            | Self::Suppress { cost, .. } => *cost,
+            Self::Send { cost, .. } | Self::Defer { cost, .. } | Self::Suppress { cost, .. } => {
+                *cost
+            }
         }
     }
 
@@ -267,11 +276,10 @@ pub fn evaluate_interruptibility(input: &InterruptibilityInput) -> Interruptibil
 
 /// 从 `partner_presence` 汇总所有渠道的 24 小时作息画像。
 pub async fn load_circadian_profile(pool: &PgPool) -> Result<CircadianProfile, sqlx::Error> {
-    let rows: Vec<(DateTime<Utc>, Vec<i32>)> = sqlx::query_as(
-        "SELECT last_active_at, hour_histogram FROM partner_presence",
-    )
-    .fetch_all(pool)
-    .await?;
+    let rows: Vec<(DateTime<Utc>, Vec<i32>)> =
+        sqlx::query_as("SELECT last_active_at, hour_histogram FROM partner_presence")
+            .fetch_all(pool)
+            .await?;
 
     let mut profile = CircadianProfile::default();
     for (last_at, hist) in rows {
@@ -372,7 +380,10 @@ mod tests {
             proactive_sent_today: 0,
             daily_soft_cap: 2,
         });
-        assert!(matches!(day_decision, InterruptibilityDecision::Send { .. }));
+        assert!(matches!(
+            day_decision,
+            InterruptibilityDecision::Send { .. }
+        ));
     }
 
     #[test]

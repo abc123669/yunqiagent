@@ -74,9 +74,18 @@ fn looks_conversational_continuation(query: &str) -> bool {
     if q.chars().count() <= 16 {
         return true;
     }
-    ["上次", "昨天", "之前", "那件事", "怎么样", "后续", "继续", "接着"]
-        .iter()
-        .any(|kw| q.contains(kw))
+    [
+        "上次",
+        "昨天",
+        "之前",
+        "那件事",
+        "怎么样",
+        "后续",
+        "继续",
+        "接着",
+    ]
+    .iter()
+    .any(|kw| q.contains(kw))
 }
 
 /// 对 RRF 粗召回结果做语境敏感二次精筛与去重（受字符预算约束）。
@@ -154,9 +163,8 @@ pub fn rerank_hits(
         if redundant {
             continue;
         }
-        let line_cost = cand.hit.prompt_kind().chars().count()
-            + cand.hit.content.chars().count()
-            + 4; // "[kind] content\n"
+        let line_cost =
+            cand.hit.prompt_kind().chars().count() + cand.hit.content.chars().count() + 4; // "[kind] content\n"
         if used_chars + line_cost > char_budget {
             continue;
         }
@@ -243,13 +251,7 @@ mod tests {
             hit(2, "user", "用户平时喜欢喝冰美式不加糖。", 0.048),
             hit(3, "env", "生产库是 PostgreSQL 16", 0.04),
         ];
-        let ranked = rerank_hits(
-            &hits,
-            "帮我点杯咖啡",
-            &[],
-            1000,
-            RerankConfig::default(),
-        );
+        let ranked = rerank_hits(&hits, "帮我点杯咖啡", &[], 1000, RerankConfig::default());
         let ids: Vec<i64> = ranked.iter().map(|r| r.hit.id).collect();
         assert!(ids.contains(&1));
         assert!(!ids.contains(&2), "高度重复条目应被精筛去重: {ids:?}");

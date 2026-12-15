@@ -177,7 +177,8 @@ pub async fn upsert_relationship(
     pool: &PgPool,
     state: &RelationshipState,
 ) -> Result<(), sqlx::Error> {
-    let agreements = serde_json::to_value(&state.agreements).unwrap_or_else(|_| serde_json::json!([]));
+    let agreements =
+        serde_json::to_value(&state.agreements).unwrap_or_else(|_| serde_json::json!([]));
     let prefs =
         serde_json::to_value(&state.expression_prefs).unwrap_or_else(|_| serde_json::json!({}));
     sqlx::query(
@@ -226,11 +227,13 @@ pub fn detect_agreement_or_pref(text: &str) -> (Option<String>, Option<(String, 
         None
     };
 
-    let pref = if s.contains("简短一点") || s.contains("别太长") || s.contains("直接说结论") {
+    let pref = if s.contains("简短一点") || s.contains("别太长") || s.contains("直接说结论")
+    {
         Some(("篇幅".to_string(), "偏好简短直给".to_string()))
     } else if s.contains("详细一点") || s.contains("展开讲") {
         Some(("篇幅".to_string(), "偏好详细解释".to_string()))
-    } else if s.contains("别那么客气") || s.contains("随便一点") || s.contains("口语一点") {
+    } else if s.contains("别那么客气") || s.contains("随便一点") || s.contains("口语一点")
+    {
         Some(("口吻".to_string(), "松弛口语、少客套".to_string()))
     } else {
         None

@@ -104,7 +104,10 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 /// 启动统一 HTTP + WebSocket 网关服务（CLI `yunqiagent gateway` 入口）。
-pub async fn run_gateway(bind_override: Option<String>, token_override: Option<String>) -> Result<()> {
+pub async fn run_gateway(
+    bind_override: Option<String>,
+    token_override: Option<String>,
+) -> Result<()> {
     let cfg = AppConfig::load();
     let bind_str = bind_override
         .filter(|s| !s.trim().is_empty())
@@ -156,7 +159,8 @@ pub async fn run_gateway(bind_override: Option<String>, token_override: Option<S
                         };
                         if let Ok(frame) = serde_json::to_string(&ev) {
                             let _ = outbox_tx.send(frame);
-                            let _ = yq_life::outbox::mark_outbox_delivered(&outbox_pool, m.id).await;
+                            let _ =
+                                yq_life::outbox::mark_outbox_delivered(&outbox_pool, m.id).await;
                         }
                     }
                 }
@@ -169,7 +173,9 @@ pub async fn run_gateway(bind_override: Option<String>, token_override: Option<S
         .with_context(|| format!("绑定 gateway 地址失败: {addr}"))?;
     println!("🌐 YunqiAgent 统一跨端网关已启动：http://{addr}  (WebSocket: ws://{addr}/ws)");
     if auth_token.trim().is_empty() {
-        println!("   ⚠️ 未配置 auth_token（建议仅在 127.0.0.1 本机使用，内网暴露请配 --token 或 [gateway].auth_token）");
+        println!(
+            "   ⚠️ 未配置 auth_token（建议仅在 127.0.0.1 本机使用，内网暴露请配 --token 或 [gateway].auth_token）"
+        );
     } else {
         println!("   🔒 已启用 Bearer Token 鉴权");
     }
@@ -198,9 +204,10 @@ async fn handle_connection(stream: TcpStream, state: Arc<GatewayState>) -> Resul
         return Ok(());
     }
     let head_str = String::from_utf8_lossy(&peek_buf[..n]);
-    let is_ws = head_str
-        .lines()
-        .any(|line| line.to_ascii_lowercase().starts_with("upgrade:") && line.to_ascii_lowercase().contains("websocket"));
+    let is_ws = head_str.lines().any(|line| {
+        line.to_ascii_lowercase().starts_with("upgrade:")
+            && line.to_ascii_lowercase().contains("websocket")
+    });
 
     if is_ws {
         return handle_websocket(stream, state).await;
@@ -211,7 +218,9 @@ async fn handle_connection(stream: TcpStream, state: Arc<GatewayState>) -> Resul
 
 async fn handle_websocket(stream: TcpStream, state: Arc<GatewayState>) -> Result<()> {
     let expected_token = state.auth_token.clone();
-    let callback = move |req: &WsRequest, response: WsResponse| -> std::result::Result<WsResponse, ErrorResponse> {
+    let callback = move |req: &WsRequest,
+                         response: WsResponse|
+          -> std::result::Result<WsResponse, ErrorResponse> {
         let path = req.uri().path();
         if path != "/ws" {
             let resp = Response::builder()
@@ -449,8 +458,12 @@ async fn handle_http(mut stream: TcpStream, state: Arc<GatewayState>) -> Result<
                 .trim_start_matches("/api/v1/sessions/")
                 .trim_end_matches("/messages");
             let Ok(session_id) = Uuid::parse_str(id_str) else {
-                return write_json_response(&mut stream, 400, &json!({"error":"invalid session_id"}))
-                    .await;
+                return write_json_response(
+                    &mut stream,
+                    400,
+                    &json!({"error":"invalid session_id"}),
+                )
+                .await;
             };
             let Some(pool) = &state.pool else {
                 return write_json_response(&mut stream, 200, &json!({"messages":[]})).await;
@@ -488,7 +501,11 @@ async fn handle_http(mut stream: TcpStream, state: Arc<GatewayState>) -> Result<
                 }
             };
             let payload = execute_gateway_chat(&state, req).await;
-            let status = if payload.get("error").is_some() { 500 } else { 200 };
+            let status = if payload.get("error").is_some() {
+                500
+            } else {
+                200
+            };
             write_json_response(&mut stream, status, &payload).await
         }
         ("GET", "/api/v1/audit") => {
@@ -505,12 +522,20 @@ async fn handle_http(mut stream: TcpStream, state: Arc<GatewayState>) -> Result<
                 .trim_start_matches("/api/v1/memory/")
                 .trim_end_matches("/restore");
             let Ok(mem_id) = id_str.parse::<i64>() else {
-                return write_json_response(&mut stream, 400, &json!({"error":"invalid memory id"}))
-                    .await;
+                return write_json_response(
+                    &mut stream,
+                    400,
+                    &json!({"error":"invalid memory id"}),
+                )
+                .await;
             };
             let Some(pool) = &state.pool else {
-                return write_json_response(&mut stream, 503, &json!({"error":"database unavailable"}))
-                    .await;
+                return write_json_response(
+                    &mut stream,
+                    503,
+                    &json!({"error":"database unavailable"}),
+                )
+                .await;
             };
             let memories = Memories::new(pool.clone());
             match memories.restore(mem_id, "gateway_api").await {
@@ -685,8 +710,16 @@ mod tests {
     #[test]
     fn bearer_auth_accepts_header_or_query_and_rejects_mismatch() {
         assert!(check_bearer_auth("", None, None));
-        assert!(check_bearer_auth("secret123", Some("Bearer secret123"), None));
-        assert!(check_bearer_auth("secret123", None, Some("a=1&token=secret123")));
+        assert!(check_bearer_auth(
+            "secret123",
+            Some("Bearer secret123"),
+            None
+        ));
+        assert!(check_bearer_auth(
+            "secret123",
+            None,
+            Some("a=1&token=secret123")
+        ));
         assert!(!check_bearer_auth("secret123", Some("Bearer wrong"), None));
         assert!(!check_bearer_auth("secret123", None, None));
     }

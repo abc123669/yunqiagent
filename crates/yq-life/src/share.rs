@@ -251,7 +251,14 @@ pub fn rewrite_warm_share(
 
     // 如果本来就已经是自然熟人口吻，不再重复加前缀
     const NATURAL_OPENERS: &[&str] = &[
-        "刚顺手", "刚才", "对了", "话说", "突然看到", "顺手翻到", "想到你", "你之前",
+        "刚顺手",
+        "刚才",
+        "对了",
+        "话说",
+        "突然看到",
+        "顺手翻到",
+        "想到你",
+        "你之前",
     ];
     if NATURAL_OPENERS.iter().any(|op| cleaned.starts_with(op)) {
         return cleaned;

@@ -208,10 +208,20 @@ mod tests {
         // 过期失效
         let issued2 = gate.issue("c2c:owner", "write", "写入配置", 60, now);
         assert!(
-            gate.consume("c2c:owner", &issued2.code, now + ChronoDuration::seconds(61))
-                .is_err()
+            gate.consume(
+                "c2c:owner",
+                &issued2.code,
+                now + ChronoDuration::seconds(61)
+            )
+            .is_err()
         );
-        assert_eq!(parse_confirm_command("/confirm cfm-0001").as_deref(), Some("CFM-0001"));
-        assert_eq!(parse_confirm_command("确认 CFM-0002").as_deref(), Some("CFM-0002"));
+        assert_eq!(
+            parse_confirm_command("/confirm cfm-0001").as_deref(),
+            Some("CFM-0001")
+        );
+        assert_eq!(
+            parse_confirm_command("确认 CFM-0002").as_deref(),
+            Some("CFM-0002")
+        );
     }
 }

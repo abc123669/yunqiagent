@@ -123,8 +123,21 @@ pub fn extract_partner_anchors(text: &str, now: DateTime<Utc>) -> Vec<ExtractedA
                 ("月底", 168),
             ];
             const INTENT_CUES: &[&str] = &[
-                "要去", "要面试", "要考试", "要交", "要上线", "要发布", "要出差", "要答辩",
-                "打算", "准备去", "计划", "答应了", "回头要", "改天", "得去",
+                "要去",
+                "要面试",
+                "要考试",
+                "要交",
+                "要上线",
+                "要发布",
+                "要出差",
+                "要答辩",
+                "打算",
+                "准备去",
+                "计划",
+                "答应了",
+                "回头要",
+                "改天",
+                "得去",
             ];
             let matched_time = TIME_CUES.iter().find(|(kw, _)| s.contains(*kw));
             let matched_intent = INTENT_CUES.iter().find(|kw| s.contains(**kw));
@@ -197,8 +210,17 @@ pub fn extract_partner_anchors(text: &str, now: DateTime<Utc>) -> Vec<ExtractedA
 
         // 3) 共同经历与梗（高情绪价值共享事件 / 专属称呼或暗号）
         const EPISODE_CUES: &[&str] = &[
-            "笑死", "哈哈哈哈", "以后就叫", "咱俩", "咱们一起", "上次我们", "太有梗了",
-            "破防了", "搞定了！", "终于过了", "中奖了",
+            "笑死",
+            "哈哈哈哈",
+            "以后就叫",
+            "咱俩",
+            "咱们一起",
+            "上次我们",
+            "太有梗了",
+            "破防了",
+            "搞定了！",
+            "终于过了",
+            "中奖了",
         ];
         if !is_question && EPISODE_CUES.iter().any(|kw| s.contains(kw)) {
             let entity = infer_episode_entity(s);
@@ -344,9 +366,7 @@ pub fn select_callback_anchor<'a>(
             && anchor.mention_count < 2;
 
         // 避免无关硬塞：要么命中实体词，要么到期未竟之事，要么具备一定语义词面重合且情绪权重足够高
-        if !entity_hit
-            && !open_loop_due
-            && (char_overlap < 0.12 || anchor.emotional_weight < 0.65)
+        if !entity_hit && !open_loop_due && (char_overlap < 0.12 || anchor.emotional_weight < 0.65)
         {
             continue;
         }
@@ -609,7 +629,12 @@ mod tests {
             now,
         );
         cooled.last_mentioned_at = Some(now - ChronoDuration::hours(6));
-        let ready = mk_anchor("猫咪", "家里的橘猫前几天挑食", AnchorKind::EmotionalEvent, now);
+        let ready = mk_anchor(
+            "猫咪",
+            "家里的橘猫前几天挑食",
+            AnchorKind::EmotionalEvent,
+            now,
+        );
         let list = [cooled, ready.clone()];
 
         // 冷却期内的树莓派不会被再次提起
@@ -629,19 +654,21 @@ mod tests {
             now,
         );
         assert!(
-            extracted
-                .iter()
-                .any(|a| a.kind == AnchorKind::OpenLoop && a.entity == "面试" && a.due_at.is_some()),
+            extracted.iter().any(|a| a.kind == AnchorKind::OpenLoop
+                && a.entity == "面试"
+                && a.due_at.is_some()),
             "应抽取带时间线索的未竟之事: {extracted:?}"
         );
         assert!(
-            extracted
-                .iter()
-                .any(|a| a.kind == AnchorKind::Relationship && a.entity == "老王" && a.relation == "同事"),
+            extracted.iter().any(|a| a.kind == AnchorKind::Relationship
+                && a.entity == "老王"
+                && a.relation == "同事"),
             "应抽取人物关系: {extracted:?}"
         );
         assert!(
-            extracted.iter().any(|a| a.kind == AnchorKind::EmotionalEvent),
+            extracted
+                .iter()
+                .any(|a| a.kind == AnchorKind::EmotionalEvent),
             "应抽取共同经历与梗: {extracted:?}"
         );
     }
@@ -660,7 +687,8 @@ mod tests {
         assert!(cue.contains("未竟之事") && cue.contains("问问面试顺不顺利"));
 
         // 共同梗提及达到 3 次后禁止继续复读
-        let mut repeated_joke = mk_anchor("分号梗", "少写一个分号", AnchorKind::EmotionalEvent, now);
+        let mut repeated_joke =
+            mk_anchor("分号梗", "少写一个分号", AnchorKind::EmotionalEvent, now);
         repeated_joke.mention_count = 3;
         assert!(select_callback_anchor("又遇到分号梗了", &[repeated_joke], now).is_none());
     }

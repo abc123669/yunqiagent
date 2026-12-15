@@ -34,7 +34,9 @@ pub use router::{
     RouteDecision, Track, WorkerOutputKind, classify_worker_output, compose_dual_track_output,
     route_input,
 };
-pub use state_machine::{ActorState, advance_state, load_state, render_stage_direction, upsert_state};
+pub use state_machine::{
+    ActorState, advance_state, load_state, render_stage_direction, upsert_state,
+};
 pub use style_memory::{
     ExpressionSample, extract_candidate_expressions, render_style_hint, select_style_samples,
 };

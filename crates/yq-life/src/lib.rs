@@ -544,8 +544,8 @@ async fn retry_due_candidates(
                     .await
                     .unwrap_or(budget.shares_sent);
                 let local_hour = (minute_of_day / 60).min(23);
-                let int_decision =
-                    interruptibility::evaluate_interruptibility(&interruptibility::InterruptibilityInput {
+                let int_decision = interruptibility::evaluate_interruptibility(
+                    &interruptibility::InterruptibilityInput {
                         kind: interruptibility::ProactiveKind::Share,
                         urgency: interruptibility::Urgency::Normal,
                         local_hour,
@@ -555,7 +555,8 @@ async fn retry_due_candidates(
                         now,
                         proactive_sent_today: sent_today,
                         daily_soft_cap: budget.cap_shares.unwrap_or(cfg.caps.shares).max(1),
-                    });
+                    },
+                );
                 let route = outbox::resolve_smart_route(store.pool(), &[], now)
                     .await
                     .unwrap_or(outbox::DeliveryRoute {

@@ -53,12 +53,7 @@ pub fn normalize_presence_channel(channel: &str) -> &'static str {
 
 /// 记录用户在某渠道的实时活跃（更新 24 小时作息直方图 + 最近活跃目标，供打扰成本与多端投递路由使用）。
 /// Fail-open：数据库写入失败只打 debug 日志，绝不阻断对话。
-pub async fn record_user_presence(
-    pool: &PgPool,
-    channel: &str,
-    target: &str,
-    local_hour: u32,
-) {
+pub async fn record_user_presence(pool: &PgPool, channel: &str, target: &str, local_hour: u32) {
     let ch = normalize_presence_channel(channel);
     let idx = (local_hour.min(23) + 1) as i32; // PostgreSQL 数组下标从 1 开始
     let target_clean: String = target.trim().chars().take(200).collect();
@@ -143,7 +138,11 @@ pub async fn build_background_self_note(
     {
         for (id, status, goal) in rows {
             let brief: String = goal.trim().chars().take(70).collect();
-            let state_zh = if status == "completed" { "已完成" } else { "执行失败" };
+            let state_zh = if status == "completed" {
+                "已完成"
+            } else {
+                "执行失败"
+            };
             notes.push(format!("后台任务 {id}（{state_zh}）：{brief}"));
         }
     }
@@ -227,7 +226,8 @@ pub async fn prepare_partner_turn(
     }
 
     // 5) 前后台「同一个我」：读取上次游标之后的后台活动
-    let background_self = build_background_self_note(pool, relationship.last_event_cursor, now).await;
+    let background_self =
+        build_background_self_note(pool, relationship.last_event_cursor, now).await;
     let life_brief = background_self
         .as_deref()
         .and_then(|s| s.lines().nth(1))
@@ -327,7 +327,8 @@ pub fn format_partner_bubbles(
 ) -> Vec<yq_actor::Bubble> {
     if matches!(channel, ChannelKind::TerminalRepl | ChannelKind::Desktop)
         || route.track != yq_actor::Track::Actor
-        || yq_actor::classify_worker_output(raw_reply) == yq_actor::WorkerOutputKind::StructuredArtifact
+        || yq_actor::classify_worker_output(raw_reply)
+            == yq_actor::WorkerOutputKind::StructuredArtifact
     {
         return vec![yq_actor::Bubble {
             text: raw_reply.to_string(),
@@ -421,7 +422,12 @@ impl AsyncBurstDebouncer {
     /// - 若 `bypass_debounce == true`（明确任务 / 强制唤醒），立即连同已有缓存一起冲刷返回 `Some(merged)`；
     /// - 否则等待防抖窗口结束：若期间有新消息到达，较早的调用返回 `None`（交由最新一条合并送出），
     ///   最后一条在静默满窗后返回 `Some(merged)`。
-    pub async fn submit(&self, session_key: &str, text: &str, bypass_debounce: bool) -> Option<String> {
+    pub async fn submit(
+        &self,
+        session_key: &str,
+        text: &str,
+        bypass_debounce: bool,
+    ) -> Option<String> {
         let now = Utc::now();
         let my_gen = {
             let mut guard = self.inner.lock().await;

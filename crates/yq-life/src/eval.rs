@@ -661,7 +661,12 @@ fn eval_partner_kv_cache_prefix_stability() -> EvalCaseResult {
 
     let persona = yq_core::Persona::default();
     let tools = ToolRegistry::render_for_prefix_with_memory();
-    let prefix = Arc::new(StaticPrefix::build(SYSTEM_PROMPT, &tools, &persona, STATIC_RULES));
+    let prefix = Arc::new(StaticPrefix::build(
+        SYSTEM_PROMPT,
+        &tools,
+        &persona,
+        STATIC_RULES,
+    ));
     let base_sha = prefix.sha256().to_string();
     let now = Utc::now();
     let mut rel = yq_actor::RelationshipState::initial("eval", now - ChronoDuration::days(10));
@@ -723,7 +728,11 @@ mod tests {
         assert_eq!(report.suite_name, PARTNER_SUITE_NAME);
         assert_eq!(report.total_cases, 7);
         for case in &report.cases {
-            assert!(case.passed, "伙伴感评测项 {} 失败: {}", case.name, case.detail);
+            assert!(
+                case.passed,
+                "伙伴感评测项 {} 失败: {}",
+                case.name, case.detail
+            );
         }
         assert_eq!(report.passed_cases, report.total_cases);
     }
