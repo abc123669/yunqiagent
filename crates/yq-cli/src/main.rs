@@ -2226,6 +2226,58 @@ pub(crate) fn remind_fn_for(pool: sqlx::PgPool) -> yq_core::tools::remind::Remin
                         format!("没有找到这条待触发提醒（{uuid} 可能已送达或已撤销），未改动")
                     })
                 }
+                RemindOp::Reschedule { id, when } => {
+                    let uuid = uuid::Uuid::parse_str(id.trim())
+                        .map_err(|_| format!("`{id}` 不是合法的提醒 id（应为 UUID）"))?;
+                    // 先读原行：改期要沿用它的重复规则（`daily` 的「九点」今天过了
+                    // 就该滚到明天），也不能把已送达 / 已撤销的提醒「改活」。
+                    let existing = yq_life::reminders::get_reminder(&pool, uuid)
+                        .await
+                        .map_err(|error| yq_redact::redact_secrets(&format!("读库失败: {error}")))?
+                        .ok_or_else(|| format!("没有找到提醒 {uuid}，未改动"))?;
+                    if existing.status != "pending" {
+                        return Err(format!(
+                            "提醒 {uuid} 当前状态是 {}，改期只对还没到点的提醒有效；                             要重新安排请新设一条",
+                            existing.status
+                        ));
+                    }
+                    let now = chrono::Utc::now();
+                    let parsed = yq_life::reminders::parse_due_time(&when, now)?;
+                    let due_at = yq_life::reminders::align_repeat_due(
+                        parsed,
+                        existing.repeat_rule.as_deref(),
+                        now,
+                        &chrono::Local,
+                    );
+                    if due_at <= now {
+                        return Err(format!(
+                            "新时刻 `{when}` 已经过去了（本机现在 {}），要改到未来",
+                            now.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M")
+                        ));
+                    }
+                    let moved = yq_life::reminders::reschedule_reminder(&pool, uuid, due_at)
+                        .await
+                        .map_err(|error| {
+                            yq_redact::redact_secrets(&format!("写库失败: {error}"))
+                        })?;
+                    Ok(if moved {
+                        let repeat = match existing.repeat_rule.as_deref() {
+                            Some("daily") => " · 每天",
+                            Some("weekdays") => " · 每个工作日",
+                            _ => "",
+                        };
+                        format!(
+                            "⏰ 已改到 {}（本机时区）：{}{repeat}（id {uuid}，内容与渠道没动）",
+                            due_at
+                                .with_timezone(&chrono::Local)
+                                .format("%Y-%m-%d %H:%M"),
+                            existing.content
+                        )
+                    } else {
+                        // 读到 pending 之后、写之前被别人处理掉了（投递或撤销）。
+                        format!("提醒 {uuid} 在改期前刚被处理（送达或撤销），未改动")
+                    })
+                }
             }
         })
     };

@@ -327,6 +327,46 @@ pub async fn cancel_reminder(pool: &PgPool, id: Uuid) -> Result<bool, sqlx::Erro
     Ok(affected == 1)
 }
 
+/// 读一条提醒的当前状态（`None` = 库里没有这个 id）。
+///
+/// 改期要先知道原来的重复规则：`daily` 的「九点」在今天就该滚到明天，
+/// 一次性提醒却要如实拒绝过去时刻。只有读到行才知道走哪条。
+pub async fn get_reminder(pool: &PgPool, id: Uuid) -> Result<Option<Reminder>, sqlx::Error> {
+    sqlx::query_as::<_, Reminder>(
+        "SELECT id, session_key, channel, content, due_at, status, delivered_at, created_at,
+               repeat_rule
+         FROM life_reminders
+         WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// 给一条**还没到点**的提醒改期：只挪 `due_at`，内容 / 渠道 / 重复规则 / 会话键都不动。
+///
+/// 为什么不让模型「先取消再新建」：那样会换掉 id、丢掉重复规则，用户说
+/// 「晚十分钟」时看到的是一条新提醒，而不是同一条被挪后；列表里也会多出一条
+/// 已取消的残行。这里用条件 UPDATE 只认 `pending`——`delivered` / `cancelled`
+/// 的改期等于让一条已经响过 / 已经撤掉的提醒复活，语义不清楚，直接返回 `false`。
+pub async fn reschedule_reminder(
+    pool: &PgPool,
+    id: Uuid,
+    due_at: DateTime<Utc>,
+) -> Result<bool, sqlx::Error> {
+    let affected = sqlx::query(
+        "UPDATE life_reminders
+         SET due_at = $2
+         WHERE id = $1 AND status = 'pending'",
+    )
+    .bind(id)
+    .bind(due_at)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(affected == 1)
+}
+
 /// 抢占一条到点提醒：**只有一个调用方能拿到**（条件 UPDATE，同 `hub` 的容量闸门）。
 ///
 /// 为什么要抢占：投递动作本身有副作用（往外发消息、往收件箱写行），

@@ -2107,6 +2107,97 @@ mod tests {
         pool.close().await;
     }
 
+    /// 改期的真库语义：`pending` 的提醒只挪 `due_at`（内容 / 渠道 / 重复规则不动），
+    /// 已经送达或已撤销的一律拒绝 —— 改期不是「复活」。
+    ///
+    /// 这条守的是模型侧「晚十分钟 / 改成十点半」的入口：取消再新建会换 id、
+    /// 丢重复规则，还会在列表里留一条已取消的残行。
+    #[tokio::test]
+    #[ignore = "requires YQ_TEST_DATABASE_URL pointing at a disposable PostgreSQL database"]
+    async fn reschedule_moves_pending_reminder_and_refuses_settled_ones_against_real_db() {
+        let _db_test_guard = serialize_real_db_test().await;
+        let url = std::env::var("YQ_TEST_DATABASE_URL").expect("set YQ_TEST_DATABASE_URL");
+        let pool = yq_db::connect(&url).await.expect("connect");
+        yq_db::run_migrations(&pool).await.expect("migrations");
+        let dir = std::env::temp_dir().join(format!("yq-remind-rs-{}", Uuid::new_v4()));
+        let now = chrono::Utc::now();
+
+        let reminder = reminders::create_reminder(
+            &pool,
+            Some("private:9"),
+            "qq",
+            "改期的真库用例",
+            now + chrono::Duration::minutes(30),
+            Some("daily"),
+        )
+        .await
+        .expect("insert reminder");
+        let later = now + chrono::Duration::hours(3);
+        assert!(
+            reminders::reschedule_reminder(&pool, reminder.id, later)
+                .await
+                .expect("reschedule pending"),
+            "pending 的提醒应当可以改期"
+        );
+        let moved = reminders::get_reminder(&pool, reminder.id)
+            .await
+            .expect("read back")
+            .expect("row exists");
+        assert_eq!(moved.due_at, later);
+        assert_eq!(moved.status, "pending");
+        assert_eq!(moved.content, reminder.content);
+        assert_eq!(moved.channel, "qq");
+        assert_eq!(moved.repeat_rule.as_deref(), Some("daily"));
+        assert_eq!(moved.session_key.as_deref(), Some("private:9"));
+
+        // 已撤销：拒绝，并且原来的时刻一个字节都不动。
+        assert!(
+            reminders::cancel_reminder(&pool, reminder.id)
+                .await
+                .expect("cancel")
+        );
+        assert!(
+            !reminders::reschedule_reminder(&pool, reminder.id, now + chrono::Duration::hours(5))
+                .await
+                .expect("reschedule cancelled"),
+            "已撤销的提醒不能被改期（那等于复活）"
+        );
+
+        // 已送达：同样拒绝。用一条已经到点的提醒走真实 flush 落 delivered。
+        let due = reminders::create_reminder(
+            &pool,
+            None,
+            "local",
+            "已经响过的提醒",
+            now - chrono::Duration::minutes(1),
+            None,
+        )
+        .await
+        .expect("insert due reminder");
+        assert_eq!(
+            reminders::flush_due_reminders(&pool, None, &dir, now)
+                .await
+                .expect("flush"),
+            1
+        );
+        assert!(
+            !reminders::reschedule_reminder(&pool, due.id, now + chrono::Duration::hours(1))
+                .await
+                .expect("reschedule delivered"),
+            "已送达的提醒不能被改期"
+        );
+        let delivered_status: String =
+            sqlx::query_scalar("SELECT status FROM life_reminders WHERE id = $1")
+                .bind(due.id)
+                .fetch_one(&pool)
+                .await
+                .expect("read status");
+        assert_eq!(delivered_status, "delivered");
+
+        let _ = std::fs::remove_dir_all(&dir);
+        pool.close().await;
+    }
+
     /// 到点提醒的**并发**投递：两个入口同时 flush 时，每条提醒只能被投一次。
     ///
     /// 真实现场：REPL 每轮开头、TUI 的 30 秒轮询、`yq notices --watch`、
