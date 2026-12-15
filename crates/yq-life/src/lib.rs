@@ -2143,7 +2143,9 @@ mod tests {
             .await
             .expect("read back")
             .expect("row exists");
-        assert_eq!(moved.due_at, later);
+        // PostgreSQL 的 `timestamptz` 只到微秒，`Utc::now()` 带纳秒：
+        // 按微秒比，别让「库里存得下、断言要求更细」这种精度差把用例判红。
+        assert_eq!(moved.due_at.timestamp_micros(), later.timestamp_micros());
         assert_eq!(moved.status, "pending");
         assert_eq!(moved.content, reminder.content);
         assert_eq!(moved.channel, "qq");
