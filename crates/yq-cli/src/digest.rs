@@ -70,6 +70,13 @@ pub fn transcript_for_digest(history: &[Message], max_chars: usize) -> Option<St
             if body.is_empty() {
                 return None;
             }
+            // 工具结果不只以 Role::Tool 出现：文本协议把它作为 user 消息回传，
+            // 原生协议下它也可能以「工具结果：[TOOL_RESULT …]」留在 assistant 消息里。
+            // 两种都是过程输出（可能含文件内容、环境变量），不进交给模型的对话稿。
+            let probe = body.strip_prefix("工具结果：").unwrap_or(body).trim_start();
+            if probe.starts_with("[TOOL_RESULT") {
+                return None;
+            }
             let flat = body.replace('\n', " ");
             let mut line = format!("{role}：{flat}");
             if line.chars().count() > TRANSCRIPT_LINE_MAX_CHARS {
@@ -240,6 +247,18 @@ pub fn spawn_digest(scope: &str, row: i64, unfinished: Option<&str>, transcript:
         // 关掉 stdin 让子进程读到 EOF；不 wait，父进程立刻走人。
     }
     tracing::debug!("已拉起语义归档子进程 row={} scope={}", row, scope);
+    // 不阻塞父进程，但要把子进程收尸：REPL / TUI 是长驻进程，`/new` 每归档一次
+    // 就 spawn 一个子进程，`Child` 被丢弃并不会 wait，结束的子进程会一直以僵尸
+    // 形态占着进程表，直到父进程退出。放到后台线程里 wait，既不等待也不留僵尸。
+    if let Err(e) = std::thread::Builder::new()
+        .name("session-digest-reaper".into())
+        .spawn(move || {
+            let mut child = child;
+            let _ = child.wait();
+        })
+    {
+        tracing::debug!("语义归档子进程回收线程启动失败: {}", e);
+    }
 }
 
 /// 子进程入口：读 stdin 的对话稿 → 调模型 → **原地**改写那一行归档。
@@ -263,6 +282,23 @@ pub async fn rewrite_archive_row(
     .await
     .map_err(|e| format!("读取归档行失败: {e}"))?;
     let current = current.ok_or_else(|| "归档行不存在（可能已被清理）".to_string())?;
+    // 父进程写下归档之后、子进程读到它之前，操作员可能已经用 `mem correct`
+    // 更正过这一行（更正会把 verification 置为 confirmed）。此时读到的「当前正文」
+    // 已经是更正后的内容，下面按正文比对的 UPDATE 拦不住它，会用模型摘要盖掉
+    // 操作员的更正，却保留 confirmed 标记。所以已确认的行一律不改写。
+    let confirmed: bool = sqlx::query_scalar(
+        "SELECT COALESCE(meta->>'verification' = 'confirmed', false) FROM memories \
+         WHERE id = $1 AND scope = $2 AND kind = 'session_summary'",
+    )
+    .bind(job.row)
+    .bind(&job.scope)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| format!("读取归档确认状态失败: {e}"))?
+    .unwrap_or(false);
+    if confirmed {
+        return Err("归档已被操作员确认或更正，不做语义改写".to_string());
+    }
     // 历史太短（聊了一两句）不值得为它调一次模型。
     if transcript.lines().count() < 6 {
         return Err("对话太短，跳过语义改写".to_string());
@@ -289,7 +325,8 @@ pub async fn rewrite_archive_row(
     let archive = compose_archive(job.unfinished.as_deref(), &semantic);
     let updated = sqlx::query(
         "UPDATE memories SET content = $1, embedding = NULL, updated_at = now() \
-         WHERE id = $2 AND scope = $3 AND kind = 'session_summary' AND content = $4",
+         WHERE id = $2 AND scope = $3 AND kind = 'session_summary' AND content = $4 \
+           AND COALESCE(meta->>'verification', '') <> 'confirmed'",
     )
     .bind(&archive)
     .bind(job.row)
@@ -303,6 +340,52 @@ pub async fn rewrite_archive_row(
         return Err("归档行在改写期间被改过，放弃覆盖".to_string());
     }
     Ok(())
+}
+
+/// 找出这一场会话已经写过的、对应同一份确定性归档的行。
+///
+/// `Memories::remember` 按 scope + kind + 正文精确去重，但语义改写会把正文换掉，
+/// 于是用 `--session` / `--continue` 重开同一场、不发消息就退出时，确定性归档
+/// 找不到原来那一行，会再插一行、再调一次模型。父进程写归档时把确定性正文
+/// 原样记在 `meta.archive_source`，这里据此找回原来那一行。
+pub async fn find_existing_archive(
+    pool: &sqlx::PgPool,
+    db_scope: &str,
+    archive: &str,
+) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM memories \
+         WHERE scope = $1 AND kind = 'session_summary' \
+           AND (content = $2 OR meta->>'archive_source' = $2) \
+           AND (expires_at IS NULL OR expires_at > now()) \
+         ORDER BY id LIMIT 1",
+    )
+    .bind(db_scope)
+    .bind(archive)
+    .fetch_optional(pool)
+    .await
+}
+
+/// 把父进程写下的确定性归档正文记到 `meta.archive_source`，作为去重键。
+/// 只在该键还不存在时写，避免覆盖先前记下的来源。
+pub async fn record_archive_source(
+    pool: &sqlx::PgPool,
+    row: i64,
+    db_scope: &str,
+    archive: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE memories SET meta = COALESCE(meta, '{}'::jsonb) \
+             || jsonb_build_object('archive_source', $3::text) \
+         WHERE id = $1 AND scope = $2 AND kind = 'session_summary' \
+           AND meta->>'archive_source' IS NULL",
+    )
+    .bind(row)
+    .bind(db_scope)
+    .bind(archive)
+    .execute(pool)
+    .await
+    .map(|_| ())
 }
 
 /// 从 stdin 读对话稿（子进程只有这一种输入方式）。
@@ -336,6 +419,24 @@ mod tests {
         ];
         let out = transcript_for_digest(&history, 500).expect("有用户与助手消息就该产出对话稿");
         assert_eq!(out, "用户：帮我看下 CI\n助手：好\n");
+    }
+
+    #[test]
+    fn transcript_drops_tool_results_carried_as_text() {
+        let history = vec![
+            msg(Role::User, "看下主机名"),
+            msg(
+                Role::User,
+                "[TOOL_RESULT tool=bash ok=true]\nstdout: host-a\n[/TOOL_RESULT]",
+            ),
+            msg(
+                Role::Assistant,
+                "工具结果：[TOOL_RESULT tool=bash ok=true] stdout: host-a [/TOOL_RESULT]",
+            ),
+            msg(Role::Assistant, "主机名是 host-a"),
+        ];
+        let out = transcript_for_digest(&history, 500).expect("有对话就该产出对话稿");
+        assert_eq!(out, "用户：看下主机名\n助手：主机名是 host-a\n");
     }
 
     #[test]
