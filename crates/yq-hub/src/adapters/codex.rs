@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! Codex CLI 适配器：`codex exec --json` 进程 ⇄ ExecutorEvent 流。
 //!
 //! spawn 参数与事件映射语义对齐 yq-worker/src/runner.rs run_codex：

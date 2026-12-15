@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! OneBot11 协议类型定义
 //!
 //! 覆盖最小可用子集：消息事件 + 发送消息动作 + API 响应。

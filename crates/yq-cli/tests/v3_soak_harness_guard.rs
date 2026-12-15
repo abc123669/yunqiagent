@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! B14 产品化·真实长跑浸泡（P-3）脚本与文档边界自动化守门测试。
 //!
 //! 守门目标：

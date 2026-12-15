@@ -31,7 +31,7 @@
 · 错误：thiserror（库）+ anyhow（应用）
 · 序列化：serde / serde_json / toml
 · 部署：musl 静态二进制 + systemd + Podman 跑 PostgreSQL
-· 许可：商用需授权，其余自由（建议 BSL 1.1 或自定义，可后定）
+· 许可：BUSL-1.1（Business Source License 1.1；商用需授权，其余自由；Change License = Apache-2.0，Change Date = 各版本发布日 + 4 年，详见根目录 `LICENSE` 与 `LICENSE-NOTICE`）
 
 ## 三、部署环境
 

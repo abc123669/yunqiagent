@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! `todo` 工具 —— 让模型显式维护任务清单（长任务能力的头号支撑）
 //!
 //! ## 为什么需要它

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! 上下文组装 —— 固定区 + 动态区
 //!
 //! 动态区构成（顺序固定）：

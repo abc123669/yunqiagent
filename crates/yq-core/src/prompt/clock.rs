@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! 时间感知 —— 把「现在」渲染成一行说明，**只进动态区**。
 //!
 //! ## 为什么不进固定区

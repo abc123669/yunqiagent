@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! 语境敏感的二次精筛（Context-Aware Rerank）。
 //!
 //! 解决 `build_memory_block` 单纯按 4000 字符硬截断、前几条噪音占满预算或近重复记忆扎堆的问题：

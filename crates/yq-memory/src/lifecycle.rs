@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! 记忆生命周期 —— 让长期记忆从「只进不出的数据库」变成「有代谢的人类记忆」。
 //!
 //! 四件事：

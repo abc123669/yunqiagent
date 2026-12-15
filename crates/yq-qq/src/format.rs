@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! 响应格式化 —— `[心跳]` 前缀、≤200 字分片（SPEC 第九 / 十五节）。
 //!
 //! QQ 风控约束：

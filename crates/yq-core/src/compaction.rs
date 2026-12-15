@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! 伙伴级长上下文两阶段自适应压缩引擎（Model-Window Adaptive + Observation Masking +
 //! Pre-Compaction Memory Flush + Structured Epoch Rolling + Cross-Restart Checkpoint Ready）。
 //!

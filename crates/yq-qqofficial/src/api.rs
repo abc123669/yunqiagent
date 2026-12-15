@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! REST API —— 发送消息、查询机器人信息。
 //!
 //! 权威端点（QQ 开放平台 v2）：

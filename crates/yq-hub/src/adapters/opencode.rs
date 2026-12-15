@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! OpenCode serve HTTP 适配器（**实验性**）。
 //!
 //! 官方接口（https://opencode.ai/docs/server/，调研 §1 已核实）：

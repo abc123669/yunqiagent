@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! B15 心跳调度精度实测基准（对照 SPEC §17 `心跳调度精度 ±1s`）。
 //!
 //! 用法：

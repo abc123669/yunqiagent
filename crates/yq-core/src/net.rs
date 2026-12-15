@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! 外部网页内容的公共安全策略：白名单判定 + 注入中和 + `<untrusted>` 包裹。
 //!
 //! ## 为什么放在 yq-core

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! yq-core 统一错误类型、统一错误分类与请求级 Correlation ID 透传。
 
 use std::future::Future;

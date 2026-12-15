@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! db_real.rs —— 真库集成测试（对齐 yq-hub / yq-master 的 `#[ignore]` +
 //! `YQ_TEST_DATABASE_URL` 约定）。
 //!

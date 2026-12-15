@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! 错误上报 —— 把「出什么事了」如实送到用户面前
 //!
 //! ## 为什么需要它

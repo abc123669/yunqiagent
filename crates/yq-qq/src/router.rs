@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! 会话路由 —— 把 OneBot 事件映射为「谁在哪个会话里说了什么」。
 //!
 //! 群聊 / 私聊各自映射到一个稳定的**会话 ID**（见 `session.rs`），

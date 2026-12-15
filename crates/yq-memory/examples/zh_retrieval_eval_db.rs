@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! GAP-16 真实 PostgreSQL 16 + pgvector + pg_trgm 中文检索对照评测程序。
 //!
 //! 用法（仅限本地回环一次性隔离测试库）：

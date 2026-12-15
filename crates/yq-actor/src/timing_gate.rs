@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! 三、心流系统与时机门控（Timing Gate）及连发聚合缓冲。
 //!
 //! 打破"一问一答"机械感：

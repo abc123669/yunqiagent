@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! B12（mc99 历史目录盘点与归档）自动化守门测试。
 //!
 //! 守门目标：

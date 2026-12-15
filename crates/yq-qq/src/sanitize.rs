@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! 输出净化 —— 拦截模型"说漏嘴"的框架内部元信息
 //!
 //! ## 问题（2026-10-06 实测）

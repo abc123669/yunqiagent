@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 use chrono::{Duration as ChronoDuration, Utc};
 use uuid::Uuid;
 use yq_actor::style_memory::{fetch_expressions, upsert_expression};

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! OneBot11 WebSocket 连接层
 //!
 //! 支持两种模式（SPEC 第十五节）：

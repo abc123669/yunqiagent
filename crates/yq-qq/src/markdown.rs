@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! Markdown → 纯文本转换 —— QQ 官方机器人消息渲染修复
 //!
 //! ## 问题（2026-10-05 实测）

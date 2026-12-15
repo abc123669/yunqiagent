@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! 会话映射 —— 群 / 私聊会话键 → agent 会话 UUID。
 //!
 //! 同一 QQ 会话的多轮对话必须映射到同一个 agent 会话，才能共享历史与记忆。

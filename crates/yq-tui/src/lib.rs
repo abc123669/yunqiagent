@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! Full-screen terminal client for YunqiAgent.
 //!
 //! The TUI owns terminal input and rendering. The host application owns the

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! RRF 混合检索（SPEC 第七节）
 //!
 //! 四路召回 → Reciprocal Rank Fusion 融合 → top-K：

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! persona 系统 —— 进固定区的可自维护角色设定模块。
 //!
 //! 硬性约束：

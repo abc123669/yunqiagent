@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! timezone 工具 —— 纯 Rust 独立时区换算工具（零外部依赖、无主机副作用）
 //!
 //! 支持：

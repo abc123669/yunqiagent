@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! GAP-15（性能基线采集）与 GAP-16（中文检索评估与 zhparser/pg_trgm 口径）自动化守门测试。
 
 use std::path::PathBuf;

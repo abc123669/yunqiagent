@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! KV-cache 友好组装 —— 把固定区 + 动态区组装为 OpenAI 兼容请求。
 //!
 //! ## 机关所在

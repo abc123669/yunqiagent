@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! 首次启动引导（空配置 / 空库检测 + 模板生成 + `[life]` 默认策略与隐私边界说明）。
 //!
 //! 设计目标（对应 `docs/PRODUCT-GAPS.md` P-2 与 `docs/release-criteria.md`）：

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! Agent 循环 —— 组装上下文 → 调 LLM → 执行工具 → 再调 → 最终答复
 //!
 //! ## 为什么在 yq-cli 而不是 yq-core

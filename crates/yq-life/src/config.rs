@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! `[life]` 配置段 —— 风格照 yq-cli/src/config.rs：配置与代码分离，
 //! 住 `~/.yunqiagent/config.toml`；文件缺失回退环境变量；解析失败告警回退，
 //! 不静默吞掉。

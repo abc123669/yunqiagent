@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! 五、去格式化与碎片化节奏输出。
 //!
 //! - 对日常闲聊与口语总结去除 Markdown 标题、加粗、列表序号与说教过渡词；

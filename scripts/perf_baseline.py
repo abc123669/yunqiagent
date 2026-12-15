@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: BUSL-1.1
+# Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
 """GAP-15 / B15（P-4）可复现性能与资源预算采集脚本（对照 SPEC §17）。
 
 用法：

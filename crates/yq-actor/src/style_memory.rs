@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! 四、动态表达学习与风格注入。
 //!
 //! 从历史对话中零成本抽取自然口语表达/黑话/短句习惯，按当前语境 bigram 相似度

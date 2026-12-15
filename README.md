@@ -195,6 +195,14 @@ YunqiAgent 的本体专注于认知、记忆、规划、决策与陪伴，将复
 
 桌面和 TUI 不是这条线的前提。3.0.0 命令行主程序与 Worker 多架构发行包见 [v3.0.0](https://github.com/abc123669/yunqiagent/releases/tag/v3.0.0)（Linux x86_64/arm64 的 tar.gz、Windows x86_64/x86/arm64 的 zip，以发布页实际上传产物为准）。想尽快聊上：解压发行包后跑 `bash scripts/quickstart.sh`（Windows 是 `scripts\quickstart.ps1`），它起库、迁移（`001`–`029`）、问你要模型 API，然后进 REPL——见 [docs/quickstart.md](docs/quickstart.md)。也可以按 [docs/first-usable.md](docs/first-usable.md) 使用 `rust-toolchain.toml` 锁定的 `rustc 1.90.0` 从源码编译 `yunqiagent` 和 `yunqiagent-worker`。如需常驻部署，请参考 `systemd/` 下的 3.0 参数化模板与 [docs/deploy-runbook.md](docs/deploy-runbook.md)。本仓库没有单独的 Linux 图形桌面；Windows 图形客户端不在这个包里，已有该客户端时走 `desktop-stdio`。DIST-04 的跨物理机断连与 2/6/24h 真实掉电浸泡仍待双机硬件验收，完整变更见 [CHANGELOG.md](CHANGELOG.md)。
 
+## 📄 许可证与联系方式（BUSL-1.1）
+
+本项目采用 **Business Source License 1.1（`BUSL-1.1`）** 许可协议发布，落实「商用需授权，其余自由」原则：
+
+- **非商用场景**：按 BSL-1.1 及附加授权条款默认自由使用、复制、修改、学习、研究与个人部署（详见 [`LICENSE`](LICENSE) 与 [`LICENSE-NOTICE`](LICENSE-NOTICE)）。
+- **到期开源承诺**：**Change License = `Apache-2.0`**（见 [`LICENSE-APACHE`](LICENSE-APACHE)），**Change Date = 各版本发布日 + 4 年**（例如 `3.0.0` 于发布日满 4 年后自动转为 `Apache-2.0`）。
+- **商用授权与联系方式**：商业生产部署、商业托管/SaaS 或商业再分发需联系作者 **云栖** 获取授权；问题反馈与授权沟通请通过本仓库主页提交：[GitHub Issues](https://github.com/abc123669/yunqiagent/issues) / [GitHub 仓库](https://github.com/abc123669/yunqiagent)（`LICENSE-NOTICE` 注明「云栖 · 见仓库 README 联系方式」）。
+
 ## 🤝 Contributing
 
 YunqiAgent 欢迎所有对自主智能、长期记忆、分布式计算及 AI 陪伴感兴趣的开发者参与。

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! persona 持久化仓储与自维护安全护栏。
 //!
 //! 让用户 CLI（`yq persona`）与模型工具（`PersonaTool`）共享同一份校验、

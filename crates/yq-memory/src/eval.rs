@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! 中文记忆检索质量评测（GAP-16）。
 //!
 //! 提供标准信息检索评测指标（Recall@K、MRR@K、NDCG@K）以及一套内置的真实中文陪伴/工程

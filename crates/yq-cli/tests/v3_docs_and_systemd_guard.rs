@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! GAP-08 文档一致性守门与 GAP-11 systemd 模板/安装脚本防误执行回归测试。
 //!
 //! 守门目标：

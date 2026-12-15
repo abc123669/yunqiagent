@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: BUSL-1.1
+# Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
 """GAP-16 中文检索召回质量对照评测脚本（关键词 vs 混合向量 RRF + pg_trgm/zhparser 实测）。
 
 用法：

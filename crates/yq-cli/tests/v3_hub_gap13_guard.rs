@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! GAP-13（HUB-01 实时心跳 + OpenCode/Hermes 实测清理与实验性边界 + hub_executions 约束评估）守门测试。
 
 use std::path::PathBuf;

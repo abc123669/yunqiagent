@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! prompt 组装 —— KV-cache 前缀（一等设计约束）
 //!
 //! 上下文组装顺序（SPEC 第四节，严格固定）：

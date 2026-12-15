@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! GAP-17 工具长尾自动化集成测试：
 //! 1. `fetch` 同 URL 短时缓存（命中缓存不重复回调、错误不缓存、TTL 过期重新抓取、bypass_cache 强制刷新）
 //! 2. `search` 可选正则模式（默认纯子串不变，`regex=true` 支持常用正则、非法正则返回明确参数错误）

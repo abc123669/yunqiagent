@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! 七、Anti-OOC 异常拦截与场内兜底。
 //!
 //! 防止工具失败、模型超时、限流、预算耗尽或路径越界直接把冰冷的系统错误

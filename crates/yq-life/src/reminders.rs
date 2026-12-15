@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! 2.0 定时提醒（Scheduled Reminders）与跨端投递。
 //!
 //! 解决 `docs/capability-gaps.md` 中「没有到点提醒我」与「主动消息只能回 QQ」两项缺口：

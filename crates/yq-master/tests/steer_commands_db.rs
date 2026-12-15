@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! steer 指令的投递窗口与失败关闭（需要真实 PostgreSQL）。
 //!
 //! `pending_steers` 以前用 `status IN ('pending','dispatched')` 挑指令，

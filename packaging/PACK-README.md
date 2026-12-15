@@ -2,17 +2,18 @@
 
 这是 YunqiAgent 3.0 的命令行主程序与 Worker 二进制发行包（非图形安装器）。解压后两个程序放在同一目录，请配套升级与回退；切换现网前务必先做数据库快照与隔离演练。
 
-工作区版本号为 `3.0.0`。这一包的发布标记是 `__PACK_TAG__`。请注意：DIST-04 的跨物理机断连与 2/6/24 小时真实掉电浸泡目前尚未在双机硬件上完成验收。
+工作区版本号为 `__PACK_VERSION__`。这一包的发布标记是 `__PACK_TAG__`。请注意：DIST-04 的跨物理机断连与 2/6/24 小时真实掉电浸泡目前尚未在双机硬件上完成验收。
 
 发布页：<https://github.com/abc123669/yunqiagent/releases/tag/__PACK_TAG__>
 
-上面的标签名和发布链接由打包脚本按 `--version` 或环境变量 `PACK_VERSION` 填入；缺省是 `v3.0.0`。
+上面的版本号、标签名和发布链接由打包脚本按 `--version` / `--tag`（或环境变量 `PACK_VERSION` / `PACK_TAG`）校验一致性后填入；缺省是 `3.0.0` / `v3.0.0`。
 
 ## 里面有什么
 
 - `yunqiagent`（Windows 上是 `yunqiagent.exe`）：主程序。迁移、配置、REPL、TUI、统一跨端网关（`gateway`）、Hub、Master、Life、人格与记忆审计都在这里。Master 是子命令 `master`，不是第三个文件。
 - `yunqiagent-worker`：本机执行器。连上 Master 之后跑任务。必须和主程序来自同一次发布。
-- `LICENSE-MIT`、`LICENSE-APACHE`：双许可。
+- `LICENSE`、`LICENSE-NOTICE`、`LICENSE-APACHE`：采用 **BUSL-1.1（Business Source License 1.1）** 许可——非商用场景默认自由使用，商用需授权（联系方式见 `LICENSE-NOTICE` 与仓库 README）；**Change License = `Apache-2.0`**（全文见 `LICENSE-APACHE`），**Change Date = 各版本发布日 + 4 年**。
+- `SHA256SUMS`：包内全部文件的 SHA-256 校验清单（含 Linux/macOS/Windows 校验命令说明）。
 - `docs/quickstart.md`：**最快上手**——三条命令开始对话。想马上聊，读这一页。
 - `scripts/quickstart.sh`（Linux）、`scripts/quickstart.ps1`（Windows）：一条命令起库、迁移、进 REPL。
 - `docs/first-usable.md`：迁移、Hub、Worker、Master 与冒烟的完整口径。
@@ -20,10 +21,13 @@
 
 ## 怎么跑
 
-Linux 在解压目录：
+Linux 在解压目录先校验完整性与版本号：
 
 ```bash
+sha256sum -c --strict SHA256SUMS
 chmod +x yunqiagent yunqiagent-worker
+./yunqiagent --version
+./yunqiagent-worker --version
 ./yunqiagent --help
 ./yunqiagent-worker --help
 ```
@@ -31,6 +35,9 @@ chmod +x yunqiagent yunqiagent-worker
 Windows 在该目录打开 PowerShell：
 
 ```powershell
+Get-FileHash -Algorithm SHA256 .\yunqiagent.exe, .\yunqiagent-worker.exe
+.\yunqiagent.exe --version
+.\yunqiagent-worker.exe --version
 .\yunqiagent.exe --help
 .\yunqiagent-worker.exe --help
 ```

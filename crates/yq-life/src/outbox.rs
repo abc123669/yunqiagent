@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! 多端智能投递路由与跨进程 Outbox 队列（`partner_outbox` + `partner_presence`）。
 //!
 //! 解决「主动提醒和分享只能硬编码回 QQ，终端/桌面/网关收不到」的缺口：

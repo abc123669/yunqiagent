@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! `memory` 工具 —— 让 **模型自己**读写长期记忆
 //!
 //! ## 为什么需要它

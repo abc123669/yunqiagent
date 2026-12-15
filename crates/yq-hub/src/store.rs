@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! hub 四表的读写层。
 //!
 //! 连接复用 [`yq_db::connect`]（池参数、TLS 特性集与 yq-db 完全一致）。

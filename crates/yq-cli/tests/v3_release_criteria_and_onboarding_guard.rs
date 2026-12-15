@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! B13 产品化·上线门槛（`docs/release-criteria.md`）与首次启动引导（空配置/空库 + `[life]` 默认策略对齐）自动化守门测试。
 //!
 //! 守门目标：
@@ -74,7 +77,7 @@ fn release_criteria_doc_covers_p1_to_p7_with_checklists_and_honest_boundaries() 
         "yq-mcp",
         "yq-plugin",
         "zhparser",
-        "MIT OR Apache-2.0",
+        "BUSL-1.1",
         "SHA256SUMS",
         "[life]",
         "enabled = false",
@@ -106,8 +109,8 @@ fn release_criteria_doc_covers_p1_to_p7_with_checklists_and_honest_boundaries() 
         "docs/release-criteria.md 必须诚实保留未实测阻塞项为 `- [ ]`（当前 {unchecked_count}），绝不伪装通过"
     );
 
-    // 3) 诚实守门：P-1.1 真实渠道收发与 P-3.2 连续长跑不得被误勾为 [x]
-    for must_remain_unchecked in ["P-1.1", "P-1.2", "P-3.2", "P-4.3", "P-5.4"] {
+    // 3) 诚实守门：未完成真机/真渠道验收的阻塞项不得被误勾为 [x]
+    for must_remain_unchecked in ["P-1.1", "P-1.2", "P-3.2", "P-4.3", "P-5.3"] {
         let line = text
             .lines()
             .find(|l| l.contains(must_remain_unchecked) && l.trim_start().starts_with("- ["))

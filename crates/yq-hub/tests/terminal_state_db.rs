@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! 终态写入的并发围栏（需要真实 PostgreSQL）。
 //!
 //! `PgStore::set_task_status` 以前是「先 `SELECT` 校验状态机，再无条件

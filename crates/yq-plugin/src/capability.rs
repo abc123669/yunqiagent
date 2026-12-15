@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! 能力校验 —— 插件权限声明的**唯一**执行点
 //!
 //! 设计原则（SPEC 第十一节）：**宿主端做能力校验，超出声明范围拒绝**。

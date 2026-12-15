@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 #![allow(clippy::too_many_arguments)]
 #![allow(clippy::useless_conversion)]
 #![allow(clippy::assertions_on_constants)]

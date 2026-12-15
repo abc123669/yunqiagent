@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! 外部 agent 的进程归属：取消 / 超时要收掉整棵进程树，而不只是直接子进程。
 //!
 //! codex 与 dsh 都是「CLI 再派生 shell 命令」的形态：`codex exec` 里跑一次

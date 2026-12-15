@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: BUSL-1.1
+# Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
 """DIST-04 跨物理机器断连可复现验收脚本。
 
 严格区分本机 loopback 演练与真实跨物理主机断连：

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! GAP-09（yq-plugin 3.0.0 策略与工具链口径）与 GAP-10（Windows 配置目录
 //! HOME → USERPROFILE 统一回退与实验性边界）自动化守门测试。
 

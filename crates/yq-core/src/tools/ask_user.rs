@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! `ask_user` 工具 —— 双向平等的主动反问与澄清通道。
 //!
 //! 当需求含糊、缺少关键前提、或存在高风险歧义时，伙伴不应闷头瞎猜，

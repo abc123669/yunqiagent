@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! Shared, versioned domain types for the YunqiAgent Master/Worker protocol.
 //!
 //! Credentials are represented only by opaque references. Wire events must

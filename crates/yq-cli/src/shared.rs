@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! 进程级共享资源 —— LLM 连接池 / 备份队列 / 分布式库连接池。
 //!
 //! ## 为什么要有这个模块

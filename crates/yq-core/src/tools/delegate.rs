@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! delegate 工具 —— 子代理委派（Unified Agent Hub 真接线）
 //!
 //! 依赖方向约束：yq-core **不能**依赖 yq-hub，所以委派出口是注入的

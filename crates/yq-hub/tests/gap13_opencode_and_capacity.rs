@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! GAP-13 自动化回归与实测清理守门测试（OpenCode 协议/SSE 字段锁定 + Hub 约束边界）。
 
 use std::collections::HashMap;

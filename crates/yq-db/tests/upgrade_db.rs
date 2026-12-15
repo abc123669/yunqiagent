@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 use sqlx::migrate::Migrator;
 use std::borrow::Cow;
 use yq_db::MIGRATOR;

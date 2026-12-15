@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 // Isolated test fixture for the Codex JSONL adapter. No network or real credentials.
 use std::{env, fs, io::Read, thread, time::Duration};
 

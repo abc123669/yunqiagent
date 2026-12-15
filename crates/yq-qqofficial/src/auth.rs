@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! Access Token 管理 —— 获取与**自动刷新**。
 //!
 //! ## 为什么不能用静态 Token

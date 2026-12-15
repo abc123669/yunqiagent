@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! yunqiagent `usage` —— Usage Center（任务书 P4 采集）在 CLI 侧的接线层。
 //!
 //! ## 职责边界

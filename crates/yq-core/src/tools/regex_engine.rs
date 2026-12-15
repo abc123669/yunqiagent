@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! 零外部依赖、线性时间 Thompson NFA 正则引擎（供 `search` 工具可选正则模式使用）。
 //!
 //! 特性：

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! DeepSeek Harness CLI one-shot adapter (`dsh --profile headless`, task on stdin).
 //!
 //! This uses the documented local CLI entry point, never the desktop host's

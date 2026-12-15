@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: BUSL-1.1
+# Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
 # yunqiagent 一条命令开始对话。
 #
 # 做四件事：找到二进制 → 起一个只监听 127.0.0.1 的 Postgres（Docker，带 pgvector）

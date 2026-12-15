@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! WASM 轨 —— 通过 wasmtime + WASI 沙箱运行插件（`--features wasm` 启用）
 //!
 //! 与外部进程轨的区别：

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! 工具调用审计 —— 把「这机器人对我这台机器做了什么」落成可查询的表
 //!
 //! ## 为什么需要它

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! 二、外部状态机与动态舞台指令。
 //!
 //! 独立于模型维护情绪、精力、亲密度与当前生活活动，每轮转为紧凑的

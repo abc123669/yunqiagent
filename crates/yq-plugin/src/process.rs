@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! 外部进程轨 —— 通过 stdio + JSON-RPC 与插件通信
 //!
 //! 协议（SPEC 第十一节）：

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! 消息投递台账 —— 保证「生成好的回复」不会无痕丢失
 //!
 //! 参考 Hermes 的 `gateway/delivery_ledger.py`（那边引了 3 个真实 issue）。

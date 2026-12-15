@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! 2.0-D 受约束的自主任务委托（Constrained Autonomous Delegation）与草案审批闭环。
 //!
 //! 设计原则：

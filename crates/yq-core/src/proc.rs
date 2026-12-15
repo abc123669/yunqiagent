@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! 子进程归属：让 shell 命令在独立进程组里跑，超时收尾时整组回收。
 //!
 //! 为什么需要：`bash` 工具执行的命令经常再派生 shell / 编译器 / 测试进程。

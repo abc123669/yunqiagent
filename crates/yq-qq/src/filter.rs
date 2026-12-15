@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! 触发判定 —— 群聊仅被 @ 或私聊触发（SPEC 第十五节）。
 //!
 //! QQ 机器人若对每条群消息都响应，会被风控且扰民。因此本模块是**唯一**的

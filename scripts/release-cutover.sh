@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# YunqiAgent 2.0 发布/回滚辅助脚本
+# SPDX-License-Identifier: BUSL-1.1
+# Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+# YunqiAgent 3.0 发布/回滚辅助脚本
 #
 # 可重复、默认只检查和打印计划。
 # 不会把 unit 安装或覆盖到 /etc 或用户 systemd 目录。
@@ -22,9 +24,11 @@ umask 077
 
 APPLY=0
 COMMAND=""
+PG_DUMP_BIN="${PG_DUMP_BIN:-pg_dump}"
+PG_RESTORE_BIN="${PG_RESTORE_BIN:-pg_restore}"
 
 usage() {
-  sed -n '2,20p' "$0" | sed 's/^# \?//'
+  sed -n '4,22p' "$0" | sed 's/^# \?//'
   exit 1
 }
 
@@ -131,8 +135,10 @@ cmd_preflight() {
   export YQ_OPS_BACKUP_DIR=/path/to/isolated/backups/run-id
   export YQ_ISOLATED_DATABASE_URL=postgres://yq_test@127.0.0.1:5432/yq_isolated_restore
   # 可选：YQ_BACKUP_DATABASE_URL  仅用于从约定的隔离源库导出；不要指向现网主库
+  # 可选：YQ_CONFIG_BACKUP_SOURCES 以空格分隔的配置文件路径（如隔离目录的 config.toml），只做复制备份
   # 可选：YQ_UNIT_BACKUP_SOURCES  以空格分隔的现网 unit 路径，只做复制，不会安装回去
   # 可选：YQ_CLI  用于隔离库 migrate 的新二进制，默认 $NEW_MASTER_BIN
+  # 可选：PG_DUMP_BIN / PG_RESTORE_BIN  自定义 pg_dump / pg_restore 命令（如容器包装脚本）
 EOF
     return 1
   fi
@@ -168,7 +174,7 @@ EOF
 
 prepare_backup_dir() {
   need_var YQ_OPS_BACKUP_DIR
-  mkdir -p "$YQ_OPS_BACKUP_DIR"/{binaries,units,db,meta}
+  mkdir -p "$YQ_OPS_BACKUP_DIR"/{binaries,config,units,db,meta}
   echo "$YQ_OPS_BACKUP_DIR"
 }
 
@@ -208,6 +214,19 @@ EOF
     echo "old-worker $(sha "$dest/binaries/old-worker")"
   } > "$dest/meta/sha256.txt"
 
+  if [[ -n "${YQ_CONFIG_BACKUP_SOURCES:-}" ]]; then
+    local cfg_src
+    for cfg_src in $YQ_CONFIG_BACKUP_SOURCES; do
+      if [[ ! -f "$cfg_src" ]]; then
+        echo "跳过不存在的配置: $cfg_src" >&2
+        continue
+      fi
+      cp -a "$cfg_src" "$dest/config/$(basename "$cfg_src")"
+      chmod 600 "$dest/config/$(basename "$cfg_src")" || true
+      echo "已备份配置副本: $cfg_src (sha256=$(sha "$dest/config/$(basename "$cfg_src")"))"
+    done
+  fi
+
   if [[ -n "${YQ_UNIT_BACKUP_SOURCES:-}" ]]; then
     # 只复制，不安装，不 daemon-reload。
     local src
@@ -223,8 +242,8 @@ EOF
 
   if [[ -n "${YQ_BACKUP_DATABASE_URL:-}" ]]; then
     require_isolated_dsn "$YQ_BACKUP_DATABASE_URL" "YQ_BACKUP_DATABASE_URL"
-    pg_dump --no-owner --format=custom --file="$dest/db/pre-upgrade.dump" "$YQ_BACKUP_DATABASE_URL"
-    echo "已写入 $dest/db/pre-upgrade.dump"
+    "$PG_DUMP_BIN" --no-owner --format=custom --file="$dest/db/pre-upgrade.dump" "$YQ_BACKUP_DATABASE_URL"
+    echo "已写入 $dest/db/pre-upgrade.dump (sha256=$(sha "$dest/db/pre-upgrade.dump"))"
   else
     echo "未设置 YQ_BACKUP_DATABASE_URL，跳过 pg_dump。请另行放入升级前快照到 $dest/db/pre-upgrade.dump"
   fi
@@ -254,7 +273,7 @@ cmd_isolated_verify() {
   fi
 
   # 只对操作员给出的隔离库动手。现网主库不应出现在这个变量里。
-  pg_restore --clean --if-exists --no-owner --dbname="$YQ_ISOLATED_DATABASE_URL" "$dump"
+  "$PG_RESTORE_BIN" --clean --if-exists --no-owner --dbname="$YQ_ISOLATED_DATABASE_URL" "$dump"
   DATABASE_URL="$YQ_ISOLATED_DATABASE_URL" "$cli" migrate
   echo "隔离库迁移完成。请接着人工：用旧二进制对同一库试启动（预期因未知迁移版本失败）；再在具备 pgvector 的隔离库补跑 022 真库用例。"
 }
@@ -314,7 +333,7 @@ EOF
   fi
   require_file "$old_cli" "旧 Master 二进制"
 
-  pg_restore --clean --if-exists --no-owner --dbname="$YQ_ISOLATED_DATABASE_URL" "$dump"
+  "$PG_RESTORE_BIN" --clean --if-exists --no-owner --dbname="$YQ_ISOLATED_DATABASE_URL" "$dump"
   echo "已将升级前快照恢复到隔离库。请用旧二进制对这个隔离库做启动验证，通过后再考虑人工切换。本脚本不会改现网服务。"
 }
 

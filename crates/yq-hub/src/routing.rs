@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! Hub 智能路由（P2 第一期：规则优先层，纯函数为主，全部可单测）。
 //!
 //! 设计纪律：

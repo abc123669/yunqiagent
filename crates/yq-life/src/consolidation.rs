@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! 周期性后台睡眠整理与日常关心线索自动收割（Sleep Consolidation & Auto Care Cues）。
 //!
 //! 解决两个核心痛点：

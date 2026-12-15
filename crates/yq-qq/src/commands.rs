@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! 斜杠命令 —— 会话控制指令
 //!
 //! 支持的命令（在群/私聊里以 `/` 开头发送）：

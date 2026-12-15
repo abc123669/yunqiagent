@@ -1,0 +1,29 @@
+# YunqiAgent 许可说明（LICENSE-NOTICE）
+
+Copyright (c) 2026 云栖 (YunqiAgent Project). All Rights Reserved.
+
+## 1. 许可证定案
+
+本项目（YunqiAgent 全部工作区源码、二进制产物、脚本与文档）统一采用 **Business Source License 1.1（SPDX: `BUSL-1.1`）** 许可发布，完整英文条款见根目录 [`LICENSE`](LICENSE)。
+
+核心参数如下：
+
+- **Licensor（许可方）**：云栖（YunqiAgent Project）
+- **Change License（到期转换许可）**：`Apache-2.0`（完整文本见根目录 [`LICENSE-APACHE`](LICENSE-APACHE)）
+- **Change Date（转换日）**：**各版本发布日 + 4 年**（BSL-1.1 允许的最长保护期；例如 `3.0.0` 于 `2026-12-15` 发布，则该版本将于 `2030-12-15` 自动转为 `Apache-2.0` 开源许可）
+
+## 2. 使用边界（商用需授权，其余自由）
+
+- **非商用场景（默认自由使用）**：
+  - 依照 BSL-1.1 与附加授权条款（Additional Use Grant），所有**非商用场景**均可免费自由使用、复制、修改、学习、研究、测试评估、个人日常部署及非营利社区使用，无需另行申请商业许可。
+  - 分发原始版本或修改后的衍生作品时，须完整保留根目录 `LICENSE`、`LICENSE-NOTICE` 与 `LICENSE-APACHE` 文件及源码许可证头。
+- **商用场景（需另行授权）**：
+  - 任何商业生产部署、商业托管 / SaaS 服务、商业集成再分发或其他商业用途，须在 Change Date 到期前向许可方获取书面商业授权。
+
+## 3. 商用授权联系方式
+
+- **作者 / 许可方联系方式**：**云栖 · 见仓库 README 联系方式**
+
+## 4. 第三方依赖说明
+
+本仓库引用的第三方 Rust Crate、容器镜像与工具各自遵循其原有开源许可证（依赖清单见 `Cargo.lock`），不受本 `BUSL-1.1` 许可条款限制。

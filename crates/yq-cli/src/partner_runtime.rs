@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! 伙伴运行时中枢 —— 把「读空气 / 时间间隔 / 默契演化 / 伙伴记忆三层 / 前后台同一个我 / 在场画像」
 //! 统一收口到一份可复用的逻辑，供 `repl` / `tui` / `desktop-stdio` / `serve` / `serve-kenkin` /
 //! `serve-official` / `gateway` 共同调用，避免多入口行为分裂。

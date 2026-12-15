@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! search 工具 —— 在工作区里按文件名或内容找东西
 //!
 //! ## 它补的是什么缺口

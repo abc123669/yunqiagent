@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! Fsynced JSONL outbox for Worker events. Each record is either an event or a
 //! monotonic acknowledgement. A torn final line is discarded during recovery;
 //! malformed complete records fail closed instead of silently skipping data.

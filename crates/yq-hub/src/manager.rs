@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! 本机任务调度与进程监督。
 //!
 //! 架构不变量（任务书）：`spawn_task` **立即返回** —— 提交路径只有

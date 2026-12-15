@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! WebSocket 协议定义 —— opcode、intents、事件类型、载荷。
 //!
 //! 协议要点（源自 QQ 开放平台官方文档 / botgo / botpy）：

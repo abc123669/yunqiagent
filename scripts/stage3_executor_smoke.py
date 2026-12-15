@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: BUSL-1.1
+# Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
 """Test installed executors against an explicitly supplied provider in throwaway workspaces."""
 import argparse
 import json

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! GAP-15 可复现检索性能基准（纯 Rust 离线 + 隔离 PostgreSQL/pgvector 真库）。
 //!
 //! 用法：

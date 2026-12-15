@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! 六、伙伴级记忆分层与戏剧化双路回调（锚点层 + 冷却门禁）。
 //!
 //! 与 `yq-memory` 的事实层并行，并复用迁移 `028_partner_evolution.sql` 扩列后的 `memory_anchors` 单表，

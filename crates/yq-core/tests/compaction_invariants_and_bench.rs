@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! 上下文压缩引擎不变量属性测试 + 实证压测基准套件。
 //!
 //! 覆盖 TASK_COMPACTION_95.md 全部硬性不变量与实证指标：

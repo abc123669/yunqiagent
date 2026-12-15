@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! 跨通道统一错误分类、脱敏与 Correlation ID 回执构造（GAP-07 / ERR-01）。
 //!
 //! 收口 REPL / Gateway / QQ / Hub / Agent 的错误归类与脱敏：

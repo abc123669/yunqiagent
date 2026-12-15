@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! 工作区路径边界。
 //!
 //! Life Loop、Hub 无人值守委派和 Worker 任务目录共用这一处判断，避免各写一套

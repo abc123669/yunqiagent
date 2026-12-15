@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: BUSL-1.1
+# Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
 """Run real Master/Worker binaries on loopback with a controlled TCP outage.
 
 Supports both single-round smoke (default `--rounds 1`) and repeatable long-run soak

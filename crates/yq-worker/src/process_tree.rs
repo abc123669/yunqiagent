@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! Owns executor descendants for the lifetime of a Worker operation.
 use std::io;
 use tokio::process::{Child, Command};

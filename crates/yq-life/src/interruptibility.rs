@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! 作息画像与打扰成本模型（Circadian Profile & Interruptibility）。
 //!
 //! 在静态 `quiet_hours` 之上引入基于真实互动活跃时段的 24 小时作息画像，

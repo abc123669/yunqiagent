@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! WebSocket 网关 —— 连接、鉴权、心跳、事件分发、断线重连。
 //!
 //! ## 连接时序

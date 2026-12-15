@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! 测试专用脚本化 HTTP 服务：验证真实 TCP 传输、断连恢复与模型重试。
 
 use std::io::{Read, Write};

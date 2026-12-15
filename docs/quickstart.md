@@ -4,7 +4,7 @@
 
 它不替代 [first-usable.md](first-usable.md)（那份讲迁移、Hub、Worker、Master 和服务），也不改台账里的验收状态。
 
-维护署名：云栖。本文件与仓库同许可（MIT OR Apache-2.0）。
+维护署名：云栖。本文件与仓库同许可（BUSL-1.1，详见根目录 `LICENSE` 与 `LICENSE-NOTICE`）。
 
 ## 你需要准备什么
 

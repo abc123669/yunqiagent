@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! yq-heartbeat —— 非阻塞心跳调度
 //!
 //! 硬性约束（SPEC 第九节）：

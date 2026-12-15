@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! 统一本地/内网 HTTP + WebSocket 网关（Cross-Device Unified Gateway）。
 //!
 //! 零新增外部依赖，复用 workspace 既有的 `tokio::net::TcpListener` + `tokio-tungstenite`：

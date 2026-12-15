@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! GAP-10：验证 `yunqiagent-worker` 按统一 `HOME` → `USERPROFILE` 顺序解析默认配置路径
 //! （包含 `HOME=""` 空白串回退与两者皆缺失时的 fail-closed 报错）。
 

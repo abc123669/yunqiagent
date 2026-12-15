@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! 009 七表（+life_wake_state）读写层。
 //!
 //! SQL 全部运行期 `sqlx::query` / `query_as`，**不用编译期宏**（无 DATABASE_URL

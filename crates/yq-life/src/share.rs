@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! 分享门禁：候选 → **确定性**管道 → Sent | Defer | Discard。
 //!
 //! 纪律（任务书）：门禁是 **Rust 算的**，不信模型自评。规则顺序即优先级：

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! 唤醒调度：ticker（90min ± 20% 抖动，种子=当日+序号，可测）、
 //! wake_id 推导（计划时刻取整分钟 → 重启重放同键）、确定性门禁（纯函数）。
 //!

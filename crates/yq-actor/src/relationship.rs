@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! 九、长期默契演化（Relationship State）。
 //!
 //! 持久化在迁移 `028_partner_evolution.sql` 的 `partner_relationship_state` 表中：

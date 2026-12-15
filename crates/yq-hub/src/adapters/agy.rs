@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! Antigravity CLI 一次性适配器（`agy -p <goal> --output-format json`）。
 //!
 //! 非交互单次任务模式：通过独立进程组隔离 agy 及其派生工具进程，退出后解析

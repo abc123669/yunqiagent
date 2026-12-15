@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! 中断信号与操作回滚 —— `/stop` 的两根支柱
 //!
 //! ## 为什么需要它

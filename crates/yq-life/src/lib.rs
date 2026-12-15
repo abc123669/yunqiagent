@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! yq-life —— Life Loop（心迹）后端最小闭环（P3 任务书）。
 //!
 //! ## 组成

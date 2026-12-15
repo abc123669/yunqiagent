@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! OpenAI 兼容的请求 / 响应类型。
 //!
 //! 所有字段名 **snake_case**，与 OpenAI Chat Completions API 对齐。

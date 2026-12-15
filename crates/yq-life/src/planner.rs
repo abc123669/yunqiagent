@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! 唤醒规划器：**一次** LLM 调用决定本轮做什么。
 //!
 //! 权限模型（任务书核心）：**模型决定内容，Rust 决定权限**。

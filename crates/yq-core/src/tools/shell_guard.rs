@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! shell 命令文本里的字面路径检查（SEC-05 的补充层）。
 //!
 //! ## 它能做什么

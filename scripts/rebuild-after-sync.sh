@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: BUSL-1.1
+# Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
 # 同步源码后强制重编 —— 专治 `rsync -a` 保留 mtime 导致 cargo 复用旧 rlib。
 #
 # 症状（2026-12-11 真机部署实测，白等一轮 45 分钟）：

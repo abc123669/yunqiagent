@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! 分享候选的 claim 与对外送达是两件事。
 //!
 //! `life_notifications` 里出现一行，只说明某个进程占住了这条候选。

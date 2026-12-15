@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! yq-plugin —— yunqiagent 插件宿主（3.0.0 **实验性独立库组件**）
 //!
 //! > **3.0.0 发布策略（GAP-09）**：本 crate 在 3.0.0 中作为实验性独立库保留，

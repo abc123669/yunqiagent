@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! 远程聊天本人分级授权与写操作二次确认门禁（Remote Tiered Authorization）。
 //!
 //! 解除「远程聊天一刀切只给 `memory`」的僵化限制，同时守住零越权红线：

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! 插件注册表 —— 加载 / 卸载 / 热插拔
 //!
 //! SPEC 第十一节「热插拔」要求：

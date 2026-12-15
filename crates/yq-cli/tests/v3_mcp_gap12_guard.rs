@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! GAP-12（`yq-mcp` 3.0.x 决策：不纳入 3.0.0 / 3.0.x，正式归入 3.1 路线图）自动化守门测试。
 //!
 //! 守门目标：

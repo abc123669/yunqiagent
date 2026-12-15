@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: BUSL-1.1
+# Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
 """Run a bounded live Provider acceptance against an isolated PostgreSQL instance."""
 import argparse
 import json

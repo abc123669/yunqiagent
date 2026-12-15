@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! claude_usage.rs —— Claude Code `--output-format json` 结果解析。
 //!
 //! Claude Code 非交互模式一次运行的 stdout 是单个 JSON 对象，关键字段：

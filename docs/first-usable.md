@@ -6,7 +6,7 @@
 
 它不是验收记录。DIST-04 的 soak、SEC-05 的 shell 边界、LIFE-01 的真实 QQ 送达，都还按台账保持未关闭。见文末「已知缺口」。
 
-维护署名：云栖。本文件与仓库同许可（MIT OR Apache-2.0）。
+维护署名：云栖。本文件与仓库同许可（BUSL-1.1，详见根目录 `LICENSE` 与 `LICENSE-NOTICE`）。
 
 ## 在范围内
 

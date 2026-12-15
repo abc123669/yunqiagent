@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! GAP-15 守门测试：Usage Center 缓存命中率可观测指标与「未知不伪造为 0」铁律。
 
 use yq_usage::{UsageGroupTotals, UsageTotals, render_group_report, render_usage_report};

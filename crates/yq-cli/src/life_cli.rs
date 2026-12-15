@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! yunqiagent `life` —— Life Loop（心迹）在 CLI 侧的接线层（任务书 P3 §5）。
 //!
 //! ## 为什么单独成模块

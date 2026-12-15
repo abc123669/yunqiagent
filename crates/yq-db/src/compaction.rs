@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! 上下文压缩 Epoch 检查点持久化仓储（`compaction_checkpoints` 表）。
 //!
 //! 职责：

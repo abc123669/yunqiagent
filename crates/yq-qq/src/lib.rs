@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! yq-qq —— QQ 业务层
 //!
 //! **解耦纪律**（SPEC 第十五节）：本 crate 依赖 `yq-onebot`（协议）与 `yq-core`（核心），

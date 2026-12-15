@@ -17,7 +17,7 @@
 | **P-2** | 生活系统（`[life]`）默认策略与首次启动引导 | **A 类（上线必备）** | ⚠️ 软件与引导已落地，待干净真机走查 | `crates/yq-cli/src/onboarding.rs`、`README.md`、`docs/quickstart.md`、`v3_release_criteria_and_onboarding_guard.rs` |
 | **P-3** | 稳定性与长时间连续浸泡 | **A 类（2h/6h 连续长跑必备） + B 类（24h 双机真断电可标注边界）** | ⚠️ 已完成 30 分钟扩展长跑（`stage3_soak` + 伴随 `gateway` + 53 轮网络断连浸泡，0% 错误率）；2h/6h 正式长档待执行 | `V3-BATCH4-REPORT.md`、`V3-BATCH14-REPORT.md`、`docs/soak-acceptance.md`、`docs/rd-status.md` |
 | **P-4** | SPEC §17 性能预算与资源实测 | **A 类（基线脚本与真实采集必备） + B 类（100 万行检索 / 树莓派硬件可标注边界）** | ⚠️ 本地 x86_64 启动/空闲与负载 RSS/PG RSS/网关 P99/心跳精度/端到端 10 轮 LCP 稳态 96.0% 已实测达标，25k 检索超预算已通过 `EXPLAIN (ANALYZE, BUFFERS)` 实证定位（主瓶颈为 `rec` CTE 缺索引 + `work_mem=2MB` 溢出）；外网真实 Provider 缓存命中率待实测 | `scripts/perf_baseline.py`、`V3-B10-REPORT.md`、`V3-B15-REPORT.md`、`crates/yq-usage` 缓存命中率报表 |
-| **P-5** | 发布工程（许可、校验和/签名、升级回滚演练） | **A 类（上线必备）** | ⚠️ 许可与单架构打包+SHA256 已就绪，多架构发布核验与真机升级/回滚演练待执行 | `LICENSE-MIT`、`LICENSE-APACHE`、`scripts/package-first-usable.sh`、`docs/release-rollback.md`、`scripts/release-cutover.sh` |
+| **P-5** | 发布工程（许可、校验和/签名、升级回滚演练） | **A 类（上线必备）** | ⚠️ BUSL-1.1 许可定案、源码头、标准化 `SHA256SUMS`、版本号三处一致校验、对外 `RELEASE-NOTES` 与隔离真机升级/回滚演练已完成；待正式发 tag 核验多架构总 `SHA256SUMS` | `LICENSE`、`LICENSE-NOTICE`、`LICENSE-APACHE`、`scripts/package-first-usable.sh`、`docs/release-rollback.md`、`packaging/RELEASE-NOTES.md`、`V3-B16-REPORT.md` |
 | **P-6** | 明文上线门槛定义 | **A 类（上线必备）** | ✅ 已关闭 | 本文件 `docs/release-criteria.md` + `v3_release_criteria_and_onboarding_guard.rs` |
 | **P-7** | P2 长尾事项收口决策（MCP / Hub 心跳 / 检查点 / zhparser） | **A 类（决策与最小闭环必备） + B 类（3.1 延后项可标注边界）** | ✅ 3.0.0 决策与最小闭环已收口 | `docs/mcp-roadmap.md`、`V3-B8-REPORT.md`、`V3-B9-REPORT.md`、`docs/chinese-retrieval-eval.md` |
 
@@ -60,10 +60,10 @@
 
 ### A5. 发布工程与运维可恢复性（对应 `P-5`）
 
-- [x] **P-5.1 开源许可定案与全仓库一致**：统一采用 `MIT OR Apache-2.0` 双许可，根目录 `LICENSE-MIT`、`LICENSE-APACHE`、根 `Cargo.toml` 与全部 19 个 crate 清单完全一致，且打包脚本自动随包附带两份许可文本。
-- [x] **P-5.2 打包流水线、内部 SHA256SUMS 与 systemd 防误装加固**：`scripts/package-first-usable.sh` 已实测产出 3.0.0 发行包与载荷 `SHA256SUMS`（10/10 校验通过，见 `V3-BATCH4-REPORT.md`）；`systemd/` 3.0 标准模板已去硬编码并启用 `--i-understand-override` fail-closed 保护。
+- [x] **P-5.1 许可证定案与全仓库一致（BUSL-1.1）**：统一采用 **BUSL-1.1（Business Source License 1.1）** 落实 SPEC §二「商用需授权，其余自由」——根目录 `LICENSE` 采用标准 BSL-1.1 全文（**Change License = `Apache-2.0`**、**Change Date = 各版本发布日 + 4 年**），`LICENSE-NOTICE` 写明非商用自由使用与商用授权联系方式（`云栖 · 见仓库 README 联系方式`），保留 `LICENSE-APACHE` 作为到期转换许可全文并移除旧 `LICENSE-MIT`；根 `Cargo.toml` 与全部 19 个 crate 清单统一为 `license = "BUSL-1.1"`，全仓库 182 个 `.rs` 源码文件与 14 个运维/构建脚本补齐 `SPDX-License-Identifier: BUSL-1.1` 头，打包脚本随包附带三份许可文件（见 `V3-B16-REPORT.md`）。
+- [x] **P-5.2 打包流水线、标准化 SHA256SUMS、版本号一致性检查与 systemd 防误装加固**：`scripts/package-first-usable.sh` 与 `.github/workflows/release-packs.yml` 强制校验二进制 `--version` / `Cargo.toml` / 包名 / 标签（`v<ver>`）一致，产出带校验命令说明的包内 `SHA256SUMS`（11/11 验通）与顶层 `dist/SHA256SUMS`（`sha256sum -c --strict` 验通），且 `packaging/RELEASE-NOTES.md` 已改写为面向外部用户的安装/升级/回滚/反馈上线路径；`systemd/` 3.0 标准模板已去硬编码并启用 `--i-understand-override` fail-closed 保护（见 `V3-BATCH4-REPORT.md`、`V3-B16-REPORT.md`）。
 - [ ] **P-5.3 多架构发布资产总 `SHA256SUMS` 与发布校验核验**：正式发布标签产出的多架构压缩包（至少 Linux `x86_64` / `arm64`）统一生成并离线验通总 `SHA256SUMS`（如启用 GPG / cosign 签名则同步验证签名）。
-- [ ] **P-5.4 真机隔离实例升级与回滚全流程演练**：按 `docs/release-rollback.md` 与 `scripts/release-cutover.sh`，在隔离实例真实完整演练一次「旧版快照备份 → 3.0.0 迁移升级 → 新版探活」和一次「快照恢复 → 旧版配对回滚 → 旧二进制拒接已迁移库反向验证」，留存可追溯操作记录。
+- [x] **P-5.4 真机隔离实例升级与回滚全流程演练**：B16 已按 `docs/release-rollback.md` 与 `scripts/release-cutover.sh` 在独立隔离 Docker PG16+pgvector（`127.0.0.1:55446`）与临时 `HOME` 真机完整演练「旧版 `0.1.0`（`8c0c1f7`，迁移 `001`–`023`）配置+数据+二进制备份 → 校验 3.0.0 包并配对升级迁移至 `029` → 3.0.0 冒烟（含 `gateway` `/health` & `/api/v1/status`、记忆保留、`[life]` 默认关闭、Worker 探测）→ 旧二进制拒接 029 库反向护栏实证 → 保全增量 + 配对回退二进制与配置 + 新空库恢复升级前快照 → 回滚后 `0.1.0` 再冒烟」，宿主机 `~/.yunqiagent/` 与生产容器零触碰，完整命令、SHA-256 与实测输出已记录于 `docs/release-rollback.md` §6 与 `V3-B16-REPORT.md`。
 
 ### A6. 上线门槛明文定义（对应 `P-6`）
 
@@ -94,10 +94,10 @@
 ## 四、当前 3.0.0 上线放行判定快照（2026-12-15）
 
 - **当前结论**：**暂未达到正式 GA（生产全面上线）门槛**；当前状态为 **3.0.0 RC / 隔离预发布就绪**。
-- **剩余阻塞 GA 的 A 类必备项（共 9 条未勾选 `[ ]`）**：
+- **剩余阻塞 GA 的 A 类必备项（共 8 条未勾选 `[ ]`）**：
   1. `P-1.1` ~ `P-1.4`：真实 QQ 官方 / OneBot11 渠道端到端验收（收发、主动推送/分享、远程确认码提权、故障恢复抽检）；
   2. `P-2.4`：干净无配置/无库环境的真机新手首启走查记录；
   3. `P-3.2`：至少 2h / 6h 隔离真库 + 真实二进制连续长跑浸泡采样报告；
   4. `P-4.3`：真实上游 Provider 连续 ≥10 轮对话缓存命中率实测；
-  5. `P-5.3` ~ `P-5.4`：多架构发布资产总 `SHA256SUMS` 核验，以及真机隔离实例升级与回滚各演练一次。
+  5. `P-5.3`：正式发布标签产出的多架构压缩包总 `SHA256SUMS` 离线核验（`P-5.4` 隔离升级/回滚真机演练已于 B16 关闭）。
 - **签发规则**：每关闭一项，须先在对应报告或 `docs/rd-status.md` 落档可复现证据，再将本文件对应条目由 `- [ ]` 更新为 `- [x]`，严禁空口打勾。

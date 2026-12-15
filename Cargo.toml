@@ -40,7 +40,7 @@ members = [
 version      = "3.0.0"
 edition      = "2024"
 rust-version = "1.85"
-license      = "MIT OR Apache-2.0"
+license      = "BUSL-1.1"
 authors      = ["YunqiAgent contributors"]
 
 # ── 统一依赖版本（各 crate 用 workspace = true 引用）──

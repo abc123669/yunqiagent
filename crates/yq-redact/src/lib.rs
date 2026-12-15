@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! 共享脱敏：把日志、事件与诊断里的凭据统一抹掉。
 //!
 //! 之前 `yq-hub`（写 `hub_task_events`）、`yq-worker`（写执行事件）和

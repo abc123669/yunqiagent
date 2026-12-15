@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: BUSL-1.1
+# Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
 """DIST-04 真实断电 / 掉电浸泡（Power-Loss Soak）可复现验收脚本。
 
 与 `scripts/dist04_cross_machine_drill.py` 配套，用于多轮真实掉电/硬重启浸泡：

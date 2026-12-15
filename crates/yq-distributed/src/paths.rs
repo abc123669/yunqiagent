@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! 跨平台用户主目录与 YunqiAgent 配置目录解析（单一口径）。
 //!
 //! 统一规则（Unix 与 Windows 一致，消除 CLI / Worker / Core / Life 之间的路径分叉）：

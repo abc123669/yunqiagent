@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! 容量快照竞态（需要真实 PostgreSQL）。
 //!
 //! `poll_unstarted_queued` / `spawn_task` 以前是「先 `auto_capacity` 读一份

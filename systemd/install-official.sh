@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: BUSL-1.1
+# Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
 # YunqiAgent 3.0 参数化 systemd 安装脚本（默认 fail-closed 保护）
 #
 # 安全约定：

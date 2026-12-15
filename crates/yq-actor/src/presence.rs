@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! 八、「读空气」自适应节奏与时间流逝感知（Presence & Room Reading）。
 //!
 //! 解决对话像「固定模板问答机」的痛点：

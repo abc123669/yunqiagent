@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! 应用配置 —— 照 Hermes 的章法：配置与代码分离，住 `~/.yunqiagent/config.toml`。
 //!
 //! 设计要求：

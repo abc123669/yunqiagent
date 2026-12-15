@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! yq-qqofficial —— QQ 开放平台**官方机器人**接入
 //!
 //! ## 与 `yq-onebot` 的区别

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! yq-memory —— yunqiagent 分层记忆
 //!
 //! 四层结构（SPEC 第八节）：

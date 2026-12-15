@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! LLM 配置 —— 从环境变量 / TOML 读取。
 //!
 //! 环境变量（SCREAMING_SNAKE_CASE，与 SPEC 命名铁律一致）：

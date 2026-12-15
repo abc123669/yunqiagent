@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! 2.0-D 行为质量评测套件（Behavior Quality Evaluation）。
 //!
 //! 零外部网络、零模型成本的确定性行为质量回归评测，覆盖 2.0 认知与自主核心红线：

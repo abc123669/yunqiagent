@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! `persona` 工具 —— 允许 AI 在安全边界内查看与自主维护当前人格设定。
 
 use std::path::PathBuf;

@@ -23,6 +23,9 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - "CHANGELOG.md"
+      - "LICENSE"
+      - "LICENSE-NOTICE"
+      - "LICENSE-APACHE"
       - "docs/first-usable.md"
       - "docs/quickstart.md"
       - "README.md"
@@ -95,10 +98,11 @@ jobs:
         with:
           key: ${{ matrix.target }}
 
-      - name: 编译并打包
+      - name: 编译并打包（含版本号三处一致性与 SHA256SUMS 校验）
         shell: bash
         env:
           PACK_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || inputs.version || '3.0.0' }}
+          PACK_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
         run: bash scripts/package-first-usable.sh --build --target "${{ matrix.target }}"
 
       - name: 上传压缩包
@@ -141,10 +145,30 @@ jobs:
             ls -la packs >&2 || true
             exit 1
           fi
+          tag_ver="${GITHUB_REF_NAME#v}"
+          cargo_ver=$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' Cargo.toml | head -n 1)
+          if [[ "$GITHUB_REF_NAME" != "v${cargo_ver}" ]]; then
+            echo "版本一致性校验失败：发布标签(${GITHUB_REF_NAME}) 与 Cargo.toml(${cargo_ver}) 不一致" >&2
+            exit 1
+          fi
+          for asset in "${assets[@]}"; do
+            base=$(basename "$asset")
+            if [[ "$base" != "yunqiagent-${tag_ver}-"* ]]; then
+              echo "版本一致性校验失败：产物包名(${base}) 与标签(${GITHUB_REF_NAME}) 不一致" >&2
+              exit 1
+            fi
+          done
           (
             cd packs
             files=(*.tar.gz *.zip)
-            sha256sum -- "${files[@]}" > SHA256SUMS
+            {
+              echo "# YunqiAgent ${GITHUB_REF_NAME} 发行产物压缩包 SHA-256 校验清单（BUSL-1.1）"
+              echo "# 校验命令（Linux）:   sha256sum -c --strict SHA256SUMS"
+              echo "# 校验命令（macOS）:   shasum -a 256 -c SHA256SUMS"
+              echo "# 校验命令（Windows）: Get-FileHash -Algorithm SHA256 <压缩包名>（比对下方哈希）"
+              sha256sum -- "${files[@]}"
+            } > SHA256SUMS
+            sha256sum -c --strict SHA256SUMS
           )
           release_flags=()
           if [[ "$GITHUB_REF_NAME" == *-* ]]; then

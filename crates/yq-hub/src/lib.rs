@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BUSL-1.1
+// Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
+
 //! yq-hub —— Unified Agent Hub 最小可用核心（本机直管路径）。
 //!
 //! 组成（对应 P1 任务书）：
