@@ -1252,6 +1252,78 @@ mod tests {
         assert_eq!(session_label("oc_1"), "feishu:oc_1");
     }
 
+    // ── 到点提醒回推：与聊天共用同一个出站口（`LifeNotifier::Feishu`） ──
+
+    #[tokio::test]
+    async fn reminder_notifier_goes_back_to_the_chat_it_was_set_in() {
+        let lark = spawn_lark().await;
+        let api = FeishuApi::with_base(&lark.base, "cli_x", "sec_y").expect("客户端可建");
+        let notifier = crate::life_cli::LifeNotifier::Feishu {
+            api,
+            default_chat: CHAT.to_string(),
+        };
+
+        notifier
+            .deliver_to("交报告".to_string(), Some("feishu:oc_set_here"))
+            .await
+            .expect("回推应成功");
+        // 别的通道设的提醒（键解析不出飞书目标）退回 `--allow-chat` 的第一个，
+        // 而不是抛错不发：手机上看不到服务器本机收件箱。
+        notifier
+            .deliver_to("吃药".to_string(), Some("tg:777"))
+            .await
+            .expect("退回缺省会话应成功");
+
+        assert_eq!(
+            lark.sent_receive_ids(),
+            vec!["oc_set_here".to_string(), CHAT.to_string()]
+        );
+        assert_eq!(
+            lark.sent_texts(),
+            vec!["交报告".to_string(), "吃药".to_string()]
+        );
+        assert_eq!(lark.token_requests(), 1, "令牌取一次就该缓存住");
+    }
+
+    #[tokio::test]
+    async fn reminder_notifier_chunks_long_text_like_the_chat_entry() {
+        let lark = spawn_lark().await;
+        let api = FeishuApi::with_base(&lark.base, "cli_x", "sec_y").expect("客户端可建");
+        let notifier = crate::life_cli::LifeNotifier::Feishu {
+            api,
+            default_chat: CHAT.to_string(),
+        };
+
+        let long = "提醒".repeat(3000); // 6000 个 UTF-16 单元 > 4000
+        notifier
+            .deliver(long.clone())
+            .await
+            .expect("长文本应分片发出");
+        let sent = lark.sent_texts();
+        assert!(
+            sent.len() >= 2,
+            "超长提醒必须切片，而不是整条被飞书拒收: {sent:?}"
+        );
+        assert_eq!(sent.concat(), long);
+    }
+
+    #[tokio::test]
+    async fn reminder_notifier_reports_a_rejected_send_instead_of_pretending() {
+        let lark = spawn_lark().await;
+        lark.push_send_reply(400, "chat not found");
+        let api = FeishuApi::with_base(&lark.base, "cli_x", "sec_y").expect("客户端可建");
+        let notifier = crate::life_cli::LifeNotifier::Feishu {
+            api,
+            default_chat: CHAT.to_string(),
+        };
+
+        let error = notifier
+            .deliver("提醒".to_string())
+            .await
+            .expect_err("被拒时应报错，不能当成已送达");
+        assert!(error.contains("飞书投递失败"), "{error}");
+    }
+
     #[test]
     fn gate_trims_and_rejects_unknown() {
         let gate = ChatGate::new([" oc_1 ", ""]);

@@ -3965,6 +3965,8 @@ async fn cmd_serve_feishu(
         );
     }
 
+    // 提醒没有会话键时的落点：`--allow-chat` 的第一个。取完再交给门禁。
+    let default_chat = allow_chat.first().cloned().unwrap_or_default();
     let gate = feishu::ChatGate::new(allow_chat);
     if gate.is_empty() {
         anyhow::bail!(
@@ -3998,10 +4000,24 @@ async fn cmd_serve_feishu(
 
     let pool = pool().await?;
     let memories = Memories::new(pool.clone());
-    let agent = build_agent(prefix, memories.clone(), Some(pool.clone()))?;
+    let mut agent = build_agent(prefix, memories.clone(), Some(pool.clone()))?;
     announce_workspace_boundary(&agent);
     // 工具面不动 —— 白名单内的会话就是操作员本人，`bash` 与文件工具要留着。
-    // 到点提醒这一版还回不到飞书（`LifeNotifier` 还没有飞书出口），落本机收件箱。
+    // 飞书是「人不在那台机器前」的入口：`remind` 缺省要回推到这条会话，
+    // 而不是落在服务器的本机收件箱（手机上看不到 `yq notices`）。
+    agent.use_remote_reminder_channel();
+
+    // 和 serve-api / serve-telegram 一样是长进程：设下的提醒不该等到下一条消息才响。
+    // 这里带的是**飞书出口**：提醒回到当初设它的那个 chat（会话键
+    // `feishu:<chat_id>`），没有会话键时回 `--allow-chat` 的第一个。
+    // 回推失败由 `flush_due_reminders` 降级落本地收件箱，不会静默丢掉。
+    let _reminder_loop = reminder_tick::spawn_resident_loop(
+        pool.clone(),
+        life_cli::LifeNotifier::Feishu {
+            api: api.clone(),
+            default_chat: default_chat.clone(),
+        },
+    );
 
     let handler = Arc::new(HttpChat {
         agent,
@@ -4021,7 +4037,7 @@ async fn cmd_serve_feishu(
     println!("  回调地址: http://{local}/feishu/event（飞书要求 HTTPS，对外请套反向代理）");
     println!("  允许的会话: {} 个 chat_id，其余一律不回应", gate.len());
     println!("  只接文字；图片 / 文件 / 语音回一句「看不了」");
-    println!("  到点提醒这一版还回不到飞书（落本机收件箱 yq notices）");
+    println!("  到点提醒回推到设它的会话（失败降级本机收件箱 yq notices）");
     println!("  Ctrl-C 退出并写会话归档");
     println!("═══════════════════════════════════════════");
 
