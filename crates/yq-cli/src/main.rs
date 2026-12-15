@@ -285,6 +285,10 @@ enum Command {
         /// YQ_FEISHU_VERIFICATION_TOKEN；两者都没有直接拒绝启动
         #[arg(long = "verification-token", value_name = "TOKEN")]
         verification_token: Option<String>,
+        /// 飞书后台「事件订阅」里填的 Encrypt Key（开了加密回调才需要）。
+        /// 不给则读 YQ_FEISHU_ENCRYPT_KEY；都没有就按明文回调处理
+        #[arg(long = "encrypt-key", value_name = "KEY")]
+        encrypt_key: Option<String>,
         /// 允许对话的 chat_id（`oc_…`），可重复给。先发一句话，日志里会打出
         /// 「拒绝未授权对话 <chat_id>」或直接用飞书的会话 ID
         #[arg(long = "allow-chat", value_name = "CHAT_ID")]
@@ -667,6 +671,7 @@ async fn main() -> Result<()> {
             app_id,
             secret_file,
             verification_token,
+            encrypt_key,
             allow_chat,
             bind,
             allow_public_bind,
@@ -675,6 +680,7 @@ async fn main() -> Result<()> {
                 app_id,
                 secret_file,
                 verification_token,
+                encrypt_key,
                 allow_chat,
                 bind,
                 allow_public_bind,
@@ -3981,6 +3987,7 @@ async fn cmd_serve_feishu(
     app_id: Option<String>,
     secret_file: Option<PathBuf>,
     verification_token: Option<String>,
+    encrypt_key: Option<String>,
     allow_chat: Vec<String>,
     bind: String,
     allow_public_bind: bool,
@@ -4017,6 +4024,14 @@ async fn cmd_serve_feishu(
              飞书回调不带签名，缺了这个谁都能伪造一条消息叫模型跑 bash"
         );
     }
+    // 加密回调的密钥可选：后台没开 Encrypt Key 就不配；开了就必须配，
+    // 否则每条回调都只会被拒绝（启动横幅会把这个状态说清楚）。
+    let encrypt_key = encrypt_key
+        .or_else(|| std::env::var("YQ_FEISHU_ENCRYPT_KEY").ok())
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let encrypted = !encrypt_key.is_empty();
 
     // 提醒没有会话键时的落点：`--allow-chat` 的第一个。取完再交给门禁。
     let default_chat = allow_chat.first().cloned().unwrap_or_default();
@@ -4111,6 +4126,14 @@ async fn cmd_serve_feishu(
     println!("  应用: {app_id}");
     println!("  回调地址: http://{local}/feishu/event（飞书要求 HTTPS，对外请套反向代理）");
     println!("  允许的会话: {} 个 chat_id，其余一律不回应", gate.len());
+    println!(
+        "  回调加密: {}",
+        if encrypted {
+            "已配 Encrypt Key（解密后再校验令牌）"
+        } else {
+            "未配（后台若开了加密回调，需要 --encrypt-key）"
+        }
+    );
     println!("  文字、图片、语音都能进模型；文件 / 卡片回一句「看不了」");
     println!("  到点提醒回推到设它的会话（失败降级本机收件箱 yq notices）");
     println!("  Ctrl-C 退出并写会话归档");
@@ -4121,7 +4144,9 @@ async fn cmd_serve_feishu(
         api,
         handler.clone(),
         gate,
-        feishu::ServerOptions::new(verification_token).with_transcriber(stt),
+        feishu::ServerOptions::new(verification_token)
+            .with_transcriber(stt)
+            .with_encrypt_key(encrypt_key),
         async {
             let _ = tokio::signal::ctrl_c().await;
         },
