@@ -101,4 +101,4 @@ SEC-05 静态旁路清理转到补齐能力上限，这份文档就是那次转�
 - 全链路审计表 `partner_audit_log`（迁移 `028_partner_evolution.sql`）与 CLI 入口
   `yunqiagent mem consolidate / archived / restore / audit`、`yunqiagent persona history / rollback`、
   网关 `GET /api/v1/audit` / `POST /api/v1/memory/:id/restore` 已全量打通；
-- `crates/yq-life/src/eval.rs` 已扩展 7 项伙伴感专项自动化回归评测（`evaluate_partner_suite`，合并入 `evaluate_builtin_suite` 共 14 项，100% 通过），覆盖跨天记忆召回、歧义反问、短句读空气、冲突消解、防 OOC 与时间流逝感知、打扰克制与 KV-cache 固定区零漂移。
+- `crates/yq-life/src/eval.rs` 已扩展为「上线门槛版」伙伴感自动化回归评测（`evaluate_partner_suite` / `evaluate_partner_release_gate_suite`，共 15 项伙伴感用例，合并入 `evaluate_builtin_suite` 共 22 项，100% 通过；支持 `yunqiagent state eval-report --suite release-gate` 离线校验），在原有 7 项基础伙伴感用例之上新增真实会话回放（多天多轮互动 + 两阶段压缩检查点延续）、跨天召回与防刷屏冷却、6 场景打扰克制矩阵与群聊时机门控、全 8 类 FaultKind Anti-OOC 零泄漏与人设提示注入防线。

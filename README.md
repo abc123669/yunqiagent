@@ -138,7 +138,7 @@ YunqiAgent 的本体专注于认知、记忆、规划、决策与陪伴，将复
 - [x] 统一跨端 HTTP + WebSocket 网关（`yunqiagent gateway`：非回环 fail-closed 强鉴权、同会话并发锁、读超时与 1 MiB 限流、`/ws` 实时同步与 `partner_outbox` 主动推送）
 - [x] 多模态视觉桥接（`[vision]` OpenAI Vision `image_url` / 本地图片 base64 编码与非视觉模型优雅降级）
 - [x] 远程聊天本人分级授权（`[remote_auth]` 管理员只读直通 + 写操作 `/request-write` 与 `/confirm <code>` 二次确认门禁）
-- [x] 世界模型、目标引擎与受约束的自主任务委托（策略白名单 / 配额 / 审批、贝叶斯经验质量分、14 项内置行为与伙伴感回归评测 `state eval-report`）
+- [x] 世界模型、目标引擎与受约束的自主任务委托（策略白名单 / 配额 / 审批、贝叶斯经验质量分、22 项内置行为与伙伴感回归评测 `state eval-report` 及 15 项上线门槛版伙伴感套件 `state eval-report --suite release-gate` / `yunqiagent-partner-release-gate`）
 - [x] 原生多轮工具调用、主动反问 `ask_user`、双轨扮演（`yq-actor`）与自维护人格快照回滚（`persona rollback`）
 - [x] 完整的长期自主生活循环（24h 作息打扰成本模型、定时提醒 `life remind`、跨端主动路由 `partner_outbox`、REPL 自动归档与 `--continue`）
 - [ ] 跨物理机器断连、真实掉电与 2/6/24h 正式长档 soak 验收（`DIST-04` 保持未关闭）
@@ -167,6 +167,17 @@ YunqiAgent 的本体专注于认知、记忆、规划、决策与陪伴，将复
 | 3.0.0 | Partner Runtime · 伙伴演进 + 压缩 v2 + 跨端网关 | ✅ 软件与隔离真库完成（`DIST-04` 硬件长跑待双机验收） |
 | 3.1 | Plugin Runtime & MCP Client (`yq-plugin` / `yq-mcp`) | 📋 规划中 |
 | 3.2+ | Personal Agent OS · 多设备深度协同与跨模型人格连续性 | 🌌 长期演进 |
+
+### P2 长尾事项路线决策（3.0.x 纳入 vs 3.1 路线）
+
+经 B8–B11 与 B18 实证评估，四项 P2 长尾（`docs/PRODUCT-GAPS.md` `P-7`）的正式归属固化如下（与 `SPEC.md` §18、`docs/release-criteria.md` 完全一致）：
+
+| P2 长尾项 | 正式结论 | 3.0.0 / 3.0.x 实际落地与边界 | 3.1 路线与准入条件 | 依据文档 |
+| --- | --- | --- | --- | --- |
+| **MCP 客户端**（`yq-mcp` / GAP-12） | **3.1 路线**（明确不纳入 3.0.x） | 工作区不含 `crates/yq-mcp`，主程序不加载 `mcp_servers.toml`，保住 3.0.x `StaticPrefix` KV-cache 零漂移与安全边界 | 与 `yq-plugin`（GAP-09）统一在 3.1 扩展运行时交付，同步满足 `stdio` + `Streamable HTTP`、动态区工具注入零污染与 `[remote_auth]` 授权审计 | [docs/mcp-roadmap.md](docs/mcp-roadmap.md)、`V3-B11-REPORT.md` |
+| **Hub 实时心跳**（`yq-hub` / GAP-13 / HUB-01） | **3.0.x 纳入** | 核心闭环已在 3.0.0 落地：`Hub::boot()` 内置 60s 后台心跳刷新健康执行器，`yunqiagent hub capacity --live` 提供只读实时探活与静态快照过期标注；3.0.x 持续补齐 OpenCode/Hermes 真实上游二进制验收与可选任务级并发唯一索引纵深防御 | 3.1 按需演进多节点跨机集群容量联邦调度 | `V3-B8-REPORT.md`、`docs/stage3-acceptance.md` |
+| **检查点自动对账**（`checkpoint` / GAP-14 / CKP-01） | **3.0.x 纳入「人工确认对账」闭环；「全自动重放对账」归入 3.1 路线** | 3.0.0 / 3.0.x 已落地 `checkpoint inspect`（撕裂末行修复）+ `checkpoint reconcile --confirm`（CAS 乐观锁 + 脱敏审计）与 `/stop` 在途排空 LIFO 回滚，**严守 `never_auto_replay_side_effects` 绝不自动重放未决外部副作用** | 仅在 3.1 引入端到端幂等令牌并逐一实证执行器 `replay_capability = proven` 后，对声明幂等的工具/任务开放受限自动对账 | `V3-B9-REPORT.md`、`docs/release-rollback.md` |
+| **`zhparser` 中文分词**（GAP-16） | **3.1 路线**（可选自建镜像增强，不纳入 3.0.x 默认依赖） | 3.0.0 / 3.0.x 坚持零定制官方 `pgvector` 镜像 + 四路 RRF 混合检索（HNSW 向量路 + `'simple'` FTS + 时间衰减 + Rust CJK bigram 500 行热窗），3.0.x 纳入检索 P99 索引与 `rec` CTE 优化 | 仅面向明确拒绝向量模型且愿意自维护 `amd64`/`aarch64` 定制 PG 镜像的场景，在 3.1 提供可选 `zhparser` / `pg_trgm` 扩展文档与加法迁移 | [docs/chinese-retrieval-eval.md](docs/chinese-retrieval-eval.md)、`V3-B10-REPORT.md` |
 
 ## 🛠️ Technology Stack
 

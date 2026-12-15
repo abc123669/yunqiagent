@@ -34,6 +34,27 @@ pub enum Transition {
     Fail,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum EvalSuiteKind {
+    /// Full built-in behavior quality + partner sense suite.
+    Builtin,
+    /// Partner sense regression suite (foundational + release-gate cases).
+    Partner,
+    /// Release-gate partner regression suite (replay, cross-day recall, restraint, OOC guard).
+    #[value(name = "release-gate")]
+    ReleaseGate,
+}
+
+impl EvalSuiteKind {
+    fn run(self) -> yq_life::eval::EvalReport {
+        match self {
+            Self::Builtin => yq_life::eval::evaluate_builtin_suite(),
+            Self::Partner => yq_life::eval::evaluate_partner_suite(),
+            Self::ReleaseGate => yq_life::eval::evaluate_partner_release_gate_suite(),
+        }
+    }
+}
+
 #[derive(Debug, Subcommand)]
 pub enum StateAction {
     /// Record or revise a fact. Updating requires the expected revision.
@@ -135,8 +156,10 @@ pub enum StateAction {
         #[arg(long, default_value_t = false)]
         negative: bool,
     },
-    /// Run the built-in 2.0 behavior quality evaluation suite (offline unless --persist is passed).
+    /// Run the built-in 2.0 behavior quality / partner release-gate evaluation suite (offline unless --persist is passed).
     EvalReport {
+        #[arg(long, value_enum, default_value_t = EvalSuiteKind::Builtin)]
+        suite: EvalSuiteKind,
         #[arg(long, default_value_t = false)]
         persist: bool,
     },
@@ -161,8 +184,12 @@ pub enum StateAction {
 }
 
 pub async fn run(action: StateAction) -> Result<()> {
-    if let StateAction::EvalReport { persist: false } = action {
-        let report = yq_life::eval::evaluate_builtin_suite();
+    if let StateAction::EvalReport {
+        suite,
+        persist: false,
+    } = action
+    {
+        let report = suite.run();
         println!("{}", serde_json::to_string_pretty(&report)?);
         return Ok(());
     }
@@ -392,8 +419,8 @@ async fn execute(pool: &PgPool, action: StateAction) -> Result<Value> {
                 .ok_or_else(|| anyhow::anyhow!("verified experience not found"))?;
             Ok(json!({"event_id": event_id, "positive": !negative, "quality_score": score}))
         }
-        StateAction::EvalReport { persist } => {
-            let report = yq_life::eval::evaluate_builtin_suite();
+        StateAction::EvalReport { suite, persist } => {
+            let report = suite.run();
             let run_id = if persist {
                 Some(yq_life::eval::persist_eval_run(pool, &report).await?)
             } else {

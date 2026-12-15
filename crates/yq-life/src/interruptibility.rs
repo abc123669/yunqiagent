@@ -214,7 +214,7 @@ pub fn evaluate_interruptibility(input: &InterruptibilityInput) -> Interruptibil
     if let Some(last) = input.profile.last_active_at {
         let idle_mins = (input.now - last).num_minutes().max(0);
         if idle_mins < 3 && input.urgency == Urgency::Low {
-            cost += 0.35;
+            cost += 0.45;
             reasons.push("刚刚才聊完，避免低优先推送打断");
         } else if (5..=90).contains(&idle_mins) {
             cost -= 0.08;
@@ -224,7 +224,7 @@ pub fn evaluate_interruptibility(input: &InterruptibilityInput) -> Interruptibil
     // 2c) 当日主动次数边际惩罚
     let cap = input.daily_soft_cap.max(1);
     if input.proactive_sent_today >= cap {
-        cost += 0.45;
+        cost += 0.62;
         reasons.push("今日已达到主动互动柔上限");
     } else if input.proactive_sent_today > 0 {
         cost += 0.18 * input.proactive_sent_today as f32;
@@ -423,6 +423,57 @@ mod tests {
         assert!(
             !matches!(restrained, InterruptibilityDecision::Send { .. }),
             "超出日软上限必须克制或延后: {restrained:?}"
+        );
+
+        // 活跃白天时段刚聊完 1 分钟内（低优）与达到日柔上限（普通优先级）均须克制，高优先级仍可放行
+        let mut active_profile = night_owl_profile();
+        active_profile.last_active_at = Some(Utc::now() - ChronoDuration::minutes(1));
+        let post_chat = evaluate_interruptibility(&InterruptibilityInput {
+            kind: ProactiveKind::Care,
+            urgency: Urgency::Low,
+            local_hour: 15,
+            minute_of_day: 15 * 60,
+            quiet_hours: None,
+            profile: active_profile,
+            now: Utc::now(),
+            proactive_sent_today: 0,
+            daily_soft_cap: 2,
+        });
+        assert!(
+            !matches!(post_chat, InterruptibilityDecision::Send { .. }),
+            "活跃时段刚聊完 1 分钟内低优推送必须延后或克制: {post_chat:?}"
+        );
+
+        let cap_normal = evaluate_interruptibility(&InterruptibilityInput {
+            kind: ProactiveKind::Share,
+            urgency: Urgency::Normal,
+            local_hour: 15,
+            minute_of_day: 15 * 60,
+            quiet_hours: None,
+            profile: night_owl_profile(),
+            now: Utc::now(),
+            proactive_sent_today: 2,
+            daily_soft_cap: 2,
+        });
+        assert!(
+            !matches!(cap_normal, InterruptibilityDecision::Send { .. }),
+            "活跃时段达到日柔上限后普通主动分享必须克制: {cap_normal:?}"
+        );
+
+        let cap_high = evaluate_interruptibility(&InterruptibilityInput {
+            kind: ProactiveKind::Event,
+            urgency: Urgency::High,
+            local_hour: 15,
+            minute_of_day: 15 * 60,
+            quiet_hours: None,
+            profile: night_owl_profile(),
+            now: Utc::now(),
+            proactive_sent_today: 2,
+            daily_soft_cap: 2,
+        });
+        assert!(
+            matches!(cap_high, InterruptibilityDecision::Send { .. }),
+            "高优先级重要事件在活跃白天应仍可放行: {cap_high:?}"
         );
     }
 }

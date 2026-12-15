@@ -18,8 +18,8 @@
 | **P-3** | 稳定性与长时间连续浸泡 | **A 类（2h/6h 连续长跑必备） + B 类（24h 双机真断电可标注边界）** | ⚠️ 已完成 30 分钟扩展长跑（`stage3_soak` + 伴随 `gateway` + 53 轮网络断连浸泡，0% 错误率）；2h/6h 正式长档待执行 | `V3-BATCH4-REPORT.md`、`V3-BATCH14-REPORT.md`、`docs/soak-acceptance.md`、`docs/rd-status.md` |
 | **P-4** | SPEC §17 性能预算与资源实测 | **A 类（基线脚本与真实采集必备） + B 类（100 万行检索 / 树莓派硬件可标注边界）** | ⚠️ 本地 x86_64 启动/空闲与负载 RSS/PG RSS/网关 P99/心跳精度/端到端 10 轮 LCP 稳态 96.0% 已实测达标，25k 检索超预算已通过 `EXPLAIN (ANALYZE, BUFFERS)` 实证定位（主瓶颈为 `rec` CTE 缺索引 + `work_mem=2MB` 溢出）；外网真实 Provider 缓存命中率待实测 | `scripts/perf_baseline.py`、`V3-B10-REPORT.md`、`V3-B15-REPORT.md`、`crates/yq-usage` 缓存命中率报表 |
 | **P-5** | 发布工程（许可、校验和/签名、升级回滚演练） | **A 类（上线必备）** | ⚠️ BUSL-1.1 许可定案、源码头、标准化 `SHA256SUMS`、版本号三处一致校验、对外 `RELEASE-NOTES` 与隔离真机升级/回滚演练已完成；待正式发 tag 核验多架构总 `SHA256SUMS` | `LICENSE`、`LICENSE-NOTICE`、`LICENSE-APACHE`、`scripts/package-first-usable.sh`、`docs/release-rollback.md`、`packaging/RELEASE-NOTES.md`、`V3-B16-REPORT.md` |
-| **P-6** | 明文上线门槛定义 | **A 类（上线必备）** | ✅ 已关闭 | 本文件 `docs/release-criteria.md` + `v3_release_criteria_and_onboarding_guard.rs` |
-| **P-7** | P2 长尾事项收口决策（MCP / Hub 心跳 / 检查点 / zhparser） | **A 类（决策与最小闭环必备） + B 类（3.1 延后项可标注边界）** | ✅ 3.0.0 决策与最小闭环已收口 | `docs/mcp-roadmap.md`、`V3-B8-REPORT.md`、`V3-B9-REPORT.md`、`docs/chinese-retrieval-eval.md` |
+| **P-6** | 明文上线门槛定义与伙伴感门槛回归 | **A 类（上线必备）** | ✅ 已关闭（含 B18 上线门槛版伙伴感套件 `yunqiagent-partner-release-gate` 15/15 全绿） | 本文件 `docs/release-criteria.md`、`crates/yq-life/src/eval.rs`、`v3_release_criteria_and_onboarding_guard.rs`、`v3_partner_gate_and_p2_b18_guard.rs` |
+| **P-7** | P2 长尾事项收口决策（MCP / Hub 心跳 / 检查点 / zhparser） | **A 类（决策与最小闭环必备） + B 类（3.1 延后项可标注边界）** | ✅ 3.0.x 纳入 / 3.1 路线结论已全部固化至 `README.md` 与 `SPEC.md` | `README.md`、`SPEC.md`、`docs/mcp-roadmap.md`、`V3-B8-REPORT.md`、`V3-B9-REPORT.md`、`docs/chinese-retrieval-eval.md`、`V3-B18-REPORT.md` |
 
 ---
 
@@ -30,7 +30,7 @@
 - [x] **A0.1 工具链锁定与静态门禁零告警**：`rust-toolchain.toml` 锁定 `rustc 1.90.0`；`cargo --locked fmt --check` 与 `cargo clippy --locked --workspace --all-targets -- -D warnings` 退出码均为 `0`（0 errors / 0 warnings）。
 - [x] **A0.2 全工作区自动化测试全绿**：`cargo test --workspace --locked --no-fail-fast` 全量通过（0 failed），覆盖单元、集成与文档/边界守门测试。
 - [x] **A0.3 隔离真实 PostgreSQL + pgvector 集成验证**：40/40 条真库集成用例在独立隔离 PG16 + pgvector 实例上通过，迁移 `001`–`029` 纯追加幂等（见 `docs/rd-status.md`、`V3-BATCH3-REPORT.md`）。
-- [x] **A0.4 能力面与伙伴感回归闭环**：12 个原生工具、四路 RRF 记忆与重排、睡眠整理、上下文压缩 v2（迁移 `029`）、跨端 `gateway` 非回环 fail-closed 强鉴权、14 项伙伴感评测（`state eval-report`）全部闭环（见 `docs/capability-gaps.md`）。
+- [x] **A0.4 能力面与伙伴感上线门槛回归闭环**：12 个原生工具、四路 RRF 记忆与重排、睡眠整理、上下文压缩 v2（迁移 `029`）、跨端 `gateway` 非回环 fail-closed 强鉴权、22 项内置行为与伙伴感回归评测（`yunqiagent state eval-report`）及 15 项上线门槛版伙伴感套件（`evaluate_partner_release_gate_suite` / `yunqiagent-partner-release-gate` / `yunqiagent state eval-report --suite release-gate`，覆盖真实会话回放、跨天召回、打扰克制、OOC 拦截四大核心维度）全部 100% 通过（见 `docs/capability-gaps.md`、`V3-B18-REPORT.md`）。
 - [x] **A0.5 凭据脱敏与最小权限底线**：日志、错误 Display、检查点 JSONL、审计表与诊断路径统一经 `yq-redact` 脱敏；配置文件自动设置 `0600` 权限；仓库与发行包零明文密钥。
 
 ### A1. 真实渠道端到端验收（对应 `P-1`）
@@ -71,10 +71,10 @@
 
 ### A7. P2 长尾事项决策与最小闭环（对应 `P-7`）
 
-- [x] **P-7.1 MCP 客户端（`yq-mcp` / GAP-12）正式决策**：明文决定不纳入 3.0.0 / 3.0.x，归入 3.1 路线图与 `yq-plugin` 扩展运行时一并交付；全仓库文档与运行时配置诚实对齐（见 `docs/mcp-roadmap.md`、`V3-B11-REPORT.md`）。
-- [x] **P-7.2 Hub 实时心跳与容量探活（GAP-13）**：`Hub::boot` 接入 60s 后台心跳与 `hub capacity --live` 只读实时探活（见 `V3-B8-REPORT.md`）。
-- [x] **P-7.3 检查点受控人工对账（GAP-14）**：`checkpoint inspect` 与 `checkpoint reconcile --confirm` + CAS 乐观锁与脱敏审计落盘闭环，严守绝不自动重放未决副作用（见 `V3-B9-REPORT.md`）。
-- [x] **P-7.4 中文检索 `zhparser` / `pg_trgm` 取舍评估（GAP-16）**：在隔离 PG16 + pgvector 上完成 40 记忆 × 20 查询实测对照，决定 3.0.0 保持零定制 `pgvector` 镜像 + Rust CJK bigram 第四路 + HNSW 向量路，`zhparser` 收敛为可选自建镜像优化项（见 `docs/chinese-retrieval-eval.md`）。
+- [x] **P-7.1 MCP 客户端（`yq-mcp` / GAP-12）正式决策 → 3.1 路线**：明文决定不纳入 3.0.0 / 3.0.x，归入 3.1 路线图与 `yq-plugin` 扩展运行时一并交付；全仓库文档（含 `README.md` / `SPEC.md`）与运行时配置诚实对齐（见 `docs/mcp-roadmap.md`、`V3-B11-REPORT.md`、`V3-B18-REPORT.md`）。
+- [x] **P-7.2 Hub 实时心跳与容量探活（GAP-13）→ 3.0.x 纳入**：`Hub::boot` 接入 60s 后台心跳与 `hub capacity --live` 只读实时探活已在 3.0.0 落地，3.0.x 持续补齐 OpenCode/Hermes 真机验证与可选任务级并发唯一索引，结论已固化至 `README.md` 与 `SPEC.md`（见 `V3-B8-REPORT.md`、`V3-B18-REPORT.md`）。
+- [x] **P-7.3 检查点对账（GAP-14）→ 3.0.x 纳入「人工确认对账」/ 3.1 路线评估「受限自动对账」**：3.0.0 / 3.0.x 已闭环 `checkpoint inspect` 与 `checkpoint reconcile --confirm` + CAS 乐观锁与脱敏审计落盘，严守 `never_auto_replay_side_effects` 绝不自动重放未决副作用；全自动重放对账明确归入 3.1 路线（前提为执行器 `replay_capability` 实证可幂等），结论已固化至 `README.md` 与 `SPEC.md`（见 `V3-B9-REPORT.md`、`V3-B18-REPORT.md`）。
+- [x] **P-7.4 中文检索 `zhparser`（GAP-16）→ 3.1 路线（可选自建镜像优化，不纳入 3.0.x 默认依赖）**：在隔离 PG16 + pgvector 上完成 40 记忆 × 20 查询实测对照，决定 3.0.0 / 3.0.x 保持零定制 `pgvector` 镜像 + Rust CJK bigram 第四路 + HNSW 向量路，`zhparser` 收敛为 3.1 路线可选自建镜像优化项，结论已固化至 `README.md` 与 `SPEC.md` §2/§6/§18（见 `docs/chinese-retrieval-eval.md`、`V3-B18-REPORT.md`）。
 
 ---
 

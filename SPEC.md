@@ -16,7 +16,7 @@
 
 · 语言：Rust，edition 2024，目标 aarch64-unknown-linux-musl
 · 数据库：PostgreSQL 16 + pgvector（HNSW，维度 1024）
-· 全文检索：tsvector + GIN + zhparser（中文）
+· 全文检索：tsvector + GIN + zhparser（中文）（3.0.0 / 3.0.x 实际落地：坚持官方零定制 pgvector 镜像 + `'simple'` FTS + Rust CJK bigram 第四路 + HNSW 向量路；`zhparser` 不纳入 3.0.x 默认镜像/必选依赖，归入 3.1 路线作为可选自建镜像优化，见 `docs/chinese-retrieval-eval.md`）
 · 热缓存：moka
 · 异步：Tokio（multi-thread）
 · TUI：ratatui + crossterm
@@ -81,6 +81,8 @@ checkpoint_timeout = 30min
 目标：PostgreSQL 常驻内存 < 150MB。
 
 ## 六、数据库 Schema
+
+> **3.0.0 / 3.0.x 实际落地注（GAP-16）**：实际迁移 `crates/yq-db/migrations/001_init.sql` 保持零定制官方 `pgvector/pgvector:pg16|pg17` 镜像兼容，全文列采用 `'simple'` 配置并配合 Rust CJK bigram 第四路与 HNSW 向量路完成中文四路 RRF 混合检索；`zhparser` / `chinese_zh` 归入 3.1 路线作为可选自建镜像增强（见 `docs/chinese-retrieval-eval.md`），历史迁移 `001_init.sql` 严禁事后修改以防破坏既有部署校验和。
 
 -- 分层记忆统一表，按 created_at 月度分区
 CREATE TABLE memories (
@@ -348,6 +350,17 @@ yunqiagent/
 · 阶段五：可观测性 + 性能调优（criterion）+ 树莓派实测
 
 每阶段结束：可运行 + 测试通过 + 文档更新 + 性能数据。
+
+### P2 长尾事项 3.0.x / 3.1 路线决策固化（B18 / P-7）
+
+经 3.0.0 产品化冲刺（B8–B11、B18）真库与架构评估，以下四项 P2 长尾的路线结论正式固化如下（与 `README.md`、`docs/release-criteria.md` 同步受自动化测试守门）：
+
+| P2 长尾项 | 路线结论 | 3.0.0 / 3.0.x 口径与最小闭环 | 3.1 路线与准入前提 | 依据 |
+| --- | --- | --- | --- | --- |
+| **MCP 客户端**（`yq-mcp` / GAP-12） | **3.1 路线**（不纳入 3.0.x） | 不含 `crates/yq-mcp`、不加载 `mcp_servers.toml`，保持 KV-cache 固定区 100% 零漂移 | 与 `yq-plugin` 在 3.1 扩展运行时统一交付（`stdio` + `Streamable HTTP` + 动态区注入 + `[remote_auth]` 审计） | `docs/mcp-roadmap.md` |
+| **Hub 实时心跳**（`yq-hub` / GAP-13） | **3.0.x 纳入** | 3.0.0 已闭环 `Hub::boot()` 60s 后台心跳 + `yunqiagent hub capacity --live` 只读实时探活与快照过期标注；3.0.x 补齐 OpenCode/Hermes 真机验收及可选任务级并发唯一索引 | 3.1 按需扩展跨机集群容量联邦 | `V3-B8-REPORT.md` |
+| **检查点自动对账**（`checkpoint` / GAP-14） | **3.0.x 纳入「人工确认对账」；「全自动重放对账」归入 3.1 路线** | 3.0.0 / 3.0.x 已闭环 `checkpoint inspect` + `checkpoint reconcile --confirm`（CAS 乐观锁、撕裂行修复、脱敏审计）与 `/stop` 排空回滚；严守 `never_auto_replay_side_effects` | 3.1 在执行器 `replay_capability` 实证可幂等并具备幂等令牌协议后，方对幂等工具开放受限自动对账 | `V3-B9-REPORT.md` |
+| **`zhparser` 中文分词**（GAP-16） | **3.1 路线**（可选自建镜像优化，不纳入 3.0.x 默认依赖） | 3.0.0 / 3.0.x 坚持官方零定制 `pgvector` 镜像 + 四路 RRF（HNSW + `'simple'` + 时间衰减 + Rust CJK bigram 500 行热窗）；3.0.x 优先优化检索 P99 与 `rec` CTE 索引 | 3.1 面向拒绝向量模型且自维护 `amd64`/`aarch64` 定制 PG 镜像的部署提供可选 `zhparser` 方案 | `docs/chinese-retrieval-eval.md` |
 
 ## 十九、现在开始
 
