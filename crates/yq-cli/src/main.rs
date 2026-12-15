@@ -39,6 +39,7 @@ mod reminder_tick;
 mod shared;
 mod state;
 mod stop;
+mod stt;
 mod sysmon;
 mod telegram;
 mod usage_cli;
@@ -3781,19 +3782,42 @@ async fn cmd_serve_telegram(
         },
     );
 
+    // 语音转写是可选的：配了 `YQ_STT_URL` 就把语音留言转成文字再进模型；
+    // 没配就逐字回到旧行为（回一句「还不会转成字」），不会假装听懂了。
+    let stt = match stt::SttConfig::from_env() {
+        Some(cfg) => match stt::Transcriber::new(cfg) {
+            Ok(transcriber) => {
+                println!(
+                    "  语音留言：先转成文字再交给模型（{}）",
+                    transcriber.describe()
+                );
+                Some(Arc::new(transcriber))
+            }
+            Err(e) => {
+                println!("  语音留言：转写端点没启用（{e}）");
+                None
+            }
+        },
+        None => {
+            println!("  语音留言：还不会转成字（配 YQ_STT_URL 可开，见 docs/first-usable.md）");
+            None
+        }
+    };
+
     println!("═══════════════════════════════════════════");
     println!("  yunqiagent Telegram 入口");
     println!("  机器人: @{}（id {}）", me.username, me.id);
     println!("  允许的对话: {} 个 chat id，其余一律不回应", gate.len());
-    println!("  只接文本消息；到点提醒回推到设它的对话（失败降级本机收件箱）");
+    println!("  只接文本、图片与语音；到点提醒回推到设它的对话（失败降级本机收件箱）");
     println!("  Ctrl-C 退出并写会话归档");
     println!("═══════════════════════════════════════════");
 
-    let outcome = telegram::serve(
+    let outcome = telegram::serve_with_stt(
         api,
         handler.clone(),
         gate,
         telegram::LoopOptions::default(),
+        stt,
         async {
             let _ = tokio::signal::ctrl_c().await;
         },

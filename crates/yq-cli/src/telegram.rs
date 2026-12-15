@@ -30,9 +30,11 @@
 //!
 //! ## 边界
 //!
-//! 文字与**图片**都能进模型：带图的消息挑最大那一档取下来，按标准 `data:` URL
-//! 随消息交给模型（说明文字在 `caption` 里）。语音、视频、贴纸这类仍只回一句
-//! 「看不了」——每对话重启后只说一次，别把机器人变成复读机。
+//! 文字、**图片**与**语音**都能进模型：带图的消息挑最大那一档取下来，按标准
+//! `data:` URL 随消息交给模型（说明文字在 `caption` 里）；语音留言配了转写端点
+//! （`YQ_STT_URL`，见 [`crate::stt`]）就先转成文字再进模型，没配则诚实说一句
+//! 「还不会转成字」。视频、贴纸这类仍只回一句「看不了」——每对话重启后只说一次，
+//! 别把机器人变成复读机。
 //!
 //! 到点提醒走 [`crate::life_cli::LifeNotifier::Telegram`]：会话键 `tg:<chat_id>`
 //! 精确回推，没有会话键时回 `--allow-chat` 的第一个，发送失败由
@@ -149,6 +151,8 @@ pub struct Incoming {
     /// 只有引用，图片本体在 [`BotApi::download_photo`] 里才取——
     /// 轮询时不该为一张图多挂几秒。
     pub photo: Option<Photo>,
+    /// 这一条是语音留言时，那段音频的引用（同 [`Photo`]，只记引用不下载）。
+    pub voice: Option<Voice>,
     /// 这一条不是文字时，里面装的是什么（「语音」「贴纸」…）。
     ///
     /// 只回答「我收到了、但我看不了」，不解析内容。图片**不再**列在这里：
@@ -169,10 +173,28 @@ pub struct Photo {
 /// base64 之后还要再胖三分之一）。
 pub const MAX_PHOTO_BYTES: u64 = 4 * 1024 * 1024;
 
+/// 一段语音留言的最小引用：够 `getFile` 与一次转写就行。
+///
+/// Telegram 的语音是 ogg/opus（一分钟大概几十 KB 到几百 KB）；上限按转写接口
+/// 的通用限制取 20 MiB，超了当场说清楚，不去下一个注定被拒的包。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Voice {
+    /// `getFile` 要的文件 ID。
+    pub file_id: String,
+    /// 时长（秒），`getFile` 不给时记 0。
+    pub duration_secs: u32,
+    /// Telegram 报的大小；取不到记 0（下载时再按实际字节卡）。
+    pub file_size: u64,
+    /// 音频类型，缺省 `audio/ogg`（Telegram 语音留言的常态）。
+    pub mime: String,
+}
+
+/// 单段语音的上限：转写接口普遍卡 25 MB，这里留一点余量。
+pub const MAX_VOICE_BYTES: u64 = 20 * 1024 * 1024;
+
 /// 非文本消息的类型名（给人看的）。顺序固定：一条消息带多个字段时按这个顺序取第一个。
 const UNSUPPORTED_KINDS: &[(&str, &str)] = &[
     ("video", "视频"),
-    ("voice", "语音"),
     ("audio", "音频"),
     ("video_note", "视频留言"),
     ("animation", "动图"),
@@ -236,6 +258,39 @@ impl Photo {
     }
 }
 
+impl Voice {
+    /// 从一条 message 里认出语音留言。
+    ///
+    /// 空 `file_id` 一律不算：宁可不转，也不要拿一个空 ID 去问 Telegram。
+    fn parse(message: &Value) -> Option<Self> {
+        let voice = message.get("voice")?;
+        let file_id = voice.get("file_id").and_then(Value::as_str)?.trim();
+        if file_id.is_empty() {
+            return None;
+        }
+        Some(Self {
+            file_id: file_id.to_string(),
+            duration_secs: voice
+                .get("duration")
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+                .max(0) as u32,
+            file_size: voice
+                .get("file_size")
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+                .max(0) as u64,
+            mime: voice
+                .get("mime_type")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .unwrap_or("audio/ogg")
+                .to_string(),
+        })
+    }
+}
+
 impl Update {
     fn parse(value: &Value) -> Option<Self> {
         let update_id = value.get("update_id").and_then(Value::as_i64)?;
@@ -259,7 +314,8 @@ impl Update {
                 .and_then(Value::as_str)
                 .map(str::to_string);
             let photo = Photo::parse(m);
-            let unsupported = (text.is_none() && photo.is_none())
+            let voice = Voice::parse(m);
+            let unsupported = (text.is_none() && photo.is_none() && voice.is_none())
                 .then(|| unsupported_kind(m))
                 .flatten();
             Some(Incoming {
@@ -268,6 +324,7 @@ impl Update {
                 from_is_bot,
                 text,
                 photo,
+                voice,
                 unsupported,
             })
         });
@@ -492,6 +549,23 @@ impl BotApi {
     /// 返回 `(字节, MIME)`。上限在下载途中就卡（不轻信 `Content-Length`）：
     /// 对面报的大小可以撒谎，内存却不能。
     pub async fn download_photo(&self, file_id: &str) -> Result<(Vec<u8>, &'static str), BotError> {
+        let (bytes, path) = self.download_file(file_id, MAX_PHOTO_BYTES, "图片").await?;
+        Ok((bytes, photo_mime(&path)))
+    }
+
+    /// 取一个文件（图或语音）：`getFile` 换路径，再下载本体。
+    ///
+    /// 返回 `(字节, 远端路径)`——图片按扩展名猜 MIME，语音按消息里的
+    /// `mime_type`（这里只把路径带回去，给调用方决定用哪个）。
+    ///
+    /// 上限在下载途中就卡（不轻信 `Content-Length`），且**按类型**报数：
+    /// 「这张图太大」与「这段语音太大」对面要做的事不一样。
+    pub async fn download_file(
+        &self,
+        file_id: &str,
+        limit: u64,
+        what: &str,
+    ) -> Result<(Vec<u8>, String), BotError> {
         let value = self
             .call(
                 "getFile",
@@ -521,7 +595,6 @@ impl BotApi {
                 path.split('/').count()
             )));
         }
-        let mime = photo_mime(&path);
         let url = format!("{}/file/bot{}/{}", self.base, self.token, path);
         let response = self
             .client
@@ -549,31 +622,33 @@ impl BotApi {
             });
         }
         if let Some(len) = response.content_length() {
-            if len > MAX_PHOTO_BYTES {
-                return Err(BotError::Rejected(too_big(len)));
+            if len > limit {
+                return Err(BotError::Rejected(too_big(what, len, limit)));
             }
         }
         let mut stream = response.bytes_stream();
         let mut bytes: Vec<u8> = Vec::new();
         while let Some(chunk) = futures_util::StreamExt::next(&mut stream).await {
             let chunk = chunk.map_err(|e| BotError::Transient {
-                message: format!("下载图片 {}", transport_reason(&e)),
+                message: format!("下载{what} {}", transport_reason(&e)),
                 retry_after: None,
             })?;
-            if bytes.len() + chunk.len() > MAX_PHOTO_BYTES as usize {
+            if bytes.len() + chunk.len() > limit as usize {
                 return Err(BotError::Rejected(too_big(
+                    what,
                     (bytes.len() + chunk.len()) as u64,
+                    limit,
                 )));
             }
             bytes.extend_from_slice(&chunk);
         }
         if bytes.is_empty() {
             return Err(BotError::Transient {
-                message: "下载图片得到 0 字节".to_string(),
+                message: format!("下载{what}得到 0 字节"),
                 retry_after: None,
             });
         }
-        Ok((bytes, mime))
+        Ok((bytes, path))
     }
 
     /// 让机器人「正在输入」。失败只当没做 —— 这是礼貌，不是语义。
@@ -585,12 +660,12 @@ impl BotApi {
     }
 }
 
-/// 「图太大」的人话说明（带上限本身，别让人猜）。
-fn too_big(bytes: u64) -> String {
+/// 「太大」的人话说明（带上限本身，别让人猜）。
+fn too_big(what: &str, bytes: u64, limit: u64) -> String {
     format!(
-        "这张图 {:.1} MB，超过我这边 {:.0} MB 的上限",
+        "这{what} {:.1} MB，超过我这边 {:.0} MB 的上限",
         bytes as f64 / (1024.0 * 1024.0),
-        MAX_PHOTO_BYTES as f64 / (1024.0 * 1024.0)
+        limit as f64 / (1024.0 * 1024.0)
     )
 }
 
@@ -694,11 +769,34 @@ impl Default for LoopOptions {
 }
 
 /// 跑轮询循环，直到 `shutdown` 完成或遇到不可恢复的错误。
+///
+/// 不配语音转写时就是老行为：语音留言回一句「还不会转成字」。
+///
+/// 生产入口走 [`serve_with_stt`]；这个薄壳留给「不需要转写」的调用方与测试。
+#[allow(dead_code)]
 pub async fn serve<F>(
     api: BotApi,
     handler: Arc<dyn ChatHandler>,
     gate: ChatGate,
     options: LoopOptions,
+    shutdown: F,
+) -> Result<()>
+where
+    F: Future<Output = ()>,
+{
+    serve_with_stt(api, handler, gate, options, None, shutdown).await
+}
+
+/// 同上，但带一个可选的语音转写端点（见 [`crate::stt`]）。
+///
+/// 转写是**传输层**的事：它发生在消息进 Agent 之前，跟对话本体无关。
+/// 所以它挂在这里的签名上，而不是塞进 `ChatHandler` 的契约里。
+pub async fn serve_with_stt<F>(
+    api: BotApi,
+    handler: Arc<dyn ChatHandler>,
+    gate: ChatGate,
+    options: LoopOptions,
+    transcriber: Option<Arc<crate::stt::Transcriber>>,
     shutdown: F,
 ) -> Result<()>
 where
@@ -751,7 +849,16 @@ where
                 for update in updates {
                     offset = Some(update.update_id + 1);
                     if let Some(message) = update.message {
-                        handle(&api, handler.as_ref(), &gate, &options, message, &mut told).await;
+                        handle(
+                            &api,
+                            handler.as_ref(),
+                            &gate,
+                            &options,
+                            transcriber.as_deref(),
+                            message,
+                            &mut told,
+                        )
+                        .await;
                     }
                 }
             }
@@ -792,6 +899,7 @@ async fn handle(
     handler: &dyn ChatHandler,
     gate: &ChatGate,
     options: &LoopOptions,
+    transcriber: Option<&crate::stt::Transcriber>,
     message: Incoming,
     told: &mut std::collections::HashSet<i64>,
 ) {
@@ -813,6 +921,29 @@ async fn handle(
     if let Some(photo) = message.photo.clone() {
         told.remove(&message.chat_id);
         handle_photo(api, handler, options, &message, &photo).await;
+        return;
+    }
+    // 语音留言：配了转写端点就真的把它变成字，没配就说一句实话（每对话一次）。
+    if let Some(voice) = message.voice.clone() {
+        match transcriber {
+            Some(transcriber) => {
+                told.remove(&message.chat_id);
+                handle_voice(api, handler, options, transcriber, &message, &voice).await;
+            }
+            None if told.insert(message.chat_id) => {
+                send_chunks(
+                    api,
+                    message.chat_id,
+                    "语音我还不会转成字——这一版只接文字和图片。跟我说说大概内容，或者打字，我照样能帮上忙。",
+                    options,
+                )
+                .await;
+            }
+            None => tracing::info!(
+                "serve-telegram 再次忽略语音（chat {}）—— 已经说过一次",
+                message.chat_id
+            ),
+        }
         return;
     }
 
@@ -889,9 +1020,8 @@ async fn handle_photo(
 ) {
     if photo.file_size > MAX_PHOTO_BYTES {
         let line = format!(
-            "{}，我这边最多接 {:.0} MB——压小一点再发？",
-            too_big(photo.file_size),
-            MAX_PHOTO_BYTES as f64 / (1024.0 * 1024.0)
+            "{}——压小一点再发？",
+            too_big("张图", photo.file_size, MAX_PHOTO_BYTES)
         );
         send_chunks(api, message.chat_id, &line, options).await;
         return;
@@ -952,6 +1082,112 @@ async fn handle_photo(
         return;
     }
     send_chunks(api, message.chat_id, &reply, options).await;
+}
+
+/// 处理一段语音留言：限额 → 取音频 → 转成文字 → 交给模型 → 切好发回。
+///
+/// 转写失败也按「哪一步、为什么」分开说：太大 / 没取下来 / 这一段转不了 /
+/// 接口这会儿不通。对面不该收到一句笼统的「出错了」。
+async fn handle_voice(
+    api: &BotApi,
+    handler: &dyn ChatHandler,
+    options: &LoopOptions,
+    transcriber: &crate::stt::Transcriber,
+    message: &Incoming,
+    voice: &Voice,
+) {
+    if voice.file_size > MAX_VOICE_BYTES {
+        let line = format!(
+            "{}——短一点再发？",
+            too_big("段语音", voice.file_size, MAX_VOICE_BYTES)
+        );
+        send_chunks(api, message.chat_id, &line, options).await;
+        return;
+    }
+
+    // 取音频 + 转写 + 跑一轮模型，屏幕上总得有点动静。
+    api.send_typing(message.chat_id).await;
+
+    let (bytes, path) = match api
+        .download_file(&voice.file_id, MAX_VOICE_BYTES, "语音")
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!("serve-telegram 取语音失败（chat {}）: {e}", message.chat_id);
+            send_chunks(
+                api,
+                message.chat_id,
+                "这段语音没取下来（Telegram 那边给的链接没拿到），可以再发一次。",
+                options,
+            )
+            .await;
+            return;
+        }
+    };
+
+    let filename = voice_filename(&path);
+    let transcript = match transcriber.transcribe(&bytes, &filename, &voice.mime).await {
+        Ok(text) => text,
+        Err(e) => {
+            tracing::warn!("serve-telegram 转写失败（chat {}）: {e}", message.chat_id);
+            let line = match e {
+                crate::stt::SttError::Rejected(_) => {
+                    "这段语音没转成（可能太短、太吵或者格式不认）。打字告诉我，我照样能帮上忙。"
+                }
+                crate::stt::SttError::Transient(_) => {
+                    "语音转写这会儿不通，稍后再发一次也行；急着说的话直接打字也可以。"
+                }
+            };
+            send_chunks(api, message.chat_id, line, options).await;
+            return;
+        }
+    };
+
+    // 标一句「这是语音转写」：模型据此容忍识别误差，也知道刚才是「说」的不是「打」的。
+    let prompt = format!("（语音留言转写）{transcript}");
+    let label = session_label(message.chat_id);
+    let reply = match handler.chat(&label, &prompt).await {
+        Ok(reply) => reply,
+        Err(e) => {
+            tracing::warn!(
+                "serve-telegram 处理语音失败（chat {}）: {e}",
+                message.chat_id
+            );
+            send_chunks(
+                api,
+                message.chat_id,
+                "刚才那段语音没处理成（内部错误），可以再说一次或者打字。",
+                options,
+            )
+            .await;
+            return;
+        }
+    };
+    if reply.trim().is_empty() {
+        send_chunks(
+            api,
+            message.chat_id,
+            "（这段语音我没接出内容，再说一次或者换个说法？）",
+            options,
+        )
+        .await;
+        return;
+    }
+    send_chunks(api, message.chat_id, &reply, options).await;
+}
+
+/// 语音文件名：`getFile` 给的路径里最后一段（`voice/file_1.oga` → `file_1.oga`）。
+///
+/// 有的网关按扩展名判格式，所以宁可带上真实扩展名，也不一律叫 `voice.ogg`；
+/// 路径不像样就退回 `voice.ogg`（转写接口对 `audio/ogg` 认得上）。
+fn voice_filename(path: &str) -> String {
+    let name = path.rsplit('/').next().unwrap_or("").trim();
+    if name.is_empty() || name == "." || name == ".." {
+        "voice.ogg".to_string()
+    } else {
+        name.to_string()
+    }
 }
 
 /// 切片发送；限流与 5xx 退避重试，4xx 只记一次告警。
@@ -1097,6 +1333,8 @@ mod tests {
         reply: String,
         /// 最近一次带图调用收到的图片（`data:` URL 原文）。
         images: Mutex<Vec<String>>,
+        /// 每次交给模型的那句话（按顺序）。
+        prompts: Mutex<Vec<String>>,
     }
 
     impl Recorder {
@@ -1105,11 +1343,16 @@ mod tests {
                 calls: AtomicUsize::new(0),
                 reply: reply.to_string(),
                 images: Mutex::new(Vec::new()),
+                prompts: Mutex::new(Vec::new()),
             })
         }
 
         fn images(&self) -> Vec<String> {
             self.images.lock().unwrap().clone()
+        }
+
+        fn prompts(&self) -> Vec<String> {
+            self.prompts.lock().unwrap().clone()
         }
     }
 
@@ -1117,6 +1360,7 @@ mod tests {
         fn chat<'a>(&'a self, session: &'a str, message: &'a str) -> ChatFuture<'a> {
             Box::pin(async move {
                 self.calls.fetch_add(1, Ordering::SeqCst);
+                self.prompts.lock().unwrap().push(message.to_string());
                 Ok(format!("{}|{session}|{message}", self.reply))
             })
         }
@@ -1338,9 +1582,13 @@ mod tests {
 
     #[test]
     fn non_text_kind_is_named_without_parsing_it() {
-        // 图片不再算「看不了」的那一类：它有自己的取图路径。
+        // 图片与语音都不再算「看不了」的那一类：它们各有自己的取件路径。
         let voice = json!({"voice": {"file_id": "AwAC"}, "chat": {"id": 42}});
-        assert_eq!(unsupported_kind(&voice).as_deref(), Some("语音"));
+        assert_eq!(unsupported_kind(&voice), None, "语音有自己的转写路径");
+        assert_eq!(
+            Voice::parse(&voice).map(|v| v.file_id),
+            Some("AwAC".to_string())
+        );
         // 一条消息带多个字段时按固定顺序取第一个，保证同一张图每次说同一个名字。
         let both = json!({"sticker": {"file_id": "x"}, "document": {"file_id": "y"}});
         assert_eq!(unsupported_kind(&both).as_deref(), Some("贴纸"));
@@ -1459,6 +1707,260 @@ mod tests {
         assert!(
             mock.bodies_ending_with("getFile").len() == 1,
             "只取最大那一档，一次 getFile"
+        );
+    }
+
+    #[test]
+    fn voice_carries_duration_and_defaults_to_ogg() {
+        let update = json!({"update_id": 1, "message": {
+            "message_id": 1,
+            "voice": {"file_id": "AwAC", "duration": 7, "file_size": 2048},
+            "chat": {"id": 42, "type": "private"},
+            "from": {"id": 42, "is_bot": false}
+        }});
+        let incoming = Update::parse(&update).unwrap().message.unwrap();
+        let voice = incoming.voice.expect("语音留言要认出来");
+        assert_eq!(voice.file_id, "AwAC");
+        assert_eq!(voice.duration_secs, 7);
+        assert_eq!(voice.mime, "audio/ogg", "Telegram 不给 mime_type 时按 ogg");
+        assert_eq!(incoming.unsupported, None, "语音不该被说成看不了");
+        assert!(incoming.text.is_none());
+    }
+
+    #[test]
+    fn voice_without_file_id_is_not_a_voice() {
+        let update = json!({"update_id": 1, "message": {
+            "message_id": 1,
+            "voice": {"duration": 3},
+            "chat": {"id": 42, "type": "private"},
+            "from": {"id": 42, "is_bot": false}
+        }});
+        let incoming = Update::parse(&update).unwrap().message.unwrap();
+        assert!(incoming.voice.is_none(), "空 file_id 不该拿去问 Telegram");
+    }
+
+    #[test]
+    fn voice_filename_keeps_the_real_extension() {
+        assert_eq!(voice_filename("voice/file_7.oga"), "file_7.oga");
+        assert_eq!(voice_filename("voice/file_7"), "file_7");
+        assert_eq!(voice_filename(""), "voice.ogg");
+        assert_eq!(voice_filename("voice/.."), "voice.ogg");
+    }
+
+    /// 起一台只回一次的假转写接口，返回它的地址。
+    async fn spawn_stt(status: u16, reply: &'static str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            loop {
+                let read = socket.read(&mut tmp).await.unwrap_or(0);
+                if read == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..read]);
+                let Some(end) = find(&buf, b"\r\n\r\n") else {
+                    continue;
+                };
+                let head = String::from_utf8_lossy(&buf[..end]).to_string();
+                let length = head
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().ok())?
+                    })
+                    .unwrap_or(0);
+                while buf.len() < end + 4 + length {
+                    let read = socket.read(&mut tmp).await.unwrap_or(0);
+                    if read == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..read]);
+                }
+                break;
+            }
+            let response = format!(
+                "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+                reply.len()
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.flush().await;
+        });
+        format!("http://{addr}/v1/audio/transcriptions")
+    }
+
+    fn transcribing(url: &str) -> std::sync::Arc<crate::stt::Transcriber> {
+        let cfg = crate::stt::SttConfig::resolve(|key| match key {
+            "YQ_STT_URL" => Some(url.to_string()),
+            "YQ_STT_MODEL" => Some("whisper-1".to_string()),
+            _ => None,
+        })
+        .expect("给了地址就该有配置");
+        std::sync::Arc::new(crate::stt::Transcriber::new(cfg).unwrap())
+    }
+
+    #[tokio::test]
+    async fn voice_is_transcribed_then_reaches_the_model() {
+        let stt_url = spawn_stt(200, r#"{"text":"明天九点提醒我交报告"}"#).await;
+        let update = r#"{"ok":true,"result":[{"update_id":1,"message":{"message_id":1,"voice":{"file_id":"AwAC","duration":4,"mime_type":"audio/ogg","file_size":2048},"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false}}}]}"#;
+        // 排空 → 轮询 → sendChatAction → getFile → 文件本体 → sendMessage
+        let mock = spawn_mock(vec![
+            (200, r#"{"ok":true,"result":[]}"#.to_string()),
+            (200, update.to_string()),
+            (200, r#"{"ok":true,"result":true}"#.to_string()),
+            (
+                200,
+                r#"{"ok":true,"result":{"file_id":"AwAC","file_path":"voice/file_7.oga"}}"#
+                    .to_string(),
+            ),
+            (200, "OggSdata".to_string()),
+        ])
+        .await;
+        let api = BotApi::with_base(&mock.base, "123:abc").unwrap();
+        let handler = Recorder::new("好，记下了");
+        let shutdown = shutdown_when_seen(mock.seen.clone(), "sendMessage");
+        serve_with_stt(
+            api,
+            handler.clone(),
+            ChatGate::new([42]),
+            fast_options(),
+            Some(transcribing(&stt_url)),
+            shutdown,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            handler.calls.load(Ordering::SeqCst),
+            1,
+            "转写结果要真的进模型"
+        );
+        let prompts = handler.prompts();
+        assert_eq!(prompts.len(), 1, "{prompts:?}");
+        assert!(
+            prompts[0].contains("语音留言转写") && prompts[0].contains("明天九点提醒我交报告"),
+            "交给模型的应是转写出来的字: {}",
+            prompts[0]
+        );
+        let sent = mock.bodies_ending_with("sendMessage");
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(sent[0].contains("好，记下了"), "{}", sent[0]);
+        assert_eq!(
+            mock.bodies_ending_with("getFile").len(),
+            1,
+            "一段语音只取一次文件"
+        );
+    }
+
+    #[tokio::test]
+    async fn voice_without_a_transcriber_says_so_once() {
+        // 两段语音：只回一句实话，第二次保持安静（别把机器人变成复读机）。
+        let update = r#"{"ok":true,"result":[{"update_id":1,"message":{"message_id":1,"voice":{"file_id":"AwAC","duration":4},"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false}}},{"update_id":2,"message":{"message_id":2,"voice":{"file_id":"AwAD","duration":5},"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false}}}]}"#;
+        let mock = spawn_mock(vec![
+            (200, r#"{"ok":true,"result":[]}"#.to_string()),
+            (200, update.to_string()),
+            (200, r#"{"ok":true,"result":true}"#.to_string()),
+        ])
+        .await;
+        let api = BotApi::with_base(&mock.base, "123:abc").unwrap();
+        let handler = Recorder::new("收到");
+        let shutdown = shutdown_when_seen(mock.seen.clone(), "sendMessage");
+        serve(
+            api,
+            handler.clone(),
+            ChatGate::new([42]),
+            fast_options(),
+            shutdown,
+        )
+        .await
+        .unwrap();
+        let sent = mock.bodies_ending_with("sendMessage");
+        assert_eq!(sent.len(), 1, "两段语音只说一次: {sent:?}");
+        assert!(sent[0].contains("还不会转成字"), "{}", sent[0]);
+        assert_eq!(handler.calls.load(Ordering::SeqCst), 0, "没转写就不进模型");
+        assert!(
+            mock.bodies_ending_with("getFile").is_empty(),
+            "没配转写就不必下载音频"
+        );
+    }
+
+    #[tokio::test]
+    async fn voice_over_the_limit_is_refused_before_downloading() {
+        let update = r#"{"ok":true,"result":[{"update_id":1,"message":{"message_id":1,"voice":{"file_id":"AwAC","duration":600,"file_size":99999999},"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false}}}]}"#;
+        let mock = spawn_mock(vec![
+            (200, r#"{"ok":true,"result":[]}"#.to_string()),
+            (200, update.to_string()),
+        ])
+        .await;
+        let api = BotApi::with_base(&mock.base, "123:abc").unwrap();
+        let handler = Recorder::new("收到");
+        let shutdown = shutdown_when_seen(mock.seen.clone(), "sendMessage");
+        serve_with_stt(
+            api,
+            handler.clone(),
+            ChatGate::new([42]),
+            fast_options(),
+            Some(transcribing("http://127.0.0.1:9/v1/audio/transcriptions")),
+            shutdown,
+        )
+        .await
+        .unwrap();
+        let sent = mock.bodies_ending_with("sendMessage");
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(sent[0].contains("语音"), "要说清是语音太大: {}", sent[0]);
+        assert!(sent[0].contains("MB"), "{}", sent[0]);
+        assert_eq!(handler.calls.load(Ordering::SeqCst), 0);
+        assert!(
+            mock.bodies_ending_with("getFile").is_empty(),
+            "先按上报大小挡掉，不做无用的下载"
+        );
+    }
+
+    #[tokio::test]
+    async fn voice_transcription_failure_says_so_and_stays_out_of_the_model() {
+        // 转写接口回 400：不能拿一句空话去问模型，也不能假装听懂了。
+        let stt_url = spawn_stt(400, r#"{"error":"unsupported audio"}"#).await;
+        let update = r#"{"ok":true,"result":[{"update_id":1,"message":{"message_id":1,"voice":{"file_id":"AwAC","duration":4,"file_size":2048},"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false}}}]}"#;
+        let mock = spawn_mock(vec![
+            (200, r#"{"ok":true,"result":[]}"#.to_string()),
+            (200, update.to_string()),
+            (200, r#"{"ok":true,"result":true}"#.to_string()),
+            (
+                200,
+                r#"{"ok":true,"result":{"file_id":"AwAC","file_path":"voice/file_7.oga"}}"#
+                    .to_string(),
+            ),
+            (200, "OggSdata".to_string()),
+        ])
+        .await;
+        let api = BotApi::with_base(&mock.base, "123:abc").unwrap();
+        let handler = Recorder::new("收到");
+        let shutdown = shutdown_when_seen(mock.seen.clone(), "sendMessage");
+        serve_with_stt(
+            api,
+            handler.clone(),
+            ChatGate::new([42]),
+            fast_options(),
+            Some(transcribing(&stt_url)),
+            shutdown,
+        )
+        .await
+        .unwrap();
+        let sent = mock.bodies_ending_with("sendMessage");
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(
+            sent[0].contains("没转成"),
+            "要说清是转写没成（而不是含糊一句出错了）: {}",
+            sent[0]
+        );
+        assert_eq!(
+            handler.calls.load(Ordering::SeqCst),
+            0,
+            "没转出来就不进模型"
         );
     }
 
