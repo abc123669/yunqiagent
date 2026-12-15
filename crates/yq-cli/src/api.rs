@@ -737,7 +737,7 @@ fn authorized(head: &Head, token: &str) -> bool {
 /// 长度差必须用 `usize` 累加。以前写成 `(a.len() ^ b.len()) as u8`，长度差
 /// 是 256 的整数倍时会被截成 0 —— 带真实令牌做前缀、长度多 256 字符的值
 /// 就能通过校验。
-fn token_matches(expected: &str, got: &str) -> bool {
+pub(crate) fn token_matches(expected: &str, got: &str) -> bool {
     let a = expected.as_bytes();
     let b = got.as_bytes();
     let mut diff = (a.len() ^ b.len()) as u64;
@@ -748,7 +748,7 @@ fn token_matches(expected: &str, got: &str) -> bool {
     diff == 0
 }
 
-fn error_body(status: u16) -> Vec<u8> {
+pub(crate) fn error_body(status: u16) -> Vec<u8> {
     let text = match status {
         400 => "bad request",
         401 => "unauthorized",
@@ -764,7 +764,7 @@ fn error_body(status: u16) -> Vec<u8> {
 }
 
 /// 读请求头：读到空行为止，多读进来的字节算正文开头，原样交回。
-async fn read_head<S>(stream: &mut S) -> Result<(String, Vec<u8>), u16>
+pub(crate) async fn read_head<S>(stream: &mut S) -> Result<(String, Vec<u8>), u16>
 where
     S: AsyncRead + Unpin,
 {
@@ -792,7 +792,7 @@ fn find_head_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4)
 }
 
-async fn read_body<S>(
+pub(crate) async fn read_body<S>(
     stream: &mut S,
     content_length: usize,
     mut leftover: Vec<u8>,
@@ -896,7 +896,7 @@ pub fn parse_chat_body(body: &[u8]) -> Result<ChatPayload, u16> {
     Ok(ChatPayload { session, message })
 }
 
-async fn write_response<S>(
+pub(crate) async fn write_response<S>(
     stream: &mut S,
     status: u16,
     extra: Vec<(&'static str, String)>,

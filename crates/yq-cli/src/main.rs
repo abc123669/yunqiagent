@@ -31,6 +31,7 @@ mod desktop;
 mod desktop_notify;
 mod digest;
 mod doctor;
+mod feishu;
 mod gate;
 mod life_cli;
 mod notices;
@@ -263,6 +264,37 @@ enum Command {
         /// 再用 `getUpdates` 或日志里的「拒绝未授权对话 <id>」拿到这个数字。
         #[arg(long = "allow-chat", value_name = "ID")]
         allow_chat: Vec<i64>,
+    },
+
+    /// 启动 **飞书 / Lark** 机器人入口（事件订阅回调 + 应用机器人）
+    ///
+    /// 应用凭据从 `YQ_FEISHU_APP_ID` / `YQ_FEISHU_APP_SECRET`（或 `--secret-file`）读，
+    /// 回调校验令牌从 `YQ_FEISHU_VERIFICATION_TOKEN`（或 `--verification-token`）读；
+    /// `--allow-chat` 至少给一个，否则拒绝启动 —— 机器人背后挂着 `bash` 与文件工具，
+    /// 白名单与校验令牌是这里的两道边界。
+    ServeFeishu {
+        /// 应用 App ID（cli_…）。不给则读 YQ_FEISHU_APP_ID
+        #[arg(long, value_name = "APP_ID")]
+        app_id: Option<String>,
+        /// 放应用 App Secret 的文件（取第一条非空、非 `#` 开头的行）；
+        /// 不给则读 YQ_FEISHU_APP_SECRET
+        #[arg(long, value_name = "FILE")]
+        secret_file: Option<PathBuf>,
+        /// 飞书后台「事件订阅」里的 Verification Token。不给则读
+        /// YQ_FEISHU_VERIFICATION_TOKEN；两者都没有直接拒绝启动
+        #[arg(long = "verification-token", value_name = "TOKEN")]
+        verification_token: Option<String>,
+        /// 允许对话的 chat_id（`oc_…`），可重复给。先发一句话，日志里会打出
+        /// 「拒绝未授权对话 <chat_id>」或直接用飞书的会话 ID
+        #[arg(long = "allow-chat", value_name = "CHAT_ID")]
+        allow_chat: Vec<String>,
+        /// 监听地址，默认 127.0.0.1:8790。飞书要求回调是 HTTPS，对外请在前面套
+        /// 一层反向代理
+        #[arg(long, value_name = "ADDR", default_value = "127.0.0.1:8790")]
+        bind: String,
+        /// 允许监听非回环地址（默认只接本机反向代理，不直接暴露明文端口）
+        #[arg(long)]
+        allow_public_bind: bool,
     },
 
     /// Manage persisted world facts and operator goals.
@@ -630,6 +662,25 @@ async fn main() -> Result<()> {
             token_file,
             allow_chat,
         } => cmd_serve_telegram(token_file, allow_chat, cli.debug_cache_prefix).await,
+        Command::ServeFeishu {
+            app_id,
+            secret_file,
+            verification_token,
+            allow_chat,
+            bind,
+            allow_public_bind,
+        } => {
+            cmd_serve_feishu(
+                app_id,
+                secret_file,
+                verification_token,
+                allow_chat,
+                bind,
+                allow_public_bind,
+                cli.debug_cache_prefix,
+            )
+            .await
+        }
         Command::Checkpoint {
             dir,
             task_id,
@@ -3857,6 +3908,139 @@ async fn cmd_serve_telegram(
     // `serve-telegram` 一一对应，`repl --continue` 与「上次会话」都读得到。
     for (id, history, unfinished, total) in handler.archives().await {
         archive_session_summary(&memories, "tg", id, &history, &unfinished, total).await;
+    }
+    outcome
+}
+
+/// `serve-feishu`：把飞书接成一条真正的日常对话入口。
+///
+/// 与 `serve-api` / `serve-telegram` 共用同一个 [`HttpChat`]：同一张 `sessions`
+/// 表、同一套 todo 清单与记忆检索，差异只在传输层——飞书把事件 POST 到
+/// `/feishu/event`，我们回 200 再异步处理（见 `feishu.rs`）。
+///
+/// 三条硬约束：
+/// · 白名单必填。机器人背后挂着 `bash`、文件读写与委派，飞书里任何人被拉进同一个
+///   会话就能说话，所以没有 `--allow-chat` 就拒绝启动。
+/// · 校验令牌必填。飞书回调不带签名，缺了它谁都能伪造一条消息叫模型跑 bash。
+/// · 默认只听回环。明文 HTTP 不该直接暴露在公网：对外请套一层 HTTPS 反向代理，
+///   确实要直接监听非回环地址时显式加 `--allow-public-bind`。
+async fn cmd_serve_feishu(
+    app_id: Option<String>,
+    secret_file: Option<PathBuf>,
+    verification_token: Option<String>,
+    allow_chat: Vec<String>,
+    bind: String,
+    allow_public_bind: bool,
+    debug_cache_prefix: bool,
+) -> Result<()> {
+    let prefix = build_static_prefix();
+    if debug_cache_prefix {
+        print_cache_prefix(&prefix);
+    }
+
+    let app_id = app_id
+        .or_else(|| std::env::var("YQ_FEISHU_APP_ID").ok())
+        .unwrap_or_default();
+    let raw_secret = match &secret_file {
+        Some(path) => std::fs::read_to_string(path)
+            .with_context(|| format!("读不到密钥文件 {}", path.display()))?,
+        None => std::env::var("YQ_FEISHU_APP_SECRET").unwrap_or_default(),
+    };
+    // 密钥文件允许注释与空行：取第一条真正的内容，和 `--token-file` 一个规矩。
+    let app_secret = raw_secret
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with('#'))
+        .unwrap_or("")
+        .to_string();
+    let verification_token = verification_token
+        .or_else(|| std::env::var("YQ_FEISHU_VERIFICATION_TOKEN").ok())
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if verification_token.is_empty() {
+        anyhow::bail!(
+            "serve-feishu 需要 --verification-token 或 YQ_FEISHU_VERIFICATION_TOKEN：\
+             飞书回调不带签名，缺了这个谁都能伪造一条消息叫模型跑 bash"
+        );
+    }
+
+    let gate = feishu::ChatGate::new(allow_chat);
+    if gate.is_empty() {
+        anyhow::bail!(
+            "serve-feishu 需要至少一个 --allow-chat <chat_id>（形如 oc_…）：机器人背后挂着 \
+             bash 与文件工具，不给白名单就等于开放给所有能把它拉进会话的人"
+        );
+    }
+
+    let addr: std::net::SocketAddr = bind
+        .parse()
+        .with_context(|| format!("--bind {bind} 不是合法的监听地址（形如 127.0.0.1:8790）"))?;
+    if !addr.ip().is_loopback() && !allow_public_bind {
+        anyhow::bail!(
+            "serve-feishu 默认只监听回环地址：飞书要求回调是 HTTPS，明文 HTTP 不该直接 \
+             暴露在公网。请让反向代理（Caddy / nginx）转发到 {addr}，确实要直接监听 \
+             非回环地址时加 --allow-public-bind"
+        );
+    }
+    if !addr.ip().is_loopback() {
+        println!(
+            "  ⚠ 正在监听非回环地址 {addr}：明文 HTTP 只靠校验令牌把关，\
+             请确认前面有 HTTPS 反向代理"
+        );
+    }
+
+    let api = feishu::FeishuApi::new(&app_id, &app_secret)?;
+    // 先换一次 token：凭据错了就在这里失败，而不是等飞书投回调过来才发现。
+    api.check_credentials()
+        .await
+        .map_err(|e| anyhow::anyhow!("飞书握手失败：{e}"))?;
+
+    let pool = pool().await?;
+    let memories = Memories::new(pool.clone());
+    let agent = build_agent(prefix, memories.clone(), Some(pool.clone()))?;
+    announce_workspace_boundary(&agent);
+    // 工具面不动 —— 白名单内的会话就是操作员本人，`bash` 与文件工具要留着。
+    // 到点提醒这一版还回不到飞书（`LifeNotifier` 还没有飞书出口），落本机收件箱。
+
+    let handler = Arc::new(HttpChat {
+        agent,
+        memories: memories.clone(),
+        pool: pool.clone(),
+        sessions: tokio::sync::Mutex::new(ApiSessions::new(API_SESSION_CAP)),
+    });
+
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .with_context(|| format!("监听 {addr} 失败（端口被占用？）"))?;
+    let local = listener.local_addr().unwrap_or(addr);
+
+    println!("═══════════════════════════════════════════");
+    println!("  yunqiagent 飞书入口");
+    println!("  应用: {app_id}");
+    println!("  回调地址: http://{local}/feishu/event（飞书要求 HTTPS，对外请套反向代理）");
+    println!("  允许的会话: {} 个 chat_id，其余一律不回应", gate.len());
+    println!("  只接文字；图片 / 文件 / 语音回一句「看不了」");
+    println!("  到点提醒这一版还回不到飞书（落本机收件箱 yq notices）");
+    println!("  Ctrl-C 退出并写会话归档");
+    println!("═══════════════════════════════════════════");
+
+    let outcome = feishu::serve(
+        listener,
+        api,
+        handler.clone(),
+        gate,
+        feishu::ServerOptions::new(verification_token),
+        async {
+            let _ = tokio::signal::ctrl_c().await;
+        },
+    )
+    .await;
+
+    // 无论正常退出还是异常退出，聊过的内容都要归档：`feishu:` 前缀与这次
+    // `serve-feishu` 一一对应，`repl --continue` 与「上次会话」都读得到。
+    for (id, history, unfinished, total) in handler.archives().await {
+        archive_session_summary(&memories, "feishu", id, &history, &unfinished, total).await;
     }
     outcome
 }
