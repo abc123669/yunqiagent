@@ -7,12 +7,15 @@ the upstream DDL byte for byte, applies it, and restores both databases.
 """
 import argparse
 import hashlib
+from http.server import ThreadingHTTPServer
 import json
 from pathlib import Path
 import secrets
 import subprocess
+import threading
+import uuid
 
-from continuity_replay import Run, invoke
+from continuity_replay import Capture, Run, invoke
 from isolated_pg import dsn, fingerprint as contents, isolated_pg
 
 
@@ -93,6 +96,78 @@ def pending(r, next_version):
         assert all(x not in p.stdout + p.stderr for x in
                    (r.env["PGPASSWORD"], "postgresql://", "试用手记", "合成提醒正文"))
     assert contents(r) == before, r.db
+
+
+def reject_startup(r, pending_version, prompt):
+    before = contents(r)
+    reason = (f"pending_migration：尚待迁移 {pending_version:03}"
+              if pending_version else "main_repeat_029")
+    private = (r.env["PGPASSWORD"], "postgresql://", prompt, "合成提醒正文")
+    for args in (("repl",), ("repl", "--continue"), ("tui",), ("continuity", "open"),
+                 ("life", "remind", "list"), ("life", "remind", "flush"), ("hub", "tasks"),
+                 ("mem", "list"), ("state", "goals"), ("usage", "today")):
+        data = prompt + "\n\nquit\n" if "--continue" in args else "quit\n"
+        p = subprocess.run([r.binary, *args], input=data, capture_output=True,
+                           text=True, env=r.env, cwd=r.tmp, timeout=8)
+        assert p.returncode == 1 and reason in p.stderr, (r.db, args)
+        assert not p.stdout and not any(x in p.stderr for x in private), (r.db, args)
+    for kind in ("info", "today", "home", "memories", "inbox", "pickup", "local", "chat"):
+        req = dict(kind="chat" if kind == "local" else kind,
+                   input="/我们" if kind == "local" else prompt, session=str(uuid.uuid4()))
+        # A successful SSH exec is not a successful chat: exactly one error
+        # frame and no earlier deltas or capability claims.
+        text = r.command("desktop-stdio", data=json.dumps(req) + "\n")
+        frame = json.loads(text)
+        assert frame["type"] == "error" and reason in frame["message"], (r.db, kind)
+        assert not any(x in text for x in private), (r.db, kind)
+    # The offline inbox remains available but must not claim pending deliveries.
+    assert "没有未读通知" in r.command("notices")
+    assert not list((Path(r.tmp) / ".yunqiagent/notices").glob("reminders-*.md"))
+    assert contents(r) == before and not r.server.captured, r.db
+
+
+def application_startup(cluster, shared, previous, other):
+    """A writable login and a working model recorder catch silent fallbacks."""
+    prompt = "关于试用画册，我决定用天蓝色。"
+    with ThreadingHTTPServer(("127.0.0.1", 0), Capture) as recorder:
+        recorder.captured = []
+        threading.Thread(target=recorder.serve_forever, daemon=True).start()
+        try:
+            upgrade = database(cluster, "startup_previous", previous.db)
+            for r, pending_version in (
+                (database(cluster, "startup_empty"), 1),
+                (database(cluster, "startup_old", shared.db), 29),
+                (database(cluster, "startup_main", other.db), None),
+                (upgrade, 44),
+            ):
+                r.server = recorder
+                r.env.update(YQ_LLM_API_KEY="synthetic-fixture", YQ_LLM_TIMEOUT_SECS="2",
+                             YQ_LLM_BASE_URL=f"http://127.0.0.1:{recorder.server_port}/v1",
+                             YQ_LLM_MODEL="recorder")
+                if pending_version != 1:
+                    r.sql("UPDATE life_reminders SET due_at=now()-interval '1 minute'")
+                reject_startup(r, pending_version, prompt)
+            print("PASS 18 startup refusals + offline notices per empty/028/main-029/043: "
+                  "no requests, delivery, desktop deltas or public data/sequence changes")
+
+            # Upgrade the 043 clone explicitly. A broken HTTP recorder or
+            # disabled reminder dispatch must not count as safe rejection.
+            upgrade.command("migrate")
+            assert check(upgrade, "companion_3")["next"] is None
+            assert json.loads(upgrade.command("desktop-stdio", data='{"kind":"info"}\n'))["type"] == "info"
+            assert upgrade.command("repl", data="quit\n").count("合成提醒正文") == 1
+            assert "合成提醒正文" not in upgrade.command("repl", data="quit\n")
+            assert upgrade.sql("SELECT status,local_state FROM life_reminders") == "delivered|delivered"
+            upgrade.chat(prompt)
+            upgrade.chat("试用画册用什么颜色？", "repl")
+            assert len(recorder.captured) == 2
+            assert upgrade.sql("""SELECT companion_origin,count(*) FROM sessions WHERE role='user'
+                                  GROUP BY 1 ORDER BY 1""") == "desktop|1\nrepl|1"
+            assert upgrade.sql("SELECT count(*) FROM sessions") == "4"
+            print("PASS explicit 043 upgrade: info works, one local delivery, "
+                  "two loopback requests and two attributable chat turns")
+        finally:
+            recorder.shutdown()
 
 
 def restore_copy(cluster, original):
@@ -192,6 +267,9 @@ def exercise(cluster, main_sql):
     readonly.sql("ALTER DATABASE readonly_db SET default_transaction_read_only=on")
     assert readonly.sql("SHOW transaction_read_only") == "on"
     assert json.loads(readonly.command("companion", "--json", "home"))
+    assert json.loads(readonly.command("continuity", "open")) == []
+    assert json.loads(readonly.command("life", "remind", "list")) == []
+    assert json.loads(readonly.command("hub", "tasks", "--json")) == []
     assert history(readonly) == before and contents(readonly) == contents(new)
     # The audit role cannot read application rows or create a ledger.
     token = secrets.token_hex(32)
@@ -231,12 +309,13 @@ def exercise(cluster, main_sql):
     fingerprint = history(other)
     check_main(other)
     check_false_matches(cluster, other)
+    application_startup(cluster, shared, previous, other)
     shared.command("migrate")
     shared.command("migrate")
     assert check(shared, "companion_3") == current
     assert shared.sql("SELECT count(*) FROM life_reminders WHERE content='合成提醒正文'") == "1"
     assert history(other) == fingerprint
-    print("PASS real 001–028 prefix upgrades separately; #158 ledger blocked on explicit and implicit migration; original rows unchanged")
+    print("PASS real 001–028 prefix upgrades separately; #158 ledger blocked on explicit migration and normal startup; original rows unchanged")
     if main_sql:
         restore_both(cluster, other, shared)
 
