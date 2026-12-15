@@ -285,7 +285,9 @@ enum Command {
         #[arg(long = "verification-token", value_name = "TOKEN")]
         verification_token: Option<String>,
         /// 允许对话的 chat_id（`oc_…`），可重复给。先发一句话，日志里会打出
-        /// 「拒绝未授权对话 <chat_id>」或直接用飞书的会话 ID
+        /// 「拒绝未授权对话 <chat_id>」或直接用飞书的会话 ID。
+        /// 群聊里还要求发信人的 open_id（`ou_…`）也在这里：在群里使用时，
+        /// 把操作员自己的 open_id 一并加上（日志会打出被拒发信人的 open_id）
         #[arg(long = "allow-chat", value_name = "CHAT_ID")]
         allow_chat: Vec<String>,
         /// 监听地址，默认 127.0.0.1:8790。飞书要求回调是 HTTPS，对外请在前面套
@@ -4002,6 +4004,14 @@ async fn cmd_serve_feishu(
     announce_workspace_boundary(&agent);
     // 工具面不动 —— 白名单内的会话就是操作员本人，`bash` 与文件工具要留着。
     // 到点提醒这一版还回不到飞书（`LifeNotifier` 还没有飞书出口），落本机收件箱。
+    // 但和 serve-api 一样是长进程：只跑 serve-feishu 时，到点的提醒也要按时落进
+    // 本机收件箱，而不是等别的命令（`yq notices`）碰巧来冲刷。
+    let _reminder_loop = reminder_tick::spawn_resident_loop(
+        pool.clone(),
+        life_cli::LifeNotifier::Local {
+            dir: yq_life::reminders::default_notices_dir(),
+        },
+    );
 
     let handler = Arc::new(HttpChat {
         agent,
