@@ -571,7 +571,12 @@ async fn main() -> Result<()> {
         Command::Repl {
             session,
             continue_last,
-        } => cmd_repl(session, continue_last, cli.debug_cache_prefix).await,
+        } => {
+            run_pinned(pool_for_schema_check().await?, |pool| {
+                cmd_repl(pool, session, continue_last, cli.debug_cache_prefix)
+            })
+            .await
+        }
         Command::Tui => cmd_tui(cli.debug_cache_prefix).await,
         Command::Serve {
             mode,
@@ -929,14 +934,20 @@ async fn run_pinned<F>(bootstrap: sqlx::PgPool, run: impl FnOnce(sqlx::PgPool) -
 where
     F: Future<Output = Result<()>>,
 {
-    let (pool, mut rejected) = yq_db::runtime::pinned_pool(bootstrap).await?;
+    let (pool, rejected) = yq_db::runtime::pinned_pool(bootstrap).await?;
     tokio::select! {
         biased;
-        reason = rejected.recv() => {
-            let reason = reason.context("数据库连接检查中断")?;
-            anyhow::bail!("数据库预检未通过，已停止本次操作。请核对数据库后重新启动。{reason}");
-        }
+        error = database_rejection(rejected) => Err(error),
         result = run(pool) => result,
+    }
+}
+
+async fn database_rejection(mut rejected: tokio::sync::mpsc::Receiver<String>) -> anyhow::Error {
+    match rejected.recv().await {
+        Some(reason) => {
+            anyhow::anyhow!("数据库预检未通过，已停止本次操作。请核对数据库后重新启动。{reason}")
+        }
+        None => anyhow::anyhow!("数据库连接检查中断"),
     }
 }
 
@@ -3007,7 +3018,7 @@ async fn cmd_tui(debug_cache_prefix: bool) -> Result<()> {
     let usage_on = cfg.usage_enabled();
     // `[hub].interactive_workspace` 非空时，TUI 与 REPL 一样收进该目录。
     let boundary = interactive_boundary(&cfg)?;
-    let pool = pool().await?;
+    let (pool, rejected) = yq_db::runtime::pinned_pool(pool_for_schema_check().await?).await?;
     let memories = Memories::new(pool.clone());
     // 抓取回调要在 `cfg.llm` 被部分移动之前构造。
     let fetcher = fetcher_for(&cfg);
@@ -3152,7 +3163,13 @@ async fn cmd_tui(debug_cache_prefix: bool) -> Result<()> {
             tokio::time::sleep(std::time::Duration::from_secs(30)).await;
         }
     });
-    let ui_result = yq_tui::run_tui(prefix.sha256().to_string(), command_tx, event_rx).await;
+    let ui_result = yq_tui::run_tui_until(
+        prefix.sha256().to_string(),
+        command_tx,
+        event_rx,
+        database_rejection(rejected),
+    )
+    .await;
     worker.abort();
     notice_poller.abort();
     dashboard.abort();
@@ -3445,6 +3462,7 @@ async fn latest_session_id(pool: &sqlx::PgPool) -> Option<Uuid> {
 
 /// `repl`：交互循环（接入真实 LLM + 记忆注入闭环）。
 async fn cmd_repl(
+    pool: sqlx::PgPool,
     session: Option<String>,
     continue_last: bool,
     debug_cache_prefix: bool,
@@ -3457,7 +3475,6 @@ async fn cmd_repl(
     let app_cfg = AppConfig::load();
     let llm_cfg = app_cfg.llm.clone();
 
-    let pool = pool().await?;
     let memories = Memories::new(pool.clone());
 
     // 记忆仓储先建好再构造 Agent —— memory 工具需要它

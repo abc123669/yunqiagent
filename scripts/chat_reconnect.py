@@ -6,13 +6,22 @@ No externally supplied DSN, credentials, server paths or model endpoint.
 """
 import argparse
 import contextlib
+import fcntl
 import json
-from pathlib import Path
+import os
+import pty
+import re
+import select
+import struct
 import subprocess
+import termios
+import time
 import uuid
+from pathlib import Path
 
 from companion_studio_reconnect import recorder
 from companion_watch_smoke import event, fingerprint, recovered_target, restart, until
+from continuity_resume import context
 from isolated_pg import isolated_pg
 from migration_lineage_smoke import database
 
@@ -88,6 +97,83 @@ def desktop_in_flight(cluster, seed):
                   "one error instead of done, no second model request")
 
 
+@contextlib.contextmanager
+def console(r, client, server):
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 36, 132, 0, 0))
+    saved = termios.tcgetattr(slave)
+    env = dict(chat_env(r, server), TERM="xterm-256color", LANG="C.UTF-8")
+    p = subprocess.Popen([r.binary, client], stdin=slave, stdout=slave, stderr=slave,
+                         cwd=r.tmp, env=env)
+
+    def read_until(*targets):
+        data = b""
+        deadline = time.monotonic() + 6
+        while time.monotonic() < deadline:
+            if select.select([master], [], [], .1)[0]:
+                data += os.read(master, 131072)
+                clean = re.sub(rb"\x1b\[[0-9;?]*[a-zA-Z~]", b"", data)
+                assert r.env["PGPASSWORD"].encode() not in clean
+                if any(t.encode() in clean for t in targets):
+                    return clean.decode(errors="replace")
+            elif p.poll() is not None:
+                break
+        raise AssertionError((client, "terminal did not report", targets, p.poll()))
+
+    def send(text):
+        payload = text.encode()
+        if client == "tui":
+            payload = b"\x1b[200~" + payload + b"\x1b[201~"
+        os.write(master, payload + b"\r")
+
+    try:
+        read_until("输入" if client == "tui" else "> ")
+        yield p, send, read_until
+        assert p.wait(timeout=3) == 1
+        assert termios.tcgetattr(slave) == saved, "terminal was left in raw mode"
+    finally:
+        if p.poll() is None:
+            p.kill()
+            p.wait(timeout=3)
+        os.close(master)
+        os.close(slave)
+
+
+def between_turns(cluster, seed, client):
+    # The old session and new database describe different projects. A mixed
+    # prompt would expose one owner's conversation to the other's context.
+    original = database(cluster, client + "_active", seed.db)
+    replacement = database(cluster, client + "_other", seed.db)
+    with recorder() as (server, _, release):
+        release.set()
+        replacement.command("mem", "add", "user", "日出画集还有一项：核对云杉灰。")
+        with console(original, client, server) as (p, send, read):
+            server.reply = "首轮聊天完成。"
+            send("请把雨林红写进今晚的短诗。")
+            read(server.reply)
+            until(p, lambda: original.sql("SELECT count(*) FROM sessions") == "2", seconds=4)
+            restart(cluster)
+            server.reply = "原会话已续上。"
+            send("接着上句，再来一句。")
+            read(server.reply)
+            until(p, lambda: original.sql("SELECT count(*) FROM sessions") == "4", seconds=4)
+            assert len(server.captured) == 2 and "雨林红" in context(server.captured[-1])
+            assert original.sql("SELECT count(DISTINCT session_id) FROM sessions") == "1"
+            before = swap(cluster, original, replacement)
+            server.reply = "意外发送了第三轮。"
+            send("日出画集还有什么没做？")
+            output = read("target_changed", server.reply)
+            if len(server.captured) != 2:
+                mixed = context(server.captured[-1])
+                raise AssertionError((client, "requests", len(server.captured), "both contexts",
+                                      "云杉灰" in mixed and "雨林红" in mixed,
+                                      "replacement session rows", original.sql("SELECT count(*) FROM sessions")))
+            assert "target_changed" in output and "云杉灰" not in output
+        assert len(server.captured) == 2 and fingerprint(original) == before
+        event(f"PASS {client} PTY: same target resumed with history; replacement unchanged, "
+              "no third request, exit 1 with terminal settings restored")
+
+
 def main():
     if not __debug__:
         raise RuntimeError("Run with assertions enabled.")
@@ -98,6 +184,8 @@ def main():
         seed = database(cluster, "seed")
         seed.command("migrate")
         desktop_in_flight(cluster, seed)
+        for client in ("repl", "tui"):
+            between_turns(cluster, seed, client)
     event("PASS chat loopback cluster stopped and removed")
 
 

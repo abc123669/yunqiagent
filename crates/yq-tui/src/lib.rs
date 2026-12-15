@@ -56,7 +56,24 @@ pub enum TuiEvent {
 pub async fn run_tui(
     cache_prefix_sha256: String,
     commands: mpsc::Sender<TuiCommand>,
+    events: mpsc::UnboundedReceiver<TuiEvent>,
+) -> Result<()> {
+    run_tui_until(
+        cache_prefix_sha256,
+        commands,
+        events,
+        std::future::pending(),
+    )
+    .await
+}
+
+/// Stop *inside* the terminal lifetime. Dropping the entire UI future on
+/// a fatal backend error would skip raw-mode and alternate-screen cleanup.
+pub async fn run_tui_until(
+    cache_prefix_sha256: String,
+    commands: mpsc::Sender<TuiCommand>,
     mut events: mpsc::UnboundedReceiver<TuiEvent>,
+    fatal: impl Future<Output = anyhow::Error>,
 ) -> Result<()> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
@@ -66,7 +83,11 @@ pub async fn run_tui(
     }
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
-    let result = run_loop(&mut terminal, cache_prefix_sha256, commands, &mut events).await;
+    let result = tokio::select! {
+        biased;
+        error = fatal => Err(error),
+        result = run_loop(&mut terminal, cache_prefix_sha256, commands, &mut events) => result,
+    };
     let restore = restore_terminal(&mut terminal);
     result.and(restore)
 }
@@ -90,6 +111,8 @@ async fn run_loop(
 ) -> Result<()> {
     let mut app = AppState::new(cache_prefix_sha256);
     loop {
+        // event::poll is synchronous, so idle frames otherwise starve fatal.
+        tokio::task::yield_now().await;
         terminal.draw(|f| ui::render(f, &app))?;
         if app.should_quit {
             break;
