@@ -347,7 +347,7 @@ impl AppConfig {
     }
 
     /// 环境变量覆盖（用于临时调试，不落盘）。
-    fn apply_env_overrides(&mut self) {
+    pub(crate) fn apply_env_overrides(&mut self) {
         if let Ok(url) = std::env::var("DATABASE_URL") {
             if !url.trim().is_empty() {
                 self.database.url = url.trim().to_string();
