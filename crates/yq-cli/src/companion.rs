@@ -5,7 +5,7 @@ pub(crate) mod returning;
 mod studio;
 mod vault;
 mod watch;
-use anyhow::{Context, Result, bail};
+use anyhow::Result;
 use chrono::{DateTime, Utc};
 use clap::Subcommand;
 use serde_json::to_value;
@@ -168,15 +168,7 @@ pub async fn run(action: Option<Action>, json: bool, version: Option<i64>) -> Re
                 action: studio::Action::Prepare { .. } | studio::Action::Tick
             }
     ) {
-        let (pool, mut rejected) = yq_db::runtime::pinned_pool(pool).await?;
-        return tokio::select! {
-            biased;
-            reason = rejected.recv() => {
-                let reason = reason.context("数据库连接检查中断")?;
-                bail!("数据库预检未通过，已停止本次操作。请核对数据库后重新启动。{reason}");
-            }
-            res = dispatch(pool, action, json, version) => res,
-        };
+        return crate::run_pinned(pool, |pool| dispatch(pool, action, json, version)).await;
     }
     // A return can read an older compatible schema. Restore checks its
     // own target inside the operation. Neither should migrate at startup.

@@ -922,6 +922,24 @@ pub(crate) async fn pool() -> Result<sqlx::PgPool> {
     Ok(pool)
 }
 
+/// Guard the whole operation, not just its first query. After a mismatch
+/// SQLx retries the rejected connection internally; cancel the foreground
+/// future before a best-effort read can degrade into a successful response.
+async fn run_pinned<F>(bootstrap: sqlx::PgPool, run: impl FnOnce(sqlx::PgPool) -> F) -> Result<()>
+where
+    F: Future<Output = Result<()>>,
+{
+    let (pool, mut rejected) = yq_db::runtime::pinned_pool(bootstrap).await?;
+    tokio::select! {
+        biased;
+        reason = rejected.recv() => {
+            let reason = reason.context("数据库连接检查中断")?;
+            anyhow::bail!("数据库预检未通过，已停止本次操作。请核对数据库后重新启动。{reason}");
+        }
+        result = run(pool) => result,
+    }
+}
+
 async fn require_current_schema(pool: &sqlx::PgPool) -> Result<()> {
     let mut conn = pool.acquire().await?;
     yq_db::lineage::inspect(&mut conn)

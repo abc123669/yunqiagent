@@ -60,7 +60,20 @@ async fn request() -> Result<()> {
     let cfg = crate::AppConfig::load();
     if req.kind == "info" {
         cfg.validate()?;
-        let pool = crate::pool().await?;
+    }
+    // An SSH channel carries one request. Bind it before any local reads
+    // and keep the binding through model streaming and the final archive.
+    let bootstrap = crate::pool_for_schema_check().await?;
+    crate::run_pinned(bootstrap, |pool| handle(pool, req, cfg, stdin)).await
+}
+
+async fn handle(
+    pool: sqlx::PgPool,
+    req: Request,
+    cfg: crate::AppConfig,
+    mut stdin: BufReader<tokio::io::Stdin>,
+) -> Result<()> {
+    if req.kind == "info" {
         sqlx::query("SELECT 1").execute(&pool).await?;
         emit(
             json!({"type":"info", "model":cfg.llm.model, "version":env!("CARGO_PKG_VERSION"),
@@ -68,7 +81,6 @@ async fn request() -> Result<()> {
         );
         return Ok(());
     }
-    let pool = crate::pool().await?;
     let memories = Memories::new(pool.clone());
     if matches!(req.kind.as_str(), "today" | "inbox" | "pickup" | "home") {
         anyhow::ensure!(yq_companion::enabled(), "个人时间线已关闭");
