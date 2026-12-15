@@ -30,6 +30,7 @@ mod delivery;
 mod desktop;
 mod desktop_notify;
 mod digest;
+mod doctor;
 mod gate;
 mod life_cli;
 mod notices;
@@ -85,6 +86,9 @@ enum Command {
     DesktopStdio,
     /// 运行数据库迁移
     Migrate,
+
+    /// 只读自检：配置文件、数据库、pgvector、迁移版本、人格，一条命令说清还差什么
+    Doctor,
 
     /// 在指定的 Tailnet 地址启动分布式 Master
     Master {
@@ -528,6 +532,7 @@ async fn main() -> Result<()> {
     match cli.command {
         Command::DesktopStdio => desktop::run().await,
         Command::Migrate => cmd_migrate().await,
+        Command::Doctor => cmd_doctor().await,
         Command::Master { bind, local_only } => cmd_master(bind, local_only).await,
         Command::ProvisionWorker { name } => cmd_provision_worker(&name).await,
         Command::Workers => cmd_workers().await,
@@ -2842,6 +2847,30 @@ async fn cmd_migrate() -> Result<()> {
         migration_state_line(applied, yq_db::MIGRATOR.iter().map(|m| m.version).max())
     );
     println!("✅ 数据库迁移完成");
+    Ok(())
+}
+
+/// `doctor`：只读自检，不建表、不迁移、不改配置。
+///
+/// 有硬阻塞（配置写坏、库连不上、迁移落后）时退出码为 1 —— 脚本里
+/// `yunqiagent doctor && yunqiagent repl` 才有意义。
+async fn cmd_doctor() -> Result<()> {
+    // 路径口径与 CLI 其它子命令一致：只看 HOME（Windows 上没有 HOME 时 CLI 会写到
+    // 当前目录的 .yunqiagent，这一条由 doctor 自己提醒，不替程序改行为）。
+    let home_dir = std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".yunqiagent"));
+    let config_path = home_dir
+        .clone()
+        .map_or_else(AppConfig::default_path, |dir| dir.join("config.toml"));
+    let persona_path = home_dir.clone().map_or_else(
+        || PathBuf::from(dirs_persona_path()),
+        |dir| dir.join("persona.toml"),
+    );
+
+    let checks = doctor::run(&config_path, &persona_path, home_dir.as_deref()).await;
+    print!("{}", doctor::render(&checks));
+    if doctor::exit_code(&checks) != 0 {
+        std::process::exit(1);
+    }
     Ok(())
 }
 
