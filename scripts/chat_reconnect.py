@@ -98,12 +98,13 @@ def desktop_in_flight(cluster, seed):
 
 
 @contextlib.contextmanager
-def console(r, client, server):
+def console(r, client, server=None):
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 36, 132, 0, 0))
     saved = termios.tcgetattr(slave)
-    env = dict(chat_env(r, server), TERM="xterm-256color", LANG="C.UTF-8")
-    p = subprocess.Popen([r.binary, client], stdin=slave, stdout=slave, stderr=slave,
+    env = dict(chat_env(r, server) if server else r.env, TERM="xterm-256color", LANG="C.UTF-8")
+    args = ["companion", "desk"] if client == "desk" else [client]
+    p = subprocess.Popen([r.binary, *args], stdin=slave, stdout=slave, stderr=slave,
                          cwd=r.tmp, env=env)
 
     def read_until(*targets):
@@ -122,12 +123,12 @@ def console(r, client, server):
 
     def send(text):
         payload = text.encode()
-        if client == "tui":
+        if client != "repl":
             payload = b"\x1b[200~" + payload + b"\x1b[201~"
         os.write(master, payload + b"\r")
 
     try:
-        read_until("输入" if client == "tui" else "> ")
+        read_until({"repl": "> ", "tui": "输入", "desk": "有记录"}[client])
         yield p, send, read_until
         assert p.wait(timeout=3) == 1
         assert termios.tcgetattr(slave) == saved, "terminal was left in raw mode"
@@ -174,6 +175,24 @@ def between_turns(cluster, seed, client):
               "no third request, exit 1 with terminal settings restored")
 
 
+def offline_desk(cluster, seed):
+    original = database(cluster, "desk_active", seed.db)
+    replacement = database(cluster, "desk_other", seed.db)
+    with console(original, "desk") as (_, send, read):
+        restart(cluster)
+        send("/记下 关于离线灯塔，我还要核对潮汐。")
+        read("已记下原话")
+        assert original.sql("SELECT origin,body FROM companion_notes") == "desk|关于离线灯塔，我还要核对潮汐。"
+        before = swap(cluster, original, replacement)
+        send("/记下 关于纸帆小队，我还要核对船票。")
+        output = read("target_changed", "已记下原话")
+        count = original.sql("SELECT count(*) FROM companion_notes")
+        assert "target_changed" in output and count == "0", ("replacement notes", count)
+    assert fingerprint(original) == before
+    event("PASS offline desk PTY: original note saved after restart, replacement unchanged, "
+          "terminal settings restored without configuring a model")
+
+
 def main():
     if not __debug__:
         raise RuntimeError("Run with assertions enabled.")
@@ -186,6 +205,7 @@ def main():
         desktop_in_flight(cluster, seed)
         for client in ("repl", "tui"):
             between_turns(cluster, seed, client)
+        offline_desk(cluster, seed)
     event("PASS chat loopback cluster stopped and removed")
 
 

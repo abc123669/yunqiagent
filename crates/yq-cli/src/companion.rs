@@ -171,8 +171,9 @@ pub async fn run(action: Option<Action>, json: bool, version: Option<i64>) -> Re
         return crate::run_pinned(pool, |pool| dispatch(pool, action, json, version)).await;
     }
     // A return can read an older compatible schema. Restore checks its
-    // own target inside the operation. Neither should migrate at startup.
-    {
+    // own target inside the operation. The offline desk pins and checks
+    // its pool before entering terminal mode, just like the chat TUI.
+    if !matches!(action, Action::Desk) {
         let mut conn = pool.acquire().await?;
         match &action {
             Action::Return { .. }

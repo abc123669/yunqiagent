@@ -64,7 +64,8 @@ pub fn refresh(
 }
 
 /// No provider construction, tool registration, or background model task.
-pub async fn offline(pool: PgPool) -> Result<()> {
+pub async fn offline(bootstrap: PgPool) -> Result<()> {
+    let (pool, rejected) = yq_db::runtime::pinned_pool(bootstrap).await?;
     anyhow::ensure!(
         std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
         "请在交互终端运行手帐；管道输出请用 companion home"
@@ -93,7 +94,13 @@ pub async fn offline(pool: PgPool) -> Result<()> {
             }
         }
     });
-    let result = yq_tui::run_tui("离线手帐".into(), tx, updates).await;
+    let result = yq_tui::run_tui_until(
+        "离线手帐".into(),
+        tx,
+        updates,
+        crate::database_rejection(rejected),
+    )
+    .await;
     worker.abort();
     refresh.abort();
     result
