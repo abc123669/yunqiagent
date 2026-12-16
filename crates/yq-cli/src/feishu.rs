@@ -31,7 +31,8 @@
 //! ## 边界
 //!
 //! 到点提醒回推到设它的那条会话（`feishu:<chat_id>`），失败降级落本机收件箱；
-//! 加密回调（后台开了 `Encrypt Key`）明确不支持，而不是装着能处理。
+//! 后台开了 `Encrypt Key` 的加密回调能解（见 [`decrypt_envelope`]）——没配
+//! `--encrypt-key` 时照旧如实拒绝，不装着能处理。
 //! 飞书要求回调地址是 HTTPS，本进程只监听明文 HTTP：对外请在前面套一层反向代理
 //! （Caddy / nginx），并保留校验令牌。监听非回环地址要显式加 `--allow-public-bind`。
 
@@ -42,8 +43,11 @@ use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::time::{Duration, Instant};
 
+use aes::Aes256;
 use anyhow::Result;
+use cbc::cipher::{BlockDecryptMut, KeyIvInit, block_padding::Pkcs7};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, mpsc, watch};
 
@@ -510,7 +514,8 @@ pub struct MessageEvent {
 pub enum EventError {
     /// 校验令牌对不上：不是飞书来的（或者后台填的 Token 不一致）。
     Token,
-    /// 开了加密回调（Encrypt Key）：这一版不解密，如实拒绝，不装着能处理。
+    /// 开了加密回调（Encrypt Key），而本进程没配 `--encrypt-key`：解不开就如实
+    /// 拒绝，不假装读到了内容。
     Encrypted,
     /// 结构不对。
     Bad(&'static str),
@@ -520,7 +525,7 @@ impl fmt::Display for EventError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Token => f.write_str("校验令牌不匹配"),
-            Self::Encrypted => f.write_str("回调是加密的（Encrypt Key），本入口不解密"),
+            Self::Encrypted => f.write_str("回调是加密的（Encrypt Key），本入口没配 --encrypt-key"),
             Self::Bad(reason) => write!(f, "回调结构不对：{reason}"),
         }
     }
@@ -543,6 +548,44 @@ fn kind_label(kind: &str) -> String {
         other => return format!("「{other}」这类内容"),
     };
     name.to_string()
+}
+
+/// 解开一条加密回调（飞书后台「事件订阅」里开了 `Encrypt Key`）。
+///
+/// 规则来自飞书开放平台，照着做而不是自己发明：
+///
+/// · 密钥是 `SHA256(encrypt_key)` 的 32 字节摘要（不是把密钥补齐到 32 字节）；
+/// · 正文是 `{"encrypt": "<base64>"}`，解码后的**前 16 字节是 IV**，其余是密文；
+/// · 密文是 AES-256-CBC，明文按 PKCS#7 填充。
+///
+/// 解出来的是原本那份回调 JSON，校验令牌还在里面，所以解密之后照样要过
+/// [`parse_event`] 的令牌校验——解密解决「读得到」，令牌解决「是不是飞书」，
+/// 两件事不能互相顶替。
+///
+/// 只认严格结构：`encrypt` 不是字符串、不是合法 base64、长度不是整块、
+/// 密钥对不上、解出来不是 JSON，全部返回 [`EventError::Bad`]，不吞成「没消息」。
+pub fn decrypt_envelope(
+    value: &Value,
+    encrypt_key: &str,
+) -> std::result::Result<Value, EventError> {
+    let encoded = match value.get("encrypt") {
+        Some(Value::String(text)) => text,
+        Some(_) => return Err(EventError::Bad("加密载荷不是字符串")),
+        None => return Err(EventError::Bad("配了 Encrypt Key，但这条回调是明文")),
+    };
+    let raw =
+        crate::media::base64_decode(encoded).ok_or(EventError::Bad("加密载荷不是合法 base64"))?;
+    // 16 字节 IV + 至少一个 16 字节整数块。
+    if raw.len() < 32 || raw.len() % 16 != 0 {
+        return Err(EventError::Bad("加密载荷长度不对"));
+    }
+    let (iv, ciphertext) = raw.split_at(16);
+    let key = Sha256::digest(encrypt_key.as_bytes());
+    let plain = cbc::Decryptor::<Aes256>::new_from_slices(&key, iv)
+        .map_err(|_| EventError::Bad("加密载荷长度不对"))?
+        .decrypt_padded_vec_mut::<Pkcs7>(ciphertext)
+        .map_err(|_| EventError::Bad("解不开这条加密回调（Encrypt Key 对不上，或载荷被改过）"))?;
+    serde_json::from_slice::<Value>(&plain).map_err(|_| EventError::Bad("解密后的内容不是 JSON"))
 }
 
 /// 解析一条回调。`expected_token` 是飞书后台「事件订阅」里填的 Verification Token。
@@ -784,6 +827,9 @@ pub struct ServerOptions {
     /// 放在参数里而不是全局读环境，是为了让测试能注入一台假转写接口，
     /// 也让「这个入口到底会不会转写」在启动横幅与构造点上一眼可见。
     pub transcriber: Option<Arc<crate::stt::Transcriber>>,
+    /// 飞书后台「事件订阅」里填的 Encrypt Key。`None` 表示后台没开加密回调；
+    /// 配了就必须条条加密（明文回调一律拒绝，免得「配了加密还能被明文绕过」）。
+    pub encrypt_key: Option<String>,
 }
 
 impl ServerOptions {
@@ -793,7 +839,15 @@ impl ServerOptions {
             head_timeout: Duration::from_secs(10),
             max_body: 256 * 1024,
             transcriber: None,
+            encrypt_key: None,
         }
+    }
+
+    /// 接上加密回调的密钥（空串等于没配）。
+    pub fn with_encrypt_key(mut self, encrypt_key: impl Into<String>) -> Self {
+        let key = into_trimmed(encrypt_key);
+        self.encrypt_key = (!key.is_empty()).then_some(key);
+        self
     }
 
     /// 接上语音转写（不接就是「语音只回一句实话」）。
@@ -975,6 +1029,17 @@ fn dispatch(state: &State, body: &[u8]) -> (u16, Vec<u8>, Option<&'static str>) 
         Ok(value) => value,
         Err(_) => return (400, api::error_body(400), None),
     };
+    // 配了 Encrypt Key 就只收加密回调：先解封，解不开就丢，绝不把密文当明文往下猜。
+    let value = match state.options.encrypt_key.as_deref() {
+        Some(key) => match decrypt_envelope(&value, key) {
+            Ok(decrypted) => decrypted,
+            Err(error) => {
+                tracing::warn!("serve-feishu 打不开一条加密回调：{error}");
+                return (400, api::error_body(400), None);
+            }
+        },
+        None => value,
+    };
     match parse_event(&value, &state.options.verification_token) {
         Ok(Event::Challenge(challenge)) => {
             // 握手：原样回显，飞书后台才认这个地址。
@@ -1035,7 +1100,8 @@ fn dispatch(state: &State, body: &[u8]) -> (u16, Vec<u8>, Option<&'static str>) 
         }
         Err(EventError::Encrypted) => {
             tracing::warn!(
-                "serve-feishu 拒绝回调：后台开了 Encrypt Key（加密回调），本入口不解密——请把加密关掉"
+                "serve-feishu 拒绝回调：后台开了 Encrypt Key（加密回调），本入口没配 \
+                 --encrypt-key——要么补上密钥，要么把加密关掉"
             );
             (400, api::error_body(400), None)
         }
@@ -1807,6 +1873,24 @@ mod tests {
         )
     }
 
+    /// 加密回调用的 Encrypt Key（飞书后台里那串字符串，任意长度）。
+    const ENC_KEY: &str = "feishu-encrypt-key-1";
+
+    /// 按飞书的规则把一份回调封成 `{"encrypt": "<base64>"}`：
+    /// `SHA256(key)` 当 AES-256 密钥，随机 IV 放前 16 字节，PKCS#7 填充。
+    /// 这里自己封、服务端自己解，两边算法独立实现才叫验证。
+    fn seal(plain: &str, encrypt_key: &str) -> String {
+        use cbc::cipher::{BlockEncryptMut, KeyIvInit, block_padding::Pkcs7};
+        let key = Sha256::digest(encrypt_key.as_bytes());
+        let iv: [u8; 16] = *b"0123456789abcdef";
+        let ciphertext = cbc::Encryptor::<Aes256>::new_from_slices(&key, &iv)
+            .expect("密钥与 IV 长度固定")
+            .encrypt_padded_vec_mut::<Pkcs7>(plain.as_bytes());
+        let mut raw = iv.to_vec();
+        raw.extend_from_slice(&ciphertext);
+        json!({ "encrypt": crate::media::base64_encode(&raw) }).to_string()
+    }
+
     // ── 起服务、发请求、等结果 ──
 
     struct Harness {
@@ -1826,13 +1910,29 @@ mod tests {
         allow: Vec<&str>,
         transcriber: Option<Arc<crate::stt::Transcriber>>,
     ) -> Harness {
+        harness_full(reply, allow, transcriber, None).await
+    }
+
+    /// 同上，但飞书后台开了加密回调（`Some(key)` = 配了 `--encrypt-key`）。
+    async fn harness_encrypted(reply: &str, allow: Vec<&str>, encrypt_key: &str) -> Harness {
+        harness_full(reply, allow, None, Some(encrypt_key.to_string())).await
+    }
+
+    async fn harness_full(
+        reply: &str,
+        allow: Vec<&str>,
+        transcriber: Option<Arc<crate::stt::Transcriber>>,
+        encrypt_key: Option<String>,
+    ) -> Harness {
         let lark = spawn_lark().await;
         let api = FeishuApi::with_base(lark.base.clone(), "cli_test", "secret_test").unwrap();
         let handler = Recorder::new(reply);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let gate = ChatGate::new(allow);
-        let options = ServerOptions::new(TOKEN).with_transcriber(transcriber);
+        let options = ServerOptions::new(TOKEN)
+            .with_transcriber(transcriber)
+            .with_encrypt_key(encrypt_key.unwrap_or_default());
         let (stop, stop_rx) = tokio::sync::oneshot::channel::<()>();
         let serve_handler: Arc<dyn ChatHandler> = handler.clone();
         tokio::spawn(async move {
@@ -1907,6 +2007,118 @@ mod tests {
     }
 
     // ── 到点提醒回推：与聊天共用同一个出站口（`LifeNotifier::Feishu`） ──
+
+    // ── 加密回调（后台开了 Encrypt Key） ──
+
+    #[test]
+    fn decrypt_envelope_reads_a_sealed_event() {
+        let plain = text_event(CHAT, "om_sealed", "加密的你好");
+        let envelope: Value = serde_json::from_str(&seal(&plain, ENC_KEY)).unwrap();
+        let opened = decrypt_envelope(&envelope, ENC_KEY).expect("密钥对得上就该解开");
+        // 解出来要能照常过令牌校验与事件解析，而不是「解开了但不能用」。
+        match parse_event(&opened, TOKEN).expect("解密后仍应通过解析") {
+            Event::Message(message) => {
+                assert_eq!(message.chat_id, CHAT);
+                assert_eq!(message.text.as_deref(), Some("加密的你好"));
+            }
+            other => panic!("应该是消息事件: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn decrypt_envelope_opens_a_sealed_handshake() {
+        let plain = json!({
+            "type": "url_verification",
+            "token": TOKEN,
+            "challenge": "ch-9",
+        })
+        .to_string();
+        let envelope: Value = serde_json::from_str(&seal(&plain, ENC_KEY)).unwrap();
+        let opened = decrypt_envelope(&envelope, ENC_KEY).unwrap();
+        assert_eq!(
+            parse_event(&opened, TOKEN).unwrap(),
+            Event::Challenge("ch-9".to_string())
+        );
+    }
+
+    #[test]
+    fn decrypt_envelope_refuses_a_wrong_key_and_broken_payloads() {
+        let plain = text_event(CHAT, "om_x", "x");
+        let sealed = seal(&plain, ENC_KEY);
+        let envelope: Value = serde_json::from_str(&sealed).unwrap();
+        // 密钥不对：解出来是乱码或填充坏掉，只能是「坏」，不能是「空消息」。
+        assert!(matches!(
+            decrypt_envelope(&envelope, "another-key"),
+            Err(EventError::Bad(_))
+        ));
+        // 载荷不是字符串 / 不是 base64 / 太短 / 长度不是整块。
+        for broken in [
+            json!({ "encrypt": 42 }),
+            json!({ "encrypt": "not*base64" }),
+            json!({ "encrypt": "AAAA" }),
+            json!({ "encrypt": crate::media::base64_encode(&[0u8; 40]) }),
+        ] {
+            assert!(
+                matches!(decrypt_envelope(&broken, ENC_KEY), Err(EventError::Bad(_))),
+                "应当拒绝 {broken}"
+            );
+        }
+        // 配了密钥却收到明文：不猜，直接说清楚。
+        assert!(matches!(
+            decrypt_envelope(&json!({ "type": "url_verification" }), ENC_KEY),
+            Err(EventError::Bad(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn encrypted_callback_goes_end_to_end() {
+        let harness = harness_encrypted("收到", vec![CHAT], ENC_KEY).await;
+
+        // 1) 握手：加密的 challenge 也要原样回显，否则飞书后台存不下这个地址。
+        let handshake = seal(
+            &json!({ "type": "url_verification", "token": TOKEN, "challenge": "ch-1" }).to_string(),
+            ENC_KEY,
+        );
+        let (status, body) = post(harness.addr, "/feishu/event", &handshake).await;
+        assert_eq!(status, 200);
+        assert!(body.contains("ch-1"), "握手没有回显 challenge: {body}");
+
+        // 2) 一条加密的消息：解密 → 校验令牌 → 进模型 → 回话。
+        let sealed = seal(&text_event(CHAT, "om_enc", "加密的问题"), ENC_KEY);
+        let (status, _) = post(harness.addr, "/feishu/event", &sealed).await;
+        assert_eq!(status, 200, "飞书只等 3 秒，必须先回 200");
+
+        assert!(
+            wait_for(|| harness
+                .handler
+                .prompts
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|p| p == "加密的问题"))
+            .await,
+            "解密后的正文没有进模型"
+        );
+        assert!(
+            wait_for(|| harness.lark.sent_texts().iter().any(|t| t.contains("收到"))).await,
+            "答复没有发回会话"
+        );
+    }
+
+    #[tokio::test]
+    async fn plaintext_callback_is_refused_once_a_key_is_configured() {
+        let harness = harness_encrypted("收到", vec![CHAT], ENC_KEY).await;
+        let (status, _) = post(
+            harness.addr,
+            "/feishu/event",
+            &text_event(CHAT, "om_p", "明文"),
+        )
+        .await;
+        assert_eq!(status, 400, "配了 Encrypt Key 就不能放明文回调进来");
+        // 也不能因为拒绝而误回话。
+        assert!(harness.lark.sent_texts().is_empty());
+        assert!(harness.handler.prompts.lock().unwrap().is_empty());
+    }
 
     #[tokio::test]
     async fn reminder_notifier_goes_back_to_the_chat_it_was_set_in() {

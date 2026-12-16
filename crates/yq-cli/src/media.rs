@@ -52,6 +52,59 @@ pub fn base64_encode(bytes: &[u8]) -> String {
     out
 }
 
+/// 标准 base64 解码（RFC 4648，只认标准字母表与 `=` 填充）。
+///
+/// 严格而不是宽容：空串合法，但长度不是 4 的倍数、出现字母表外的字符、
+/// `=` 出现在中间，一律返回 `None`。加密回调里的载荷来自网络，宽容解码
+/// 等于让「载荷坏了」和「密钥不对」混成同一个结果。
+pub fn base64_decode(text: &str) -> Option<Vec<u8>> {
+    fn sextet(byte: u8) -> Option<u32> {
+        Some(match byte {
+            b'A'..=b'Z' => u32::from(byte - b'A'),
+            b'a'..=b'z' => u32::from(byte - b'a') + 26,
+            b'0'..=b'9' => u32::from(byte - b'0') + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        })
+    }
+
+    let bytes = text.trim().as_bytes();
+    if bytes.len() % 4 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    let quads = bytes.len() / 4;
+    for (index, chunk) in bytes.chunks(4).enumerate() {
+        let last = index + 1 == quads;
+        let pad = chunk.iter().rev().take_while(|b| **b == b'=').count();
+        if pad > 2 || (pad > 0 && !last) {
+            return None;
+        }
+        let mut quad = [0u32; 4];
+        for (slot, byte) in chunk.iter().enumerate() {
+            quad[slot] = if *byte == b'=' {
+                // `=` 只允许出现在末尾那 pad 个位置。
+                if slot < 4 - pad {
+                    return None;
+                }
+                0
+            } else {
+                sextet(*byte)?
+            };
+        }
+        let n = (quad[0] << 18) | (quad[1] << 12) | (quad[2] << 6) | quad[3];
+        out.push((n >> 16) as u8);
+        if pad < 2 {
+            out.push((n >> 8) as u8);
+        }
+        if pad < 1 {
+            out.push(n as u8);
+        }
+    }
+    Some(out)
+}
+
 /// 「太大」的人话说明（带上限本身，别让人猜）。
 pub fn too_big(what: &str, bytes: u64, limit: u64) -> String {
     format!(
@@ -94,6 +147,34 @@ mod tests {
         // 高位字节不能因为符号扩展出错（0xFF / 0x80）。
         assert_eq!(base64_encode(&[0xFF]), "/w==");
         assert_eq!(base64_encode(&[0x80, 0x00]), "gAA=");
+    }
+
+    #[test]
+    fn base64_decode_reads_back_what_encode_wrote() {
+        // RFC 4648 的向量反着走一遍。
+        assert_eq!(base64_decode("").as_deref(), Some(&b""[..]));
+        assert_eq!(base64_decode("Zg==").as_deref(), Some(&b"f"[..]));
+        assert_eq!(base64_decode("Zm8=").as_deref(), Some(&b"fo"[..]));
+        assert_eq!(base64_decode("Zm9v").as_deref(), Some(&b"foo"[..]));
+        assert_eq!(base64_decode("Zm9vYmFy").as_deref(), Some(&b"foobar"[..]));
+        assert_eq!(base64_decode("/w==").as_deref(), Some(&[0xFF][..]));
+        // 编解码互相兜底：任意字节都该原样回来。
+        let arbitrary: Vec<u8> = (0u8..=255).collect();
+        assert_eq!(base64_decode(&base64_encode(&arbitrary)), Some(arbitrary));
+    }
+
+    #[test]
+    fn base64_decode_refuses_broken_payloads() {
+        // 长度不是 4 的倍数。
+        assert_eq!(base64_decode("Zm9"), None);
+        // 字母表外的字符（含空白以外的杂字符）。
+        assert_eq!(base64_decode("Zm9v*"), None);
+        assert_eq!(base64_decode("Zm 9v"), None);
+        // 填充只能在末尾，而且最多两个。
+        assert_eq!(base64_decode("Zg==Zg=="), None);
+        assert_eq!(base64_decode("Z==="), None);
+        // 首尾空白可以容忍（HTTP 头与 JSON 里有时带换行）。
+        assert_eq!(base64_decode(" Zm9v\n").as_deref(), Some(&b"foo"[..]));
     }
 
     #[test]
