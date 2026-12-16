@@ -126,15 +126,36 @@ impl Default for QqConfig {
 /// 与 `QqConfig`（OneBot11 / NapCat）是两条**并列**的接入路径：
 ///   · OneBot11 —— 第三方客户端，需要跑 QQ 桌面端
 ///   · 官方平台  —— 腾讯服务端 API，无需客户端
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QqOfficialConfig {
     /// 机器人 AppID
+    #[serde(default)]
     pub app_id: String,
     /// ClientSecret（**不是**已废弃的 Token）
+    #[serde(default)]
     pub client_secret: String,
     /// 是否沙箱环境
     #[serde(default)]
     pub sandbox: bool,
+    /// 是否启用 QQ 官方 API v2 原生 Markdown（`msg_type = 2`）富文本直发（默认 true）。
+    /// 设为 `false` 时完全走旧的纯文本降级路径（`markdown_to_plain`）。
+    #[serde(default = "default_qq_official_markdown")]
+    pub markdown: bool,
+}
+
+fn default_qq_official_markdown() -> bool {
+    true
+}
+
+impl Default for QqOfficialConfig {
+    fn default() -> Self {
+        Self {
+            app_id: String::new(),
+            client_secret: String::new(),
+            sandbox: false,
+            markdown: default_qq_official_markdown(),
+        }
+    }
 }
 
 impl QqOfficialConfig {
@@ -147,6 +168,7 @@ impl QqOfficialConfig {
     pub fn to_official(&self) -> yq_qqofficial::OfficialConfig {
         yq_qqofficial::OfficialConfig::new(&self.app_id, &self.client_secret)
             .with_sandbox(self.sandbox)
+            .with_markdown(self.markdown)
     }
 }
 
@@ -440,8 +462,8 @@ pub struct AppConfig {
     /// QQ 接入（OneBot11）
     #[serde(default)]
     pub qq: QqConfig,
-    /// QQ 官方机器人接入
-    #[serde(default)]
+    /// QQ 官方机器人接入（支持 `[qq_official]` 与 `[qqofficial]` 别名）
+    #[serde(default, alias = "qqofficial")]
     pub qq_official: QqOfficialConfig,
     /// Kenkin Chat 接入（好友自研聊天软件，OneBot v11 反向 WS）
     #[serde(default)]
@@ -1062,5 +1084,53 @@ codex_probe_timeout_secs = 45
                 "AppConfig 未保留新配置字段: {needle}\n实际序列化:\n{dumped}"
             );
         }
+    }
+
+    #[test]
+    fn b21_qq_official_markdown_switch_defaults_true_and_keeps_legacy_compat() {
+        // 1) 老配置完全不含 [qq_official] 段，默认 markdown = true
+        let legacy_no_section = r#"
+[database]
+url = "postgres://u:p@127.0.0.1:5432/db"
+
+[llm]
+base_url = "http://127.0.0.1:3000/v1"
+api_key = "k"
+model = "deepseek-chat"
+temperature = 0.7
+max_tokens = 16384
+timeout_secs = 120
+"#;
+        let parsed: AppConfig =
+            toml::from_str(legacy_no_section).expect("老配置缺 [qq_official] 必须向后兼容");
+        assert!(parsed.qq_official.markdown);
+        assert!(parsed.qq_official.to_official().markdown);
+
+        // 2) 老配置含 [qq_official] 但无 markdown 字段，默认 markdown = true
+        let legacy_with_section = format!(
+            "{legacy_no_section}\n[qq_official]\napp_id = \"1001\"\nclient_secret = \"sec\"\n"
+        );
+        let parsed_sec: AppConfig =
+            toml::from_str(&legacy_with_section).expect("老配置缺 markdown 字段必须向后兼容");
+        assert!(parsed_sec.qq_official.markdown);
+        assert!(parsed_sec.qq_official.to_official().markdown);
+
+        // 3) 显式关闭（[qq_official] 与 [qqofficial] 别名均支持）
+        let disabled_canonical = format!(
+            "{legacy_no_section}\n[qq_official]\napp_id = \"1001\"\nclient_secret = \"sec\"\nmarkdown = false\n"
+        );
+        let parsed_off: AppConfig =
+            toml::from_str(&disabled_canonical).expect("[qq_official].markdown=false 应能解析");
+        assert!(!parsed_off.qq_official.markdown);
+        assert!(!parsed_off.qq_official.to_official().markdown);
+        assert!(
+            parsed_off.to_toml_string().contains("markdown = false"),
+            "序列化应保留 markdown = false"
+        );
+
+        let disabled_alias = format!("{legacy_no_section}\n[qqofficial]\nmarkdown = false\n");
+        let parsed_alias: AppConfig =
+            toml::from_str(&disabled_alias).expect("[qqofficial].markdown=false 别名应能解析");
+        assert!(!parsed_alias.qq_official.markdown);
     }
 }

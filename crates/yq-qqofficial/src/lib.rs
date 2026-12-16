@@ -44,7 +44,7 @@ pub mod gateway;
 pub mod protocol;
 
 pub use adapter::{OfficialMessage, official_to_incoming};
-pub use api::OfficialApi;
+pub use api::{MSG_TYPE_MARKDOWN, MSG_TYPE_TEXT, MarkdownBody, OfficialApi, SendMessageBody};
 pub use auth::TokenManager;
 pub use config::OfficialConfig;
 pub use protocol::{EventType, Intents, OpCode, Payload};

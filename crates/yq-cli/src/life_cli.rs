@@ -628,14 +628,15 @@ pub enum LifeNotifier {
     Official {
         api: yq_qqofficial::api::OfficialApi,
         user_openid: String,
+        markdown: bool,
     },
 }
 
 /// 按顺序发送分片。第 0 片失败时错误保持原样，整段还可以重试。
 /// 后面的片失败时带上已经接受的片数，调用方不得把整段再发一遍。
-async fn send_parts<F, Fut>(parts: &[String], mut send_one: F) -> Result<(), String>
+async fn send_items<T, F, Fut>(parts: &[T], mut send_one: F) -> Result<(), String>
 where
-    F: FnMut(&str) -> Fut,
+    F: FnMut(&T) -> Fut,
     Fut: std::future::Future<Output = Result<(), String>>,
 {
     for (idx, part) in parts.iter().enumerate() {
@@ -647,6 +648,15 @@ where
         }
     }
     Ok(())
+}
+
+/// 字符串分片发送封装（保持既有调用签名兼容）。
+async fn send_parts<F, Fut>(parts: &[String], mut send_one: F) -> Result<(), String>
+where
+    F: FnMut(&str) -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    send_items(parts, |part| send_one(part.as_str())).await
 }
 
 impl LifeNotifier {
@@ -670,11 +680,15 @@ impl LifeNotifier {
                 })
                 .await
             }
-            Self::Official { api, user_openid } => {
-                let plain = yq_qq::markdown_to_plain(&yq_qq::sanitize_or_replace(&text));
-                let parts = yq_qq::format_reply_with_limit(&plain, yq_qq::QQ_OFFICIAL_MAX_CHARS);
-                send_parts(&parts, |part| {
-                    let body = yq_qqofficial::api::SendMessageBody::text(part);
+            Self::Official {
+                api,
+                user_openid,
+                markdown,
+            } => {
+                let sanitized = yq_qq::sanitize_or_replace(&text);
+                let items = crate::notify::build_official_bodies(&sanitized, "", || 1, *markdown);
+                send_items(&items, |(_part, body)| {
+                    let body = body.clone();
                     async move {
                         api.send_c2c_message(user_openid, &body)
                             .await

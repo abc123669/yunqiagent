@@ -200,6 +200,7 @@ postgres://yunqi:<你的口令>@127.0.0.1:5432/yunqiagent
 
 全字段均为 `#[serde(default)]`，老配置文件缺段即可平滑升级：
 
+- **`[qq_official]`**（兼容 `[qqofficial]` 别名）：`app_id`、`client_secret`、`sandbox = false`、`markdown = true`。默认开启 QQ 官方 Bot API v2 原生 Markdown（`msg_type = 2` + `markdown.content`）富文本直发（被动回复与主动推送均支持，仅对 QQ 不支持的 GFM 表格做缩进列表适配，并采用空行段落级语法安全分片；单片超限不可安全切分时整体降级纯文本）；设为 `markdown = false` 时完全回退旧的纯文本降级路径（`markdown_to_plain`）。
 - **`[gateway]`**：`bind = "127.0.0.1:7430"`、`auth_token = ""`（可用 `YQ_GATEWAY_TOKEN` 或 `--token` 覆盖）、`enable_outbox_push = true`（将 `partner_outbox` 路由到 `gateway` 的主动事件实时推送给 `/ws` 客户端）。
 - **`[vision]`**：`enabled = false`、`detail = "auto"`（`auto` / `low` / `high`）、`max_images = 4`（`1..=8`）。开启后支持 OpenAI Vision `image_url` 与本地图片 base64 编码直传（例如 Gateway `/api/v1/chat` 的 `images` 字段）；未启用或模型不支持视觉时自动优雅降级为文字描述。
 - **`[remote_auth]`**：`admin_users = []`（支持 `user_openid` / `c2c:<openid>` / `private:<qq>` / `<qq>`）、`readonly_tools`（默认 `read`/`search`/`fetch`/`memory`/`todo`/`ask_user`/`persona`）、`confirm_write_tools`（默认 `write`/`edit`/`bash`/`delegate`/`distributed_task`）、`confirm_ttl_secs = 300`。私聊管理员直通只读工具（群聊永不自动提权），写操作通过 `/request-write <tool> <desc>` 生成一次性短码 `CFM-xxxx` 并回复 `/confirm <code>`（或 `确认 <code>`）核销；非授权用户仍保持最小权限（`memory`/`todo`/`ask_user`）。

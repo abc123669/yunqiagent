@@ -1,34 +1,289 @@
 // SPDX-License-Identifier: BUSL-1.1
 // Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
 
-//! Markdown → 纯文本转换 —— QQ 官方机器人消息渲染修复
+//! Markdown 处理 —— QQ 纯文本降级 & QQ 官方 API v2 富文本直发适配
 //!
-//! ## 问题（2026-10-05 实测）
+//! ## 两条路径
 //!
-//! QQ 开放平台的群/私聊消息 `content` 字段是**纯文本**模式，
-//! 但模型输出的回复带 Markdown 标记，原样发出后用户看到的是：
+//! 1. **QQ 官方机器人 API v2 富文本直发（默认）**：
+//!    QQ 官方单聊/群聊均支持 `msg_type = 2` 原生 Markdown（标题、加粗、斜体、删除线、
+//!    行内代码/代码块、链接、图片、有序/无序列表、引用、分割线），**仅不支持表格**。
+//!    [`adapt_markdown_for_qq`] 保留全部原生 Markdown 语法，只在代码块外把 GFM 表格
+//!    通过 `render_table` 适配为缩进列表；[`needs_markdown`] 判断正文是否包含富文本标记。
 //!
-//! ```text
-//! **核心**
-//! | 模块 | 说明 |
-//! |---|---|
-//! ```
-//!
-//! 也就是"一堆星号和一堆竖杠"。消息平台的富文本渲染由**发送方**决定，
-//! 官方 Bot API 不会替我们渲染 Markdown。
-//!
-//! ## 本模块做什么
-//!
-//! 把 Markdown 降级为**人类可读的纯文本**：
-//!   · 去粗体/斜体/删除线标记，保留文字
-//!   · 去标题 `#`，保留文字
-//!   · 行内代码去掉反引号
-//!   · **表格转成缩进列表**（竖杠是用户吐槽的重点）
-//!   · 列表符号统一成 `·`（原版字体友好）
-//!   · 链接降级为 `文字 (url)`
-//!
-//! 注意：本项目另有约定「MC 菜单/标题要纯文字」——
-//! 同理，发给 QQ 的文本也**不应含特殊装饰符**。
+//! 2. **纯文本降级路径（OneBot11 / `[qq_official].markdown = false` / 单片超限兜底）**：
+//!    [`markdown_to_plain`] 把 Markdown 降级为人类可读纯文本（去粗体/标题标记、表格转缩进列表、
+//!    列表统一为 `·`、链接降级为 `文字 (url)`）。
+
+/// 面向 QQ 官方 API v2 富文本直发的最小适配：
+/// **保留全部原生 Markdown 语法**，仅将代码块外的 GFM 表格通过 `render_table` 适配为缩进列表
+/// （QQ 官方 Markdown 渲染不支持表格语法）。
+pub fn adapt_markdown_for_qq(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let lines: Vec<&str> = input.lines().collect();
+    let mut i = 0usize;
+    let mut open_fence: Option<(char, usize)> = None;
+
+    while i < lines.len() {
+        let line = lines[i];
+
+        if let Some((f_char, f_len)) = open_fence {
+            out.push_str(line);
+            out.push('\n');
+            if is_closing_fence(line, f_char, f_len) {
+                open_fence = None;
+            }
+            i += 1;
+            continue;
+        }
+
+        if let Some(fence) = parse_opening_fence(line) {
+            open_fence = Some(fence);
+            out.push_str(line);
+            out.push('\n');
+            i += 1;
+            continue;
+        }
+
+        // 代码块外：连续的表格行且含分隔行（`|---|---|`）时适配为缩进列表
+        if is_table_line(line) {
+            let start = i;
+            let mut table: Vec<&str> = Vec::new();
+            while i < lines.len() && is_table_line(lines[i]) {
+                table.push(lines[i]);
+                i += 1;
+            }
+            if table.len() >= 2 && table.iter().any(|l| is_table_separator(l)) {
+                out.push_str(&render_table(&table));
+                out.push('\n');
+            } else {
+                for raw in &lines[start..i] {
+                    out.push_str(raw);
+                    out.push('\n');
+                }
+            }
+            continue;
+        }
+
+        out.push_str(line);
+        out.push('\n');
+        i += 1;
+    }
+
+    out.trim_end_matches('\n').to_string()
+}
+
+/// 判断一段文本是否包含需要 QQ 官方 `msg_type=2` 渲染的 Markdown 语法。
+///
+/// 覆盖 QQ 官方文档支持的全部富文本语法：标题、加粗、斜体、删除线、行内/围栏代码、
+/// 链接/图片、有序/无序列表、引用、分割线。纯文本与结构化系统提示（`✦ ◆ ◇ · ─`）返回 `false`。
+pub fn needs_markdown(input: &str) -> bool {
+    for line in input.lines() {
+        let trimmed_start = line.trim_start();
+        let trimmed = trimmed_start.trim_end();
+
+        // 围栏代码块
+        if parse_opening_fence(line).is_some() {
+            return true;
+        }
+
+        // 标题：`# 标题` .. `###### 标题`
+        let hashes = trimmed_start.chars().take_while(|c| *c == '#').count();
+        if (1..=6).contains(&hashes) {
+            let rest = &trimmed_start[hashes..];
+            if rest.starts_with(' ') && !rest.trim().is_empty() {
+                return true;
+            }
+        }
+
+        // 引用：`> 内容`
+        if let Some(rest) = trimmed_start.strip_prefix("> ") {
+            if !rest.trim().is_empty() {
+                return true;
+            }
+        }
+
+        // 无序列表：`- ` / `* ` / `+ `
+        if ["- ", "* ", "+ "].iter().any(|m| {
+            trimmed_start
+                .strip_prefix(m)
+                .is_some_and(|r| !r.trim().is_empty())
+        }) {
+            return true;
+        }
+
+        // 有序列表：`1. 项目`
+        if is_ordered_list_line(trimmed_start) {
+            return true;
+        }
+
+        // 水平分割线：`---` / `***` / `___`
+        if trimmed.len() >= 3
+            && (trimmed.chars().all(|c| c == '-')
+                || trimmed.chars().all(|c| c == '*')
+                || trimmed.chars().all(|c| c == '_'))
+        {
+            return true;
+        }
+
+        // 行内语法：加粗、删除线、行内代码、链接/图片、斜体
+        if has_paired_delimiter(line, "**")
+            || has_paired_delimiter(line, "~~")
+            || has_paired_delimiter(line, "`")
+            || has_markdown_link(line)
+            || has_paired_single_asterisk(line)
+            || has_word_bounded_underscore(line)
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// 解析围栏代码块起始行（至少 3 个 `` ` `` 或 `~`），返回 `(围栏字符, 长度)`。
+pub(crate) fn parse_opening_fence(line: &str) -> Option<(char, usize)> {
+    let t = line.trim_start();
+    let first = t.chars().next()?;
+    if first != '`' && first != '~' {
+        return None;
+    }
+    let count = t.chars().take_while(|c| *c == first).count();
+    if count >= 3 {
+        // CommonMark: 反引号围栏的 info string 不能再包含反引号（避免误把行内 ```` ```a``` ```` 当围栏）
+        if first == '`' && t[count..].contains('`') {
+            return None;
+        }
+        Some((first, count))
+    } else {
+        None
+    }
+}
+
+/// 判断是否为匹配的围栏代码块结束行。
+pub(crate) fn is_closing_fence(line: &str, fence_char: char, fence_len: usize) -> bool {
+    let t = line.trim_start();
+    let count = t.chars().take_while(|c| *c == fence_char).count();
+    count >= fence_len && t[count..].trim().is_empty()
+}
+
+fn is_ordered_list_line(trimmed_start: &str) -> bool {
+    let digits = trimmed_start
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .count();
+    if digits == 0 {
+        return false;
+    }
+    trimmed_start[digits..]
+        .strip_prefix(". ")
+        .is_some_and(|r| !r.trim().is_empty())
+}
+
+fn has_paired_delimiter(s: &str, delim: &str) -> bool {
+    let mut rest = s;
+    while let Some(start) = rest.find(delim) {
+        let after_start = &rest[start + delim.len()..];
+        if let Some(end) = after_start.find(delim) {
+            if !after_start[..end].trim().is_empty() {
+                return true;
+            }
+            rest = &after_start[end + delim.len()..];
+        } else {
+            break;
+        }
+    }
+    false
+}
+
+fn has_markdown_link(s: &str) -> bool {
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] == '[' {
+            let mut j = i + 1;
+            while j + 1 < chars.len() {
+                if chars[j] == ']' && chars[j + 1] == '(' {
+                    let mut k = j + 2;
+                    while k < chars.len() {
+                        if chars[k] == ')' {
+                            if k > j + 2 {
+                                return true;
+                            }
+                            break;
+                        }
+                        k += 1;
+                    }
+                    break;
+                }
+                j += 1;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn has_paired_single_asterisk(s: &str) -> bool {
+    let chars: Vec<char> = s.chars().collect();
+    let mut open: Option<usize> = None;
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] == '*' {
+            // 跳过连续 `**`
+            if i + 1 < chars.len() && chars[i + 1] == '*' {
+                while i < chars.len() && chars[i] == '*' {
+                    i += 1;
+                }
+                continue;
+            }
+            match open {
+                None => open = Some(i),
+                Some(start) => {
+                    if i > start + 1
+                        && !chars[start + 1].is_whitespace()
+                        && !chars[i - 1].is_whitespace()
+                    {
+                        return true;
+                    }
+                    open = None;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn has_word_bounded_underscore(s: &str) -> bool {
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] == '_' && is_word_boundary_before(&chars, i) {
+            let is_double = i + 1 < chars.len() && chars[i + 1] == '_';
+            let step = if is_double { 2 } else { 1 };
+            let mut j = i + step;
+            while j + step - 1 < chars.len() {
+                let matched = if is_double {
+                    chars[j] == '_' && chars[j + 1] == '_' && is_word_boundary_after(&chars, j + 1)
+                } else {
+                    chars[j] == '_' && is_word_boundary_after(&chars, j)
+                };
+                if matched && j > i + step {
+                    return true;
+                }
+                if chars[j].is_whitespace() {
+                    break;
+                }
+                j += 1;
+            }
+            i += step;
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
 
 /// 把 Markdown 文本转换为适合 QQ 纯文本消息的形式。
 pub fn markdown_to_plain(input: &str) -> String {
@@ -496,5 +751,65 @@ mod tests {
         let plain = markdown_to_plain(md);
         assert!(!plain.contains("```"));
         assert!(plain.contains("fn main() {}"));
+    }
+
+    #[test]
+    fn adapt_markdown_keeps_rich_syntax_and_only_converts_tables() {
+        let md = "## 总结\n**核心** 用 `cargo test` 看 [文档](https://bot.qq.com)\n\n| 模块 | 说明 |\n|---|---|\n| **auth** | 令牌管理 |\n| api | 消息接口 |\n\n> 提示：正常";
+        let adapted = adapt_markdown_for_qq(md);
+        assert!(adapted.contains("## 总结"), "标题应原样保留: {adapted}");
+        assert!(adapted.contains("**核心**"), "粗体应原样保留: {adapted}");
+        assert!(
+            adapted.contains("`cargo test`"),
+            "行内代码应原样保留: {adapted}"
+        );
+        assert!(
+            adapted.contains("[文档](https://bot.qq.com)"),
+            "链接应原样保留: {adapted}"
+        );
+        assert!(
+            adapted.contains("> 提示：正常"),
+            "引用应原样保留: {adapted}"
+        );
+        assert!(
+            !adapted.contains('|'),
+            "表格竖杠必须适配为缩进列表: {adapted}"
+        );
+        assert!(
+            adapted.contains("· **auth**（说明：令牌管理）"),
+            "表格行应适配保留内联格式: {adapted}"
+        );
+    }
+
+    #[test]
+    fn adapt_markdown_does_not_touch_pipes_inside_code_fence() {
+        let md = "```text\n| col1 | col2 |\n|---|---|\n| a | b |\n```";
+        let adapted = adapt_markdown_for_qq(md);
+        assert_eq!(adapted, md, "代码块内的表格示例不得被改写");
+    }
+
+    #[test]
+    fn needs_markdown_detects_rich_vs_plain_and_sysmsg() {
+        assert!(needs_markdown("## 标题"));
+        assert!(needs_markdown("这是**粗体**文字"));
+        assert!(needs_markdown("这是*斜体*文字"));
+        assert!(needs_markdown("这是~~删除线~~"));
+        assert!(needs_markdown("运行 `cargo test`"));
+        assert!(needs_markdown("```rust\nfn main() {}\n```"));
+        assert!(needs_markdown("[QQ文档](https://bot.qq.com)"));
+        assert!(needs_markdown("- 列表项"));
+        assert!(needs_markdown("1. 有序项"));
+        assert!(needs_markdown("> 引用"));
+        assert!(needs_markdown("---"));
+
+        // 纯文本与系统消息结构化模板不应误判为 Markdown
+        assert!(!needs_markdown("你好，今天天气不错。"));
+        assert!(!needs_markdown("字段名 tool_call_id 和 snake_case"));
+        assert!(!needs_markdown(
+            "✦ 会话已重置\n◆ 模型：LongCat-2.5\n◆ 提供方：localgw\n◇ 历史已清空，从这条消息重新开始"
+        ));
+        assert!(!needs_markdown(
+            "✦ 本会话用量\n◆ 模型：LongCat-2.5\n· 输入 1000 tokens\n· 输出 500 tokens\n· 合计 1500 tokens · 5 轮 · 平均每轮 300"
+        ));
     }
 }

@@ -31,10 +31,11 @@ pub use commands::{
 };
 pub use filter::{TriggerDecision, TriggerPolicy};
 pub use format::{
-    QQ_MAX_MESSAGE_CHARS, QQ_OFFICIAL_MAX_CHARS, format_heartbeat_message, format_reply,
-    format_reply_with_limit, split_for_qq,
+    MARKDOWN_CONTINUATION_PREFIX, PreparedOfficialMessage, QQ_MAX_MESSAGE_CHARS,
+    QQ_OFFICIAL_MAX_CHARS, format_heartbeat_message, format_reply, format_reply_with_limit,
+    prepare_official_message, split_for_qq, split_markdown_safe,
 };
-pub use markdown::markdown_to_plain;
+pub use markdown::{adapt_markdown_for_qq, markdown_to_plain, needs_markdown};
 pub use router::{
     IncomingMessage, MessageKind, RecallCommand, RecallKind, RecallNotice, Router,
     parse_recall_command,

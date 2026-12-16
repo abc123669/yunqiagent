@@ -30,6 +30,40 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use yq_qqofficial::adapter::Scene;
 use yq_qqofficial::api::{OfficialApi, SendMessageBody};
 
+/// 构造 QQ 官方通道的出站请求体列表（统一收敛 Markdown 开关、表格适配、语法安全分片与被动/主动路由）。
+///
+/// 返回 `(分片正文, SendMessageBody)`：
+/// - `markdown_enabled == true` 且正文含富文本且可安全分片 → `msg_type = 2`（`reply_markdown` / `markdown`）；
+/// - 否则（开关关闭、纯文本/系统消息、或单片超限不可安全分片）→ 纯文本路径（`reply` / `text`）。
+pub(crate) fn build_official_bodies(
+    text: &str,
+    reply_to: &str,
+    mut next_seq: impl FnMut() -> u32,
+    markdown_enabled: bool,
+) -> Vec<(String, SendMessageBody)> {
+    let prepared =
+        yq_qq::prepare_official_message(text, yq_qq::QQ_OFFICIAL_MAX_CHARS, markdown_enabled);
+    prepared
+        .chunks
+        .into_iter()
+        .enumerate()
+        .map(|(idx, part)| {
+            let body = if idx == 0 && !reply_to.is_empty() {
+                if prepared.is_markdown {
+                    SendMessageBody::reply_markdown(&part, reply_to, next_seq())
+                } else {
+                    SendMessageBody::reply(&part, reply_to, next_seq())
+                }
+            } else if prepared.is_markdown {
+                SendMessageBody::markdown(&part)
+            } else {
+                SendMessageBody::text(&part)
+            };
+            (part, body)
+        })
+        .collect()
+}
+
 /// 把错误推回用户对话的辅助器。
 #[derive(Clone)]
 pub struct Notifier {
@@ -41,10 +75,12 @@ pub struct Notifier {
     msg_id: String,
     /// 消息序号计数器（QQ 靠它去重）
     seq: Arc<AtomicU32>,
+    /// 是否允许按 Markdown（`msg_type = 2`）直发富文本
+    markdown: bool,
 }
 
 impl Notifier {
-    /// 构造。
+    /// 构造（默认启用 Markdown 直发开关，可用 [`Self::with_markdown`] 覆盖）。
     pub fn new(
         api: OfficialApi,
         scene: Scene,
@@ -60,7 +96,14 @@ impl Notifier {
             user_openid,
             msg_id,
             seq,
+            markdown: true,
         }
+    }
+
+    /// 配置是否启用 QQ 官方 Markdown 富文本直发。
+    pub fn with_markdown(mut self, enabled: bool) -> Self {
+        self.markdown = enabled;
+        self
     }
 
     /// 取下一个消息序号。
@@ -73,7 +116,7 @@ impl Notifier {
     ///
     /// `what` 是「哪一步出错了」，`detail` 是具体原因。
     pub async fn error(&self, what: &str, detail: &str) {
-        let text = format!("⚠️ 出错了：{what}\n原因：{detail}");
+        let text = format!("✦ 执行出错\n◆ 环节：{what}\n◆ 原因：{detail}");
         self.send(&text).await;
         tracing::error!(
             "已向用户报告错误 —— {}: {}",
@@ -104,7 +147,7 @@ impl Notifier {
 
     /// 报告一个警告（降级但继续）。
     pub async fn warn(&self, text: &str) {
-        let text = format!("⚠️ {text}");
+        let text = format!("✦ 运行提醒\n◇ {text}");
         self.send(&text).await;
         tracing::warn!("已向用户报告警告 —— {}", yq_redact::redact_secrets(&text));
     }
@@ -117,18 +160,11 @@ impl Notifier {
         self.send(already_formatted).await;
     }
 
-    /// 底层发送：转纯文本 → 分片 → 重试。
+    /// 底层发送：按 Markdown 开关构造请求体 → 分片 → 重试。
     async fn send(&self, text: &str) {
-        let plain = yq_qq::markdown_to_plain(text);
-        let parts = yq_qq::format_reply_with_limit(&plain, yq_qq::QQ_OFFICIAL_MAX_CHARS);
+        let items = build_official_bodies(text, &self.msg_id, || self.next_seq(), self.markdown);
 
-        for (idx, part) in parts.iter().enumerate() {
-            let body = if idx == 0 && !self.msg_id.is_empty() {
-                SendMessageBody::reply(part, &self.msg_id, self.next_seq())
-            } else {
-                SendMessageBody::text(part)
-            };
-
+        for (_part, body) in items {
             if let Err(e) = self.send_once(&body).await {
                 tracing::error!("错误通知发送失败（用户不会看到这条）: {}", e);
             }
@@ -193,5 +229,64 @@ mod tests {
                 assert!((1..=10_000).contains(&s), "序号越界: {}", s);
             }
         }
+    }
+
+    #[test]
+    fn build_official_bodies_sends_markdown_for_passive_and_active_when_enabled() {
+        let md = "## 状态\n**一切正常**\n\n| 项 | 值 |\n|---|---|\n| cpu | 12% |";
+        let mut seq = 0u32;
+        let passive = build_official_bodies(
+            md,
+            "msg-99",
+            || {
+                seq += 1;
+                seq
+            },
+            true,
+        );
+        assert_eq!(passive.len(), 1);
+        let json = serde_json::to_value(&passive[0].1).unwrap();
+        assert_eq!(json["msg_type"], 2);
+        assert_eq!(json["msg_id"], "msg-99");
+        assert_eq!(json["msg_seq"], 1);
+        let content = json["markdown"]["content"].as_str().unwrap();
+        assert!(content.contains("## 状态"));
+        assert!(content.contains("**一切正常**"));
+        assert!(!content.contains('|'));
+        assert!(content.contains("· cpu（值：12%）"));
+
+        // 主动推送路径（无 reply_to）同样直发 msg_type=2
+        let active = build_official_bodies(md, "", || 1, true);
+        assert_eq!(active.len(), 1);
+        let active_json = serde_json::to_value(&active[0].1).unwrap();
+        assert_eq!(active_json["msg_type"], 2);
+        assert!(active_json.get("msg_id").is_none());
+        assert!(
+            active_json["markdown"]["content"]
+                .as_str()
+                .unwrap()
+                .contains("**一切正常**")
+        );
+    }
+
+    #[test]
+    fn build_official_bodies_falls_back_to_legacy_plain_when_disabled() {
+        let md = "## 状态\n**一切正常**";
+        let items = build_official_bodies(md, "msg-99", || 7, false);
+        assert_eq!(items.len(), 1);
+        let json = serde_json::to_value(&items[0].1).unwrap();
+        assert!(
+            json.get("msg_type").is_none(),
+            "关闭开关时不得携带 msg_type"
+        );
+        assert!(
+            json.get("markdown").is_none(),
+            "关闭开关时不得携带 markdown"
+        );
+        assert_eq!(json["msg_id"], "msg-99");
+        assert_eq!(json["msg_seq"], 7);
+        let text = json["content"].as_str().unwrap();
+        assert!(!text.contains("**"));
+        assert!(text.contains("一切正常"));
     }
 }

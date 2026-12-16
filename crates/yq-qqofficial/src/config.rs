@@ -31,6 +31,8 @@ pub struct OfficialConfig {
     pub intents: u32,
     /// 是否沙箱环境（沙箱网关地址不同）
     pub sandbox: bool,
+    /// 是否使用官方 API v2 原生 Markdown（`msg_type = 2`）直发富文本（默认 true）
+    pub markdown: bool,
     /// HTTP 请求超时
     pub timeout: Duration,
 }
@@ -56,6 +58,7 @@ impl OfficialConfig {
             // 默认订阅群聊 + C2C 私聊事件
             intents: Intents::GROUP_AND_C2C,
             sandbox,
+            markdown: true,
             timeout: DEFAULT_TIMEOUT,
         })
     }
@@ -67,6 +70,7 @@ impl OfficialConfig {
             client_secret: client_secret.into(),
             intents: Intents::GROUP_AND_C2C,
             sandbox: false,
+            markdown: true,
             timeout: DEFAULT_TIMEOUT,
         }
     }
@@ -80,6 +84,12 @@ impl OfficialConfig {
     /// 设置为沙箱环境。
     pub fn with_sandbox(mut self, sandbox: bool) -> Self {
         self.sandbox = sandbox;
+        self
+    }
+
+    /// 设置是否启用 Markdown 富文本直发。
+    pub fn with_markdown(mut self, markdown: bool) -> Self {
+        self.markdown = markdown;
         self
     }
 
@@ -121,5 +131,12 @@ mod tests {
     fn with_intents_overrides_default() {
         let cfg = OfficialConfig::new("1", "s").with_intents(Intents::GROUP_ONLY);
         assert_eq!(cfg.intents, Intents::GROUP_ONLY);
+        assert!(cfg.markdown, "默认应启用 Markdown 富文本直发");
+    }
+
+    #[test]
+    fn with_markdown_toggles_flag() {
+        let cfg = OfficialConfig::new("1", "s").with_markdown(false);
+        assert!(!cfg.markdown);
     }
 }

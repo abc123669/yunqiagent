@@ -161,44 +161,65 @@ pub fn needs_agent_state(cmd: &Command) -> bool {
     )
 }
 
-/// 开启新对话的回复。
-pub fn new_conversation_text() -> String {
-    "已开启新对话。之前的上下文已清空。".to_string()
+/// 开启新对话的回复（支持附带当前模型与提供方动态字段）。
+pub fn new_conversation_text(model: Option<&str>, provider: Option<&str>) -> String {
+    let mut lines = vec!["✦ 会话已重置".to_string()];
+    if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
+        lines.push(format!("◆ 模型：{m}"));
+    }
+    if let Some(p) = provider.map(str::trim).filter(|s| !s.is_empty()) {
+        lines.push(format!("◆ 提供方：{p}"));
+    }
+    lines.push("◇ 历史已清空，从这条消息重新开始".to_string());
+    lines.join("\n")
 }
 
 /// 查看当前模型。
-pub fn model_text(model: &str) -> String {
-    format!("当前模型：{model}\n（用 /model <名称> 切换）")
+pub fn model_text(model: &str, provider: Option<&str>) -> String {
+    let mut lines = vec!["✦ 当前模型".to_string(), format!("◆ 模型：{model}")];
+    if let Some(p) = provider.map(str::trim).filter(|s| !s.is_empty()) {
+        lines.push(format!("◆ 提供方：{p}"));
+    }
+    lines.push("◇ 用 /model <名称> 切换".to_string());
+    lines.join("\n")
 }
 
 /// 切换模型成功。
-pub fn model_switched_text(model: &str) -> String {
-    format!("已切换到模型：{model}")
+pub fn model_switched_text(model: &str, provider: Option<&str>) -> String {
+    let mut lines = vec!["✦ 模型已切换".to_string(), format!("◆ 当前模型：{model}")];
+    if let Some(p) = provider.map(str::trim).filter(|s| !s.is_empty()) {
+        lines.push(format!("◆ 提供方：{p}"));
+    }
+    lines.push("◇ 后续对话立即生效".to_string());
+    lines.join("\n")
 }
 
 /// 切换模型失败。
 pub fn model_switch_failed_text(err: &str) -> String {
-    format!("切换失败：{err}")
+    format!("✦ 模型切换失败\n◆ 原因：{err}\n◇ 保持当前模型不变")
 }
 
 /// 未知命令。
 pub fn unknown_command_text(name: &str) -> String {
-    format!("未知命令：/{name}\n\n{}", help_text())
+    format!(
+        "✦ 未知命令：/{name}\n◇ 请参考下方可用命令\n\n{}",
+        help_text()
+    )
 }
 
 /// 会话没有可压缩的历史。
 pub fn compress_empty_text() -> String {
-    "当前会话没有可压缩的历史。".to_string()
+    "✦ 无需压缩\n◇ 当前会话没有可压缩的历史".to_string()
 }
 
 /// 压缩完成。
 pub fn compress_done_text(before: usize, summary: &str) -> String {
-    format!("已压缩会话：{before} 条历史 → 1 条摘要。\n\n摘要：\n{summary}")
+    format!("✦ 会话已压缩\n◆ 压缩规模：{before} 条历史 ─ 1 条摘要\n◆ 摘要\n{summary}")
 }
 
 /// 压缩失败。
 pub fn compress_failed_text(err: &str) -> String {
-    format!("压缩失败：{err}")
+    format!("✦ 会话压缩失败\n◆ 原因：{err}\n◇ 原历史已完整保留")
 }
 
 /// 交给模型做压缩的提示词 —— REPL 与 Serve 必须用同一份，
@@ -212,12 +233,12 @@ pub fn compress_prompt(transcript: &str) -> String {
 }
 
 /// 压缩后替换历史的占位用户消息。
-pub const COMPRESS_PLACEHOLDER: &str = "（此前对话已压缩为摘要）";
+pub const COMPRESS_PLACEHOLDER: &str = "◇ 此前对话已压缩为摘要";
 
 /// 完整帮助（含只在 serve 路径生效的 `/verbose` `/stop`）。
 pub fn help_text_full() -> String {
     format!(
-        "{}\n· /verbose on|off —— 详细汇报（连思考片段一起发）\n· /stop —— 中断正在执行的任务",
+        "{}\n· /verbose on|off ─ 详细汇报（附带思考片段）\n· /stop ─ 中断正在执行的任务",
         help_text()
     )
 }
@@ -225,32 +246,31 @@ pub fn help_text_full() -> String {
 /// `/verbose` 查询当前状态。
 pub fn verbose_state_text(on: bool) -> String {
     format!(
-        "详细汇报当前：{}\n（/verbose on 开启，/verbose off 关闭）\n\
-         开启后每轮会把模型的思考片段一起发给你。",
+        "✦ 详细汇报状态\n◆ 当前：{}\n◇ 用 /verbose on 开启，/verbose off 关闭\n· 开启后每轮附带模型思考片段",
         if on { "开启" } else { "关闭" }
     )
 }
 
 /// `/verbose on` 的回复。
 pub fn verbose_on_text() -> String {
-    "详细汇报已开启：之后每轮会附带模型思考片段。".to_string()
+    "✦ 详细汇报已开启\n◇ 后续每轮将附带模型思考片段".to_string()
 }
 
 /// `/verbose off` 的回复。
 pub fn verbose_off_text() -> String {
-    "详细汇报已关闭：之后只报工具调用。".to_string()
+    "✦ 详细汇报已关闭\n◇ 后续仅汇报工具调用进度".to_string()
 }
 
 /// 命令帮助文本（纯文本，可直接发到 QQ 或在 REPL 打印）。
 pub fn help_text() -> String {
     [
-        "可用命令：",
-        "· /new —— 开启新对话（清空上下文）",
-        "· /model —— 查看当前模型",
-        "· /model <名称> —— 切换模型",
-        "· /usage —— 查看本会话 token 用量",
-        "· /compress —— 压缩会话历史（保留摘要）",
-        "· /help —— 显示这份帮助",
+        "✦ 可用命令",
+        "· /new ─ 开启新对话（清空上下文）",
+        "· /model ─ 查看当前模型",
+        "· /model <名称> ─ 切换模型",
+        "· /usage ─ 查看本会话 token 用量",
+        "· /compress ─ 压缩会话历史（保留摘要）",
+        "· /help ─ 显示这份帮助",
     ]
     .join("\n")
 }
@@ -266,12 +286,11 @@ pub fn format_usage(
     // checked_div 明确表达「rounds 为 0 时不做除法」，而不是靠 if 守卫
     let avg = total.checked_div(rounds).unwrap_or(0);
     format!(
-        "本会话用量（模型 {model}）：\n\
-         · 输入 token：{prompt_tokens}\n\
-         · 输出 token：{completion_tokens}\n\
-         · 合计：{total}\n\
-         · 对话轮数：{rounds}\n\
-         · 平均每轮：{avg}",
+        "✦ 本会话用量\n\
+         ◆ 模型：{model}\n\
+         · 输入 {prompt_tokens} tokens\n\
+         · 输出 {completion_tokens} tokens\n\
+         · 合计 {total} tokens · {rounds} 轮 · 平均每轮 {avg}",
     )
 }
 
@@ -373,7 +392,7 @@ mod tests {
     #[test]
     fn format_usage_handles_zero_rounds() {
         let s = format_usage("m", 0, 0, 0);
-        assert!(s.contains("平均每轮：0"));
+        assert!(s.contains("平均每轮 0"), "实际:\n{s}");
     }
 
     // ---------- CommandEffect 的纯函数映射测试 ----------
@@ -432,10 +451,21 @@ mod tests {
 
     #[test]
     fn shared_text_builders_are_the_single_source() {
-        // 这些文案由 REPL 与 Serve 共用；测试锁住关键信息，防止某一侧被改跑偏
-        assert!(new_conversation_text().contains("清空"));
-        assert!(model_text("m1").contains("m1"));
-        assert!(model_switched_text("m2").contains("m2"));
+        // 这些文案由 REPL 与 Serve 共用；测试锁住关键信息与统一风格，防止某一侧被改跑偏
+        let reset = new_conversation_text(Some("LongCat-2.5"), Some("localgw"));
+        assert!(reset.starts_with("✦ 会话已重置"));
+        assert!(reset.contains("◆ 模型：LongCat-2.5"));
+        assert!(reset.contains("◆ 提供方：localgw"));
+        assert!(reset.contains("◇ 历史已清空"));
+
+        let reset_minimal = new_conversation_text(None, None);
+        assert!(reset_minimal.starts_with("✦ 会话已重置"));
+        assert!(!reset_minimal.contains("◆ 模型："));
+        assert!(!reset_minimal.contains("◆ 提供方："));
+
+        assert!(model_text("m1", Some("p1")).contains("◆ 模型：m1"));
+        assert!(model_text("m1", Some("p1")).contains("◆ 提供方：p1"));
+        assert!(model_switched_text("m2", None).contains("◆ 当前模型：m2"));
         assert!(model_switch_failed_text("boom").contains("boom"));
         assert!(compress_empty_text().contains("没有可压缩"));
         assert!(compress_done_text(5, "摘要内容").contains("5 条历史"));
@@ -443,6 +473,8 @@ mod tests {
         assert!(compress_failed_text("bad").contains("bad"));
         assert!(verbose_state_text(true).contains("开启"));
         assert!(verbose_state_text(false).contains("关闭"));
+        assert!(verbose_on_text().starts_with("✦ "));
+        assert!(verbose_off_text().starts_with("✦ "));
         // 完整帮助必须包含 serve 专属命令
         let full = help_text_full();
         assert!(full.contains("/verbose") && full.contains("/stop"));

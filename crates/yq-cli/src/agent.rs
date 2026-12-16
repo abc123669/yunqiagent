@@ -984,6 +984,30 @@ impl Agent {
         self.llm.model()
     }
 
+    /// 当前模型提供方标识（优先 `provider_id`；未配置时从 `base_url` 提取 host，绝不含凭据）。
+    pub fn provider(&self) -> Option<String> {
+        if let Some(id) = self.llm.provider_id() {
+            return Some(id);
+        }
+        let base = self.llm.base_url();
+        let after_scheme = base
+            .split_once("://")
+            .map(|(_, rest)| rest)
+            .unwrap_or(&base);
+        let authority = after_scheme.split('/').next().unwrap_or("");
+        // 剥离可能的 userinfo，避免泄漏任何凭据
+        let host = authority
+            .rsplit_once('@')
+            .map(|(_, h)| h)
+            .unwrap_or(authority)
+            .trim();
+        if host.is_empty() {
+            None
+        } else {
+            Some(host.to_string())
+        }
+    }
+
     /// 切换模型（运行时生效，立即影响后续对话）。
     pub fn set_model(&self, model: &str) -> Result<()> {
         self.llm.set_model(model)?;

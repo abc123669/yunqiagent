@@ -84,12 +84,31 @@ impl ApiResponse {
     }
 }
 
+/// QQ 官方 API v2 消息类型：纯文本。
+pub const MSG_TYPE_TEXT: u8 = 0;
+
+/// QQ 官方 API v2 消息类型：Markdown 富文本（单聊/群聊均支持）。
+pub const MSG_TYPE_MARKDOWN: u8 = 2;
+
+/// Markdown 消息载荷（对应 QQ 官方 API v2 的 `markdown` 对象）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarkdownBody {
+    /// 原生 Markdown 文本内容
+    pub content: String,
+}
+
 /// 发送消息的请求体。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SendMessageBody {
-    /// 文本内容（`content` 与 `media` 二选一）
+    /// 文本内容（纯文本消息与 `media` / `markdown` 互斥）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
+    /// 消息类型（`2` = Markdown；旧 `text()` / `reply()` 保持 `None` 以维持既有序列化）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub msg_type: Option<u8>,
+    /// Markdown 富文本载荷（`msg_type = 2` 时填写）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub markdown: Option<MarkdownBody>,
     /// 富媒体（图片/文件）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub media: Option<serde_json::Value>,
@@ -106,16 +125,52 @@ impl SendMessageBody {
     pub fn text(content: impl Into<String>) -> Self {
         Self {
             content: Some(content.into()),
+            msg_type: None,
+            markdown: None,
             media: None,
             msg_id: None,
             msg_seq: None,
         }
     }
 
-    /// 被动回复（携带原消息 ID + 随机序号防重复）。
+    /// 纯文本被动回复（携带原消息 ID + 序号防重复）。
     pub fn reply(content: impl Into<String>, msg_id: impl Into<String>, msg_seq: u32) -> Self {
         Self {
             content: Some(content.into()),
+            msg_type: None,
+            markdown: None,
+            media: None,
+            msg_id: Some(msg_id.into()),
+            msg_seq: Some(msg_seq.clamp(1, 10_000)),
+        }
+    }
+
+    /// Markdown 富文本消息（主动推送，`msg_type = 2`）。
+    pub fn markdown(content: impl Into<String>) -> Self {
+        Self {
+            content: None,
+            msg_type: Some(MSG_TYPE_MARKDOWN),
+            markdown: Some(MarkdownBody {
+                content: content.into(),
+            }),
+            media: None,
+            msg_id: None,
+            msg_seq: None,
+        }
+    }
+
+    /// Markdown 富文本被动回复（`msg_type = 2`，携带原消息 ID + 序号防重复）。
+    pub fn reply_markdown(
+        content: impl Into<String>,
+        msg_id: impl Into<String>,
+        msg_seq: u32,
+    ) -> Self {
+        Self {
+            content: None,
+            msg_type: Some(MSG_TYPE_MARKDOWN),
+            markdown: Some(MarkdownBody {
+                content: content.into(),
+            }),
             media: None,
             msg_id: Some(msg_id.into()),
             msg_seq: Some(msg_seq.clamp(1, 10_000)),
@@ -300,9 +355,15 @@ mod tests {
     fn text_body_has_no_reply_fields() {
         let b = SendMessageBody::text("你好");
         assert_eq!(b.content.as_deref(), Some("你好"));
+        assert!(b.msg_type.is_none());
+        assert!(b.markdown.is_none());
         assert!(b.msg_id.is_none());
         assert!(b.msg_seq.is_none());
         assert!(b.media.is_none());
+        assert_eq!(
+            serde_json::to_value(&b).unwrap(),
+            serde_json::json!({ "content": "你好" })
+        );
     }
 
     #[test]
@@ -311,9 +372,57 @@ mod tests {
         assert_eq!(b.msg_id.as_deref(), Some("msg-1"));
         // 官方要求 1~10000
         assert_eq!(b.msg_seq, Some(10_000));
+        assert!(b.msg_type.is_none());
+        assert!(b.markdown.is_none());
+        assert_eq!(
+            serde_json::to_value(&b).unwrap(),
+            serde_json::json!({
+                "content": "回复",
+                "msg_id": "msg-1",
+                "msg_seq": 10_000
+            })
+        );
 
         let b2 = SendMessageBody::reply("回复", "msg-1", 0);
         assert_eq!(b2.msg_seq, Some(1));
+    }
+
+    #[test]
+    fn markdown_body_serializes_msg_type_2_and_raw_content() {
+        let md = "## 标题\n**粗体** 与 `cargo test`";
+        let b = SendMessageBody::markdown(md);
+        assert!(b.content.is_none());
+        assert_eq!(b.msg_type, Some(MSG_TYPE_MARKDOWN));
+        assert_eq!(b.markdown.as_ref().map(|m| m.content.as_str()), Some(md));
+        assert_eq!(
+            serde_json::to_value(&b).unwrap(),
+            serde_json::json!({
+                "msg_type": 2,
+                "markdown": { "content": md }
+            })
+        );
+    }
+
+    #[test]
+    fn reply_markdown_body_carries_msg_id_and_clamps_seq() {
+        let md = "**结论**\n- 第一项";
+        let b = SendMessageBody::reply_markdown(md, "msg-42", 0);
+        assert!(b.content.is_none());
+        assert_eq!(b.msg_type, Some(MSG_TYPE_MARKDOWN));
+        assert_eq!(b.msg_id.as_deref(), Some("msg-42"));
+        assert_eq!(b.msg_seq, Some(1));
+        assert_eq!(
+            serde_json::to_value(&b).unwrap(),
+            serde_json::json!({
+                "msg_type": 2,
+                "markdown": { "content": md },
+                "msg_id": "msg-42",
+                "msg_seq": 1
+            })
+        );
+
+        let b_high = SendMessageBody::reply_markdown(md, "msg-42", 50_000);
+        assert_eq!(b_high.msg_seq, Some(10_000));
     }
 
     #[test]

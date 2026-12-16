@@ -2305,9 +2305,9 @@ const MAX_TRACKED_SESSIONS: usize = 200;
 /// 全局并发闸门满时的用户可见提示（P0）。
 ///
 /// 走**现有回复通道**（官方路径的被动回复 / OneBot 路径的 send_msg），
-/// 不引入新的用户可见文案风格。
-const OVERLOAD_TEXT: &str = "当前任务过多，请稍后再试";
-const SESSION_BUSY_TEXT: &str = "这个会话正在处理上一条消息，请稍后再试。";
+/// 遵循全仓统一的系统消息结构化风格（`✦ ◆ ◇ · ─`）。
+const OVERLOAD_TEXT: &str = "✦ 服务繁忙\n◇ 当前任务过多，请稍后再试";
+const SESSION_BUSY_TEXT: &str = "✦ 会话正忙\n◇ 上一条消息仍在处理中，请稍后再试";
 
 /// 每会话「运行中任务」计数（逐出保护，R20）。
 #[derive(Default)]
@@ -2769,7 +2769,7 @@ impl SessionStore {
 async fn stop_rollback_notice(agent: Option<&Agent>, signal: &crate::stop::StopSignal) -> String {
     signal.trigger();
     let Some(agent) = agent else {
-        return "已中断当前任务（本轮没有需要回滚的操作）。".to_string();
+        return "✦ 任务已中断\n◆ 回滚：本轮没有需要回滚的操作".to_string();
     };
     let outcome = agent
         .stop_and_rollback(signal, crate::stop::DEFAULT_STOP_DRAIN_TIMEOUT)
@@ -2778,27 +2778,27 @@ async fn stop_rollback_notice(agent: Option<&Agent>, signal: &crate::stop::StopS
         String::new()
     } else {
         format!(
-            "\n（注意：等待在途工具退出超时，仍有 {} 个操作未确认完全退出，请人工复核现场）",
+            "\n◇ 等待在途工具退出超时，仍有 {} 个操作未确认完全退出，请人工复核现场",
             outcome.remaining_in_flight
         )
     };
 
     if !outcome.had_operations {
-        return format!("已中断当前任务（本轮没有需要回滚的操作）。{drain_note}");
+        return format!("✦ 任务已中断\n◆ 回滚：本轮没有需要回滚的操作{drain_note}");
     }
 
     let r = &outcome.report;
     format!(
-        "已中断当前任务。\n回滚结果：{}{}{}",
+        "✦ 任务已中断\n◆ 回滚：{}{}{}",
         r.summary(),
         if r.is_clean() {
             String::new()
         } else {
             format!(
-                "\n（失败项：{}）",
+                "\n· 失败项：{}",
                 r.failures
                     .iter()
-                    .map(|(t, e)| format!("{} — {}", t, e))
+                    .map(|(t, e)| format!("{} ─ {}", t, e))
                     .collect::<Vec<_>>()
                     .join("；")
             )
@@ -4345,11 +4345,11 @@ async fn cmd_serve(
                     )
                     .await;
                     format!(
-                        "✅ 已核销确认码 {}（工具：{}，说明：{}）。",
+                        "✦ 已核销确认码\n◆ 确认码：{}\n◆ 工具：{}\n◆ 说明：{}",
                         entry.code, entry.tool_name, entry.summary
                     )
                 }
-                Err(reason) => format!("⚠️ 确认失败：{reason}"),
+                Err(reason) => format!("✦ 确认失败\n◆ 原因：{reason}"),
             };
             let action = match msg.kind {
                 yq_qq::MessageKind::Group => {
@@ -4376,14 +4376,15 @@ async fn cmd_serve(
                     chrono::Utc::now(),
                 );
                 format!(
-                    "🔒 已为高危动作 `{}` 生成确认码：{}（{} 秒内有效）。确认执行请回复：/confirm {}",
+                    "✦ 确认码已生成\n◆ 工具：{}\n◆ 确认码：{}\n· 有效期 {} 秒\n◇ 确认执行请回复 /confirm {}",
                     issued.tool_name,
                     issued.code,
                     app_cfg.remote_auth.confirm_ttl_secs,
                     issued.code
                 )
             } else {
-                "⚠️ 当前账号未列入 [remote_auth].admin_users，无法申请远程写操作确认码。".into()
+                "✦ 权限不足\n◇ 当前账号未列入 [remote_auth].admin_users，无法申请远程写操作确认码"
+                    .into()
             };
             let action = match msg.kind {
                 yq_qq::MessageKind::Group => {
@@ -4746,20 +4747,23 @@ async fn cmd_serve_official(probe: bool) -> Result<()> {
 
     let app_cfg = AppConfig::load();
 
-    // 配置文件优先，其次环境变量
+    // 配置文件优先，其次环境变量（但 [qq_official].markdown 开关始终生效）
     let official_cfg = if app_cfg.qq_official.is_configured() {
         app_cfg.qq_official.to_official()
     } else {
         yq_qqofficial::OfficialConfig::from_env()
             .context("未配置官方机器人：请在 ~/.yunqiagent/config.toml 的 [qq_official] 段填写 app_id / client_secret，或设置 QQ_OPEN_APPID / QQ_OPEN_SECRET 环境变量")?
+            .with_markdown(app_cfg.qq_official.markdown)
     };
     official_cfg.validate()?;
+    let markdown_enabled = official_cfg.markdown;
 
     println!("═══════════════════════════════════════════");
     println!("  yunqiagent QQ 官方机器人服务");
     println!("  AppID: {}", official_cfg.app_id);
     println!("  intents: {}", official_cfg.intents);
     println!("  沙箱: {}", official_cfg.sandbox);
+    println!("  Markdown 富文本直发: {}", markdown_enabled);
     println!("═══════════════════════════════════════════");
 
     // ── 连通性探测：取 token + 查机器人信息 ──
@@ -4904,6 +4908,7 @@ async fn cmd_serve_official(probe: bool) -> Result<()> {
             .map(|user_openid| life_cli::LifeNotifier::Official {
                 api: api.clone(),
                 user_openid,
+                markdown: markdown_enabled,
             });
     let life_loop = life_cli::wire_life_on_serve(&app_cfg, &pool, life_notifier);
 
@@ -4949,6 +4954,7 @@ async fn cmd_serve_official(probe: bool) -> Result<()> {
                     },
                     &seq_for_sweep,
                     &text,
+                    markdown_enabled,
                 )
                 .await
                 {
@@ -5025,19 +5031,21 @@ async fn cmd_serve_official(probe: bool) -> Result<()> {
                 (signal, s.agent_ref(&key))
             };
             let notice = stop_rollback_notice(agent_opt.as_deref(), &signal).await;
-            let plain = yq_qq::markdown_to_plain(&notice);
-            let body = yq_qqofficial::api::SendMessageBody::reply(
-                &plain,
+            let bodies = crate::notify::build_official_bodies(
+                &notice,
                 &msg.message_id,
-                next_seq(&msg_seq_counter),
+                || next_seq(&msg_seq_counter),
+                markdown_enabled,
             );
-            let _ = match msg.scene {
-                yq_qqofficial::adapter::Scene::Group => {
-                    api.send_group_message(msg.group_openid.as_deref().unwrap_or(""), &body)
-                        .await
-                }
-                _ => api.send_c2c_message(&msg.user_openid, &body).await,
-            };
+            for (_part, body) in bodies {
+                let _ = match msg.scene {
+                    yq_qqofficial::adapter::Scene::Group => {
+                        api.send_group_message(msg.group_openid.as_deref().unwrap_or(""), &body)
+                            .await
+                    }
+                    _ => api.send_c2c_message(&msg.user_openid, &body).await,
+                };
+            }
             continue;
         }
 
@@ -5048,18 +5056,13 @@ async fn cmd_serve_official(probe: bool) -> Result<()> {
             let response =
                 handle_official_command(&text, &key, &store, &sessions, &official_verbose).await;
 
-            let plain = yq_qq::markdown_to_plain(&response);
-            let parts = yq_qq::format_reply_with_limit(&plain, yq_qq::QQ_OFFICIAL_MAX_CHARS);
-            for (idx, part) in parts.iter().enumerate() {
-                let body = if idx == 0 && !msg.message_id.is_empty() {
-                    yq_qqofficial::api::SendMessageBody::reply(
-                        part,
-                        &msg.message_id,
-                        next_seq(&msg_seq_counter),
-                    )
-                } else {
-                    yq_qqofficial::api::SendMessageBody::text(part)
-                };
+            let bodies = crate::notify::build_official_bodies(
+                &response,
+                &msg.message_id,
+                || next_seq(&msg_seq_counter),
+                markdown_enabled,
+            );
+            for (_part, body) in bodies {
                 let r = match msg.scene {
                     yq_qqofficial::adapter::Scene::Group => {
                         api.send_group_message(msg.group_openid.as_deref().unwrap_or(""), &body)
@@ -5106,37 +5109,46 @@ async fn cmd_serve_official(probe: bool) -> Result<()> {
 
                 let Some(message_permit) = crate::gate::try_acquire_message_permit() else {
                     tracing::warn!("全局并发闸门已满，快速拒绝消息（会话 {key_owned}）");
-                    let plain = yq_qq::markdown_to_plain(OVERLOAD_TEXT);
-                    let body = yq_qqofficial::api::SendMessageBody::reply(
-                        &plain,
+                    for (_part, body) in crate::notify::build_official_bodies(
+                        OVERLOAD_TEXT,
                         &msg.message_id,
-                        next_seq(&seq_counter),
-                    );
-                    let _ = match msg.scene {
-                        yq_qqofficial::adapter::Scene::Group => {
-                            api.send_group_message(msg.group_openid.as_deref().unwrap_or(""), &body)
+                        || next_seq(&seq_counter),
+                        markdown_enabled,
+                    ) {
+                        let _ = match msg.scene {
+                            yq_qqofficial::adapter::Scene::Group => {
+                                api.send_group_message(
+                                    msg.group_openid.as_deref().unwrap_or(""),
+                                    &body,
+                                )
                                 .await
-                        }
-                        _ => api.send_c2c_message(&msg.user_openid, &body).await,
-                    };
+                            }
+                            _ => api.send_c2c_message(&msg.user_openid, &body).await,
+                        };
+                    }
                     return;
                 };
                 let _message_permit = message_permit;
 
                 let active_guard = store.lock().await.begin_active(&key_owned);
                 let Some(active_guard) = active_guard else {
-                    let body = yq_qqofficial::api::SendMessageBody::reply(
+                    for (_part, body) in crate::notify::build_official_bodies(
                         SESSION_BUSY_TEXT,
                         &msg.message_id,
-                        next_seq(&seq_counter),
-                    );
-                    let _ = match msg.scene {
-                        yq_qqofficial::adapter::Scene::Group => {
-                            api.send_group_message(msg.group_openid.as_deref().unwrap_or(""), &body)
+                        || next_seq(&seq_counter),
+                        markdown_enabled,
+                    ) {
+                        let _ = match msg.scene {
+                            yq_qqofficial::adapter::Scene::Group => {
+                                api.send_group_message(
+                                    msg.group_openid.as_deref().unwrap_or(""),
+                                    &body,
+                                )
                                 .await
-                        }
-                        _ => api.send_c2c_message(&msg.user_openid, &body).await,
-                    };
+                            }
+                            _ => api.send_c2c_message(&msg.user_openid, &body).await,
+                        };
+                    }
                     return;
                 };
 
@@ -5152,22 +5164,23 @@ async fn cmd_serve_official(probe: bool) -> Result<()> {
                                 0.0,
                                 false,
                             );
-                            let plain = yq_qq::markdown_to_plain(&in_char);
-                            let body = yq_qqofficial::api::SendMessageBody::reply(
-                                &plain,
+                            for (_part, body) in crate::notify::build_official_bodies(
+                                &in_char,
                                 &msg.message_id,
-                                next_seq(&seq_counter),
-                            );
-                            let _ = match msg.scene {
-                                yq_qqofficial::adapter::Scene::Group => {
-                                    api.send_group_message(
-                                        msg.group_openid.as_deref().unwrap_or(""),
-                                        &body,
-                                    )
-                                    .await
-                                }
-                                _ => api.send_c2c_message(&msg.user_openid, &body).await,
-                            };
+                                || next_seq(&seq_counter),
+                                markdown_enabled,
+                            ) {
+                                let _ = match msg.scene {
+                                    yq_qqofficial::adapter::Scene::Group => {
+                                        api.send_group_message(
+                                            msg.group_openid.as_deref().unwrap_or(""),
+                                            &body,
+                                        )
+                                        .await
+                                    }
+                                    _ => api.send_c2c_message(&msg.user_openid, &body).await,
+                                };
+                            }
                             return;
                         }
                     };
@@ -5184,7 +5197,8 @@ async fn cmd_serve_official(probe: bool) -> Result<()> {
                     msg.user_openid.clone(),
                     msg.message_id.clone(),
                     seq_counter.clone(),
-                );
+                )
+                .with_markdown(markdown_enabled);
 
                 let fut = handle_official_message(
                     msg,
@@ -5202,6 +5216,7 @@ async fn cmd_serve_official(probe: bool) -> Result<()> {
                     seq_counter,
                     ledger,
                     life_for_msg,
+                    markdown_enabled,
                 );
 
                 use futures_util::FutureExt;
@@ -5245,6 +5260,7 @@ async fn handle_official_message(
     seq_counter: Arc<std::sync::atomic::AtomicU32>,
     ledger: Arc<crate::delivery::DeliveryLedger>,
     life: Option<Arc<yq_life::LifeLoop>>,
+    markdown_enabled: bool,
 ) {
     let key = msg.session_key();
 
@@ -5256,7 +5272,8 @@ async fn handle_official_message(
         msg.user_openid.clone(),
         msg.message_id.clone(),
         seq_counter.clone(),
-    );
+    )
+    .with_markdown(markdown_enabled);
 
     // 会话 + 历史（读；冷启动/重启后内存为空时自动从 DB 恢复 Epoch 检查点 + 增量历史）
     let (session_id, mut history) = {
@@ -5348,19 +5365,20 @@ async fn handle_official_message(
             if t.trim().is_empty() {
                 continue;
             }
-            let plain = yq_qq::markdown_to_plain(&yq_qq::sanitize_or_replace(&t));
-            let parts = yq_qq::format_reply_with_limit(&plain, yq_qq::QQ_OFFICIAL_MAX_CHARS);
-            for part in parts {
-                let body = if first && !msg_id.is_empty() {
-                    first = false;
-                    yq_qqofficial::api::SendMessageBody::reply(
-                        &part,
-                        &msg_id,
-                        next_seq(&seq_for_progress),
-                    )
-                } else {
-                    yq_qqofficial::api::SendMessageBody::text(&part)
-                };
+            let sanitized = yq_qq::sanitize_or_replace(&t);
+            let reply_id = if first && !msg_id.is_empty() {
+                first = false;
+                msg_id.as_str()
+            } else {
+                ""
+            };
+            let bodies = crate::notify::build_official_bodies(
+                &sanitized,
+                reply_id,
+                || next_seq(&seq_for_progress),
+                markdown_enabled,
+            );
+            for (_part, body) in bodies {
                 let r = match scene {
                     yq_qqofficial::adapter::Scene::Group => {
                         api_for_progress
@@ -5432,19 +5450,20 @@ async fn handle_official_message(
                 "Agent 调用失败: {}",
                 receipt.message
             );
-            let notice = yq_qq::markdown_to_plain(&rendered);
-            let body = yq_qqofficial::api::SendMessageBody::reply(
-                &notice,
+            for (_part, body) in crate::notify::build_official_bodies(
+                &rendered,
                 &msg.message_id,
-                next_seq(&seq_counter),
-            );
-            let _ = match msg.scene {
-                yq_qqofficial::adapter::Scene::Group => {
-                    api.send_group_message(msg.group_openid.as_deref().unwrap_or(""), &body)
-                        .await
-                }
-                _ => api.send_c2c_message(&msg.user_openid, &body).await,
-            };
+                || next_seq(&seq_counter),
+                markdown_enabled,
+            ) {
+                let _ = match msg.scene {
+                    yq_qqofficial::adapter::Scene::Group => {
+                        api.send_group_message(msg.group_openid.as_deref().unwrap_or(""), &body)
+                            .await
+                    }
+                    _ => api.send_c2c_message(&msg.user_openid, &body).await,
+                };
+            }
             return;
         }
     };
@@ -5526,6 +5545,7 @@ async fn handle_official_message(
             },
             &seq_counter,
             &bubble.text,
+            markdown_enabled,
         )
         .await
         {
@@ -5567,6 +5587,7 @@ async fn send_with_ledger(
     route: SendRoute<'_>,
     seq_counter: &std::sync::atomic::AtomicU32,
     text: &str,
+    markdown_enabled: bool,
 ) -> Result<(), String> {
     let SendRoute {
         group_openid,
@@ -5580,8 +5601,13 @@ async fn send_with_ledger(
     // 实测模型偶发输出 Hermes 风格的会话压缩摘要（训练数据里见过类似产物），
     // 对用户来说是"bot 突然说莫名其妙的话"。这里在发送前拦下并换成诚实说明。
     let sanitized = yq_qq::sanitize_or_replace(text);
-    let plain = yq_qq::markdown_to_plain(&sanitized);
-    let parts = yq_qq::format_reply_with_limit(&plain, yq_qq::QQ_OFFICIAL_MAX_CHARS);
+    let items = crate::notify::build_official_bodies(
+        &sanitized,
+        reply_to,
+        || next_seq(seq_counter),
+        markdown_enabled,
+    );
+    let total_parts = items.len();
 
     let scene_str = match scene {
         yq_qqofficial::adapter::Scene::Group => "group",
@@ -5590,7 +5616,7 @@ async fn send_with_ledger(
     };
     let target = group_openid.unwrap_or(user_openid);
 
-    for (idx, part) in parts.iter().enumerate() {
+    for (idx, (part, body)) in items.iter().enumerate() {
         // ① 发送前：登记待投递（即使这之后立刻崩溃，也能被找回）
         let mut ledger_id = None;
         if let Some(l) = ledger {
@@ -5620,18 +5646,12 @@ async fn send_with_ledger(
             }
         }
 
-        let body = if idx == 0 && !reply_to.is_empty() {
-            yq_qqofficial::api::SendMessageBody::reply(part, reply_to, next_seq(seq_counter))
-        } else {
-            yq_qqofficial::api::SendMessageBody::text(part)
-        };
-
         let result = match scene {
             yq_qqofficial::adapter::Scene::Group => {
-                api.send_group_message(group_openid.unwrap_or(""), &body)
+                api.send_group_message(group_openid.unwrap_or(""), body)
                     .await
             }
-            _ => api.send_c2c_message(user_openid, &body).await,
+            _ => api.send_c2c_message(user_openid, body).await,
         };
 
         // ③ 收尾：成功记 delivered，失败记 failed
@@ -5645,7 +5665,7 @@ async fn send_with_ledger(
                 tracing::error!(
                     "❌ 回复发送失败（第 {}/{} 片）: {}",
                     idx + 1,
-                    parts.len(),
+                    total_parts,
                     e
                 );
                 if let Err(le) = l.mark_failed(id).await {
@@ -5657,7 +5677,7 @@ async fn send_with_ledger(
                 tracing::error!(
                     "❌ 回复发送失败（第 {}/{} 片）: {}",
                     idx + 1,
-                    parts.len(),
+                    total_parts,
                     e
                 );
                 return Err(e.to_string());
@@ -5768,14 +5788,20 @@ fn classify_repl_input(input: &str) -> ReplIntent {
 /// 文案一律取自 `yq_qq` 的共享构造函数，与 QQ serve 路径同一来源。
 /// `/stop` 由主循环更早处处理，不到这里。
 fn handle_repl_command(input: &str, agent: &Agent) -> ReplCommand {
+    let provider = agent.provider();
     match classify_repl_input(input) {
         ReplIntent::PassThrough => ReplCommand::PassThrough,
         ReplIntent::VerboseUnsupported => ReplCommand::Handled(
-            "详细汇报是 QQ 服务端专属功能，REPL 里每轮进度本来就直接打印，无需开关。".to_string(),
+            "✦ 仅服务端支持\n◆ 命令：/verbose\n◇ REPL 默认直接输出每轮进度，无需开关".to_string(),
         ),
-        ReplIntent::ShowModel => ReplCommand::Handled(yq_qq::model_text(&agent.model())),
+        ReplIntent::ShowModel => {
+            ReplCommand::Handled(yq_qq::model_text(&agent.model(), provider.as_deref()))
+        }
         ReplIntent::SetModel(name) => match agent.set_model(&name) {
-            Ok(()) => ReplCommand::Handled(yq_qq::model_switched_text(&agent.model())),
+            Ok(()) => ReplCommand::Handled(yq_qq::model_switched_text(
+                &agent.model(),
+                provider.as_deref(),
+            )),
             Err(e) => ReplCommand::Handled(yq_qq::model_switch_failed_text(&e.to_string())),
         },
         ReplIntent::Usage => {
@@ -5788,7 +5814,10 @@ fn handle_repl_command(input: &str, agent: &Agent) -> ReplCommand {
             ))
         }
         ReplIntent::Compress => ReplCommand::Compress,
-        ReplIntent::ResetHistory => ReplCommand::ResetHistory(yq_qq::new_conversation_text()),
+        ReplIntent::ResetHistory => ReplCommand::ResetHistory(yq_qq::new_conversation_text(
+            Some(&agent.model()),
+            provider.as_deref(),
+        )),
         ReplIntent::Help => ReplCommand::Handled(yq_qq::help_text()),
         ReplIntent::Unknown(name) => ReplCommand::Handled(yq_qq::unknown_command_text(&name)),
     }
@@ -5895,20 +5924,21 @@ async fn handle_official_command(
     // 切换与用量互不串扰）
     let agent = match s.agent_for(key) {
         Ok(agent) => agent,
-        Err(e) => return format!("（内部错误：{e}）"),
+        Err(e) => return format!("✦ 内部错误\n◆ 原因：{e}"),
     };
+    let provider = agent.provider();
 
     match cmd {
         Command::New => {
             sess.reset(key);
             s.histories.remove(key);
-            yq_qq::new_conversation_text()
+            yq_qq::new_conversation_text(Some(&agent.model()), provider.as_deref())
         }
 
-        Command::ShowModel => yq_qq::model_text(&agent.model()),
+        Command::ShowModel => yq_qq::model_text(&agent.model(), provider.as_deref()),
 
         Command::SetModel(name) => match agent.set_model(&name) {
-            Ok(()) => yq_qq::model_switched_text(&agent.model()),
+            Ok(()) => yq_qq::model_switched_text(&agent.model(), provider.as_deref()),
             Err(e) => yq_qq::model_switch_failed_text(&e.to_string()),
         },
 
@@ -5954,7 +5984,7 @@ async fn compress_history(key: &str, store: &Arc<tokio::sync::Mutex<SessionStore
         let mut s = store.lock().await;
         let agent = match s.agent_for(key) {
             Ok(agent) => agent,
-            Err(e) => return format!("（内部错误：{e}）"),
+            Err(e) => return format!("✦ 内部错误\n◆ 原因：{e}"),
         };
         let history = s.history_of(key);
         (agent, history)
