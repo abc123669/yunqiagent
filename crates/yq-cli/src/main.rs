@@ -2165,11 +2165,14 @@ pub(crate) fn remind_fn_for(pool: sqlx::PgPool) -> yq_core::tools::remind::Remin
                         "qq" => "到点走远程通道推送，推不出去会降级落本地收件箱",
                         _ => "到点本地收件箱与远程通道各投一份",
                     };
+                    // 重复规则的人话名与 `life remind`、通知正文共用
+                    // `yq_life::reminders::repeat_label`，不各写一份 match。
                     let repeat_note = match repeat_rule {
                         None => String::new(),
-                        Some("daily") => format!("，每天重复{rolled_note}"),
-                        Some("weekdays") => format!("，每个工作日重复{rolled_note}"),
-                        Some(other) => format!("，重复规则 {other}{rolled_note}"),
+                        Some(rule) => match yq_life::reminders::repeat_label(rule) {
+                            Some(label) => format!("，{label}重复{rolled_note}"),
+                            None => format!("，重复规则 {rule}{rolled_note}"),
+                        },
                     };
                     Ok(format!(
                         "⏰ 已记下（id {}）：{}（本机时区）提醒「{}」，渠道 {channel}{repeat_note} —— {deliver}",
@@ -2199,12 +2202,13 @@ pub(crate) fn remind_fn_for(pool: sqlx::PgPool) -> yq_core::tools::remind::Remin
                         if all { "全部" } else { "未到点" }
                     );
                     for r in rows {
-                        // 重复规则跟状态一起列出来：用户一眼能看出哪条是每天响的。
-                        let repeat = match r.repeat_rule.as_deref() {
-                            Some("daily") => " · 每天",
-                            Some("weekdays") => " · 每个工作日",
-                            _ => "",
-                        };
+                        // 重复规则跟状态一起列出来：用户一眼能看出哪条是每天 / 每周三响的。
+                        let repeat = r
+                            .repeat_rule
+                            .as_deref()
+                            .and_then(yq_life::reminders::repeat_label)
+                            .map(|label| format!(" · {label}"))
+                            .unwrap_or_default();
                         out.push_str(&format!(
                             "\n- {} · {}{} · {} · id {}",
                             r.due_at
@@ -2267,11 +2271,12 @@ pub(crate) fn remind_fn_for(pool: sqlx::PgPool) -> yq_core::tools::remind::Remin
                             yq_redact::redact_secrets(&format!("写库失败: {error}"))
                         })?;
                     Ok(if moved {
-                        let repeat = match existing.repeat_rule.as_deref() {
-                            Some("daily") => " · 每天",
-                            Some("weekdays") => " · 每个工作日",
-                            _ => "",
-                        };
+                        let repeat = existing
+                            .repeat_rule
+                            .as_deref()
+                            .and_then(yq_life::reminders::repeat_label)
+                            .map(|label| format!(" · {label}"))
+                            .unwrap_or_default();
                         format!(
                             "⏰ 已改到 {}（本机时区）：{}{repeat}（id {uuid}，内容与渠道没动）",
                             due_at

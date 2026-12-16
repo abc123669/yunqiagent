@@ -316,6 +316,14 @@ mod tests {
     }
 
     #[test]
+    fn embedded_migrations_include_weekly_reminder_repeat() {
+        assert!(
+            MIGRATOR.iter().any(|migration| migration.version == 30),
+            "030 必须把「每周几」放进 life_reminders.repeat_rule 的检查约束"
+        );
+    }
+
+    #[test]
     fn embedded_migrations_include_partition_safety() {
         // 007 = DEFAULT 分区 + 预建月分区，少了它 12-01 起写入必炸
         assert!(MIGRATOR.iter().any(|migration| migration.version == 7));
