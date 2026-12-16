@@ -34,7 +34,7 @@ use super::{Tool, ToolDefinition};
 use crate::error::ToolError;
 
 /// 参数 JSON Schema —— 编译期字面量，直接进固定区。
-pub const REMIND_INPUT_SCHEMA: &str = r#"{"type":"object","properties":{"action":{"type":"string","enum":["add","list","cancel","reschedule"],"description":"add=设一条提醒；list=看看还有哪些没到点；cancel=撤掉一条；reschedule=把一条还没到点的提醒改到新时刻（同一条，不新建）"},"content":{"type":"string","description":"到点要说的话（1..=500 字符），如「给妈妈打电话」"},"when":{"type":"string","description":"什么时候提醒：+15m / in 2h / 1d，或带时区偏移的 RFC3339（如 2026-12-14T09:00:00+08:00）。相对时长按本机当前时间算；reschedule 用它给新的时刻"},"channel":{"type":"string","enum":["local","qq","both"],"description":"投递渠道，缺省跟随入口：终端入口缺省 local（落本机通知收件箱，yq notices / TUI 都能看到），远程入口（QQ / 官方私聊 / Telegram）缺省 qq（到点回推当前聊天，推不出去降级落本地收件箱）"},"repeat":{"type":"string","enum":["none","daily","weekdays"],"description":"重复：none=只响一次（缺省），daily=每天同一钟点，weekdays=每个工作日（跳过周六周日，适合「每天上班提醒我打卡」）。重复提醒到点响完自动推下一次，不用重设"},"id":{"type":"string","description":"cancel / reschedule 要操作的提醒 id（UUID，从 list 结果里拿）"},"all":{"type":"boolean","description":"list 时是否连已送达、已取消的一起列，缺省只看未到点"},"limit":{"type":"integer","description":"list 条数上限 1..=50，缺省 10"}},"required":["action"]}"#;
+pub const REMIND_INPUT_SCHEMA: &str = r#"{"type":"object","properties":{"action":{"type":"string","enum":["add","list","cancel","reschedule"],"description":"add=设一条提醒；list=看看还有哪些没到点；cancel=撤掉一条；reschedule=把一条还没到点的提醒改到新时刻（同一条，不新建）"},"content":{"type":"string","description":"到点要说的话（1..=500 字符），如「给妈妈打电话」"},"when":{"type":"string","description":"什么时候提醒：+15m / in 2h / 1d，或带时区偏移的 RFC3339（如 2026-12-14T09:00:00+08:00）。相对时长按本机当前时间算；reschedule 用它给新的时刻"},"channel":{"type":"string","enum":["local","qq","both"],"description":"投递渠道，缺省跟随入口：终端入口缺省 local（落本机通知收件箱，yq notices / TUI 都能看到），远程入口（QQ / 官方私聊 / Telegram）缺省 qq（到点回推当前聊天，推不出去降级落本地收件箱）"},"repeat":{"type":"string","enum":["none","daily","weekdays","weekly"],"description":"重复：none=只响一次（缺省），daily=每天同一钟点，weekdays=每个工作日（跳过周六周日），weekly=每周某一天（必须同时给 weekday，如「每周三交周报」）。重复提醒到点响完自动推下一次，不用重设"},"weekday":{"type":"string","enum":["mon","tue","wed","thu","fri","sat","sun"],"description":"repeat=weekly 时是星期几；其它情况不要传"},"id":{"type":"string","description":"cancel / reschedule 要操作的提醒 id（UUID，从 list 结果里拿）"},"all":{"type":"boolean","description":"list 时是否连已送达、已取消的一起列，缺省只看未到点"},"limit":{"type":"integer","description":"list 条数上限 1..=50，缺省 10"}},"required":["action"]}"#;
 
 /// 未接线时的描述（诚实披露）。
 pub const REMIND_PLACEHOLDER_DESCRIPTION: &str =
@@ -266,19 +266,60 @@ pub fn parse_op_with_default(args: &Value, default_channel: &str) -> Result<Remi
                     }
                 }
             };
+            let weekday = args
+                .get("weekday")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|raw| !raw.is_empty())
+                .map(str::to_ascii_lowercase);
             let repeat = match args.get("repeat").and_then(Value::as_str) {
                 None => None,
                 Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
                     "" | "none" | "once" => None,
                     "daily" => Some("daily".to_string()),
                     "weekdays" => Some("weekdays".to_string()),
+                    "weekly" => {
+                        // 「每周」不带周几就不落地：猜一天会让提醒在用户没预期的日子响。
+                        let Some(day) = weekday.as_deref() else {
+                            return Err(ToolError::InvalidArguments(
+                                "repeat=weekly 必须同时给 weekday（mon..sun），例如「每周三交周报」"
+                                    .to_string(),
+                            ));
+                        };
+                        let number = match day {
+                            "mon" | "monday" | "1" => 1,
+                            "tue" | "tues" | "tuesday" | "2" => 2,
+                            "wed" | "weds" | "wednesday" | "3" => 3,
+                            "thu" | "thur" | "thurs" | "thursday" | "4" => 4,
+                            "fri" | "friday" | "5" => 5,
+                            "sat" | "saturday" | "6" => 6,
+                            "sun" | "sunday" | "7" => 7,
+                            other => {
+                                return Err(ToolError::InvalidArguments(format!(
+                                    "非法 weekday `{other}`（可选：mon / tue / wed / thu / fri / sat / sun）"
+                                )));
+                            }
+                        };
+                        Some(format!("weekly:{number}"))
+                    }
                     other => {
                         return Err(ToolError::InvalidArguments(format!(
-                            "非法重复规则 `{other}`（可选：none / daily / weekdays）"
+                            "非法重复规则 `{other}`（可选：none / daily / weekdays / weekly）"
                         )));
                     }
                 },
             };
+            // weekday 只在 repeat=weekly 时有意义：传了却忽略等于悄悄改用户的意思。
+            if weekday.is_some()
+                && !repeat
+                    .as_deref()
+                    .is_some_and(|rule| rule.starts_with("weekly:"))
+            {
+                return Err(ToolError::InvalidArguments(
+                    "weekday 只在 repeat=weekly 时有效；要每周固定某天，请把 repeat 设成 weekly"
+                        .to_string(),
+                ));
+            }
             Ok(RemindOp::Add {
                 content: content.to_string(),
                 when: when.to_string(),
@@ -483,6 +524,70 @@ mod tests {
     }
 
     #[test]
+    fn add_weekly_needs_a_weekday_and_never_guesses_one() {
+        // 「每周三交周报」：repeat=weekly + weekday=wed 落成 `weekly:3`
+        match parse_op(&json!({
+            "action": "add",
+            "content": "交周报",
+            "when": "+1h",
+            "repeat": "weekly",
+            "weekday": "wed"
+        }))
+        .expect("应解析成功")
+        {
+            RemindOp::Add { repeat, .. } => assert_eq!(repeat.as_deref(), Some("weekly:3")),
+            other => panic!("应当是 add：{other:?}"),
+        }
+        // 大小写 / 全称 / 数字都认；周日可以用 7 或 sun。
+        for (raw, want) in [
+            ("MON", "weekly:1"),
+            ("Sunday", "weekly:7"),
+            ("7", "weekly:7"),
+        ] {
+            match parse_op(&json!({
+                "action": "add",
+                "content": "交周报",
+                "when": "+1h",
+                "repeat": "weekly",
+                "weekday": raw
+            }))
+            .expect("应解析成功")
+            {
+                RemindOp::Add { repeat, .. } => assert_eq!(repeat.as_deref(), Some(want)),
+                other => panic!("应当是 add：{other:?}"),
+            }
+        }
+        // 只说「每周」不说周几：当场问清楚，不猜今天。
+        assert!(matches!(
+            parse_op(
+                &json!({"action": "add", "content": "交周报", "when": "+1h", "repeat": "weekly"})
+            ),
+            Err(ToolError::InvalidArguments(_))
+        ));
+        assert!(matches!(
+            parse_op(&json!({
+                "action": "add", "content": "交周报", "when": "+1h",
+                "repeat": "weekly", "weekday": "holiday"
+            })),
+            Err(ToolError::InvalidArguments(_))
+        ));
+        // weekday 传了却被忽略等于悄悄改用户的意思：非 weekly 时也拒绝。
+        assert!(matches!(
+            parse_op(&json!({
+                "action": "add", "content": "交周报", "when": "+1h",
+                "repeat": "daily", "weekday": "wed"
+            })),
+            Err(ToolError::InvalidArguments(_))
+        ));
+        assert!(matches!(
+            parse_op(&json!({
+                "action": "add", "content": "交周报", "when": "+1h", "weekday": "wed"
+            })),
+            Err(ToolError::InvalidArguments(_))
+        ));
+    }
+
+    #[test]
     fn add_rejects_overlong_content() {
         let long = "字".repeat(MAX_CONTENT_CHARS + 1);
         assert!(matches!(
@@ -625,10 +730,15 @@ mod tests {
             schema["properties"]["channel"]["enum"],
             json!(["local", "qq", "both"])
         );
-        // 重复规则只开放这两档语义 +「不重复」：库里的检查约束与它同源。
+        // 重复规则：三档语义 +「不重复」；weekly 必须配 weekday，
+        // 库里的检查约束（迁移 030）与 `normalize_repeat` 同源。
         assert_eq!(
             schema["properties"]["repeat"]["enum"],
-            json!(["none", "daily", "weekdays"])
+            json!(["none", "daily", "weekdays", "weekly"])
+        );
+        assert_eq!(
+            schema["properties"]["weekday"]["enum"],
+            json!(["mon", "tue", "wed", "thu", "fri", "sat", "sun"])
         );
     }
 

@@ -205,7 +205,7 @@ pub enum RemindAction {
         /// 关联会话键（可选）
         #[arg(long)]
         session: Option<String>,
-        /// 重复规则：none（默认，只响一次）/ daily（每天同一钟点）/ weekdays（每个工作日）
+        /// 重复规则：none（默认，只响一次）/ daily（每天同一钟点）/ weekdays（每个工作日）/ 每周三（也可写 weekly:wed、weekly:3）
         #[arg(long)]
         repeat: Option<String>,
     },

@@ -103,20 +103,101 @@ pub fn normalize_channel(raw: &str) -> Result<&'static str, String> {
     }
 }
 
+/// 每周重复的七个取值：`weekly:1` = 周一 … `weekly:7` = 周日。
+///
+/// 写成固定字符串表（而不是拼一个 `String`）是为了让 [`normalize_repeat`] 的返回
+/// 仍是 `&'static str`：接线侧（工具、CLI）签名与迁移 029 时期一致，不必为一个新
+/// 规则改动整条调用链。编号跟 ISO-8601 与 `chrono::Weekday::number_from_monday`
+/// 对齐，存进 `repeat_rule` 仍是纯文本，库侧只放宽检查约束（迁移 030）。
+pub const WEEKLY_RULES: [&str; 7] = [
+    "weekly:1", "weekly:2", "weekly:3", "weekly:4", "weekly:5", "weekly:6", "weekly:7",
+];
+
+/// 周几的人话名（下标 = ISO 编号 - 1）：`weekly:3` → 「每周三」。
+const WEEKLY_LABELS: [&str; 7] = [
+    "每周一",
+    "每周二",
+    "每周三",
+    "每周四",
+    "每周五",
+    "每周六",
+    "每周日",
+];
+
+/// 把「周几」的各种说法收敛成 ISO 编号（周一 = 1 … 周日 = 7）。
+///
+/// 模型可能给 `wed` / `3` / `周三`，人可能敲 `每周三`：都在这里归一到同一个数，
+/// 认不出来的返回 `None`，由调用方如实报错，而不是猜一个日子。
+fn weekday_number(token: &str) -> Option<usize> {
+    let token = token.trim();
+    let lowered = token.to_ascii_lowercase();
+    match lowered.as_str() {
+        "1" | "mon" | "monday" | "一" | "周一" | "星期一" => Some(1),
+        "2" | "tue" | "tues" | "tuesday" | "二" | "周二" | "星期二" => Some(2),
+        "3" | "wed" | "weds" | "wednesday" | "三" | "周三" | "星期三" => Some(3),
+        "4" | "thu" | "thur" | "thurs" | "thursday" | "四" | "周四" | "星期四" => Some(4),
+        "5" | "fri" | "friday" | "五" | "周五" | "星期五" => Some(5),
+        "6" | "sat" | "saturday" | "六" | "周六" | "星期六" => Some(6),
+        "7" | "0" | "sun" | "sunday" | "日" | "天" | "周日" | "周天" | "星期日" | "星期天" => {
+            Some(7)
+        }
+        _ => None,
+    }
+}
+
+/// 规则是不是「每周几」，是的话给出 ISO 编号。
+fn weekly_number(rule: &str) -> Option<usize> {
+    WEEKLY_RULES
+        .iter()
+        .position(|known| *known == rule)
+        .map(|idx| idx + 1)
+}
+
+/// 重复规则的人话标签：`daily` → 「每天」，`weekly:3` → 「每周三」。
+///
+/// 未知规则返回 `None`，调用方仍能把原样字符串写出去 —— 老库里若有一条
+/// 手写的怪规则，展示时不该变成空白。
+pub fn repeat_label(rule: &str) -> Option<&'static str> {
+    match rule {
+        "daily" => Some("每天"),
+        "weekdays" => Some("每个工作日"),
+        other => weekly_number(other).map(|number| WEEKLY_LABELS[number - 1]),
+    }
+}
+
 /// 校验并规范化重复规则。
 ///
-/// 接受英文语义名（`daily` / `weekdays`）与几常见的中文说法（`每天` / `每个工作日`），
-/// 空串、`none`、`once` 都表示「只响一次」—— 与迁移 026 的 `NULL` 同义，
-/// 老数据不需要回填。
+/// 接受英文语义名（`daily` / `weekdays` / `weekly:wed`）与几常见的中文说法
+/// （`每天` / `每个工作日` / `每周三`），空串、`none`、`once` 都表示「只响一次」
+/// —— 与迁移 026 的 `NULL` 同义，老数据不需要回填。
+///
+/// 「每周」不带周几时**拒绝**并且说清缺什么：猜一天（比如今天）会让提醒在用户
+/// 没预期的日子响，比当场问一句糟得多。
 pub fn normalize_repeat(raw: &str) -> Result<Option<&'static str>, String> {
     let lowered = raw.trim().to_ascii_lowercase();
     match lowered.as_str() {
         "" | "none" | "once" | "一次" | "不重复" => Ok(None),
         "daily" | "day" | "每天" | "每日" => Ok(Some("daily")),
         "weekdays" | "weekday" | "工作日" | "每个工作日" => Ok(Some("weekdays")),
-        other => Err(format!(
-            "不支持的重复规则 `{other}`（可选：daily / weekdays，留空即只响一次）"
-        )),
+        "weekly" | "week" | "每周" | "每星期" => {
+            Err("「每周」得说清周几（如「每周三」/ `weekly:wed`），否则不知道哪一天响".to_string())
+        }
+        other => {
+            // `weekly:3` / `weekly:wed` / `每周三` / `周三` / `星期三` 都收。
+            let day = other
+                .strip_prefix("weekly:")
+                .or_else(|| other.strip_prefix("每周"))
+                .or_else(|| other.strip_prefix("每星期"))
+                .or_else(|| other.strip_prefix("周"))
+                .or_else(|| other.strip_prefix("星期"))
+                .and_then(weekday_number);
+            match day {
+                Some(number) => Ok(Some(WEEKLY_RULES[number - 1])),
+                None => Err(format!(
+                    "不支持的重复规则 `{other}`（可选：daily / weekdays / weekly:<周几>，留空即只响一次）"
+                )),
+            }
+        }
     }
 }
 
@@ -139,10 +220,27 @@ pub fn next_occurrence_after<Tz: TimeZone>(
 ) -> Option<DateTime<Utc>> {
     let local = scheduled.with_timezone(tz).naive_local();
     let mut candidate = local;
-    // 最多翻 8 天：weekdays 最坏也只是跳过周末，正常两天内必命中。
+    // 每周几：只在这一天响（`weekly:3` = 每周三）。
+    // 显式映射而不靠 `Weekday::try_from(u8)`：那个转换的编号基准（周日起还是
+    // 周一起）是外部约定，写死在 match 里不必哪天被它悄悄带偏一天。
+    let weekly = weekly_number(rule).map(|number| match number {
+        1 => Weekday::Mon,
+        2 => Weekday::Tue,
+        3 => Weekday::Wed,
+        4 => Weekday::Thu,
+        5 => Weekday::Fri,
+        6 => Weekday::Sat,
+        _ => Weekday::Sun,
+    });
+    // 最多翻 8 天：weekdays 最坏也只是跳过周末、weekly 最坏等 7 天，都够。
     for _ in 0..8 {
         candidate += ChronoDuration::days(1);
         if rule == "weekdays" && matches!(candidate.weekday(), Weekday::Sat | Weekday::Sun) {
+            continue;
+        }
+        if let Some(target) = weekly
+            && candidate.weekday() != target
+        {
             continue;
         }
         match tz.from_local_datetime(&candidate) {
@@ -202,11 +300,14 @@ pub fn align_repeat_due<Tz: TimeZone>(
 
 /// 格式化单条提醒展示文本。
 pub fn format_reminder_notice(reminder: &Reminder) -> String {
-    let repeat = match reminder.repeat_rule.as_deref() {
-        Some("daily") => "，每天",
-        Some("weekdays") => "，每个工作日",
-        _ => "",
-    };
+    // 重复规则的人话标签与工具 / CLI 共用一处（`repeat_label`），
+    // 不会出现「工具说每周三、通知上什么都没写」这种两边不一致。
+    let repeat = reminder
+        .repeat_rule
+        .as_deref()
+        .and_then(repeat_label)
+        .map(|label| format!("，{label}"))
+        .unwrap_or_default();
     // 时间一律按**本机时区**写，并带上明确偏移：通知是给人看的，
     // 「计划 01:00 UTC」对东八区用户等于凭空多换算一次，还会误以为设错了。
     // 偏移保留下来，跨时区或换机器后仍然能还原成绝对时刻，不会产生歧义。
@@ -598,6 +699,107 @@ mod tests {
         assert_eq!(normalize_repeat("每个工作日").unwrap(), Some("weekdays"));
         assert!(normalize_repeat("hourly").is_err());
         assert!(normalize_repeat("每两小时").is_err());
+    }
+
+    #[test]
+    fn normalize_repeat_accepts_every_weekday_spelling() {
+        // 「每周三」的四种说法收敛到同一个库里取值（工具给 `weekly:wed`，
+        // 人敲「每周三」，CLI 也吃 —— 三者必须落在同一个字符串上）。
+        for raw in [
+            "weekly:wed",
+            "weekly:3",
+            "每周三",
+            "周三",
+            "星期三",
+            "WEEKLY:WED",
+        ] {
+            assert_eq!(
+                normalize_repeat(raw).unwrap(),
+                Some("weekly:3"),
+                "`{raw}` 应归一成 weekly:3"
+            );
+        }
+        assert_eq!(normalize_repeat("每周日").unwrap(), Some("weekly:7"));
+        assert_eq!(normalize_repeat("每周天").unwrap(), Some("weekly:7"));
+        assert_eq!(normalize_repeat("weekly:mon").unwrap(), Some("weekly:1"));
+
+        // 「每周」不说周几：拒绝并说清缺什么，绝不猜成「今天」。
+        for raw in ["weekly", "每周", "每星期"] {
+            let err = normalize_repeat(raw).expect_err("缺周几必须报错");
+            assert!(err.contains("周几"), "报错要说清缺周几：{err}");
+        }
+        // 认不出的周几照样拒绝。
+        assert!(normalize_repeat("每周八").is_err());
+        assert!(normalize_repeat("weekly:8").is_err());
+        assert!(normalize_repeat("weekly:holiday").is_err());
+    }
+
+    #[test]
+    fn weekly_occurrence_lands_on_the_same_weekday_and_wall_clock() {
+        let tz = FixedOffset::east_opt(8 * 3600).unwrap();
+        // 2026-12-14（周一）09:00 +08:00 设的「每周三 09:00」：
+        // 下一次是 12-16 周三 09:00，而不是「+24 小时」的周二。
+        let monday = DateTime::parse_from_rfc3339("2026-12-14T01:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let next = next_occurrence_after(monday, "weekly:3", &tz).expect("weekly 应有下一次");
+        assert_eq!(
+            next.with_timezone(&tz).format("%Y-%m-%d %H:%M").to_string(),
+            "2026-12-16 09:00"
+        );
+
+        // 就在当天（周三 10:00）响过之后再推：下一次是**下周三同一钟点**，
+        // 不会「今天稍后再响一次」，也不会把钟点挪成别的时刻。
+        let wednesday = DateTime::parse_from_rfc3339("2026-12-16T02:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let next = next_occurrence_after(wednesday, "weekly:3", &tz).expect("weekly 应有下一次");
+        assert_eq!(
+            next.with_timezone(&tz).format("%Y-%m-%d %H:%M").to_string(),
+            "2026-12-23 10:00"
+        );
+
+        // 周日之后回到下周一：`weekly:1` 不会跳过整整一周。
+        let sunday = DateTime::parse_from_rfc3339("2026-12-20T01:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let next = next_occurrence_after(sunday, "weekly:1", &tz).expect("weekly 应有下一次");
+        assert_eq!(
+            next.with_timezone(&tz).format("%Y-%m-%d %H:%M").to_string(),
+            "2026-12-21 09:00"
+        );
+    }
+
+    #[test]
+    fn weekly_due_skips_weeks_missed_while_asleep() {
+        let tz = FixedOffset::east_opt(8 * 3600).unwrap();
+        // 12-16 周三设的「每周三 09:00」，关机到 12-31 才开机：
+        // 不补发两周前的两次，只推最近的一次未来时刻（12-30 已过 → 01-06）。
+        let scheduled = DateTime::parse_from_rfc3339("2026-12-16T01:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let now = DateTime::parse_from_rfc3339("2026-12-31T04:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let next = next_due_after(scheduled, "weekly:3", now, &tz).expect("应有下一次");
+        assert_eq!(
+            next.with_timezone(&tz).format("%Y-%m-%d %H:%M").to_string(),
+            "2027-01-06 09:00"
+        );
+    }
+
+    #[test]
+    fn repeat_label_covers_every_known_rule() {
+        assert_eq!(repeat_label("daily"), Some("每天"));
+        assert_eq!(repeat_label("weekdays"), Some("每个工作日"));
+        for (idx, rule) in WEEKLY_RULES.iter().enumerate() {
+            let label = repeat_label(rule).expect("每条每周规则都要有人话标签");
+            assert!(label.starts_with("每周"), "{rule} → {label}");
+            assert_eq!(label, WEEKLY_LABELS[idx]);
+        }
+        // 未知规则不给标签：调用方会退回原样字符串，不能变成空白。
+        assert_eq!(repeat_label("weekly:8"), None);
+        assert_eq!(repeat_label(""), None);
     }
 
     #[test]
