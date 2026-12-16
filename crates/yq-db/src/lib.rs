@@ -98,8 +98,133 @@ impl DbError {
 /// 连接池默认最大连接数 —— 与 SPEC 第五节 `max_connections = 20` 对齐。
 pub const DEFAULT_MAX_CONNECTIONS: u32 = 20;
 
+/// 连接池默认最小常驻连接数。
+pub const DEFAULT_MIN_CONNECTIONS: u32 = 1;
+
+/// 获取连接超时默认值（秒）。
+pub const DEFAULT_ACQUIRE_TIMEOUT_SECS: u64 = 10;
+
+/// 空闲连接回收时间默认值（秒）。
+pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 600;
+
+/// 单连接最大生命周期默认值（秒）。
+pub const DEFAULT_MAX_LIFETIME_SECS: u64 = 1800;
+
 /// 服务端语句超时默认值（秒）。见 [`connect`] 文档。
 pub const DEFAULT_STATEMENT_TIMEOUT_SECS: u64 = 15;
+
+/// PostgreSQL 连接池可配置参数（全字段 `#[serde(default)]`，保持 SPEC 默认行为）。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct DbPoolConfig {
+    /// 最大连接数（默认 20；支持 `YQ_DB_MAX_CONNECTIONS`）
+    pub max_connections: u32,
+    /// 最小常驻连接数（默认 1；支持 `YQ_DB_MIN_CONNECTIONS`）
+    pub min_connections: u32,
+    /// 获取连接超时秒数（默认 10；支持 `YQ_DB_ACQUIRE_TIMEOUT_SECS`）
+    pub acquire_timeout_secs: u64,
+    /// 空闲连接超时秒数（默认 600，0 表示禁用；支持 `YQ_DB_IDLE_TIMEOUT_SECS`）
+    pub idle_timeout_secs: u64,
+    /// 连接最大生命周期秒数（默认 1800，0 表示禁用；支持 `YQ_DB_MAX_LIFETIME_SECS`）
+    pub max_lifetime_secs: u64,
+    /// 单条语句超时秒数（默认 15，0 表示禁用；支持 `YQ_DB_STATEMENT_TIMEOUT_SECS`）
+    pub statement_timeout_secs: u64,
+}
+
+impl Default for DbPoolConfig {
+    fn default() -> Self {
+        Self {
+            max_connections: DEFAULT_MAX_CONNECTIONS,
+            min_connections: DEFAULT_MIN_CONNECTIONS,
+            acquire_timeout_secs: DEFAULT_ACQUIRE_TIMEOUT_SECS,
+            idle_timeout_secs: DEFAULT_IDLE_TIMEOUT_SECS,
+            max_lifetime_secs: DEFAULT_MAX_LIFETIME_SECS,
+            statement_timeout_secs: DEFAULT_STATEMENT_TIMEOUT_SECS,
+        }
+    }
+}
+
+impl DbPoolConfig {
+    /// 从当前进程环境变量应用覆盖（仅合法数值生效，未设置保持原值）。
+    pub fn apply_env_overrides(&mut self) {
+        self.apply_env_lookup(|k| std::env::var(k).ok());
+    }
+
+    /// 供测试与自定义源使用的纯函数覆盖入口。
+    pub fn apply_env_lookup<F>(&mut self, mut get: F)
+    where
+        F: FnMut(&str) -> Option<String>,
+    {
+        if let Some(n) = get("YQ_DB_MAX_CONNECTIONS").and_then(|v| v.trim().parse::<u32>().ok()) {
+            if n > 0 {
+                self.max_connections = n;
+            }
+        }
+        if let Some(n) = get("YQ_DB_MIN_CONNECTIONS").and_then(|v| v.trim().parse::<u32>().ok()) {
+            self.min_connections = n;
+        }
+        if let Some(n) =
+            get("YQ_DB_ACQUIRE_TIMEOUT_SECS").and_then(|v| v.trim().parse::<u64>().ok())
+        {
+            if n > 0 {
+                self.acquire_timeout_secs = n;
+            }
+        }
+        if let Some(n) = get("YQ_DB_IDLE_TIMEOUT_SECS").and_then(|v| v.trim().parse::<u64>().ok()) {
+            self.idle_timeout_secs = n;
+        }
+        if let Some(n) = get("YQ_DB_MAX_LIFETIME_SECS").and_then(|v| v.trim().parse::<u64>().ok()) {
+            self.max_lifetime_secs = n;
+        }
+        if let Some(n) =
+            get("YQ_DB_STATEMENT_TIMEOUT_SECS").and_then(|v| v.trim().parse::<u64>().ok())
+        {
+            self.statement_timeout_secs = n;
+        }
+        self.normalize();
+    }
+
+    /// 归一化边界（防止 `max_connections == 0` 或 `min_connections > max_connections`）。
+    pub fn normalize(&mut self) {
+        if self.max_connections == 0 {
+            self.max_connections = DEFAULT_MAX_CONNECTIONS;
+        }
+        self.min_connections = self.min_connections.min(self.max_connections);
+        if self.acquire_timeout_secs == 0 {
+            self.acquire_timeout_secs = DEFAULT_ACQUIRE_TIMEOUT_SECS;
+        }
+    }
+
+    /// 按当前配置构造 `PgPoolOptions`（纯构造，便于单测验证配置生效）。
+    pub fn build_pool_options(&self) -> PgPoolOptions {
+        let mut cfg = self.clone();
+        cfg.normalize();
+        let mut builder = PgPoolOptions::new()
+            .max_connections(cfg.max_connections)
+            .min_connections(cfg.min_connections)
+            .acquire_timeout(Duration::from_secs(cfg.acquire_timeout_secs))
+            .idle_timeout(
+                (cfg.idle_timeout_secs > 0).then(|| Duration::from_secs(cfg.idle_timeout_secs)),
+            )
+            .max_lifetime(
+                (cfg.max_lifetime_secs > 0).then(|| Duration::from_secs(cfg.max_lifetime_secs)),
+            );
+        let secs = cfg.statement_timeout_secs;
+        if secs > 0 {
+            // sqlx 0.8 无池级 statement_timeout 便捷方法：在每条物理连接建立后
+            // 设置会话级 statement_timeout（连接复用，语义等价）。
+            builder = builder.after_connect(move |conn, _| {
+                Box::pin(async move {
+                    sqlx::query(&format!("SET statement_timeout = {}", secs * 1000))
+                        .execute(conn)
+                        .await
+                        .map(|_| ())
+                })
+            });
+        }
+        builder
+    }
+}
 
 /// Migrations are embedded in the binary. Keep the static visible to tests so
 /// adding a SQL file is verified before a release is deployed.
@@ -125,34 +250,28 @@ pub fn database_url() -> Result<String, DbError> {
 /// 超过即视为库异常卡死，宁可让本轮操作报错降级（检索失败=跳过注入、
 /// 审计失败=fail-open），也不要拖死整个消息通道。
 pub async fn connect(database_url: &str) -> Result<PgPool, DbError> {
-    let secs = std::env::var("YQ_DB_STATEMENT_TIMEOUT_SECS")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(DEFAULT_STATEMENT_TIMEOUT_SECS);
-    let mut builder = PgPoolOptions::new()
-        .max_connections(DEFAULT_MAX_CONNECTIONS)
-        .min_connections(1)
-        .acquire_timeout(Duration::from_secs(10))
-        .idle_timeout(Some(Duration::from_secs(600)))
-        .max_lifetime(Some(Duration::from_secs(1800)));
-    if secs > 0 {
-        // sqlx 0.8 无池级 statement_timeout 便捷方法：在每条物理连接建立后
-        // 设置会话级 statement_timeout（连接复用，语义等价）。
-        builder = builder.after_connect(move |conn, _| {
-            Box::pin(async move {
-                sqlx::query(&format!("SET statement_timeout = {}", secs * 1000))
-                    .execute(conn)
-                    .await
-                    .map(|_| ())
-            })
-        });
-    }
+    let mut cfg = DbPoolConfig::default();
+    cfg.apply_env_overrides();
+    connect_with_config(database_url, &cfg).await
+}
+
+/// 按显式连接池配置构建连接池（调用前仍应用 `YQ_DB_*` 环境变量覆盖）。
+pub async fn connect_with_config(
+    database_url: &str,
+    pool_cfg: &DbPoolConfig,
+) -> Result<PgPool, DbError> {
+    let mut cfg = pool_cfg.clone();
+    cfg.apply_env_overrides();
+    cfg.normalize();
+    let builder = cfg.build_pool_options();
     let pool = builder.connect(database_url).await?;
 
     tracing::info!(
-        "数据库连接池已建立（max_connections={}, statement_timeout={}s）",
-        DEFAULT_MAX_CONNECTIONS,
-        secs
+        "数据库连接池已建立（max_connections={}, min_connections={}, acquire_timeout={}s, statement_timeout={}s）",
+        cfg.max_connections,
+        cfg.min_connections,
+        cfg.acquire_timeout_secs,
+        cfg.statement_timeout_secs
     );
     Ok(pool)
 }
@@ -546,5 +665,43 @@ mod tests {
         let redacted = url_secret_err.redacted_message();
         assert!(!redacted.contains("SuperSecretPass123"), "{redacted}");
         assert!(redacted.contains("[REDACTED]"), "{redacted}");
+    }
+
+    #[test]
+    fn b20_db_pool_config_defaults_and_env_overrides() {
+        // 空 JSON/缺字段按默认值解析（向后兼容）
+        let legacy: DbPoolConfig = serde_json::from_str("{}").expect("空配置应使用默认值");
+        assert_eq!(legacy, DbPoolConfig::default());
+        assert_eq!(legacy.max_connections, 20);
+        assert_eq!(legacy.min_connections, 1);
+        assert_eq!(legacy.acquire_timeout_secs, 10);
+        assert_eq!(legacy.idle_timeout_secs, 600);
+        assert_eq!(legacy.max_lifetime_secs, 1800);
+        assert_eq!(legacy.statement_timeout_secs, 15);
+
+        // 自定义字段 + 环境变量覆盖生效且 min<=max 自动收敛
+        let mut cfg = DbPoolConfig::default();
+        cfg.apply_env_lookup(|k| match k {
+            "YQ_DB_MAX_CONNECTIONS" => Some("8".into()),
+            "YQ_DB_MIN_CONNECTIONS" => Some("12".into()),
+            "YQ_DB_ACQUIRE_TIMEOUT_SECS" => Some("25".into()),
+            "YQ_DB_IDLE_TIMEOUT_SECS" => Some("120".into()),
+            "YQ_DB_MAX_LIFETIME_SECS" => Some("600".into()),
+            "YQ_DB_STATEMENT_TIMEOUT_SECS" => Some("45".into()),
+            _ => None,
+        });
+        assert_eq!(cfg.max_connections, 8);
+        assert_eq!(
+            cfg.min_connections, 8,
+            "min_connections 必须收敛不超过 max_connections"
+        );
+        assert_eq!(cfg.acquire_timeout_secs, 25);
+        assert_eq!(cfg.idle_timeout_secs, 120);
+        assert_eq!(cfg.max_lifetime_secs, 600);
+        assert_eq!(cfg.statement_timeout_secs, 45);
+        let opts = cfg.build_pool_options();
+        assert_eq!(opts.get_max_connections(), 8);
+        assert_eq!(opts.get_min_connections(), 8);
+        assert_eq!(opts.get_acquire_timeout(), Duration::from_secs(25));
     }
 }

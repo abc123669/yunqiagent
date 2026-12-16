@@ -18,7 +18,7 @@ use crate::types::{ActivityOutcome, LifeMode, QuietHours};
 
 /// 连续失败退避阈值：达到即 skip（skipped_budget 语义——门禁拒绝），
 /// 直至当轮成功清零（`life_wake_state` 持久化，重启不丢）。
-pub const DEFAULT_FAIL_BACKOFF_AT: i32 = 3;
+pub const DEFAULT_FAIL_BACKOFF_AT: i32 = crate::config::DEFAULT_FAIL_BACKOFF_AFTER;
 
 /// 计划时刻取整到分钟（wake_id 种子）。
 pub fn floor_minute(dt: DateTime<Utc>) -> DateTime<Utc> {

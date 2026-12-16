@@ -21,6 +21,22 @@ use crate::client::LlmError;
 
 pub const MAX_FALLBACKS: usize = 4;
 
+fn default_max_attempts() -> u32 {
+    crate::client::MAX_ATTEMPTS
+}
+
+fn default_backoff_base_ms() -> u64 {
+    crate::client::BACKOFF_BASE.as_millis() as u64
+}
+
+fn default_max_retry_delay_secs() -> u64 {
+    crate::client::MAX_RETRY_DELAY.as_secs()
+}
+
+fn default_max_vision_images() -> usize {
+    4
+}
+
 /// 降级链中的一档。
 ///
 /// 主模型失败时按顺序尝试这些备用档。`base_url` / `api_key` 为空时
@@ -69,6 +85,24 @@ pub struct LlmConfig {
     /// Optional PEM CA bundle added to (not substituted for) trusted roots.
     #[serde(default)]
     pub ca_bundle: Option<PathBuf>,
+    /// 独立 TCP/TLS 建连超时（秒）；缺省 `None` 时沿用 `timeout_secs`。
+    #[serde(default)]
+    pub connect_timeout_secs: Option<u64>,
+    /// 同档模型最大尝试次数（含首发，默认 3；支持 `YQ_LLM_MAX_ATTEMPTS`）。
+    #[serde(default = "default_max_attempts")]
+    pub max_attempts: u32,
+    /// 同档重试指数退避基数（毫秒，默认 1000）。
+    #[serde(default = "default_backoff_base_ms")]
+    pub backoff_base_ms: u64,
+    /// 同档单次重试等待上限（秒，默认 30；支持 `YQ_LLM_MAX_RETRY_DELAY_SECS`）。
+    #[serde(default = "default_max_retry_delay_secs")]
+    pub max_retry_delay_secs: u64,
+    /// 开启视觉模式时单条消息最多附带图片数（默认 4，范围 1..=8）。
+    #[serde(default = "default_max_vision_images")]
+    pub max_vision_images: usize,
+    /// 视觉模式默认细节级别覆写（如 `auto` / `low` / `high`）。
+    #[serde(default)]
+    pub vision_detail: Option<String>,
     /// **降级链**：主模型失败时按序尝试
     #[serde(default)]
     pub fallback: Vec<FallbackEntry>,
@@ -92,6 +126,12 @@ impl Default for LlmConfig {
             max_tokens: 16384,
             timeout_secs: 120,
             ca_bundle: None,
+            connect_timeout_secs: None,
+            max_attempts: default_max_attempts(),
+            backoff_base_ms: default_backoff_base_ms(),
+            max_retry_delay_secs: default_max_retry_delay_secs(),
+            max_vision_images: default_max_vision_images(),
+            vision_detail: None,
             fallback: Vec::new(),
             vision_enabled: false,
         }
@@ -173,6 +213,25 @@ impl LlmConfig {
                 cfg.timeout_secs = n;
             }
         }
+        if let Ok(v) = std::env::var("YQ_LLM_CONNECT_TIMEOUT_SECS") {
+            if let Ok(n) = v.trim().parse::<u64>() {
+                if n > 0 {
+                    cfg.connect_timeout_secs = Some(n);
+                }
+            }
+        }
+        if let Ok(v) = std::env::var("YQ_LLM_MAX_ATTEMPTS") {
+            if let Ok(n) = v.trim().parse::<u32>() {
+                if n > 0 {
+                    cfg.max_attempts = n;
+                }
+            }
+        }
+        if let Ok(v) = std::env::var("YQ_LLM_MAX_RETRY_DELAY_SECS") {
+            if let Ok(n) = v.trim().parse::<u64>() {
+                cfg.max_retry_delay_secs = n;
+            }
+        }
         if let Ok(v) =
             std::env::var("YQ_LLM_CA_BUNDLE").or_else(|_| std::env::var("YUNQI_TEST_CA_BUNDLE"))
         {
@@ -208,6 +267,48 @@ impl LlmConfig {
     /// 超时时长。
     pub fn timeout(&self) -> Duration {
         Duration::from_secs(self.timeout_secs)
+    }
+
+    /// 建连超时时长：若显式设置 `connect_timeout_secs` 则使用之，否则沿用 `timeout()`。
+    pub fn connect_timeout(&self) -> Duration {
+        Duration::from_secs(
+            self.connect_timeout_secs
+                .filter(|s| *s > 0)
+                .unwrap_or(self.timeout_secs),
+        )
+    }
+
+    /// 生效的同档最大尝试次数（至少 1 次，上限 10 次防误配）。
+    pub fn effective_max_attempts(&self) -> u32 {
+        if self.max_attempts == 0 {
+            crate::client::MAX_ATTEMPTS
+        } else {
+            self.max_attempts.clamp(1, 10)
+        }
+    }
+
+    /// 生效的指数退避基数。
+    pub fn effective_backoff_base(&self) -> Duration {
+        let ms = if self.backoff_base_ms == 0 {
+            crate::client::BACKOFF_BASE.as_millis() as u64
+        } else {
+            self.backoff_base_ms.clamp(10, 60_000)
+        };
+        Duration::from_millis(ms)
+    }
+
+    /// 生效的单次重试等待上限。
+    pub fn effective_max_retry_delay(&self) -> Duration {
+        Duration::from_secs(self.max_retry_delay_secs.clamp(1, 300))
+    }
+
+    /// 生效的单条消息最大视觉图片张数（1..=8）。
+    pub fn effective_max_vision_images(&self) -> usize {
+        if self.max_vision_images == 0 {
+            4
+        } else {
+            self.max_vision_images.clamp(1, 8)
+        }
     }
 
     /// 校验配置是否可用（缺 api_key 时给出明确错误）。
@@ -349,5 +450,64 @@ mod tests {
     #[test]
     fn default_configuration_does_not_enable_a_custom_ca() {
         assert!(LlmConfig::default().ca_bundle.is_none());
+    }
+
+    #[test]
+    fn b20_llm_config_legacy_compat_and_retry_vision_fields_effective() {
+        let legacy = r#"
+base_url = "http://127.0.0.1:3000/v1"
+api_key = "k"
+model = "deepseek-chat"
+temperature = 0.7
+max_tokens = 16384
+timeout_secs = 180
+"#;
+        let parsed: LlmConfig = toml::from_str(legacy).expect("老 LlmConfig 必须兼容");
+        assert_eq!(parsed.connect_timeout(), Duration::from_secs(180));
+        assert_eq!(parsed.effective_max_attempts(), 3);
+        assert_eq!(parsed.effective_backoff_base(), Duration::from_millis(1000));
+        assert_eq!(parsed.effective_max_retry_delay(), Duration::from_secs(30));
+        assert_eq!(parsed.effective_max_vision_images(), 4);
+
+        let custom = r#"
+base_url = "http://127.0.0.1:3000/v1"
+api_key = "k"
+model = "deepseek-reasoner"
+temperature = 0.5
+max_tokens = 16384
+timeout_secs = 300
+connect_timeout_secs = 10
+max_attempts = 1
+backoff_base_ms = 200
+max_retry_delay_secs = 15
+max_vision_images = 6
+vision_detail = "high"
+
+[[fallback]]
+model = "deepseek-chat"
+"#;
+        let parsed_custom: LlmConfig = toml::from_str(custom).expect("新字段 + fallback 必须解析");
+        assert_eq!(parsed_custom.connect_timeout(), Duration::from_secs(10));
+        assert_eq!(parsed_custom.effective_max_attempts(), 1);
+        assert_eq!(
+            parsed_custom.effective_backoff_base(),
+            Duration::from_millis(200)
+        );
+        assert_eq!(
+            parsed_custom.effective_max_retry_delay(),
+            Duration::from_secs(15)
+        );
+        assert_eq!(parsed_custom.effective_max_vision_images(), 6);
+        assert_eq!(parsed_custom.vision_detail.as_deref(), Some("high"));
+
+        // 验证自定义退避上下界实际生效
+        let delay = crate::client::effective_delay_with_bounds(
+            1,
+            Some(Duration::from_secs(60)),
+            0,
+            parsed_custom.effective_backoff_base(),
+            parsed_custom.effective_max_retry_delay(),
+        );
+        assert_eq!(delay, Duration::from_secs(15));
     }
 }

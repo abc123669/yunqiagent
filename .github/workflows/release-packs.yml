@@ -37,9 +37,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "打包版本号（不含或含 v 前缀均可，默认 3.0.0）"
+        description: "打包版本号（不含或含 v 前缀均可，留空则自动读取 Cargo.toml）"
         required: false
-        default: "3.0.0"
+        default: ""
         type: string
 
 permissions:
@@ -101,7 +101,7 @@ jobs:
       - name: 编译并打包（含版本号三处一致性与 SHA256SUMS 校验）
         shell: bash
         env:
-          PACK_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || inputs.version || '3.0.0' }}
+          PACK_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || inputs.version || '' }}
           PACK_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
         run: bash scripts/package-first-usable.sh --build --target "${{ matrix.target }}"
 

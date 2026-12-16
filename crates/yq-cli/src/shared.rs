@@ -54,9 +54,6 @@ use yq_core::ops::{BackupConfig, BackupQueue};
 use yq_llm::LlmConfig;
 use yq_llm::client::SharedHttpClient;
 
-/// 分布式库连接池的每池连接数上限（与改造前逐会话构造时一致）。
-const DISTRIBUTED_MAX_CONNECTIONS: u32 = 4;
-
 /// 进程级共享资源。
 ///
 /// 由 [`SessionStore`] 持有（每个 serve 进程一份），构造一次后交给每个
@@ -97,12 +94,15 @@ impl SharedResources {
         // 分布式库池：原来每个会话建一个（`PgPoolOptions::new()
         // .max_connections(4).connect_lazy(url)`），现在全进程建一个。
         // 参数与语义完全一致，只是「谁建的」变了。
+        let distributed_max = crate::config::AppConfig::load()
+            .database
+            .effective_distributed_max_connections();
         let distributed_pool = std::env::var("YQ_DISTRIBUTED_DATABASE_URL")
             .ok()
             .filter(|value| !value.trim().is_empty())
             .and_then(|url| {
                 match sqlx::postgres::PgPoolOptions::new()
-                    .max_connections(DISTRIBUTED_MAX_CONNECTIONS)
+                    .max_connections(distributed_max)
                     .connect_lazy(url.trim())
                 {
                     Ok(pool) => Some(pool),

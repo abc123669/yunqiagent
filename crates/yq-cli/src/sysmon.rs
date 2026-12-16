@@ -199,9 +199,9 @@ impl BootVerdict {
         match self {
             BootVerdict::Normal => "启动正常".to_string(),
             BootVerdict::CrashLoop { boots } => format!(
-                "检测到崩溃循环：{} 秒内已启动 {} 次。\
+                "检测到崩溃循环：判定窗口内已启动 {} 次。\
                  已跳过可能致崩的恢复动作以打破循环，请检查服务日志排查根因。",
-                boots, boots
+                boots
             ),
         }
     }

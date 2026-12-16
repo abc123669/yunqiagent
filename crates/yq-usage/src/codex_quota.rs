@@ -235,13 +235,31 @@ pub fn quota_to_snapshots(q: &CodexQuota) -> Vec<NewQuotaSnapshot> {
 
 // ─────────────────────────── 子进程路径（非纯函数） ───────────────────────────
 
+/// 从环境变量解析生效的 codex 路径与超时（优先 `YQ_CODEX_BIN` / `YQ_CODEX_PROBE_TIMEOUT_SECS`）。
+pub fn resolve_probe_settings_with<F>(mut get: F) -> (String, Duration)
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    let bin = get("YQ_CODEX_BIN")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| CODEX_BIN.to_string());
+    let timeout = get("YQ_CODEX_PROBE_TIMEOUT_SECS")
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|secs| *secs > 0)
+        .map(Duration::from_secs)
+        .unwrap_or(DEFAULT_PROBE_TIMEOUT);
+    (bin, timeout)
+}
+
 /// 探测 codex 配额：起 `codex app-server --listen stdio://`，
 /// 先完成 JSON-RPC initialize 握手，再读配额；进程即起即退并受超时保护。
 ///
 /// 失败一律 Err 带原因（未安装 / 无响应 / 协议错误 / 解析失败）；
 /// 落 quota_snapshots 由调用方做（见 [`UsageStore::probe_and_persist_codex_quota`]）。
 pub async fn codex_quota_probe() -> Result<CodexQuota, QuotaProbeError> {
-    codex_quota_probe_with(CODEX_BIN, DEFAULT_PROBE_TIMEOUT).await
+    let (bin, timeout) = resolve_probe_settings_with(|k| std::env::var(k).ok());
+    codex_quota_probe_with(&bin, timeout).await
 }
 
 /// 参数化版本（测试/非常规安装路径用）。
@@ -548,5 +566,20 @@ printf '%s\n' '{"id":1,"result":{"rateLimits":{"primary":{"usedPercent":23}}}}'
         let _ = std::fs::remove_file(&path);
         let quota = result.expect("协议握手后应能读取配额");
         assert_eq!(quota.primary.unwrap().used_percent, Some(23.0));
+    }
+
+    #[test]
+    fn b20_codex_probe_settings_defaults_and_env_override() {
+        let (bin, timeout) = resolve_probe_settings_with(|_| None);
+        assert_eq!(bin, CODEX_BIN);
+        assert_eq!(timeout, DEFAULT_PROBE_TIMEOUT);
+
+        let (bin2, timeout2) = resolve_probe_settings_with(|k| match k {
+            "YQ_CODEX_BIN" => Some("/opt/custom/bin/codex".into()),
+            "YQ_CODEX_PROBE_TIMEOUT_SECS" => Some("45".into()),
+            _ => None,
+        });
+        assert_eq!(bin2, "/opt/custom/bin/codex");
+        assert_eq!(timeout2, Duration::from_secs(45));
     }
 }

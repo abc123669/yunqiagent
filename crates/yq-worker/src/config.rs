@@ -22,6 +22,27 @@ pub struct WorkerConfig {
     pub state_directory: PathBuf,
     pub heartbeat_interval_seconds: u64,
     pub max_parallel: u16,
+    /// Claude Code permission mode used when spawning the claude-code executor.
+    /// `default` denies every Write/Edit tool call in headless mode, so tasks
+    /// report success while no artifact is produced. `acceptEdits` lets the
+    /// agent write inside its isolated worktree without granting shell access.
+    #[serde(default = "default_claude_permission_mode")]
+    pub claude_permission_mode: String,
+    /// Isolated git worktree creation & readiness wait timeout (seconds, default 30).
+    #[serde(default = "default_worktree_timeout_secs")]
+    pub worktree_timeout_secs: u64,
+    /// Fallback task execution timeout when a task does not specify one (seconds, default 3600).
+    #[serde(default = "default_task_timeout_secs")]
+    pub default_task_timeout_secs: u64,
+    /// Default `--max-turns` passed to `claude-code` (default 80).
+    #[serde(default = "default_claude_max_turns")]
+    pub claude_max_turns: u32,
+    /// Default `--max-turns` passed to `hermes` (default 120).
+    #[serde(default = "default_hermes_max_turns")]
+    pub hermes_max_turns: u32,
+    /// Sandbox mode passed to `codex exec --sandbox` (default `workspace-write`).
+    #[serde(default = "default_codex_sandbox_mode")]
+    pub codex_sandbox_mode: String,
     pub workspaces: Vec<WorkerWorkspace>,
     #[serde(default)]
     pub secret_sources: Vec<LocalSecretSource>,
@@ -29,16 +50,38 @@ pub struct WorkerConfig {
     /// A remote task selects only a logical name, never an executable path.
     #[serde(default)]
     pub verification: VerificationPolicy,
-    /// Claude Code permission mode used when spawning the claude-code executor.
-    /// `default` denies every Write/Edit tool call in headless mode, so tasks
-    /// report success while no artifact is produced. `acceptEdits` lets the
-    /// agent write inside its isolated worktree without granting shell access.
-    #[serde(default = "default_claude_permission_mode")]
-    pub claude_permission_mode: String,
 }
 
 fn default_claude_permission_mode() -> String {
     "acceptEdits".to_string()
+}
+
+pub fn default_worktree_timeout_secs() -> u64 {
+    30
+}
+
+pub fn default_task_timeout_secs() -> u64 {
+    3600
+}
+
+pub fn default_claude_max_turns() -> u32 {
+    80
+}
+
+pub fn default_hermes_max_turns() -> u32 {
+    120
+}
+
+pub fn default_codex_sandbox_mode() -> String {
+    "workspace-write".to_string()
+}
+
+pub fn default_verification_command_timeout_secs() -> u64 {
+    600
+}
+
+pub fn default_verification_max_output_bytes() -> usize {
+    1024 * 1024
 }
 
 /// Worker-local verification allowlist. Cargo is opt-in; the secure default
@@ -50,6 +93,12 @@ pub struct VerificationPolicy {
     pub git_path: PathBuf,
     #[serde(default)]
     pub cargo_path: Option<PathBuf>,
+    /// Timeout per verification command (seconds, default 600).
+    #[serde(default = "default_verification_command_timeout_secs")]
+    pub command_timeout_secs: u64,
+    /// Max stdout/stderr bytes captured per verification command (default 1 MiB).
+    #[serde(default = "default_verification_max_output_bytes")]
+    pub max_output_bytes: usize,
 }
 
 impl Default for VerificationPolicy {
@@ -57,27 +106,40 @@ impl Default for VerificationPolicy {
         Self {
             git_path: default_git_path(),
             cargo_path: None,
+            command_timeout_secs: default_verification_command_timeout_secs(),
+            max_output_bytes: default_verification_max_output_bytes(),
         }
     }
 }
 
 fn default_git_path() -> PathBuf {
+    if let Ok(explicit) = std::env::var("YQ_WORKER_GIT_PATH") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
     #[cfg(windows)]
     {
         for candidate in [
-            r"C:\\Program Files\\Git\\cmd\\git.exe",
-            r"C:\\Program Files\\Git\\bin\\git.exe",
+            r"C:\Program Files\Git\cmd\git.exe",
+            r"C:\Program Files\Git\bin\git.exe",
         ] {
             let path = PathBuf::from(candidate);
             if path.is_file() {
                 return path;
             }
         }
-        PathBuf::from(r"C:\\Program Files\\Git\\cmd\\git.exe")
+        PathBuf::from(r"C:\Program Files\Git\cmd\git.exe")
     }
     #[cfg(not(windows))]
     {
-        for candidate in ["/usr/bin/git", "/usr/local/bin/git", "/bin/git"] {
+        for candidate in [
+            "/usr/bin/git",
+            "/usr/local/bin/git",
+            "/opt/homebrew/bin/git",
+            "/bin/git",
+        ] {
             let path = PathBuf::from(candidate);
             if path.is_file() {
                 return path;
@@ -359,5 +421,71 @@ mod tests {
         assert!(validate_master_endpoint("ws://100.64.1.2:7428", true).is_err());
         assert!(validate_master_url("ws://example.com:7428").is_err());
         assert!(validate_master_url("wss://100.64.1.2:7428").is_err());
+    }
+
+    #[test]
+    fn b20_worker_config_legacy_compat_and_new_fields_parse() {
+        let legacy = r#"
+worker_id = "11111111-1111-1111-1111-111111111111"
+display_name = "test-worker"
+master_url = "ws://100.64.1.2:7428"
+credential_file = "/tmp/cred"
+state_directory = "/tmp/state"
+heartbeat_interval_seconds = 10
+max_parallel = 2
+
+[[workspaces]]
+workspace_id = "ws1"
+display_name = "WS 1"
+local_path = "/tmp/ws1"
+"#;
+        let parsed_legacy: WorkerConfig =
+            toml::from_str(legacy).expect("老 worker.toml 必须兼容解析");
+        assert_eq!(parsed_legacy.display_name, "test-worker");
+
+        let extended = r#"
+worker_id = "11111111-1111-1111-1111-111111111111"
+display_name = "test-worker"
+master_url = "ws://100.64.1.2:7428"
+credential_file = "/tmp/cred"
+state_directory = "/tmp/state"
+heartbeat_interval_seconds = 10
+max_parallel = 2
+worktree_timeout_secs = 45
+default_task_timeout_secs = 1800
+claude_max_turns = 120
+hermes_max_turns = 160
+codex_sandbox_mode = "read-only"
+
+[[workspaces]]
+workspace_id = "ws1"
+display_name = "WS 1"
+local_path = "/tmp/ws1"
+
+[verification]
+command_timeout_secs = 900
+max_output_bytes = 2097152
+"#;
+        let parsed_ext: WorkerConfig =
+            toml::from_str(extended).expect("带 B20 新字段的 worker.toml 必须解析通过");
+        assert_eq!(parsed_ext.worktree_timeout_secs, 45);
+        assert_eq!(parsed_ext.default_task_timeout_secs, 1800);
+        assert_eq!(parsed_ext.claude_max_turns, 120);
+        assert_eq!(parsed_ext.hermes_max_turns, 160);
+        assert_eq!(parsed_ext.codex_sandbox_mode, "read-only");
+        assert_eq!(parsed_ext.verification.command_timeout_secs, 900);
+        assert_eq!(parsed_ext.verification.max_output_bytes, 2_097_152);
+        let dumped = toml::to_string(&parsed_ext).expect("WorkerConfig 必须可序列化");
+        for needle in [
+            "worktree_timeout_secs = 45",
+            "default_task_timeout_secs = 1800",
+            "claude_max_turns = 120",
+            "hermes_max_turns = 160",
+            r#"codex_sandbox_mode = "read-only""#,
+            "command_timeout_secs = 900",
+            "max_output_bytes = 2097152",
+        ] {
+            assert!(dumped.contains(needle), "WorkerConfig 缺少新字段: {needle}");
+        }
     }
 }

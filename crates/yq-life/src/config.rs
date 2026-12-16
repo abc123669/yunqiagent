@@ -34,6 +34,30 @@ pub const DEFAULT_CAP_SHARES: i32 = 1;
 /// 默认连续失败退避阈值：失败达到该数后 skip，直至次日（确定性门禁）。
 pub const DEFAULT_FAIL_BACKOFF_AFTER: i32 = 3;
 
+/// 默认探索种子页（goal 文本未携带 URL 时回退使用）。
+pub const DEFAULT_SEED_URLS: &[&str] = &[
+    "https://news.ycombinator.com",
+    "https://github.com/trending",
+];
+
+/// 默认主循环轮询间隔（秒）。
+pub const DEFAULT_POLL_INTERVAL_SECS: u64 = 5;
+
+/// 默认 Outbox 离线改道超时（秒，15 分钟）。
+pub const DEFAULT_OUTBOX_STALE_SECS: i64 = 900;
+
+/// 默认本地 Outbox 单批认领条数。
+pub const DEFAULT_OUTBOX_LOCAL_BATCH: i64 = 5;
+
+/// 默认睡眠记忆整理周期（小时）。
+pub const DEFAULT_CONSOLIDATION_INTERVAL_HOURS: i64 = 12;
+
+/// 默认 `alerts_only` 模式分享放行阈值。
+pub const DEFAULT_ALERT_THRESHOLD: f64 = 0.7;
+
+/// 默认 Hub 委派任务超时（秒）。
+pub const DEFAULT_DELEGATION_TIMEOUT_SECS: i32 = 3600;
+
 /// 默认探索白名单（只读公开页；config 可扩）。
 pub const DEFAULT_WHITELIST: &[&str] = &[
     "github.com",
@@ -78,6 +102,22 @@ pub struct LifeConfig {
     pub planner_max_tokens: u32,
     /// 委派（Delegate）活动是否允许走 Hub。默认允许（仍受队列检查回调约束）。
     pub delegation_enabled: bool,
+    /// 连续失败退避阈值：失败达到该数后 skip，直至成功清零（支持 `YQ_LIFE_FAIL_BACKOFF_AFTER`）。
+    pub fail_backoff_after: i32,
+    /// 探索默认种子页（goal 未给出 URL 时使用）。
+    pub seed_urls: Vec<String>,
+    /// 主循环后台轮询间隔（秒，默认 5）。
+    pub poll_interval_secs: u64,
+    /// 跨端 Outbox 离线改道 local 的超时阈值（秒，默认 900）。
+    pub outbox_stale_secs: i64,
+    /// 本地 Outbox 单批认领上限（默认 5）。
+    pub outbox_local_batch: i64,
+    /// 后台记忆睡眠整理最小间隔（小时，默认 12）。
+    pub consolidation_interval_hours: i64,
+    /// `alerts_only` 模式下允许推送的最低新颖度/重要度阈值（默认 0.7）。
+    pub alert_threshold: f64,
+    /// Life Loop 自主委派 Hub 任务的默认超时（秒，默认 3600）。
+    pub delegation_timeout_secs: i32,
     /// 日预算上限。
     pub caps: LifeCaps,
     /// 勿扰窗（本地时间分钟区间，start>end 表示跨午夜）。None = 不设勿扰。
@@ -147,6 +187,14 @@ impl Default for LifeConfig {
             fetch_timeout_secs: 20,
             planner_max_tokens: 800,
             delegation_enabled: true,
+            fail_backoff_after: DEFAULT_FAIL_BACKOFF_AFTER,
+            seed_urls: DEFAULT_SEED_URLS.iter().map(|s| s.to_string()).collect(),
+            poll_interval_secs: DEFAULT_POLL_INTERVAL_SECS,
+            outbox_stale_secs: DEFAULT_OUTBOX_STALE_SECS,
+            outbox_local_batch: DEFAULT_OUTBOX_LOCAL_BATCH,
+            consolidation_interval_hours: DEFAULT_CONSOLIDATION_INTERVAL_HOURS,
+            alert_threshold: DEFAULT_ALERT_THRESHOLD,
+            delegation_timeout_secs: DEFAULT_DELEGATION_TIMEOUT_SECS,
         }
     }
 }
@@ -222,6 +270,16 @@ impl LifeConfig {
         self.fetch_max_bytes = self.fetch_max_bytes.clamp(1024, 1024 * 1024);
         self.fetch_timeout_secs = self.fetch_timeout_secs.clamp(1, 120);
         self.planner_max_tokens = self.planner_max_tokens.clamp(128, 4096);
+        self.fail_backoff_after = self.fail_backoff_after.clamp(1, 100);
+        self.seed_urls.retain(|u| !u.trim().is_empty());
+        self.poll_interval_secs = self.poll_interval_secs.clamp(1, 300);
+        self.outbox_stale_secs = self.outbox_stale_secs.clamp(60, 7 * 24 * 3600);
+        self.outbox_local_batch = self.outbox_local_batch.clamp(1, 100);
+        self.consolidation_interval_hours = self.consolidation_interval_hours.clamp(1, 168);
+        if !self.alert_threshold.is_finite() || !(0.0..=1.0).contains(&self.alert_threshold) {
+            self.alert_threshold = DEFAULT_ALERT_THRESHOLD;
+        }
+        self.delegation_timeout_secs = self.delegation_timeout_secs.clamp(30, 3600);
         self.whitelist.retain(|d| !d.trim().is_empty());
     }
 
@@ -252,6 +310,11 @@ impl LifeConfig {
         if let Ok(v) = std::env::var("YQ_LIFE_CAP_TOKENS") {
             if let Ok(n) = v.trim().parse::<i64>() {
                 self.caps.tokens = n;
+            }
+        }
+        if let Ok(v) = std::env::var("YQ_LIFE_FAIL_BACKOFF_AFTER") {
+            if let Ok(n) = v.trim().parse::<i32>() {
+                self.fail_backoff_after = n;
             }
         }
     }
@@ -417,5 +480,50 @@ end = "07:30"
     fn nonexistent_file_falls_back() {
         let cfg = LifeConfig::load_from(Path::new("/nonexistent/yq-life-config.toml"));
         assert!(!cfg.enabled);
+    }
+
+    #[test]
+    fn b20_life_config_new_fields_parse_normalize_and_serialize() {
+        let text = r#"
+[life]
+enabled = true
+fail_backoff_after = 6
+seed_urls = ["https://internal.example.local/feed"]
+poll_interval_secs = 20
+outbox_stale_secs = 1200
+outbox_local_batch = 10
+consolidation_interval_hours = 24
+alert_threshold = 0.85
+delegation_timeout_secs = 1800
+
+[life.caps]
+wakes = 12
+"#;
+        let cfg = LifeConfig::parse_toml_str(text);
+        assert_eq!(cfg.fail_backoff_after, 6);
+        assert_eq!(cfg.seed_urls, vec!["https://internal.example.local/feed"]);
+        assert_eq!(cfg.poll_interval_secs, 20);
+        assert_eq!(cfg.outbox_stale_secs, 1200);
+        assert_eq!(cfg.outbox_local_batch, 10);
+        assert_eq!(cfg.consolidation_interval_hours, 24);
+        assert!((cfg.alert_threshold - 0.85).abs() < f64::EPSILON);
+        assert_eq!(cfg.delegation_timeout_secs, 1800);
+
+        // 裸序列化必须仍通过（所有新增标量位于 caps / quiet_hours 子表之前）
+        let serialized = toml::to_string(&cfg).expect("LifeConfig 含新增标量必须可序列化");
+        assert!(serialized.contains("fail_backoff_after = 6"));
+        assert!(serialized.contains("alert_threshold = 0.85"));
+
+        // 越界值归一化验证
+        let mut junk = LifeConfig::default();
+        junk.fail_backoff_after = 0;
+        junk.poll_interval_secs = 0;
+        junk.alert_threshold = 2.5;
+        junk.delegation_timeout_secs = 5;
+        junk.normalize();
+        assert_eq!(junk.fail_backoff_after, 1);
+        assert_eq!(junk.poll_interval_secs, 1);
+        assert!((junk.alert_threshold - DEFAULT_ALERT_THRESHOLD).abs() < f64::EPSILON);
+        assert_eq!(junk.delegation_timeout_secs, 30);
     }
 }

@@ -112,6 +112,7 @@ pub async fn start_task(
     let lease_expires_at = task.lease_expires_at;
     let executor_id = executor.executor_id.clone();
     let active_executor_id = executor_id.clone();
+    let worktree_wait_secs = config.worktree_timeout_secs.max(1);
     let (workdir_tx, workdir_rx) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
         let outcome = match executor.executor_id.as_str() {
@@ -191,7 +192,7 @@ pub async fn start_task(
             lease_epoch: epoch,
         });
     });
-    let workdir = timeout(Duration::from_secs(15), workdir_rx)
+    let workdir = timeout(Duration::from_secs(worktree_wait_secs), workdir_rx)
         .await
         .ok()
         .and_then(Result::ok)
@@ -330,8 +331,26 @@ async fn run_verification(
     }
 
     let git = policy.path_for("git")?;
-    let diff = run_check(&git, "git", &["diff", "--check"], &root).await?;
-    let cached = run_check(&git, "git", &["diff", "--cached", "--check"], &root).await?;
+    let cmd_timeout = Duration::from_secs(policy.command_timeout_secs.max(1));
+    let max_output = policy.max_output_bytes.max(1024);
+    let diff = run_check(
+        &git,
+        "git",
+        &["diff", "--check"],
+        &root,
+        cmd_timeout,
+        max_output,
+    )
+    .await?;
+    let cached = run_check(
+        &git,
+        "git",
+        &["diff", "--cached", "--check"],
+        &root,
+        cmd_timeout,
+        max_output,
+    )
+    .await?;
     let git_diff_check_passed = Some(diff.0 == 0 && cached.0 == 0);
     let git_diff_output = Some(git_diff_check_output(&diff, &cached));
     let mut checks = Vec::new();
@@ -343,6 +362,8 @@ async fn run_verification(
             &check.program,
             &check.args.iter().map(String::as_str).collect::<Vec<_>>(),
             &root,
+            cmd_timeout,
+            max_output,
         )
         .await?;
         checks.push(VerificationCheckResult {
@@ -401,6 +422,8 @@ async fn run_check(
     logical_name: &str,
     args: &[&str],
     cwd: &Path,
+    command_timeout: Duration,
+    max_output_bytes: usize,
 ) -> Result<(i32, Vec<u8>, Vec<u8>)> {
     validate_verified_argument_shape(logical_name, args)?;
     let mut command = Command::new(executable);
@@ -431,9 +454,9 @@ async fn run_check(
         .stderr
         .take()
         .context("verification stderr pipe missing")?;
-    let stdout = read_capped(stdout, 1024 * 1024);
-    let stderr = read_capped(stderr, 1024 * 1024);
-    let (stdout, stderr, status) = timeout(Duration::from_secs(600), async {
+    let stdout = read_capped(stdout, max_output_bytes);
+    let stderr = read_capped(stderr, max_output_bytes);
+    let (stdout, stderr, status) = timeout(command_timeout, async {
         tokio::join!(stdout, stderr, async {
             let status = child.wait().await;
             drop(tree);
@@ -621,7 +644,7 @@ pub(super) async fn run_codex(
         .arg("exec")
         .arg("--json")
         .arg("--sandbox")
-        .arg("workspace-write")
+        .arg(config.codex_sandbox_mode.as_str())
         .arg("-C")
         .arg(&cwd);
     if let Some(model) = task.request.preferred_model.as_deref().or_else(|| {
@@ -676,7 +699,7 @@ pub(super) async fn run_codex(
     let deadline = task
         .request
         .timeout_seconds
-        .unwrap_or(3600)
+        .unwrap_or(config.default_task_timeout_secs.max(1))
         .clamp(1, 24 * 3600);
     let until = tokio::time::Instant::now() + Duration::from_secs(deadline);
     let wait = tokio::time::sleep_until(until);
@@ -877,6 +900,7 @@ pub(super) async fn run_hermes(
     .await?;
 
     let mut command = Command::new(&executor.executable);
+    let hermes_turns = config.hermes_max_turns.max(1).to_string();
     command
         .arg("chat")
         .arg("--query-file")
@@ -884,7 +908,7 @@ pub(super) async fn run_hermes(
         .arg("--format")
         .arg("stream-json")
         .arg("--max-turns")
-        .arg("120")
+        .arg(&hermes_turns)
         .arg("--in")
         .arg(&cwd)
         .arg("--source")
@@ -922,7 +946,7 @@ pub(super) async fn run_hermes(
     let timeout_seconds = task
         .request
         .timeout_seconds
-        .unwrap_or(3600)
+        .unwrap_or(config.default_task_timeout_secs.max(1))
         .clamp(1, 24 * 3600);
     command
         .current_dir(&cwd)
@@ -1173,6 +1197,7 @@ pub(super) async fn run_claude(
     .await?;
 
     let mut command = Command::new(&executor.executable);
+    let claude_turns = config.claude_max_turns.max(1).to_string();
     command
         .arg("--print")
         .arg("--output-format")
@@ -1181,7 +1206,7 @@ pub(super) async fn run_claude(
         .arg("stream-json")
         .arg("--verbose")
         .arg("--max-turns")
-        .arg("80")
+        .arg(&claude_turns)
         .arg("--permission-mode")
         .arg(config.claude_permission_mode.as_str());
     if let Some(model) = task.request.preferred_model.as_deref().or_else(|| {
@@ -1262,7 +1287,7 @@ pub(super) async fn run_claude(
     let timeout_secs = task
         .request
         .timeout_seconds
-        .unwrap_or(3600)
+        .unwrap_or(config.default_task_timeout_secs.max(1))
         .clamp(1, 24 * 3600);
     let until = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
     let wait = tokio::time::sleep_until(until);
@@ -1510,7 +1535,7 @@ pub(super) async fn run_agy(
     let timeout_seconds = task
         .request
         .timeout_seconds
-        .unwrap_or(3600)
+        .unwrap_or(config.default_task_timeout_secs.max(1))
         .clamp(1, 24 * 3600);
     let prompt = task_prompt(&task.request);
     let mut command = Command::new(&executor.executable);
@@ -1874,7 +1899,7 @@ async fn create_isolated_worktree(
     )
     .await?;
     let output = timeout(
-        Duration::from_secs(30),
+        Duration::from_secs(config.worktree_timeout_secs.max(1)),
         Command::new("git")
             .arg("-C")
             .arg(&repo_root)
@@ -2514,7 +2539,7 @@ async fn capture_snapshot(
         git_status,
         operations: vec![RecordedOperation {
             operation_id: task.attempt_id.to_string(),
-            kind: "codex_cli".into(),
+            kind: executor_id.replace('-', "_"),
             summary: format!("exit {exit}"),
             started_at: Utc::now(),
             finished_at: Some(Utc::now()),
@@ -2524,9 +2549,11 @@ async fn capture_snapshot(
         provider_id: task.provider.as_ref().map(|p| p.provider_id.clone()),
         session_id: session,
         last_error: if protocol_error {
-            Some("Codex returned malformed structured output".into())
+            Some(format!(
+                "{executor_id} returned malformed structured output"
+            ))
         } else if exit != 0 {
-            Some(format!("Codex CLI exited with code {exit}"))
+            Some(format!("{executor_id} exited with code {exit}"))
         } else {
             None
         },
@@ -2790,6 +2817,11 @@ mod tests {
             secret_sources: Vec::new(),
             verification: crate::config::VerificationPolicy::default(),
             claude_permission_mode: "acceptEdits".to_string(),
+            worktree_timeout_secs: crate::config::default_worktree_timeout_secs(),
+            default_task_timeout_secs: crate::config::default_task_timeout_secs(),
+            claude_max_turns: crate::config::default_claude_max_turns(),
+            hermes_max_turns: crate::config::default_hermes_max_turns(),
+            codex_sandbox_mode: crate::config::default_codex_sandbox_mode(),
         };
         let task = LeasedTask {
             request: TaskRequest {
@@ -3020,6 +3052,11 @@ mod tests {
             secret_sources: Vec::new(),
             verification: crate::config::VerificationPolicy::default(),
             claude_permission_mode: "acceptEdits".to_string(),
+            worktree_timeout_secs: crate::config::default_worktree_timeout_secs(),
+            default_task_timeout_secs: crate::config::default_task_timeout_secs(),
+            claude_max_turns: crate::config::default_claude_max_turns(),
+            hermes_max_turns: crate::config::default_hermes_max_turns(),
+            codex_sandbox_mode: crate::config::default_codex_sandbox_mode(),
         };
         let task = LeasedTask {
             request: TaskRequest {
@@ -3169,6 +3206,11 @@ mod tests {
             secret_sources: Vec::new(),
             verification: crate::config::VerificationPolicy::default(),
             claude_permission_mode: "acceptEdits".to_string(),
+            worktree_timeout_secs: crate::config::default_worktree_timeout_secs(),
+            default_task_timeout_secs: crate::config::default_task_timeout_secs(),
+            claude_max_turns: crate::config::default_claude_max_turns(),
+            hermes_max_turns: crate::config::default_hermes_max_turns(),
+            codex_sandbox_mode: crate::config::default_codex_sandbox_mode(),
         };
         let task = LeasedTask {
             request: TaskRequest {

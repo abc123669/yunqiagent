@@ -196,6 +196,8 @@ pub struct GatewayState {
     pub events_tx: broadcast::Sender<String>,
     pub session_locks: Arc<SessionLockRegistry>,
     pub http_read_timeout: Duration,
+    pub max_http_header_bytes: usize,
+    pub max_http_body_bytes: usize,
     #[cfg(test)]
     pub test_chat_delay: Option<Duration>,
     #[cfg(test)]
@@ -220,11 +222,26 @@ impl GatewayState {
             events_tx,
             session_locks: Arc::new(SessionLockRegistry::default()),
             http_read_timeout: DEFAULT_HTTP_READ_TIMEOUT,
+            max_http_header_bytes: MAX_HTTP_HEADER_BYTES,
+            max_http_body_bytes: MAX_HTTP_BODY_BYTES,
             #[cfg(test)]
             test_chat_delay: None,
             #[cfg(test)]
             test_session_fixture: None,
         }
+    }
+
+    /// 按 `[gateway]` 配置应用 HTTP 超时与报文大小上限。
+    pub fn with_http_limits(
+        mut self,
+        read_timeout: Duration,
+        max_header_bytes: usize,
+        max_body_bytes: usize,
+    ) -> Self {
+        self.http_read_timeout = read_timeout.max(Duration::from_secs(1));
+        self.max_http_header_bytes = max_header_bytes.max(1024);
+        self.max_http_body_bytes = max_body_bytes.max(1024);
+        self
     }
 }
 
@@ -351,27 +368,41 @@ pub async fn run_gateway(
         ));
     }
 
-    let (events_tx, _) = broadcast::channel::<String>(128);
-    let state = Arc::new(GatewayState::new(
-        Some(pool.clone()),
-        Some(agent),
-        auth_token.clone(),
-        events_tx.clone(),
-    ));
+    let (events_tx, _) = broadcast::channel::<String>(cfg.gateway.ws_broadcast_capacity.max(16));
+    let state = Arc::new(
+        GatewayState::new(
+            Some(pool.clone()),
+            Some(agent),
+            auth_token.clone(),
+            events_tx.clone(),
+        )
+        .with_http_limits(
+            Duration::from_secs(cfg.gateway.http_read_timeout_secs.max(1)),
+            cfg.gateway.max_http_header_bytes,
+            cfg.gateway.max_http_body_bytes,
+        ),
+    );
 
     // 后台轮询 `partner_outbox` 中路由到 `gateway` 的主动消息并实时广播给 WS 客户端
     if cfg.gateway.enable_outbox_push {
         let outbox_pool = pool.clone();
         let outbox_tx = events_tx.clone();
+        let outbox_poll_secs = cfg.gateway.outbox_poll_secs.max(1);
+        let outbox_batch_size = cfg.gateway.outbox_batch_size.clamp(1, 200);
         tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(5));
+            let mut ticker =
+                tokio::time::interval(std::time::Duration::from_secs(outbox_poll_secs));
             loop {
                 ticker.tick().await;
                 if outbox_tx.receiver_count() == 0 {
                     continue;
                 }
-                if let Ok(msgs) =
-                    yq_life::outbox::claim_outbox_for_channel(&outbox_pool, "gateway", 10).await
+                if let Ok(msgs) = yq_life::outbox::claim_outbox_for_channel(
+                    &outbox_pool,
+                    "gateway",
+                    outbox_batch_size,
+                )
+                .await
                 {
                     for m in msgs {
                         let ev = GatewayPushEvent {
@@ -671,7 +702,7 @@ async fn handle_http(
             header_end = pos + 4;
             break;
         }
-        if raw.len() > MAX_HTTP_HEADER_BYTES {
+        if raw.len() > state.max_http_header_bytes {
             let cid = CorrelationId::generate();
             let body = diagnostics::gateway_error_json(
                 ErrorCategory::Permanent,
@@ -718,14 +749,14 @@ async fn handle_http(
     let mut content_len = 0usize;
     if let Some(cl_val) = content_len_header {
         match cl_val.parse::<usize>() {
-            Ok(len) if len > MAX_HTTP_BODY_BYTES => {
+            Ok(len) if len > state.max_http_body_bytes => {
                 let mut body = diagnostics::gateway_error_json(
                     ErrorCategory::Permanent,
                     &cid,
                     "payload too large",
                 );
                 if let Some(obj) = body.as_object_mut() {
-                    obj.insert("max_bytes".into(), json!(MAX_HTTP_BODY_BYTES));
+                    obj.insert("max_bytes".into(), json!(state.max_http_body_bytes));
                 }
                 return write_json_response(&mut stream, 413, &cid, &body).await;
             }
@@ -1600,6 +1631,33 @@ mod tests {
         assert!(
             resp.starts_with("HTTP/1.1 413"),
             "超过 1MiB 的 Content-Length 必须返回 413 Payload Too Large，实际: {resp:?}"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn b20_custom_http_body_limit_takes_effect() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (events_tx, _) = broadcast::channel(16);
+        let state =
+            Arc::new(
+                GatewayState::new(None, None, "test-gw-token".to_string(), events_tx)
+                    .with_http_limits(Duration::from_secs(5), 4096, 2048),
+            );
+        let server = tokio::spawn(async move {
+            let _ = serve_listener(listener, state).await;
+        });
+
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        let req = "POST /api/v1/chat HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer test-gw-token\r\nContent-Length: 3000\r\n\r\n";
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).await.unwrap();
+        assert!(
+            resp.starts_with("HTTP/1.1 413") && resp.contains("\"max_bytes\":2048"),
+            "自定义 max_http_body_bytes=2048 必须生效，实际: {resp:?}"
         );
 
         server.abort();

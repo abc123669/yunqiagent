@@ -1033,9 +1033,11 @@ fn print_cache_prefix(prefix: &StaticPrefix) {
 pub(crate) async fn pool() -> Result<sqlx::PgPool> {
     let cfg = AppConfig::load();
     onboarding::ensure_startup_config_ready(&cfg, false, "database")?;
-    let pool = yq_db::connect(&cfg.database.url).await.context(
-        "无法连接数据库，请检查 DATABASE_URL 或 ~/.yunqiagent/config.toml 的 [database].url",
-    )?;
+    let pool = yq_db::connect_with_config(&cfg.database.url, &cfg.database.pool_config())
+        .await
+        .context(
+            "无法连接数据库，请检查 DATABASE_URL 或 ~/.yunqiagent/config.toml 的 [database].url",
+        )?;
     Ok(pool)
 }
 
@@ -3351,7 +3353,14 @@ async fn cmd_tui(debug_cache_prefix: bool) -> Result<()> {
             }
         }
     });
-    let ui_result = yq_tui::run_tui(prefix.sha256().to_string(), command_tx, event_rx).await;
+    let persona_name = load_persona().name;
+    let ui_result = yq_tui::run_tui_with_name(
+        prefix.sha256().to_string(),
+        persona_name,
+        command_tx,
+        event_rx,
+    )
+    .await;
     worker.abort();
     ui_result
 }
@@ -4051,8 +4060,16 @@ async fn cmd_serve(
     println!("═══════════════════════════════════════════");
 
     // ── 非阻塞心跳：独立 task，结果经 mpsc 投递 ──
+    crate::gate::init_gate(app_cfg.runtime.max_concurrent_messages);
     let hb_config = yq_heartbeat::HeartbeatConfig {
         every: parse_interval(&heartbeat),
+        active_hours: (
+            app_cfg.heartbeat.active_hours_start.clone(),
+            app_cfg.heartbeat.active_hours_end.clone(),
+        ),
+        max_message_chars: app_cfg.heartbeat.max_message_chars.max(16),
+        max_items: app_cfg.heartbeat.max_items.max(1),
+        prefix: app_cfg.heartbeat.prefix.clone(),
         ..yq_heartbeat::HeartbeatConfig::default()
     };
     let mut heartbeat_handle = yq_heartbeat::spawn(hb_config);
@@ -4848,11 +4865,12 @@ async fn cmd_serve_official(probe: bool) -> Result<()> {
     // 两者都在正式服务前启动：
     //   · 内存监控：给长跑留下 RSS 时间序列（泄漏只有看曲线才能发现）
     //   · 启动守卫：若检测到崩溃循环，跳过"会致崩的恢复动作"以打破循环
-    crate::sysmon::spawn_memory_monitor(crate::sysmon::MemoryMonitorConfig::default());
+    crate::gate::init_gate(app_cfg.runtime.max_concurrent_messages);
+    crate::sysmon::spawn_memory_monitor(app_cfg.sysmon.memory_monitor_config());
 
     let guard = crate::sysmon::RestartGuard::new(
         yq_home().join("restart_history.txt"),
-        crate::sysmon::RestartGuardConfig::default(),
+        app_cfg.sysmon.restart_guard_config(),
     );
     let verdict = guard.record_boot();
     if verdict.is_loop() {

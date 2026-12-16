@@ -775,12 +775,22 @@ SET in_per_mtok = EXCLUDED.in_per_mtok,
 
     // ── 采集接线便捷口 ──
 
-    /// codex app-server 探测并落 quota_snapshots（主入口，含 20s 超时保护）。
+    /// codex app-server 探测并落 quota_snapshots（主入口，默认 20s 超时，支持 `YQ_CODEX_*` 覆盖）。
     /// 失败 Err 带原因；**不落假快照**。返回 (配额, 落库行 id 列表)。
     pub async fn probe_and_persist_codex_quota(
         &self,
     ) -> Result<(codex_quota::CodexQuota, Vec<i64>)> {
-        let quota = codex_quota::codex_quota_probe()
+        let (bin, timeout) = codex_quota::resolve_probe_settings_with(|k| std::env::var(k).ok());
+        self.probe_and_persist_codex_quota_with(&bin, timeout).await
+    }
+
+    /// 按显式二进制路径与超时探测 codex 配额并落库。
+    pub async fn probe_and_persist_codex_quota_with(
+        &self,
+        bin: &str,
+        timeout: std::time::Duration,
+    ) -> Result<(codex_quota::CodexQuota, Vec<i64>)> {
+        let quota = codex_quota::codex_quota_probe_with(bin, timeout)
             .await
             .map_err(|e| UsageError::Probe(e.to_string()))?;
         let snaps = codex_quota::quota_to_snapshots(&quota);

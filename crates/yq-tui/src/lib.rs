@@ -43,6 +43,21 @@ pub enum TuiEvent {
 pub async fn run_tui(
     cache_prefix_sha256: String,
     commands: mpsc::Sender<TuiCommand>,
+    events: mpsc::UnboundedReceiver<TuiEvent>,
+) -> Result<()> {
+    run_tui_with_name(
+        cache_prefix_sha256,
+        app::DEFAULT_ASSISTANT_NAME,
+        commands,
+        events,
+    )
+    .await
+}
+
+pub async fn run_tui_with_name(
+    cache_prefix_sha256: String,
+    assistant_name: impl Into<String>,
+    commands: mpsc::Sender<TuiCommand>,
     mut events: mpsc::UnboundedReceiver<TuiEvent>,
 ) -> Result<()> {
     enable_raw_mode()?;
@@ -53,7 +68,14 @@ pub async fn run_tui(
     }
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
-    let result = run_loop(&mut terminal, cache_prefix_sha256, commands, &mut events).await;
+    let result = run_loop(
+        &mut terminal,
+        cache_prefix_sha256,
+        assistant_name.into(),
+        commands,
+        &mut events,
+    )
+    .await;
     let restore = restore_terminal(&mut terminal);
     result.and(restore)
 }
@@ -72,10 +94,11 @@ fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Re
 async fn run_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     cache_prefix_sha256: String,
+    assistant_name: String,
     commands: mpsc::Sender<TuiCommand>,
     events: &mut mpsc::UnboundedReceiver<TuiEvent>,
 ) -> Result<()> {
-    let mut app = AppState::new(cache_prefix_sha256);
+    let mut app = AppState::with_assistant_name(cache_prefix_sha256, assistant_name);
     loop {
         terminal.draw(|f| ui::render(f, &app))?;
         if app.should_quit {

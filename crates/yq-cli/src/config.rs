@@ -18,21 +18,82 @@ use yq_llm::LlmConfig;
 
 /// 数据库配置。
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct DatabaseConfig {
     /// PostgreSQL 连接串
     pub url: String,
+    /// 主连接池最大连接数（默认 20；可由 `YQ_DB_MAX_CONNECTIONS` 覆盖）
+    pub max_connections: u32,
+    /// 主连接池最小常驻连接数（默认 1；可由 `YQ_DB_MIN_CONNECTIONS` 覆盖）
+    pub min_connections: u32,
+    /// 获取连接超时秒数（默认 10；可由 `YQ_DB_ACQUIRE_TIMEOUT_SECS` 覆盖）
+    pub acquire_timeout_secs: u64,
+    /// 空闲连接超时秒数（默认 600，0 表示禁用；可由 `YQ_DB_IDLE_TIMEOUT_SECS` 覆盖）
+    pub idle_timeout_secs: u64,
+    /// 连接最大生命周期秒数（默认 1800，0 表示禁用；可由 `YQ_DB_MAX_LIFETIME_SECS` 覆盖）
+    #[serde(skip_serializing_if = "is_default_db_max_lifetime_secs")]
+    pub max_lifetime_secs: u64,
+    /// 单条语句超时秒数（默认 15，0 表示禁用；可由 `YQ_DB_STATEMENT_TIMEOUT_SECS` 覆盖）
+    pub statement_timeout_secs: u64,
+    /// 分布式库连接池最大连接数（默认 4；可由 `YQ_DISTRIBUTED_DB_MAX_CONNECTIONS` 覆盖）
+    pub distributed_max_connections: u32,
 }
 
 /// 默认占位数据库连接串（仅用于模板；真实运行前须替换为有效库连接串或通过 `DATABASE_URL` 覆盖）。
 pub const DEFAULT_PLACEHOLDER_DB_URL: &str = "postgres://<用户名>:<密码>@127.0.0.1:5432/yunqiagent";
 
+/// 分布式库默认最大连接数。
+pub const DEFAULT_DISTRIBUTED_MAX_CONNECTIONS: u32 = 4;
+
+fn is_default_db_max_lifetime_secs(v: &u64) -> bool {
+    *v == yq_db::DEFAULT_MAX_LIFETIME_SECS
+}
+
 impl Default for DatabaseConfig {
     fn default() -> Self {
+        let pool = yq_db::DbPoolConfig::default();
         Self {
             // 占位默认值；实际凭据请通过 `yunqiagent config --init` 写入
             // ~/.yunqiagent/config.toml 的 [database].url，或用 DATABASE_URL 环境变量覆盖。
             url: DEFAULT_PLACEHOLDER_DB_URL.to_string(),
+            max_connections: pool.max_connections,
+            min_connections: pool.min_connections,
+            acquire_timeout_secs: pool.acquire_timeout_secs,
+            idle_timeout_secs: pool.idle_timeout_secs,
+            max_lifetime_secs: pool.max_lifetime_secs,
+            statement_timeout_secs: pool.statement_timeout_secs,
+            distributed_max_connections: DEFAULT_DISTRIBUTED_MAX_CONNECTIONS,
         }
+    }
+}
+
+impl DatabaseConfig {
+    /// 导出传给 `yq_db::connect_with_config` 的连接池配置。
+    pub fn pool_config(&self) -> yq_db::DbPoolConfig {
+        let mut cfg = yq_db::DbPoolConfig {
+            max_connections: self.max_connections,
+            min_connections: self.min_connections,
+            acquire_timeout_secs: self.acquire_timeout_secs,
+            idle_timeout_secs: self.idle_timeout_secs,
+            max_lifetime_secs: self.max_lifetime_secs,
+            statement_timeout_secs: self.statement_timeout_secs,
+        };
+        cfg.normalize();
+        cfg
+    }
+
+    /// 生效的分布式库连接池上限（优先 `YQ_DISTRIBUTED_DB_MAX_CONNECTIONS`）。
+    pub fn effective_distributed_max_connections(&self) -> u32 {
+        let fallback = if self.distributed_max_connections == 0 {
+            DEFAULT_DISTRIBUTED_MAX_CONNECTIONS
+        } else {
+            self.distributed_max_connections
+        };
+        std::env::var("YQ_DISTRIBUTED_DB_MAX_CONNECTIONS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|n| *n > 0)
+            .unwrap_or(fallback)
     }
 }
 
@@ -139,15 +200,29 @@ pub struct UsageConfig {
     /// 是否采集用量流水（默认 true）
     #[serde(default = "default_usage_enabled")]
     pub enabled: bool,
+    /// 可选 `codex` 可执行文件路径（缺省按 `YQ_CODEX_BIN` → PATH 中的 `codex`）
+    #[serde(default)]
+    pub codex_bin: Option<String>,
+    /// `usage quota` 探测 codex app-server 的超时秒数（默认 20；支持 `YQ_CODEX_PROBE_TIMEOUT_SECS`）
+    #[serde(default = "default_codex_probe_timeout_secs")]
+    pub codex_probe_timeout_secs: u64,
 }
 
 fn default_usage_enabled() -> bool {
     true
 }
 
+fn default_codex_probe_timeout_secs() -> u64 {
+    yq_usage::codex_quota::DEFAULT_PROBE_TIMEOUT.as_secs()
+}
+
 impl Default for UsageConfig {
     fn default() -> Self {
-        Self { enabled: true }
+        Self {
+            enabled: true,
+            codex_bin: None,
+            codex_probe_timeout_secs: default_codex_probe_timeout_secs(),
+        }
     }
 }
 
@@ -206,6 +281,18 @@ pub struct GatewayConfig {
     pub auth_token: String,
     /// 是否将 `partner_outbox` 路由到 `gateway` 的主动事件实时推送给 WS 客户端
     pub enable_outbox_push: bool,
+    /// HTTP 请求头+体读取总超时（秒，默认 15）
+    pub http_read_timeout_secs: u64,
+    /// HTTP 请求头最大字节数（默认 64 KiB）
+    pub max_http_header_bytes: usize,
+    /// HTTP 请求体最大字节数（默认 1 MiB；需传大图时可调大）
+    pub max_http_body_bytes: usize,
+    /// WebSocket 主动推送广播通道容量（默认 128）
+    pub ws_broadcast_capacity: usize,
+    /// `partner_outbox` 后台轮询间隔（秒，默认 5）
+    pub outbox_poll_secs: u64,
+    /// `partner_outbox` 单批认领条数上限（默认 10）
+    pub outbox_batch_size: i64,
 }
 
 impl Default for GatewayConfig {
@@ -214,6 +301,109 @@ impl Default for GatewayConfig {
             bind: "127.0.0.1:7430".to_string(),
             auth_token: String::new(),
             enable_outbox_push: true,
+            http_read_timeout_secs: 15,
+            max_http_header_bytes: 64 * 1024,
+            max_http_body_bytes: 1024 * 1024,
+            ws_broadcast_capacity: 128,
+            outbox_poll_secs: 5,
+            outbox_batch_size: 10,
+        }
+    }
+}
+
+/// 进程级运行期参数（`[runtime]` 段，全字段 `#[serde(default)]`）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RuntimeConfig {
+    /// 全局同时在途的消息处理并发闸门上限（默认 4；可由 `YQ_MAX_CONCURRENT_MESSAGES` 覆盖）
+    pub max_concurrent_messages: usize,
+}
+
+impl Default for RuntimeConfig {
+    fn default() -> Self {
+        Self {
+            max_concurrent_messages: crate::gate::DEFAULT_MAX_CONCURRENT_MESSAGES,
+        }
+    }
+}
+
+/// 系统监控与崩溃循环守卫配置（`[sysmon]` 段，全字段 `#[serde(default)]`）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SysmonConfig {
+    /// 内存采样间隔（秒，默认 300）
+    pub memory_interval_secs: u64,
+    /// RSS 超过该阈值（MB）时输出 WARN（默认 100.0）
+    pub memory_warn_threshold_mb: f64,
+    /// 崩溃循环判定时间窗（秒，默认 300）
+    pub restart_window_secs: u64,
+    /// 窗口内允许的最大启动次数（默认 5）
+    pub restart_max_boots: usize,
+    /// 历史启动记录文件最大保留条数（默认 50）
+    pub restart_max_history: usize,
+}
+
+impl Default for SysmonConfig {
+    fn default() -> Self {
+        let mem = crate::sysmon::MemoryMonitorConfig::default();
+        let rg = crate::sysmon::RestartGuardConfig::default();
+        Self {
+            memory_interval_secs: mem.interval.as_secs(),
+            memory_warn_threshold_mb: mem.warn_threshold_mb,
+            restart_window_secs: rg.window.as_secs(),
+            restart_max_boots: rg.max_boots_in_window,
+            restart_max_history: rg.max_history,
+        }
+    }
+}
+
+impl SysmonConfig {
+    pub fn memory_monitor_config(&self) -> crate::sysmon::MemoryMonitorConfig {
+        crate::sysmon::MemoryMonitorConfig {
+            interval: std::time::Duration::from_secs(self.memory_interval_secs.max(1)),
+            warn_threshold_mb: if self.memory_warn_threshold_mb.is_finite()
+                && self.memory_warn_threshold_mb > 0.0
+            {
+                self.memory_warn_threshold_mb
+            } else {
+                100.0
+            },
+        }
+    }
+
+    pub fn restart_guard_config(&self) -> crate::sysmon::RestartGuardConfig {
+        crate::sysmon::RestartGuardConfig {
+            window: std::time::Duration::from_secs(self.restart_window_secs.max(1)),
+            max_boots_in_window: self.restart_max_boots.max(1),
+            max_history: self.restart_max_history.max(1),
+        }
+    }
+}
+
+/// 心跳提醒参数配置（`[heartbeat]` 段，全字段 `#[serde(default)]`）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HeartbeatTomlConfig {
+    /// 活跃时段起始（HH:MM，默认 `"08:00"`）
+    pub active_hours_start: String,
+    /// 活跃时段结束（HH:MM，默认 `"23:00"`）
+    pub active_hours_end: String,
+    /// 单条提醒最大字符数（默认 200）
+    pub max_message_chars: usize,
+    /// 单次心跳最多合并条数（默认 3）
+    pub max_items: usize,
+    /// 心跳提醒前缀（默认 `"[心跳] "`）
+    pub prefix: String,
+}
+
+impl Default for HeartbeatTomlConfig {
+    fn default() -> Self {
+        Self {
+            active_hours_start: "08:00".to_string(),
+            active_hours_end: "23:00".to_string(),
+            max_message_chars: yq_heartbeat::MAX_MESSAGE_CHARS,
+            max_items: yq_heartbeat::DEFAULT_MAX_ITEMS,
+            prefix: yq_heartbeat::HEARTBEAT_PREFIX.to_string(),
         }
     }
 }
@@ -295,6 +485,15 @@ pub struct AppConfig {
     /// 长上下文自动压缩配置（`[compaction]` 段，全字段 `#[serde(default)]`）
     #[serde(default)]
     pub compaction: yq_core::compaction::CompactionConfig,
+    /// 进程级运行期参数（`[runtime]` 段，全字段 `#[serde(default)]`）
+    #[serde(default)]
+    pub runtime: RuntimeConfig,
+    /// 系统监控与崩溃循环守卫配置（`[sysmon]` 段，全字段 `#[serde(default)]`）
+    #[serde(default)]
+    pub sysmon: SysmonConfig,
+    /// 心跳提醒参数配置（`[heartbeat]` 段，全字段 `#[serde(default)]`）
+    #[serde(default)]
+    pub heartbeat: HeartbeatTomlConfig,
 }
 
 impl AppConfig {
@@ -490,6 +689,36 @@ impl AppConfig {
         }
         if self.vision.enabled {
             self.llm.vision_enabled = true;
+            self.llm.max_vision_images = self.vision.max_images.clamp(1, 8);
+            if self.llm.vision_detail.is_none() && !self.vision.detail.trim().is_empty() {
+                self.llm.vision_detail = Some(self.vision.detail.trim().to_string());
+            }
+        }
+        if let Ok(v) = std::env::var("YQ_LLM_CONNECT_TIMEOUT_SECS") {
+            if let Ok(n) = v.trim().parse::<u64>() {
+                if n > 0 {
+                    self.llm.connect_timeout_secs = Some(n);
+                }
+            }
+        }
+        if let Ok(v) = std::env::var("YQ_LLM_MAX_ATTEMPTS") {
+            if let Ok(n) = v.trim().parse::<u32>() {
+                if n > 0 {
+                    self.llm.max_attempts = n;
+                }
+            }
+        }
+        if let Ok(v) = std::env::var("YQ_LLM_MAX_RETRY_DELAY_SECS") {
+            if let Ok(n) = v.trim().parse::<u64>() {
+                self.llm.max_retry_delay_secs = n;
+            }
+        }
+        if let Ok(v) = std::env::var("YQ_MAX_CONCURRENT_MESSAGES") {
+            if let Ok(n) = v.trim().parse::<usize>() {
+                if n > 0 {
+                    self.runtime.max_concurrent_messages = n;
+                }
+            }
         }
         if let Ok(tok) = std::env::var("YQ_GATEWAY_TOKEN") {
             if !tok.trim().is_empty() {
@@ -743,5 +972,95 @@ timeout_secs = 120
             roundtrip.compaction.model_windows.get("corp-model"),
             Some(&96_000)
         );
+    }
+
+    #[test]
+    fn b20_legacy_config_compat_and_new_sections_roundtrip() {
+        let legacy = r#"
+[database]
+url = "postgres://u:p@127.0.0.1:5432/db"
+
+[llm]
+base_url = "http://127.0.0.1:3000/v1"
+api_key = "k"
+model = "deepseek-chat"
+temperature = 0.7
+max_tokens = 16384
+timeout_secs = 120
+"#;
+        let parsed_legacy: AppConfig =
+            toml::from_str(legacy).expect("老配置缺 B20 新增段必须兼容解析");
+        assert_eq!(
+            parsed_legacy.database.url,
+            "postgres://u:p@127.0.0.1:5432/db"
+        );
+
+        let extended = r#"
+[database]
+url = "postgres://u:p@127.0.0.1:5432/db"
+max_connections = 32
+min_connections = 2
+acquire_timeout_secs = 20
+idle_timeout_secs = 300
+max_lifetime_secs = 900
+statement_timeout_secs = 30
+distributed_max_connections = 8
+
+[llm]
+base_url = "http://127.0.0.1:3000/v1"
+api_key = "k"
+model = "deepseek-chat"
+temperature = 0.7
+max_tokens = 16384
+timeout_secs = 120
+
+[runtime]
+max_concurrent_messages = 12
+
+[gateway]
+bind = "127.0.0.1:7430"
+http_read_timeout_secs = 30
+max_http_header_bytes = 131072
+max_http_body_bytes = 12582912
+ws_broadcast_capacity = 256
+outbox_poll_secs = 3
+outbox_batch_size = 25
+
+[sysmon]
+memory_interval_secs = 600
+memory_warn_threshold_mb = 256.0
+restart_window_secs = 180
+restart_max_boots = 8
+restart_max_history = 100
+
+[heartbeat]
+active_hours_start = "09:00"
+active_hours_end = "22:00"
+max_message_chars = 500
+max_items = 6
+prefix = "[Remind] "
+
+[usage]
+enabled = true
+codex_bin = "/opt/bin/codex"
+codex_probe_timeout_secs = 45
+"#;
+        let parsed_ext: AppConfig = toml::from_str(extended).expect("含 B20 新段的 TOML 必须解析");
+        let dumped = parsed_ext.to_toml_string();
+        for needle in [
+            "max_connections = 32",
+            "distributed_max_connections = 8",
+            "max_concurrent_messages = 12",
+            "max_http_body_bytes = 12582912",
+            "memory_warn_threshold_mb = 256.0",
+            "max_message_chars = 500",
+            r#"codex_bin = "/opt/bin/codex""#,
+            "codex_probe_timeout_secs = 45",
+        ] {
+            assert!(
+                dumped.contains(needle),
+                "AppConfig 未保留新配置字段: {needle}\n实际序列化:\n{dumped}"
+            );
+        }
     }
 }

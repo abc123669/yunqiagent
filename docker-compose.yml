@@ -6,7 +6,7 @@
 #     实际用 docker run 起容器（见 skill: yunqiagent-ops）：
 #       sudo docker run -d --name yunqiagent-pg --restart unless-stopped \
 #         -e POSTGRES_USER=yunqi -e POSTGRES_PASSWORD=<pw> -e POSTGRES_DB=yunqiagent \
-#         -p 127.0.0.1:5432:5432 -v /mnt/kingston-data/yunqiagent-pg17data:/var/lib/postgresql/data \
+#         -p 127.0.0.1:5432:5432 -v <pgdata-dir>:/var/lib/postgresql/data \
 #         pgvector/pgvector:pg17 postgres -c shared_buffers=64MB -c work_mem=2MB ...
 #  ⚠️ PG16 镜像在本机（aarch64）会段错误：建 memories 分区表 / pg_dump 都会崩，
 #     2026-11-15 已升级到 PG17（旧 pgdata 保留为 pgdata.pg16-backup-20261115）。
@@ -15,8 +15,8 @@
 
 services:
   postgres:
-    image: pgvector/pgvector:pg17
-    container_name: yunqiagent-pg
+    image: ${PGVECTOR_IMAGE:-pgvector/pgvector:pg17}
+    container_name: ${PG_CONTAINER_NAME:-yunqiagent-pg}
     restart: unless-stopped
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-yunqi}
@@ -26,9 +26,9 @@ services:
       POSTGRES_INITDB_ARGS: "--encoding=UTF8 --locale=C"
     ports:
       # 只监听回环，数据库不对局域网暴露
-      - "127.0.0.1:5432:5432"
+      - "${POSTGRES_BIND:-127.0.0.1}:${POSTGRES_PORT:-5432}:5432"
     volumes:
-      - ./pgdata:/var/lib/postgresql/data
+      - ${PGDATA_DIR:-./pgdata}:/var/lib/postgresql/data
     # SPEC 第五节：树莓派 4B 激进调优
     command: >
       postgres
@@ -43,7 +43,7 @@ services:
       -c wal_buffers=4MB
       -c checkpoint_timeout=30min
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U yunqi -d yunqiagent"]
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
       interval: 30s
       timeout: 5s
       retries: 3

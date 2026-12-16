@@ -221,10 +221,7 @@ fn parse_hhmm_pub(s: &str) -> Result<u32, ()> {
 }
 
 /// 探索默认种子页（goal 文本里没带 URL 时用；均为白名单公开只读页）。
-pub const DEFAULT_SEED_URLS: &[&str] = &[
-    "https://news.ycombinator.com",
-    "https://github.com/trending",
-];
+pub const DEFAULT_SEED_URLS: &[&str] = config::DEFAULT_SEED_URLS;
 
 /// 从决策文本里抠 http(s) URL（最多 4 个；防跑飞）。
 /// URL 体只接受可打印 ASCII（percent-encoding 是正规形态）；非 ASCII（中文、
@@ -521,7 +518,7 @@ async fn retry_due_candidates(
             .collect();
         let snap = share::GateSnapshot {
             mode,
-            alert_threshold: 0.7,
+            alert_threshold: cfg.alert_threshold as f32,
             quiet,
             minute_of_day,
             now,
@@ -768,7 +765,9 @@ impl LifeLoop {
             // 积压/慢轮不连发（对照 worker 教训）。
             let base = std::time::Duration::from_millis(inner.cfg.interval_minutes * 60_000);
             let mut seq: u32 = 0;
-            let mut poll = tokio::time::interval(std::time::Duration::from_secs(5));
+            let mut poll = tokio::time::interval(std::time::Duration::from_secs(
+                inner.cfg.poll_interval_secs.max(1),
+            ));
             poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 let now = chrono::Utc::now();
@@ -791,13 +790,25 @@ impl LifeLoop {
                             ).await {
                                 tracing::warn!(%error, "life reminders poll failed");
                             }
-                            // 跨端 Outbox 超时改道（原活跃渠道离线超过 15 分钟自动改道 local 落盘，防丢失）
-                            if let Ok(rerouted) = outbox::reroute_stale_outbox(inner.store.pool(), 900, "local").await {
+                            // 跨端 Outbox 超时改道（原活跃渠道离线超过配置时长自动改道 local 落盘，防丢失）
+                            if let Ok(rerouted) = outbox::reroute_stale_outbox(
+                                inner.store.pool(),
+                                inner.cfg.outbox_stale_secs,
+                                "local",
+                            )
+                            .await
+                            {
                                 if rerouted > 0 {
                                     tracing::info!(rerouted, "stale partner_outbox messages rerouted to local");
                                 }
                             }
-                            if let Ok(local_msgs) = outbox::claim_outbox_for_channel(inner.store.pool(), "local", 5).await {
+                            if let Ok(local_msgs) = outbox::claim_outbox_for_channel(
+                                inner.store.pool(),
+                                "local",
+                                inner.cfg.outbox_local_batch,
+                            )
+                            .await
+                            {
                                 for m in local_msgs {
                                     match reminders::write_raw_local_notice(&notices_dir, &m.kind, m.id, &m.body) {
                                         Ok(_) => { let _ = outbox::mark_outbox_delivered(inner.store.pool(), m.id).await; }
@@ -832,7 +843,7 @@ impl LifeLoop {
                     inner.store.pool(),
                     &yq_memory::ConsolidationPolicy::default(),
                     Utc::now(),
-                    12,
+                    inner.cfg.consolidation_interval_hours,
                     false,
                     false,
                 )
@@ -1030,7 +1041,7 @@ async fn run_once_core(
         tokens_used: budget.tokens_spent,
         cap_tokens: budget.cap_tokens.unwrap_or(cfg.caps.tokens),
         consecutive_failures: failures,
-        fail_backoff_at: config::DEFAULT_FAIL_BACKOFF_AFTER,
+        fail_backoff_at: cfg.fail_backoff_after,
         quiet,
         minute_of_day: scheduler::local_minute_of_day(planned_at),
     };
@@ -1251,7 +1262,11 @@ async fn run_once_core(
                 }
             }
             if urls.is_empty() {
-                urls.extend(DEFAULT_SEED_URLS.iter().map(|s| s.to_string()));
+                if cfg.seed_urls.is_empty() {
+                    urls.extend(DEFAULT_SEED_URLS.iter().map(|s| s.to_string()));
+                } else {
+                    urls.extend(cfg.seed_urls.iter().cloned());
+                }
             }
             let refs: Vec<&str> = urls.iter().map(|s| s.as_str()).collect();
             let explorer = Explorer::new(
@@ -1322,7 +1337,7 @@ async fn run_once_core(
                         goal: validated.goal.clone(),
                         workspace: String::new(),
                         executor: String::new(),
-                        timeout_seconds: Some(3600),
+                        timeout_seconds: Some(cfg.delegation_timeout_secs as u64),
                         idempotency_key: None,
                         source: "life".into(),
                     }
@@ -1433,7 +1448,7 @@ async fn run_once_core(
             .collect();
         let snap = share::GateSnapshot {
             mode,
-            alert_threshold: 0.7,
+            alert_threshold: cfg.alert_threshold as f32,
             quiet,
             minute_of_day: input.minute_of_day,
             now: Utc::now(),

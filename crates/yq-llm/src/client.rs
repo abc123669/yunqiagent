@@ -973,10 +973,36 @@ pub fn parse_retry_after(value: &str) -> Option<Duration> {
 /// 429 常带 `Retry-After`，那是服务端给的权威窗口，比我们的猜测准；
 /// 但它也可能离谱（3600s），所以上限必须兜住。
 pub fn effective_delay(attempt: u32, retry_after: Option<Duration>, seed: u64) -> Duration {
-    let jittered = jittered_delay(attempt, seed);
+    effective_delay_with_bounds(attempt, retry_after, seed, BACKOFF_BASE, MAX_RETRY_DELAY)
+}
+
+/// 按可配置基数与上限计算最终重试等待时长。
+pub fn effective_delay_with_bounds(
+    attempt: u32,
+    retry_after: Option<Duration>,
+    seed: u64,
+    backoff_base: Duration,
+    max_delay: Duration,
+) -> Duration {
+    let base_ms = backoff_base.as_millis() as u64;
+    let cap_ms = max_delay.as_millis() as u64;
+    let factor: u64 = if attempt == 0 || attempt > 41 {
+        u64::MAX
+    } else {
+        1u64 << (attempt - 1)
+    };
+    let micros = base_ms
+        .saturating_mul(factor)
+        .min(cap_ms)
+        .saturating_mul(1000);
+    let lo = micros - (micros as f64 * JITTER_RATIO).round() as u64;
+    let width = (micros as f64 * (JITTER_RATIO * 2.0)).round() as u64;
+    let delta = if width == 0 { 0 } else { seed % (width + 1) };
+    let cap_micros = max_delay.as_micros() as u64;
+    let jittered = Duration::from_micros(lo.saturating_add(delta).min(cap_micros));
     match retry_after {
-        Some(ra) => ra.max(jittered).min(MAX_RETRY_DELAY),
-        None => jittered.min(MAX_RETRY_DELAY),
+        Some(ra) => ra.max(jittered).min(max_delay),
+        None => jittered.min(max_delay),
     }
 }
 
@@ -1213,7 +1239,7 @@ fn build_http_client(config: &LlmConfig) -> Result<reqwest::Client, LlmError> {
     let mut builder = reqwest::Client::builder()
         // Connect deadline only. A total reqwest timeout would terminate a
         // healthy long stream even while tokens continue to arrive.
-        .connect_timeout(config.timeout());
+        .connect_timeout(config.connect_timeout());
     if let Some(path) = &config.ca_bundle {
         let pem = fs::read(path).map_err(|error| {
             LlmError::Config(format!("无法读取 ca_bundle {}: {error}", path.display()))
@@ -1334,6 +1360,9 @@ impl LlmClient {
         budget: &mut RequestBudget,
     ) -> Result<reqwest::Response, LlmError> {
         let endpoint = cfg.completions_endpoint();
+        let max_attempts = cfg.effective_max_attempts();
+        let backoff_base = cfg.effective_backoff_base();
+        let max_retry_delay = cfg.effective_max_retry_delay();
         let mut attempt: u32 = 0;
 
         loop {
@@ -1376,15 +1405,19 @@ impl LlmClient {
                     {
                         Ok(body) => String::from_utf8_lossy(&body).into_owned(),
                         Err(err) => {
-                            if FailureSignal::of(&err).is_retryable()
-                                && should_retry_attempt(attempt)
-                            {
-                                let delay = effective_delay(attempt, retry_after, jitter_seed());
+                            if FailureSignal::of(&err).is_retryable() && attempt < max_attempts {
+                                let delay = effective_delay_with_bounds(
+                                    attempt,
+                                    retry_after,
+                                    jitter_seed(),
+                                    backoff_base,
+                                    max_retry_delay,
+                                );
                                 tracing::warn!(
                                     "模型 {} 的错误响应体读取失败；按有限退避重试（第 {}/{} 次，{}ms）",
                                     cfg.model,
                                     attempt,
-                                    MAX_ATTEMPTS,
+                                    max_attempts,
                                     delay.as_millis()
                                 );
                                 tokio::time::sleep(delay).await;
@@ -1399,8 +1432,14 @@ impl LlmClient {
                     };
 
                     let signal = FailureSignal::of(&err);
-                    if signal.is_retryable() && should_retry_attempt(attempt) {
-                        let delay = effective_delay(attempt, retry_after, jitter_seed());
+                    if signal.is_retryable() && attempt < max_attempts {
+                        let delay = effective_delay_with_bounds(
+                            attempt,
+                            retry_after,
+                            jitter_seed(),
+                            backoff_base,
+                            max_retry_delay,
+                        );
                         let cid_str = correlation_id.as_ref().map(|c| c.as_str()).unwrap_or("-");
                         tracing::warn!(
                             correlation_id = cid_str,
@@ -1414,7 +1453,7 @@ impl LlmClient {
                                 "瞬时故障退避"
                             },
                             attempt,
-                            MAX_ATTEMPTS,
+                            max_attempts,
                             delay.as_millis(),
                         );
                         tokio::time::sleep(delay).await;
@@ -1424,15 +1463,21 @@ impl LlmClient {
                 }
                 Err(err) => {
                     let signal = FailureSignal::of(&err);
-                    if signal.is_retryable() && should_retry_attempt(attempt) {
-                        let delay = effective_delay(attempt, None, jitter_seed());
+                    if signal.is_retryable() && attempt < max_attempts {
+                        let delay = effective_delay_with_bounds(
+                            attempt,
+                            None,
+                            jitter_seed(),
+                            backoff_base,
+                            max_retry_delay,
+                        );
                         tracing::warn!(
                             "模型 {} {}请求传输失败（{}），第 {}/{} 次尝试，{}ms 后重试",
                             cfg.model,
                             if streaming { "流式" } else { "非流式" },
                             signal_desc(signal),
                             attempt,
-                            MAX_ATTEMPTS,
+                            max_attempts,
                             delay.as_millis(),
                         );
                         tokio::time::sleep(delay).await;
@@ -1449,7 +1494,13 @@ impl LlmClient {
     /// 每一档先做有上限的瞬时错误重试（见 [`Self::send_with_retry`]），再按错误正文决定是否
     /// 切下一档。401 仅在后续候选使用不同 API key 时切换；权限与安全拒绝立即返回。
     pub async fn complete(&self, request: ChatRequest) -> Result<ChatResponse, LlmError> {
-        let mut budget = RequestBudget::new(MAX_TOTAL_ATTEMPTS_PER_CALL);
+        let max_per_route = self
+            .snapshot()
+            .map(|c| c.effective_max_attempts())
+            .unwrap_or(MAX_ATTEMPTS);
+        let mut budget = RequestBudget::new(
+            max_per_route.saturating_mul(crate::config::MAX_FALLBACKS as u32 + 1),
+        );
         self.complete_with_budget(request, &mut budget).await
     }
 
@@ -1521,7 +1572,13 @@ impl LlmClient {
         &self,
         request: ChatRequest,
     ) -> Result<mpsc::Receiver<TokenChunk>, LlmError> {
-        let mut budget = RequestBudget::new(MAX_TOTAL_ATTEMPTS_PER_CALL);
+        let max_per_route = self
+            .snapshot()
+            .map(|c| c.effective_max_attempts())
+            .unwrap_or(MAX_ATTEMPTS);
+        let mut budget = RequestBudget::new(
+            max_per_route.saturating_mul(crate::config::MAX_FALLBACKS as u32 + 1),
+        );
         self.complete_stream_with_budget(request, &mut budget).await
     }
 

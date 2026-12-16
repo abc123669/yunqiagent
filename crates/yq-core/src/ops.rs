@@ -419,7 +419,10 @@ async fn run_backup(task: &BackupTask, config: &BackupConfig) -> BackupOutcome {
             op_id,
             state: BackupState::Failed,
             artifact: None,
-            error: Some("备份超时（超出 6 小时窗口）".to_string()),
+            error: Some(format!(
+                "备份超时（超出 {} 秒窗口）",
+                config.window.as_secs()
+            )),
         },
     }
 }

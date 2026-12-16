@@ -676,8 +676,11 @@ impl Agent {
                 .ok()
                 .filter(|value| !value.trim().is_empty())
                 .and_then(|url| {
+                    let max_conns = crate::config::AppConfig::load()
+                        .database
+                        .effective_distributed_max_connections();
                     match sqlx::postgres::PgPoolOptions::new()
-                        .max_connections(4)
+                        .max_connections(max_conns)
                         .connect_lazy(url.trim())
                     {
                         Ok(pool) => Some(pool),
@@ -1631,10 +1634,14 @@ impl Agent {
             // 调试探针：落盘模型响应，便于诊断工具调用解析问题。
             // 这是完整诊断副本，凭据先抹掉再写盘；排版保留，方便看工具块结构。
             if std::env::var("YQ_DEBUG_RAW").is_ok() {
-                let path = format!("/tmp/yq_raw_round{}.txt", iteration);
+                let dir = std::env::var_os("YQ_DEBUG_RAW_DIR")
+                    .filter(|v| !v.is_empty())
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(std::env::temp_dir);
+                let path = dir.join(format!("yq_raw_round{}.txt", iteration));
                 let dumped = yq_redact::redact_secrets(&text);
                 let _ = std::fs::write(&path, &dumped);
-                tracing::info!("原始响应已落盘: {} ({} 字节)", path, dumped.len());
+                tracing::info!("原始响应已落盘: {} ({} 字节)", path.display(), dumped.len());
             }
 
             // ── 协议路由：原生 tool_calls 优先，其次文本协议块 ──

@@ -172,10 +172,15 @@ async fn main() -> Result<()> {
                     .join(worker_id.to_string()),
                 heartbeat_interval_seconds: 10,
                 max_parallel: 1,
+                claude_permission_mode: "acceptEdits".to_string(),
+                worktree_timeout_secs: config::default_worktree_timeout_secs(),
+                default_task_timeout_secs: config::default_task_timeout_secs(),
+                claude_max_turns: config::default_claude_max_turns(),
+                hermes_max_turns: config::default_hermes_max_turns(),
+                codex_sandbox_mode: config::default_codex_sandbox_mode(),
                 workspaces,
                 secret_sources: Vec::new(),
                 verification: config::VerificationPolicy::default(),
-                claude_permission_mode: "acceptEdits".to_string(),
             };
             config::WorkerConfig::write_new(&config_path, &worker)?;
             println!("Worker config created: {}", config_path.display());
@@ -363,10 +368,14 @@ async fn run_auth_probe(path: &Path, args: &[&str]) -> bool {
 }
 
 fn hermes_local_credentials_present() -> bool {
-    let Some(home) = yq_distributed::resolve_user_home() else {
+    let root = std::env::var_os("HERMES_HOME")
+        .or_else(|| std::env::var_os("HERMES_CONFIG_DIR"))
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| yq_distributed::resolve_user_home().map(|h| h.join(".hermes")));
+    let Some(root) = root else {
         return false;
     };
-    let root = home.join(".hermes");
     let config = root.join("config.yaml");
     let env_file = root.join(".env");
     if !config.is_file() || !env_file.is_file() {

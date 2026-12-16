@@ -42,7 +42,7 @@ pub fn render(frame: &mut Frame, app: &AppState) {
     }
     if app.streaming {
         lines.push(Line::from(Span::styled(
-            "云栖  ",
+            format!("{}  ", app.assistant_name),
             Style::default()
                 .fg(Color::Green)
                 .add_modifier(Modifier::BOLD),
@@ -55,7 +55,10 @@ pub fn render(frame: &mut Frame, app: &AppState) {
     }
     if lines.is_empty() {
         lines = vec![Line::from(Span::styled(
-            "描述你要完成的任务。云栖可以读取、编辑文件并运行命令。",
+            format!(
+                "描述你要完成的任务。{}可以读取、编辑文件并运行命令。",
+                app.assistant_name
+            ),
             Style::default().fg(Color::DarkGray),
         ))];
     }

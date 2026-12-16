@@ -107,16 +107,14 @@ impl FetchTool {
         }
     }
 
-    /// 测试用：收紧正文上限。
-    #[cfg(test)]
-    fn with_max_body_bytes(mut self, max_body_bytes: usize) -> Self {
-        self.max_body_bytes = max_body_bytes;
+    /// 配置抓取正文最大字节数（默认 128 KiB）。
+    pub fn with_max_body_bytes(mut self, max_body_bytes: usize) -> Self {
+        self.max_body_bytes = max_body_bytes.max(1);
         self
     }
 
-    /// 测试用：收紧缓存容量上限。
-    #[cfg(test)]
-    fn with_max_cache_entries(mut self, max_cache_entries: usize) -> Self {
+    /// 配置短缓存最大条目数（0 表示禁用缓存，默认 64）。
+    pub fn with_max_cache_entries(mut self, max_cache_entries: usize) -> Self {
         self.max_cache_entries = max_cache_entries;
         self
     }

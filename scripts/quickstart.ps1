@@ -28,12 +28,12 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-$Container = 'yunqiagent-pg'
-$Image = 'pgvector/pgvector:pg17'
-$Volume = 'yunqiagent-pgdata'
+$Container = if ($env:YQ_PG_CONTAINER) { $env:YQ_PG_CONTAINER } else { 'yunqiagent-pg' }
+$Image = if ($env:YQ_PG_IMAGE) { $env:YQ_PG_IMAGE } else { 'pgvector/pgvector:pg17' }
+$Volume = if ($env:YQ_PG_VOLUME) { $env:YQ_PG_VOLUME } else { 'yunqiagent-pgdata' }
 $Port = if ($env:POSTGRES_PORT) { $env:POSTGRES_PORT } else { '5432' }
-$PgUser = 'yunqi'
-$PgDb = 'yunqiagent'
+$PgUser = if ($env:POSTGRES_USER) { $env:POSTGRES_USER } else { 'yunqi' }
+$PgDb = if ($env:POSTGRES_DB) { $env:POSTGRES_DB } else { 'yunqiagent' }
 $Mode = if ($Tui) { 'tui' } else { 'repl' }
 
 function Step([string]$text) { Write-Host "`n==> $text" }

@@ -74,6 +74,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         local_dir,
         include_reasoning: false,
         checklist_path,
+        ..HeartbeatConfig::default()
     };
 
     let expected_ms = interval_ms as f64;

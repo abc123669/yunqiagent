@@ -4,15 +4,17 @@
 # 凭据不再硬编码：优先读 ~/.yunqiagent/config.toml，其次环境变量。
 set -uo pipefail
 
-export RUSTUP_HOME=${RUSTUP_HOME:-/mnt/kingston-data/rustup}
-export CARGO_HOME=${CARGO_HOME:-/mnt/kingston-data/cargo}
-export PATH="$CARGO_HOME/bin:$PATH"
-export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-/mnt/kingston-data/yunqiagent-target}
-export http_proxy=${http_proxy:-http://127.0.0.1:10810}
-export https_proxy=${https_proxy:-http://127.0.0.1:10810}
-# 内网 LLM 网关直连，绕过代理
-export NO_PROXY="192.168.0.99,127.0.0.1,localhost"
-export no_proxy="$NO_PROXY"
+# 仅沿用调用方已设置的 Rust/代理环境变量，不强制指向私有路径或死代理端口。
+if [ -n "${CARGO_HOME:-}" ]; then
+  export PATH="$CARGO_HOME/bin:$PATH"
+fi
+export NO_PROXY="${NO_PROXY:-127.0.0.1,localhost}"
+export no_proxy="${no_proxy:-$NO_PROXY}"
+
+PG_CONTAINER="${YQ_PG_CONTAINER:-yunqiagent-pg}"
+PG_USER="${POSTGRES_USER:-yunqi}"
+PG_DB="${POSTGRES_DB:-yunqiagent}"
+DOCKER_CMD="${DOCKER_CMD:-docker}"
 
 # DATABASE_URL 从环境变量读取；未提供时提示
 if [ -z "${DATABASE_URL:-}" ]; then
@@ -42,8 +44,8 @@ cargo run -q -p yq-cli -- migrate 2>&1 | tail -5
 
 echo ""
 echo "======== 5) 表结构核对 ========"
-sudo docker exec yunqiagent-pg psql -U yunqi -d yunqiagent -c "\dt" 2>&1 || \
-  echo "（跳过：需要 sudo 或容器未运行）"
+$DOCKER_CMD exec "$PG_CONTAINER" psql -U "$PG_USER" -d "$PG_DB" -c "\dt" 2>&1 || \
+  echo "（跳过：需要 docker 权限或容器未运行）"
 
 echo ""
 echo "======== 6) 记忆写入/读取 ========"

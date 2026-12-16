@@ -3,7 +3,10 @@
 
 use crate::TuiEvent;
 
+pub const DEFAULT_ASSISTANT_NAME: &str = "云栖";
+
 pub struct AppState {
+    pub assistant_name: String,
     pub messages: Vec<(String, String)>,
     pub input: String,
     pub cursor: usize,
@@ -18,7 +21,21 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(cache_prefix_sha256: String) -> Self {
+        Self::with_assistant_name(cache_prefix_sha256, DEFAULT_ASSISTANT_NAME)
+    }
+
+    pub fn with_assistant_name(
+        cache_prefix_sha256: String,
+        assistant_name: impl Into<String>,
+    ) -> Self {
+        let name = assistant_name.into();
+        let assistant_name = if name.trim().is_empty() {
+            DEFAULT_ASSISTANT_NAME.to_string()
+        } else {
+            name.trim().to_string()
+        };
         Self {
+            assistant_name,
             messages: Vec::new(),
             input: String::new(),
             cursor: 0,
@@ -43,7 +60,7 @@ impl AppState {
             TuiEvent::Progress(text) => self.tool_status.push(text),
             TuiEvent::Done { text, tools } => {
                 if !text.is_empty() {
-                    self.messages.push(("云栖".into(), text));
+                    self.messages.push((self.assistant_name.clone(), text));
                 }
                 self.streaming = false;
                 self.stream_buffer.clear();
@@ -91,5 +108,15 @@ mod tests {
         assert!(!app.streaming);
         assert!(app.messages.is_empty());
         assert_eq!(app.notice.as_deref(), Some("network down"));
+    }
+
+    #[test]
+    fn b20_custom_assistant_name_replaces_hardcoded_label() {
+        let mut app = AppState::with_assistant_name("abcd1234".into(), "阿栖");
+        app.handle_event(TuiEvent::Done {
+            text: "hi".into(),
+            tools: 0,
+        });
+        assert_eq!(app.messages, vec![("阿栖".into(), "hi".into())]);
     }
 }

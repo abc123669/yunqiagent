@@ -36,16 +36,57 @@ use std::sync::{Arc, OnceLock};
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-/// 全局并发上限（同时在跑的消息处理任务数）。
+/// 全局并发默认上限（同时在跑的消息处理任务数）。
 ///
 /// 4 是保守值：单轮 LLM 往返 + 工具执行的时间尺度在秒级，
 /// 4 个并发足以让多个群正常对话，同时把内存与上游压力封顶。
-const MAX_CONCURRENT_MESSAGES: usize = 4;
+/// 可通过 `[runtime].max_concurrent_messages` 或 `YQ_MAX_CONCURRENT_MESSAGES` 覆盖。
+pub const DEFAULT_MAX_CONCURRENT_MESSAGES: usize = 4;
+
+struct GateState {
+    sem: Arc<Semaphore>,
+    capacity: usize,
+}
+
+static GATE: OnceLock<GateState> = OnceLock::new();
+
+fn env_or_default_limit() -> usize {
+    std::env::var("YQ_MAX_CONCURRENT_MESSAGES")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(DEFAULT_MAX_CONCURRENT_MESSAGES)
+}
+
+/// 在服务启动阶段显式初始化进程级并发闸门上限（幂等；若已初始化则保留原值）。
+pub fn init_gate(limit: usize) -> usize {
+    let cap = limit.max(1);
+    let state = GATE.get_or_init(|| GateState {
+        sem: Arc::new(Semaphore::new(cap)),
+        capacity: cap,
+    });
+    state.capacity
+}
 
 /// 进程级共享的信号量（`OnceLock` 保证全进程只建一次）。
+fn gate_state() -> &'static GateState {
+    GATE.get_or_init(|| {
+        let cap = env_or_default_limit();
+        GateState {
+            sem: Arc::new(Semaphore::new(cap)),
+            capacity: cap,
+        }
+    })
+}
+
 fn gate() -> &'static Arc<Semaphore> {
-    static GATE: OnceLock<Arc<Semaphore>> = OnceLock::new();
-    GATE.get_or_init(|| Arc::new(Semaphore::new(MAX_CONCURRENT_MESSAGES)))
+    &gate_state().sem
+}
+
+/// 当前生效的全局消息并发上限。
+#[cfg(test)]
+pub fn max_concurrent_messages() -> usize {
+    gate_state().capacity
 }
 
 /// 尝试拿一个全局许可（**不排队**）。
@@ -58,7 +99,8 @@ pub fn try_acquire_message_permit() -> Option<OwnedSemaphorePermit> {
 }
 
 pub fn foreground_busy() -> bool {
-    gate().available_permits() < MAX_CONCURRENT_MESSAGES
+    let state = gate_state();
+    state.sem.available_permits() < state.capacity
 }
 
 #[cfg(test)]
@@ -92,7 +134,7 @@ mod tests {
         let _guard = lock();
         // 拿满全部许可
         let mut permits = Vec::new();
-        for _ in 0..MAX_CONCURRENT_MESSAGES {
+        for _ in 0..max_concurrent_messages() {
             let permit = try_acquire_message_permit().expect("前 N 次应拿到许可");
             permits.push(permit);
         }
@@ -113,7 +155,7 @@ mod tests {
     async fn permit_is_released_only_on_drop() {
         let _guard = lock();
         let mut permits = Vec::new();
-        for _ in 0..MAX_CONCURRENT_MESSAGES {
+        for _ in 0..max_concurrent_messages() {
             permits.push(try_acquire_message_permit().expect("前 N 次应拿到许可"));
         }
         // 拿满后：其它请求拿不到
@@ -129,10 +171,10 @@ mod tests {
     /// 闸门容量必须是一个合理的正数（太小会误伤正常运营）。
     #[test]
     fn gate_capacity_is_sane() {
-        assert!(MAX_CONCURRENT_MESSAGES >= 1, "闸门不能为 0");
+        assert!(DEFAULT_MAX_CONCURRENT_MESSAGES >= 1, "闸门不能为 0");
         assert!(
-            MAX_CONCURRENT_MESSAGES <= 64,
-            "闸门过大失去意义：{MAX_CONCURRENT_MESSAGES}"
+            DEFAULT_MAX_CONCURRENT_MESSAGES <= 64,
+            "闸门过大失去意义：{DEFAULT_MAX_CONCURRENT_MESSAGES}"
         );
     }
 }

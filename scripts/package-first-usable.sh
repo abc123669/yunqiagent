@@ -33,7 +33,7 @@ umask 022
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 BUILD=0
 TARGET=""
-VERSION="${PACK_VERSION:-3.0.0}"
+VERSION="${PACK_VERSION:-}"
 TAG="${PACK_TAG:-}"
 
 usage() {
@@ -72,6 +72,15 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+cargo_version=$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$ROOT/Cargo.toml" | head -n 1)
+if [[ -z "$cargo_version" ]]; then
+  echo "无法从 $ROOT/Cargo.toml 读取工作区版本号" >&2
+  exit 1
+fi
+if [[ -z "$VERSION" ]]; then
+  VERSION="$cargo_version"
+fi
+
 VERSION="${VERSION#v}"
 if [[ ! "$VERSION" =~ ^[0-9A-Za-z._+-]+$ ]]; then
   echo "版本号含非法字符: $VERSION" >&2
@@ -96,11 +105,6 @@ if [[ "$tag_version" != "$VERSION" ]]; then
   exit 2
 fi
 
-cargo_version=$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$ROOT/Cargo.toml" | head -n 1)
-if [[ -z "$cargo_version" ]]; then
-  echo "无法从 $ROOT/Cargo.toml 读取工作区版本号" >&2
-  exit 1
-fi
 if [[ "$cargo_version" != "$VERSION" ]]; then
   echo "版本一致性校验失败：Cargo.toml($cargo_version) 与目标包版本号($VERSION) / 标签($TAG) 不一致" >&2
   exit 2

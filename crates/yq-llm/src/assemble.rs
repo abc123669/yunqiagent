@@ -137,7 +137,13 @@ pub fn build_chat_request_with_context(
                 .collect();
             ChatMessage::assistant_with_calls(h.content.clone(), calls)
         } else if !h.images.is_empty() && h.role == yq_core::message::Role::User {
-            build_multimodal_user_message(&h.content, &h.images, config.vision_enabled)
+            build_multimodal_user_message_with_options(
+                &h.content,
+                &h.images,
+                config.vision_enabled,
+                config.effective_max_vision_images(),
+                config.vision_detail.as_deref(),
+            )
         } else {
             ChatMessage {
                 role: h.role.as_str().to_string(),
@@ -172,10 +178,12 @@ pub fn build_chat_request_with_context(
         if inline_images.is_empty() {
             messages.push(ChatMessage::user(user));
         } else {
-            messages.push(build_multimodal_user_message(
+            messages.push(build_multimodal_user_message_with_options(
                 &clean_text,
                 &inline_images,
                 config.vision_enabled,
+                config.effective_max_vision_images(),
+                config.vision_detail.as_deref(),
             ));
         }
     }
@@ -225,13 +233,33 @@ pub fn build_multimodal_user_message(
     images: &[yq_core::message::ImageAttachment],
     vision_enabled: bool,
 ) -> ChatMessage {
+    build_multimodal_user_message_with_options(text, images, vision_enabled, 4, None)
+}
+
+/// 构造多模态用户消息（可配置最大图片张数与默认 detail 覆盖）。
+pub fn build_multimodal_user_message_with_options(
+    text: &str,
+    images: &[yq_core::message::ImageAttachment],
+    vision_enabled: bool,
+    max_images: usize,
+    default_detail: Option<&str>,
+) -> ChatMessage {
     if vision_enabled && !images.is_empty() {
+        let cap = if max_images == 0 {
+            4
+        } else {
+            max_images.clamp(1, 8)
+        };
+        let detail_override = default_detail
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         let parts = images
             .iter()
-            .take(4)
+            .take(cap)
             .map(|img| ImageUrlPart {
                 url: img.url.clone(),
-                detail: img.detail.clone(),
+                detail: detail_override.clone().or_else(|| img.detail.clone()),
             })
             .collect();
         ChatMessage::user_with_images(text, parts)

@@ -50,15 +50,34 @@ pub struct HeartbeatConfig {
     pub include_reasoning: bool,
     /// HEARTBEAT.md 清单路径
     pub checklist_path: PathBuf,
+    /// 单条心跳提醒最大字符数（默认 200）
+    pub max_message_chars: usize,
+    /// 单次心跳最多合并展示的待办条数（默认 3）
+    pub max_items: usize,
+    /// 心跳消息前缀（默认 `"[心跳] "`）
+    pub prefix: String,
 }
 
+#[cfg(test)]
 fn resolve_yunqi_base_from_env(
+    home: Option<std::ffi::OsString>,
+    userprofile: Option<std::ffi::OsString>,
+) -> PathBuf {
+    resolve_yunqi_base_with_override(None, None, home, userprofile)
+}
+
+fn resolve_yunqi_base_with_override(
+    yq_home: Option<std::ffi::OsString>,
+    yunqi_config_dir: Option<std::ffi::OsString>,
     home: Option<std::ffi::OsString>,
     userprofile: Option<std::ffi::OsString>,
 ) -> PathBuf {
     let non_empty = |v: Option<std::ffi::OsString>| {
         v.filter(|s| !s.is_empty() && s.to_str().is_none_or(|t| !t.trim().is_empty()))
     };
+    if let Some(explicit) = non_empty(yq_home).or_else(|| non_empty(yunqi_config_dir)) {
+        return PathBuf::from(explicit);
+    }
     let root = non_empty(home)
         .or_else(|| non_empty(userprofile))
         .map(PathBuf::from)
@@ -68,8 +87,12 @@ fn resolve_yunqi_base_from_env(
 
 impl Default for HeartbeatConfig {
     fn default() -> Self {
-        let base =
-            resolve_yunqi_base_from_env(std::env::var_os("HOME"), std::env::var_os("USERPROFILE"));
+        let base = resolve_yunqi_base_with_override(
+            std::env::var_os("YQ_HOME"),
+            std::env::var_os("YUNQI_CONFIG_DIR"),
+            std::env::var_os("HOME"),
+            std::env::var_os("USERPROFILE"),
+        );
         Self {
             every: Some(Duration::from_secs(30 * 60)),
             active_hours: ("08:00".to_string(), "23:00".to_string()),
@@ -77,6 +100,9 @@ impl Default for HeartbeatConfig {
             local_dir: base.join("heartbeat"),
             include_reasoning: false,
             checklist_path: base.join("HEARTBEAT.md"),
+            max_message_chars: MAX_MESSAGE_CHARS,
+            max_items: DEFAULT_MAX_ITEMS,
+            prefix: HEARTBEAT_PREFIX.to_string(),
         }
     }
 }
@@ -133,6 +159,9 @@ impl HeartbeatStatus {
 
 /// 单条消息最大字符数（QQ 风控）。
 pub const MAX_MESSAGE_CHARS: usize = 200;
+
+/// 单次提醒默认最多合并条数。
+pub const DEFAULT_MAX_ITEMS: usize = 3;
 
 /// 心跳消息前缀。
 pub const HEARTBEAT_PREFIX: &str = "[心跳] ";
@@ -227,7 +256,12 @@ async fn run_once(config: &HeartbeatConfig, now: DateTime<Local>) -> HeartbeatTi
             should_deliver: false,
         },
         Ok(items) => {
-            let message = compose_reminder(&items);
+            let message = compose_reminder_with(
+                &items,
+                config.max_items,
+                config.max_message_chars,
+                &config.prefix,
+            );
             HeartbeatTick {
                 fired_at: now,
                 status: HeartbeatStatus::Alert,
@@ -240,7 +274,7 @@ async fn run_once(config: &HeartbeatConfig, now: DateTime<Local>) -> HeartbeatTi
             HeartbeatTick {
                 fired_at: now,
                 status: HeartbeatStatus::Error,
-                message: Some(format!("[心跳] 读取清单失败：{}", e)),
+                message: Some(format!("{}读取清单失败：{}", config.prefix, e)),
                 should_deliver: false,
             }
         }
@@ -275,20 +309,37 @@ pub async fn read_checklist(path: &PathBuf) -> Result<Vec<String>, HeartbeatErro
 
 /// 由清单条目生成不超过 3 句的提醒，加 `[心跳]` 前缀，单条 ≤ 200 字。
 pub fn compose_reminder(items: &[String]) -> String {
+    compose_reminder_with(
+        items,
+        DEFAULT_MAX_ITEMS,
+        MAX_MESSAGE_CHARS,
+        HEARTBEAT_PREFIX,
+    )
+}
+
+/// 按可配置最大条数、字数上限与前缀拼装心跳提醒。
+pub fn compose_reminder_with(
+    items: &[String],
+    max_items: usize,
+    max_message_chars: usize,
+    prefix: &str,
+) -> String {
+    let take_n = max_items.max(1);
+    let char_cap = max_message_chars.max(16);
     let mut body = String::new();
-    for (idx, item) in items.iter().take(3).enumerate() {
+    for (idx, item) in items.iter().take(take_n).enumerate() {
         if idx > 0 {
             body.push('；');
         }
         body.push_str(item);
     }
-    if items.len() > 3 {
+    if items.len() > take_n {
         body.push_str(&format!("；等共 {} 项", items.len()));
     }
 
-    let mut msg = format!("{}{}", HEARTBEAT_PREFIX, body);
-    if msg.chars().count() > MAX_MESSAGE_CHARS {
-        msg = msg.chars().take(MAX_MESSAGE_CHARS - 1).collect::<String>();
+    let mut msg = format!("{}{}", prefix, body);
+    if msg.chars().count() > char_cap {
+        msg = msg.chars().take(char_cap - 1).collect::<String>();
         msg.push('…');
     }
     msg
@@ -355,5 +406,36 @@ mod tests {
             resolve_yunqi_base_from_env(None, None),
             PathBuf::from(".").join(".yunqiagent")
         );
+    }
+
+    #[test]
+    fn b20_heartbeat_respects_yq_home_and_custom_reminder_limits() {
+        assert_eq!(
+            resolve_yunqi_base_with_override(
+                Some(OsString::from("/data/custom-yq")),
+                None,
+                Some(OsString::from("/home/u")),
+                None
+            ),
+            PathBuf::from("/data/custom-yq")
+        );
+        assert_eq!(
+            resolve_yunqi_base_with_override(
+                None,
+                Some(OsString::from("/srv/yq-cfg")),
+                Some(OsString::from("/home/u")),
+                None
+            ),
+            PathBuf::from("/srv/yq-cfg")
+        );
+        let items: Vec<String> = (1..=5).map(|i| format!("事项{i}")).collect();
+        let default_msg = compose_reminder(&items);
+        assert!(default_msg.starts_with(HEARTBEAT_PREFIX));
+        assert!(default_msg.contains("等共 5 项"));
+
+        let custom_msg = compose_reminder_with(&items, 5, 500, "[Remind] ");
+        assert!(custom_msg.starts_with("[Remind] "));
+        assert!(custom_msg.contains("事项5"));
+        assert!(!custom_msg.contains("等共 5 项"));
     }
 }

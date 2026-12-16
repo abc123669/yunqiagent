@@ -31,12 +31,12 @@
 
 set -euo pipefail
 
-CONTAINER="yunqiagent-pg"
-IMAGE="pgvector/pgvector:pg17"
-VOLUME="yunqiagent-pgdata"
+CONTAINER="${YQ_PG_CONTAINER:-yunqiagent-pg}"
+IMAGE="${YQ_PG_IMAGE:-pgvector/pgvector:pg17}"
+VOLUME="${YQ_PG_VOLUME:-yunqiagent-pgdata}"
 PORT="${POSTGRES_PORT:-5432}"
-PG_USER="yunqi"
-PG_DB="yunqiagent"
+PG_USER="${POSTGRES_USER:-yunqi}"
+PG_DB="${POSTGRES_DB:-yunqiagent}"
 
 MODE="repl"
 USE_DB=1

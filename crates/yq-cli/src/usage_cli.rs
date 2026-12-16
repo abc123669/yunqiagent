@@ -119,9 +119,39 @@ pub async fn cmd_usage(action: UsageAction) -> Result<()> {
             );
         }
         UsageAction::Quota => {
-            // 真探针（起 codex app-server，20s 超时）。成功才落快照并渲染；
-            // 失败打印"不可用（原因）"—— 绝不落假快照、绝不渲染 0%。
-            match store.probe_and_persist_codex_quota().await {
+            // 真探针（起 codex app-server，默认 20s 超时；支持 [usage] 配置与 YQ_CODEX_* 覆盖）。
+            // 成功才落快照并渲染；失败打印"不可用（原因）"—— 绝不落假快照、绝不渲染 0%。
+            let app_cfg = crate::config::AppConfig::load();
+            let (env_bin, env_timeout) =
+                yq_usage::codex_quota::resolve_probe_settings_with(|k| std::env::var(k).ok());
+            let bin = if std::env::var("YQ_CODEX_BIN")
+                .ok()
+                .is_some_and(|v| !v.trim().is_empty())
+            {
+                env_bin
+            } else {
+                app_cfg
+                    .usage
+                    .codex_bin
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or(env_bin)
+            };
+            let timeout = if std::env::var("YQ_CODEX_PROBE_TIMEOUT_SECS")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .is_some_and(|s| s > 0)
+            {
+                env_timeout
+            } else {
+                std::time::Duration::from_secs(app_cfg.usage.codex_probe_timeout_secs.max(1))
+            };
+            match store
+                .probe_and_persist_codex_quota_with(&bin, timeout)
+                .await
+            {
                 Ok((quota, ids)) => {
                     print!("{}", render_codex_quota(&quota));
                     println!("（本次探测已落 quota_snapshots {} 条）", ids.len());
