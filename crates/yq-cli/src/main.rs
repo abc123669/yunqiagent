@@ -3636,6 +3636,34 @@ fn unfinished_todos_prefix(
 /// `channel` 只进归档的 scope：REPL 写 `repl:`、TUI 写 `tui:`，两条入口
 /// 的会话键因此不会互相覆盖，而开场读归档时又是同一张表、同一种 kind ——
 /// 换句话说，TUI 聊过的内容，下一次开 REPL 也能被「上次会话」提到。
+/// 会话历史里保留图片的上限：张数与 base64 总字节数。
+const STORED_IMAGES_MAX_COUNT: usize = 4;
+const STORED_IMAGES_MAX_BYTES: usize = 12 * 1024 * 1024;
+
+/// 限制内存会话历史里保留的图片。
+///
+/// 从最新往旧看：滑出滚动窗口（模型本来就看不到）的图片直接丢；窗口内最多保留
+/// `STORED_IMAGES_MAX_COUNT` 张、合计不超过 `STORED_IMAGES_MAX_BYTES`。最新一张
+/// 即使超过字节上限也保留，保证「这一张」总能被看到。只清图片，不动文字。
+fn bound_stored_images(history: &mut [Message], window: usize) {
+    let keep_from = history.len().saturating_sub(window);
+    let mut kept = 0usize;
+    let mut bytes = 0usize;
+    for (idx, msg) in history.iter_mut().enumerate().rev() {
+        if msg.images.is_empty() {
+            continue;
+        }
+        let size: usize = msg.images.iter().map(String::len).sum();
+        let fits = kept < STORED_IMAGES_MAX_COUNT && bytes + size <= STORED_IMAGES_MAX_BYTES;
+        if idx >= keep_from && (fits || kept == 0) {
+            kept += 1;
+            bytes += size;
+        } else {
+            msg.images.clear();
+        }
+    }
+}
+
 async fn archive_session_summary(
     memories: &Memories,
     channel: &str,
@@ -3661,12 +3689,29 @@ async fn archive_session_summary(
     // 原样 scope 定位这一行，所以这里把加过前缀的键也备好。
     let db_scope = format!("conversation:{scope}");
     let scoped = memories.for_conversation(&scope);
+    // 同一场会话被 `--session` / `--continue` 重开、没有新消息就退出时，确定性归档
+    // 与上次相同；但上次那一行可能已被语义改写，正文对不上，`remember` 的精确去重
+    // 会再插一行。先按记下的确定性正文（meta.archive_source）找原来那一行，找到就
+    // 不再插入、也不再拉起子进程。查询失败时退回原来的写入路径。
+    match digest::find_existing_archive(scoped.pool(), &db_scope, &archive).await {
+        Ok(Some(row)) => {
+            tracing::debug!("会话归档已存在（row={row}），跳过重复归档与语义改写");
+            return;
+        }
+        Ok(None) => {}
+        Err(e) => tracing::debug!("查找已有会话归档失败（按原路径写入）: {e}"),
+    }
     match scoped
         .remember(yq_memory::MemoryKind::SessionSummary, &archive, 0.6)
         .await
     {
         Err(e) => tracing::warn!("写入会话归档摘要失败（已忽略）: {}", e),
         Ok((row, _)) => {
+            if let Err(e) =
+                digest::record_archive_source(scoped.pool(), row, &db_scope, &archive).await
+            {
+                tracing::debug!("记录归档去重键失败（已忽略）: {e}");
+            }
             // 确定性摘要已经落库，收尾到此为止：语义改写交给脱离终端的子进程，
             // 它慢、它失败、它连不上模型，都不影响这次退出（见 `digest` 模块）。
             if let Some(transcript) =
@@ -4368,6 +4413,10 @@ impl api::ChatHandler for HttpChat {
                     reply.text.clone(),
                     Some(&serde_json::json!({ "tool_trace": reply.tool_trace })),
                 )));
+            // 图片以完整 base64 留在会话历史里，而 slot.history 不会按滚动窗口裁剪，
+            // token 估算也不计图片，压缩不一定触发。长驻的 Telegram 会话反复收图时
+            // 内存会一直涨。只保留最近若干张、限定总量，并丢掉已滑出滚动窗口的图。
+            bound_stored_images(&mut slot.history, AgentConfig::default().history_window);
             // 跑完把清单收回这条会话（下一次换进别的标签时互不影响）。
             slot.todos = self.agent.swap_todos(saved_todos);
 
@@ -6501,6 +6550,41 @@ fn parse_interval(s: &str) -> Option<std::time::Duration> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn stored_images_are_bounded_by_count_bytes_and_window() {
+        let img = |n: usize| Message::user_with_images("图", vec!["x".repeat(n)]);
+        // 张数上限：6 张只留最近 4 张。
+        let mut h: Vec<Message> = (0..6)
+            .flat_map(|_| vec![img(10), Message::assistant("好")])
+            .collect();
+        bound_stored_images(&mut h, 80);
+        let with: Vec<usize> = h
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| !m.images.is_empty())
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(with, vec![4, 6, 8, 10], "{with:?}");
+        assert_eq!(h[0].content, "图", "只清图片，不动文字");
+
+        // 字节上限：每张 5 MiB，最多留最近 2 张（合计不超过 12 MiB）。
+        let five = 5 * 1024 * 1024;
+        let mut h: Vec<Message> = (0..4).map(|_| img(five)).collect();
+        bound_stored_images(&mut h, 80);
+        let with: Vec<usize> = h
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| !m.images.is_empty())
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(with, vec![2, 3], "{with:?}");
+
+        // 滚动窗口之外的图片丢掉，即使窗口内一张都没有。
+        let mut h: Vec<Message> = vec![img(10)];
+        h.extend((0..10).map(|_| Message::assistant("旧")));
+        bound_stored_images(&mut h, 4);
+        assert!(h[0].images.is_empty());
+    }
     use super::*;
 
     #[test]
