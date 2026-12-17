@@ -4243,6 +4243,28 @@ impl ApiSessions {
         }
         self.slots.get_mut(name).expect("上面刚确认存在")
     }
+
+    /// 退出时的归档顺序：按「最久没用 → 最近用过」。
+    ///
+    /// 归档逐条写入，`created_at` 依次变新；开场的「上次会话」取的是最新一条
+    /// （`ORDER BY created_at DESC, id DESC`）。以前直接遍历 `slots`
+    /// （`HashMap`，顺序随机），最后写下的可能是任意一个标签，下一次开场就会
+    /// 把较早的那段当成「上次会话」。按 `recent` 顺序写，最后一条就是最近
+    /// 用过的标签。
+    fn archives_in_recent_order(&self) -> Vec<(Uuid, Vec<Message>, Vec<String>, usize)> {
+        self.recent
+            .iter()
+            .filter_map(|name| self.slots.get(name))
+            .map(|slot| {
+                (
+                    slot.id,
+                    slot.history.clone(),
+                    yq_core::tools::todo::unfinished_items(&slot.todos),
+                    yq_core::tools::todo::unfinished_count(&slot.todos),
+                )
+            })
+            .collect()
+    }
 }
 
 /// HTTP 接口背后的一次对话：一个 Agent + 每个客户端标签一段滚动历史。
@@ -4260,18 +4282,7 @@ impl HttpChat {
     /// 退出时要把「聊了什么 + 还剩什么没做完」逐条交给归档。
     async fn archives(&self) -> Vec<(Uuid, Vec<Message>, Vec<String>, usize)> {
         let sessions = self.sessions.lock().await;
-        sessions
-            .slots
-            .values()
-            .map(|slot| {
-                (
-                    slot.id,
-                    slot.history.clone(),
-                    yq_core::tools::todo::unfinished_items(&slot.todos),
-                    yq_core::tools::todo::unfinished_count(&slot.todos),
-                )
-            })
-            .collect()
+        sessions.archives_in_recent_order()
     }
 }
 
@@ -7965,6 +7976,54 @@ mod api_session_tests {
         assert!(hub.slots.contains_key("c"), "刚放进去的不能被自己挤掉");
         assert!(!hub.slots.contains_key("b"), "最久没用的标签应被淘汰");
         assert_eq!(hub.cap, 2);
+    }
+
+    fn spoken(name: &str) -> ApiSession {
+        let mut s = slot(name);
+        s.history
+            .push(yq_core::message::Message::user(format!("{name} 说过的话")));
+        s
+    }
+
+    #[test]
+    fn api_archives_end_with_the_most_recently_used_label() {
+        // 退出时最后写下的归档会成为下一次开场的「上次会话」，
+        // 所以归档顺序必须是「最久没用 → 最近用过」，不能跟着 HashMap 的随机顺序走。
+        let mut hub = ApiSessions::new(16);
+        for name in [
+            "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf",
+        ] {
+            hub.insert(name.to_string(), spoken(name));
+        }
+        // 回头又用了一次 bravo：它才是最近用过的。
+        hub.touch("bravo");
+        let order: Vec<Uuid> = hub
+            .archives_in_recent_order()
+            .into_iter()
+            .map(|(id, _, _, _)| id)
+            .collect();
+        let expected: Vec<Uuid> = [
+            "alpha", "charlie", "delta", "echo", "foxtrot", "golf", "bravo",
+        ]
+        .iter()
+        .map(|n| api_session_id(n))
+        .collect();
+        assert_eq!(
+            order, expected,
+            "归档应按最近使用顺序排列，最后一条是最近用过的标签"
+        );
+
+        // 淘汰掉的标签不再出现在归档里，顺序仍按最近使用。
+        let mut small = ApiSessions::new(2);
+        small.insert("a".to_string(), spoken("a"));
+        small.insert("b".to_string(), spoken("b"));
+        small.insert("c".to_string(), spoken("c"));
+        let order: Vec<Uuid> = small
+            .archives_in_recent_order()
+            .into_iter()
+            .map(|(id, _, _, _)| id)
+            .collect();
+        assert_eq!(order, vec![api_session_id("b"), api_session_id("c")]);
     }
 
     #[test]
