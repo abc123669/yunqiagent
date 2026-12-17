@@ -3883,6 +3883,8 @@ async fn cmd_serve_telegram(
 
     // 提醒没有会话键时的落点：`--allow-chat` 的第一个。取完再交给门禁。
     let default_chat = allow_chat.first().copied().unwrap_or_default();
+    let allowed_chats: std::sync::Arc<std::collections::BTreeSet<i64>> =
+        std::sync::Arc::new(allow_chat.iter().copied().collect());
     let gate = telegram::ChatGate::new(allow_chat);
     if gate.is_empty() {
         anyhow::bail!(
@@ -3923,6 +3925,7 @@ async fn cmd_serve_telegram(
         life_cli::LifeNotifier::Telegram {
             api: api.clone(),
             default_chat,
+            allowed: allowed_chats,
         },
     );
 
