@@ -425,6 +425,20 @@ impl ToolRegistry {
         }
     }
 
+    /// 会话边界（REPL 的 `/new`）：清空本会话的 todo 清单。
+    ///
+    /// `/new` 之前的清单已经随归档写进「未收尾」线索；如果不清，同一个
+    /// `Agent` 会把上一场的未收尾条目继续带进新会话：新会话退出时再写一条
+    /// 只含旧清单的归档，顶掉真正的上次会话摘要；新会话聊过再退出，旧条目
+    /// 也会被当成新会话的未收尾。没有 `todo` 工具时是空操作。
+    pub fn clear_todos(&self) {
+        if let Some(items) = &self.todo_items
+            && let Ok(mut guard) = items.lock()
+        {
+            guard.clear();
+        }
+    }
+
     pub fn retain(&mut self, allowed: &[&str]) {
         self.tools
             .retain(|tool| allowed.contains(&tool.definition().name));
@@ -1108,5 +1122,39 @@ mod boundary_tests {
             out.contains(&canonical.display().to_string()),
             "bash cwd should be the workspace, got {out}"
         );
+    }
+
+    #[tokio::test]
+    async fn clear_todos_starts_the_next_session_with_an_empty_list() {
+        // `/new` 之后新会话的归档不应再带上一场的未收尾条目。
+        // 与 `with_memory_todo_...` 注册 todo 的方式相同：工具与注册表共享同一把锁。
+        let items = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let todo = todo::TodoTool::with_items(std::sync::Arc::clone(&items));
+        let mut reg = ToolRegistry::new_default();
+        reg.todo_items = Some(items);
+        todo.execute(serde_json::json!({"action":"write","items":[
+            {"text":"旧会话任务甲","status":"pending"},
+            {"text":"旧会话任务乙","status":"in_progress"}
+        ]}))
+        .await
+        .expect("todo write");
+        assert_eq!(reg.unfinished_todo_count(), 2);
+        assert_eq!(reg.unfinished_todos().len(), 2);
+
+        reg.clear_todos();
+        assert_eq!(reg.unfinished_todo_count(), 0, "会话边界后清单应为空");
+        assert!(reg.unfinished_todos().is_empty());
+        // 清空后工具本身看到的也是同一份空清单（共享同一把锁）。
+        let out = todo
+            .execute(serde_json::json!({"action":"read"}))
+            .await
+            .unwrap();
+        assert!(!out.contains("旧会话任务甲"), "{out}");
+
+        // 新会话重新规划后，快照只含新会话自己的条目。
+        todo.execute(serde_json::json!({"action":"write","items":[{"text":"新会话任务丙"}]}))
+            .await
+            .unwrap();
+        assert_eq!(reg.unfinished_todos(), vec!["新会话任务丙".to_string()]);
     }
 }
