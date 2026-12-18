@@ -200,6 +200,7 @@ pub fn audit_target(tool: &str, args: &serde_json::Value) -> String {
         "bash" => args.get("command").and_then(|v| v.as_str()),
         "read" | "write" | "edit" => args.get("path").and_then(|v| v.as_str()),
         "delegate" => args.get("goal").and_then(|v| v.as_str()),
+        "notify" => args.get("text").and_then(|v| v.as_str()),
         _ => None,
     };
 

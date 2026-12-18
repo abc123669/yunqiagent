@@ -510,6 +510,9 @@ pub struct Agent {
     /// Text 模式不使用它；Native / Auto 模式每次请求原样携带。
     /// 注意：tools 是请求**顶层**字段，不进 messages，因此不影响前缀缓存。
     native_tools: Vec<ToolSpec>,
+    /// 经 `append_tool` 挂载到当前会话的动态渠道工具定义（仅进动态区上下文与原生 tools，
+    /// 绝不改动固定区 `0..=12` 前缀字节）。
+    dynamic_tools: Vec<yq_core::tools::ToolDefinition>,
     /// 可选的持久化检查点（P0 可靠性）。
     ///
     /// 未启用时为 `None`，Agent 行为完全不变。启用后每次工具调用完成都会
@@ -727,6 +730,7 @@ impl Agent {
             pool,
             memories,
             native_tools,
+            dynamic_tools: Vec::new(),
             checkpoint: Arc::new(std::sync::Mutex::new(None)),
             usage_recorder: std::sync::Mutex::new(None),
         })
@@ -757,11 +761,48 @@ impl Agent {
         self.native_tools = build_tools_array(&self.tools.definitions());
     }
 
-    /// 在当前会话 Agent 末尾追加一个渠道专属工具（例如 OneBot 管理员私聊的 `recall_message`），
-    /// 并同步刷新原生 function-calling schema。
+    /// 在当前会话 Agent 末尾追加一个渠道专属工具（例如 OneBot 管理员私聊的 `recall_message`
+    /// 或 QQ 官方授权私聊的 `notify`），同步刷新原生 function-calling schema，并登记到
+    /// 动态区工具上下文（固定区 `0..=12` 字节完全不变）。
     pub fn append_tool(&mut self, tool: Box<dyn yq_core::tools::Tool>) {
+        let def = tool.definition();
+        if !self.dynamic_tools.iter().any(|d| d.name == def.name) {
+            self.dynamic_tools.push(def);
+        }
         self.tools.push_tool(tool);
         self.native_tools = build_tools_array(&self.tools.definitions());
+    }
+
+    /// 检查当前会话是否已注册指定名称的工具。
+    #[allow(dead_code)]
+    pub fn has_tool(&self, name: &str) -> bool {
+        self.tools.get(name).is_some()
+    }
+
+    /// 返回当前会话已注册的工具名称列表（顺序即注册顺序）。
+    #[cfg(test)]
+    pub fn tool_names(&self) -> Vec<&'static str> {
+        self.tools
+            .definitions()
+            .into_iter()
+            .map(|d| d.name)
+            .collect()
+    }
+
+    /// 渲染动态区追加的渠道专属工具声明（供动态区尾部注入，不触碰固定区前缀）。
+    fn render_dynamic_tools_context(&self) -> Option<String> {
+        if self.dynamic_tools.is_empty() {
+            return None;
+        }
+        let mut out = String::from("[动态渠道工具（仅当前授权会话可用）]\n");
+        for (idx, def) in self.dynamic_tools.iter().enumerate() {
+            out.push_str(&format!(
+                "[dynamic tool {idx}] name={}\ndescription={}\ninput_schema={}\n",
+                def.name, def.description, def.input_schema
+            ));
+        }
+        out.truncate(out.trim_end().len());
+        Some(out)
     }
 
     /// 为本轮任务启用持久化检查点。
@@ -1438,13 +1479,17 @@ impl Agent {
                 Vec::new()
             };
 
-            // 时间感知：每轮重算「现在（含星期与时区）」，并可选合并双轨动态舞台上下文。
-            // 它只进**动态区尾部**（用户消息之前），固定区字节不变，前缀缓存照旧命中。
+            // 时间感知：每轮重算「现在（含星期与时区）」，并可选合并动态渠道工具与双轨动态舞台上下文。
+            // 它们只进**动态区尾部**（用户消息之前），固定区字节不变，前缀缓存照旧命中。
             let time_context = yq_core::prompt::current_time_notice();
-            let merged_context = match extra_context.map(str::trim).filter(|s| !s.is_empty()) {
-                Some(extra) => format!("{time_context}\n\n{extra}"),
-                None => time_context,
-            };
+            let mut context_parts: Vec<String> = vec![time_context];
+            if let Some(dyn_tools) = self.render_dynamic_tools_context() {
+                context_parts.push(dyn_tools);
+            }
+            if let Some(extra) = extra_context.map(str::trim).filter(|s| !s.is_empty()) {
+                context_parts.push(extra.to_string());
+            }
+            let merged_context = context_parts.join("\n\n");
 
             let mem_tokens_now: usize = active_memories
                 .iter()

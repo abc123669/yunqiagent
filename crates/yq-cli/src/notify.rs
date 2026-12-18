@@ -24,11 +24,16 @@
 //! · 仍然失败 → 记 error 级日志（供事后排查），并放弃
 //!   （继续重试只会堆积，反而拖垮后续消息）
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
 
+use yq_core::tools::notify::{NotifyFn, NotifyReceipt, NotifyRequest, NotifyTarget, NotifyTool};
 use yq_qqofficial::adapter::Scene;
-use yq_qqofficial::api::{OfficialApi, SendMessageBody};
+use yq_qqofficial::api::{MSG_TYPE_MARKDOWN, OfficialApi, SendMessageBody};
+
+use crate::remote_auth::RemoteTier;
 
 /// 构造 QQ 官方通道的出站请求体列表（统一收敛 Markdown 开关、表格适配、语法安全分片与被动/主动路由）。
 ///
@@ -160,6 +165,98 @@ impl Notifier {
         self.send(already_formatted).await;
     }
 
+    /// 受控工具出口：供 `notify` 工具复用既有 Markdown/分片/重试/路由逻辑发送消息，
+    /// 返回包含分片数、msg_seq 与真实 QQ message_id 的可核验回执，并尽力写入投递台账。
+    pub async fn send_tool_notification(
+        &self,
+        text: &str,
+        markdown_override: Option<bool>,
+        ledger: Option<&crate::delivery::DeliveryLedger>,
+        chat_key: Option<&str>,
+    ) -> Result<NotifyReceipt, String> {
+        let redacted = yq_redact::redact_secrets(text);
+        let sanitized = yq_qq::sanitize_or_replace(&redacted);
+        let effective_markdown = markdown_override.unwrap_or(self.markdown);
+
+        let mut seqs = Vec::new();
+        let items = build_official_bodies(
+            &sanitized,
+            &self.msg_id,
+            || {
+                let s = self.next_seq();
+                seqs.push(s);
+                s
+            },
+            effective_markdown,
+        );
+        let total_parts = items.len();
+        let markdown_used = items
+            .first()
+            .is_some_and(|(_, body)| body.msg_type == Some(MSG_TYPE_MARKDOWN));
+        let target = match self.scene {
+            Scene::Group => NotifyTarget::Group,
+            _ => NotifyTarget::User,
+        };
+        let scene_str = match self.scene {
+            Scene::Group => "group",
+            Scene::C2c => "c2c",
+            Scene::Guild => "guild",
+        };
+        let ledger_target = match self.scene {
+            Scene::Group => self.group_openid.as_deref().unwrap_or(&self.user_openid),
+            _ => self.user_openid.as_str(),
+        };
+        let reply_to_opt = (!self.msg_id.is_empty()).then_some(self.msg_id.as_str());
+
+        let mut message_ids = Vec::new();
+        for (idx, (part, body)) in items.iter().enumerate() {
+            let mut ledger_id = None;
+            if let (Some(l), Some(key)) = (ledger, chat_key) {
+                match l
+                    .record_pending(key, scene_str, ledger_target, reply_to_opt, part)
+                    .await
+                {
+                    Ok(id) => ledger_id = Some(id),
+                    Err(e) => tracing::debug!("主动通知台账登记失败（不影响发送）: {}", e),
+                }
+            }
+            if let (Some(l), Some(id)) = (ledger, ledger_id) {
+                if let Err(e) = l.mark_attempting(id).await {
+                    tracing::debug!("主动通知台账标记 attempting 失败: {}", e);
+                }
+            }
+
+            match self.send_once(body).await {
+                Ok(msg_id) => {
+                    if let (Some(l), Some(id)) = (ledger, ledger_id) {
+                        if let Err(e) = l.mark_delivered(id).await {
+                            tracing::debug!("主动通知台账标记 delivered 失败: {}", e);
+                        }
+                    }
+                    if let Some(id) = msg_id.filter(|s| !s.trim().is_empty()) {
+                        message_ids.push(id);
+                    }
+                }
+                Err(e) => {
+                    if let (Some(l), Some(id)) = (ledger, ledger_id) {
+                        if let Err(le) = l.mark_failed(id).await {
+                            tracing::debug!("主动通知台账标记 failed 失败: {}", le);
+                        }
+                    }
+                    return Err(format!("第 {}/{} 片发送失败: {}", idx + 1, total_parts, e));
+                }
+            }
+        }
+
+        Ok(NotifyReceipt {
+            target,
+            chunks: total_parts,
+            seqs,
+            message_ids,
+            markdown_used,
+        })
+    }
+
     /// 底层发送：按 Markdown 开关构造请求体 → 分片 → 重试。
     async fn send(&self, text: &str) {
         let items = build_official_bodies(text, &self.msg_id, || self.next_seq(), self.markdown);
@@ -171,8 +268,8 @@ impl Notifier {
         }
     }
 
-    /// 单次发送（带重试）。
-    async fn send_once(&self, body: &SendMessageBody) -> Result<(), String> {
+    /// 单次发送（带重试），成功时透传平台返回的 `message_id`。
+    async fn send_once(&self, body: &SendMessageBody) -> Result<Option<String>, String> {
         const MAX_ATTEMPTS: u32 = 3;
 
         for attempt in 0..MAX_ATTEMPTS {
@@ -186,7 +283,7 @@ impl Notifier {
             };
 
             match result {
-                Ok(_) => return Ok(()),
+                Ok(msg_id) => return Ok(msg_id),
                 Err(e) => {
                     let msg = e.to_string();
                     // 频率限制/去重这类错误，退避后重试有意义；
@@ -209,6 +306,132 @@ impl Notifier {
         }
 
         Err("重试耗尽".to_string())
+    }
+}
+
+/// 被动回复锚定窗口（秒）：QQ 官方被动回复 5 分钟内有效，保守取 240 秒；
+/// 超出窗口或无入站消息 ID 时自动回退无 `msg_id` 的纯主动推送。
+const PASSIVE_REPLY_WINDOW_SECS: u64 = 240;
+
+/// 判定某会话是否允许注册 QQ 官方渠道的 `notify` 主动通知工具。
+///
+/// 门禁规则：
+/// - `Guest` 绝不注册；
+/// - 群聊（`qqgroup:` / `group:` / `qq_group:`）默认绝不注册（防止多人提示词注入引发群刷屏与触碰群主动频控）；
+/// - 仅 QQ 官方私聊（`qqc2c:<user_openid>`）且权限为 `AdminReadonly` 或 `TrustedOwner` 才注册。
+pub fn should_register_official_notify(session_key: &str, tier: RemoteTier) -> bool {
+    if !matches!(tier, RemoteTier::AdminReadonly | RemoteTier::TrustedOwner) {
+        return false;
+    }
+    session_key
+        .strip_prefix("qqc2c:")
+        .is_some_and(|openid| !openid.trim().is_empty())
+}
+
+/// QQ 官方渠道主动通知工具接线上下文（仅 `serve-official` 装配）。
+#[derive(Clone)]
+pub struct OfficialNotifyWire {
+    api: OfficialApi,
+    seq: Arc<AtomicU32>,
+    markdown: bool,
+    ledger: Option<Arc<crate::delivery::DeliveryLedger>>,
+    latest_msg_ids: Arc<std::sync::Mutex<HashMap<String, (String, Instant)>>>,
+}
+
+impl OfficialNotifyWire {
+    pub fn new(
+        api: OfficialApi,
+        seq: Arc<AtomicU32>,
+        markdown: bool,
+        ledger: Option<Arc<crate::delivery::DeliveryLedger>>,
+    ) -> Self {
+        Self {
+            api,
+            seq,
+            markdown,
+            ledger,
+            latest_msg_ids: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// 记录该会话最新入站消息 ID，供窗口内主动通知复用被动回复通道并规避主动推送月配额限制。
+    pub fn record_incoming_msg_id(&self, session_key: &str, msg_id: &str) {
+        let trimmed = msg_id.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let mut guard = self
+            .latest_msg_ids
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.len() > 256 {
+            let ttl = Duration::from_secs(PASSIVE_REPLY_WINDOW_SECS);
+            guard.retain(|_, (_, ts)| now.saturating_duration_since(*ts) < ttl);
+        }
+        guard.insert(session_key.to_string(), (trimmed.to_string(), now));
+    }
+
+    /// 取该会话仍在被动回复有效窗内的最新 `msg_id`；过期或不存在则返回空串（走纯主动推送）。
+    pub fn fresh_msg_id(&self, session_key: &str) -> String {
+        let now = Instant::now();
+        let ttl = Duration::from_secs(PASSIVE_REPLY_WINDOW_SECS);
+        let guard = self
+            .latest_msg_ids
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match guard.get(session_key) {
+            Some((id, ts)) if now.saturating_duration_since(*ts) < ttl => id.clone(),
+            _ => String::new(),
+        }
+    }
+
+    /// 按会话键与权限等级构造绑定当前会话的 `NotifyTool`；未通过门禁则返回 `None`。
+    pub fn build_tool_for_session(
+        &self,
+        session_key: &str,
+        tier: RemoteTier,
+    ) -> Option<NotifyTool> {
+        if !should_register_official_notify(session_key, tier) {
+            return None;
+        }
+        let user_openid = session_key.strip_prefix("qqc2c:")?.trim().to_string();
+        let wire = self.clone();
+        let key_owned = session_key.to_string();
+
+        let sender: NotifyFn = Arc::new(move |req: NotifyRequest| {
+            let wire = wire.clone();
+            let key = key_owned.clone();
+            let openid = user_openid.clone();
+            Box::pin(async move {
+                if req.target == NotifyTarget::Group {
+                    return Err(
+                        "当前会话为 QQ 私聊（C2C），不存在可投递的群聊目标；请使用 target=\"user\" 或省略 target"
+                            .to_string(),
+                    );
+                }
+                let reply_to = wire.fresh_msg_id(&key);
+                let notifier = Notifier::new(
+                    wire.api.clone(),
+                    Scene::C2c,
+                    None,
+                    openid,
+                    reply_to,
+                    wire.seq.clone(),
+                )
+                .with_markdown(wire.markdown);
+                notifier
+                    .send_tool_notification(
+                        &req.text,
+                        req.markdown,
+                        wire.ledger.as_deref(),
+                        Some(&key),
+                    )
+                    .await
+            })
+        });
+
+        Some(NotifyTool::new(Some(sender)).with_session_key(session_key.to_string()))
     }
 }
 
@@ -288,5 +511,75 @@ mod tests {
         let text = json["content"].as_str().unwrap();
         assert!(!text.contains("**"));
         assert!(text.contains("一切正常"));
+    }
+
+    #[test]
+    fn official_notify_gate_allows_only_authorized_c2c_sessions() {
+        assert!(!should_register_official_notify(
+            "qqc2c:stranger",
+            RemoteTier::Guest
+        ));
+        assert!(!should_register_official_notify(
+            "qqgroup:g100",
+            RemoteTier::Guest
+        ));
+        assert!(!should_register_official_notify(
+            "qqgroup:g100",
+            RemoteTier::TrustedOwner
+        ));
+        assert!(!should_register_official_notify(
+            "qqguild:u100",
+            RemoteTier::TrustedOwner
+        ));
+        assert!(!should_register_official_notify(
+            "private:12345",
+            RemoteTier::TrustedOwner
+        ));
+        assert!(!should_register_official_notify(
+            "qqc2c:",
+            RemoteTier::AdminReadonly
+        ));
+        assert!(should_register_official_notify(
+            "qqc2c:admin_openid",
+            RemoteTier::AdminReadonly
+        ));
+        assert!(should_register_official_notify(
+            "qqc2c:owner_openid",
+            RemoteTier::TrustedOwner
+        ));
+    }
+
+    #[tokio::test]
+    async fn official_notify_wire_records_fresh_msg_id_and_rejects_group_target_in_c2c() {
+        use yq_core::tools::Tool;
+
+        let api =
+            yq_qqofficial::api::OfficialApi::new(&yq_qqofficial::OfficialConfig::new("1", "s"))
+                .expect("offline api");
+        let wire = OfficialNotifyWire::new(api, Arc::new(AtomicU32::new(1)), true, None);
+        assert_eq!(wire.fresh_msg_id("qqc2c:owner"), "");
+        wire.record_incoming_msg_id("qqc2c:owner", "msg-abc-1");
+        assert_eq!(wire.fresh_msg_id("qqc2c:owner"), "msg-abc-1");
+
+        assert!(
+            wire.build_tool_for_session("qqc2c:guest", RemoteTier::Guest)
+                .is_none()
+        );
+        assert!(
+            wire.build_tool_for_session("qqgroup:g1", RemoteTier::TrustedOwner)
+                .is_none()
+        );
+
+        let tool = wire
+            .build_tool_for_session("qqc2c:owner", RemoteTier::AdminReadonly)
+            .expect("AdminReadonly C2C 应构造出 NotifyTool");
+        let err = tool
+            .execute(serde_json::json!({
+                "text": "试图跨到群聊",
+                "target": "group"
+            }))
+            .await
+            .expect_err("私聊会话传入 target=group 必须被拒绝");
+        assert!(err.to_string().contains("私聊"), "{err}");
     }
 }

@@ -4321,6 +4321,7 @@ dependencies = [
  "yq-distributed",
  "yq-master",
  "yq-memory",
+ "yq-redact",
 ]
 
 [[package]]

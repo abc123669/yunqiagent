@@ -2494,6 +2494,8 @@ struct SessionStore {
         crate::onebot_recall::OneBotRecallTracker,
         tokio::sync::mpsc::Sender<yq_onebot::Action>,
     )>,
+    /// QQ 官方渠道主动通知接线（仅 `cmd_serve_official` 注入；向授权私聊 Agent 动态区挂载 `notify` 工具）。
+    official_notify: Option<crate::notify::OfficialNotifyWire>,
 }
 
 impl SessionStore {
@@ -2547,6 +2549,7 @@ impl SessionStore {
             interactive_boundary: None,
             fetcher: None,
             onebot_recall: None,
+            official_notify: None,
         }
     }
 
@@ -2600,6 +2603,13 @@ impl SessionStore {
         actions: tokio::sync::mpsc::Sender<yq_onebot::Action>,
     ) -> Self {
         self.onebot_recall = Some((tracker, actions));
+        self
+    }
+
+    /// 注入 QQ 官方渠道主动通知接线，仅向官方授权私聊会话（`AdminReadonly | TrustedOwner`）
+    /// 的动态区挂载 `notify` 工具（`Guest` 与群聊绝不注册；OneBot / Kenkin 路径不调用此方法）。
+    fn with_official_notify(mut self, wire: crate::notify::OfficialNotifyWire) -> Self {
+        self.official_notify = Some(wire);
         self
     }
 
@@ -2673,6 +2683,15 @@ impl SessionStore {
                     actions.clone(),
                     Some(self.pool.clone()),
                 )));
+            }
+        }
+        // 仅在 QQ 官方渠道（serve-official）且会话通过权限门禁（AdminReadonly / TrustedOwner 私聊）
+        // 时于动态区挂载受控 `notify` 工具；Guest 与群聊会话绝不注册，固定区 `0..=12` 顺序不变。
+        if let Some(ref wire) = self.official_notify {
+            if crate::notify::should_register_official_notify(key, tier) {
+                if let Some(notify_tool) = wire.build_tool_for_session(key, tier) {
+                    agent.append_tool(Box::new(notify_tool));
+                }
             }
         }
         let agent = Arc::new(agent);
@@ -4810,6 +4829,22 @@ async fn cmd_serve_official(probe: bool) -> Result<()> {
     }
     let memories = Memories::new(pool.clone());
 
+    // 投递台账：保证"已生成未送达"的回复不丢（同时供 `notify` 工具记录主动投递回执）
+    let ledger = Arc::new(crate::delivery::DeliveryLedger::new(pool.clone()));
+
+    // msg_seq 计数器：QQ 官方 API 靠它区分「同一条消息的多次被动回复」，
+    // 用固定值会被判定为重复并丢弃（实测 code=40054005）。
+    // 用全局递增计数器，范围 1..=10000（官方限制）。
+    let msg_seq_counter = Arc::new(std::sync::atomic::AtomicU32::new(1));
+
+    // QQ 官方渠道主动通知工具接线（仅 serve-official 装配；OneBot / Kenkin 不接）
+    let official_notify_wire = crate::notify::OfficialNotifyWire::new(
+        api.clone(),
+        msg_seq_counter.clone(),
+        markdown_enabled,
+        Some(ledger.clone()),
+    );
+
     // ── R18：每会话一个 Agent 实例（与 serve 路径同一套 SessionStore）──
     //
     // 共享一个 Agent 时 journal 与 todo 状态跨会话串：甲 `/stop` 回滚乙的
@@ -4836,15 +4871,14 @@ async fn cmd_serve_official(probe: bool) -> Result<()> {
         // 远程聊天本人分级授权（`[remote_auth]`）
         .with_remote_auth(app_cfg.remote_auth.clone())
         // 长上下文两阶段自适应压缩配置（`[compaction]`）
-        .with_compaction(app_cfg.compaction.clone());
+        .with_compaction(app_cfg.compaction.clone())
+        // QQ 官方渠道受控主动通知工具（动态区按授权私聊挂载）
+        .with_official_notify(official_notify_wire.clone());
     // P4 采集：与 serve 路径同一开关（scope 前缀区分官方通道）
     if app_cfg.usage_enabled() {
         store = store.with_usage_wire(pool.clone(), "serve-official".to_string());
     }
     let store = Arc::new(tokio::sync::Mutex::new(store));
-
-    // 投递台账：保证"已生成未送达"的回复不丢
-    let ledger = Arc::new(crate::delivery::DeliveryLedger::new(pool.clone()));
 
     // ── 共享状态（支持并发处理 + 中断）──
     //
@@ -4856,11 +4890,6 @@ async fn cmd_serve_official(probe: bool) -> Result<()> {
 
     // 详细模式开关（/verbose 控制）：开启后连思维链一起汇报
     let official_verbose = Arc::new(std::sync::atomic::AtomicBool::new(false));
-
-    // msg_seq 计数器：QQ 官方 API 靠它区分「同一条消息的多次被动回复」，
-    // 用固定值会被判定为重复并丢弃（实测 code=40054005）。
-    // 用全局递增计数器，范围 1..=10000（官方限制）。
-    let msg_seq_counter = Arc::new(std::sync::atomic::AtomicU32::new(1));
 
     println!("连接官方网关...（Ctrl-C 退出）");
 
@@ -5013,6 +5042,7 @@ async fn cmd_serve_official(probe: bool) -> Result<()> {
         }
 
         let key = msg.session_key();
+        official_notify_wire.record_incoming_msg_id(&key, &msg.message_id);
 
         // ── /stop：立即设置中断标志（不走 agent，也不排队）──
         //
@@ -6977,6 +7007,78 @@ mod hub_cli_tests {
             "非受信会话本来就没有文件系统工具"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn official_notify_wiring_gates_guest_group_admin_and_trusted_sessions() {
+        let api =
+            yq_qqofficial::api::OfficialApi::new(&yq_qqofficial::OfficialConfig::new("1", "s"))
+                .expect("offline OfficialApi");
+        let wire = crate::notify::OfficialNotifyWire::new(
+            api,
+            Arc::new(std::sync::atomic::AtomicU32::new(1)),
+            true,
+            None,
+        );
+        let auth_cfg = crate::config::RemoteAuthConfig {
+            admin_users: vec!["admin_openid".to_string()],
+            ..crate::config::RemoteAuthConfig::default()
+        };
+
+        // 1) serve-official 路径（装配了 official_notify）
+        let mut official_store = offline_session_store()
+            .with_remote_auth(auth_cfg.clone())
+            .with_trusted_private_session(Some("qqc2c:owner_openid".into()))
+            .with_official_notify(wire);
+
+        // Guest 私聊：不得注册 notify，仅保留 4 个基础工具
+        let guest = official_store
+            .agent_for("qqc2c:stranger_openid")
+            .expect("guest agent");
+        assert!(!guest.has_tool("notify"), "Guest 会话绝不得注册 notify");
+        assert_eq!(
+            guest.tool_names(),
+            vec!["memory", "todo", "ask_user", "timezone"]
+        );
+
+        // 群聊会话：默认不得注册 notify
+        let group = official_store
+            .agent_for("qqgroup:group_001")
+            .expect("group agent");
+        assert!(!group.has_tool("notify"), "群聊会话默认绝不得注册 notify");
+
+        // AdminReadonly 私聊：必须注册 notify，且追加在动态区末尾不打乱前序顺序
+        let admin = official_store
+            .agent_for("qqc2c:admin_openid")
+            .expect("admin agent");
+        assert!(admin.has_tool("notify"), "AdminReadonly 私聊应注册 notify");
+        assert_eq!(
+            admin.tool_names().last().copied(),
+            Some("notify"),
+            "notify 必须追加在动态区末尾"
+        );
+
+        // TrustedOwner 私聊：必须注册 notify，且位于固定区 0..=12 之后（索引 13）
+        let owner = official_store
+            .agent_for("qqc2c:owner_openid")
+            .expect("owner agent");
+        assert!(owner.has_tool("notify"), "TrustedOwner 私聊应注册 notify");
+        let owner_names = owner.tool_names();
+        assert_eq!(owner_names.len(), 14);
+        assert_eq!(owner_names[12], "timezone");
+        assert_eq!(owner_names[13], "notify");
+
+        // 2) 非官方渠道路径（OneBot / Kenkin 未装配 official_notify）：任何会话均不注册 notify
+        let mut non_official_store = offline_session_store()
+            .with_remote_auth(auth_cfg)
+            .with_trusted_private_session(Some("qqc2c:owner_openid".into()));
+        let non_official_owner = non_official_store
+            .agent_for("qqc2c:owner_openid")
+            .expect("non-official owner agent");
+        assert!(
+            !non_official_owner.has_tool("notify"),
+            "未装配 official_notify 的渠道（OneBot/Kenkin）绝不得注册 notify"
+        );
     }
 
     #[tokio::test]

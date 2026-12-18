@@ -18,6 +18,7 @@ pub mod distributed_task;
 pub mod edit;
 pub mod fetch;
 pub mod memory;
+pub mod notify;
 pub mod read;
 mod regex_engine;
 pub mod search;

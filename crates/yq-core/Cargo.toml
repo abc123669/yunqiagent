@@ -19,6 +19,7 @@ async-trait = "0.1"
 yq-memory   = { workspace = true }
 yq-master   = { workspace = true }
 yq-distributed = { workspace = true }
+yq-redact   = { workspace = true }
 uuid        = { workspace = true }
 sha2        = "0.10"
 url         = { workspace = true }
