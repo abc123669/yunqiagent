@@ -344,19 +344,47 @@ pub struct RawToolCall {
 const MAX_MALFORMED_ROUNDS: usize = 3;
 const MAX_PARALLEL_READS: usize = 4;
 
+/// 单条工具进度通知（携带成功/失败标记，供默认静默模式按结果过滤）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolNote {
+    /// 已格式化的简短通知文案（来自 `format_tool_notice` 或格式错误提示）
+    pub text: String,
+    /// 该条调用是否成功；`false` 表示失败或格式错误（默认模式下仍需提醒）
+    pub ok: bool,
+}
+
+impl ToolNote {
+    /// 构造一条来自工具执行的进度通知（文案拼装沿用 `format_tool_notice`，保持既有输出逐字节一致）。
+    pub fn from_tool(tool: &str, args_summary: &str, ok: bool) -> Self {
+        Self {
+            text: format_tool_notice(tool, args_summary, ok),
+            ok,
+        }
+    }
+
+    /// 构造一条非工具执行类的失败/告警通知（例如工具调用格式错误重试）。
+    pub fn error(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            ok: false,
+        }
+    }
+}
+
 /// 单轮进度（用于实时汇报）。
 #[derive(Debug, Clone)]
 pub struct RoundProgress {
     /// 本轮的思维链片段（推理模型才有）
     pub reasoning: Option<String>,
-    /// 本轮调用的工具通知（已格式化）
-    pub tool_notes: Vec<String>,
+    /// 本轮调用的工具通知（已格式化，携带成功/失败状态）
+    pub tool_notes: Vec<ToolNote>,
 }
 
 impl RoundProgress {
     /// 渲染成一条发给人看的简短进度消息。
     ///
-    /// `verbose=false` 时只报工具；`true` 时连思维链一起报。
+    /// `verbose=false`（默认静默）只输出失败/格式错误项且不带「本轮 N 个工具：」汇总头；
+    /// `verbose=true` 全量输出思维链与全部工具通知（含「本轮 N 个工具：」）。
     pub fn render(&self, verbose: bool) -> Option<String> {
         let mut lines: Vec<String> = Vec::new();
 
@@ -368,14 +396,19 @@ impl RoundProgress {
                     lines.push(format!("💭 {}", preview));
                 }
             }
-        }
 
-        if !self.tool_notes.is_empty() {
-            if self.tool_notes.len() == 1 {
-                lines.push(self.tool_notes[0].clone());
-            } else {
-                lines.push(format!("本轮 {} 个工具：", self.tool_notes.len()));
-                lines.extend(self.tool_notes.iter().cloned());
+            if !self.tool_notes.is_empty() {
+                if self.tool_notes.len() == 1 {
+                    lines.push(self.tool_notes[0].text.clone());
+                } else {
+                    lines.push(format!("本轮 {} 个工具：", self.tool_notes.len()));
+                    lines.extend(self.tool_notes.iter().map(|note| note.text.clone()));
+                }
+            }
+        } else {
+            // 默认静默：仅在失败/格式错误时逐行提示，不输出成功工具与「本轮 N 个工具：」
+            for note in self.tool_notes.iter().filter(|note| !note.ok) {
+                lines.push(note.text.clone());
             }
         }
 
@@ -1793,10 +1826,10 @@ impl Agent {
                     // 把失败情况也汇报给用户（否则用户只看到"没反应"）
                     on_progress(&RoundProgress {
                         reasoning: reasoning.clone(),
-                        tool_notes: vec![format!(
+                        tool_notes: vec![ToolNote::error(format!(
                             "⚠️ 工具调用格式错误，正在重试（第 {} 次）",
                             malformed_rounds
-                        )],
+                        ))],
                     });
 
                     // 连续多次失败说明模型改不过来，不再无限重试
@@ -1881,7 +1914,7 @@ impl Agent {
             );
 
             // 本轮的工具通知（供进度汇报）
-            let mut round_tools: Vec<String> = Vec::new();
+            let mut round_tools: Vec<ToolNote> = Vec::new();
             // 本轮是否有任何工具**成功**（无进展检测用）
             let mut any_success = false;
 
@@ -2014,7 +2047,7 @@ impl Agent {
 
                     // 简短通知（不含完整参数/结果）
                     let args_summary = summarize_args(&it.call.arguments);
-                    round_tools.push(format_tool_notice(
+                    round_tools.push(ToolNote::from_tool(
                         &it.call.tool,
                         &args_summary,
                         !result.is_error,
@@ -5160,7 +5193,7 @@ mod tests {
 
         let progress = RoundProgress {
             reasoning: Some("see Authorization: Bearer abc123 then continue".into()),
-            tool_notes: vec!["🔧 bash（cargo test）".into()],
+            tool_notes: vec![ToolNote::from_tool("bash", "cargo test", true)],
         };
         let rendered = progress.render(true).expect("progress");
         assert!(!rendered.contains("abc123"), "{rendered}");
@@ -5767,5 +5800,132 @@ mod tests {
         assert_eq!(ToolProtocol::parse(""), ToolProtocol::Auto);
         // 默认即 Auto
         assert_eq!(ToolProtocol::default(), ToolProtocol::Auto);
+    }
+
+    // ── B23-A：默认过程播报静默（只报失败）/ verbose 全量播报 ──
+
+    #[test]
+    fn round_progress_default_mode_silences_successful_tools() {
+        let single_ok = RoundProgress {
+            reasoning: Some("先读文件确认内容".into()),
+            tool_notes: vec![ToolNote::from_tool("read", "/tmp/a.txt", true)],
+        };
+        assert_eq!(
+            single_ok.render(false),
+            None,
+            "默认模式下单个成功工具不应产生任何通知"
+        );
+
+        let multi_ok = RoundProgress {
+            reasoning: Some("并行读取并执行检查".into()),
+            tool_notes: vec![
+                ToolNote::from_tool("read", "/tmp/a.txt", true),
+                ToolNote::from_tool("bash", "echo ⚠️ ok", true),
+            ],
+        };
+        assert_eq!(
+            multi_ok.render(false),
+            None,
+            "默认模式下多个成功工具不应产生任何通知（即便摘要含 ⚠️ 亦按结构化 ok 过滤）"
+        );
+    }
+
+    #[test]
+    fn round_progress_default_mode_emits_only_failures_without_header() {
+        let single_fail = RoundProgress {
+            reasoning: Some("尝试执行命令".into()),
+            tool_notes: vec![ToolNote::from_tool("bash", "cargo test", false)],
+        };
+        assert_eq!(
+            single_fail.render(false).as_deref(),
+            Some("⚠️ bash（cargo test）")
+        );
+
+        let mixed = RoundProgress {
+            reasoning: Some("先读后跑再写".into()),
+            tool_notes: vec![
+                ToolNote::from_tool("read", "/tmp/a.txt", true),
+                ToolNote::from_tool("bash", "false", false),
+                ToolNote::from_tool("edit", "/tmp/b.txt", true),
+                ToolNote::from_tool("write", "/root/denied", false),
+            ],
+        };
+        let rendered = mixed
+            .render(false)
+            .expect("存在失败项时默认模式必须产出 ⚠️ 提示");
+        assert_eq!(rendered, "⚠️ bash（false）\n⚠️ write（/root/denied）");
+        assert!(!rendered.contains("🔧"), "默认模式禁止出现成功工具通知");
+        assert!(
+            !rendered.contains("本轮"),
+            "默认模式禁止出现「本轮 N 个工具：」汇总行"
+        );
+        assert!(!rendered.contains("💭"), "默认模式不输出思维链");
+    }
+
+    #[test]
+    fn round_progress_default_mode_keeps_malformed_retry_warning() {
+        let malformed = RoundProgress {
+            reasoning: Some("尝试构造工具调用".into()),
+            tool_notes: vec![ToolNote::error("⚠️ 工具调用格式错误，正在重试（第 1 次）")],
+        };
+        assert_eq!(
+            malformed.render(false).as_deref(),
+            Some("⚠️ 工具调用格式错误，正在重试（第 1 次）")
+        );
+    }
+
+    #[test]
+    fn round_progress_verbose_mode_preserves_full_output() {
+        let single = RoundProgress {
+            reasoning: Some("先看状态".into()),
+            tool_notes: vec![ToolNote::from_tool("bash", "git status", true)],
+        };
+        assert_eq!(
+            single.render(true).as_deref(),
+            Some("💭 先看状态\n🔧 bash（git status）")
+        );
+
+        let mixed = RoundProgress {
+            reasoning: Some("先读再执行".into()),
+            tool_notes: vec![
+                ToolNote::from_tool("read", "/tmp/a.txt", true),
+                ToolNote::from_tool("bash", "false", false),
+            ],
+        };
+        assert_eq!(
+            mixed.render(true).as_deref(),
+            Some("💭 先读再执行\n本轮 2 个工具：\n🔧 read（/tmp/a.txt）\n⚠️ bash（false）")
+        );
+    }
+
+    #[test]
+    fn round_progress_redacts_secrets_and_summarizes_args_on_failure() {
+        let summary = summarize_args(
+            &serde_json::json!({"command": "curl -H 'Authorization: Bearer secret_tok_999999' https://a.test"}),
+        );
+        assert!(!summary.contains("secret_tok_999999"), "{summary}");
+        assert!(summary.contains("[REDACTED]"), "{summary}");
+
+        let progress = RoundProgress {
+            reasoning: None,
+            tool_notes: vec![ToolNote::from_tool(
+                "bash",
+                "see Authorization: Bearer secret_tok_999999",
+                false,
+            )],
+        };
+        let rendered_default = progress.render(false).expect("failure notice");
+        assert!(
+            !rendered_default.contains("secret_tok_999999"),
+            "{rendered_default}"
+        );
+        assert!(
+            rendered_default.contains("[REDACTED]"),
+            "{rendered_default}"
+        );
+        assert!(rendered_default.starts_with("⚠️"), "{rendered_default}");
+
+        let rendered_verbose = progress.render(true).expect("verbose failure notice");
+        assert_eq!(rendered_default, rendered_verbose);
     }
 }
