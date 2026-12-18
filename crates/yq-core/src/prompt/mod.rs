@@ -101,6 +101,7 @@ pub const STATIC_RULES: &str = r#"规则：
 · [TOOL_RESULT] 即真值：read 回来的是文件当前内容，与你记忆冲突时以它为准
 · 不需要工具时，直接输出面向用户的自然语言回复，不要输出任何 tool_call 块
 · 一次回复中工具调用不超过 3 个；用完工具后必须给出最终答复
+· 如果你已经通过工具把结果发给了用户（例如用 notify 发送），最终回复请只输出 `∅`（单独一行、仅此一个符号），不要再复述一遍。
 · memory 工具可主动读写长期记忆（add/replace/remove/list）——遇到值得记住的
   用户偏好、环境事实、踩过的坑，主动记下来，下次对话会自动注入。
 
@@ -114,3 +115,53 @@ pub const STATIC_RULES: &str = r#"规则：
 · 修复类任务必须闭环：复现 → 最小修改 → 重跑同一命令确认 → 才许说「修好了」
 · 多步任务逐条执行、逐条给证据收尾，禁止对未执行的步骤口头宣布「已完成」
 · 历史消息里的 [TOOL_TRACE] 是你上一轮真实执行过的工具证据，声称「跑过某命令」前先核对它"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::persona::Persona;
+    use crate::tools::ToolRegistry;
+
+    #[test]
+    fn static_rules_declares_optional_silent_reply_protocol() {
+        let protocol_start = STATIC_RULES
+            .find("工具调用协议：")
+            .expect("STATIC_RULES 必须包含工具调用协议段");
+        let discipline_start = STATIC_RULES
+            .find("执行纪律：")
+            .expect("STATIC_RULES 必须包含执行纪律段");
+        let protocol_section = &STATIC_RULES[protocol_start..discipline_start];
+        let expected_rule = "如果你已经通过工具把结果发给了用户（例如用 notify 发送），最终回复请只输出 `∅`（单独一行、仅此一个符号），不要再复述一遍。";
+        assert!(
+            protocol_section.contains(expected_rule),
+            "工具调用协议段必须声明可选发送静默哨兵规则：{expected_rule}"
+        );
+    }
+
+    #[test]
+    fn static_prefix_leading_0_to_12_bytes_unchanged() {
+        // 核验 SYSTEM_PROMPT、STATIC_RULES 与完整 StaticPrefix 的前 0..=12 字节保持基线不变。
+        assert_eq!(
+            &SYSTEM_PROMPT.as_bytes()[0..=12],
+            "〖PERSONA_LO".as_bytes(),
+            "SYSTEM_PROMPT 前 0..=12 字节不得改动"
+        );
+        assert_eq!(
+            &STATIC_RULES.as_bytes()[0..=12],
+            "规则：\n1. ".as_bytes(),
+            "STATIC_RULES 前 0..=12 字节不得改动"
+        );
+        let tools_prefix = ToolRegistry::new_default().render_for_prefix();
+        let prefix = StaticPrefix::build(
+            SYSTEM_PROMPT,
+            &tools_prefix,
+            &Persona::default(),
+            STATIC_RULES,
+        );
+        assert_eq!(
+            &prefix.text().as_bytes()[0..=12],
+            "[SYSTEM]\n〖P".as_bytes(),
+            "StaticPrefix 固定区前缀 0..=12 字节不得改动"
+        );
+    }
+}
