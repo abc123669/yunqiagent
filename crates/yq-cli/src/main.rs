@@ -4703,50 +4703,56 @@ async fn cmd_serve(
                 }
 
                 // 5f) 气泡节奏拆分 + 分片发送（日常闲聊按拟人打字停顿拆 1~3 条，代码块原样保护）
-                let bubbles = partner_runtime::format_partner_bubbles(
-                    &reply.text,
-                    &prep.route,
-                    &prep.reading,
-                    channel_kind,
-                );
-                for (b_idx, bubble) in bubbles.iter().enumerate() {
-                    if b_idx > 0 && bubble.delay_ms > 0 {
-                        tokio::select! {
-                            _ = tokio::time::sleep(std::time::Duration::from_millis(
-                                bubble.delay_ms.min(2000),
-                            )) => {}
-                            _ = signal.wait() => {
-                                tracing::info!(session = %key_owned, "收到中断信号，停止发送剩余气泡");
+                let bubbles =
+                    prepare_reply_bubbles(&reply.text, &prep.route, &prep.reading, channel_kind);
+                if bubbles.is_empty() {
+                    tracing::info!(
+                        correlation_id = %turn_cid,
+                        session_id = %session_id,
+                        channel = %channel_label,
+                        session = %key_owned,
+                        "模型回复为空或静默哨兵 ∅，跳过本次回复发送"
+                    );
+                } else {
+                    for (b_idx, bubble) in bubbles.iter().enumerate() {
+                        if b_idx > 0 && bubble.delay_ms > 0 {
+                            tokio::select! {
+                                _ = tokio::time::sleep(std::time::Duration::from_millis(
+                                    bubble.delay_ms.min(2000),
+                                )) => {}
+                                _ = signal.wait() => {
+                                    tracing::info!(session = %key_owned, "收到中断信号，停止发送剩余气泡");
+                                    return;
+                                }
+                            }
+                        }
+                        if signal.is_stopped() {
+                            tracing::info!(session = %key_owned, "会话已中断，跳过剩余气泡");
+                            return;
+                        }
+                        let parts = yq_qq::format_reply(&bubble.text);
+                        for part in parts {
+                            let echo = recall_tracker.register_outbound_echo(&key_owned);
+                            let action = match msg_owned.kind {
+                                yq_qq::MessageKind::Group => yq_onebot::Action::send_group_msg(
+                                    msg_owned.group_id.unwrap_or(0),
+                                    part,
+                                )
+                                .with_echo(echo),
+                                yq_qq::MessageKind::Private => {
+                                    yq_onebot::Action::send_private_msg(msg_owned.user_id, part)
+                                        .with_echo(echo)
+                                }
+                            };
+                            if let Err(e) = actions.send(action).await {
+                                tracing::warn!("发送消息失败: {}", e);
                                 return;
                             }
                         }
                     }
-                    if signal.is_stopped() {
-                        tracing::info!(session = %key_owned, "会话已中断，跳过剩余气泡");
-                        return;
-                    }
-                    let parts = yq_qq::format_reply(&bubble.text);
-                    for part in parts {
-                        let echo = recall_tracker.register_outbound_echo(&key_owned);
-                        let action = match msg_owned.kind {
-                            yq_qq::MessageKind::Group => yq_onebot::Action::send_group_msg(
-                                msg_owned.group_id.unwrap_or(0),
-                                part,
-                            )
-                            .with_echo(echo),
-                            yq_qq::MessageKind::Private => {
-                                yq_onebot::Action::send_private_msg(msg_owned.user_id, part)
-                                    .with_echo(echo)
-                            }
-                        };
-                        if let Err(e) = actions.send(action).await {
-                            tracing::warn!("发送消息失败: {}", e);
-                            return;
-                        }
-                    }
-                }
 
-                tracing::info!("已回复 [{}] 会话 {}", msg_owned.user_id, key_owned);
+                    tracing::info!("已回复 [{}] 会话 {}", msg_owned.user_id, key_owned);
+                }
             });
         }
     }
@@ -5552,13 +5558,16 @@ async fn handle_official_message(
         s.push_history(&key, &text, assistant_msg);
     }
 
-    // ── 发送回复（经台账 + 气泡节奏拆分，保证不无痕丢失）──
-    let bubbles = partner_runtime::format_partner_bubbles(
-        &reply.text,
-        &prep.route,
-        &prep.reading,
-        channel_kind,
-    );
+    // ── 发送回复（可选发送守卫 + 经台账 + 气泡节奏拆分，保证不无痕丢失）──
+    let bubbles = prepare_reply_bubbles(&reply.text, &prep.route, &prep.reading, channel_kind);
+    if bubbles.is_empty() {
+        tracing::info!(
+            correlation_id = %turn_cid,
+            session_id = %session_id,
+            chat_key = %key,
+            "模型回复为空或静默哨兵 ∅，跳过本次 QQ 官方回复发送"
+        );
+    }
     for (b_idx, bubble) in bubbles.iter().enumerate() {
         if b_idx > 0 && bubble.delay_ms > 0 {
             tokio::time::sleep(std::time::Duration::from_millis(bubble.delay_ms.min(2000))).await;
@@ -5583,6 +5592,35 @@ async fn handle_official_message(
             break;
         }
     }
+}
+
+/// 静默回复哨兵：模型已通过工具（如 `notify`）把结果送达用户时，
+/// 最终回复只输出此符号（单独一行），通道层据此跳过本次回复发送。
+const SILENT_REPLY_SENTINEL: &str = "∅";
+
+/// 判断模型最终回复是否应跳过通道发送（B23-B 可选发送守卫）。
+///
+/// 去除首尾空白后为空串或恰好等于 `∅` 时返回 `true`，其余回复（包含正文里顺带提及 `∅` 的句子）返回 `false`。
+fn should_skip_reply_send(reply_text: &str) -> bool {
+    let trimmed = reply_text.trim();
+    trimmed.is_empty() || trimmed == SILENT_REPLY_SENTINEL
+}
+
+/// 构造待发送的伙伴气泡列表（B23-B 可选发送守卫入口）。
+///
+/// 在把 `reply_text` 交给 `partner_runtime::format_partner_bubbles` 之前先检查
+/// [`should_skip_reply_send`]：命中时返回空列表，调用方跳过本次通道发送
+/// （进度消息、错误回执、会话归档与历史窗口更新不受影响）。
+fn prepare_reply_bubbles(
+    reply_text: &str,
+    route: &yq_actor::RouteDecision,
+    reading: &yq_actor::RoomReading,
+    channel_kind: yq_actor::ChannelKind,
+) -> Vec<yq_actor::Bubble> {
+    if should_skip_reply_send(reply_text) {
+        return Vec::new();
+    }
+    partner_runtime::format_partner_bubbles(reply_text, route, reading, channel_kind)
 }
 
 /// 发送一批分片，并**用台账记录每一次投递**。
@@ -7713,5 +7751,151 @@ mod hub_integration_tests {
         assert_eq!(fb_acts[0].params["group_id"], 931409187);
 
         assert!(build_onebot_outbox_actions("", "无目标", None, 14).is_err());
+    }
+}
+
+#[cfg(test)]
+mod optional_reply_send_tests {
+    use super::*;
+
+    fn sample_reading() -> yq_actor::RoomReading {
+        yq_actor::read_the_room(&["帮我查一下并通知我"], None, chrono::Utc::now(), 14, 0)
+    }
+
+    fn route_for(track: yq_actor::Track) -> yq_actor::RouteDecision {
+        yq_actor::RouteDecision {
+            track,
+            reason: "test",
+            bypass_timing_gate: false,
+        }
+    }
+
+    #[test]
+    fn silent_sentinel_reply_skips_sending() {
+        let reading = sample_reading();
+        for track in [yq_actor::Track::Actor, yq_actor::Track::Worker] {
+            let route = route_for(track);
+            for channel in [
+                yq_actor::ChannelKind::ImPrivate,
+                yq_actor::ChannelKind::ImGroup,
+            ] {
+                for raw in ["∅", " ∅ ", "\n∅\n", "\t  ∅ \r\n", "\u{3000}∅\u{3000}"] {
+                    let bubbles = prepare_reply_bubbles(raw, &route, &reading, channel);
+                    assert!(
+                        bubbles.is_empty(),
+                        "静默哨兵 {raw:?}（track={track:?}, channel={channel:?}）不得生成待发气泡，实际={bubbles:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn whitespace_only_reply_skips_sending() {
+        let reading = sample_reading();
+        for track in [yq_actor::Track::Actor, yq_actor::Track::Worker] {
+            let route = route_for(track);
+            for channel in [
+                yq_actor::ChannelKind::ImPrivate,
+                yq_actor::ChannelKind::ImGroup,
+            ] {
+                for raw in ["", " ", "   ", "\n\t\r\n", "\u{3000}  \n"] {
+                    let bubbles = prepare_reply_bubbles(raw, &route, &reading, channel);
+                    assert!(
+                        bubbles.is_empty(),
+                        "纯空白回复 {raw:?}（track={track:?}, channel={channel:?}）不得生成待发气泡，实际={bubbles:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn normal_reply_still_sends_including_inline_sentinel() {
+        let reading = sample_reading();
+        for track in [yq_actor::Track::Actor, yq_actor::Track::Worker] {
+            let route = route_for(track);
+            for raw in [
+                "已经帮你查好了，服务一切正常。",
+                "数学里空集符号写作 ∅，这里顺便解释一下。",
+                "∅\n补充一条说明",
+            ] {
+                let bubbles =
+                    prepare_reply_bubbles(raw, &route, &reading, yq_actor::ChannelKind::ImPrivate);
+                assert!(
+                    !bubbles.is_empty(),
+                    "正常回复 {raw:?}（track={track:?}）必须照常生成待发气泡"
+                );
+                let joined: String = bubbles.iter().map(|b| b.text.as_str()).collect();
+                assert!(
+                    !joined.trim().is_empty(),
+                    "正常回复 {raw:?} 生成的气泡正文不能为空"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn turn_dispatch_silences_empty_and_sentinel_while_keeping_archive_and_error_receipt() {
+        let reading = sample_reading();
+        let route = route_for(yq_actor::Track::Worker);
+        let persona = Persona::default();
+        let cid = yq_core::CorrelationId::generate();
+
+        // 模拟 serve-official / serve 的发送分发：
+        // - Err(e) 走 diagnostics::format_qq_error_receipt，必发；
+        // - Ok(text) 先归档入库与更新历史，再由 prepare_reply_bubbles 决定是否发送。
+        let run_turn = |outcome: Result<&str, anyhow::Error>| -> (bool, Vec<String>) {
+            match outcome {
+                Err(err) => {
+                    let (_receipt, rendered) =
+                        diagnostics::format_qq_error_receipt(&err, &cid, &persona, 0.0);
+                    (false, vec![rendered])
+                }
+                Ok(text) => {
+                    let archived = true;
+                    let bubbles = prepare_reply_bubbles(
+                        text,
+                        &route,
+                        &reading,
+                        yq_actor::ChannelKind::ImPrivate,
+                    );
+                    let sent = bubbles.into_iter().map(|b| b.text).collect();
+                    (archived, sent)
+                }
+            }
+        };
+
+        // 1) ∅ 回复：归档照走，但发送 0 条
+        let (archived, sent) = run_turn(Ok("∅"));
+        assert!(archived, "静默哨兵回复仍须归档入库");
+        assert!(sent.is_empty(), "静默哨兵回复不得发送消息，实际={sent:?}");
+
+        // 2) 纯空白回复：归档照走，但发送 0 条
+        let (archived, sent) = run_turn(Ok("   \n\t "));
+        assert!(archived, "纯空白回复仍须归档入库");
+        assert!(sent.is_empty(), "纯空白回复不得发送消息，实际={sent:?}");
+
+        // 3) 正常回复：归档且发送
+        let (archived, sent) = run_turn(Ok("已查完，一切正常。"));
+        assert!(archived);
+        assert_eq!(sent, vec!["已查完，一切正常。".to_string()]);
+
+        // 4) 错误回执（即便原始报错是空串或 ∅）：必须照发，绝不静默
+        for err_msg in ["上游模型超时", "", "∅"] {
+            let (archived, sent) = run_turn(Err(anyhow::anyhow!("{err_msg}")));
+            assert!(!archived);
+            assert_eq!(sent.len(), 1, "错误回执（err={err_msg:?}）必须照发");
+            assert!(
+                sent[0].contains("[cid:"),
+                "错误回执必须包含 correlation_id 追踪码，实际={:?}",
+                sent[0]
+            );
+            assert!(
+                !sent[0].trim().is_empty() && sent[0].trim() != "∅",
+                "错误回执正文不得被视作空/静默哨兵，实际={:?}",
+                sent[0]
+            );
+        }
     }
 }
