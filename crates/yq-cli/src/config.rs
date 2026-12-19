@@ -259,6 +259,11 @@ impl Default for UsageConfig {
 pub struct RemoteAuthConfig {
     /// 经配置认证的管理员/本人标识列表（空 = 全部远端按非授权最小权限处理）
     pub admin_users: Vec<String>,
+    /// 显式放行的群会话键/群 ID（→ `TrustedOwner`，与本人私聊同权）。
+    /// 只匹配列出的群，未列出的群仍一律 `Guest`。
+    pub trusted_groups: Vec<String>,
+    /// 显式放行的群会话键/群 ID（→ `AdminReadonly`，仅 `readonly_tools`）。
+    pub admin_groups: Vec<String>,
     /// 管理员远程聊天默认开放的只读工具清单
     pub readonly_tools: Vec<String>,
     /// 管理员远程聊天需要显式二次确认的高危/写工具清单
@@ -271,6 +276,8 @@ impl Default for RemoteAuthConfig {
     fn default() -> Self {
         Self {
             admin_users: Vec::new(),
+            trusted_groups: Vec::new(),
+            admin_groups: Vec::new(),
             readonly_tools: vec![
                 "read".into(),
                 "search".into(),

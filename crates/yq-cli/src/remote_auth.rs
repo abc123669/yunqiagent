@@ -29,6 +29,15 @@ pub enum RemoteTier {
     TrustedOwner,
 }
 
+/// 把群会话键/群标识归一化成裸群 ID（去掉已知前缀）。
+/// 配置里写 `qqgroup:<id>` / `qq_group:<id>` / `group:<id>` / 裸 `<id>` 都能命中。
+fn bare_group_id(s: &str) -> &str {
+    s.strip_prefix("qqgroup:")
+        .or_else(|| s.strip_prefix("qq_group:"))
+        .or_else(|| s.strip_prefix("group:"))
+        .unwrap_or(s)
+}
+
 /// 判定给定会话键的远程授权等级。
 ///
 /// 匹配规则（严格等值，绝不做宽松子串匹配以防冒充）：
@@ -44,14 +53,27 @@ pub fn resolve_remote_tier(
     if trusted_private_session.is_some_and(|t| !t.is_empty() && t == session_key) {
         return RemoteTier::TrustedOwner;
     }
-    if cfg.admin_users.is_empty() {
-        return RemoteTier::Guest;
-    }
-    // 群聊场景禁止隐式提权，避免群里其他人借壳触发管理员只读工具
+    // 群聊场景禁止隐式提权，避免群里其他人借壳触发管理员只读工具。
+    // 唯一例外：被显式列进 `trusted_groups`（→ TrustedOwner，与本人私聊同权）
+    // 或 `admin_groups`（→ AdminReadonly，仅只读工具）的群；未列出的群一律 Guest。
     let is_group = session_key.starts_with("group:")
         || session_key.starts_with("qq_group:")
         || session_key.starts_with("qqgroup:");
     if is_group {
+        let bare = bare_group_id(session_key);
+        let listed = |list: &[String]| {
+            list.iter()
+                .any(|g| !g.trim().is_empty() && bare_group_id(g.trim()) == bare)
+        };
+        if listed(&cfg.trusted_groups) {
+            return RemoteTier::TrustedOwner;
+        }
+        if listed(&cfg.admin_groups) {
+            return RemoteTier::AdminReadonly;
+        }
+        return RemoteTier::Guest;
+    }
+    if cfg.admin_users.is_empty() {
         return RemoteTier::Guest;
     }
     let bare_id = session_key
@@ -190,6 +212,60 @@ mod tests {
         assert_eq!(
             resolve_remote_tier("c2c:owner_openid_123", Some("c2c:owner_openid_123"), &cfg),
             RemoteTier::TrustedOwner
+        );
+    }
+
+    #[test]
+    fn explicit_group_allowlist_overrides_group_guest_default() {
+        let cfg = RemoteAuthConfig {
+            admin_users: vec!["owner_openid_123".into()],
+            trusted_groups: vec!["qqgroup:F7E0840EC8EC1BC6B19AF8DBEE1EEEA5".into()],
+            admin_groups: vec!["group:ADMINONLY".into()],
+            ..RemoteAuthConfig::default()
+        };
+
+        // 白名单群 → TrustedOwner（与本人私聊同权）
+        assert_eq!(
+            resolve_remote_tier("qqgroup:F7E0840EC8EC1BC6B19AF8DBEE1EEEA5", None, &cfg),
+            RemoteTier::TrustedOwner
+        );
+        // 会话键前缀不同（qq_group:）但裸 ID 相同 → 一样命中
+        assert_eq!(
+            resolve_remote_tier("qq_group:F7E0840EC8EC1BC6B19AF8DBEE1EEEA5", None, &cfg),
+            RemoteTier::TrustedOwner
+        );
+        // 配置写裸 ID 也能命中（双向前缀归一化）
+        let cfg_bare = RemoteAuthConfig {
+            trusted_groups: vec!["F7E0840EC8EC1BC6B19AF8DBEE1EEEA5".into()],
+            ..RemoteAuthConfig::default()
+        };
+        assert_eq!(
+            resolve_remote_tier("qqgroup:F7E0840EC8EC1BC6B19AF8DBEE1EEEA5", None, &cfg_bare),
+            RemoteTier::TrustedOwner
+        );
+        // admin_groups → AdminReadonly
+        assert_eq!(
+            resolve_remote_tier("group:ADMINONLY", None, &cfg),
+            RemoteTier::AdminReadonly
+        );
+        // 未列出的群仍是 Guest
+        assert_eq!(
+            resolve_remote_tier("qqgroup:OTHERGROUP", None, &cfg),
+            RemoteTier::Guest
+        );
+        // 私聊本人不受影响
+        assert_eq!(
+            resolve_remote_tier("c2c:owner_openid_123", None, &cfg),
+            RemoteTier::AdminReadonly
+        );
+        // 空名单 = 全部群 Guest（向后兼容）
+        assert_eq!(
+            resolve_remote_tier(
+                "qqgroup:F7E0840EC8EC1BC6B19AF8DBEE1EEEA5",
+                None,
+                &RemoteAuthConfig::default()
+            ),
+            RemoteTier::Guest
         );
     }
 
