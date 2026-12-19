@@ -349,8 +349,13 @@ const MAX_PARALLEL_READS: usize = 4;
 pub struct ToolNote {
     /// 已格式化的简短通知文案（来自 `format_tool_notice` 或格式错误提示）
     pub text: String,
-    /// 该条调用是否成功；`false` 表示失败或格式错误（默认模式下仍需提醒）
+    /// 该条调用是否成功；`false` 表示失败或格式错误
     pub ok: bool,
+    /// 是否为**框架级**告警（工具调用格式错误、模型/框架报错）。
+    ///
+    /// 默认静默模式只发这一类。工具执行失败（`from_tool(..., false)`）**不发**：
+    /// 那类失败无非是命令报错，用户照抄重跑就能复现，逐条播报只是噪音。
+    pub framework: bool,
 }
 
 impl ToolNote {
@@ -359,14 +364,17 @@ impl ToolNote {
         Self {
             text: format_tool_notice(tool, args_summary, ok),
             ok,
+            framework: false,
         }
     }
 
     /// 构造一条非工具执行类的失败/告警通知（例如工具调用格式错误重试）。
+    /// 属于框架级告警，默认静默模式也会发出。
     pub fn error(text: impl Into<String>) -> Self {
         Self {
             text: text.into(),
             ok: false,
+            framework: true,
         }
     }
 }
@@ -383,7 +391,8 @@ pub struct RoundProgress {
 impl RoundProgress {
     /// 渲染成一条发给人看的简短进度消息。
     ///
-    /// `verbose=false`（默认静默）只输出失败/格式错误项且不带「本轮 N 个工具：」汇总头；
+    /// `verbose=false`（默认静默）只输出**框架级告警**（格式错误、模型/框架报错）
+    /// 且不带「本轮 N 个工具：」汇总头；工具执行失败与成功一律静默。
     /// `verbose=true` 全量输出思维链与全部工具通知（含「本轮 N 个工具：」）。
     pub fn render(&self, verbose: bool) -> Option<String> {
         let mut lines: Vec<String> = Vec::new();
@@ -406,8 +415,9 @@ impl RoundProgress {
                 }
             }
         } else {
-            // 默认静默：仅在失败/格式错误时逐行提示，不输出成功工具与「本轮 N 个工具：」
-            for note in self.tool_notes.iter().filter(|note| !note.ok) {
+            // 默认静默：只发框架级告警（格式错误/模型报错）。
+            // 工具执行失败不发——用户照抄命令重跑即可复现，逐条播报只是噪音。
+            for note in self.tool_notes.iter().filter(|note| note.framework) {
                 lines.push(note.text.clone());
             }
         }
@@ -3367,20 +3377,33 @@ pub fn format_tool_notice(tool: &str, args_summary: &str, ok: bool) -> String {
 pub fn parse_tool_calls(text: &str) -> Vec<RawToolCall> {
     let mut calls = parse_text_protocol_calls(text);
     if calls.is_empty() {
+        calls = parse_bracket_tool_calls(text);
+    }
+    if calls.is_empty() {
         calls = parse_longcat_calls(text);
     }
     if calls.is_empty() {
         calls = parse_dsml_calls(text);
+    }
+    if calls.is_empty() {
+        calls = parse_vendor_tool_calls(text);
     }
     calls
 }
 
 /// True when the model appears to have attempted a text tool call that must
 /// never be presented to the user as a normal answer.
+///
+/// 这份名单必须覆盖**所有**已接入的格式标记：漏掉一个，用户就会看到一次
+/// 原样外泄的机器调用串（2026-12-19 线上事故）。新增格式时两处都要改：
+/// 解析器 + 本表。
 fn contains_tool_call_markup(text: &str) -> bool {
-    [
+    const MARKERS: [&str; 32] = [
+        // 项目文本协议 + 方括号变体（2026-12-19 线上实测）
         "<tool_call>",
-        "<longcat_tool_call>",
+        "[TOOL_CALL]",
+        // LongCat 原生（成对检测见 contains_longcat_block）
+        // DeepSeek DSML（全角/半角、单/双竖线）
         "<｜DSML｜ invoke",
         "<｜DSML｜invoke",
         "<|DSML| invoke",
@@ -3389,9 +3412,56 @@ fn contains_tool_call_markup(text: &str) -> bool {
         "<｜｜DSML｜｜invoke",
         "<||DSML|| invoke",
         "<||DSML||invoke",
-    ]
-    .iter()
-    .any(|marker| text.contains(marker))
+        // Hunyuan
+        "<tool_calls>",
+        // Mistral
+        "[TOOL_CALLS]",
+        // Llama 3+/4
+        "<|python_tag|>",
+        "<function=",
+        // Claude（含 antml: 命名空间写法）
+        "<function_calls>",
+        // Cohere Command 4
+        "<|START_ACTION|>",
+        // MiniMax M2/M3
+        "<minimax:tool_call>",
+        "]<]minimax[>[",
+        // InternLM
+        "<|action_start|>",
+        "<|plugin|>",
+        "<|interpreter|>",
+        // Kimi K2/K3
+        "<|tool_calls_section_begin|>",
+        "<|tool_call_begin|>",
+        // Phi-4-mini
+        "<|tool_call|>",
+        // Gemma 4
+        "<|tool_call>call:",
+        // Step-3
+        "<｜tool_calls_begin｜>",
+        "<｜tool_call_begin｜>",
+        "<｜tool_sep｜>",
+        // GLM-4.5+ / ERNIE 4.5（ERNIE 与项目协议同壳）
+        "<arg_key>",
+        // Qwen2 花形符号
+        "✿FUNCTION✿",
+        "✿ARGS✿",
+        // Step-3 steptml 命名空间
+        "<steptml:invoke",
+    ];
+    MARKERS.iter().any(|marker| text.contains(marker)) || contains_longcat_block(text)
+}
+
+/// LongCat 块的成对检测。
+///
+/// 单个全角竖线在中文正文里可能出现（分隔符），只看它会误伤正常答复；
+/// 要求开闭标签同时出现才算「模型试图调工具」，把误判率压到可忽略。
+fn contains_longcat_block(text: &str) -> bool {
+    // 必须与 parse_longcat_calls 用同一套开闭标签；两者相同的话就退化成
+    // 「含单个全角竖线即命中」，会把正常中文答复误判成格式错误。
+    const OPEN: &str = "<｜tool_call｜>";
+    const CLOSE: &str = "<｜/tool_call｜>";
+    text.contains(OPEN) && text.contains(CLOSE)
 }
 
 /// 解析 **LongCat 原生**格式的工具调用。
@@ -3517,13 +3587,23 @@ fn parse_text_protocol_calls(text: &str) -> Vec<RawToolCall> {
         match parse_tool_call_payload(payload) {
             Ok(call) => out.push(call),
             Err(e) => {
-                // 提到 WARN 级并打印原始片段 —— 解析失败时必须留下现场，
-                // 否则只能看到「解析失败」却不知道对方到底输出了什么格式。
-                tracing::warn!(
-                    "工具调用块解析失败（已忽略）。原因: {} | 原文片段: {}",
-                    e,
-                    truncate_for_log(payload, 300)
-                );
+                // 同一个 `<tool_call>` 外壳下还可能有别家载荷：GLM 的
+                // `<arg_key>/<arg_value>`、MiniMax M3 / Claude 的 `<invoke>` XML。
+                // 认不出就只是「本轮没调用」，绝不能把标记当答复发出去。
+                let fallback = parse_glm_args_block(payload)
+                    .map(|call| vec![call])
+                    .unwrap_or_else(|| parse_xml_invokes(&strip_xml_namespaces(payload)));
+                if fallback.is_empty() {
+                    // 提到 WARN 级并打印原始片段 —— 解析失败时必须留下现场，
+                    // 否则只能看到「解析失败」却不知道对方到底输出了什么格式。
+                    tracing::warn!(
+                        "工具调用块解析失败（已忽略）。原因: {} | 原文片段: {}",
+                        e,
+                        truncate_for_log(payload, 300)
+                    );
+                } else {
+                    out.extend(fallback);
+                }
             }
         }
 
@@ -3538,6 +3618,989 @@ fn parse_text_protocol_calls(text: &str) -> Vec<RawToolCall> {
     }
 
     out
+}
+
+/// 解析 `[TOOL_CALL] {json}` 变体（2026-12-19 线上实测：模型/网关会输出方括号形式）。
+///
+/// 语义与 `<tool_call>…</tool_call>` 完全一致：标记后紧跟一个 JSON 对象，
+/// 对象里是 `{"tool": "...", "arguments": {...}}`。用括号配平而不是「取到第一个 `}`」，
+/// 这样 `arguments` 里嵌套对象/数组也不会被提前截断。
+fn parse_bracket_tool_calls(text: &str) -> Vec<RawToolCall> {
+    const OPEN: &str = "[TOOL_CALL]";
+
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+
+    while let Some(rel) = text[cursor..].find(OPEN) {
+        let start = cursor + rel + OPEN.len();
+        let rest = text[start..].trim_start();
+
+        if !rest.starts_with('{') {
+            // 标记后不是 JSON 对象：不是本格式，跳过该标记继续找下一个
+            cursor = start;
+            continue;
+        }
+
+        // 括号配平，跳过字符串内部的括号
+        let bytes = rest.as_bytes();
+        let mut depth: i32 = 0;
+        let mut in_str = false;
+        let mut escape = false;
+        let mut end: Option<usize> = None;
+        for (i, &b) in bytes.iter().enumerate() {
+            if escape {
+                escape = false;
+                continue;
+            }
+            match b {
+                b'\\' if in_str => escape = true,
+                b'"' => in_str = !in_str,
+                b'{' if !in_str => depth += 1,
+                b'}' if !in_str => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(i);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let Some(end) = end else {
+            tracing::warn!("[TOOL_CALL] 块未闭合（疑似输出被截断），忽略该块");
+            break;
+        };
+
+        let lead = text[start..].len() - rest.len();
+        let payload = rest[..=end].trim();
+        match parse_tool_call_payload(payload) {
+            Ok(call) => out.push(call),
+            Err(e) => tracing::warn!(
+                "[TOOL_CALL] 块解析失败（已忽略）。原因: {} | 原文片段: {}",
+                e,
+                truncate_for_log(payload, 300)
+            ),
+        }
+
+        // 游标推到已消费片段之后（lead = 被 trim_start 掉的前导空白字节数）
+        cursor = start + lead + end + 1;
+    }
+
+    out
+}
+
+// ══════════════════════════════════════════════════════════════
+// 各家大模型的原生工具调用格式（2026-12-19 调研后全量接入）
+//
+// 背景：网关后面挂的可能是任意一家的模型，而各家训练时用的**文本**协议并不
+// 统一。此前只认本项目 text-protocol / LongCat / DeepSeek DSML 三种，模型一旦
+// 冒出第 4 种写法就会因为「解析不出」而被当成最终答复原样发给用户
+// （2026-12-19 线上事故：方括号 TOOL_CALL 形式直接糊进群聊）。
+//
+// 两条铁律：
+//   1. **认不出也要拦住**：所有已知标记登记在 TOOL_MARKUP_MARKERS，只要出现
+//      却解析失败就回灌重试，绝不外泄给用户。
+//   2. **外壳千变万化，载荷无非两类**：JSON 或 XML。所以共用
+//      raw_call_from_object（字段别名表）与 parse_xml_invokes（标签归一），
+//      不为每家复制一份解析逻辑。
+//
+// 已覆盖（均有公开文档/模板佐证）：
+//   Hermes/Qwen/QwQ、Hunyuan、Llama3+、Mistral、Claude、MiniMax M2/M3、
+//   GLM-4.5+、InternLM、Kimi K2/K3、Step-3、Qwen2 花形符号、DeepSeek DSML。
+// ══════════════════════════════════════════════════════════════
+
+/// 工具名的各家字段写法。
+const TOOL_NAME_KEYS: [&str; 5] = ["name", "tool", "function", "tool_name", "function_name"];
+
+/// 参数的各家字段写法。
+const TOOL_ARG_KEYS: [&str; 7] = [
+    "arguments",
+    "parameters",
+    "input",
+    "args",
+    "parameter",
+    "kwargs",
+    "param",
+];
+
+/// 从 `s` 开头取一个完整的 JSON 值（对象或数组），返回原文与消费字节数。
+///
+/// 用括号配平而非「取到第一个右括号」：字符串里出现的 `{`/`}`（正则、代码、
+/// JSON-in-JSON）不会把载荷截断；未闭合返回 `None`。
+fn take_json_value(s: &str) -> Option<(&str, usize)> {
+    let t = s.trim_start();
+    if !t.starts_with('{') && !t.starts_with('[') {
+        return None;
+    }
+    let mut depth: i32 = 0;
+    let mut in_str = false;
+    let mut escape = false;
+    for (i, ch) in t.char_indices() {
+        if escape {
+            escape = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_str => escape = true,
+            '"' => in_str = !in_str,
+            '{' | '[' if !in_str => depth += 1,
+            '}' | ']' if !in_str => {
+                depth -= 1;
+                if depth == 0 {
+                    let end = i + ch.len_utf8();
+                    return Some((&t[..end], end));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// 按别名表在 JSON 对象里找第一个非 null 的值。
+fn pick_key<'a>(
+    obj: &'a serde_json::Map<String, serde_json::Value>,
+    keys: &[&str],
+) -> Option<&'a serde_json::Value> {
+    keys.iter()
+        .find_map(|k| obj.get(*k))
+        .filter(|v| !v.is_null())
+}
+
+/// XML 里取出来的都是字符串，尽量还原成真类型。
+///
+/// 布尔直接转；数字只在**能原样往返**时才转（`"3"`→3，`"007"` 保持字符串，
+/// 避免把编号写成数值）。其余保持字符串。
+fn coerce_scalar(s: &str) -> serde_json::Value {
+    let t = s.trim();
+    // 参数本身就是一个 JSON 对象/数组（MiniMax 的 query_list、Claude 的嵌套参数）
+    if t.starts_with('{') || t.starts_with('[') {
+        if let Ok(v) = parse_json_with_repairs::<serde_json::Value>(t) {
+            return v;
+        }
+    }
+    match t {
+        "true" => return serde_json::Value::Bool(true),
+        "false" => return serde_json::Value::Bool(false),
+        _ => {}
+    }
+    if let Ok(i) = t.parse::<i64>() {
+        if i.to_string() == t {
+            return serde_json::Value::Number(i.into());
+        }
+    }
+    if let Ok(u) = t.parse::<u64>() {
+        if u.to_string() == t {
+            return serde_json::Value::Number(u.into());
+        }
+    }
+    if let Ok(f) = t.parse::<f64>() {
+        if f.to_string() == t {
+            if let Some(n) = serde_json::Number::from_f64(f) {
+                return serde_json::Value::Number(n);
+            }
+        }
+    }
+    serde_json::Value::String(s.to_string())
+}
+
+/// 参数归一：对象/数组原样保留；字符串则再解一层 JSON
+///（MiniMax、部分网关会把 arguments 序列化成字符串）。
+fn coerce_arguments(v: serde_json::Value) -> serde_json::Value {
+    match v {
+        serde_json::Value::String(s) => {
+            let t = s.trim();
+            if t.starts_with('{') || t.starts_with('[') {
+                parse_json_with_repairs::<serde_json::Value>(t)
+                    .unwrap_or(serde_json::Value::String(s))
+            } else {
+                serde_json::Value::String(s)
+            }
+        }
+        other => other,
+    }
+}
+
+/// 按别名表找工具名，只接受标量值。
+///
+/// OpenAI/Llama 的嵌套壳是 `{"type":"function","function":{"name":…}}`：这里的
+/// `function` 是个**对象**，直接当名字会把整段 JSON 塞进工具名。所以先排除
+/// 对象/数组，本层找不到再钻进 `function` 层。
+fn pick_name<'a>(
+    obj: &'a serde_json::Map<String, serde_json::Value>,
+    keys: &[&str],
+) -> Option<&'a serde_json::Value> {
+    keys.iter()
+        .find_map(|k| obj.get(*k))
+        .filter(|v| !v.is_null() && !v.is_object() && !v.is_array())
+}
+
+/// 把一个 JSON 对象解释成工具调用。
+///
+/// 兼容 OpenAI/Llama 的嵌套壳 `{"type":"function","function":{…}}`：
+/// 本层找不到工具名时钻进 `function` 层再找一次。
+fn raw_call_from_object(v: &serde_json::Value) -> Option<RawToolCall> {
+    let root = v.as_object()?;
+    let obj = match pick_name(root, &TOOL_NAME_KEYS) {
+        Some(_) => root,
+        None => root.get("function").and_then(|f| f.as_object())?,
+    };
+    let name_val = pick_name(obj, &TOOL_NAME_KEYS)?;
+    let tool = match name_val {
+        serde_json::Value::String(s) => s.clone(),
+        other => other.to_string(),
+    };
+    if tool.is_empty() {
+        return None;
+    }
+    let arguments = pick_key(obj, &TOOL_ARG_KEYS)
+        .cloned()
+        .map(coerce_arguments)
+        .unwrap_or(serde_json::Value::Null);
+    Some(RawToolCall { tool, arguments })
+}
+
+/// 把一段 JSON 原文（对象或数组）解释成零到多个工具调用。
+fn raw_calls_from_json_slice(raw: &str) -> Vec<RawToolCall> {
+    let Ok(v) = parse_json_with_repairs::<serde_json::Value>(raw) else {
+        return Vec::new();
+    };
+    match v {
+        serde_json::Value::Array(items) => items.iter().filter_map(raw_call_from_object).collect(),
+        other => raw_call_from_object(&other).into_iter().collect(),
+    }
+}
+
+/// 遍历 `open..close` 之间的区间（`close` 为 `None` 表示吃到文本末尾）。
+///
+/// 遇到未闭合块直接停止：输出被 token 上限腰斩时不该把半截内容喂给执行器。
+fn for_each_block<'a>(text: &'a str, open: &str, close: Option<&str>, mut f: impl FnMut(&'a str)) {
+    let mut cursor = 0usize;
+    while let Some(rel) = text[cursor..].find(open) {
+        let start = cursor + rel + open.len();
+        match close {
+            Some(c) => match text[start..].find(c) {
+                Some(r) => {
+                    let end = start + r;
+                    f(&text[start..end]);
+                    cursor = end + c.len();
+                }
+                None => break,
+            },
+            None => {
+                f(&text[start..]);
+                break;
+            }
+        }
+    }
+}
+
+/// 去掉各家 XML 命名空间前缀，只留标签本名。
+///
+/// Claude 用 `antml:`、MiniMax 用 `minimax:` / Step3 用 `steptml:`、
+/// MiniMax-M3 还会在每个标签前塞 `]<]minimax[>[`。统一抹掉后共用一套标签解析。
+fn strip_xml_namespaces(s: &str) -> String {
+    s.replace("]<]minimax[>[", "")
+        .replace("antml:", "")
+        .replace("steptml:", "")
+        .replace("minimax:", "")
+}
+
+/// 取 `<tag>` 标签体（第一个匹配），用于旧式 `tool_name` 之类。
+fn find_tag_body(text: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = text.find(&open)? + open.len();
+    let end = text[start..].find(&close)? + start;
+    Some(text[start..end].trim().to_string())
+}
+
+/// 收集属性式参数 `<parameter name="k">v</parameter>`。
+fn collect_parameter_tags(body: &str, args: &mut serde_json::Map<String, serde_json::Value>) {
+    const OPEN: &str = "<parameter ";
+    const CLOSE: &str = "</parameter>";
+    let mut cur = 0usize;
+    while let Some(rel) = body[cur..].find(OPEN) {
+        let head_start = cur + rel;
+        let Some(gt_rel) = body[head_start..].find('>') else {
+            break;
+        };
+        let gt = head_start + gt_rel;
+        let Some(key) = extract_attr(&body[head_start..gt], "name") else {
+            cur = gt + 1;
+            continue;
+        };
+        let Some(close_rel) = body[gt + 1..].find(CLOSE) else {
+            break;
+        };
+        let v_end = gt + 1 + close_rel;
+        args.insert(key, coerce_scalar(&body[gt + 1..v_end]));
+        cur = v_end + CLOSE.len();
+    }
+}
+
+/// 收集裸标签式参数 `<k>v</k>`（MiniMax M3、Claude 旧式）。
+///
+/// 结构性标签（`parameters` / `tool_name` / `invoke` …）跳过，避免把容器本身
+/// 当成参数。命中标签后直接把游标推到匹配闭标签之后，因此标签体内的嵌套
+/// 结构（如 MiniMax 的 `<meta><tags><item>x</item></tags></meta>`）不会被
+/// 拆碎 —— 会作为**扁平**键入参，这是刻意的取舍：拿到可用的调用远好过泄漏。
+fn collect_bare_tags(body: &str, args: &mut serde_json::Map<String, serde_json::Value>) {
+    const SKIP: [&str; 7] = [
+        "parameters",
+        "parameter",
+        "tool_name",
+        "invoke",
+        "tool_call",
+        "function",
+        "name",
+    ];
+    let mut cur = 0usize;
+    while let Some(rel) = body[cur..].find('<') {
+        let start = cur + rel;
+        let Some(gt_rel) = body[start..].find('>') else {
+            break;
+        };
+        let gt = start + gt_rel;
+        let tag = &body[start + 1..gt];
+        let name = tag.split_whitespace().next().unwrap_or("");
+        let closing = format!("</{}>", name);
+        let skip = name.is_empty()
+            || name.starts_with('/')
+            || name.starts_with('!')
+            || SKIP.contains(&name);
+        if !skip {
+            if let Some(cr) = body[gt + 1..].find(&closing) {
+                let v_end = gt + 1 + cr;
+                let v = body[gt + 1..v_end].trim();
+                if !v.is_empty() && !args.contains_key(name) {
+                    args.insert(name.to_string(), coerce_scalar(v));
+                }
+                cur = v_end + closing.len();
+                continue;
+            }
+        }
+        cur = gt + 1;
+    }
+}
+
+/// 解析若干 `<invoke name="X">…</invoke>`（Claude / MiniMax M2/M3 / Step3 通用）。
+///
+/// 同时吃两种参数写法：属性式 `<parameter name="k">v</parameter>` 与裸标签式
+/// `<k>v</k>`；旧式 `<invoke><tool_name>X</tool_name><parameters>…</parameters>
+/// </invoke>` 靠 `tool_name` 兜底。
+fn parse_xml_invokes(block: &str) -> Vec<RawToolCall> {
+    const OPEN: &str = "<invoke";
+    const CLOSE: &str = "</invoke>";
+
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+
+    while let Some(rel) = block[cursor..].find(OPEN) {
+        let head_start = cursor + rel;
+        let after_open = head_start + OPEN.len();
+        // `<invoke>`（无属性，Claude 旧式）与 `<invoke name="…">` 都要认，
+        // 但 `<invoker>` / `<invoke_foo>` 之类不是标签，跳过。
+        if !matches!(block[after_open..].chars().next(), Some(' ') | Some('>')) {
+            cursor = after_open;
+            continue;
+        }
+        let Some(gt_rel) = block[head_start..].find('>') else {
+            break;
+        };
+        let gt = head_start + gt_rel;
+        let body_start = gt + 1;
+        let Some(close_rel) = block[body_start..].find(CLOSE) else {
+            break;
+        };
+        let body_end = body_start + close_rel;
+        let body = &block[body_start..body_end];
+
+        let tool = extract_attr(&block[head_start..gt], "name")
+            .filter(|s| !s.is_empty())
+            .or_else(|| find_tag_body(body, "tool_name"))
+            .unwrap_or_default();
+        if tool.is_empty() {
+            cursor = body_end + CLOSE.len();
+            continue;
+        }
+
+        let mut args = serde_json::Map::new();
+        collect_parameter_tags(body, &mut args);
+        collect_bare_tags(body, &mut args);
+
+        out.push(RawToolCall {
+            tool,
+            arguments: if args.is_empty() {
+                serde_json::Value::Null
+            } else {
+                serde_json::Value::Object(args)
+            },
+        });
+
+        cursor = body_end + CLOSE.len();
+    }
+
+    out
+}
+
+/// Hunyuan：`<tool_calls>[{"name":…,"arguments":{…}}, …]</tool_calls>`
+fn parse_hunyuan_calls(text: &str) -> Vec<RawToolCall> {
+    let mut out = Vec::new();
+    for_each_block(text, "<tool_calls>", Some("</tool_calls>"), |body| {
+        out.extend(raw_calls_from_json_slice(body));
+    });
+    out
+}
+
+/// Mistral：`[TOOL_CALLS] [{"name":…,"arguments":{…}}, …]`（v2–v7）
+/// 或 `[TOOL_CALLS]name[ARGS]{…}` / `[TOOL_CALLS]name[CALL_ID]id[ARGS]{…}`（v11+）
+fn parse_mistral_calls(text: &str) -> Vec<RawToolCall> {
+    const OPEN: &str = "[TOOL_CALLS]";
+
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+
+    while let Some(rel) = text[cursor..].find(OPEN) {
+        let start = cursor + rel + OPEN.len();
+        let tail = &text[start..];
+
+        // 形态一：紧跟 JSON 数组
+        let trimmed = tail.trim_start();
+        if trimmed.starts_with('[') {
+            if let Some((slice, n)) = take_json_value(trimmed) {
+                out.extend(raw_calls_from_json_slice(slice));
+                cursor = start + (tail.len() - trimmed.len()) + n;
+                continue;
+            }
+        }
+
+        // 形态二：`name[CALL_ID]id[ARGS]{json}`
+        let after = tail.trim_start();
+        let Some(bracket) = after.find('[') else {
+            cursor = start;
+            continue;
+        };
+        let name = after[..bracket].trim().to_string();
+        let rest = &after[bracket..];
+        let Some(json_pos) = rest.find('{') else {
+            cursor = start;
+            continue;
+        };
+        let mid = rest[..json_pos].trim();
+        if name.is_empty() || !mid.contains("ARGS") {
+            cursor = start;
+            continue;
+        }
+        match take_json_value(&rest[json_pos..]) {
+            Some((slice, n)) => {
+                let arguments = parse_json_with_repairs::<serde_json::Value>(slice)
+                    .map(coerce_arguments)
+                    .unwrap_or(serde_json::Value::Null);
+                out.push(RawToolCall {
+                    tool: name,
+                    arguments,
+                });
+                cursor = start + (tail.len() - after.len()) + json_pos + n;
+            }
+            None => cursor = start,
+        }
+    }
+
+    out
+}
+
+/// Llama 3.1+/4：`<|python_tag|>{"type":"function","name":…,"parameters":{…}}`
+fn parse_llama_calls(text: &str) -> Vec<RawToolCall> {
+    const TAG: &str = "<|python_tag|>";
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+
+    while let Some(rel) = text[cursor..].find(TAG) {
+        let start = cursor + rel + TAG.len();
+        match take_json_value(&text[start..]) {
+            Some((slice, n)) => {
+                out.extend(raw_calls_from_json_slice(slice));
+                cursor = start + n;
+            }
+            None => cursor = start,
+        }
+    }
+
+    out
+}
+
+/// Llama 旧式：`<function=NAME>{…}</function>`
+fn parse_function_eq_calls(text: &str) -> Vec<RawToolCall> {
+    const OPEN: &str = "<function=";
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+
+    while let Some(rel) = text[cursor..].find(OPEN) {
+        let start = cursor + rel + OPEN.len();
+        let Some(gt_rel) = text[start..].find('>') else {
+            break;
+        };
+        let gt = start + gt_rel;
+        let name = text[start..gt].trim().to_string();
+        if name.is_empty() {
+            cursor = gt + 1;
+            continue;
+        }
+        match take_json_value(&text[gt + 1..]) {
+            Some((slice, n)) => {
+                let arguments = parse_json_with_repairs::<serde_json::Value>(slice)
+                    .map(coerce_arguments)
+                    .unwrap_or(serde_json::Value::Null);
+                out.push(RawToolCall {
+                    tool: name,
+                    arguments,
+                });
+                cursor = gt + 1 + n;
+            }
+            None => cursor = gt + 1,
+        }
+    }
+
+    out
+}
+
+/// InternLM：`<|action_start|><|plugin|>{"name":…,"parameters":{…}}<|action_end|>`
+/// （`<|interpreter|>` 同理）
+fn parse_internlm_calls(text: &str) -> Vec<RawToolCall> {
+    let mut out = Vec::new();
+    for marker in ["<|plugin|>", "<|interpreter|>"] {
+        let mut cursor = 0usize;
+        while let Some(rel) = text[cursor..].find(marker) {
+            let start = cursor + rel + marker.len();
+            match take_json_value(&text[start..]) {
+                Some((slice, n)) => {
+                    out.extend(raw_calls_from_json_slice(slice));
+                    cursor = start + n;
+                }
+                None => cursor = start,
+            }
+        }
+    }
+    out
+}
+
+/// Claude：`<function_calls><invoke name="X"><parameter name="k">v</parameter>
+/// </invoke></function_calls>`（可带 `antml:` 前缀；旧式用 `tool_name`）
+fn parse_claude_calls(text: &str) -> Vec<RawToolCall> {
+    // 先把 antml: 命名空间抹掉：外层 `<antml:function_calls>` 才有能被容器匹配的
+    // `<function_calls>`，否则带命名空间的写法会整个漏掉。
+    let cleaned = strip_xml_namespaces(text);
+    let mut out = Vec::new();
+    for_each_block(
+        &cleaned,
+        "<function_calls>",
+        Some("</function_calls>"),
+        |body| {
+            out.extend(parse_xml_invokes(body));
+        },
+    );
+    out
+}
+
+/// MiniMax M2：`<minimax:tool_call><invoke name="X"><parameter name="k">v</parameter>
+/// </invoke></minimax:tool_call>`
+fn parse_minimax_m2_calls(text: &str) -> Vec<RawToolCall> {
+    let mut out = Vec::new();
+    for_each_block(
+        text,
+        "<minimax:tool_call>",
+        Some("</minimax:tool_call>"),
+        |body| out.extend(parse_xml_invokes(body)),
+    );
+    out
+}
+
+/// MiniMax M3：官方模板在每个标签前插 `]<]minimax[>[` 命名空间前缀，
+/// 参数用裸标签 `<city>Paris</city>`。抹掉前缀后复用 `<tool_call>` 通道。
+fn parse_minimax_m3_calls(text: &str) -> Vec<RawToolCall> {
+    if !text.contains("]<]minimax[>[") {
+        return Vec::new();
+    }
+    let cleaned = text.replace("]<]minimax[>[", "");
+    let mut out = Vec::new();
+    for_each_block(&cleaned, "<tool_call>", Some("</tool_call>"), |body| {
+        out.extend(parse_xml_invokes(body));
+    });
+    out
+}
+
+/// GLM-4.5/4.6：`<tool_call>NAME\n<arg_key>k</arg_key>\n<arg_value>v</arg_value>\n</tool_call>`
+fn parse_glm_args_block(body: &str) -> Option<RawToolCall> {
+    if !body.contains("<arg_key>") {
+        return None;
+    }
+    let first = body.find("<arg_key>")?;
+    let name = body[..first].trim().to_string();
+    if name.is_empty() {
+        return None;
+    }
+    let mut args = serde_json::Map::new();
+    let mut cur = first;
+    while let Some(rel) = body[cur..].find("<arg_key>") {
+        let k_start = cur + rel + "<arg_key>".len();
+        let Some(k_end) = body[k_start..].find("</arg_key>") else {
+            break;
+        };
+        let key = body[k_start..k_start + k_end].trim().to_string();
+        let v_start = k_start + k_end + "</arg_key>".len();
+        let Some(v_rel) = body[v_start..].find("<arg_value>") else {
+            break;
+        };
+        let v_open = v_start + v_rel + "<arg_value>".len();
+        let Some(v_end) = body[v_open..].find("</arg_value>") else {
+            break;
+        };
+        let value = body[v_open..v_open + v_end].trim().to_string();
+        if !key.is_empty() {
+            args.insert(key, coerce_scalar(&value));
+        }
+        cur = v_open + v_end + "</arg_value>".len();
+    }
+    Some(RawToolCall {
+        tool: name,
+        arguments: if args.is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::Value::Object(args)
+        },
+    })
+}
+
+/// Kimi K2/K3：
+/// `<|tool_calls_section_begin|><|tool_call_begin|>functions.NAME:IDX
+///  <|tool_call_argument_begin|>{…}<|tool_call_end|><|tool_calls_section_end|>`
+fn parse_kimi_calls(text: &str) -> Vec<RawToolCall> {
+    const CALL_BEGIN: &str = "<|tool_call_begin|>";
+    const ARG_BEGIN: &str = "<|tool_call_argument_begin|>";
+    const CALL_END: &str = "<|tool_call_end|>";
+
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+
+    while let Some(rel) = text[cursor..].find(CALL_BEGIN) {
+        let start = cursor + rel + CALL_BEGIN.len();
+        let Some(end_rel) = text[start..].find(CALL_END) else {
+            break;
+        };
+        let seg = &text[start..start + end_rel];
+        let Some(arg_pos) = seg.find(ARG_BEGIN) else {
+            cursor = start + end_rel + CALL_END.len();
+            continue;
+        };
+        let mut name = seg[..arg_pos].trim();
+        if let Some(stripped) = name.strip_prefix("functions.") {
+            name = stripped;
+        }
+        if let Some((head, _)) = name.rsplit_once(':') {
+            name = head;
+        }
+        let name = name.trim().to_string();
+        if name.is_empty() {
+            cursor = start + end_rel + CALL_END.len();
+            continue;
+        }
+        let json_part = &seg[arg_pos + ARG_BEGIN.len()..];
+        let arguments = take_json_value(json_part)
+            .and_then(|(s, _)| parse_json_with_repairs::<serde_json::Value>(s).ok())
+            .map(coerce_arguments)
+            .unwrap_or(serde_json::Value::Null);
+        out.push(RawToolCall {
+            tool: name,
+            arguments,
+        });
+        cursor = start + end_rel + CALL_END.len();
+    }
+
+    out
+}
+
+/// Step-3：`<｜tool_calls_begin｜><｜tool_call_begin｜>function<｜tool_sep｜>
+/// <steptml:invoke name="X"><steptml:parameter name="k">v</steptml:parameter>
+/// </steptml:invoke><｜tool_call_end｜><｜tool_calls_end｜>`
+fn parse_step3_calls(text: &str) -> Vec<RawToolCall> {
+    const CALL_BEGIN: &str = "<｜tool_call_begin｜>";
+    const SEP: &str = "<｜tool_sep｜>";
+    const CALL_END: &str = "<｜tool_call_end｜>";
+
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+
+    while let Some(rel) = text[cursor..].find(CALL_BEGIN) {
+        let start = cursor + rel + CALL_BEGIN.len();
+        let Some(end_rel) = text[start..].find(CALL_END) else {
+            break;
+        };
+        let seg = &text[start..start + end_rel];
+        let Some(sep_pos) = seg.find(SEP) else {
+            cursor = start + end_rel + CALL_END.len();
+            continue;
+        };
+        if !seg[..sep_pos].trim().eq_ignore_ascii_case("function") {
+            cursor = start + end_rel + CALL_END.len();
+            continue;
+        }
+        out.extend(parse_xml_invokes(&strip_xml_namespaces(
+            &seg[sep_pos + SEP.len()..],
+        )));
+        cursor = start + end_rel + CALL_END.len();
+    }
+
+    out
+}
+
+/// Qwen2 花形符号：`✿FUNCTION✿: NAME` + `✿ARGS✿: {…}`
+fn parse_qwen2_flower_calls(text: &str) -> Vec<RawToolCall> {
+    const FN: &str = "✿FUNCTION✿";
+    const ARGS: &str = "✿ARGS✿";
+
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+
+    while let Some(rel) = text[cursor..].find(FN) {
+        let name_start = cursor + rel + FN.len();
+        let Some(name_end) = text[name_start..].find(['\n', '\r']) else {
+            break;
+        };
+        let name = text[name_start..name_start + name_end]
+            .trim()
+            .trim_start_matches(':')
+            .trim()
+            .to_string();
+        if name.is_empty() {
+            cursor = name_start;
+            continue;
+        }
+        let args_at = name_start + name_end;
+        let Some(args_rel) = text[args_at..].find(ARGS) else {
+            cursor = name_start;
+            continue;
+        };
+        let args_start = args_at + args_rel + ARGS.len();
+        // `✿ARGS✿:` 后面常跟一个冒号再换行，取 JSON 前要先跳过这些分隔符
+        let json_tail = text[args_start..]
+            .trim_start_matches(|c: char| c.is_whitespace() || c == ':' || c == '=');
+        let arguments = take_json_value(json_tail)
+            .and_then(|(s, _)| parse_json_with_repairs::<serde_json::Value>(s).ok())
+            .map(coerce_arguments)
+            .unwrap_or(serde_json::Value::Null);
+        out.push(RawToolCall {
+            tool: name,
+            arguments,
+        });
+        cursor = args_start;
+    }
+
+    out
+}
+
+/// Cohere Command 4：`<|START_ACTION|>[{"tool_call_id":…,"tool_name":…,
+/// "parameters":{…}}, …]<|END_ACTION|>`
+fn parse_cohere_calls(text: &str) -> Vec<RawToolCall> {
+    let mut out = Vec::new();
+    for_each_block(text, "<|START_ACTION|>", Some("<|END_ACTION|>"), |body| {
+        out.extend(raw_calls_from_json_slice(body));
+    });
+    out
+}
+
+/// Phi-4-mini：`<|tool_call|>[{"name":…,"arguments":{…}}, …]<|/tool_call|>`
+fn parse_phi4_mini_calls(text: &str) -> Vec<RawToolCall> {
+    let mut out = Vec::new();
+    for_each_block(text, "<|tool_call|>", Some("<|/tool_call|>"), |body| {
+        out.extend(raw_calls_from_json_slice(body));
+    });
+    out
+}
+
+/// Gemma 4：`<|tool_call>call:NAME{…}<tool_call|>`
+///
+/// 它家的参数体不是标准 JSON：**键不加引号**，字符串用 `<|"|>` 定界
+/// （官方模板 `escape_keys=False`），且字符串内部允许出现 `{ } , "` 等字符。
+const GEMMA4_STR: &str = "<|\"|>";
+
+/// 把 Gemma 4 的参数体转成合法 JSON：`<|"|>x<|"|>` → `"x"`，`key:` → `"key":`。
+fn gemma4_args_to_json(raw: &str) -> Option<String> {
+    let mut out = String::with_capacity(raw.len() + 16);
+    let mut i = 0usize;
+    let mut in_str = false;
+    // 只在「键位」（`{` / `,` 之后）尝试给标识符补引号，避免动到值
+    let mut expect_key = true;
+
+    while i < raw.len() {
+        if in_str {
+            if raw[i..].starts_with(GEMMA4_STR) {
+                out.push('"');
+                in_str = false;
+                i += GEMMA4_STR.len();
+                expect_key = false;
+                continue;
+            }
+            let ch = raw[i..].chars().next()?;
+            if ch == '"' || ch == '\\' {
+                out.push('\\');
+            }
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        if raw[i..].starts_with(GEMMA4_STR) {
+            out.push('"');
+            in_str = true;
+            i += GEMMA4_STR.len();
+            continue;
+        }
+        let ch = raw[i..].chars().next()?;
+        if ch.is_whitespace() {
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        if expect_key && (ch.is_alphabetic() || ch == '_') {
+            let start = i;
+            let mut j = i;
+            while j < raw.len() {
+                let c = raw[j..].chars().next().unwrap();
+                if c.is_alphanumeric() || c == '_' {
+                    j += c.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            let mut k = j;
+            loop {
+                let Some(c) = raw[k..].chars().next() else {
+                    break;
+                };
+                if c.is_whitespace() {
+                    k += c.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            if raw[k..].starts_with(':') {
+                out.push('"');
+                out.push_str(&raw[start..j]);
+                out.push_str("\":");
+                i = k + 1;
+                expect_key = false;
+                continue;
+            }
+            out.push_str(&raw[start..j]);
+            i = j;
+            expect_key = false;
+            continue;
+        }
+        match ch {
+            '{' | '[' | ',' => expect_key = true,
+            _ => expect_key = false,
+        }
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    Some(out)
+}
+
+fn parse_gemma4_calls(text: &str) -> Vec<RawToolCall> {
+    const OPEN: &str = "<|tool_call>call:";
+
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+
+    while let Some(rel) = text[cursor..].find(OPEN) {
+        let after = cursor + rel + OPEN.len();
+        let Some(brace_rel) = text[after..].find('{') else {
+            break;
+        };
+        let name = text[after..after + brace_rel].trim().to_string();
+        if name.is_empty() {
+            cursor = after;
+            continue;
+        }
+
+        // 花括号配平，但 `<|"|>` 内部的括号不算结构字符
+        let body_start = after + brace_rel;
+        let mut depth: i32 = 0;
+        let mut j = body_start;
+        let mut in_str = false;
+        while j < text.len() {
+            if in_str {
+                if text[j..].starts_with(GEMMA4_STR) {
+                    in_str = false;
+                    j += GEMMA4_STR.len();
+                } else {
+                    j += text[j..].chars().next().unwrap().len_utf8();
+                }
+                continue;
+            }
+            if text[j..].starts_with(GEMMA4_STR) {
+                in_str = true;
+                j += GEMMA4_STR.len();
+                continue;
+            }
+            match text[j..].chars().next().unwrap() {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            j += text[j..].chars().next().unwrap().len_utf8();
+        }
+        if depth != 0 {
+            // 输出被截断：留到最后交给防泄漏标记拦住，不猜
+            break;
+        }
+
+        let body = &text[body_start..=j];
+        let arguments = gemma4_args_to_json(body)
+            .and_then(|s| parse_json_with_repairs::<serde_json::Value>(&s).ok())
+            .map(coerce_arguments)
+            .unwrap_or(serde_json::Value::Null);
+        out.push(RawToolCall {
+            tool: name,
+            arguments,
+        });
+        cursor = j + 1;
+    }
+
+    out
+}
+
+/// 把所有厂商格式依次试一遍；任一解析出调用即返回（互斥，先中先赢）。
+fn parse_vendor_tool_calls(text: &str) -> Vec<RawToolCall> {
+    for parser in [
+        parse_hunyuan_calls as fn(&str) -> Vec<RawToolCall>,
+        parse_mistral_calls,
+        parse_llama_calls,
+        parse_function_eq_calls,
+        parse_internlm_calls,
+        parse_claude_calls,
+        parse_minimax_m2_calls,
+        parse_minimax_m3_calls,
+        parse_kimi_calls,
+        parse_step3_calls,
+        parse_qwen2_flower_calls,
+        parse_cohere_calls,
+        parse_phi4_mini_calls,
+        parse_gemma4_calls,
+    ] {
+        let calls = parser(text);
+        if !calls.is_empty() {
+            return calls;
+        }
+    }
+    Vec::new()
 }
 
 /// 解析 DeepSeek **DSML** 格式的工具调用。
@@ -3774,7 +4837,13 @@ fn strip_tool_blocks(text: &str) -> String {
 fn parse_tool_call_payload(payload: &str) -> Result<RawToolCall, String> {
     // 严格解析 + 逐级修复（裸控制字符 / 非法转义 / 两者同时），
     // 与原生通道 `parse_native_arguments` 共用同一套策略。
-    parse_json_with_repairs(payload)
+    //
+    // 这里刻意走**别名解析**而不是直接反序列化成 `RawToolCall`：
+    // Qwen/Hermes 一系的载荷写的是 `{"name":…,"arguments":…}`，没有 `tool` 字段，
+    // 直接反序列化会因 missing field 整个丢掉——等于把合法调用当格式错误回灌。
+    let v = parse_json_with_repairs::<serde_json::Value>(payload)?;
+    raw_call_from_object(&v)
+        .ok_or_else(|| "JSON 里找不到工具名（name/tool/function/tool_name）".to_string())
 }
 
 /// 修复 JSON 字符串内**非法的反斜杠转义**。
@@ -4124,6 +5193,328 @@ mod tests {
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[0].tool, "read");
         assert_eq!(calls[1].tool, "bash");
+    }
+
+    #[test]
+    fn parses_bracket_tool_call_format() {
+        // 2026-12-19 线上实测格式：模型输出方括号形式而非 <tool_call>
+        let text = r#"[TOOL_CALL] {"tool":"memory","arguments":{"action":"list"}}"#;
+        let calls = parse_tool_calls(text);
+        assert_eq!(calls.len(), 1, "方括号格式必须被解析成工具调用");
+        assert_eq!(calls[0].tool, "memory");
+        assert_eq!(calls[0].arguments["action"], "list");
+    }
+
+    #[test]
+    fn parses_bracket_call_with_nested_arguments() {
+        // 括号配平：arguments 里嵌套对象/数组/字符串内的括号都不能提前截断
+        let text = r#"[TOOL_CALL] {"tool":"write","arguments":{"path":"/a","content":{"k":[1,2,{"x":"}"}]}}}"#;
+        let calls = parse_tool_calls(text);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].tool, "write");
+        assert_eq!(calls[0].arguments["path"], "/a");
+        assert_eq!(calls[0].arguments["content"]["k"][2]["x"], "}");
+    }
+
+    #[test]
+    fn parses_multiple_bracket_calls() {
+        let text = r#"[TOOL_CALL] {"tool":"memory","arguments":{"action":"list"}}然后[TOOL_CALL] {"tool":"read","arguments":{"path":"/dev/null"}}"#;
+        let calls = parse_tool_calls(text);
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].tool, "memory");
+        assert_eq!(calls[1].tool, "read");
+    }
+
+    #[test]
+    fn bracket_marker_without_json_yields_no_calls() {
+        // 标记后不是 JSON 对象：不当成调用，但也不该被当成正文发给用户
+        let text = "[TOOL_CALL] 我不是 JSON";
+        assert!(parse_tool_calls(text).is_empty());
+        assert!(contains_tool_call_markup(text));
+    }
+
+    // ── 各家原生格式回归（2026-12-19 调研接入）─────────────────────
+    //
+    // 每一条样本都来自对应模型/推理框架的公开模板，不是编的。
+    // 目的：任何一家的写法换到网关后面都能被认出来执行；
+    // 认不出时也至少会被 contains_tool_call_markup 拦住，不外泄给用户。
+
+    /// 全角竖线（U+FF5C），Step3 / DeepSeek 标记用它。
+    /// 用转义而不是字面量：字面量在本文件的历史编辑中出现过编码损坏。
+    const FW: &str = "\u{FF5C}";
+
+    #[test]
+    fn parses_qwen_style_name_arguments_payload() {
+        // Qwen2.5/Qwen3/Hermes 一系的标准载荷写 name/arguments，没有 tool 字段
+        let text = r#"<tool_call>{"name":"read","arguments":{"path":"/tmp/a"}}</tool_call>"#;
+        let calls = parse_tool_calls(text);
+        assert_eq!(calls.len(), 1, "Qwen 系 name/arguments 载荷必须被解析");
+        assert_eq!(calls[0].tool, "read");
+        assert_eq!(calls[0].arguments["path"], "/tmp/a");
+    }
+
+    #[test]
+    fn parses_openai_nested_function_shell() {
+        // Llama/部分网关会把 OpenAI 的 {"type":"function","function":{…}} 壳一起输出
+        let text = r#"<tool_call>{"type":"function","function":{"name":"bash","arguments":{"cmd":"ls"}}}</tool_call>"#;
+        let calls = parse_tool_calls(text);
+        assert_eq!(calls.len(), 1, "OpenAI function 嵌套壳必须被解包");
+        assert_eq!(calls[0].tool, "bash");
+        assert_eq!(calls[0].arguments["cmd"], "ls");
+    }
+
+    #[test]
+    fn parses_hunyuan_tool_calls_array() {
+        let text = r#"<tool_calls>[{"name":"read","arguments":{"path":"/a"}},{"name":"bash","arguments":{"cmd":"ls"}}]</tool_calls>"#;
+        let calls = parse_tool_calls(text);
+        assert_eq!(calls.len(), 2, "Hunyuan <tool_calls> 数组必须整体解析");
+        assert_eq!(calls[0].tool, "read");
+        assert_eq!(calls[1].tool, "bash");
+    }
+
+    #[test]
+    fn parses_mistral_json_array() {
+        let text = r#"[TOOL_CALLS] [{"name":"get_weather","arguments":{"city":"Paris"}}]"#;
+        let calls = parse_tool_calls(text);
+        assert_eq!(calls.len(), 1, "Mistral [TOOL_CALLS] JSON 数组必须被解析");
+        assert_eq!(calls[0].tool, "get_weather");
+        assert_eq!(calls[0].arguments["city"], "Paris");
+    }
+
+    #[test]
+    fn parses_mistral_compact_form() {
+        let text = r#"[TOOL_CALLS]get_weather[ARGS]{"city":"Paris"}"#;
+        let calls = parse_tool_calls(text);
+        assert_eq!(calls.len(), 1, "Mistral v11+ 紧凑写法必须被解析");
+        assert_eq!(calls[0].tool, "get_weather");
+        assert_eq!(calls[0].arguments["city"], "Paris");
+    }
+
+    #[test]
+    fn parses_mistral_compact_form_with_call_id() {
+        let text = r#"[TOOL_CALLS]write_file[CALL_ID]call_abc[ARGS]{"path":"/x","content":"hi"}"#;
+        let calls = parse_tool_calls(text);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].tool, "write_file");
+        assert_eq!(calls[0].arguments["path"], "/x");
+        assert_eq!(calls[0].arguments["content"], "hi");
+    }
+
+    #[test]
+    fn parses_llama_python_tag() {
+        // Llama 3.1+：注意参数键是 parameters 而非 arguments
+        let text = r#"<|python_tag|>{"type":"function","name":"get_weather","parameters":{"location":"Beijing"}}<|eom_id|>"#;
+        let calls = parse_tool_calls(text);
+        assert_eq!(calls.len(), 1, "Llama <|python_tag|> 必须被解析");
+        assert_eq!(calls[0].tool, "get_weather");
+        assert_eq!(calls[0].arguments["location"], "Beijing");
+    }
+
+    #[test]
+    fn parses_llama_function_eq_form() {
+        let text = r#"<function=get_weather>{"location":"Shanghai"}</function>"#;
+        let calls = parse_tool_calls(text);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].tool, "get_weather");
+        assert_eq!(calls[0].arguments["location"], "Shanghai");
+    }
+
+    #[test]
+    fn parses_claude_modern_xml() {
+        let text = r#"<function_calls><invoke name="get_weather"><parameter name="location">Beijing</parameter></invoke></function_calls>"#;
+        let calls = parse_tool_calls(text);
+        assert_eq!(calls.len(), 1, "Claude <function_calls> XML 必须被解析");
+        assert_eq!(calls[0].tool, "get_weather");
+        assert_eq!(calls[0].arguments["location"], "Beijing");
+    }
+
+    #[test]
+    fn parses_claude_antml_namespaced_xml() {
+        let text = r#"<antml:function_calls><antml:invoke name="read"><antml:parameter name="path">/a</antml:parameter></antml:invoke></antml:function_calls>"#;
+        let calls = parse_tool_calls(text);
+        assert_eq!(calls.len(), 1, "antml: 命名空间前缀必须被抹掉后解析");
+        assert_eq!(calls[0].tool, "read");
+        assert_eq!(calls[0].arguments["path"], "/a");
+    }
+
+    #[test]
+    fn parses_claude_legacy_tool_name_xml() {
+        let text = r#"<function_calls><invoke><tool_name>read</tool_name><parameters><path>/b</path></parameters></invoke></function_calls>"#;
+        let calls = parse_tool_calls(text);
+        assert_eq!(
+            calls.len(),
+            1,
+            "Claude 旧式 tool_name/parameters 必须被解析"
+        );
+        assert_eq!(calls[0].tool, "read");
+        assert_eq!(calls[0].arguments["path"], "/b");
+    }
+
+    #[test]
+    fn parses_minimax_m2_xml() {
+        let text = r#"<minimax:tool_call><invoke name="search_web"><parameter name="query_list">["openai"]</parameter></invoke></minimax:tool_call>"#;
+        let calls = parse_tool_calls(text);
+        assert_eq!(calls.len(), 1, "MiniMax M2 XML 必须被解析");
+        assert_eq!(calls[0].tool, "search_web");
+        assert_eq!(calls[0].arguments["query_list"][0], "openai");
+    }
+
+    #[test]
+    fn parses_minimax_m3_namespaced_bare_tags() {
+        // M3 官方模板在每个标签前插命名空间前缀，参数用裸标签
+        let ns = "]<]minimax[>[";
+        let text = format!(
+            "{ns}<tool_call>\n{ns}<invoke name=\"get_weather\">{ns}<city>Paris{ns}</city>{ns}<days>3{ns}</days>{ns}</invoke>\n{ns}</tool_call>"
+        );
+        let calls = parse_tool_calls(&text);
+        assert_eq!(calls.len(), 1, "MiniMax M3 命名空间 + 裸标签参数必须被解析");
+        assert_eq!(calls[0].tool, "get_weather");
+        assert_eq!(calls[0].arguments["city"], "Paris");
+        assert_eq!(calls[0].arguments["days"], 3, "数字应还原成数值类型");
+    }
+
+    #[test]
+    fn parses_glm_arg_key_value() {
+        let text = "<tool_call>get_weather\n<arg_key>location</arg_key>\n<arg_value>Beijing</arg_value>\n</tool_call>";
+        let calls = parse_tool_calls(text);
+        assert_eq!(calls.len(), 1, "GLM <arg_key>/<arg_value> 载荷必须被解析");
+        assert_eq!(calls[0].tool, "get_weather");
+        assert_eq!(calls[0].arguments["location"], "Beijing");
+    }
+
+    #[test]
+    fn parses_internlm_plugin_and_interpreter() {
+        let plugin =
+            r#"<|action_start|><|plugin|>{"name":"read","parameters":{"path":"/a"}}<|action_end|>"#;
+        let calls = parse_tool_calls(plugin);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].tool, "read");
+        assert_eq!(calls[0].arguments["path"], "/a");
+
+        let interp = r#"<|action_start|><|interpreter|>{"name":"bash","parameters":{"cmd":"ls"}}<|action_end|>"#;
+        let calls = parse_tool_calls(interp);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].tool, "bash");
+        assert_eq!(calls[0].arguments["cmd"], "ls");
+    }
+
+    #[test]
+    fn parses_kimi_tool_call_section() {
+        let text = r#"<|tool_calls_section_begin|><|tool_call_begin|>functions.get_weather:0<|tool_call_argument_begin|>{"location":"Hangzhou"}<|tool_call_end|><|tool_calls_section_end|>"#;
+        let calls = parse_tool_calls(text);
+        assert_eq!(calls.len(), 1, "Kimi K2/K3 段落格式必须被解析");
+        assert_eq!(calls[0].tool, "get_weather");
+        assert_eq!(calls[0].arguments["location"], "Hangzhou");
+    }
+
+    #[test]
+    fn parses_step3_steptml_format() {
+        let text = format!(
+            "<{FW}tool_calls_begin{FW}><{FW}tool_call_begin{FW}>function<{FW}tool_sep{FW}><steptml:invoke name=\"get_weather\"><steptml:parameter name=\"location\">Suzhou</steptml:parameter></steptml:invoke><{FW}tool_call_end{FW}><{FW}tool_calls_end{FW}>"
+        );
+        let calls = parse_tool_calls(&text);
+        assert_eq!(calls.len(), 1, "Step-3 steptml 格式必须被解析");
+        assert_eq!(calls[0].tool, "get_weather");
+        assert_eq!(calls[0].arguments["location"], "Suzhou");
+    }
+
+    #[test]
+    fn parses_qwen2_flower_symbols() {
+        let f = '\u{273f}';
+        let text = format!("{f}FUNCTION{f}: get_weather\n{f}ARGS{f}: {{\"location\":\"Xian\"}}");
+        let calls = parse_tool_calls(&text);
+        assert_eq!(calls.len(), 1, "Qwen2 花形符号格式必须被解析");
+        assert_eq!(calls[0].tool, "get_weather");
+        assert_eq!(calls[0].arguments["location"], "Xian");
+    }
+
+    #[test]
+    fn parses_cohere_action_array() {
+        let text = r#"<|START_ACTION|>[{"tool_call_id":"0","tool_name":"search_web","parameters":{"query_list":["openai"]}}]<|END_ACTION|>"#;
+        let calls = parse_tool_calls(text);
+        assert_eq!(calls.len(), 1, "Cohere <|START_ACTION|> 数组必须被解析");
+        assert_eq!(calls[0].tool, "search_web");
+        assert_eq!(calls[0].arguments["query_list"][0], "openai");
+    }
+
+    #[test]
+    fn parses_phi4_mini_array() {
+        let text = r#"<|tool_call|>[{"name":"add","arguments":{"x":123345432,"y":4563464236}},{"name":"mul","arguments":{"x":874284,"y":912429}}]<|/tool_call|>"#;
+        let calls = parse_tool_calls(text);
+        assert_eq!(calls.len(), 2, "Phi-4-mini 数组必须整体解析");
+        assert_eq!(calls[0].tool, "add");
+        assert_eq!(calls[1].tool, "mul");
+    }
+
+    #[test]
+    fn parses_gemma4_call_syntax() {
+        // 官方样本：键不加引号、字符串用 `<|"|>` 定界
+        let text =
+            r#"<|tool_call>call:get_current_temperature{location:<|"|>London<|"|>}<tool_call|>"#;
+        let calls = parse_tool_calls(text);
+        assert_eq!(calls.len(), 1, "Gemma 4 call: 语法必须被解析");
+        assert_eq!(calls[0].tool, "get_current_temperature");
+        assert_eq!(calls[0].arguments["location"], "London");
+
+        // 字符串里可以出现 `{ } ,`，不能破坏括号配平
+        let tricky = r#"<|tool_call>call:foo{note:<|"|>a {b,c}<|"|>,n:1,ok:true}<tool_call|>"#;
+        let calls = parse_tool_calls(tricky);
+        assert_eq!(calls.len(), 1, "字符串内的括号不该破坏结构解析");
+        assert_eq!(calls[0].arguments["note"], "a {b,c}");
+        assert_eq!(calls[0].arguments["n"], 1);
+        assert_eq!(calls[0].arguments["ok"], true);
+    }
+
+    #[test]
+    fn parses_ernie_tool_call_block() {
+        // ERNIE 4.5 Thinking 用的是项目同款的 <tool_call>{json}</tool_call>
+        let text = "<tool_call>\n{\"name\": \"get_current_temperature\", \"arguments\": {\"location\": \"Paris\"}}\n</tool_call>";
+        let calls = parse_tool_calls(text);
+        assert_eq!(calls.len(), 1, "ERNIE 与项目协议同壳，必须被解析");
+        assert_eq!(calls[0].tool, "get_current_temperature");
+        assert_eq!(calls[0].arguments["location"], "Paris");
+    }
+
+    #[test]
+    fn every_vendor_sample_is_caught_by_the_leak_guard() {
+        // 只要出现标记，即便某次解析失败也绝不允许当正文发出去
+        let samples = [
+            "<tool_calls>[{\"name\":\"x\"}]</tool_calls>",
+            "[TOOL_CALLS]x[ARGS]{}",
+            "<|python_tag|>{\"name\":\"x\"}",
+            "<function=x>{}</function>",
+            "<function_calls><invoke name=\"x\"></invoke></function_calls>",
+            "<minimax:tool_call><invoke name=\"x\"></invoke></minimax:tool_call>",
+            "]<]minimax[>[<tool_call></tool_call>",
+            "<|action_start|><|plugin|>{\"name\":\"x\"}",
+            "<|tool_calls_section_begin|><|tool_call_begin|>functions.x:0",
+            "<arg_key>k</arg_key>",
+            "\u{273f}FUNCTION\u{273f}: x",
+            "<|START_ACTION|>[]<|END_ACTION|>",
+            "<|tool_call|>[]<|/tool_call|>",
+            "<|tool_call>call:x{}<tool_call|>",
+        ];
+        for s in samples {
+            assert!(contains_tool_call_markup(s), "漏网标记: {s}");
+        }
+    }
+
+    #[test]
+    fn ordinary_chinese_text_is_not_mistaken_for_a_tool_call() {
+        // 误判代价很高：会让正常答复被吞掉并触发重试，所以必须保守
+        let samples = [
+            "今天天气不错，我们去｜公园吧。",
+            "这个方案 | 那个方案，你选哪个？",
+            "函数(function)的用法请参考文档。",
+            "Array 的下标从 0 开始。",
+        ];
+        for s in samples {
+            assert!(
+                !contains_tool_call_markup(s),
+                "正常中文被误判成工具调用: {s}"
+            );
+            assert!(parse_tool_calls(s).is_empty());
+        }
     }
 
     #[test]
@@ -5831,14 +7222,16 @@ mod tests {
     }
 
     #[test]
-    fn round_progress_default_mode_emits_only_failures_without_header() {
+    fn round_progress_default_mode_silences_tool_failures_but_keeps_framework_warnings() {
+        // 工具执行失败：默认模式不播报（用户照抄命令重跑即可复现，播报只是噪音）
         let single_fail = RoundProgress {
             reasoning: Some("尝试执行命令".into()),
             tool_notes: vec![ToolNote::from_tool("bash", "cargo test", false)],
         };
         assert_eq!(
-            single_fail.render(false).as_deref(),
-            Some("⚠️ bash（cargo test）")
+            single_fail.render(false),
+            None,
+            "工具执行失败在默认模式下必须静默"
         );
 
         let mixed = RoundProgress {
@@ -5850,16 +7243,18 @@ mod tests {
                 ToolNote::from_tool("write", "/root/denied", false),
             ],
         };
-        let rendered = mixed
-            .render(false)
-            .expect("存在失败项时默认模式必须产出 ⚠️ 提示");
-        assert_eq!(rendered, "⚠️ bash（false）\n⚠️ write（/root/denied）");
-        assert!(!rendered.contains("🔧"), "默认模式禁止出现成功工具通知");
-        assert!(
-            !rendered.contains("本轮"),
-            "默认模式禁止出现「本轮 N 个工具：」汇总行"
+        assert_eq!(
+            mixed.render(false),
+            None,
+            "默认模式禁止工具执行失败通知与「本轮 N 个工具：」汇总行"
         );
-        assert!(!rendered.contains("💭"), "默认模式不输出思维链");
+        assert_eq!(
+            mixed.render(true).as_deref(),
+            Some(
+                "💭 先读后跑再写\n本轮 4 个工具：\n🔧 read（/tmp/a.txt）\n⚠️ bash（false）\n🔧 edit（/tmp/b.txt）\n⚠️ write（/root/denied）"
+            ),
+            "verbose 仍保留全量（含推理与失败项），静默只作用于默认模式"
+        );
     }
 
     #[test]
@@ -5914,18 +7309,21 @@ mod tests {
                 false,
             )],
         };
-        let rendered_default = progress.render(false).expect("failure notice");
-        assert!(
-            !rendered_default.contains("secret_tok_999999"),
-            "{rendered_default}"
+        assert_eq!(
+            progress.render(false),
+            None,
+            "工具执行失败默认不播报；脱敏在 verbose 下验证"
         );
-        assert!(
-            rendered_default.contains("[REDACTED]"),
-            "{rendered_default}"
-        );
-        assert!(rendered_default.starts_with("⚠️"), "{rendered_default}");
 
         let rendered_verbose = progress.render(true).expect("verbose failure notice");
-        assert_eq!(rendered_default, rendered_verbose);
+        assert!(
+            !rendered_verbose.contains("secret_tok_999999"),
+            "{rendered_verbose}"
+        );
+        assert!(
+            rendered_verbose.contains("[REDACTED]"),
+            "{rendered_verbose}"
+        );
+        assert!(rendered_verbose.starts_with("⚠️"), "{rendered_verbose}");
     }
 }
