@@ -166,6 +166,12 @@ pub struct AgentReply {
     pub compaction_checkpoint: Option<CompactionCheckpointPayload>,
     /// 本轮对话的请求级关联 ID（与 REPL / Gateway / QQ / LLM / Hub 委派串联）。
     pub correlation_id: String,
+    /// 本轮内被回合循环真正消费的「动态插入」用户消息（按消费顺序）。
+    ///
+    /// 这些消息已作为 user 消息进入本轮对话历史并被模型看到；调用方据此
+    /// 补写会话历史 / 归档，避免「模型这轮看到过、下一轮却查无此句」。
+    /// 未接线插入收件箱时为空，行为与从前一致。
+    pub inserted_messages: Vec<String>,
 }
 
 impl AgentReply {
@@ -567,6 +573,11 @@ pub struct Agent {
     /// 回调实现是 **fire-and-forget**：内部 `tokio::spawn` 落库后立即返回，
     /// 消息路径绝不等待它；落库失败只 warn，绝不影响用户对话。
     usage_recorder: std::sync::Mutex<Option<crate::usage_cli::UsageRecordFn>>,
+    /// 本会话的「运行中动态插入」收件箱（serve 消息路径接线）。
+    ///
+    /// `None` = 未接线（REPL / 桌面 / Gateway 等路径），回合行为完全不变。
+    /// 接线后，回合循环在每个决策点消费它，把用户插话作为 user 消息进历史。
+    insert_inbox: std::sync::Mutex<Option<Arc<crate::insert::InsertInbox>>>,
 }
 
 /// 累计 token 用量统计。
@@ -776,6 +787,7 @@ impl Agent {
             dynamic_tools: Vec::new(),
             checkpoint: Arc::new(std::sync::Mutex::new(None)),
             usage_recorder: std::sync::Mutex::new(None),
+            insert_inbox: std::sync::Mutex::new(None),
         })
     }
 
@@ -1107,6 +1119,53 @@ impl Agent {
         if let Ok(mut guard) = self.usage_recorder.lock() {
             *guard = Some(recorder);
         }
+    }
+
+    /// 为本实例接线「运行中动态插入」收件箱（serve 消息路径用）。
+    ///
+    /// 与 `set_usage_recorder` 同一章法：未接线（`None`）时回合行为完全不变；
+    /// 接线后回合循环在决策点消费它，把用户插话作为 user 消息进入本轮历史。
+    pub fn set_insert_inbox(&self, inbox: Arc<crate::insert::InsertInbox>) {
+        if let Ok(mut guard) = self.insert_inbox.lock() {
+            *guard = Some(inbox);
+        }
+    }
+
+    /// 消费插入收件箱：把队列里的用户消息按顺序追加到本轮 `working_history`。
+    ///
+    /// 在回合主循环的每个决策点调用（模型调用前 / 工具组执行后），
+    /// 保证「用户发消息 → 模型看到」的延迟不超过当前这一步。
+    /// 返回本次真正注入的消息（按投递顺序）；未接线或无待处理消息时为空。
+    fn consume_insert_inbox(
+        &self,
+        working_history: &mut Vec<Message>,
+        task_anchor: &mut usize,
+    ) -> Vec<String> {
+        let inbox = {
+            let guard = self
+                .insert_inbox
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match guard.as_ref() {
+                Some(inbox) => Arc::clone(inbox),
+                None => return Vec::new(),
+            }
+        };
+        let pending = inbox.drain();
+        if pending.is_empty() {
+            return pending;
+        }
+        for msg in &pending {
+            working_history.push(Message::user(msg.clone()));
+        }
+        // 与工具结果同一套动态区封顶：插入消息过多时按既有策略裁剪，
+        // 绝不因插话让 prompt 无界膨胀（尾部新消息优先保留）。
+        cap_task_history(
+            working_history,
+            self.config.max_working_history,
+            task_anchor,
+        );
+        pending
     }
 
     /// 查询累计用量。
@@ -1464,6 +1523,8 @@ impl Agent {
         // P4 采集：本回合（一次 respond 全程）的用量累积器，
         // 循环收尾处结算进 usage_recorder（fire-and-forget）。
         let mut turn_usage = TurnUsageAccumulator::default();
+        // 本轮内被回合循环消费掉的插入消息（收尾时随 AgentReply 返回，供补账）。
+        let mut inserted_messages: Vec<String> = Vec::new();
 
         for iteration in 0..self.config.max_iterations {
             // ── 中断检查：用户发了 /stop 就立即收手 ──
@@ -1488,6 +1549,21 @@ impl Agent {
                     self.config.max_output_tokens_per_turn, estimate_note
                 );
                 break;
+            }
+
+            // ── 动态插入：消费本会话收件箱（不排队，立刻作为 user 消息进历史）──
+            //
+            // 位置在「模型调用前」：上一组工具执行完回到循环顶时也会先走这里，
+            // 因此用户插话最迟在一次模型调用 / 一组工具执行内被模型看到。
+            // 插入不触发任何回滚，与 /stop 互不干扰。
+            let inserted = self.consume_insert_inbox(&mut working_history, &mut task_anchor);
+            if !inserted.is_empty() {
+                tracing::info!(
+                    count = inserted.len(),
+                    "消费插入收件箱：{} 条插话进入本轮对话历史",
+                    inserted.len()
+                );
+                inserted_messages.extend(inserted);
             }
 
             // 最后一轮：明确要求收尾，避免无限工具循环
@@ -2264,6 +2340,7 @@ impl Agent {
             compaction_note,
             compaction_checkpoint,
             correlation_id: correlation_id.into_string(),
+            inserted_messages,
         })
     }
 
@@ -6646,6 +6723,7 @@ mod tests {
             compaction_note: None,
             compaction_checkpoint: None,
             correlation_id: "cid-test-1".to_string(),
+            inserted_messages: Vec::new(),
         };
         assert_eq!(
             r.history_text(),
@@ -6664,6 +6742,7 @@ mod tests {
             compaction_note: None,
             compaction_checkpoint: None,
             correlation_id: "cid-test-2".to_string(),
+            inserted_messages: Vec::new(),
         };
         assert_eq!(r2.history_text(), "你好");
     }
@@ -7100,6 +7179,113 @@ mod tests {
         // （respond 收尾分支 lock 到 None 即不动作，与未接线行为一致）。
         let acc = TurnUsageAccumulator::default();
         assert!(acc.to_companion_turn("m").is_none());
+    }
+
+    // ── 运行中动态插入 ──
+
+    /// 构造一个不接收件箱的测试 Agent（惰性池，从不做真实 I/O）。
+    fn insert_test_agent() -> Agent {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(50))
+            .connect_lazy("postgres://u:p@127.0.0.1:1/yq_test")
+            .expect("惰性池构造不应失败");
+        Agent::new(
+            LlmConfig {
+                api_key: "test-only".into(),
+                ..LlmConfig::default()
+            },
+            crate::build_static_prefix_for(true),
+            yq_memory::Memories::new(pool.clone()),
+            AgentConfig::default(),
+            Some(pool),
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("agent construction")
+    }
+
+    #[tokio::test]
+    async fn consume_insert_inbox_appends_user_messages_in_order() {
+        // 回合循环在决策点调用的就是这个方法：消息必须作为 user 消息
+        // 按投递顺序进入本轮 working_history，且消费后不重复注入。
+        let agent = insert_test_agent();
+        let inbox = Arc::new(crate::insert::InsertInbox::new());
+        agent.set_insert_inbox(Arc::clone(&inbox));
+        inbox.push("第一句插话");
+        inbox.push("第二句插话");
+
+        let mut history: Vec<Message> = Vec::new();
+        let mut anchor = 0usize;
+        let consumed = agent.consume_insert_inbox(&mut history, &mut anchor);
+        assert_eq!(consumed, vec!["第一句插话", "第二句插话"]);
+        assert_eq!(history.len(), 2, "两条插话都应进入本轮历史");
+        assert_eq!(history[0].role, yq_core::message::Role::User);
+        assert_eq!(history[0].content, "第一句插话");
+        assert_eq!(history[1].content, "第二句插话");
+
+        assert!(inbox.is_empty());
+        let second = agent.consume_insert_inbox(&mut history, &mut anchor);
+        assert!(second.is_empty(), "已消费的消息不得重复注入");
+        assert_eq!(history.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn consume_insert_inbox_does_not_reset_stop_signal() {
+        // 插入不是 stop：消费收件箱不得复位中断信号，stop 仍立即生效。
+        let agent = insert_test_agent();
+        let inbox = Arc::new(crate::insert::InsertInbox::new());
+        agent.set_insert_inbox(Arc::clone(&inbox));
+        let stop = crate::stop::StopSignal::new();
+        inbox.push("插话");
+        stop.trigger();
+        assert!(stop.is_stopped());
+
+        let mut history = Vec::new();
+        let mut anchor = 0usize;
+        let consumed = agent.consume_insert_inbox(&mut history, &mut anchor);
+        assert_eq!(consumed.len(), 1);
+        assert!(!history.is_empty());
+        assert!(stop.is_stopped(), "消费插入消息绝不能复位 /stop");
+    }
+
+    #[tokio::test]
+    async fn consume_insert_inbox_without_wiring_is_noop() {
+        // 未接线（REPL / 桌面 / Gateway 路径）时行为完全不变。
+        let agent = insert_test_agent();
+        let mut history = vec![Message::user("原始任务".to_string())];
+        let mut anchor = 0usize;
+        let consumed = agent.consume_insert_inbox(&mut history, &mut anchor);
+        assert!(consumed.is_empty());
+        assert_eq!(history.len(), 1, "未接线时历史不受影响");
+    }
+
+    #[tokio::test]
+    async fn consume_insert_inbox_keeps_existing_tool_results() {
+        // 已完成工具调用的结果必须保留：插入只追加，不重跑、不丢历史。
+        let agent = insert_test_agent();
+        let inbox = Arc::new(crate::insert::InsertInbox::new());
+        agent.set_insert_inbox(Arc::clone(&inbox));
+        let mut history = vec![
+            Message::user("原始任务".to_string()),
+            Message::assistant("我先看下文件".to_string()),
+            Message::tool(yq_core::message::ToolResult {
+                tool_call_id: "call_1".to_string(),
+                tool_name: "read".to_string(),
+                content: "文件内容".to_string(),
+                is_error: false,
+            }),
+        ];
+        let mut anchor = 1usize;
+        inbox.push("补充一句");
+        let consumed = agent.consume_insert_inbox(&mut history, &mut anchor);
+        assert_eq!(consumed, vec!["补充一句"]);
+        assert!(
+            history.iter().any(|m| m.content == "文件内容"),
+            "工具结果不得丢"
+        );
+        assert_eq!(history.last().map(|m| m.content.as_str()), Some("补充一句"));
     }
 
     // ── 无进展检测 ──

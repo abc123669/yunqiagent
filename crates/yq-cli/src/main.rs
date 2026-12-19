@@ -33,6 +33,7 @@ mod desktop;
 mod diagnostics;
 mod gate;
 mod gateway;
+mod insert;
 mod life_cli;
 mod notify;
 mod onboarding;
@@ -2307,7 +2308,22 @@ const MAX_TRACKED_SESSIONS: usize = 200;
 /// 走**现有回复通道**（官方路径的被动回复 / OneBot 路径的 send_msg），
 /// 遵循全仓统一的系统消息结构化风格（`✦ ◆ ◇ · ─`）。
 const OVERLOAD_TEXT: &str = "✦ 服务繁忙\n◇ 当前任务过多，请稍后再试";
-const SESSION_BUSY_TEXT: &str = "✦ 会话正忙\n◇ 上一条消息仍在处理中，请稍后再试";
+/// 会话忙时收到新消息的回执：不再拒绝，而是投递进插入收件箱。
+///
+/// 文案遵循全仓统一风格（`✦ 标题\n◇ 说明`），明确告知「已收到，正在插入」。
+const INSERT_RECEIPT_TEXT: &str = "✦ 已收到\n◇ 消息已插入当前任务，正在处理中";
+
+/// 会话忙时的回执文案：本次投递发生丢弃时额外说明，避免用户误以为消息必达。
+fn insert_receipt_text(push: crate::insert::InsertPush) -> String {
+    if push.dropped_now {
+        format!(
+            "✦ 已收到\n◇ 消息已插入当前任务；收件箱已满，已有 {} 条更早消息被丢弃",
+            push.dropped_total
+        )
+    } else {
+        INSERT_RECEIPT_TEXT.to_string()
+    }
+}
 
 /// 每会话「运行中任务」计数（逐出保护，R20）。
 #[derive(Default)]
@@ -2455,6 +2471,11 @@ struct SessionStore {
     agents: SessionTable<Arc<Agent>>,
     histories: SessionTable<Vec<Message>>,
     stop_flags: SessionTable<crate::stop::StopSignal>,
+    /// 每会话一份的「运行中动态插入」收件箱。
+    ///
+    /// 会话忙时消息路径投递到此，运行中的回合在决策点消费。
+    /// 与 `agents` / `histories` 同表同上限，随会话一起逐出，不会残留。
+    insert_inboxes: SessionTable<Arc<crate::insert::InsertInbox>>,
     active: Arc<std::sync::Mutex<ActiveCounts>>,
     llm_config: yq_llm::LlmConfig,
     prefix: Arc<StaticPrefix>,
@@ -2515,6 +2536,7 @@ impl SessionStore {
             agents: SessionTable::new(max, active.clone()),
             histories: SessionTable::new(max, active.clone()),
             stop_flags: SessionTable::new(max, active.clone()),
+            insert_inboxes: SessionTable::new(max, active.clone()),
             active,
             llm_config,
             prefix,
@@ -2619,6 +2641,8 @@ impl SessionStore {
             self.agents.touch(key);
             self.histories.touch(key);
             self.stop_flags.touch(key);
+            // 幂等接线：既有实例也要持有本会话的插入收件箱。
+            a.set_insert_inbox(self.insert_inbox_for(key));
             return Ok(a);
         }
         let tier = crate::remote_auth::resolve_remote_tier(
@@ -2714,6 +2738,8 @@ impl SessionStore {
                 }
             }
         }
+        // 插入收件箱：本会话的消息路径与运行中的回合共享同一个 Arc。
+        agent.set_insert_inbox(self.insert_inbox_for(key));
         self.agents.insert(key, agent.clone());
         self.histories.touch(key);
         self.stop_flags.touch(key);
@@ -2742,6 +2768,33 @@ impl SessionStore {
     /// 存在期间三张表都不会逐出该会话（R20 的「活跃会话不被逐出」）。
     fn begin_active(&self, key: &str) -> Option<ActiveGuard> {
         ActiveGuard::try_acquire(self.active.clone(), key)
+    }
+
+    /// 取（或懒创建）该会话的插入收件箱。
+    ///
+    /// 消息路径与运行中的回合共享同一个 `Arc`：消息路径 `push`，
+    /// 回合循环 `drain`，因此新消息不需要等下一轮才进对话。
+    fn insert_inbox_for(&mut self, key: &str) -> Arc<crate::insert::InsertInbox> {
+        if let Some(inbox) = self.insert_inboxes.get(key).cloned() {
+            self.insert_inboxes.touch(key);
+            return inbox;
+        }
+        let inbox = Arc::new(crate::insert::InsertInbox::new());
+        self.insert_inboxes.insert(key, Arc::clone(&inbox));
+        inbox
+    }
+
+    /// 会话忙时投递一条用户消息进插入收件箱（不拒绝、不排队）。
+    fn enqueue_insert(&mut self, key: &str, text: &str) -> crate::insert::InsertPush {
+        let inbox = self.insert_inbox_for(key);
+        inbox.push(text)
+    }
+
+    /// 往会话历史追加一条 user 消息（动态插入的消息补账用，不裁剪）。
+    fn push_user_history(&mut self, key: &str, user: &str) {
+        let mut entry = self.histories.remove(key).unwrap_or_default();
+        entry.push(Message::user(user));
+        self.histories.insert(key, entry);
     }
 
     /// 用本回合自动压缩产生的基准历史替换旧历史（保留 Epoch 摘要前缀）。
@@ -4485,15 +4538,24 @@ async fn cmd_serve(
 
                 let active_guard = store.lock().await.begin_active(&key_owned);
                 let Some(active_guard) = active_guard else {
+                    // 会话忙：不再拒绝，投递进插入收件箱并立刻回执
+                    let push = store.lock().await.enqueue_insert(&key_owned, &merged_text);
+                    if push.dropped_now {
+                        tracing::warn!(
+                            session = %key_owned,
+                            dropped_total = push.dropped_total,
+                            "插入收件箱已满，丢弃一条较早的用户消息"
+                        );
+                    }
+                    let receipt = insert_receipt_text(push);
                     let action = match msg_owned.kind {
                         yq_qq::MessageKind::Group => yq_onebot::Action::send_group_msg(
                             msg_owned.group_id.unwrap_or(0),
-                            SESSION_BUSY_TEXT,
+                            receipt,
                         ),
-                        yq_qq::MessageKind::Private => yq_onebot::Action::send_private_msg(
-                            msg_owned.user_id,
-                            SESSION_BUSY_TEXT,
-                        ),
+                        yq_qq::MessageKind::Private => {
+                            yq_onebot::Action::send_private_msg(msg_owned.user_id, receipt)
+                        }
                     };
                     let _ = actions.send(action).await;
                     return;
@@ -4675,6 +4737,16 @@ async fn cmd_serve(
                     )
                     .await;
                 }
+                // 动态插入的消息：本轮内已被模型消费，作为 user 归档，避免历史缺账
+                for inserted in &reply.inserted_messages {
+                    let _ = sqlx::query(
+                        "INSERT INTO sessions (session_id, role, content) VALUES ($1, 'user', $2)",
+                    )
+                    .bind(session_id)
+                    .bind(inserted)
+                    .execute(&pool)
+                    .await;
+                }
                 let _ = sqlx::query(
                     "INSERT INTO sessions (session_id, role, content) VALUES ($1, 'user', $2)",
                 )
@@ -4698,6 +4770,10 @@ async fn cmd_serve(
                     let assistant_msg = Message::assistant(reply.history_text());
                     if let Some(compacted) = reply.compacted_history {
                         s.apply_compacted_history(&key_owned, compacted);
+                    }
+                    // 插入消息先补账，再压入本轮 user + assistant，保证顺序
+                    for inserted in &reply.inserted_messages {
+                        s.push_user_history(&key_owned, inserted);
                     }
                     s.push_history(&key_owned, &merged_text, assistant_msg);
                 }
@@ -5168,8 +5244,18 @@ async fn cmd_serve_official(probe: bool) -> Result<()> {
 
                 let active_guard = store.lock().await.begin_active(&key_owned);
                 let Some(active_guard) = active_guard else {
+                    // 会话忙：不再拒绝，投递进插入收件箱并立刻回执
+                    let push = store.lock().await.enqueue_insert(&key_owned, &merged_text);
+                    if push.dropped_now {
+                        tracing::warn!(
+                            session = %key_owned,
+                            dropped_total = push.dropped_total,
+                            "插入收件箱已满，丢弃一条较早的用户消息"
+                        );
+                    }
+                    let receipt = insert_receipt_text(push);
                     for (_part, body) in crate::notify::build_official_bodies(
-                        SESSION_BUSY_TEXT,
+                        &receipt,
                         &msg.message_id,
                         || next_seq(&seq_counter),
                         markdown_enabled,
@@ -5515,6 +5601,19 @@ async fn handle_official_message(
         .await;
     }
 
+    // 动态插入的消息：本轮内已被模型消费，作为 user 归档，避免历史缺账
+    for inserted in &reply.inserted_messages {
+        if let Err(e) =
+            sqlx::query("INSERT INTO sessions (session_id, role, content) VALUES ($1, 'user', $2)")
+                .bind(session_id)
+                .bind(inserted)
+                .execute(&pool)
+                .await
+        {
+            tracing::warn!("插入消息归档失败: {}", e);
+        }
+    }
+
     // 归档（失败时告知——否则用户以为对话被记录了，实际没有）
     if let Err(e) =
         sqlx::query("INSERT INTO sessions (session_id, role, content) VALUES ($1, 'user', $2)")
@@ -5554,6 +5653,10 @@ async fn handle_official_message(
         let assistant_msg = Message::assistant(reply.history_text());
         if let Some(compacted) = reply.compacted_history {
             s.apply_compacted_history(&key, compacted);
+        }
+        // 插入消息先补账，再压入本轮 user + assistant，保证顺序
+        for inserted in &reply.inserted_messages {
+            s.push_user_history(&key, inserted);
         }
         s.push_history(&key, &text, assistant_msg);
     }
@@ -6714,6 +6817,86 @@ mod tests {
         assert!(
             MAX_TRACKED_SESSIONS <= 10_000,
             "上限过大：{MAX_TRACKED_SESSIONS}"
+        );
+    }
+
+    // ---------- 运行中动态插入 ----------
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn busy_session_message_goes_to_inbox_instead_of_rejected() {
+        // 会话忙时不再回「会话正忙」，而是投递进插入收件箱。
+        let mut s = test_store(8);
+        let _agent = s.agent_for("s0").unwrap();
+        let _guard = s.begin_active("s0").unwrap();
+        assert!(
+            s.begin_active("s0").is_none(),
+            "同一会话第二个任务必须拿不到守卫"
+        );
+
+        let push = s.enqueue_insert("s0", "插一句");
+        assert!(!push.dropped_now);
+        let inbox = s.insert_inbox_for("s0");
+        assert_eq!(inbox.drain(), vec!["插一句"], "消息应进入收件箱而非被拒绝");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn multiple_inserts_are_consumed_in_order() {
+        let mut s = test_store(8);
+        let _agent = s.agent_for("s0").unwrap();
+        let _guard = s.begin_active("s0").unwrap();
+        for m in ["甲", "乙", "丙"] {
+            s.enqueue_insert("s0", m);
+        }
+        let inbox = s.insert_inbox_for("s0");
+        assert_eq!(
+            inbox.drain(),
+            vec!["甲", "乙", "丙"],
+            "多条插话按投递顺序合并"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn inbox_overflow_is_bounded_and_counted() {
+        let mut s = test_store(8);
+        let _agent = s.agent_for("s0").unwrap();
+        let _guard = s.begin_active("s0").unwrap();
+        let capacity = crate::insert::DEFAULT_INSERT_INBOX_CAPACITY;
+        for i in 0..(capacity + 4) {
+            let push = s.enqueue_insert("s0", &format!("m{i}"));
+            if i >= capacity {
+                assert!(push.dropped_now, "第 {i} 条必须报告丢弃");
+            }
+        }
+        let inbox = s.insert_inbox_for("s0");
+        assert_eq!(inbox.len(), capacity, "收件箱必须有界，不能无界增长");
+        assert_eq!(inbox.dropped_total(), 4, "溢出必须计数告警");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn insert_does_not_interfere_with_stop() {
+        // 插入不是 stop：投递不回滚任何东西，/stop 仍然立即生效。
+        let mut s = test_store(8);
+        let _agent = s.agent_for("s0").unwrap();
+        let signal = s.signal_for("s0");
+        s.enqueue_insert("s0", "插话");
+        signal.trigger();
+        assert!(signal.is_stopped());
+        let inbox = s.insert_inbox_for("s0");
+        assert_eq!(inbox.drain(), vec!["插话"], "插入消息不受 stop 回滚影响");
+        assert!(signal.is_stopped(), "stop 信号不得被插入路径复位");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn push_user_history_appends_without_losing_existing_turn() {
+        let mut s = test_store(8);
+        s.push_history("s0", "本轮问题", Message::assistant("本轮回答"));
+        s.push_user_history("s0", "插入的一句");
+        s.push_history("s0", "新问题", Message::assistant("新回答"));
+        let history = s.history_of("s0");
+        let contents: Vec<&str> = history.iter().map(|m| m.content.as_str()).collect();
+        assert_eq!(
+            contents,
+            vec!["本轮问题", "本轮回答", "插入的一句", "新问题", "新回答"]
         );
     }
 
