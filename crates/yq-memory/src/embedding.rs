@@ -87,12 +87,13 @@ impl EmbeddingClient {
         token: Option<String>,
     ) -> Result<Self, EmbeddingError> {
         let endpoint = url::Url::parse(endpoint).map_err(|_| EmbeddingError::Config)?;
-        let loopback = match endpoint.host() {
-            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        // http 明文仅允许回环与 RFC1918 私网（内网自建服务），其余必须 https。
+        let allowed_host = match endpoint.host() {
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback() || ip.is_private(),
             Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
             _ => false,
         };
-        if !(endpoint.scheme() == "https" || (endpoint.scheme() == "http" && loopback))
+        if !(endpoint.scheme() == "https" || (endpoint.scheme() == "http" && allowed_host))
             || !endpoint.username().is_empty()
             || endpoint.password().is_some()
             || endpoint.query().is_some()

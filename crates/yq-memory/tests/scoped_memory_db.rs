@@ -171,3 +171,41 @@ async fn proposal_resolution_is_scoped_version_checked_and_idempotent() {
         "I bike on Thursdays"
     );
 }
+
+/// 回归：全局记忆（scope IS NULL，操作员入口写入）必须对每个会话可见，
+/// 否则助手永远读不到移交的全局资料。会话私有记忆仍不得跨会话泄漏。
+#[tokio::test]
+#[ignore = "requires YQ_TEST_DATABASE_URL pointing at a disposable PostgreSQL database"]
+async fn global_memory_is_visible_to_every_conversation_scope() {
+    let url = std::env::var("YQ_TEST_DATABASE_URL").unwrap();
+    let pool = yq_db::connect(&url).await.unwrap();
+    yq_db::run_migrations(&pool).await.unwrap();
+    let token = chrono::Utc::now().timestamp_nanos_opt().unwrap();
+    let global = format!("global_fact_{token}");
+    Memories::new(pool.clone())
+        .insert(MemoryKind::Env, None, &global, 0.9)
+        .await
+        .unwrap();
+    let a = Memories::new(pool.clone()).for_conversation(&format!("test:{token}:a"));
+    let b = Memories::new(pool.clone()).for_conversation(&format!("test:{token}:b"));
+    assert_eq!(
+        a.retrieve(&global, 10).await.unwrap().len(),
+        1,
+        "全局记忆应对会话可见"
+    );
+    assert_eq!(
+        b.retrieve(&global, 10).await.unwrap().len(),
+        1,
+        "全局记忆应对所有会话可见"
+    );
+    let private = format!("private_fact_{token}");
+    a.remember(MemoryKind::User, &private, 0.9).await.unwrap();
+    assert!(
+        !b.retrieve(&private, 10)
+            .await
+            .unwrap()
+            .iter()
+            .any(|h| h.content == private)
+    );
+    assert_eq!(a.retrieve(&private, 10).await.unwrap().len(), 1);
+}

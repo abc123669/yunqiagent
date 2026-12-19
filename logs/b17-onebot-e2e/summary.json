@@ -1,0 +1,153 @@
+{
+  "generated_at": "2026-12-15T08:45:01.691121+00:00",
+  "llm_mode": "real",
+  "llm_model": "LongCat-2.5",
+  "total": 10,
+  "passed": 10,
+  "failed": 0,
+  "artifacts": {
+    "summary_json": "/home/yunqi/yunqiagent-main/logs/b17-onebot-e2e/summary.json",
+    "ws_trace_jsonl": "/home/yunqi/yunqiagent-main/logs/b17-onebot-e2e/ws_trace.jsonl",
+    "serve_log": "/home/yunqi/yunqiagent-main/logs/b17-onebot-e2e/serve.log",
+    "serve_degrade_log": "/home/yunqi/yunqiagent-main/logs/b17-onebot-e2e/serve-degrade.log"
+  },
+  "scenarios": [
+    {
+      "id": "S0",
+      "name": "反向 WS 鉴权拦截(401)与断线重连",
+      "passed": true,
+      "duration_ms": 409.8,
+      "details": {
+        "rejected_no_token_401": true,
+        "rejected_bad_token_401": true,
+        "reconnected": true
+      },
+      "error": null
+    },
+    {
+      "id": "S1",
+      "name": "OneBot 心跳元事件回执(get_status)与定时心跳推送",
+      "passed": true,
+      "duration_ms": 1506.8,
+      "details": {
+        "meta_heartbeat_ack_action": "get_status",
+        "meta_heartbeat_ack_echo": "hb-ack-1",
+        "yq_heartbeat_group_msg": "[心跳] - B17 心跳验收：检查 OneBot 反向 WS 通路正常",
+        "yq_heartbeat_archive_files": [
+          "2026-12-15.md"
+        ]
+      },
+      "error": null
+    },
+    {
+      "id": "S2",
+      "name": "私聊消息 → LLM 真实应答 → 回复送达与入库",
+      "passed": true,
+      "duration_ms": 3722.8,
+      "details": {
+        "llm_mode": "real",
+        "llm_model": "LongCat-2.5",
+        "assigned_message_id": 5003,
+        "reply_preview": "收到测试消息，暗号 B17OK。",
+        "db_sessions_rows": 2,
+        "db_partner_presence": "onebot|user:10001|1"
+      },
+      "error": null
+    },
+    {
+      "id": "S3",
+      "name": "群聊过滤（未@忽略）与 @ 触发真实应答",
+      "passed": true,
+      "duration_ms": 9290.7,
+      "details": {
+        "unmentioned_ignored": true,
+        "group_reply_preview": "收到。",
+        "assigned_message_id": 5009
+      },
+      "error": null
+    },
+    {
+      "id": "S4",
+      "name": "图片段消息注入与敏感查询参数脱敏",
+      "passed": true,
+      "duration_ms": 8957.2,
+      "details": {
+        "reply_preview": "收到图片了，一张架构图（b17_arch.png）。需要我帮你看什么内容吗？",
+        "image_secret_redacted": true
+      },
+      "error": null
+    },
+    {
+      "id": "S5",
+      "name": "撤回通知处理与管理员 /recall → delete_msg 闭环",
+      "passed": true,
+      "duration_ms": 2124.1,
+      "details": {
+        "inbound_recall_notice_ignored": true,
+        "group_recall_denied": "⚠️ 当前会话无权执行消息撤回（仅限管理员私聊）。",
+        "delete_msg_action": "delete_msg",
+        "delete_msg_params": {
+          "message_id": 5003
+        },
+        "delete_msg_echo": "recall-5003",
+        "confirm_reply": "🗑️ 已提交撤回请求（message_id=5003）。",
+        "partner_audit_log_remote_recall_rows": 1
+      },
+      "error": null
+    },
+    {
+      "id": "S6",
+      "name": "主动分享（partner_outbox → OneBot 智能投递与回写）",
+      "passed": true,
+      "duration_ms": 1870.5,
+      "details": {
+        "outbox_id": 1,
+        "echo": "outbox-1-0",
+        "delivered_message": "【主动分享】刚才翻到一篇 Rust 异步背压笔记，觉得你会感兴趣，有空可以看看。",
+        "db_outbox_status": "delivered"
+      },
+      "error": null
+    },
+    {
+      "id": "S7",
+      "name": "定时提醒（life remind add +2s → 到点自动送达）",
+      "passed": true,
+      "duration_ms": 7001.0,
+      "details": {
+        "reminder_id": "f52c2b59-44be-4384-ba35-4bef4294b1b9",
+        "delivered_message": "[提醒] B17定时提醒验收：起身活动一下并喝口水（计划 2026-12-15 08:44 UTC）",
+        "db_reminder_status": "delivered"
+      },
+      "error": null
+    },
+    {
+      "id": "S8",
+      "name": "/request-write + /confirm 分级提权与越权/重放防线",
+      "passed": true,
+      "duration_ms": 91.7,
+      "details": {
+        "guest_denied": "⚠️ 当前账号未列入 [remote_auth].admin_users，无法申请远程写操作确认码。",
+        "group_denied": "⚠️ 当前账号未列入 [remote_auth].admin_users，无法申请远程写操作确认码。",
+        "issued_code": "CFM-0001",
+        "cross_session_denied": "⚠️ 确认失败：确认码不属于当前会话，拒绝跨会话核销",
+        "confirmed_reply": "✅ 已核销确认码 CFM-0001（工具：write，说明：更新B17运维验收清单）。",
+        "replay_denied": "⚠️ 确认失败：确认码不存在或已过期",
+        "partner_audit_log_remote_confirm_rows": 1
+      },
+      "error": null
+    },
+    {
+      "id": "S9",
+      "name": "上游故障降级（Anti-OOC + [cid:] + 零密钥泄露 + 恢复）",
+      "passed": true,
+      "duration_ms": 4947.7,
+      "details": {
+        "degradation_reply": "对面脑子临时掉线了，我先记下这茬，等链路稳了再陪用户接着说。 [cid:ce4fd8b8]",
+        "recovered_reply": "收到你的消息啦：上游恢复后再发一条确认正常（本地测试模型应答正常）",
+        "zero_secret_leak_in_reply_and_log": true,
+        "upstream_fault_requests_seen": 4
+      },
+      "error": null
+    }
+  ]
+}

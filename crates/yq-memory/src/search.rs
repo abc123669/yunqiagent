@@ -469,7 +469,7 @@ impl Searcher {
                 FROM memories
                 WHERE CAST($2::text AS vector) IS NOT NULL AND embedding IS NOT NULL
                   AND (expires_at IS NULL OR expires_at > now())
-                  AND ($5::text IS NULL OR scope = $5)
+                  AND ($5::text IS NULL OR scope = $5 OR scope IS NULL)
                   AND ($6::text IS NULL OR embedding_model=$6)
                   AND (embedding <=> CAST($2::text AS vector)) <= 0.60
                 ORDER BY embedding <=> CAST($2::text AS vector)
@@ -483,7 +483,7 @@ impl Searcher {
                 FROM memories
                 WHERE fts @@ plainto_tsquery('simple', $1)
                   AND (expires_at IS NULL OR expires_at > now())
-                  AND ($5::text IS NULL OR scope = $5)
+                  AND ($5::text IS NULL OR scope = $5 OR scope IS NULL)
                 ORDER BY ts_rank(fts, plainto_tsquery('simple', $1)) DESC
                 LIMIT $3
             ),
@@ -494,7 +494,7 @@ impl Searcher {
                        row_number() OVER (ORDER BY created_at DESC, importance DESC) AS route_rank
                 FROM memories
                 WHERE (expires_at IS NULL OR expires_at > now())
-                  AND ($5::text IS NULL OR scope = $5)
+                  AND ($5::text IS NULL OR scope = $5 OR scope IS NULL)
                 ORDER BY created_at DESC, importance DESC
                 LIMIT $3
             ),
@@ -508,7 +508,7 @@ impl Searcher {
                        row_number() OVER (ORDER BY id DESC) AS route_rank
                 FROM memories
                 WHERE (expires_at IS NULL OR expires_at > now())
-                  AND ($5::text IS NULL OR scope = $5)
+                  AND ($5::text IS NULL OR scope = $5 OR scope IS NULL)
                 ORDER BY id DESC
                 LIMIT $4
             )
