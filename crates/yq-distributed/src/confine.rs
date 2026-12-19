@@ -122,6 +122,20 @@ fn canonical_dir(path: &Path) -> Result<PathBuf, ConfineError> {
     Ok(canonical)
 }
 
+/// 词法路径在根内就直接用；否则若它真实存在且解析后仍在根内，用解析结果。
+///
+/// `root` 恒为规范化后的真实路径，而调用方给的路径可能经由符号链接指向同一个
+/// 目录（典型：`$TMPDIR` 本身就是符号链接）。那种情况下词法比较必然失败，
+/// 但解析后的真实路径确实在边界内 —— 应当放行，否则边界永远进不去。
+fn resolve_within_root(root: &Path, lexical: &Path, candidate: &Path) -> Option<PathBuf> {
+    if within(root, lexical) {
+        return Some(lexical.to_path_buf());
+    }
+    let canonical = std::fs::canonicalize(candidate).ok()?;
+    let canonical = strip_verbatim(&canonical);
+    within(root, &canonical).then_some(canonical)
+}
+
 fn confine_under(root: &Path, requested: &Path) -> Result<PathBuf, ConfineError> {
     if requested.to_str().is_none() {
         return Err(ConfineError::Invalid("路径包含非 UTF-8".into()));
@@ -135,12 +149,8 @@ fn confine_under(root: &Path, requested: &Path) -> Result<PathBuf, ConfineError>
         root.join(requested)
     };
     let lexical = lexical_normalize(&candidate);
-    if !within(root, &lexical) {
-        return Err(ConfineError::Escape(format!(
-            "路径越出工作区: {}",
-            requested.display()
-        )));
-    }
+    let lexical = resolve_within_root(root, &lexical, &candidate)
+        .ok_or_else(|| ConfineError::Escape(format!("路径越出工作区: {}", requested.display())))?;
     let suffix = lexical
         .strip_prefix(root)
         .map_err(|_| ConfineError::Escape(format!("路径越出工作区: {}", requested.display())))?;
@@ -329,6 +339,26 @@ mod tests {
         );
         std::os::unix::fs::symlink(&root_real, parent.path().join("link")).unwrap();
         assert!(pin_unattended_workdir(&parent.path().join("link").to_string_lossy()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_prefix_into_root_is_accepted() {
+        // `$TMPDIR` 这类路径本身可能是符号链接：根被规范化成真实路径后，
+        // 经由链接拼出的候选路径词法上必然「越界」，但解析后确实在根内。
+        let parent = TempDir::new();
+        let real = parent.path().join("real");
+        std::fs::create_dir_all(real.join("sub")).unwrap();
+        let link = parent.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let root_real = canonical(&real);
+
+        assert_eq!(
+            unattended_workspace(&real, &link.join("sub")).unwrap(),
+            root_real.join("sub")
+        );
+        // 经由链接也休想走出去
+        assert!(unattended_workspace(&real, &link.join("..").join("outside")).is_err());
     }
 
     #[test]
