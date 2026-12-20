@@ -1531,7 +1531,11 @@ impl Agent {
             if stop.is_stopped() {
                 tracing::info!("检测到中断请求，停止本轮任务");
                 final_text = if final_text.trim().is_empty() {
-                    "（已被 /stop 中断）".to_string()
+                    // 人设内告知中断，不丢系统腔
+                    let persona = crate::load_persona();
+                    let me = persona.self_claim.trim();
+                    let me = if me.is_empty() { "我" } else { me };
+                    format!("好，{me}先停手，听你接下来怎么安排。")
                 } else {
                     final_text
                 };
@@ -1813,8 +1817,11 @@ impl Agent {
             };
 
             let text = if text.trim().is_empty() {
-                // 彻底空响应：明确告知，不静默
-                "（模型未返回任何内容，请重试或换模型）".to_string()
+                // 彻底空响应：人设内明确告知，不静默也不丢系统腔
+                let persona = crate::load_persona();
+                let me = persona.self_claim.trim();
+                let me = if me.is_empty() { "我" } else { me };
+                format!("{me}这边走神了，没接上话——你要不再说一遍？")
             } else {
                 text
             };

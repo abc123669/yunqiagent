@@ -2297,14 +2297,14 @@ const MAX_TRACKED_SESSIONS: usize = 200;
 const OVERLOAD_TEXT: &str = "✦ 服务繁忙\n◇ 当前任务过多，请稍后再试";
 /// 会话忙时收到新消息的回执：不再拒绝，而是投递进插入收件箱。
 ///
-/// 文案遵循全仓统一风格（`✦ 标题\n◇ 说明`），明确告知「已收到，正在插入」。
-const INSERT_RECEIPT_TEXT: &str = "✦ 已收到\n◇ 消息已插入当前任务，正在处理中";
+/// 用自然人设口吻一句话告知「已收到、稍后回」，不堆 `✦ ◇` 系统符号。
+const INSERT_RECEIPT_TEXT: &str = "收到了，我先把手上这事办完，就回你这条。";
 
 /// 会话忙时的回执文案：本次投递发生丢弃时额外说明，避免用户误以为消息必达。
 fn insert_receipt_text(push: crate::insert::InsertPush) -> String {
     if push.dropped_now {
         format!(
-            "✦ 已收到\n◇ 消息已插入当前任务；收件箱已满，已有 {} 条更早消息被丢弃",
+            "收到了，我先把手上这事办完就回你；不过消息有点多，最早 {} 条没排上队。",
             push.dropped_total
         )
     } else {
