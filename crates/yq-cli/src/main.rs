@@ -2404,42 +2404,11 @@ fn build_agent_from(
 /// 全部活跃时允许临时超限（逐出器下轮再试），绝不断掉正在跑的任务。
 const MAX_TRACKED_SESSIONS: usize = 200;
 
-/// 全局并发闸门满时的用户可见提示（P0）。
+/// 全局并发闸门满时的用户可见提示。
 ///
-/// 走**现有回复通道**（官方路径的被动回复 / OneBot 路径的 send_msg），
-/// 遵循全仓统一的系统消息结构化风格（`✦ ◆ ◇ · ─`）。
-const OVERLOAD_TEXT: &str = "✦ 服务繁忙\n◇ 当前任务过多，请稍后再试";
-/// 会话忙时的回执。
-///
-/// 旧版是一条**恒定**文案，每条都一样 → 用户读起来像系统回执，不像小云在说话。
-/// 现在按到达次序轮换口吻，让它像「她抽空回了一句」。
-static INSERT_RECEIPT_TURN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-const INSERT_RECEIPT_PHRASES: &[&str] = &[
-    "收到了，我先把手上这事办完就回你。",
-    "嗯，看到了——手头这步走完就回你这条。",
-    "好，我先把手里的弄完，马上回你。",
-    "记下了，等这事收个尾我就回你。",
-    "在呢，先让我把这步跑完，回头就说。",
-];
-
-fn insert_receipt_phrase() -> &'static str {
-    let n = INSERT_RECEIPT_TURN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) as usize;
-    INSERT_RECEIPT_PHRASES[n % INSERT_RECEIPT_PHRASES.len()]
-}
-
-/// 会话忙时的回执文案：本次投递发生丢弃时额外说明，避免用户误以为消息必达。
-fn insert_receipt_text(push: crate::insert::InsertPush) -> String {
-    if push.dropped_now {
-        format!(
-            "收到了，我先把手上这事办完就回你；不过消息有点多，最早 {} 条没排上队。",
-            push.dropped_total
-        )
-    } else {
-        insert_receipt_phrase().to_string()
-    }
-}
-
+/// 走**现有回复通道**投递。刻意不用 `✦ ◇` 这类系统符号——用户明确要求
+/// 像和真人说话，不用机器腔。
+const OVERLOAD_TEXT: &str = "这会儿手上的事有点多，等我理一下再回你。";
 /// 每会话「运行中任务」计数（逐出保护，R20）。
 #[derive(Default)]
 struct ActiveCounts {
@@ -4666,17 +4635,15 @@ async fn cmd_serve(
                             "插入收件箱已满，丢弃一条较早的用户消息"
                         );
                     }
-                    let receipt = insert_receipt_text(push);
-                    let action = match msg_owned.kind {
-                        yq_qq::MessageKind::Group => yq_onebot::Action::send_group_msg(
-                            msg_owned.group_id.unwrap_or(0),
-                            receipt,
-                        ),
-                        yq_qq::MessageKind::Private => {
-                            yq_onebot::Action::send_private_msg(msg_owned.user_id, receipt)
-                        }
-                    };
-                    let _ = actions.send(action).await;
+                    // 不发系统回执：要不要现在出声、说什么，由模型自己决定
+                    // （用户明确要求别发系统消息）。消息已在插入收件箱排队，
+                    // 模型处理完手头的事会看到并自然回应。
+                    tracing::debug!(
+                        session = %key_owned,
+                        dropped = push.dropped_now,
+                        dropped_total = push.dropped_total,
+                        "会话忙：消息入插入收件箱，等模型自然回应"
+                    );
                     return;
                 };
                 let _ = &active_guard;
@@ -4784,8 +4751,6 @@ async fn cmd_serve(
                 // 流式分块投递：把「等整段生成完才出声」改成「边生成边发」，
                 // 但按最小间隔 + 最小字数聚合，不逐 token 刷屏。
                 let mut stream_chunker = partner_runtime::StreamChunker::new();
-                // 「干活知会」限流：同一轮里工具连发时不刷屏
-                let mut last_progress_at = std::time::Instant::now();
 
                 // 5c) 调 Agent（带动态区伙伴上下文，绝不污染固定区，串联请求级 correlation_id）
                 let turn_cid = yq_core::CorrelationId::generate();
@@ -4835,32 +4800,14 @@ async fn cmd_serve(
                                         yq_redact::redact_secrets(&text.replace('\n', " | "))
                                     );
                                 }
-                                // 「干活知会」：工具开跑就发一条简短进度（限流，不刷屏）
-                                if let Some(brief) = progress.render_brief()
-                                    && last_progress_at.elapsed()
-                                        >= std::time::Duration::from_secs(2)
-                                {
-                                    last_progress_at = std::time::Instant::now();
-                                    let action = match msg_owned.kind {
-                                        yq_qq::MessageKind::Group => {
-                                            yq_onebot::Action::send_group_msg(
-                                                msg_owned.group_id.unwrap_or(0),
-                                                brief,
-                                            )
-                                        }
-                                        yq_qq::MessageKind::Private => {
-                                            yq_onebot::Action::send_private_msg(
-                                                msg_owned.user_id,
-                                                brief,
-                                            )
-                                        }
-                                    };
-                                    if actions.try_send(action).is_err() {
-                                        tracing::debug!(
-                                            session = %key_owned,
-                                            "干活知会投递失败：动作通道已满"
-                                        );
-                                    }
+                                // 只打日志：出不出声、说什么，由模型自己用 notify 决定，
+                                // 框架不替她说话（用户明确要求：不要系统消息）。
+                                if let Some(brief) = progress.render_brief() {
+                                    tracing::debug!(
+                                        correlation_id = %turn_cid,
+                                        "本轮工具：{}",
+                                        yq_redact::redact_secrets(&brief)
+                                    );
                                 }
                             },
                             signal.clone(),
@@ -5457,24 +5404,13 @@ async fn cmd_serve_official(probe: bool) -> Result<()> {
                             "插入收件箱已满，丢弃一条较早的用户消息"
                         );
                     }
-                    let receipt = insert_receipt_text(push);
-                    for (_part, body) in crate::notify::build_official_bodies(
-                        &receipt,
-                        &msg.message_id,
-                        || next_seq(&seq_counter),
-                        markdown_enabled,
-                    ) {
-                        let _ = match msg.scene {
-                            yq_qqofficial::adapter::Scene::Group => {
-                                api.send_group_message(
-                                    msg.group_openid.as_deref().unwrap_or(""),
-                                    &body,
-                                )
-                                .await
-                            }
-                            _ => api.send_c2c_message(&msg.user_openid, &body).await,
-                        };
-                    }
+                    // 不发系统回执：要不要现在出声、说什么，由模型自己决定。
+                    tracing::debug!(
+                        session = %key_owned,
+                        dropped = push.dropped_now,
+                        dropped_total = push.dropped_total,
+                        "会话忙：消息入插入收件箱，等模型自然回应"
+                    );
                     return;
                 };
 
@@ -5730,8 +5666,6 @@ async fn handle_official_message(
     );
     // 流式分块投递：官方通道也「边生成边发」，不让用户等整段
     let mut stream_chunker = partner_runtime::StreamChunker::new();
-    // 「干活知会」限流：官方通道的 verbose 全量模式不开知会，避免重复刷屏
-    let mut last_progress_at = std::time::Instant::now();
     let result = {
         use tracing::Instrument as _;
         yq_core::with_correlation_id(
@@ -5760,13 +5694,14 @@ async fn handle_official_message(
                             );
                         }
                     }
-                    // 「干活知会」：verbose 已含工具通知，只在静默模式下补一条简短知会
-                    if !verbose
-                        && let Some(brief) = progress.render_brief()
-                        && last_progress_at.elapsed() >= std::time::Duration::from_secs(2)
-                    {
-                        last_progress_at = std::time::Instant::now();
-                        let _ = progress_tx.try_send(brief);
+                    // 只打日志：出不出声、说什么，由模型自己用 notify 决定，
+                    // 框架不替她说话（用户明确要求：不要系统消息）。
+                    if !verbose && let Some(brief) = progress.render_brief() {
+                        tracing::debug!(
+                            correlation_id = %turn_cid,
+                            "本轮工具：{}",
+                            yq_redact::redact_secrets(&brief)
+                        );
                     }
                 },
                 stop_signal,
