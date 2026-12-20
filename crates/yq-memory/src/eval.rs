@@ -752,6 +752,7 @@ pub fn run_offline_zh_benchmark() -> Vec<StrategySummary> {
             content: d.content.clone(),
             importance: d.importance,
             created_at: now - Duration::days(d.age_days),
+            source: "eval".to_string(),
         })
         .collect();
     let route3_ranks: Vec<(i64, i32, usize)> = candidates
@@ -870,6 +871,8 @@ pub fn run_offline_zh_benchmark() -> Vec<StrategySummary> {
                     content: c.content.clone(),
                     unverified: false,
                     score: doc.score,
+                    created_at: c.created_at,
+                    source: c.source.clone(),
                     vector_rank: doc.vector_rank,
                     fulltext_rank: doc.fulltext_rank,
                     recency_rank: doc.recency_rank,

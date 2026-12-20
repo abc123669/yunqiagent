@@ -484,7 +484,7 @@ pub fn build_context_aware_memory_block(
     }
     let items: Vec<(String, String)> = reranked
         .iter()
-        .map(|r| (r.hit.prompt_kind(), r.hit.content.clone()))
+        .map(|r| (r.hit.traceable_label(), r.hit.content.clone()))
         .collect();
     let (block, taken) = build_memory_block(&items, budget);
     let ids: Vec<i64> = reranked.into_iter().take(taken).map(|r| r.hit.id).collect();

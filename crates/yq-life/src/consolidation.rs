@@ -12,7 +12,11 @@
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
-use yq_memory::{ConsolidationPolicy, ConsolidationReport, Memories};
+use yq_llm::LlmClient;
+use yq_llm::types::{ChatMessage, ChatRequest};
+use yq_memory::{ConsolidationPolicy, ConsolidationReport, DistilledFact, Memories, MemoryKind};
+
+use yq_memory::lifecycle::{looks_like_question, unsafe_for_memory};
 
 /// 从对话中抽出的轻量关心线索 / 近期关注点。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -29,6 +33,8 @@ pub struct SleepRunOutcome {
     pub ran: bool,
     pub consolidation: ConsolidationReport,
     pub care_cues_added: usize,
+    /// 本轮由模型隐式提炼并新写入的事实条数（0 表示未启用或无产出）。
+    pub implicit_extracted: usize,
 }
 
 /// 纯函数：从近期对话/会话归档中零模型成本地抽取轻量级「未竟之事 / 近期关注点」。
@@ -198,6 +204,7 @@ pub async fn collect_recent_fragments(
 /// 周期性执行睡眠整理：若距上次整理未满 `min_interval_hours` 且非强制（`force=false`）则跳过。
 pub async fn run_sleep_consolidation(
     pool: &PgPool,
+    llm: Option<&LlmClient>,
     policy: &ConsolidationPolicy,
     now: DateTime<Utc>,
     min_interval_hours: i64,
@@ -220,6 +227,24 @@ pub async fn run_sleep_consolidation(
         .consolidate(&fragments, policy, now, dry_run, "life_sleep")
         .await?;
 
+    // 隐式记忆抽取：仅在空闲整理时用模型跑一次，输入/输出都封顶（见函数注释）。
+    let implicit_extracted = match llm {
+        Some(llm) if !dry_run && !fragments.is_empty() => {
+            let facts = extract_implicit_memories(llm, &fragments).await;
+            let mut written = 0usize;
+            for fact in &facts {
+                let outcome = memories
+                    .remember_resolving(fact.kind, &fact.content, fact.importance, "life_sleep_llm")
+                    .await?;
+                if outcome.created {
+                    written += 1;
+                }
+            }
+            written
+        }
+        _ => 0,
+    };
+
     let refs: Vec<&str> = fragments.iter().map(String::as_str).collect();
     let cues = extract_care_cues(&refs);
     let care_cues_added = if dry_run {
@@ -232,12 +257,200 @@ pub async fn run_sleep_consolidation(
         ran: true,
         consolidation,
         care_cues_added,
+        implicit_extracted,
     })
+}
+
+// ═══════════════════════════════════════════════════════════════
+//  模型驱动的隐式记忆抽取（空闲时异步整合）
+// ═══════════════════════════════════════════════════════════════
+
+/// 单次抽取的输入字符上限：超出部分直接丢弃，控制 prompt 成本与延迟。
+const EXTRACT_INPUT_CHARS: usize = 6_000;
+/// 单条事实的字符上限（超出判为啰嗦/跑偏，丢弃）。
+const EXTRACT_FACT_CHARS: usize = 160;
+/// 单次抽取最多产出条数。
+const EXTRACT_MAX_FACTS: usize = 14;
+/// 模型调用超时（秒）。
+const EXTRACT_TIMEOUT_SECS: u64 = 90;
+/// 触发抽取所需的最小输入字符数（太短的碎片不值得花一次模型调用）。
+const EXTRACT_MIN_INPUT_CHARS: usize = 120;
+
+/// 隐式抽取的系统提示：只产出稳定、可复用、对未来有用的事实。
+const EXTRACT_SYSTEM: &str = r#"你在为一位长期陪伴的个人伙伴做「隐式记忆」提炼。
+
+输入是这位用户近期的对话片段。请提炼出**稳定、可复用、对未来对话有用**的事实，
+例如：用户的身份/偏好/习惯、正在推进的项目与目标、明确的环境事实（机器/服务/路径/版本）、
+可复用的做法与坑、重要的人际关系、未完成的承诺或待办。
+
+严格要求：
+- 只输出陈述性事实，不要问句、猜测、客套或总结性废话；
+- 一条事实一句话，不超过 160 字，写成「用户…/项目…/环境…」这样的客观陈述；
+- 不要包含代码、URL、命令原文、密钥/密码/token；
+- 不要记录一次性内容（如「今天天气不错」「在吗」）；
+- 最多 14 条，按重要性从高到低；
+- 只输出 JSON 数组，元素形如 {"kind":"user|env|skill","content":"…","importance":0.0}
+
+kind 取值：user=用户身份/偏好/习惯；env=环境与项目事实/未竟事项；skill=可复用做法。
+importance 取 0.3~0.95：越稳定、越是用户明确强调的越接近 0.95。
+如果没有任何值得长期记住的事实，输出 []。不要输出 JSON 以外的任何内容。"#;
+
+/// 用模型从近期对话中提炼长期事实（隐式记忆）。
+///
+/// 设计约束（资源效率优先）：
+/// - **只在睡眠整理（空闲）时调用**，不占用前台对话延迟；
+/// - 输入按字符封顶（[`EXTRACT_INPUT_CHARS`]），输出 `max_tokens` 封顶；
+/// - 输入太短（< [`EXTRACT_MIN_INPUT_CHARS`]）直接跳过，不浪费调用；
+/// - 失败/超时一律静默返回空，绝不阻断整理主流程；
+/// - 结果再经安全过滤与长度约束后才落库。
+pub async fn extract_implicit_memories(llm: &LlmClient, texts: &[String]) -> Vec<DistilledFact> {
+    let mut input = String::new();
+    for t in texts {
+        let remain = EXTRACT_INPUT_CHARS.saturating_sub(input.chars().count());
+        if remain == 0 {
+            break;
+        }
+        input.extend(t.chars().take(remain));
+        input.push('\n');
+    }
+    let input = input.trim();
+    if input.chars().count() < EXTRACT_MIN_INPUT_CHARS {
+        return Vec::new();
+    }
+
+    let request = ChatRequest {
+        model: llm.model(),
+        messages: vec![
+            ChatMessage::system(EXTRACT_SYSTEM),
+            ChatMessage::user(input.to_string()),
+        ],
+        temperature: Some(0.2),
+        max_tokens: Some(1_200),
+        stream: None,
+        stream_options: None,
+        tools: vec![],
+        tool_choice: None,
+    };
+
+    let response = match tokio::time::timeout(
+        std::time::Duration::from_secs(EXTRACT_TIMEOUT_SECS),
+        llm.complete(request),
+    )
+    .await
+    {
+        Ok(Ok(response)) => response,
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "隐式记忆抽取失败");
+            return Vec::new();
+        }
+        Err(_) => {
+            tracing::warn!("隐式记忆抽取超时");
+            return Vec::new();
+        }
+    };
+
+    parse_extracted_facts(response.first_text().as_deref().unwrap_or(""))
+}
+
+/// 解析模型返回的事实 JSON（容错：代码块包裹、前后杂音都能吃）。
+pub fn parse_extracted_facts(raw: &str) -> Vec<DistilledFact> {
+    let trimmed = raw.trim();
+    let json_str = trimmed
+        .strip_prefix("```json")
+        .or_else(|| trimmed.strip_prefix("```"))
+        .and_then(|s| s.strip_suffix("```"))
+        .unwrap_or(trimmed)
+        .trim();
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(json_str) else {
+        return Vec::new();
+    };
+    let Some(arr) = value.as_array() else {
+        return Vec::new();
+    };
+
+    let mut out: Vec<DistilledFact> = Vec::new();
+    for item in arr {
+        let content = item
+            .get("content")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if content.is_empty() || content.chars().count() > EXTRACT_FACT_CHARS {
+            continue;
+        }
+        if looks_like_question(content) || unsafe_for_memory(content) {
+            continue;
+        }
+        let kind = match item.get("kind").and_then(serde_json::Value::as_str) {
+            Some("user") => MemoryKind::User,
+            Some("skill") => MemoryKind::Skill,
+            _ => MemoryKind::Env,
+        };
+        let importance = item
+            .get("importance")
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(0.55)
+            .clamp(0.3, 0.95) as f32;
+        if out.iter().any(|f| f.content == content) {
+            continue;
+        }
+        out.push(DistilledFact {
+            kind,
+            content: content.to_string(),
+            importance,
+        });
+        if out.len() >= EXTRACT_MAX_FACTS {
+            break;
+        }
+    }
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_model_facts_from_plain_and_fenced_json() {
+        let plain = r#"[{"kind":"user","content":"用户偏好简体中文回答","importance":0.8},
+                       {"kind":"env","content":"项目使用 PostgreSQL 16 与 pgvector","importance":0.7}]"#;
+        let facts = parse_extracted_facts(plain);
+        assert_eq!(facts.len(), 2);
+        assert!(facts[0].content.contains("简体中文"));
+        assert!(matches!(facts[0].kind, MemoryKind::User));
+        assert!((facts[0].importance - 0.8).abs() < 1e-6);
+
+        let fenced = format!("```json\n{plain}\n```");
+        assert_eq!(parse_extracted_facts(&fenced).len(), 2);
+    }
+
+    #[test]
+    fn drops_questions_secrets_oversized_and_junk() {
+        let oversized = "字".repeat(200);
+        let raw = format!(
+            r#"[
+            {{"kind":"user","content":"用户住在杭州","importance":0.7}},
+            {{"kind":"user","content":"你最喜欢什么颜色？","importance":0.6}},
+            {{"kind":"env","content":"api_key 是 sk-abcdef123456","importance":0.9}},
+            {{"kind":"env","content":"{oversized}","importance":0.5}},
+            {{"kind":"weird","content":"未知 kind 归到 env","importance":0.4}}
+        ]"#
+        );
+        let facts = parse_extracted_facts(&raw);
+        assert_eq!(facts.len(), 2, "只应留下安全且足够短的事实：{facts:?}");
+        assert!(facts.iter().any(|f| f.content == "用户住在杭州"));
+        assert!(facts.iter().any(|f| f.content == "未知 kind 归到 env"));
+        assert!(facts.iter().all(|f| matches!(
+            f.kind,
+            MemoryKind::Env | MemoryKind::User | MemoryKind::Skill
+        )));
+    }
+
+    #[test]
+    fn returns_empty_for_non_json() {
+        assert!(parse_extracted_facts("抱歉，我没法完成").is_empty());
+        assert!(parse_extracted_facts("[]").is_empty());
+    }
 
     #[test]
     fn extracts_care_cues_from_daily_conversation_and_skips_secrets() {

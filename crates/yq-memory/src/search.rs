@@ -101,6 +101,8 @@ pub struct Candidate {
     pub importance: f32,
     /// 创建时间
     pub created_at: DateTime<Utc>,
+    /// 来源（operator / agent_tool / auto_llm / auto_flush …）
+    pub source: String,
 }
 
 /// 融合后的检索结果。
@@ -116,6 +118,10 @@ pub struct SearchHit {
     pub unverified: bool,
     /// 融合得分
     pub score: f64,
+    /// 创建时间（供注入时标注时间线）
+    pub created_at: DateTime<Utc>,
+    /// 来源（供注入时标注可信度与出处）
+    pub source: String,
     /// 各路名次（None 表示该路未召回）
     pub vector_rank: Option<usize>,
     /// 全文路名次
@@ -133,6 +139,22 @@ impl SearchHit {
         } else {
             self.kind.clone()
         }
+    }
+
+    /// 注入用可追溯标签：`类型 · 月-日 · 来源`。
+    ///
+    /// 让模型在用到这条记忆时知道它的时间线与出处（是用户确认的、
+    /// 自己记的、还是后台整理时提炼的），避免把陈旧或未核实的条目当成
+    /// 当下事实，也为「这条是哪天说的」提供线索。
+    pub fn traceable_label(&self) -> String {
+        let date = self.created_at.format("%m-%d");
+        let mut label = format!("{} · {}", self.prompt_kind(), date);
+        let source = self.source.trim();
+        if !source.is_empty() && source != "unknown" {
+            label.push_str(" · ");
+            label.push_str(source);
+        }
+        label
     }
 }
 
@@ -402,6 +424,7 @@ struct SearchRow {
     content: String,
     importance: f32,
     created_at: DateTime<Utc>,
+    source: String,
     route: i32,
     route_rank: i64,
     unverified: bool,
@@ -464,7 +487,8 @@ impl Searcher {
             WITH vec AS (
                 SELECT id, kind, content, COALESCE(importance, 0.5) AS importance, created_at,
                        COALESCE(meta->>'verification' = 'unverified', FALSE) AS unverified,
-                       COALESCE(meta->>'lifecycle' = 'superseded', FALSE) AS superseded, 0 AS route,
+                       COALESCE(meta->>'source', 'unknown') AS source,
+                       COALESCE(meta->>'lifecycle' = 'superseded', FALSE) AS superseded,0 AS route,
                        row_number() OVER (ORDER BY embedding <=> CAST($2::text AS vector)) AS route_rank
                 FROM memories
                 WHERE CAST($2::text AS vector) IS NOT NULL AND embedding IS NOT NULL
@@ -478,7 +502,8 @@ impl Searcher {
             ft AS (
                 SELECT id, kind, content, COALESCE(importance, 0.5) AS importance, created_at,
                        COALESCE(meta->>'verification' = 'unverified', FALSE) AS unverified,
-                       COALESCE(meta->>'lifecycle' = 'superseded', FALSE) AS superseded, 1 AS route,
+                       COALESCE(meta->>'source', 'unknown') AS source,
+                       COALESCE(meta->>'lifecycle' = 'superseded', FALSE) AS superseded,1 AS route,
                        row_number() OVER (ORDER BY ts_rank(fts, plainto_tsquery('simple', $1)) DESC) AS route_rank
                 FROM memories
                 WHERE fts @@ plainto_tsquery('simple', $1)
@@ -490,7 +515,8 @@ impl Searcher {
             rec AS (
                 SELECT id, kind, content, COALESCE(importance, 0.5) AS importance, created_at,
                        COALESCE(meta->>'verification' = 'unverified', FALSE) AS unverified,
-                       COALESCE(meta->>'lifecycle' = 'superseded', FALSE) AS superseded, 2 AS route,
+                       COALESCE(meta->>'source', 'unknown') AS source,
+                       COALESCE(meta->>'lifecycle' = 'superseded', FALSE) AS superseded,2 AS route,
                        row_number() OVER (ORDER BY created_at DESC, importance DESC) AS route_rank
                 FROM memories
                 WHERE (expires_at IS NULL OR expires_at > now())
@@ -504,7 +530,8 @@ impl Searcher {
                 -- 拉热窗口进 Rust 打分，冷历史由 vec 路 HNSW 兜底（见 docs/chinese-retrieval-eval.md）。
                 SELECT id, kind, content, COALESCE(importance, 0.5) AS importance, created_at,
                        COALESCE(meta->>'verification' = 'unverified', FALSE) AS unverified,
-                       COALESCE(meta->>'lifecycle' = 'superseded', FALSE) AS superseded, 3 AS route,
+                       COALESCE(meta->>'source', 'unknown') AS source,
+                       COALESCE(meta->>'lifecycle' = 'superseded', FALSE) AS superseded,3 AS route,
                        row_number() OVER (ORDER BY id DESC) AS route_rank
                 FROM memories
                 WHERE (expires_at IS NULL OR expires_at > now())
@@ -512,7 +539,7 @@ impl Searcher {
                 ORDER BY id DESC
                 LIMIT $4
             )
-            SELECT id, kind, content, importance, created_at, route, route_rank, unverified, superseded
+            SELECT id, kind, content, importance, created_at, source, route, route_rank, unverified, superseded
             FROM (
                 SELECT * FROM vec
                 UNION ALL
@@ -557,6 +584,7 @@ impl Searcher {
                 content: row.content.clone(),
                 importance: row.importance,
                 created_at: row.created_at,
+                source: row.source.clone(),
             })
             .collect();
         let route_ranks: Vec<_> = rows
@@ -661,6 +689,8 @@ impl Searcher {
                     content: c.content.clone(),
                     unverified: unverified_ids.contains(&doc.id),
                     score: doc.score,
+                    created_at: c.created_at,
+                    source: c.source.clone(),
                     vector_rank: doc.vector_rank,
                     fulltext_rank: doc.fulltext_rank,
                     recency_rank: doc.recency_rank,
@@ -719,6 +749,7 @@ mod tests {
             content: format!("内容 {id}"),
             importance,
             created_at: Utc::now() - Duration::days(age_days),
+            source: "test".to_string(),
         }
     }
 
@@ -836,6 +867,7 @@ mod tests {
             content: content.to_string(),
             importance,
             created_at: Utc::now(),
+            source: "test".to_string(),
         }
     }
 

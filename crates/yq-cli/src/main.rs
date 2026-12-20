@@ -3058,6 +3058,8 @@ fn migration_state_line(applied: Option<(Option<i64>, i64)>, embedded_max: Optio
 async fn cmd_mem(action: MemAction) -> Result<()> {
     let pool = pool().await?;
     let memories = Memories::new(pool);
+    // 隐式记忆抽取要用的模型客户端（仅 consolidate 用得到；构造失败不致命）。
+    let llm = yq_llm::LlmClient::new(crate::config::AppConfig::load().llm).ok();
 
     match action {
         MemAction::ResolveProposal {
@@ -3177,6 +3179,7 @@ async fn cmd_mem(action: MemAction) -> Result<()> {
         MemAction::Consolidate { dry_run } => {
             let out = yq_life::consolidation::run_sleep_consolidation(
                 memories.pool(),
+                llm.as_ref(),
                 &yq_memory::ConsolidationPolicy::default(),
                 chrono::Utc::now(),
                 0,
@@ -3186,10 +3189,12 @@ async fn cmd_mem(action: MemAction) -> Result<()> {
             .await?;
             let r = &out.consolidation;
             println!(
-                "{} 睡眠整理完成：扫描 {} 条 | 提炼 {} 条 | 合并 {} 条 | 冲突降权 {} 条 | 软遗忘 {} 条 | 收割关心线索 {} 条",
+                "{} 睡眠整理完成：扫描 {} 条 | 规则提炼 {} 条 | 隐式抽取 {} 条 | 拆分 {} | 合并 {} 条 | 冲突降权 {} 条 | 软遗忘 {} 条 | 收割关心线索 {} 条",
                 if dry_run { "🧪 [DRY-RUN]" } else { "✅" },
                 r.scanned,
                 r.distilled,
+                out.implicit_extracted,
+                r.split,
                 r.merged,
                 r.superseded,
                 r.forgotten,

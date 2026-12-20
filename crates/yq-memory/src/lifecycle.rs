@@ -359,6 +359,8 @@ pub enum ArchiveReason {
     SupersededStale,
     /// 操作员或工具显式归档
     Manual { note: String },
+    /// 超大条目被无损语义拆分（原条归档，内容已由分段承接）
+    SplitInto { count: usize },
 }
 
 impl ArchiveReason {
@@ -368,6 +370,7 @@ impl ArchiveReason {
             Self::Stale => "过时、低重要度且长期未被召回".to_string(),
             Self::SupersededStale => "已被新事实取代且超过保留期".to_string(),
             Self::Manual { note } => format!("手动归档：{note}"),
+            Self::SplitInto { count } => format!("无损拆分为 {count} 段"),
         }
     }
 }
@@ -384,6 +387,12 @@ pub enum PlannedAction {
         old: i64,
         new: i64,
         conflict: Conflict,
+    },
+    /// 超大条目无损语义拆分：`segments` 已按 [`split_semantic_segments`] 切好，
+    /// 每段单独建索引，原条随后归档（可恢复）。
+    Split {
+        id: i64,
+        segments: Vec<String>,
     },
 }
 
@@ -416,6 +425,29 @@ pub fn plan_consolidation(
 ) -> Vec<PlannedAction> {
     let mut actions = Vec::new();
     let mut touched: BTreeSet<i64> = BTreeSet::new();
+
+    // 0) 超大条目无损语义拆分（先于冲突/合并：拆出的段再参与后续判定，
+    //    避免巨块在冲突与合并阶段被整体保留或误合并）。
+    let mut oversized: Vec<&LifecycleItem> = items
+        .iter()
+        .filter(|i| i.lifecycle == LIFECYCLE_ACTIVE)
+        .filter(|i| {
+            i.content.chars().count() >= OVERSIZED_CHARS
+                || i.content.lines().filter(|l| !l.trim().is_empty()).count() >= OVERSIZED_SECTIONS
+        })
+        .collect();
+    oversized.sort_by_key(|i| i.id);
+    for item in oversized {
+        let segments = split_semantic_segments(&item.content, SPLIT_MAX_CHARS);
+        if segments.len() < 2 {
+            continue;
+        }
+        touched.insert(item.id);
+        actions.push(PlannedAction::Split {
+            id: item.id,
+            segments,
+        });
+    }
 
     // 分组：(scope, kind)
     let mut groups: BTreeMap<(Option<String>, String), Vec<&LifecycleItem>> = BTreeMap::new();
@@ -577,7 +609,7 @@ const FACT_RULES: &[(&str, &str, MemoryKind, f32)] = &[
     ("叫我", "用户希望被称呼为", MemoryKind::User, 0.66),
 ];
 
-fn looks_like_question(s: &str) -> bool {
+pub fn looks_like_question(s: &str) -> bool {
     let t = s.trim_end();
     t.ends_with('?')
         || t.ends_with('？')
@@ -587,7 +619,7 @@ fn looks_like_question(s: &str) -> bool {
         || t.contains("要不要")
 }
 
-fn unsafe_for_memory(s: &str) -> bool {
+pub fn unsafe_for_memory(s: &str) -> bool {
     let lower = s.to_lowercase();
     [
         "```",
@@ -668,6 +700,94 @@ pub fn distill_facts(texts: &[&str]) -> Vec<DistilledFact> {
 }
 
 // ═══════════════════════════════════════════════════════════════
+//  纯函数：超大记忆的无损语义拆分
+// ═══════════════════════════════════════════════════════════════
+
+/// 触发拆分的字符数阈值：超过这条的条目往往多主题混装，检索时既难命中
+/// 又会挤占注入预算（见 `MAX_ENTRY_CHARS` 的工具侧上限）。
+pub const OVERSIZED_CHARS: usize = 1_500;
+/// 触发拆分的非空行数阈值：多段落/多小标题的条目按语义块拆开更好召回。
+pub const OVERSIZED_SECTIONS: usize = 8;
+/// 拆分后每段的目标字符上限。
+pub const SPLIT_MAX_CHARS: usize = 900;
+
+/// 把一行过长的文本按句界拆成小段（句界：中/英句末标点与分号）。
+fn split_sentence_units(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for ch in line.chars() {
+        cur.push(ch);
+        if matches!(ch, '。' | '！' | '？' | '!' | '?' | '；' | ';' | '.') {
+            let t = cur.trim();
+            if !t.is_empty() {
+                out.push(t.to_string());
+            }
+            cur.clear();
+        }
+    }
+    let tail = cur.trim();
+    if !tail.is_empty() {
+        out.push(tail.to_string());
+    }
+    if out.is_empty() {
+        out.push(line.trim().to_string());
+    }
+    out
+}
+
+/// 超大记忆的**无损**语义拆分：
+/// 1) 按行切（保留每行语义），丢掉空行；
+/// 2) 超长行再按句界拆；单句仍超长的按字符硬切（保真不丢字）；
+/// 3) 贪心把相邻小段打包成不超过 `max_chars` 的块。
+///
+/// 各块拼接（空行连接）即原文，因此拆分**可逆**；随后每块单独建索引，
+/// 召回时只命中相关那一块，而不是把整块巨文塞进 prompt。
+pub fn split_semantic_segments(content: &str, max_chars: usize) -> Vec<String> {
+    let cap = max_chars.clamp(200, 1_200);
+    let mut units: Vec<String> = Vec::new();
+    for line in content.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.chars().count() <= cap {
+            units.push(line.to_string());
+            continue;
+        }
+        for sent in split_sentence_units(line) {
+            if sent.chars().count() <= cap {
+                units.push(sent);
+                continue;
+            }
+            // 单句仍超长：按字符硬切（无损，只是分组）
+            let chars: Vec<char> = sent.chars().collect();
+            for chunk in chars.chunks(cap) {
+                let s: String = chunk.iter().collect();
+                if !s.trim().is_empty() {
+                    units.push(s);
+                }
+            }
+        }
+    }
+
+    let mut out: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for u in units {
+        if !cur.is_empty() && cur.chars().count() + u.chars().count() + 1 > cap {
+            out.push(std::mem::take(&mut cur));
+        }
+        if !cur.is_empty() {
+            cur.push('\n');
+        }
+        cur.push_str(&u);
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+// ═══════════════════════════════════════════════════════════════
 //  数据库操作
 // ═══════════════════════════════════════════════════════════════
 
@@ -718,6 +838,8 @@ pub struct ConsolidationReport {
     pub merged: usize,
     pub superseded: usize,
     pub forgotten: usize,
+    /// 被无损拆分的大块数（每块算一次拆分事件，不是段数）。
+    pub split: usize,
     pub skipped: usize,
     pub dry_run: bool,
     pub actions: Vec<PlannedAction>,
@@ -1140,7 +1262,83 @@ impl Memories {
         Ok(outcome)
     }
 
-    /// 执行一轮睡眠整理：提炼长期认知 → 冲突消解 → 合并 → 软遗忘。
+    /// 无损拆分一条超大记忆：`segments` 逐条写入（source=auto_split），
+    /// 原条归档（`expires_at` 置位 + `lifecycle=archived`，可 `restore`）。
+    ///
+    /// 事务保证「先落段、后归档」：任一步失败整体回滚，绝不会出现
+    /// 「原条没了、段也没写进去」的空档。段数不足 2 时视为无需拆分。
+    pub async fn split_oversized(
+        &self,
+        id: i64,
+        segments: &[String],
+        actor: &str,
+    ) -> Result<Vec<i64>, MemoryError> {
+        if segments.len() < 2 {
+            return Ok(Vec::new());
+        }
+        let target = sqlx::query_as::<_, (String, Option<String>, f32)>(
+            "SELECT kind, scope, COALESCE(importance, 0.5) FROM memories
+             WHERE id = $1 AND (expires_at IS NULL OR expires_at > now()) LIMIT 1",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some((kind, scope, importance)) = target else {
+            return Ok(Vec::new());
+        };
+
+        let mut tx = self.pool.begin().await?;
+        let mut ids: Vec<i64> = Vec::new();
+        for seg in segments {
+            let seg = seg.trim();
+            if seg.is_empty() {
+                continue;
+            }
+            let new_id: i64 = sqlx::query_scalar(
+                "INSERT INTO memories (kind, scope, content, importance, meta)
+                 VALUES ($1, $2, $3, $4,
+                         jsonb_build_object('source','auto_split','verification','unverified','split_from', $5))
+                 RETURNING id",
+            )
+            .bind(&kind)
+            .bind(&scope)
+            .bind(seg)
+            .bind(importance)
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+            ids.push(new_id);
+        }
+        if ids.is_empty() {
+            tx.rollback().await?;
+            return Ok(Vec::new());
+        }
+        sqlx::query(
+            "UPDATE memories SET expires_at = now(),
+                 meta = COALESCE(meta, '{}'::jsonb) || jsonb_build_object('lifecycle','archived')
+             WHERE id = $1",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+
+        let _ = write_audit(
+            &self.pool,
+            actor,
+            "split",
+            "memory",
+            &id.to_string(),
+            self.scope.as_deref(),
+            &format!("超大记忆无损拆分为 {} 段", ids.len()),
+            json!({ "memory_id": id, "segments": ids.len(), "new_ids": ids }),
+            true,
+        )
+        .await;
+        Ok(ids)
+    }
+
+    /// 执行一轮睡眠整理：提炼长期认知 → 无损拆分超大块 → 冲突消解 → 合并 → 软遗忘。
     ///
     /// `fragments` 是近期对话碎片与会话归档原文（由调用方提供，通常来自
     /// `sessions` 与 `session_summary`）。`dry_run=true` 时只规划不落库。
@@ -1183,6 +1381,7 @@ impl Memories {
                     } => report.merged += 1,
                     PlannedAction::Archive { .. } => report.forgotten += 1,
                     PlannedAction::Supersede { .. } => report.superseded += 1,
+                    PlannedAction::Split { .. } => report.split += 1,
                 }
                 continue;
             }
@@ -1205,6 +1404,15 @@ impl Memories {
                     }
                     done
                 }
+                PlannedAction::Split { id, segments } => {
+                    let ids = self.split_oversized(*id, segments, actor).await?;
+                    if ids.is_empty() {
+                        false
+                    } else {
+                        report.split += 1;
+                        true
+                    }
+                }
             };
             if !applied {
                 report.skipped += 1;
@@ -1220,9 +1428,10 @@ impl Memories {
                 "",
                 self.scope.as_deref(),
                 &format!(
-                    "扫描 {} 条：提炼 {}，合并 {}，降权 {}，遗忘 {}",
+                    "扫描 {} 条：提炼 {}，拆分 {}，合并 {}，降权 {}，遗忘 {}",
                     report.scanned,
                     report.distilled,
+                    report.split,
                     report.merged,
                     report.superseded,
                     report.forgotten
@@ -1230,6 +1439,7 @@ impl Memories {
                 json!({
                     "scanned": report.scanned,
                     "distilled": report.distilled,
+                    "split": report.split,
                     "merged": report.merged,
                     "superseded": report.superseded,
                     "forgotten": report.forgotten,
@@ -1325,6 +1535,69 @@ mod tests {
             recall_count: 0,
             last_recalled_at: None,
         }
+    }
+
+    #[test]
+    fn split_is_lossless_and_bounded() {
+        // 60 行短句，总量超过 OVERSIZED_CHARS，且每行远小于 SPLIT_MAX_CHARS，
+        // 因此只会按「行 + 贪心打包」分组，不会触发句界/字符硬切。
+        let content: String = (1..=80)
+            .map(|i| format!("第 {i} 条独立事实：用户的偏好与项目状态要点。"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(content.chars().count() >= OVERSIZED_CHARS);
+
+        let segments = split_semantic_segments(&content, SPLIT_MAX_CHARS);
+        assert!(segments.len() >= 2, "应拆成多段：{}", segments.len());
+        for s in &segments {
+            assert!(
+                s.chars().count() <= SPLIT_MAX_CHARS,
+                "每段都不得超过上限，实得 {}",
+                s.chars().count()
+            );
+        }
+
+        // 无损：拆分前后的非空行集合必须完全一致
+        let before: BTreeSet<String> = content
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect();
+        let after: BTreeSet<String> = segments
+            .iter()
+            .flat_map(|s| s.lines())
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect();
+        assert_eq!(before, after, "拆分不得丢字或改字");
+    }
+
+    #[test]
+    fn split_handles_single_overlong_line_without_loss() {
+        let long = "很长的句子".repeat(400); // 2000 字，无句末标点
+        let segments = split_semantic_segments(&long, SPLIT_MAX_CHARS);
+        assert!(segments.len() >= 2);
+        let joined: String = segments.concat();
+        assert_eq!(joined, long, "字符硬切也必须无损");
+    }
+
+    #[test]
+    fn plan_splits_oversized_active_memory_before_other_actions() {
+        let big = "这是一条比较长的事实条目内容\n".repeat(120);
+        let item = LifecycleItem {
+            id: 9,
+            content: big,
+            importance: 0.6,
+            verified: true,
+            ..item(9, "占位", 0.5, 1)
+        };
+        let plan = plan_consolidation(&[item], &ConsolidationPolicy::default(), Utc::now());
+        assert!(
+            plan.iter().any(
+                |a| matches!(a, PlannedAction::Split { id: 9, segments } if segments.len() >= 2)
+            ),
+            "超大条目应被规划为无损拆分：{plan:?}"
+        );
     }
 
     #[test]

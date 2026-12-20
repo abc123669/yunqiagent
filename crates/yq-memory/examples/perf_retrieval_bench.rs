@@ -232,6 +232,7 @@ fn run_offline(scales: &[usize], queries: usize) -> OfflineReport {
                 ),
                 importance: 0.3 + ((i % 7) as f32) * 0.1,
                 created_at: now - Duration::hours((i % 720) as i64),
+                source: "bench".to_string(),
             })
             .collect();
         let route_ranks: Vec<(i64, i32, usize)> = candidates
@@ -285,6 +286,8 @@ fn run_offline(scales: &[usize], queries: usize) -> OfflineReport {
                         content: c.content.clone(),
                         unverified: false,
                         score: doc.score,
+                        created_at: c.created_at,
+                        source: c.source.clone(),
                         vector_rank: doc.vector_rank,
                         fulltext_rank: doc.fulltext_rank,
                         recency_rank: doc.recency_rank,

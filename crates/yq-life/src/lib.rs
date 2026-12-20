@@ -841,6 +841,7 @@ impl LifeLoop {
                 // 周期性后台记忆睡眠整理 + 关心线索自动收割（零模型成本，默认每 12 小时执行一次）
                 match consolidation::run_sleep_consolidation(
                     inner.store.pool(),
+                    Some(&inner.llm),
                     &yq_memory::ConsolidationPolicy::default(),
                     Utc::now(),
                     inner.cfg.consolidation_interval_hours,
@@ -853,6 +854,7 @@ impl LifeLoop {
                         tracing::info!(
                             scanned = out.consolidation.scanned,
                             distilled = out.consolidation.distilled,
+                            implicit = out.implicit_extracted,
                             merged = out.consolidation.merged,
                             superseded = out.consolidation.superseded,
                             forgotten = out.consolidation.forgotten,
