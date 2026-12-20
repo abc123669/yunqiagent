@@ -4842,18 +4842,22 @@ async fn cmd_serve(
                 };
 
                 // 流式收尾：把最后不足一块的余量发出去，否则尾部会丢
-                if let Some(tail) = stream_chunker.finish()
-                    && !tail.is_empty()
-                {
-                    let action = match msg_owned.kind {
-                        yq_qq::MessageKind::Group => {
-                            yq_onebot::Action::send_group_msg(msg_owned.group_id.unwrap_or(0), tail)
-                        }
-                        yq_qq::MessageKind::Private => {
-                            yq_onebot::Action::send_private_msg(msg_owned.user_id, tail)
-                        }
-                    };
-                    let _ = actions.send(action).await;
+                for tail in stream_chunker.finish() {
+                    if tail.is_empty() {
+                        continue;
+                    }
+                    for part in yq_qq::format_reply(&tail) {
+                        let action = match msg_owned.kind {
+                            yq_qq::MessageKind::Group => yq_onebot::Action::send_group_msg(
+                                msg_owned.group_id.unwrap_or(0),
+                                part,
+                            ),
+                            yq_qq::MessageKind::Private => {
+                                yq_onebot::Action::send_private_msg(msg_owned.user_id, part)
+                            }
+                        };
+                        let _ = actions.send(action).await;
+                    }
                 }
                 let streamed_total = stream_chunker.total();
                 tracing::info!(
@@ -5734,7 +5738,10 @@ async fn handle_official_message(
     };
 
     // 流式收尾：余量发出去，否则回复尾部会丢
-    if let Some(tail) = stream_chunker.finish() {
+    for tail in stream_chunker.finish() {
+        if tail.is_empty() {
+            continue;
+        }
         let _ = progress_tx.try_send(tail);
     }
     let streamed_total = stream_chunker.total();

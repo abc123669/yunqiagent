@@ -499,9 +499,32 @@ impl StreamChunker {
         None
     }
 
-    /// 收尾：把剩余文本取出（没有内容则 `None`）。
-    pub fn finish(&mut self) -> Option<String> {
-        self.take_buf()
+    /// 收尾：把剩余文本取出并切成不超过 `max_chars` 的若干块。
+    ///
+    /// 可能有多块（极端长回复），调用方需逐块发送。
+    pub fn finish(&mut self) -> Vec<String> {
+        let rest = std::mem::take(&mut self.buf);
+        self.last_flush = std::time::Instant::now();
+        if rest.trim().is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut cur = String::new();
+        for ch in rest.chars() {
+            cur.push(ch);
+            if cur.chars().count() >= self.max_chars {
+                let t = cur.trim();
+                if !t.is_empty() {
+                    out.push(t.to_string());
+                }
+                cur = String::new();
+            }
+        }
+        let t = cur.trim();
+        if !t.is_empty() {
+            out.push(t.to_string());
+        }
+        out
     }
 
     /// 已经流过多少字符——用于判断「是否真的投递过」，避免末尾把整段重发一遍。
@@ -510,12 +533,17 @@ impl StreamChunker {
     }
 
     fn take_buf(&mut self) -> Option<String> {
-        if self.buf.is_empty() {
+        let chars = self.buf.chars().count();
+        if chars == 0 {
             return None;
         }
-        let out = std::mem::take(&mut self.buf);
+        // 单条上限：超过 max_chars 只取前一段，剩余留到下一块 / 收尾
+        let take = chars.min(self.max_chars);
+        let taken: String = self.buf.chars().take(take).collect();
+        let rest: String = self.buf.chars().skip(take).collect();
+        self.buf = rest;
         self.last_flush = std::time::Instant::now();
-        let trimmed = out.trim();
+        let trimmed = taken.trim();
         if trimmed.is_empty() {
             None
         } else {
@@ -537,9 +565,9 @@ mod tests {
         // 攒到 min_chars 但间隔未到：仍不投
         assert!(c.push("，我在呢").is_none());
         // 强制收尾：剩余一次性给出
-        let rest = c.finish().expect("应有剩余");
-        assert_eq!(rest, "你好，我在呢");
-        assert!(c.finish().is_none(), "收尾后不应再有内容");
+        let rest = c.finish();
+        assert_eq!(rest, vec!["你好，我在呢"]);
+        assert!(c.finish().is_empty(), "收尾后不应再有内容");
     }
 
     #[test]
@@ -547,12 +575,15 @@ mod tests {
         let mut c = StreamChunker::new();
         let big = "字".repeat(1200);
         let out = c.push(&big).expect("超过 max_chars 必须立即切块");
-        assert!(
-            out.chars().count() >= 900,
-            "切块应足够大: {}",
+        assert_eq!(
+            out.chars().count(),
+            900,
+            "单块必须被截到上限，实得 {}",
             out.chars().count()
         );
-        assert!(c.finish().is_some(), "超出部分应留到收尾");
+        let rest = c.finish();
+        assert_eq!(rest.len(), 1, "剩余 300 字应成一块");
+        assert_eq!(rest[0].chars().count(), 300, "剩余部分应完整不丢字");
     }
 
     #[tokio::test]
