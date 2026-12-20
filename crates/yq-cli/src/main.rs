@@ -2121,11 +2121,19 @@ fn make_delegate_fn(
                         } else {
                             &r.version
                         };
+                        // 「可发现」必须等于「可调用」：没有适配器的执行器如实标注，
+                        // 不让小云列出来却派不出去。
+                        let availability =
+                            match (r.enabled, yq_hub::adapters::is_supported_executor(&r.name)) {
+                                (false, _) => "已停用",
+                                (true, false) => "无适配器·不可委派",
+                                (true, true) => "可委派",
+                            };
                         out.push_str(&format!(
                             "· {} [{}] {} 版本={} 更新于={}\n  能力={}\n",
                             r.name,
                             r.kind,
-                            if r.enabled { "已启用" } else { "已停用" },
+                            availability,
                             version,
                             r.updated_at.format("%m-%d %H:%M"),
                             r.capabilities
