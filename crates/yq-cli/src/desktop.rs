@@ -239,9 +239,28 @@ const TOOL_OPENERS: &[(&str, &str)] = &[
 pub(crate) struct ToolTextFilter {
     pending: String,
     close: Option<String>,
+    /// 正在吞掉 `[TOOL_CALLS] …` 协议块（Mistral 风格，无显式收尾标记）。
+    tool_calls: bool,
+    /// 块内是否已开始 JSON 值（`{` / `[`）
+    json_started: bool,
+    json_depth: i32,
 }
 impl ToolTextFilter {
     pub(crate) fn push(&mut self, delta: &str) -> String {
+        let incoming: String;
+        let delta: &str = if self.tool_calls {
+            // 正在吞掉一个 `[TOOL_CALLS] …` 协议块：只把块结束后
+            // 剩下的可见文本交给正常流程。
+            let rest = self.swallow_tool_calls(delta);
+            if rest.is_empty() {
+                return String::new();
+            }
+            incoming = rest;
+            &incoming
+        } else {
+            delta
+        };
+
         self.pending.push_str(delta);
         let mut visible = String::new();
         loop {
@@ -256,6 +275,19 @@ impl ToolTextFilter {
                 break;
             }
 
+            // `[TOOL_CALLS]`（Mistral 风格）没有收尾标记：进入吞噬态，
+            // 吞到该块的 JSON 值结束为止。不这么做的话，工具调用轮次
+            // 的原始协议文本会被流式发出去（用户看到 `[TOOL_CALLS] …`）。
+            if let Some(at) = self.pending.find("[TOOL_CALLS]") {
+                visible.push_str(&self.pending[..at]);
+                self.pending.drain(..at + "[TOOL_CALLS]".len());
+                self.tool_calls = true;
+                let rest = std::mem::take(&mut self.pending);
+                let leftover = self.swallow_tool_calls(&rest);
+                self.pending.push_str(&leftover);
+                continue;
+            }
+
             let next = TOOL_OPENERS
                 .iter()
                 .filter_map(|(open, close)| self.pending.find(open).map(|at| (at, *open, *close)))
@@ -267,7 +299,10 @@ impl ToolTextFilter {
                 continue;
             }
 
-            let openers: Vec<&str> = TOOL_OPENERS.iter().map(|(open, _)| *open).collect();
+            // `[TOOL_CALLS]` 没有收尾标记，但**部分到达**时必须先留住，
+            // 否则半截标记会被当普通文本吐出去（实测漏过 `[TOOL_CALL`）。
+            let mut openers: Vec<&str> = TOOL_OPENERS.iter().map(|(open, _)| *open).collect();
+            openers.push("[TOOL_CALLS]");
             let retained = suffix_prefix_len(&self.pending, &openers);
             let emit_end = self.pending.len() - retained;
             visible.push_str(&self.pending[..emit_end]);
@@ -277,19 +312,92 @@ impl ToolTextFilter {
         visible
     }
 
+    /// 吞掉 `[TOOL_CALLS] …` 块，返回块结束后的剩余文本。
+    ///
+    /// 两种实际形态：
+    /// · `[TOOL_CALLS] [{…}]`（JSON 数组）
+    /// · `[TOOL_CALLS]name[CALL_ID]id[ARGS]{…}`（名字 + 协议括号 + JSON）
+    fn swallow_tool_calls(&mut self, text: &str) -> String {
+        let mut rest = text;
+        loop {
+            if !self.json_started {
+                // 协议用方括号 token（TOOL_CALLS / CALL_ID / ARGS）不是 JSON
+                if let Some(after) = skip_protocol_bracket(rest) {
+                    rest = after;
+                    continue;
+                }
+                let trimmed = rest.trim_start();
+                if trimmed.starts_with('{') || trimmed.starts_with('[') {
+                    self.json_started = true;
+                    self.json_depth = 1;
+                    rest = &trimmed[1..];
+                    continue;
+                }
+                // 工具名、空白等：一律吞掉
+                rest = match rest.char_indices().nth(1) {
+                    Some((i, _)) => &rest[i..],
+                    None => return String::new(),
+                };
+                continue;
+            }
+
+            for (i, ch) in rest.char_indices() {
+                match ch {
+                    '{' | '[' => self.json_depth += 1,
+                    '}' | ']' => {
+                        self.json_depth -= 1;
+                        if self.json_depth <= 0 {
+                            self.tool_calls = false;
+                            self.json_started = false;
+                            self.json_depth = 0;
+                            return rest[i + ch.len_utf8()..].to_string();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            return String::new();
+        }
+    }
+
     pub(crate) fn finish(&mut self) -> String {
+        // 还处在 `[TOOL_CALLS]` 吞噬态 → 剩下的都是协议文本，不外发
+        if self.tool_calls {
+            self.pending.clear();
+            return String::new();
+        }
         let pending = std::mem::take(&mut self.pending);
         if self.close.is_some()
             || (pending.len() > 1
                 && TOOL_OPENERS
                     .iter()
                     .any(|(open, _)| open.starts_with(&pending)))
+            || (pending.len() > 1 && "[TOOL_CALLS]".starts_with(&pending))
         {
             String::new()
         } else {
             pending
         }
     }
+}
+
+/// 跳过 `[CALL_ID]` / `[ARGS]` / `[TOOL_CALLS]` 这类**协议**方括号 token。
+///
+/// 判定：`[` 与 `]` 之间只含大写字母和下划线。JSON 数组（含字符串/数字）
+/// 不会被误判。
+fn skip_protocol_bracket(mut s: &str) -> Option<&str> {
+    let trimmed = s.trim_start();
+    if !trimmed.starts_with('[') {
+        return None;
+    }
+    let inner = &trimmed[1..];
+    let end = inner.find(']')?;
+    let token = &inner[..end];
+    if token.is_empty() || !token.chars().all(|c| c.is_ascii_uppercase() || c == '_') {
+        return None;
+    }
+    s = &inner[end + 1..];
+    Some(s)
 }
 
 fn suffix_prefix_len(text: &str, candidates: &[&str]) -> usize {
@@ -378,5 +486,45 @@ mod tests {
         let mut partial = ToolTextFilter::default();
         assert_eq!(partial.push("answer<｜DSML｜ inv"), "answer");
         assert_eq!(partial.finish(), "");
+    }
+
+    #[test]
+    fn tool_calls_array_form_never_leaks() {
+        let mut f = ToolTextFilter::default();
+        let out = f.push(
+            "先看一下 [TOOL_CALLS] [{\"name\":\"bash\",\"arguments\":{\"command\":\"free -h\"}}] 完事",
+        );
+        assert!(!out.contains("TOOL_CALLS"), "协议块不得外泄: {out}");
+        assert!(!out.contains("free -h"), "工具参数不得外泄: {out}");
+        assert!(
+            out.contains("先看一下") && out.contains("完事"),
+            "可见文本要保留: {out}"
+        );
+        assert_eq!(f.finish(), "");
+    }
+
+    #[test]
+    fn tool_calls_mistral_form_never_leaks() {
+        let mut f = ToolTextFilter::default();
+        let text = "[TOOL_CALLS]bash[CALL_ID]cid-1[ARGS]{\"command\":\"free -h\"}";
+        assert_eq!(f.push(text), "");
+        assert_eq!(f.finish(), "");
+    }
+
+    #[test]
+    fn tool_calls_split_across_deltas_never_leaks() {
+        let mut f = ToolTextFilter::default();
+        // 协议标记被切成几段到达（实测漏过 `[TOOL_CALL`）
+        assert_eq!(f.push("好的，我"), "好的，我");
+        assert_eq!(f.push("[TOOL_"), "");
+        assert_eq!(f.push("CALLS]bash[ARGS]{\"command\":\"ls\"}"), "");
+        assert_eq!(f.finish(), "");
+    }
+
+    #[test]
+    fn tool_calls_block_does_not_swallow_following_sentence() {
+        let mut f = ToolTextFilter::default();
+        let out = f.push("[TOOL_CALLS] [{\"name\":\"bash\",\"arguments\":{}}]内存没问题");
+        assert_eq!(out, "内存没问题");
     }
 }
