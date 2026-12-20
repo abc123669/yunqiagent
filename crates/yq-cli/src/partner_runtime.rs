@@ -452,9 +452,108 @@ impl AsyncBurstDebouncer {
     }
 }
 
+/// 流式增量 → IM 分块投递器。
+///
+/// 目的：把「等整段生成完才看得到」改成「边生成边看」，但**不逐 token 刷屏**。
+/// 聚合策略：
+/// - 未到 `min_interval` 且不足 `min_chars` → 继续攒着；
+/// - 超过 `max_chars`（单条 IM 消息过长会被平台吞）→ 立即切块；
+/// - `finish()` 收尾把剩余部分取出来。
+#[derive(Debug, Clone)]
+pub struct StreamChunker {
+    min_interval: std::time::Duration,
+    min_chars: usize,
+    max_chars: usize,
+    buf: String,
+    last_flush: std::time::Instant,
+    total: usize,
+}
+
+impl Default for StreamChunker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StreamChunker {
+    pub fn new() -> Self {
+        Self {
+            min_interval: std::time::Duration::from_millis(900),
+            min_chars: 24,
+            max_chars: 900,
+            buf: String::new(),
+            last_flush: std::time::Instant::now(),
+            total: 0,
+        }
+    }
+
+    /// 喂入一个流式增量；满足投递条件时返回一块文本（已去掉首尾空白）。
+    pub fn push(&mut self, delta: &str) -> Option<String> {
+        self.buf.push_str(delta);
+        self.total += delta.chars().count();
+        let chars = self.buf.chars().count();
+        let due = self.last_flush.elapsed() >= self.min_interval;
+        if chars >= self.max_chars || (due && chars >= self.min_chars) {
+            return self.take_buf();
+        }
+        None
+    }
+
+    /// 收尾：把剩余文本取出（没有内容则 `None`）。
+    pub fn finish(&mut self) -> Option<String> {
+        self.take_buf()
+    }
+
+    /// 已经流过多少字符——用于判断「是否真的投递过」，避免末尾把整段重发一遍。
+    pub fn total(&self) -> usize {
+        self.total
+    }
+
+    fn take_buf(&mut self) -> Option<String> {
+        if self.buf.is_empty() {
+            return None;
+        }
+        let out = std::mem::take(&mut self.buf);
+        self.last_flush = std::time::Instant::now();
+        let trimmed = out.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stream_chunker_waits_for_interval_then_flushes_remainder() {
+        let mut c = StreamChunker::new();
+        // 不足最小字数：不投
+        assert!(c.push("你好").is_none());
+        assert_eq!(c.total(), 2);
+        // 攒到 min_chars 但间隔未到：仍不投
+        assert!(c.push("，我在呢").is_none());
+        // 强制收尾：剩余一次性给出
+        let rest = c.finish().expect("应有剩余");
+        assert_eq!(rest, "你好，我在呢");
+        assert!(c.finish().is_none(), "收尾后不应再有内容");
+    }
+
+    #[test]
+    fn stream_chunker_caps_oversized_chunk() {
+        let mut c = StreamChunker::new();
+        let big = "字".repeat(1200);
+        let out = c.push(&big).expect("超过 max_chars 必须立即切块");
+        assert!(
+            out.chars().count() >= 900,
+            "切块应足够大: {}",
+            out.chars().count()
+        );
+        assert!(c.finish().is_some(), "超出部分应留到收尾");
+    }
 
     #[tokio::test]
     async fn async_burst_debouncer_merges_rapid_messages_and_flushes_immediately_on_task() {

@@ -2367,6 +2367,9 @@ fn build_agent_from(
         prefix,
         memories,
         AgentConfig {
+            // 流式开启：IM 各端不再「等整段生成完才出声」，
+            // 配合入口的 on_delta 分块投递，首字延迟≈首 token 延迟。
+            streaming: true,
             compaction,
             ..AgentConfig::default()
         },
@@ -2406,10 +2409,24 @@ const MAX_TRACKED_SESSIONS: usize = 200;
 /// 走**现有回复通道**（官方路径的被动回复 / OneBot 路径的 send_msg），
 /// 遵循全仓统一的系统消息结构化风格（`✦ ◆ ◇ · ─`）。
 const OVERLOAD_TEXT: &str = "✦ 服务繁忙\n◇ 当前任务过多，请稍后再试";
-/// 会话忙时收到新消息的回执：不再拒绝，而是投递进插入收件箱。
+/// 会话忙时的回执。
 ///
-/// 用自然人设口吻一句话告知「已收到、稍后回」，不堆 `✦ ◇` 系统符号。
-const INSERT_RECEIPT_TEXT: &str = "收到了，我先把手上这事办完，就回你这条。";
+/// 旧版是一条**恒定**文案，每条都一样 → 用户读起来像系统回执，不像小云在说话。
+/// 现在按到达次序轮换口吻，让它像「她抽空回了一句」。
+static INSERT_RECEIPT_TURN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+const INSERT_RECEIPT_PHRASES: &[&str] = &[
+    "收到了，我先把手上这事办完就回你。",
+    "嗯，看到了——手头这步走完就回你这条。",
+    "好，我先把手里的弄完，马上回你。",
+    "记下了，等这事收个尾我就回你。",
+    "在呢，先让我把这步跑完，回头就说。",
+];
+
+fn insert_receipt_phrase() -> &'static str {
+    let n = INSERT_RECEIPT_TURN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) as usize;
+    INSERT_RECEIPT_PHRASES[n % INSERT_RECEIPT_PHRASES.len()]
+}
 
 /// 会话忙时的回执文案：本次投递发生丢弃时额外说明，避免用户误以为消息必达。
 fn insert_receipt_text(push: crate::insert::InsertPush) -> String {
@@ -2419,7 +2436,7 @@ fn insert_receipt_text(push: crate::insert::InsertPush) -> String {
             push.dropped_total
         )
     } else {
-        INSERT_RECEIPT_TEXT.to_string()
+        insert_receipt_phrase().to_string()
     }
 }
 
@@ -4764,6 +4781,10 @@ async fn cmd_serve(
                     vec![prep.memory_block.clone()]
                 };
 
+                // 流式分块投递：把「等整段生成完才出声」改成「边生成边发」，
+                // 但按最小间隔 + 最小字数聚合，不逐 token 刷屏。
+                let mut stream_chunker = partner_runtime::StreamChunker::new();
+
                 // 5c) 调 Agent（带动态区伙伴上下文，绝不污染固定区，串联请求级 correlation_id）
                 let turn_cid = yq_core::CorrelationId::generate();
                 let turn_span = tracing::info_span!(
@@ -4780,7 +4801,30 @@ async fn cmd_serve(
                             &injected,
                             Some(prep.dynamic_context.as_str()),
                             &merged_text,
-                            |_| {},
+                            |delta| {
+                                if let Some(chunk) = stream_chunker.push(delta) {
+                                    let action = match msg_owned.kind {
+                                        yq_qq::MessageKind::Group => {
+                                            yq_onebot::Action::send_group_msg(
+                                                msg_owned.group_id.unwrap_or(0),
+                                                chunk,
+                                            )
+                                        }
+                                        yq_qq::MessageKind::Private => {
+                                            yq_onebot::Action::send_private_msg(
+                                                msg_owned.user_id,
+                                                chunk,
+                                            )
+                                        }
+                                    };
+                                    if actions.try_send(action).is_err() {
+                                        tracing::debug!(
+                                            session = %key_owned,
+                                            "流式块投递失败：动作通道已满或已关闭"
+                                        );
+                                    }
+                                }
+                            },
                             |progress| {
                                 if let Some(text) = progress.render(false) {
                                     tracing::info!(
@@ -4796,6 +4840,28 @@ async fn cmd_serve(
                     .instrument(turn_span)
                     .await
                 };
+
+                // 流式收尾：把最后不足一块的余量发出去，否则尾部会丢
+                if let Some(tail) = stream_chunker.finish()
+                    && !tail.is_empty()
+                {
+                    let action = match msg_owned.kind {
+                        yq_qq::MessageKind::Group => {
+                            yq_onebot::Action::send_group_msg(msg_owned.group_id.unwrap_or(0), tail)
+                        }
+                        yq_qq::MessageKind::Private => {
+                            yq_onebot::Action::send_private_msg(msg_owned.user_id, tail)
+                        }
+                    };
+                    let _ = actions.send(action).await;
+                }
+                let streamed_total = stream_chunker.total();
+                tracing::info!(
+                    correlation_id = %turn_cid,
+                    session = %key_owned,
+                    streamed_chars = streamed_total,
+                    "流式投递统计（>0 表示本条回复已边生成边发出）"
+                );
                 let reply = match turn_result {
                     Ok(r) => r,
                     Err(e) => {
@@ -4880,8 +4946,12 @@ async fn cmd_serve(
                 }
 
                 // 5f) 气泡节奏拆分 + 分片发送（日常闲聊按拟人打字停顿拆 1~3 条，代码块原样保护）
-                let bubbles =
-                    prepare_reply_bubbles(&reply.text, &prep.route, &prep.reading, channel_kind);
+                // 流式已经边生成边发出去的内容，不再整段重发一遍（否则用户收到两遍）。
+                let bubbles = if streamed_total > 0 {
+                    Vec::new()
+                } else {
+                    prepare_reply_bubbles(&reply.text, &prep.route, &prep.reading, channel_kind)
+                };
                 if bubbles.is_empty() {
                     tracing::info!(
                         correlation_id = %turn_cid,
@@ -5625,6 +5695,8 @@ async fn handle_official_message(
         correlation_id = %turn_cid,
         session_id = %session_id
     );
+    // 流式分块投递：官方通道也「边生成边发」，不让用户等整段
+    let mut stream_chunker = partner_runtime::StreamChunker::new();
     let result = {
         use tracing::Instrument as _;
         yq_core::with_correlation_id(
@@ -5634,7 +5706,16 @@ async fn handle_official_message(
                 &injected,
                 Some(prep.dynamic_context.as_str()),
                 &text,
-                |_| {},
+                |delta| {
+                    if let Some(chunk) = stream_chunker.push(delta) {
+                        if progress_tx.try_send(chunk).is_err() {
+                            tracing::debug!(
+                                correlation_id = %turn_cid,
+                                "流式块投递失败：进度队列已满"
+                            );
+                        }
+                    }
+                },
                 |progress| {
                     if let Some(t) = progress.render(verbose) {
                         if progress_tx.try_send(t).is_err() {
@@ -5651,6 +5732,18 @@ async fn handle_official_message(
         .instrument(turn_span)
         .await
     };
+
+    // 流式收尾：余量发出去，否则回复尾部会丢
+    if let Some(tail) = stream_chunker.finish() {
+        let _ = progress_tx.try_send(tail);
+    }
+    let streamed_total = stream_chunker.total();
+    tracing::info!(
+        correlation_id = %turn_cid,
+        session = %key,
+        streamed_chars = streamed_total,
+        "流式投递统计（>0 表示本条回复已边生成边发出）"
+    );
 
     drop(progress_tx);
     let _ = sender.await;
@@ -5762,7 +5855,12 @@ async fn handle_official_message(
     }
 
     // ── 发送回复（可选发送守卫 + 经台账 + 气泡节奏拆分，保证不无痕丢失）──
-    let bubbles = prepare_reply_bubbles(&reply.text, &prep.route, &prep.reading, channel_kind);
+    // 流式已边生成边发出去的内容，不再整段重发一遍（否则用户收到两遍）。
+    let bubbles = if streamed_total > 0 {
+        Vec::new()
+    } else {
+        prepare_reply_bubbles(&reply.text, &prep.route, &prep.reading, channel_kind)
+    };
     if bubbles.is_empty() {
         tracing::info!(
             correlation_id = %turn_cid,
