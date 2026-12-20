@@ -98,6 +98,20 @@ pub fn try_acquire_message_permit() -> Option<OwnedSemaphorePermit> {
     gate().clone().try_acquire_owned().ok()
 }
 
+/// 等待一个全局许可（**有界**）。
+///
+/// 与 [`try_acquire_message_permit`] 的快速拒绝不同，这个是等待。
+/// 只用于「绝不能丢消息」的场景：用户（尤其本人）的消息常常是**强制截停**
+/// 或**改变项目方向**，被闸门丢掉或长时间延后都可能是事故。
+/// 超时返回 `None`，调用方必须照旧放行，不得丢弃消息。
+pub async fn acquire_message_permit(timeout: std::time::Duration) -> Option<OwnedSemaphorePermit> {
+    match tokio::time::timeout(timeout, gate().clone().acquire_owned()).await {
+        Ok(Ok(permit)) => Some(permit),
+        Ok(Err(_)) => None,
+        Err(_) => None,
+    }
+}
+
 pub fn foreground_busy() -> bool {
     let state = gate_state();
     state.sem.available_permits() < state.capacity

@@ -2404,11 +2404,6 @@ fn build_agent_from(
 /// 全部活跃时允许临时超限（逐出器下轮再试），绝不断掉正在跑的任务。
 const MAX_TRACKED_SESSIONS: usize = 200;
 
-/// 全局并发闸门满时的用户可见提示。
-///
-/// 走**现有回复通道**投递。刻意不用 `✦ ◇` 这类系统符号——用户明确要求
-/// 像和真人说话，不用机器腔。
-const OVERLOAD_TEXT: &str = "这会儿手上的事有点多，等我理一下再回你。";
 /// 每会话「运行中任务」计数（逐出保护，R20）。
 #[derive(Default)]
 struct ActiveCounts {
@@ -4608,20 +4603,26 @@ async fn cmd_serve(
                     return;
                 };
 
-                let Some(message_permit) = crate::gate::try_acquire_message_permit() else {
-                    tracing::warn!("全局并发闸门已满，快速拒绝消息（会话 {key_owned}）");
-                    let action = match msg_owned.kind {
-                        yq_qq::MessageKind::Group => yq_onebot::Action::send_group_msg(
-                            msg_owned.group_id.unwrap_or(0),
-                            OVERLOAD_TEXT,
-                        ),
-                        yq_qq::MessageKind::Private => {
-                            yq_onebot::Action::send_private_msg(msg_owned.user_id, OVERLOAD_TEXT)
-                        }
-                    };
-                    let _ = actions.send(action).await;
-                    return;
+                // 全局闸门只用来「限流」，绝不能用来「丢消息」：
+                // 用户（尤其本人）的消息常常是强制截停或改变方向，丢一条就完蛋。
+                // 拿不到许可就等；等到超时也照样放行——宁可短暂超额，也不能丢。
+                let message_permit = match crate::gate::try_acquire_message_permit() {
+                    Some(p) => Some(p),
+                    None => {
+                        tracing::warn!(
+                            session = %key_owned,
+                            "全局并发闸门已满：消息等待放行（不丢弃）"
+                        );
+                        crate::gate::acquire_message_permit(std::time::Duration::from_secs(60))
+                            .await
+                    }
                 };
+                if message_permit.is_none() {
+                    tracing::error!(
+                        session = %key_owned,
+                        "闸门等待超时：仍放行消息（丢弃比超额更不可接受）"
+                    );
+                }
                 let _message_permit = message_permit;
 
                 let active_guard = store.lock().await.begin_active(&key_owned);
@@ -5370,27 +5371,25 @@ async fn cmd_serve_official(probe: bool) -> Result<()> {
                     return;
                 };
 
-                let Some(message_permit) = crate::gate::try_acquire_message_permit() else {
-                    tracing::warn!("全局并发闸门已满，快速拒绝消息（会话 {key_owned}）");
-                    for (_part, body) in crate::notify::build_official_bodies(
-                        OVERLOAD_TEXT,
-                        &msg.message_id,
-                        || next_seq(&seq_counter),
-                        markdown_enabled,
-                    ) {
-                        let _ = match msg.scene {
-                            yq_qqofficial::adapter::Scene::Group => {
-                                api.send_group_message(
-                                    msg.group_openid.as_deref().unwrap_or(""),
-                                    &body,
-                                )
-                                .await
-                            }
-                            _ => api.send_c2c_message(&msg.user_openid, &body).await,
-                        };
+                // 全局闸门只用来「限流」，绝不能用来「丢消息」（同 OneBot 路径）：
+                // 本人消息常是强制截停/改方向，丢弃或长时间延后都可能是事故。
+                let message_permit = match crate::gate::try_acquire_message_permit() {
+                    Some(p) => Some(p),
+                    None => {
+                        tracing::warn!(
+                            session = %key_owned,
+                            "全局并发闸门已满：消息等待放行（不丢弃）"
+                        );
+                        crate::gate::acquire_message_permit(std::time::Duration::from_secs(60))
+                            .await
                     }
-                    return;
                 };
+                if message_permit.is_none() {
+                    tracing::error!(
+                        session = %key_owned,
+                        "闸门等待超时：仍放行消息（丢弃比超额更不可接受）"
+                    );
+                }
                 let _message_permit = message_permit;
 
                 let active_guard = store.lock().await.begin_active(&key_owned);
