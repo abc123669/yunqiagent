@@ -2292,12 +2292,16 @@ fn build_agent(
     let boundary = interactive_boundary(&cfg)?;
     // 前台联网取页：repl / tui 这条线也接真抓取（白名单来自 `[life]`）。
     let fetcher = fetcher_for(&cfg);
+    // 外部 Agent 协同：与 serve / serve-kenkin 一致地注入真委派回调（[hub] enabled 时），
+    // 让 repl / tui / gateway 这些入口也能「发现→委派→追踪」，而不是只有 QQ 能用。
+    // 无人值守委派的工作目录由 delegate 回调钉在 [hub].default_workspace。
+    let delegator = pool.as_ref().and_then(|p| delegator_for(&cfg, p));
     let agent = build_agent_from(
         cfg.llm,
         prefix,
         memories,
         pool,
-        None,
+        delegator,
         fetcher,
         None,
         boundary,
