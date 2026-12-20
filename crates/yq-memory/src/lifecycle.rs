@@ -1276,14 +1276,16 @@ impl Memories {
         if segments.len() < 2 {
             return Ok(Vec::new());
         }
-        let target = sqlx::query_as::<_, (String, Option<String>, f32)>(
-            "SELECT kind, scope, COALESCE(importance, 0.5) FROM memories
+        let target = sqlx::query_as::<_, (String, Option<String>, f32, String)>(
+            "SELECT kind, scope, COALESCE(importance, 0.5),
+                    COALESCE(meta->>'verification', 'unverified')
+             FROM memories
              WHERE id = $1 AND (expires_at IS NULL OR expires_at > now()) LIMIT 1",
         )
         .bind(id)
         .fetch_optional(&self.pool)
         .await?;
-        let Some((kind, scope, importance)) = target else {
+        let Some((kind, scope, importance, verification)) = target else {
             return Ok(Vec::new());
         };
 
@@ -1297,7 +1299,7 @@ impl Memories {
             let new_id: i64 = sqlx::query_scalar(
                 "INSERT INTO memories (kind, scope, content, importance, meta)
                  VALUES ($1, $2, $3, $4,
-                         jsonb_build_object('source','auto_split','verification','unverified','split_from', $5))
+                         jsonb_build_object('source','auto_split','verification', $6, 'split_from', $5))
                  RETURNING id",
             )
             .bind(&kind)
@@ -1305,6 +1307,7 @@ impl Memories {
             .bind(seg)
             .bind(importance)
             .bind(id)
+            .bind(&verification)
             .fetch_one(&mut *tx)
             .await?;
             ids.push(new_id);

@@ -274,7 +274,9 @@ const EXTRACT_MAX_FACTS: usize = 14;
 /// 模型调用超时（秒）。
 const EXTRACT_TIMEOUT_SECS: u64 = 90;
 /// 触发抽取所需的最小输入字符数（太短的碎片不值得花一次模型调用）。
-const EXTRACT_MIN_INPUT_CHARS: usize = 120;
+/// 取很低的阈值：真实对话一天通常远超；但哪怕十来句话也值得提炼一次，
+/// 成本上限由 EXTRACT_INPUT_CHARS 与 max_tokens 控制。
+const EXTRACT_MIN_INPUT_CHARS: usize = 40;
 
 /// 隐式抽取的系统提示：只产出稳定、可复用、对未来有用的事实。
 const EXTRACT_SYSTEM: &str = r#"你在为一位长期陪伴的个人伙伴做「隐式记忆」提炼。
