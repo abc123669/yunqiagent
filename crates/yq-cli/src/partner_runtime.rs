@@ -454,11 +454,14 @@ impl AsyncBurstDebouncer {
 
 /// 流式增量 → IM 分块投递器。
 ///
-/// 目的：把「等整段生成完才看得到」改成「边生成边看」，但**不逐 token 刷屏**。
+/// 目的：把「等整段生成完才看得到」改成「边生成边看」，同时**不碎、不劈坏 Markdown**。
+///
 /// 聚合策略：
-/// - 未到 `min_interval` 且不足 `min_chars` → 继续攒着；
-/// - 超过 `max_chars`（单条 IM 消息过长会被平台吞）→ 立即切块；
-/// - `finish()` 收尾把剩余部分取出来。
+/// - 未到 `min_interval` 或不足 `min_chars` → 继续攒着（宁可慢一点，也不拆成一堆碎句）；
+/// - 到达投递条件后**只在安全边界切**：句末标点 / 换行，且前缀里的代码块、行内 code、
+///   加粗标记都已闭合——否则 `**her` 和 `mes**` 会被拆到两条消息里，渲染直接坏掉；
+/// - 超过 `max_chars` 硬上限仍无安全边界 → 硬切（保底，避免单条被平台吞）；
+/// - `finish()` 收尾把剩余部分切成若干块。
 #[derive(Debug, Clone)]
 pub struct StreamChunker {
     min_interval: std::time::Duration,
@@ -478,8 +481,10 @@ impl Default for StreamChunker {
 impl StreamChunker {
     pub fn new() -> Self {
         Self {
-            min_interval: std::time::Duration::from_millis(900),
-            min_chars: 24,
+            // 门槛取得比「逐句」粗：实测 900ms / 24 字会把一条回复切成十几条，
+            // 阅读体验很散。1.8s / 100 字下一条普通回复大约 2~3 条。
+            min_interval: std::time::Duration::from_millis(1800),
+            min_chars: 100,
             max_chars: 900,
             buf: String::new(),
             last_flush: std::time::Instant::now(),
@@ -487,43 +492,36 @@ impl StreamChunker {
         }
     }
 
-    /// 喂入一个流式增量；满足投递条件时返回一块文本（已去掉首尾空白）。
+    /// 喂入一个流式增量；满足投递条件时返回一块文本。
     pub fn push(&mut self, delta: &str) -> Option<String> {
         self.buf.push_str(delta);
         self.total += delta.chars().count();
         let chars = self.buf.chars().count();
-        let due = self.last_flush.elapsed() >= self.min_interval;
-        if chars >= self.max_chars || (due && chars >= self.min_chars) {
-            return self.take_buf();
+        if chars >= self.max_chars {
+            return self.take_chunk(true);
+        }
+        if self.last_flush.elapsed() >= self.min_interval && chars >= self.min_chars {
+            return self.take_chunk(false);
         }
         None
     }
 
-    /// 收尾：把剩余文本取出并切成不超过 `max_chars` 的若干块。
+    /// 收尾：把剩余文本切成若干块（每块 ≤ `max_chars`）。
     ///
     /// 可能有多块（极端长回复），调用方需逐块发送。
     pub fn finish(&mut self) -> Vec<String> {
-        let rest = std::mem::take(&mut self.buf);
-        self.last_flush = std::time::Instant::now();
-        if rest.trim().is_empty() {
-            return Vec::new();
-        }
         let mut out = Vec::new();
-        let mut cur = String::new();
-        for ch in rest.chars() {
-            cur.push(ch);
-            if cur.chars().count() >= self.max_chars {
-                let t = cur.trim();
-                if !t.is_empty() {
-                    out.push(t.to_string());
-                }
-                cur = String::new();
+        loop {
+            let before = self.buf.len();
+            match self.take_chunk(true) {
+                Some(t) => out.push(t),
+                None => break,
+            }
+            if self.buf.len() >= before {
+                break;
             }
         }
-        let t = cur.trim();
-        if !t.is_empty() {
-            out.push(t.to_string());
-        }
+        self.last_flush = std::time::Instant::now();
         out
     }
 
@@ -532,15 +530,22 @@ impl StreamChunker {
         self.total
     }
 
-    fn take_buf(&mut self) -> Option<String> {
-        let chars = self.buf.chars().count();
-        if chars == 0 {
+    /// 取走一块。`force=true` 表示已到硬上限，必须切。
+    fn take_chunk(&mut self, force: bool) -> Option<String> {
+        let cut = match self.safe_prefix_len() {
+            Some(c) => c.min(self.max_chars),
+            None => {
+                if !force {
+                    return None;
+                }
+                self.buf.chars().count().min(self.max_chars)
+            }
+        };
+        if cut == 0 {
             return None;
         }
-        // 单条上限：超过 max_chars 只取前一段，剩余留到下一块 / 收尾
-        let take = chars.min(self.max_chars);
-        let taken: String = self.buf.chars().take(take).collect();
-        let rest: String = self.buf.chars().skip(take).collect();
+        let taken: String = self.buf.chars().take(cut).collect();
+        let rest: String = self.buf.chars().skip(cut).collect();
         self.buf = rest;
         self.last_flush = std::time::Instant::now();
         let trimmed = taken.trim();
@@ -549,6 +554,38 @@ impl StreamChunker {
         } else {
             Some(trimmed.to_string())
         }
+    }
+
+    /// 从尾往前找「句末标点 / 换行」作为切点，且该前缀里的 Markdown 标记必须已闭合；
+    /// 找不到就整段（整段闭合时）。
+    fn safe_prefix_len(&self) -> Option<usize> {
+        let chars: Vec<char> = self.buf.chars().collect();
+        for i in (0..chars.len()).rev() {
+            if matches!(chars[i], '。' | '！' | '？' | '…' | '\n' | '；') {
+                let prefix: String = chars[..=i].iter().collect();
+                if Self::markers_closed(&prefix) {
+                    return Some(i + 1);
+                }
+            }
+        }
+        if Self::markers_closed(&self.buf) {
+            return Some(chars.len());
+        }
+        None
+    }
+
+    /// 代码块 / 行内 code / 加粗是否都已闭合。
+    fn markers_closed(s: &str) -> bool {
+        if s.matches("```").count() % 2 != 0 {
+            return false;
+        }
+        if s.replace("```", "").matches('`').count() % 2 != 0 {
+            return false;
+        }
+        if s.matches("**").count() % 2 != 0 {
+            return false;
+        }
+        true
     }
 }
 
@@ -584,6 +621,45 @@ mod tests {
         let rest = c.finish();
         assert_eq!(rest.len(), 1, "剩余 300 字应成一块");
         assert_eq!(rest[0].chars().count(), 300, "剩余部分应完整不丢字");
+    }
+
+    #[test]
+    fn stream_chunker_never_splits_unclosed_bold() {
+        // 真机踩过：`**her` 和 `mes**` 被拆到两条消息，加粗渲染直接坏掉
+        let mut c = StreamChunker::new();
+        c.min_interval = std::time::Duration::from_millis(0);
+        c.min_chars = 1;
+        assert!(c.push("**her").is_none(), "加粗未闭合时不得切分");
+        let out = c.push("mes 主进程在涨**。").expect("闭合后应整段发出");
+        assert!(out.starts_with("**hermes"), "前半段必须一起带上: {out}");
+        assert!(out.ends_with("**。"), "闭合标记必须完整: {out}");
+    }
+
+    #[test]
+    fn stream_chunker_never_splits_inside_code_fence() {
+        let mut c = StreamChunker::new();
+        c.min_interval = std::time::Duration::from_millis(0);
+        c.min_chars = 1;
+        assert!(
+            c.push("```\ncode。\n").is_none(),
+            "代码块未闭合不得切分（即使中间有句末标点）"
+        );
+        let out = c.push("```\n收尾。").expect("代码块闭合后应发出");
+        assert!(out.contains("收尾。"), "闭合后应包含后续正文: {out}");
+    }
+
+    #[test]
+    fn stream_chunker_prefers_sentence_boundary() {
+        let mut c = StreamChunker::new();
+        c.min_interval = std::time::Duration::from_millis(0);
+        c.min_chars = 1;
+        // 长句 + 多个句末标点：应切在句末，而不是半句话中间
+        let out = c
+            .push("第一句说完了。第二句还没说完，被截")
+            .expect("应切在第一句末尾");
+        assert_eq!(out, "第一句说完了。");
+        let rest = c.finish();
+        assert_eq!(rest, vec!["第二句还没说完，被截"]);
     }
 
     #[tokio::test]
