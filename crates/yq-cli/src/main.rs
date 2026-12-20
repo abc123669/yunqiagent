@@ -4784,6 +4784,8 @@ async fn cmd_serve(
                 // 流式分块投递：把「等整段生成完才出声」改成「边生成边发」，
                 // 但按最小间隔 + 最小字数聚合，不逐 token 刷屏。
                 let mut stream_chunker = partner_runtime::StreamChunker::new();
+                // 「干活知会」限流：同一轮里工具连发时不刷屏
+                let mut last_progress_at = std::time::Instant::now();
 
                 // 5c) 调 Agent（带动态区伙伴上下文，绝不污染固定区，串联请求级 correlation_id）
                 let turn_cid = yq_core::CorrelationId::generate();
@@ -4832,6 +4834,33 @@ async fn cmd_serve(
                                         "进度: {}",
                                         yq_redact::redact_secrets(&text.replace('\n', " | "))
                                     );
+                                }
+                                // 「干活知会」：工具开跑就发一条简短进度（限流，不刷屏）
+                                if let Some(brief) = progress.render_brief()
+                                    && last_progress_at.elapsed()
+                                        >= std::time::Duration::from_secs(2)
+                                {
+                                    last_progress_at = std::time::Instant::now();
+                                    let action = match msg_owned.kind {
+                                        yq_qq::MessageKind::Group => {
+                                            yq_onebot::Action::send_group_msg(
+                                                msg_owned.group_id.unwrap_or(0),
+                                                brief,
+                                            )
+                                        }
+                                        yq_qq::MessageKind::Private => {
+                                            yq_onebot::Action::send_private_msg(
+                                                msg_owned.user_id,
+                                                brief,
+                                            )
+                                        }
+                                    };
+                                    if actions.try_send(action).is_err() {
+                                        tracing::debug!(
+                                            session = %key_owned,
+                                            "干活知会投递失败：动作通道已满"
+                                        );
+                                    }
                                 }
                             },
                             signal.clone(),
@@ -5701,6 +5730,8 @@ async fn handle_official_message(
     );
     // 流式分块投递：官方通道也「边生成边发」，不让用户等整段
     let mut stream_chunker = partner_runtime::StreamChunker::new();
+    // 「干活知会」限流：官方通道的 verbose 全量模式不开知会，避免重复刷屏
+    let mut last_progress_at = std::time::Instant::now();
     let result = {
         use tracing::Instrument as _;
         yq_core::with_correlation_id(
@@ -5728,6 +5759,14 @@ async fn handle_official_message(
                                 "进度队列已满，丢弃一条进度"
                             );
                         }
+                    }
+                    // 「干活知会」：verbose 已含工具通知，只在静默模式下补一条简短知会
+                    if !verbose
+                        && let Some(brief) = progress.render_brief()
+                        && last_progress_at.elapsed() >= std::time::Duration::from_secs(2)
+                    {
+                        last_progress_at = std::time::Instant::now();
+                        let _ = progress_tx.try_send(brief);
                     }
                 },
                 stop_signal,

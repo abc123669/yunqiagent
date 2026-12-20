@@ -437,6 +437,36 @@ impl RoundProgress {
         // 进度会进控制台、QQ 和桌面通道，这里再过一遍，保留换行。
         Some(yq_redact::redact_secrets(&lines.join("\n")))
     }
+
+    /// 面向 IM 的「干活知会」：只报**这一轮跑了哪些工具**。
+    ///
+    /// 不带 💭 思维链、不带「本轮 N 个工具」汇总头、去掉 `🔧/⚠️` 前导标记。
+    /// 目的：解决「看活的时候知都不知一声」——工具一开始跑，
+    /// 用户就知道她在动手，而不是干等到最后。
+    pub fn render_brief(&self) -> Option<String> {
+        if self.tool_notes.is_empty() {
+            return None;
+        }
+        let mut parts: Vec<String> = Vec::new();
+        for note in &self.tool_notes {
+            if note.framework {
+                continue;
+            }
+            let text = note.text.trim();
+            let text = text
+                .strip_prefix("🔧 ")
+                .or_else(|| text.strip_prefix("⚠️ "))
+                .unwrap_or(text)
+                .trim();
+            if !text.is_empty() {
+                parts.push(text.to_string());
+            }
+        }
+        if parts.is_empty() {
+            return None;
+        }
+        Some(parts.join("；"))
+    }
 }
 
 /// 一轮里待执行的工具调用（统一承载原生 / 文本两种协议来源）。
