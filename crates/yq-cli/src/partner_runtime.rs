@@ -129,8 +129,8 @@ pub async fn build_background_self_note(
     }
 
     // 3) Hub 近期完结的委派任务（008_agent_hub.sql：id 为 UUID，成功态为 succeeded）
-    if let Ok(rows) = sqlx::query_as::<_, (uuid::Uuid, String, String)>(
-        "SELECT id, status, goal FROM hub_tasks
+    if let Ok(rows) = sqlx::query_as::<_, (uuid::Uuid, String, String, Option<serde_json::Value>)>(
+        "SELECT id, status, goal, result FROM hub_tasks
          WHERE status IN ('succeeded', 'failed') AND finished_at IS NOT NULL AND finished_at > $1
          ORDER BY finished_at DESC LIMIT 3",
     )
@@ -138,14 +138,23 @@ pub async fn build_background_self_note(
     .fetch_all(pool)
     .await
     {
-        for (id, status, goal) in rows {
+        for (id, status, goal, result) in rows {
             let brief: String = goal.trim().chars().take(70).collect();
             let state_zh = if status == "succeeded" {
                 "已完成"
             } else {
                 "执行失败"
             };
-            notes.push(format!("后台任务 {id}（{state_zh}）：{brief}"));
+            let mut line = format!("后台任务 {id}（{state_zh}）：{brief}");
+            // 结果认知：把外部 Agent 的产出结论一并带进「同一个我」，
+            // 而不只是记下目标——这样小云能接着说「上次那件事结论是…」。
+            if let Some(res) = result {
+                let short: String = res.to_string().trim().chars().take(120).collect();
+                if !short.is_empty() && short != "null" {
+                    line.push_str(&format!("　结论：{short}"));
+                }
+            }
+            notes.push(line);
         }
     }
 
