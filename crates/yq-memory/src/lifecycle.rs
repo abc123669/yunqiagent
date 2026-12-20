@@ -504,7 +504,10 @@ pub fn plan_consolidation(
                     continue;
                 }
                 let sim = similarity(&keep.content, &other.content);
-                if sim >= policy.merge_threshold {
+                // 包含度：一条是另一条的前缀/子集时 Jaccard 会偏低（分母被长文撑大），
+                // 但内容其实重复。用 containment（交集 / 较短一侧）补足，>= 0.95 视为重复。
+                let contained = containment(&keep.content, &other.content) >= 0.95;
+                if sim >= policy.merge_threshold || contained {
                     touched.insert(other.id);
                     actions.push(PlannedAction::Archive {
                         id: other.id,
@@ -1296,6 +1299,23 @@ impl Memories {
             if seg.is_empty() {
                 continue;
             }
+            // 跳过与现有生效记忆完全同文的段：批量导入/重复拆分会产生同文副本，
+            // 若不拦，拆分反而把一份内容复制成多条（实测生产库出现多对 1.00 重复）。
+            let dup: Option<i64> = sqlx::query_scalar(
+                "SELECT id FROM memories
+                 WHERE kind = $1 AND scope IS NOT DISTINCT FROM $2 AND content = $3
+                   AND (expires_at IS NULL OR expires_at > now())
+                 LIMIT 1",
+            )
+            .bind(&kind)
+            .bind(&scope)
+            .bind(seg)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if dup.is_some() {
+                tracing::debug!("拆分跳过与现有记忆同文的段");
+                continue;
+            }
             let new_id: i64 = sqlx::query_scalar(
                 "INSERT INTO memories (kind, scope, content, importance, meta)
                  VALUES ($1, $2, $3, $4,
@@ -1600,6 +1620,23 @@ mod tests {
                 |a| matches!(a, PlannedAction::Split { id: 9, segments } if segments.len() >= 2)
             ),
             "超大条目应被规划为无损拆分：{plan:?}"
+        );
+    }
+
+    #[test]
+    fn plan_merges_prefix_duplicates_that_jaccard_misses() {
+        // 短条目是长条目的前缀：Jaccard 因分母被长文撑大而偏低，
+        // 但内容确实重复——必须靠 containment 兜住。
+        let long = "用户画像：补偿称号只给永久；重活写代码派子代理；MC 架构单入口；Git 走 Gitea；\
+                    QQ 官方 bot 两个；界面 Apple 风；GitHub 授权；云栖 14 岁；AI 偏好免费模型。";
+        let short = "用户画像：补偿称号只给永久；重活写代码派子代理；MC 架构单入口。";
+        let a = item(1, long, 0.7, 5);
+        let b = item(2, short, 0.7, 1);
+        let plan = plan_consolidation(&[a, b], &ConsolidationPolicy::default(), Utc::now());
+        assert!(
+            plan.iter()
+                .any(|x| matches!(x, PlannedAction::Archive { .. })),
+            "前缀重复应被合并：{plan:?}"
         );
     }
 
