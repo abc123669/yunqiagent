@@ -507,6 +507,15 @@ pub fn plan_consolidation(
                 // 包含度：一条是另一条的前缀/子集时 Jaccard 会偏低（分母被长文撑大），
                 // 但内容其实重复。用 containment（交集 / 较短一侧）补足，>= 0.95 视为重复。
                 let contained = containment(&keep.content, &other.content) >= 0.95;
+                tracing::debug!(
+                    keep = keep.id,
+                    other = other.id,
+                    sim = sim,
+                    contained,
+                    kind = %keep.kind,
+                    scope = ?keep.scope,
+                    "记忆重复合并判定"
+                );
                 if sim >= policy.merge_threshold || contained {
                     touched.insert(other.id);
                     actions.push(PlannedAction::Archive {
@@ -1638,6 +1647,29 @@ mod tests {
                 .any(|x| matches!(x, PlannedAction::Archive { .. })),
             "前缀重复应被合并：{plan:?}"
         );
+    }
+
+    #[test]
+    fn plan_merges_identical_entries_down_to_one() {
+        // 三条完全同文的记忆（批量导入/重复拆分的典型产物）必须只留一条。
+        let content = "相同内容".repeat(200);
+        let a = item(1, &content, 0.7, 5);
+        let b = item(2, &content, 0.7, 4);
+        let c = item(3, &content, 0.7, 3);
+        let plan = plan_consolidation(&[a, b, c], &ConsolidationPolicy::default(), Utc::now());
+        let merges = plan
+            .iter()
+            .filter(|x| {
+                matches!(
+                    x,
+                    PlannedAction::Archive {
+                        reason: ArchiveReason::MergedInto { .. },
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert!(merges >= 2, "三条同文应合并掉两条，实得 {merges}：{plan:?}");
     }
 
     #[test]
