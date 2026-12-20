@@ -2054,28 +2054,34 @@ pub(crate) fn announce_workspace_boundary(agent: &Agent) {
     }
 }
 
-/// `DelegateRequest` → `SubmitRequest`（纯函数，可单测）。
+/// 把「提交」动作的入参拼成 Hub `SubmitRequest`（纯函数，可单测）。
 ///
 /// context 拼进 goal 摘要（Hub 只有 goal 一列携带指令）；
+/// executor 缺省/空白一律回落到 `auto`（由 Hub 按能力自动路由）；
 /// source 固定 `companion_delegate`，与 CLI/心跳提交的任务区分。
 fn delegate_submit_request(
-    req: yq_core::tools::delegate::DelegateRequest,
+    goal: String,
+    context: Option<String>,
+    executor: Option<String>,
+    correlation_id: Option<String>,
     workspace: &str,
 ) -> yq_hub::SubmitRequest {
-    let goal = match req.context.as_deref().map(str::trim) {
-        Some(ctx) if !ctx.is_empty() => format!("{}\n\n背景：{}", req.goal, ctx),
-        _ => req.goal,
+    let goal = match context.as_deref().map(str::trim) {
+        Some(ctx) if !ctx.is_empty() => format!("{}\n\n背景：{}", goal, ctx),
+        _ => goal,
     };
     yq_hub::SubmitRequest {
         goal,
         workspace: workspace.to_string(),
-        executor: DELEGATE_EXECUTOR.to_string(),
+        executor: executor
+            .map(|e| e.trim().to_string())
+            .filter(|e| !e.is_empty())
+            .unwrap_or_else(|| DELEGATE_EXECUTOR.to_string()),
         model: None,
         timeout_seconds: None,
         idempotency_key: None,
         source: "companion_delegate".into(),
-        correlation_id: req
-            .correlation_id
+        correlation_id: correlation_id
             .or_else(|| yq_core::current_correlation_id().map(|c| c.into_string())),
     }
 }
@@ -2090,25 +2096,118 @@ fn make_delegate_fn(
     default_workspace: String,
 ) -> yq_core::tools::delegate::DelegateFn {
     use yq_core::tools::delegate::BoxFuture;
+    use yq_core::tools::delegate::DelegateRequest;
     let hub = Arc::new(yq_hub::Hub::new(pool));
     Arc::new(move |req| {
         let hub = Arc::clone(&hub);
         let workspace_root = default_workspace.clone();
         Box::pin(async move {
-            // 陪伴委派无人值守：工作目录钉在 [hub].default_workspace，不能改指别处。
-            let workspace = match yq_core::tools::unattended_workspace(
-                std::path::Path::new(&workspace_root),
-                std::path::Path::new(""),
-            ) {
-                Ok(path) => path.to_string_lossy().into_owned(),
-                Err(error) => return Err(format!("委派工作区被拒绝: {error}")),
-            };
-            let request = delegate_submit_request(req, &workspace);
-            hub.manager
-                .spawn_task(request)
-                .await
-                .map(|id| id.to_string())
-                .map_err(|e| e.to_string())
+            match req {
+                // ── 可发现：有哪些外部 Agent、各有什么本事 ────────────────
+                DelegateRequest::ListExecutors => {
+                    let rows = hub
+                        .store
+                        .as_ref()
+                        .list_executors()
+                        .await
+                        .map_err(|e| format!("读取外部 Agent 清单失败：{e}"))?;
+                    if rows.is_empty() {
+                        return Ok("当前没有已注册的外部 Agent。".to_string());
+                    }
+                    let mut out = String::from("可用外部 Agent：\n");
+                    for r in rows {
+                        let version = if r.version.trim().is_empty() {
+                            "-"
+                        } else {
+                            &r.version
+                        };
+                        out.push_str(&format!(
+                            "· {} [{}] {} 版本={} 更新于={}\n  能力={}\n",
+                            r.name,
+                            r.kind,
+                            if r.enabled { "已启用" } else { "已停用" },
+                            version,
+                            r.updated_at.format("%m-%d %H:%M"),
+                            r.capabilities
+                        ));
+                    }
+                    out.push_str(
+                        "用法：action=submit 时用 executor 指定其中一个；不填则自动路由。",
+                    );
+                    Ok(out)
+                }
+                // ── 可调用：异步提交，立即返回任务号（不等待） ────────────
+                DelegateRequest::Submit {
+                    goal,
+                    context,
+                    executor,
+                    correlation_id,
+                } => {
+                    // 陪伴委派无人值守：工作目录钉在 [hub].default_workspace。
+                    let workspace = match yq_core::tools::unattended_workspace(
+                        std::path::Path::new(&workspace_root),
+                        std::path::Path::new(""),
+                    ) {
+                        Ok(path) => path.to_string_lossy().into_owned(),
+                        Err(error) => return Err(format!("委派工作区被拒绝: {error}")),
+                    };
+                    let request = delegate_submit_request(
+                        goal,
+                        context,
+                        executor,
+                        correlation_id,
+                        &workspace,
+                    );
+                    hub.manager
+                        .spawn_task(request)
+                        .await
+                        .map(|id| {
+                            format!(
+                                "{{\"task_id\":\"{id}\",\"status\":\"submitted\"}}\n\
+                                 任务已入队异步执行，用 action=status + 任务号查进度与结论；\n\
+                                 当前结果尚不存在，不要声称任务已完成。"
+                            )
+                        })
+                        .map_err(|e| {
+                            format!(
+                                "委派提交失败：{e}。请不要声称任务已委派或已完成；\
+                                 可直接自行执行该步骤，或告知用户委派暂不可用。"
+                            )
+                        })
+                }
+                // ── 可追踪：按任务号查状态与最近事件 ────────────────────
+                DelegateRequest::TaskStatus { task_id } => {
+                    let id = uuid::Uuid::parse_str(&task_id)
+                        .map_err(|_| format!("任务号格式不对：{task_id}"))?;
+                    let store = hub.store.as_ref();
+                    let task = store
+                        .get_task(id)
+                        .await
+                        .map_err(|e| e.to_string())?
+                        .ok_or_else(|| format!("没有找到任务 {task_id}"))?;
+                    let mut out = format!(
+                        "任务 {}：状态={} 执行器={}\n目标：{}\n",
+                        task.id,
+                        task.status.as_str(),
+                        task.executor,
+                        task.goal.chars().take(200).collect::<String>()
+                    );
+                    if let Some(err) = task.error.as_deref() {
+                        out.push_str(&format!("失败原因：{err}\n"));
+                    }
+                    let events = store
+                        .events_after(id, 0, 10)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    if !events.is_empty() {
+                        out.push_str("最近事件：\n");
+                        for ev in events.iter().rev() {
+                            out.push_str(&format!("- [{}] {} {}\n", ev.seq, ev.kind, ev.data));
+                        }
+                    }
+                    Ok(out)
+                }
+            }
         }) as BoxFuture<'static, Result<String, String>>
     })
 }
@@ -7367,11 +7466,10 @@ mod hub_cli_tests {
     #[test]
     fn delegate_submit_request_merges_context_into_goal() {
         let req = delegate_submit_request(
-            yq_core::tools::delegate::DelegateRequest {
-                goal: "把 README 翻译成中文".into(),
-                context: Some("仓库在 /srv/yunqi".into()),
-                correlation_id: None,
-            },
+            "把 README 翻译成中文".into(),
+            Some("仓库在 /srv/yunqi".into()),
+            None,
+            None,
             "/workspace",
         );
         assert!(req.goal.contains("把 README 翻译成中文"));
@@ -7396,12 +7494,22 @@ mod hub_cli_tests {
         let delegator: yq_core::tools::delegate::DelegateFn = Arc::new(move |req| {
             let mgr = Arc::clone(&manager_for_tool);
             Box::pin(async move {
-                let mut submit = delegate_submit_request(req, "/tmp");
+                let (goal, context, executor, correlation_id) = match req {
+                    yq_core::tools::delegate::DelegateRequest::Submit {
+                        goal,
+                        context,
+                        executor,
+                        correlation_id,
+                    } => (goal, context, executor, correlation_id),
+                    other => return Err(format!("该用例只测试 submit，收到 {other:?}")),
+                };
+                let mut submit =
+                    delegate_submit_request(goal, context, executor, correlation_id, "/tmp");
                 // 用不存在的执行器触发完整的入队 -> 监督 -> start_failed 落库闭环，验证同 correlation_id 与分类
                 submit.executor = "unknown-exec".into();
                 mgr.spawn_task(submit)
                     .await
-                    .map(|id| id.to_string())
+                    .map(|id| format!("{{\"task_id\":\"{id}\",\"status\":\"submitted\"}}"))
                     .map_err(|e| e.to_string())
             }) as BoxFuture<'static, Result<String, String>>
         });
@@ -7412,6 +7520,7 @@ mod hub_cli_tests {
         let out = yq_core::with_correlation_id(
             turn_cid.clone(),
             tool.execute(serde_json::json!({
+                "action": "submit",
                 "goal": "排查构建失败原因",
                 "context": "来自 REPL/Gateway 回合"
             })),
@@ -7467,16 +7576,34 @@ mod hub_cli_tests {
     fn delegate_submit_request_without_context_keeps_goal_verbatim() {
         // 空/None context 不得往 goal 里注入"背景："尾巴（污染执行器输入）。
         for ctx in [None, Some("   ".into()), Some("".into())] {
-            let req = delegate_submit_request(
-                yq_core::tools::delegate::DelegateRequest {
-                    goal: "跑测试".into(),
-                    context: ctx.clone(),
-                    correlation_id: None,
-                },
-                ".",
-            );
+            let req = delegate_submit_request("跑测试".into(), ctx.clone(), None, None, ".");
             assert_eq!(req.goal, "跑测试", "context={ctx:?} 应保持 goal 原样");
         }
+    }
+
+    #[test]
+    fn delegate_submit_request_defaults_executor_and_honours_explicit_one() {
+        // 不指定执行器 → auto（Hub 按能力自动路由）
+        let auto = delegate_submit_request("整理日志".into(), None, None, None, "/workspace");
+        assert_eq!(auto.executor, "auto");
+
+        // 显式指定 → 原样透传；空白视为未指定
+        let named = delegate_submit_request(
+            "整理日志".into(),
+            None,
+            Some("codex-cli".into()),
+            None,
+            "/workspace",
+        );
+        assert_eq!(named.executor, "codex-cli");
+        let blank = delegate_submit_request(
+            "整理日志".into(),
+            None,
+            Some("   ".into()),
+            None,
+            "/workspace",
+        );
+        assert_eq!(blank.executor, "auto");
     }
 
     #[test]

@@ -526,20 +526,27 @@ mod registry_tests {
             "零参版本必须等价于占位态"
         );
         assert!(placeholder.contains("占位实现"));
-        // 真委派态：delegate 描述换成异步提交文案，其余工具字节不变。
+
+        // 真委派态：delegate 描述换成三动作（可发现/可调用/可追踪）文案。
         let active = ToolRegistry::render_for_prefix_with_memory_state(true);
-        assert!(active.contains("立即返回任务号"));
+        assert!(active.contains("list") && active.contains("submit") && active.contains("status"));
         assert!(!active.contains("占位实现"));
-        // 差异只允许出现在 delegate description 一行：
-        // 除该行为前，两渲染必须逐字节同prefix。
-        let ph_lines: Vec<&str> = placeholder.lines().collect();
-        let ac_lines: Vec<&str> = active.lines().collect();
-        assert_eq!(ph_lines.len(), ac_lines.len());
-        let diffs: Vec<usize> = (0..ph_lines.len())
-            .filter(|i| ph_lines[*i] != ac_lines[*i])
-            .collect();
-        assert_eq!(diffs.len(), 1, "只允许 delegate 描述一行不同: {diffs:?}");
-        assert!(ph_lines[diffs[0]].starts_with("description="));
+
+        // 差异只允许出现在 delegate 工具的 description：把真描述换回占位描述后，
+        // 两渲染必须逐字节相同（KV-cache 固定区只在「重启边界」整体变化）。
+        let ph_desc = crate::tools::delegate::DelegateTool::new()
+            .definition()
+            .description;
+        let dummy: crate::tools::delegate::DelegateFn =
+            std::sync::Arc::new(|_req| Box::pin(async { Ok(String::new()) }));
+        let ac_desc = crate::tools::delegate::DelegateTool::with_delegator(dummy)
+            .definition()
+            .description;
+        assert_eq!(
+            active.replace(&ac_desc, &ph_desc),
+            placeholder,
+            "除 delegate 描述外，固定区必须逐字节一致"
+        );
         assert!(ToolRegistry::new_default().workspace_boundary().is_none());
     }
 

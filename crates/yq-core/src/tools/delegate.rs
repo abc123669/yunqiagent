@@ -1,17 +1,21 @@
 // SPDX-License-Identifier: BUSL-1.1
 // Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
 
-//! delegate 工具 —— 子代理委派（Unified Agent Hub 真接线）
+//! delegate 工具 —— 与外部 AI Agent 协同（可发现 / 可调用 / 可追踪）
 //!
-//! 依赖方向约束：yq-core **不能**依赖 yq-hub，所以委派出口是注入的
+//! 小云不亲自干重活：她**发现**可用的外部 Agent、把任务**异步委派**出去、
+//! 再**追踪**结果并理解结论。外部 Agent 是她能力的延伸，不是她的大脑。
+//!
+//! 依赖方向约束：yq-core **不能**依赖 yq-hub，所以出口是注入的
 //! [`DelegateFn`] 回调（与 yq-life 的 `SubmitFn` 同构）：
 //!   · `Some(f)` —— hub 可用：真提交到 Unified Agent Hub，**立即返回任务号**，
 //!     绝不等待任务完成（陪伴不阻塞红线）；
 //!   · `None`    —— 未接线（repl / tui / 测试）：保持诚实占位失败
-//!     （2026-11-09 审计基调：宁可失败，绝不伪造"已委派"）。
+//!     （2026-11-09 审计基调：宁可失败，绝不伪造「已委派」）。
 //!
-//! 子代理中间过程（工具调用流水、冗长输出）不属于本工具的返回——
-//! 主 Agent 只拿到任务号 + 一句进模型上下文的关键诚实约束。
+//! 三个动作：`list`（可发现）、`submit`（可调用）、`status`（可追踪）。
+//! 子代理中间过程（工具调用流水、冗长输出）不属于工具返回——
+//! 主 Agent 只拿到结论摘要或状态。
 
 use std::future::Future;
 use std::pin::Pin;
@@ -27,15 +31,26 @@ use crate::error::ToolError;
 /// 与 yq-life 同构的 boxed future 别名（不引入 futures 依赖）。
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// 委派请求 —— 与 yq-hub 的 `SubmitRequest` 解耦的最小入参面。
+/// 委派请求 —— 与 yq-hub 解耦的最小入参面。
+///
+/// 三动作对应「外部 Agent 是可发现 / 可调用 / 可追踪的能力延伸」：
+///   · [`DelegateRequest::ListExecutors`] —— 有哪些外部 Agent、各有什么本事、是否启用；
+///   · [`DelegateRequest::Submit`] —— 把一件事异步交出去（立即返回任务号，不等待）；
+///   · [`DelegateRequest::TaskStatus`] —— 按任务号看进度与结论。
 #[derive(Debug, Clone)]
-pub struct DelegateRequest {
-    /// 委派目标（已含背景摘要拼接，接线方负责格式化）
-    pub goal: String,
-    /// 可选背景信息
-    pub context: Option<String>,
-    /// 透传自当前 REPL / Gateway / QQ / Agent 请求作用域的关联 ID。
-    pub correlation_id: Option<String>,
+pub enum DelegateRequest {
+    /// 可发现：列出可用外部 Agent（能力 / 启用状态 / 最近探活）。
+    ListExecutors,
+    /// 可调用：提交任务，立即返回任务号（不等待完成）。
+    Submit {
+        goal: String,
+        context: Option<String>,
+        /// 指定执行器（如 `codex-cli` / `claude-code`）；`None` 由 Hub 按能力自动路由。
+        executor: Option<String>,
+        correlation_id: Option<String>,
+    },
+    /// 可追踪：按任务号查状态与结论。
+    TaskStatus { task_id: String },
 }
 
 /// 委派回调：`Ok(task_id)` = Hub 已受理（提交即返回语义，不等待执行完成）。
@@ -51,21 +66,26 @@ pub struct DelegateTool {
 }
 
 /// 参数 JSON Schema —— 编译期字面量，直接进固定区。
-const DELEGATE_INPUT_SCHEMA: &str = r#"{"type":"object","properties":{"goal":{"type":"string","description":"委派给子代理的目标"},"context":{"type":"string","description":"必要的背景信息，可选"}},"required":["goal"]}"#;
+const DELEGATE_INPUT_SCHEMA: &str = r#"{"type":"object","properties":{
+"action":{"type":"string","enum":["list","submit","status"],"description":"list=列出可用外部 Agent；submit=异步委派任务；status=按任务号查进度与结论"},
+"goal":{"type":"string","description":"submit 必填：要委派给外部 Agent 的目标"},
+"context":{"type":"string","description":"可选背景信息"},
+"executor":{"type":"string","description":"submit 可选：指定执行器名（如 codex-cli / claude-code）；不填则由 Hub 按能力自动路由"},
+"task_id":{"type":"string","description":"status 必填：任务号"}
+},"required":["action"]}"#;
 
 /// 无委派器时的工具描述（占位披露，与诚实失败语义一致）。
-const PLACEHOLDER_DESCRIPTION: &str = "把子任务委派给子代理（当前为占位实现：真实执行尚未接入 Unified Agent Hub，调用会返回未实现错误，请勿当作已完成）";
+const PLACEHOLDER_DESCRIPTION: &str = "与外部 AI Agent 协同（当前为占位实现：真实执行尚未接入 Unified Agent Hub，list / submit / status 都会返回未实现错误，请勿当作已完成）";
 
-/// 有委派器时的工具描述（异步提交语义 + 内嵌诚实约束）。
+/// 有委派器时的工具描述。
 ///
-/// ## 固定区字节稳定性说明
-///
-/// `description` 是**运行时值**：接入 hub 后它从占位文案变为本文案。
-/// `ToolRegistry::render_for_prefix_with_memory()`（文本协议固定区）始终用
-/// `new_default()` 的占位态渲染，字节不变；原生协议的 tools 数组来自实际
-/// 注册表，会带本描述 —— 两者只在"serve 启停 hub"这一重启边界整体变化，
-/// 会话内稳定，KV-cache 前缀不因运行时翻转而抖动（可接受的代价）。
-const ACTIVE_DESCRIPTION: &str = "把子任务委派给 Unified Agent Hub 异步后台执行：调用立即返回任务号。任务进度与终态在 Tasks 页面按任务号查看；当前结果尚不存在，不要声称任务已完成";
+/// 小云不亲自干重活，而是**发现 → 委派 → 追踪 → 理解结果**；
+/// 外部 Agent 是她的能力延伸，不是她的大脑。
+const ACTIVE_DESCRIPTION: &str = "与外部 AI Agent 协同（可发现/可调用/可追踪）：
+· action=list：列出可用外部 Agent 及其能力、启用状态与最近探活，据此挑最合适的；
+· action=submit：把重活异步委派出去，立即返回任务号；可指定 executor，不填则由 Hub 按能力自动路由；
+· action=status：按任务号查进度与结论。
+任务在后台执行，提交时结果尚不存在——不要声称已完成；需要结论时用 status 查，或等后台把结果送回来。";
 
 /// 单条结论的最大字符数（超出截断，防止摘要膨胀）。
 const MAX_FINDING_CHARS: usize = 500;
@@ -183,38 +203,51 @@ impl Tool for DelegateTool {
     }
 
     async fn execute(&self, args: Value) -> Result<String, ToolError> {
-        let goal = args
-            .get("goal")
+        let action = args
+            .get("action")
             .and_then(|v| v.as_str())
-            .ok_or(ToolError::MissingArgument("goal"))?;
-        let context = args
-            .get("context")
-            .and_then(|v| v.as_str())
-            .map(str::to_owned);
+            .unwrap_or("list");
+        let req = match action {
+            "submit" => {
+                let goal = args
+                    .get("goal")
+                    .and_then(|v| v.as_str())
+                    .ok_or(ToolError::MissingArgument("goal"))?;
+                DelegateRequest::Submit {
+                    goal: goal.to_string(),
+                    context: args
+                        .get("context")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_owned),
+                    executor: args
+                        .get("executor")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_owned),
+                    correlation_id: crate::error::current_correlation_id().map(|c| c.into_string()),
+                }
+            }
+            "status" => {
+                let task_id = args
+                    .get("task_id")
+                    .and_then(|v| v.as_str())
+                    .ok_or(ToolError::MissingArgument("task_id"))?;
+                DelegateRequest::TaskStatus {
+                    task_id: task_id.to_string(),
+                }
+            }
+            _ => DelegateRequest::ListExecutors,
+        };
 
         let Some(delegator) = &self.delegator else {
             // 未接线态：诚实失败远好于伪造成果（2026-11-09 审计教训）。
-            return Err(ToolError::Other(format!(
-                "delegate 尚未接入真实子代理执行（目标已记录：{}）。当前无法委派，请不要声称任务已委派或已完成；可直接自行执行该步骤，或告知用户此能力尚未就绪。",
-                goal.chars().take(120).collect::<String>()
-            )));
+            return Err(ToolError::Other(
+                "外部 Agent 协同尚未接入 Unified Agent Hub：list / submit / status 当前都不可用。\
+                 请不要声称已列出、已委派或已查到；可直接自行执行该步骤，或告知用户此能力尚未就绪。"
+                    .to_string(),
+            ));
         };
 
-        // 只提交，**绝不等待任务完成**（陪伴不阻塞红线）：
-        // 回调内部是 Hub 的 spawn_task —— INSERT + tokio::spawn 后立即返回。
-        let request = DelegateRequest {
-            goal: goal.to_string(),
-            context,
-            correlation_id: crate::error::current_correlation_id().map(|c| c.into_string()),
-        };
-        match delegator(request).await {
-            Ok(task_id) => Ok(format!(
-                "{{\"task_id\":\"{task_id}\",\"status\":\"submitted\"}}\n任务已入队异步执行，可在 Tasks 页面按任务号查看进度与结果；当前结果尚不存在，不要声称任务已完成。"
-            )),
-            Err(error) => Err(ToolError::Other(format!(
-                "委派提交失败：{error}。请不要声称任务已委派或已完成；可直接自行执行该步骤，或告知用户委派暂不可用。"
-            ))),
-        }
+        delegator(req).await.map_err(ToolError::Other)
     }
 }
 
@@ -223,9 +256,24 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// 固定委派的测试回调（返回已知 task_id）。
-    fn fake_delegator(task_id: &'static str) -> DelegateFn {
-        Arc::new(move |_req| Box::pin(async move { Ok(task_id.to_string()) }))
+    /// 记录回调收到的请求形状，便于断言三动作的路由是否正确。
+    fn recording_delegator() -> (DelegateFn, Arc<std::sync::Mutex<Vec<String>>>) {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        let f: DelegateFn = Arc::new(move |req| {
+            let shape = match &req {
+                DelegateRequest::ListExecutors => "list".to_string(),
+                DelegateRequest::Submit { goal, executor, .. } => {
+                    format!("submit|{goal}|{}", executor.clone().unwrap_or_default())
+                }
+                DelegateRequest::TaskStatus { task_id } => format!("status|{task_id}"),
+            };
+            if let Ok(mut g) = sink.lock() {
+                g.push(shape);
+            }
+            Box::pin(async move { Ok("回调返回".to_string()) })
+        });
+        (f, seen)
     }
 
     /// 恒报错的测试回调。
@@ -234,55 +282,80 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn execute_fails_honestly_instead_of_faking_success() {
-        // 审计教训：旧 mock 返回确定性「成功」摘要，模型据此谎报已委派。
-        // **未接委派器**时任何成功返回都是回归。
-        let err = DelegateTool::new()
-            .execute(json!({"goal": "调研 x"}))
-            .await
-            .expect_err("未接线时占位实现必须失败而非伪造成功");
-        let text = err.to_string();
-        assert!(text.contains("尚未接入"), "{text}");
-        assert!(text.contains("不要声称"), "{text}");
+    async fn placeholder_fails_honestly_for_all_actions() {
+        // 审计教训：未接委派器时任何成功返回都是回归。三个动作都必须诚实失败。
+        let tool = DelegateTool::new();
+        for args in [
+            json!({"action": "list"}),
+            json!({"action": "submit", "goal": "调研 x"}),
+            json!({"action": "status", "task_id": "t-1"}),
+        ] {
+            let err = tool.execute(args).await.expect_err("未接线必须失败");
+            let text = err.to_string();
+            assert!(text.contains("尚未接入"), "{text}");
+            assert!(text.contains("不要声称"), "{text}");
+        }
     }
 
     #[tokio::test]
-    async fn missing_goal_is_argument_error() {
-        let err = DelegateTool::new().execute(json!({})).await.unwrap_err();
+    async fn submit_without_goal_is_argument_error() {
+        let err = DelegateTool::new()
+            .execute(json!({"action": "submit"}))
+            .await
+            .unwrap_err();
         assert!(matches!(err, ToolError::MissingArgument("goal")));
     }
 
     #[tokio::test]
-    async fn with_delegator_returns_task_id_and_honesty_warning() {
-        // 真接线态：提交即返回 task_id，且**必须**携带进上下文的诚实约束句。
-        let tool = DelegateTool::with_delegator(fake_delegator("task-42"));
-        let out = tool
-            .execute(json!({"goal": "整理日志", "context": "在 /var/log 下"}))
+    async fn status_without_task_id_is_argument_error() {
+        let err = DelegateTool::new()
+            .execute(json!({"action": "status"}))
             .await
-            .expect("有委派器且提交成功应返回 Ok");
-        assert!(out.contains("\"task_id\":\"task-42\""), "{out}");
-        assert!(out.contains("submitted"), "{out}");
-        assert!(out.contains("不要声称任务已完成"), "缺少诚实约束句: {out}");
-        assert!(out.contains("异步"), "应说明异步语义: {out}");
+            .unwrap_err();
+        assert!(matches!(err, ToolError::MissingArgument("task_id")));
     }
 
     #[tokio::test]
-    async fn delegator_error_propagates_as_honest_failure() {
-        // 委派器报错 → 透传为 Err，且保留"不要声称"基调。
+    async fn three_actions_route_to_callback_with_right_payload() {
+        let (f, seen) = recording_delegator();
+        let tool = DelegateTool::with_delegator(f);
+
+        tool.execute(json!({"action": "list"})).await.unwrap();
+        tool.execute(json!({
+            "action": "submit",
+            "goal": "整理日志",
+            "context": "/var/log",
+            "executor": "codex-cli"
+        }))
+        .await
+        .unwrap();
+        tool.execute(json!({"action": "status", "task_id": "abc-123"}))
+            .await
+            .unwrap();
+
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(
+            seen,
+            vec![
+                "list".to_string(),
+                "submit|整理日志|codex-cli".to_string(),
+                "status|abc-123".to_string(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn callback_error_propagates() {
         let tool = DelegateTool::with_delegator(failing_delegator("hub 数据库连不上"));
         let err = tool
-            .execute(json!({"goal": "x"}))
+            .execute(json!({"action": "submit", "goal": "x"}))
             .await
             .expect_err("提交失败必须如实报错");
-        let text = err.to_string();
-        assert!(text.contains("hub 数据库连不上"), "{text}");
-        assert!(text.contains("不要声称"), "{text}");
+        assert!(err.to_string().contains("hub 数据库连不上"), "{err}");
     }
 
     #[test]
     fn description_discloses_placeholder_status_without_delegator() {
-        // 固定区字节会变是已知代价；诚实披露优先。此测试锁定"不得回退到
-        // 无提示描述"。
         let def = DelegateTool::new().definition();
         assert!(def.description.contains("占位实现"), "{}", def.description);
         assert!(def.description.contains("尚未接入"), "{}", def.description);
@@ -291,18 +364,18 @@ mod tests {
     }
 
     #[test]
-    fn description_advertises_async_submission_with_delegator() {
-        // 有委派器态：描述异步提交 + 立即返回任务号，不再声称占位。
-        let def = DelegateTool::with_delegator(fake_delegator("t")).definition();
+    fn description_advertises_discover_invoke_track_with_delegator() {
+        let (f, _seen) = recording_delegator();
+        let def = DelegateTool::with_delegator(f).definition();
         assert!(!def.description.contains("占位"), "{}", def.description);
-        assert!(def.description.contains("任务号"), "{}", def.description);
-        assert!(def.description.contains("异步"), "{}", def.description);
-        assert!(
-            def.description.contains("不要声称任务已完成"),
-            "{}",
-            def.description
-        );
-        // schema 常量不随两态变化（保证工具参数面稳定）
+        for kw in ["list", "submit", "status"] {
+            assert!(
+                def.description.contains(kw),
+                "缺少动作 {kw}：{}",
+                def.description
+            );
+        }
+        assert!(def.description.contains("不要声称"), "{}", def.description);
         assert_eq!(def.input_schema, DELEGATE_INPUT_SCHEMA);
     }
 }
