@@ -13,9 +13,8 @@ use yq_actor::{
     ActorState, ChannelKind, RelationshipState, RoomReading, advance_state,
     assemble_partner_dynamic_context, classify_error_message, detect_agreement_or_pref,
     extract_partner_anchors, load_active_anchors, load_relationship, load_state,
-    mark_anchor_mentioned, read_the_room, render_callback_cue, render_in_character,
-    render_stage_direction, route_input, select_callback_anchor, upsert_partner_anchor,
-    upsert_relationship, upsert_state,
+    mark_anchor_mentioned, read_the_room, render_callback_cue, render_in_character, route_input,
+    select_callback_anchor, upsert_partner_anchor, upsert_relationship, upsert_state,
 };
 use yq_core::Persona;
 use yq_core::message::{Message, Role};
@@ -164,7 +163,6 @@ pub async fn build_background_self_note(
 pub async fn prepare_partner_turn(
     pool: &PgPool,
     memories: &Memories,
-    persona: &Persona,
     scope: &str,
     channel: &str,
     target: &str,
@@ -279,22 +277,16 @@ pub async fn prepare_partner_turn(
         Err(_) => None,
     };
 
-    // 9) 意图双轨路由与动态区尾部拼装
+    // 9) 意图路由（仅用于群聊潜水判定）与动态区尾部拼装
     let route = route_input(user_input, force_worker);
-    let stage = if route.track == yq_actor::Track::Actor {
-        Some(render_stage_direction(&actor_state, persona))
-    } else {
-        None
-    };
     let room_hint = reading.render_dynamic_hint();
-    let rel_tail = relationship.render_dynamic_tail(now);
     let time_notice_text = time_notice(local_now);
 
     let dynamic_context = assemble_partner_dynamic_context(
         &time_notice_text,
         Some(&room_hint),
-        stage.as_deref(),
-        Some(&rel_tail),
+        None,
+        None,
         background_self.as_deref(),
         None,
         callback_cue.as_deref(),
@@ -321,32 +313,25 @@ pub fn render_partner_fault(
     render_in_character(fault, persona, mood_valence, include_code)
 }
 
-/// 根据当前渠道与读空气结果决定是否拆气泡发送（仅对日常闲聊生效，绝不破坏代码块或日志）。
+/// 根据当前渠道与读空气结果决定是否拆气泡发送。
+///
+/// 统一发送：一条完整回复、零人工延迟、保留 Markdown 与技术内容。
+/// 不做去格式化、不拆气泡、不加拟人打字停顿——技术内容不被压平，交互跟手。
 pub fn format_partner_bubbles(
     raw_reply: &str,
     route: &yq_actor::RouteDecision,
     reading: &RoomReading,
     channel: ChannelKind,
 ) -> Vec<yq_actor::Bubble> {
-    if matches!(channel, ChannelKind::TerminalRepl | ChannelKind::Desktop)
-        || route.track != yq_actor::Track::Actor
-        || yq_actor::classify_worker_output(raw_reply)
-            == yq_actor::WorkerOutputKind::StructuredArtifact
-    {
-        return vec![yq_actor::Bubble {
-            text: raw_reply.to_string(),
-            delay_ms: 0,
-        }];
+    let _ = (route, reading, channel);
+    let text = raw_reply.trim();
+    if text.is_empty() {
+        return Vec::new();
     }
-    let bubbles = yq_actor::split_into_bubbles(raw_reply, reading.recommended_max_bubbles);
-    if bubbles.is_empty() {
-        vec![yq_actor::Bubble {
-            text: raw_reply.to_string(),
-            delay_ms: 0,
-        }]
-    } else {
-        bubbles
-    }
+    vec![yq_actor::Bubble {
+        text: text.to_string(),
+        delay_ms: 0,
+    }]
 }
 
 /// 构造 REPL 终端的交互式 `ask_user` 提问回调（Unix 下直连 `/dev/tty`，避免与主输入循环锁 stdin 死锁）。
@@ -482,22 +467,23 @@ mod tests {
     }
 
     #[test]
-    fn format_partner_bubbles_preserves_code_artifacts_and_splits_casual_chat() {
+    fn format_partner_bubbles_sends_single_complete_message_without_delay() {
         let now = Utc::now();
         let reading = read_the_room(&["在吗", "吃饭没"], Some(now), now, 19, 0);
         let actor_route = route_input("哈哈今天好累", false);
 
-        // 日常 IM 闲聊拆成短气泡且遵守 recommended_max_bubbles
+        // 日常闲聊：单条完整发送，零人工延迟
         let bubbles = format_partner_bubbles(
-            "呀吼！<split>刚忙完手头这阵儿。<split>快去吃口热乎的！",
+            "呀吼！刚忙完手头这阵儿。快去吃口热乎的！",
             &actor_route,
             &reading,
             ChannelKind::ImPrivate,
         );
-        assert!(bubbles.len() <= reading.recommended_max_bubbles);
-        assert!(!bubbles.is_empty());
+        assert_eq!(bubbles.len(), 1);
+        assert_eq!(bubbles[0].delay_ms, 0);
+        assert_eq!(bubbles[0].text, "呀吼！刚忙完手头这阵儿。快去吃口热乎的！");
 
-        // 代码块/结构化产物严禁去格式化或拆条
+        // 代码块/技术内容：原样保留，不被拆条或去格式化
         let code = "```rust\nfn main() {}\n```";
         let kept = format_partner_bubbles(code, &actor_route, &reading, ChannelKind::ImPrivate);
         assert_eq!(kept.len(), 1);

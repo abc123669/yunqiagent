@@ -162,6 +162,9 @@ pub fn read_the_room(
 
 impl RoomReading {
     /// 渲染为紧凑的动态区提示（只进动态区尾部，严禁进入固定区）。
+    ///
+    /// 只保留「距上次互动多久」与「是否深夜」这两条真实信息，
+    /// 不再注入篇幅/语气/气泡指令——那会压制技术内容、制造表演感。
     pub fn render_dynamic_hint(&self) -> String {
         let gap_line = match (self.gap_bucket, self.elapsed_minutes) {
             (GapBucket::Continuous, _) => {
@@ -172,37 +175,24 @@ impl RoomReading {
             }
             (GapBucket::SameDayReturn, Some(m)) => {
                 let hrs = (m / 60).max(1);
-                format!("距上次互动过了约 {hrs} 小时：可自然带一句当下衔接，不必生硬。")
+                format!("距上次互动过了约 {hrs} 小时：自然衔接当下，不必生硬。")
             }
             (GapBucket::CrossDay, Some(m)) => {
                 let days = ((m + 720) / 1440).max(1);
-                format!("距上次互动隔了约 {days} 天：开头可以极简自然地寒暄一句再回应正题。")
+                format!("距上次互动隔了约 {days} 天：可以自然地寒暄一句再回应正题。")
             }
             (GapBucket::LongAbsence, Some(m)) => {
                 let days = (m / 1440).max(3);
-                format!(
-                    "距上次互动已经过了 {days} 天：自然表达一句久违重逢的亲切感，别盘问为什么没来。"
-                )
+                format!("距上次互动已经过了 {days} 天：自然表达一句久违的亲切，别盘问为什么没来。")
             }
-            _ => "直接自然回应即可。".to_string(),
+            _ => return String::new(),
         };
 
-        let pacing_line = match self.pacing {
-            ReplyPacing::CalmSupportive => {
-                "对方正遇挫/连续报错：收起打趣与长篇铺垫，语气沉稳体贴，直接给清晰可执行的下一步。"
-            }
-            ReplyPacing::LateNightGentle => {
-                "当前是深夜时段：语气放柔放轻、句子短一些，别太吵闹，贴心陪聊即可。"
-            }
-            ReplyPacing::SnappyShort => {
-                "对方在快节奏发短句：自动收短回复，控制在 1~2 句口语化短句内，禁止写长段落或列表。"
-            }
-            ReplyPacing::NaturalBalanced => {
-                "节奏平稳自然：像熟人聊天一样有来有往，长度与对方输入大致匹配。"
-            }
-        };
-
-        format!("【读空气与节奏感知】\n- 时间间隔：{gap_line}\n- 语气与篇幅：{pacing_line}")
+        let mut out = format!("【时间感知】\n- {gap_line}");
+        if self.is_late_night {
+            out.push_str("\n- 现在是深夜：语气放轻、句子短一些，别吵闹。");
+        }
+        out
     }
 }
 
@@ -227,7 +217,9 @@ mod tests {
         assert_eq!(reading.recommended_max_bubbles, 2);
         let hint = reading.render_dynamic_hint();
         assert!(hint.contains("直接自然接茬"));
-        assert!(hint.contains("1~2 句"));
+        // 不再注入篇幅/气泡指令（那会压制技术内容）
+        assert!(!hint.contains("1~2 句"));
+        assert!(!hint.contains("禁止写长段落"));
     }
 
     #[test]
@@ -261,6 +253,7 @@ mod tests {
         assert_eq!(reading.pacing, ReplyPacing::CalmSupportive);
         assert!(reading.user_frustrated);
         assert_eq!(reading.recommended_max_bubbles, 1);
-        assert!(reading.render_dynamic_hint().contains("收起打趣"));
+        // 时间感知提示不再包含语气/气泡表演指令
+        assert!(!reading.render_dynamic_hint().contains("收起打趣"));
     }
 }

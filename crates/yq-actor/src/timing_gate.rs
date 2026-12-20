@@ -99,11 +99,8 @@ pub fn evaluate_timing(input: &TimingInput<'_>) -> TimingDecision {
         }
     }
 
-    if trimmed.chars().count() <= 12 && !input.is_question {
-        TimingDecision::ReplyDelayed { delay_ms: 900 }
-    } else {
-        TimingDecision::ReplyNow
-    }
+    // 私聊与终端一律立即回应：不制造人工停顿（交互跟手零延迟）。
+    TimingDecision::ReplyNow
 }
 
 /// 单会话连发消息聚合槽（纯内存，确定性）。
@@ -226,7 +223,7 @@ mod tests {
             TimingDecision::ReplyNow
         );
 
-        // 私聊简短非问句允许轻停顿
+        // 私聊简短消息也立即回应，不再有人工停顿
         assert_eq!(
             evaluate_timing(&TimingInput {
                 channel: ChannelKind::ImPrivate,
@@ -237,7 +234,7 @@ mod tests {
                 is_question: false,
                 now,
             }),
-            TimingDecision::ReplyDelayed { delay_ms: 900 }
+            TimingDecision::ReplyNow
         );
     }
 

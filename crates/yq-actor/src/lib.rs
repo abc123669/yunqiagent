@@ -112,16 +112,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dual_track_prefixes_keep_kv_cache_sha256_stable_over_10_rounds() {
+    fn unified_prompt_prefixes_keep_kv_cache_sha256_stable_over_10_rounds() {
         let persona = Persona::preset("hutao").unwrap();
         let actor_prefix = Arc::new(StaticPrefix::build(
-            &persona.render_actor_system_prompt(),
+            &persona.render_system_prompt(),
             &ToolRegistry::render_for_remote_chat(),
             &persona,
             ACTOR_RULES,
         ));
         let worker_prefix = Arc::new(StaticPrefix::build(
-            &persona.render_worker_system_prompt(),
+            &persona.render_system_prompt(),
             &ToolRegistry::render_for_prefix_with_memory_state(false),
             &persona,
             STATIC_RULES,

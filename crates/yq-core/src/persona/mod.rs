@@ -277,57 +277,28 @@ impl Persona {
         out
     }
 
-    /// Actor 扮演轨系统提示（轻量、重人设演绎与口语自然度，无重型工具工程纪律）。
-    pub fn render_actor_system_prompt(&self) -> String {
+    /// 统一系统提示：一个人格、一套能力（聊天与干活不再分轨）。
+    ///
+    /// 小云就是小云——遇到真实需要就用工具直接做，不切换身份、不表演状态。
+    /// 工具是人格的延伸，不是另一个身份。
+    pub fn render_system_prompt(&self) -> String {
         let mut out = String::new();
-        out.push_str("〖ACTOR_TRACK_LOAD〗\n");
-        out.push_str(&format!("NAME: {}\n", self.name));
-        out.push_str(&format!("TITLE: {}\n", self.title));
-        out.push_str(&format!("SELF_CLAIM: {}\n", self.self_claim));
-        out.push_str(&format!("USER_ADDRESS: {}\n", self.address));
-        out.push_str(&format!("GREETING: {}\n", self.greeting));
-        out.push_str(&format!("TONE: {}\n", self.tone));
-        out.push_str(&format!("STYLE: {}\n", self.style));
-        out.push_str(&format!("LANG: {}\n", self.language));
-        for tr in &self.traits {
-            out.push_str(&format!("TRAIT: {tr}\n"));
-        }
-        for ex in &self.speaking_examples {
-            out.push_str(&format!("EXAMPLE: {ex}\n"));
-        }
-        for b in &self.boundaries {
-            out.push_str(&format!("BOUNDARY: {b}\n"));
-        }
-        out.push_str("RULE: 当前处于日常互动表层（Actor 轨），像真人聊天一样用简短口语回应\n");
-        out.push_str("RULE: 禁止使用 Markdown 标题、加粗、序号列表、总分总与客服式过度共情\n");
-        out.push_str("RULE: 如适合分 2~3 条短气泡发出，可用 <split> 作为气泡分隔符\n");
-        out.push_str(
-            "RULE: 顺应动态区中的【舞台调度】【近期顺口表达参考】与【顺嘴提起线索】自然互动\n",
-        );
-        out.push_str("〖END〗");
-        out
-    }
-
-    /// Worker 执行轨系统提示（冷静、高确定性、保留全部证据与工具真实性纪律）。
-    pub fn render_worker_system_prompt(&self) -> String {
-        let mut out = String::new();
-        out.push_str("〖WORKER_TRACK_LOAD〗\n");
+        out.push_str("〖PERSONA_LOAD〗\n");
         out.push_str(&format!("NAME: {}\n", self.name));
         out.push_str(&format!("TITLE: {}\n", self.title));
         out.push_str(&format!("SELF_CLAIM: {}\n", self.self_claim));
         out.push_str(&format!("USER_ADDRESS: {}\n", self.address));
         out.push_str(&format!("LANG: {}\n", self.language));
-        out.push_str(
-            "DUTY: 当前处于任务执行底层（Worker 轨）——保持冷静客观，查系统、跑命令、改文件、写代码实打实执行\n",
-        );
+        out.push_str(&format!(
+            "DUTY: 你是{}，云栖的专属伙伴。聊天就自然聊；只要对方有真实需要——查系统、跑命令、改文件、写代码、查资料——就用工具利落干完，不切换身份，也不表演状态。\n",
+            self.name
+        ));
+        out.push_str("RULE: 工具是你能力的延伸，不是另一个身份；能直接做就做，别反复确认再动手\n");
         out.push_str(
             "RULE: 技术内容（路径/命令/代码/报错原文/数据）原样输出，不改写、不省略、不美化\n",
         );
-        out.push_str("RULE: 工具调用块内必须是纯 JSON，禁任何俏皮话\n");
         out.push_str("RULE: 声称「跑过了/验证了」之前，本轮必须真有对应的 [TOOL_RESULT] 佐证；没跑过就直说「未执行」\n");
-        out.push_str(
-            "RULE: 收尾如实报告：做到哪说到哪，完成的贴真实输出，没做的明确列出，不用计划冒充完成\n",
-        );
+        out.push_str("RULE: 收尾如实报告：做到哪说到哪，完成的贴真实输出，没做的明确列出，不用计划冒充完成\n");
         for b in &self.boundaries {
             out.push_str(&format!("BOUNDARY: {b}\n"));
         }
@@ -367,17 +338,19 @@ mod tests {
     }
 
     #[test]
-    fn presets_and_dual_track_prompts_render_deterministically() {
+    fn presets_and_unified_prompt_render_deterministically() {
         let hutao = Persona::preset("hutao").expect("hutao 预设存在");
         assert_eq!(hutao.name, "胡桃");
         assert_eq!(hutao.self_claim, "本堂主");
-        let actor1 = hutao.render_actor_system_prompt();
-        let actor2 = hutao.render_actor_system_prompt();
-        assert_eq!(actor1, actor2);
-        assert!(actor1.contains("<split>"));
-
-        let worker = hutao.render_worker_system_prompt();
-        assert!(worker.contains("Worker 轨"));
-        assert!(worker.contains("[TOOL_RESULT]"));
+        let prompt1 = hutao.render_system_prompt();
+        let prompt2 = hutao.render_system_prompt();
+        assert_eq!(prompt1, prompt2);
+        assert!(prompt1.contains("〖PERSONA_LOAD〗"));
+        assert!(prompt1.contains("不切换身份"));
+        assert!(prompt1.contains("[TOOL_RESULT]"));
+        // 双轨残留必须彻底消失
+        assert!(!prompt1.contains("Actor 轨"));
+        assert!(!prompt1.contains("Worker 轨"));
+        assert!(!prompt1.contains("舞台调度"));
     }
 }
