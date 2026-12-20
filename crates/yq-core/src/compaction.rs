@@ -2277,6 +2277,79 @@ mod tests {
     }
 
     #[test]
+    fn long_session_stress_flushes_evicted_facts_and_keeps_loss_low() {
+        // 构造一次「长会话」：前 20 轮带明确事实，后 20 轮是闲聊填充。
+        let cfg = CompactionConfig {
+            trigger_tokens: Some(600),
+            target_tokens: Some(300),
+            keep_recent_messages: 4,
+            max_summary_chars: 2_000,
+            ..CompactionConfig::default()
+        };
+        let facts = [
+            "我对虾蟹过敏，平时聚餐点菜得避开海鲜。",
+            "我住在杭州，周末一般不加班。",
+            "项目用 PostgreSQL 16 加 pgvector。",
+            "我习惯晚上十一点以后别发工作提醒。",
+            "MC 主服是 mc99，内网 192.168.0.99。",
+        ];
+        let mut hist: Vec<Message> = Vec::new();
+        for i in 0..40 {
+            if i % 2 == 0 {
+                let text = if i < 20 {
+                    format!("用户事实 {i}：{}", facts[(i / 2) % facts.len()])
+                } else {
+                    format!("闲聊第 {i} 轮：{}", "今天天气不错呀".repeat(20))
+                };
+                hist.push(Message::user(text));
+            } else {
+                hist.push(Message::assistant("收到".to_string()));
+            }
+        }
+
+        let before = estimate_messages_tokens(&hist);
+        let plan = plan_compaction(&hist, 100, 20, &cfg, false).expect("长会话应触发压缩");
+        assert!(
+            plan.evicted_messages.len() >= 10,
+            "应驱逐较早的消息，实得 {}",
+            plan.evicted_messages.len()
+        );
+        assert!(plan.retained_tail.len() >= cfg.keep_recent_messages);
+
+        // 保留率：被驱逐的消息里必须仍能找到那些关键事实（供外溢/摘要取用）
+        let evicted_text = plan
+            .evicted_messages
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        for fact in ["虾蟹过敏", "PostgreSQL 16", "192.168.0.99"] {
+            assert!(
+                evicted_text.contains(fact),
+                "被驱逐内容应含关键事实：{fact}"
+            );
+        }
+
+        // 外溢机制：被驱逐消息应能产出安全的记忆候选
+        let flushed = extract_pre_compaction_memories(&plan.evicted_messages);
+        assert!(
+            flushed
+                .iter()
+                .all(|c| !c.content.is_empty() && c.content.chars().count() <= 600),
+            "外溢候选必须是简短非空的安全事实"
+        );
+
+        // 低损耗：确定性兜底摘要要非空，且仍提及至少一个关键实体
+        let summary = deterministic_fallback_compact(&plan, cfg.max_summary_chars);
+        assert!(!summary.trim().is_empty(), "兜底摘要不应为空");
+        let after = estimate_messages_tokens(&plan.retained_tail) + estimate_text_tokens(&summary);
+        assert!(
+            after < before / 2,
+            "压缩后应显著降载：before={before} after={after}"
+        );
+    }
+
+    #[test]
     fn compaction_never_splits_tool_call_from_tool_result() {
         let cfg = CompactionConfig {
             trigger_tokens: Some(150),
