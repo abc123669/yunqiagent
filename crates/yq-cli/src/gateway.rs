@@ -1165,7 +1165,6 @@ async fn execute_gateway_chat_inner(
     };
     let scope = format!("gateway:{session_id}");
     let memories = Memories::new(pool.clone()).for_conversation(&scope);
-    let persona = crate::load_persona();
 
     let prior_max_row_id = yq_db::compaction::latest_session_row_id(pool, session_id)
         .await
@@ -1183,7 +1182,6 @@ async fn execute_gateway_chat_inner(
     let prep = crate::partner_runtime::prepare_partner_turn(
         pool,
         &memories,
-        &persona,
         &scope,
         "gateway",
         &scope,
@@ -1216,7 +1214,7 @@ async fn execute_gateway_chat_inner(
             let raw = yq_redact::redact_secrets(&e.to_string());
             let in_char = crate::partner_runtime::render_partner_fault(
                 &raw,
-                &persona,
+                &crate::load_persona(),
                 prep.actor_state.mood_valence,
                 true,
             );

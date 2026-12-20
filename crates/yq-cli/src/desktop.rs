@@ -134,10 +134,9 @@ async fn request() -> Result<()> {
         .await
         .unwrap_or(0);
     let history = crate::agent::load_resumable_session_history(&pool, session, 80).await;
-    let persona = crate::load_persona();
     let scope = format!("desktop:{session}");
     let prep = crate::partner_runtime::prepare_partner_turn(
-        &pool, &memories, &persona, &scope, "desktop", &scope, &input, &history, false, 0,
+        &pool, &memories, &scope, "desktop", &scope, &input, &history, false, 0,
     )
     .await;
     let injected = if prep.memory_block.trim().is_empty() {

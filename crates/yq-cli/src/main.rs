@@ -57,7 +57,7 @@ use clap::{Parser, Subcommand};
 use uuid::Uuid;
 use yq_core::message::Message;
 use yq_core::persona::{Persona, PersonaStore};
-use yq_core::prompt::{ACTOR_RULES, STATIC_RULES, StaticPrefix};
+use yq_core::prompt::{STATIC_RULES, StaticPrefix};
 use yq_core::tools::ToolRegistry;
 use yq_memory::Memories;
 
@@ -974,25 +974,12 @@ pub(crate) fn build_static_prefix_for(delegate_active: bool) -> Arc<StaticPrefix
     // schema，只能靠 STATIC_RULES 的自然语言猜（容易调错）。
     let tools_prefix = ToolRegistry::render_for_prefix_with_memory_state(delegate_active);
     let persona = load_persona();
-    let worker_prompt = persona.render_worker_system_prompt();
+    let system_prompt = persona.render_system_prompt();
     Arc::new(StaticPrefix::build(
-        &worker_prompt,
+        &system_prompt,
         &tools_prefix,
         &persona,
         STATIC_RULES,
-    ))
-}
-
-/// 构建轻量 Actor 扮演轨固定区前缀（仅含受限工具集与扮演纪律，同样保持字节级稳定）。
-#[allow(dead_code)]
-pub(crate) fn build_actor_static_prefix() -> Arc<StaticPrefix> {
-    let persona = load_persona();
-    let actor_prompt = persona.render_actor_system_prompt();
-    Arc::new(StaticPrefix::build(
-        &actor_prompt,
-        &ToolRegistry::render_for_remote_chat(),
-        &persona,
-        ACTOR_RULES,
     ))
 }
 
@@ -2544,9 +2531,9 @@ impl SessionStore {
             pool,
             remote_prefix: {
                 let persona = load_persona();
-                let worker_prompt = persona.render_worker_system_prompt();
+                let system_prompt = persona.render_system_prompt();
                 Arc::new(StaticPrefix::build(
-                    &worker_prompt,
+                    &system_prompt,
                     &ToolRegistry::render_for_remote_chat(),
                     &persona,
                     "仅可使用当前会话提供的工具。需要操作主机、工作区或委派时，请引导用户去已授权的入口。",
@@ -2554,9 +2541,9 @@ impl SessionStore {
             },
             remote_admin_prefix: {
                 let persona = load_persona();
-                let worker_prompt = persona.render_worker_system_prompt();
+                let system_prompt = persona.render_system_prompt();
                 Arc::new(StaticPrefix::build(
-                    &worker_prompt,
+                    &system_prompt,
                     &ToolRegistry::render_for_remote_admin_readonly(),
                     &persona,
                     "当前会话已通过远程本人只读授权，可使用只读检索、文件读取、联网取页、记忆与澄清工具；涉及写文件或执行命令的高危动作需走确认门禁或本机终端。",
@@ -3829,7 +3816,6 @@ async fn cmd_repl(
         let prep = partner_runtime::prepare_partner_turn(
             &pool,
             &memories,
-            &persona,
             &repl_scope,
             "repl",
             &repl_scope,
@@ -4198,7 +4184,7 @@ async fn cmd_serve(
     let policy = TriggerPolicy::default();
     let mut self_id: i64 = 0;
     let mut hb_ack_seq: u64 = 0;
-    let burst_debouncer = partner_runtime::AsyncBurstDebouncer::new(1_200);
+    let burst_debouncer = partner_runtime::AsyncBurstDebouncer::new(300);
     let persona_shared = Arc::new(load_persona());
     let channel_label = if use_kenkin { "kenkin" } else { "onebot" };
     let confirm_gate = Arc::new(tokio::sync::Mutex::new(
@@ -4620,7 +4606,6 @@ async fn cmd_serve(
                 let prep = partner_runtime::prepare_partner_turn(
                     &pool,
                     &memories,
-                    &persona,
                     &key_owned,
                     channel_label,
                     &target_id,
@@ -5090,7 +5075,7 @@ async fn cmd_serve_official(probe: bool) -> Result<()> {
         _ => {}
     }
     println!("   可用命令：/new /model /usage /compress /verbose /stop /help");
-    let official_debouncer = partner_runtime::AsyncBurstDebouncer::new(1_200);
+    let official_debouncer = partner_runtime::AsyncBurstDebouncer::new(300);
     let official_persona = Arc::new(load_persona());
 
     while let Some(ev) = events.recv().await {
@@ -5429,7 +5414,6 @@ async fn handle_official_message(
     let prep = partner_runtime::prepare_partner_turn(
         &pool,
         &memories,
-        &persona,
         &key,
         "qq_official",
         &target_id,
