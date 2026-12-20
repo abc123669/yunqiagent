@@ -277,6 +277,12 @@ const EXTRACT_TIMEOUT_SECS: u64 = 90;
 /// 取很低的阈值：真实对话一天通常远超；但哪怕十来句话也值得提炼一次，
 /// 成本上限由 EXTRACT_INPUT_CHARS 与 max_tokens 控制。
 const EXTRACT_MIN_INPUT_CHARS: usize = 40;
+/// 输出（含思维链）token 上限。
+///
+/// LongCat-2.5 这类推理模型会先写 `reasoning_content` 再写正文；
+/// 额度太小会把正文截空（实测 1200 时抽取产出 0，模型连接与调用都成功）。
+/// 取 8192 给思维链留足空间；实际生成长度仍由模型自己决定。
+const EXTRACT_MAX_TOKENS: u32 = 8192;
 
 /// 隐式抽取的系统提示：只产出稳定、可复用、对未来有用的事实。
 const EXTRACT_SYSTEM: &str = r#"你在为一位长期陪伴的个人伙伴做「隐式记忆」提炼。
@@ -327,7 +333,7 @@ pub async fn extract_implicit_memories(llm: &LlmClient, texts: &[String]) -> Vec
             ChatMessage::user(input.to_string()),
         ],
         temperature: Some(0.2),
-        max_tokens: Some(1_200),
+        max_tokens: Some(EXTRACT_MAX_TOKENS),
         stream: None,
         stream_options: None,
         tools: vec![],
@@ -351,7 +357,14 @@ pub async fn extract_implicit_memories(llm: &LlmClient, texts: &[String]) -> Vec
         }
     };
 
-    parse_extracted_facts(response.first_text().as_deref().unwrap_or(""))
+    let facts = parse_extracted_facts(response.first_text().as_deref().unwrap_or(""));
+    tracing::info!(
+        input_chars = input.chars().count(),
+        extracted = facts.len(),
+        finish = response.finish_reason().as_deref().unwrap_or(""),
+        "隐式记忆抽取完成"
+    );
+    facts
 }
 
 /// 解析模型返回的事实 JSON（容错：代码块包裹、前后杂音都能吃）。
@@ -364,11 +377,17 @@ pub fn parse_extracted_facts(raw: &str) -> Vec<DistilledFact> {
         .unwrap_or(trimmed)
         .trim();
     let Ok(value) = serde_json::from_str::<serde_json::Value>(json_str) else {
+        tracing::debug!(
+            raw_len = json_str.chars().count(),
+            "隐式抽取 JSON 解析失败（非合法 JSON）"
+        );
         return Vec::new();
     };
     let Some(arr) = value.as_array() else {
+        tracing::debug!("隐式抽取返回的不是 JSON 数组");
         return Vec::new();
     };
+    tracing::debug!(items = arr.len(), "隐式抽取解析出候选条目");
 
     let mut out: Vec<DistilledFact> = Vec::new();
     for item in arr {
@@ -378,9 +397,11 @@ pub fn parse_extracted_facts(raw: &str) -> Vec<DistilledFact> {
             .unwrap_or("")
             .trim();
         if content.is_empty() || content.chars().count() > EXTRACT_FACT_CHARS {
+            tracing::debug!("隐式抽取丢弃：空或超长");
             continue;
         }
         if looks_like_question(content) || unsafe_for_memory(content) {
+            tracing::debug!("隐式抽取丢弃：问句或含敏感/注入措辞");
             continue;
         }
         let kind = match item.get("kind").and_then(serde_json::Value::as_str) {
