@@ -182,6 +182,40 @@ mod tests {
         );
     }
 
+    /// 闸门满时，等待版必须等到许可释放后拿到——这是「本人消息绝不丢弃」
+    /// 的机制保障（快速版才是拿来拒新的轻量任务的）。
+    #[tokio::test]
+    async fn acquire_waits_then_succeeds_when_permit_released() {
+        let _guard = lock();
+        let cap = max_concurrent_messages();
+        let mut permits = Vec::new();
+        for _ in 0..cap {
+            permits.push(try_acquire_message_permit().expect("拿满全部许可"));
+        }
+        // 满了：快速版拿不到
+        assert!(try_acquire_message_permit().is_none());
+
+        // 等待版在另一个任务里等，期间确实拿不到
+        let waiter =
+            tokio::spawn(
+                async move { acquire_message_permit(std::time::Duration::from_secs(5)).await },
+            );
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(!waiter.is_finished(), "许可未释放时等待任务应挂起");
+
+        drop(permits.pop()); // 释放一个
+        let got = waiter.await.expect("等待任务不应 panic");
+        assert!(got.is_some(), "释放后等待版必须拿到许可");
+
+        // 仍然满（permits 剩 cap-1 + got 1）→ 短超时应返回 None
+        assert!(
+            acquire_message_permit(std::time::Duration::from_millis(100))
+                .await
+                .is_none(),
+            "没有许可时等待版应超时返回 None（调用方据此放行）"
+        );
+    }
+
     /// 闸门容量必须是一个合理的正数（太小会误伤正常运营）。
     #[test]
     fn gate_capacity_is_sane() {
