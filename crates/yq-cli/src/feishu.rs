@@ -3053,6 +3053,8 @@ mod tests {
             message_id: "om".into(),
             kind: "text".into(),
             text: Some("hi".into()),
+            image: None,
+            audio: None,
             unsupported: None,
         };
         assert!(gate.allows_message(&ev("group", "ou_owner")));
