@@ -2327,6 +2327,8 @@ mod tests {
             sender_chat_id: sender_chat,
             from_is_bot: false,
             text: Some("x".into()),
+            photo: None,
+            voice: None,
             unsupported: None,
         };
         assert!(gate.allows_message(&msg("private", 42, Some(42), None)));

@@ -290,7 +290,9 @@ enum Command {
         #[arg(long = "encrypt-key", value_name = "KEY")]
         encrypt_key: Option<String>,
         /// 允许对话的 chat_id（`oc_…`），可重复给。先发一句话，日志里会打出
-        /// 「拒绝未授权对话 <chat_id>」或直接用飞书的会话 ID
+        /// 「拒绝未授权对话 <chat_id>」或直接用飞书的会话 ID。
+        /// 群聊里还要求发信人的 open_id（`ou_…`）也在这里：在群里使用时，
+        /// 把操作员自己的 open_id 一并加上（日志会打出被拒发信人的 open_id）
         #[arg(long = "allow-chat", value_name = "CHAT_ID")]
         allow_chat: Vec<String>,
         /// 监听地址，默认 127.0.0.1:8790。飞书要求回调是 HTTPS，对外请在前面套
@@ -4087,7 +4089,17 @@ async fn cmd_serve_feishu(
     let encrypted = !encrypt_key.is_empty();
 
     // 提醒没有会话键时的落点：`--allow-chat` 的第一个。取完再交给门禁。
-    let default_chat = allow_chat.first().cloned().unwrap_or_default();
+    let default_chat = allow_chat
+        .first()
+        .map(|id| id.trim().to_string())
+        .unwrap_or_default();
+    let allowed_chats: std::sync::Arc<std::collections::BTreeSet<String>> = std::sync::Arc::new(
+        allow_chat
+            .iter()
+            .map(|id| id.trim().to_string())
+            .filter(|id| !id.is_empty())
+            .collect(),
+    );
     let gate = feishu::ChatGate::new(allow_chat);
     if gate.is_empty() {
         anyhow::bail!(
@@ -4137,6 +4149,7 @@ async fn cmd_serve_feishu(
         life_cli::LifeNotifier::Feishu {
             api: api.clone(),
             default_chat: default_chat.clone(),
+            allowed: allowed_chats,
         },
     );
 
