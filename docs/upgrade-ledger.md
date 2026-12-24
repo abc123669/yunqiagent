@@ -430,3 +430,7 @@ scripts/homecoming_restore.py 实测以基线二进制建 v30、新二进制连�
 ### H8 · v34 候选构建
 
 File::lock 晚于工作区声明的最低工具链，已换成跨平台 fs2::FileExt 并固定依赖。GNU stable 1.99.1 本地 cargo clippy --locked --workspace --all-targets --keep-going -- -D warnings 通过，单独移除第三方工具 PATH 仍可启动 Windows exe。v30→34 恢复/回滚脚本通过，真实隔离 PG 进程重启前后样本库 23 记忆 / 60 消息 / 9 状态行一致，独立夹具的 done、in_progress、review 保留。新增空闲实际 LifeLoop 用例和本地进程驻留/故障脚本，观察数据以 status.json、samples.csv 和 exit 为准。下一步核定最终回归和候选包。
+
+### H9 · Windows 候选冻结
+
+v34 候选程序已存同级 homecoming-evidence/yunqiagent.exe，SHA-256 为 0026f3988e5bba1d869f9b8a01949c0f2cd9b29c2066550d3ba550a0d09aa7fe。修正启动帮助。生效时刻以各目录 status.json 为准。idle2h 运行真实 LifeLoop 空库测试，fault2h 和 resident24h 运行相同哈希的 serve-api、各自单独的回环假模型与 PG 临时集群。每项自带停止标志和退出清理。110 秒预演已通过。未接入真实飞书，不能将这些计成手机可见。恢复时先读 homecoming-evidence 下同名目录和 *.exit，勿重复启动；若为同一机器，编译缓存位于 %LOCALAPPDATA%/Temp/yq-hc-1224/gnu。

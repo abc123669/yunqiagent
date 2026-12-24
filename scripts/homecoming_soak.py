@@ -25,7 +25,7 @@ from homecoming_loopback import FakeModel, ThreadingHTTPServer, calls, opener
 parser=argparse.ArgumentParser(description=__doc__)
 parser.add_argument("binary",type=Path)
 parser.add_argument("out",type=Path)
-parser.add_argument("--mode",choices=["residence","fault"],required=True)
+parser.add_argument("--mode",choices=["residence","fault","idle"],required=True)
 parser.add_argument("--seconds",type=int)
 parser.add_argument("--interval",type=int,default=30)
 args=parser.parse_args()
@@ -223,9 +223,30 @@ try:
         threading.Thread(target=model.serve_forever,daemon=True).start()
         try:
             db(True)
-            command(str(binary),"migrate")
-            start()
-            observe()
+            if args.mode=="idle":
+                env.update(HC_IDLE_SECONDS=str(duration),YQ_TEST_DATABASE_URL=env["DATABASE_URL"])
+                record["transport"]="real LifeLoop with scripted HTTP model counter, disposable PG"
+                report(status="observing",postgres_port=pg_port)
+                then=time.monotonic()
+                with (out/"test.log").open("wb") as log:
+                    app=sp.Popen([str(binary),"--ignored","--exact","tests::homecoming_idle_scheduler_never_generates","--nocapture"],cwd=home,env=env,stdout=log,stderr=sp.STDOUT)
+                    while app.poll() is None:
+                        if (out/"STOP").exists():
+                            report(status="stopped")
+                            break
+                        report(elapsed_seconds=int(time.monotonic()-then),application_pid=app.pid)
+                        try:
+                            app.wait(timeout=60)
+                        except sp.TimeoutExpired:
+                            continue
+                if record["status"]!="stopped":
+                    if app.returncode or "1 passed" not in (out/"test.log").read_text(encoding="utf8",errors="replace"):
+                        raise RuntimeError("idle scheduler test failed")
+                    report(status="completed",elapsed_seconds=int(time.monotonic()-then),generation_requests=0)
+            else:
+                command(str(binary),"migrate")
+                start()
+                observe()
         finally:
             if app is not None and app.poll() is None:
                 app.terminate()

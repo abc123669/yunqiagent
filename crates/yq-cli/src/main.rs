@@ -198,10 +198,10 @@ enum Command {
 
     /// 启动交互式 REPL（真实 LLM）
     Repl {
-        /// 指定会话 ID（默认随机生成）
+        /// 指定本地 UUID 或显式接续已绑定的 feishu:<chat_id> / tg:<chat_id>
         #[arg(long)]
         session: Option<String>,
-        /// 自动续接最近一次会话（与 --session 互斥时以 --session 为准）
+        /// 续接最近一次本地 REPL 会话，显式 --session 优先
         #[arg(long = "continue", default_value_t = false)]
         continue_last: bool,
     },
@@ -258,7 +258,7 @@ enum Command {
     /// 启动 **Telegram** 机器人入口（手机上的日常对话入口）
     ///
     /// 令牌从 `YQ_TELEGRAM_TOKEN` 或 `--token-file` 读；`--allow-chat` 至少给一个，
-    /// 否则拒绝启动 —— 机器人背后挂着 `bash` 与文件工具，白名单是这里的安全边界。
+    /// 否则拒绝启动 —— 本入口默认仅开放会话内工具，白名单是这里的安全边界。
     ServeTelegram {
         /// 令牌文件（取第一条非空、非 `#` 开头的行）；不给则读 YQ_TELEGRAM_TOKEN
         #[arg(long, value_name = "FILE")]
@@ -273,7 +273,7 @@ enum Command {
     ///
     /// 应用凭据从 `YQ_FEISHU_APP_ID` / `YQ_FEISHU_APP_SECRET`（或 `--secret-file`）读，
     /// 回调校验令牌从 `YQ_FEISHU_VERIFICATION_TOKEN`（或 `--verification-token`）读；
-    /// `--allow-chat` 至少给一个，否则拒绝启动 —— 机器人背后挂着 `bash` 与文件工具，
+    /// `--allow-chat` 至少给一个，否则拒绝启动 —— 本入口默认仅开放会话内工具，
     /// 白名单与校验令牌是这里的两道边界。
     ServeFeishu {
         /// 应用 App ID（cli_…）。不给则读 YQ_FEISHU_APP_ID
@@ -3907,7 +3907,7 @@ async fn cmd_serve_telegram(
     let gate = telegram::ChatGate::new(allow_chat);
     if gate.is_empty() {
         anyhow::bail!(
-            "serve-telegram 需要至少一个 --allow-chat <chat_id>：机器人背后挂着 bash 与文件工具，\
+            "serve-telegram 需要至少一个 --allow-chat <chat_id>：陪伴入口仅限已授权会话，\
              不给白名单就等于开放给所有搜到它的人。先给机器人发一句话，日志里会打出「拒绝未授权对话 <id>」"
         );
     }
@@ -3993,7 +3993,7 @@ async fn cmd_serve_telegram(
 /// 三条硬约束：
 /// · 白名单必填。飞书里任何人被拉进同一个
 ///   会话就能说话，所以没有 `--allow-chat` 就拒绝启动。
-/// · 校验令牌必填。飞书回调不带签名，缺了它谁都能伪造一条消息叫模型跑 bash。
+/// · 校验令牌必填。飞书回调不带签名，缺了它无法核验回调来源。
 /// · 默认只听回环。明文 HTTP 不该直接暴露在公网：对外请套一层 HTTPS 反向代理，
 ///   确实要直接监听非回环地址时显式加 `--allow-public-bind`。
 async fn cmd_serve_feishu(
@@ -4034,7 +4034,7 @@ async fn cmd_serve_feishu(
     if verification_token.is_empty() {
         anyhow::bail!(
             "serve-feishu 需要 --verification-token 或 YQ_FEISHU_VERIFICATION_TOKEN：\
-             飞书回调不带签名，缺了这个谁都能伪造一条消息叫模型跑 bash"
+             飞书回调不带签名，缺了这个无法核验回调来源"
         );
     }
     // 加密回调的密钥可选：后台没开 Encrypt Key 就不配；开了就必须配，
