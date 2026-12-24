@@ -80,12 +80,209 @@ pub async fn persist(
     Ok(revision + 1)
 }
 
+/// Only direct user input may invoke these operations. Never pass it to the model.
+pub async fn memory_command(
+    pool: &PgPool,
+    id: Uuid,
+    channel: &str,
+    input: &str,
+) -> Result<Option<String>> {
+    let (op, arg) = input
+        .trim()
+        .split_once(char::is_whitespace)
+        .unwrap_or((input.trim(), ""));
+    let arg = arg.trim();
+    let scope = format!("conversation:{channel}:{id}");
+    match op {
+        "/记忆" => {
+            let rows=sqlx::query_as::<_,(i64,String,String)>(
+                "SELECT id,content,COALESCE(meta->>'verification','unknown') FROM memories
+                 WHERE scope=$1 AND kind<>'session_summary' AND (expires_at IS NULL OR expires_at>now())
+                 AND strpos(content,$2)>0 ORDER BY updated_at DESC,id DESC LIMIT 20")
+                .bind(&scope).bind(arg).fetch_all(pool).await?;
+            let mut out = String::from("当前会话的记忆（最近 20 条）");
+            for (id, text, status) in rows {
+                let tag = if status == "confirmed" {
+                    "已确认"
+                } else {
+                    "待核实"
+                };
+                out.push_str(&format!("\n#{id} [{tag}] {text}"));
+            }
+            return Ok(Some(out));
+        }
+        "/忘记" | "/更正" | "/记住" => {}
+        _ => return Ok(None),
+    }
+    let (needle, new) = match op {
+        "/记住" => ("", Some(arg)),
+        "/更正" => match arg.split_once("=>") {
+            Some((old, new)) => (old.trim(), Some(new.trim())),
+            None => return Ok(Some("用法 /更正 唯一的旧片段 => 完整新事实".into())),
+        },
+        _ => (arg, None),
+    };
+    if (op != "/记住" && !(2..=500).contains(&needle.chars().count()))
+        || new.is_some_and(|text| !(1..=500).contains(&text.chars().count()))
+    {
+        return Ok(Some(
+            "请提供 2–500 字的原文片段，新事实为 1–500 字。".into(),
+        ));
+    }
+    let (version, todos) = load_state(pool, id, channel).await?;
+    let mut tx = pool.begin().await?;
+    persist(&mut tx, id, channel, version, &todos).await?;
+    let mut removed = 0;
+    let mut turns = 0;
+    if !needle.is_empty() {
+        let hits:Vec<i64>=sqlx::query_scalar("SELECT id FROM memories WHERE scope=$1 AND kind<>'session_summary' AND strpos(content,$2)>0 FOR UPDATE")
+            .bind(&scope).bind(needle).fetch_all(&mut *tx).await?;
+        if op == "/更正" && hits.len() != 1 {
+            return Ok(Some(format!(
+                "匹配到 {} 条当前记忆。请用 /记忆 核对唯一片段，未改动。",
+                hits.len()
+            )));
+        }
+        // A user message and its response share a turn. Remove both sides, including tool traces.
+        turns = sqlx::query(
+            "WITH lines AS (
+            SELECT id, sum((role='user')::int) OVER (ORDER BY id) AS turn,
+            strpos(COALESCE(content,''),$2)>0 OR strpos(COALESCE(tool_calls::text,''),$2)>0 AS hit
+            FROM sessions WHERE session_id=$1)
+            DELETE FROM sessions WHERE session_id=$1 AND id IN
+            (SELECT id FROM lines WHERE turn IN (SELECT turn FROM lines WHERE hit))",
+        )
+        .bind(id)
+        .bind(needle)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        // Summaries may paraphrase the text. Invalidate every one in this scope, never a neighbour.
+        sqlx::query("DELETE FROM memories WHERE scope=$1 AND kind='session_summary'")
+            .bind(&scope)
+            .execute(&mut *tx)
+            .await?;
+        if op == "/更正" {
+            sqlx::query("UPDATE memories SET content=$3,updated_at=now(),meta='{\"source\":\"user\",\"verification\":\"confirmed\"}'::jsonb
+                WHERE scope=$1 AND id=$2")
+                .bind(&scope).bind(hits[0]).bind(new).execute(&mut *tx).await?;
+        } else {
+            removed = sqlx::query("DELETE FROM memories WHERE scope=$1 AND strpos(content,$2)>0")
+                .bind(&scope)
+                .bind(needle)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+            sqlx::query("DELETE FROM memory_revisions r USING memories m
+                WHERE (r.memory_id,r.memory_created_at)=(m.id,m.created_at) AND m.scope=$1 AND strpos(r.content,$2)>0")
+                .bind(&scope).bind(needle).execute(&mut *tx).await?;
+        }
+        sqlx::query("DELETE FROM memory_change_proposals p USING memories m
+            WHERE (p.memory_id,p.memory_created_at)=(m.id,m.created_at) AND m.scope=$1 AND strpos(p.proposed_content,$2)>0")
+            .bind(&scope).bind(needle).execute(&mut *tx).await?;
+    } else {
+        sqlx::query("INSERT INTO memories(scope,kind,content,importance,meta)
+           SELECT $1,'user',$2,0.9,'{\"source\":\"user\",\"verification\":\"confirmed\"}'::jsonb
+           WHERE NOT EXISTS(SELECT 1 FROM memories WHERE scope=$1 AND content=$2 AND meta->>'verification'='confirmed')")
+           .bind(&scope).bind(arg).execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
+    Ok(Some(match op {
+        "/记住" => "已在当前会话记下，来源为你本人。".into(),
+        "/更正" => format!(
+            "已更新这条记忆，旧值只保留在修订记录里。已移除命中原文的 {turns} 条消息和本会话摘要。"
+        ),
+        _ => format!(
+            "已删除当前会话中匹配原文的 {removed} 条记忆、相关修订和 {turns} 条消息，并清除本会话摘要。未处理改写、待办、提醒、平台副本、日志或备份。"
+        ),
+    }))
+}
+
+/// Rebuild only from committed rows under the same lock as a correction/deletion.
+/// A stale client shutting down must not re-insert its old in-memory transcript.
+pub async fn archive(pool: &PgPool, id: Uuid, channel: &str) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    let Some(value) = sqlx::query_scalar::<_, serde_json::Value>(
+        "SELECT todos FROM conversation_state WHERE session_id=$1 AND channel=$2 FOR UPDATE",
+    )
+    .bind(id)
+    .bind(channel)
+    .fetch_optional(&mut *tx)
+    .await?
+    else {
+        return Ok(());
+    };
+    let todos: Vec<TodoItem> = serde_json::from_value(value)?;
+    let rows=sqlx::query_as::<_,HistoryRow>("SELECT role,COALESCE(content,''),tool_calls FROM
+          (SELECT id,role,content,tool_calls FROM sessions WHERE session_id=$1 ORDER BY id DESC LIMIT 40) t ORDER BY id")
+         .bind(id).fetch_all(&mut *tx).await?;
+    let text = super::build_session_summary(&messages_from_history_rows(rows), 240);
+    let unfinished = super::unfinished_todos_prefix(
+        &yq_core::tools::todo::unfinished_items(&todos),
+        yq_core::tools::todo::unfinished_count(&todos),
+        160,
+    );
+    let content = [unfinished, text]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if !content.is_empty() {
+        sqlx::query("INSERT INTO memories(scope,kind,content,importance,meta)
+          SELECT $1,'session_summary',$2,0.6,'{\"source\":\"archive\",\"verification\":\"unverified\"}'::jsonb
+          WHERE NOT EXISTS(SELECT 1 FROM memories WHERE scope=$1 AND kind='session_summary' AND content=$2)")
+          .bind(format!("conversation:{channel}:{id}")).bind(content).execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{ApiSessions, api_session_id};
     use yq_core::tools::todo::TodoStatus;
     use yq_memory::{Memories, MemoryKind};
+
+    #[tokio::test]
+    #[ignore = "requires fresh YQ_TEST_DATABASE_URL"]
+    async fn homecoming_privacy_correction_and_forgetting_survive_rearchive() {
+        let url = std::env::var("YQ_TEST_DATABASE_URL").unwrap();
+        let pool = yq_db::connect(&url).await.unwrap();
+        yq_db::run_migrations(&pool).await.unwrap();
+        let id = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        for key in [id, other] {
+            memory_command(&pool, key, "feishu", "/记住 车棚标记是青石%_")
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO sessions(session_id,role,content) VALUES($1,'user','青石%_'),($1,'assistant','同义改写'),($1,'user','保留风铃')").bind(key).execute(&pool).await.unwrap();
+            archive(&pool, key, "feishu").await.unwrap();
+        }
+        memory_command(&pool, id, "feishu", "/更正 青石%_ => 车棚标记是银杏")
+            .await
+            .unwrap();
+        let mem = Memories::new(pool.clone()).for_conversation(&format!("feishu:{id}"));
+        let row = mem.find_matches("银杏").await.unwrap().pop().unwrap();
+        assert_eq!(mem.history(row.id).await.unwrap().len(), 1);
+        assert_eq!(history(&pool, id).await.unwrap().len(), 1);
+        memory_command(&pool, id, "feishu", "/忘记 青石%_")
+            .await
+            .unwrap();
+        assert!(mem.history(row.id).await.unwrap().is_empty());
+        memory_command(&pool, id, "feishu", "/忘记 银杏")
+            .await
+            .unwrap();
+        archive(&pool, id, "feishu").await.unwrap();
+        pool.close().await;
+        let pool = yq_db::connect(&url).await.unwrap();
+        let mem = Memories::new(pool.clone()).for_conversation(&format!("feishu:{id}"));
+        for needle in ["青石%_", "同义改写", "银杏"] {
+            assert!(mem.find_matches(needle).await.unwrap().is_empty());
+        }
+        assert_eq!(history(&pool, other).await.unwrap().len(), 3);
+        assert!(!mem.find_matches("保留风铃").await.unwrap().is_empty());
+    }
 
     #[test]
     fn labels_cannot_impersonate_mobile_sessions() {

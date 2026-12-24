@@ -3665,6 +3665,12 @@ async fn archive_session_summary(
     unfinished: &[String],
     unfinished_total: usize,
 ) {
+    if matches!(channel, "feishu" | "tg" | "api" | "repl") {
+        if let Err(e) = continuity::archive(memories.pool(), session_id, channel).await {
+            tracing::warn!("持久会话归档失败 {e}");
+        }
+        return;
+    }
     let prefix = unfinished_todos_prefix(unfinished, unfinished_total, 160);
     // 有前缀时给摘要让出预算：两者合起来仍落在开场线索的 400 字符里。
     let summary_budget = if prefix.is_some() { 240 } else { 420 };
@@ -4317,6 +4323,13 @@ impl api::ChatHandler for HttpChat {
             let slot = sessions
                 .slot_or_load(&self.pool, self.channel, name)
                 .await?;
+            if let Some(response) =
+                continuity::memory_command(&self.pool, slot.id, self.channel, message).await?
+            {
+                sessions.slots.remove(name);
+                sessions.recent.retain(|n| n != name);
+                return Ok(response);
+            }
             let scope = format!("{}:{}", self.channel, slot.id);
             let memories = self.memories.for_conversation(&scope);
             if slot.agent.is_none() {
@@ -4597,6 +4610,17 @@ async fn cmd_repl(
         // 打 `/help` 会被当普通消息发给模型，让它即兴编一份帮助文本
         // （内容不可信，还可能漏掉真实命令）。文案一律取自 yq_qq 的共享
         // 构造函数，与 QQ serve 路径同一来源，绝不各写一份。
+        if let Some(response) =
+            continuity::memory_command(&pool, session_id, channel, input).await?
+        {
+            let (current, todos) = continuity::load_state(&pool, session_id, channel).await?;
+            revision = current;
+            agent.swap_todos(todos);
+            history = continuity::history(&pool, session_id).await?;
+            welcome = None;
+            println!("{response}");
+            continue;
+        }
         match handle_repl_command(input, &agent) {
             ReplCommand::Handled(text) => {
                 println!("{}", text);
