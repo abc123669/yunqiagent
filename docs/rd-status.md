@@ -2,6 +2,10 @@
 
 本文件是这一阶段的活台账。只记录已经在仓库里发生的事。没有跑过的验收保持未验收。
 
+## 归途计划 · 2026-12-24 夜间
+
+当前分支 `dev/homecoming-20261224`，从远端 main `b417c8d1f0af431896f9fd19c97967f3f4951077` 独立签出。下面旧阶段保留历史口径。最新接续见 [归途记录](upgrade-ledger.md#homecoming) 和 `git log -5 --oneline`。
+
 ## 基线
 
 - 仓库：https://github.com/abc123669/yunqiagent
