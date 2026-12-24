@@ -396,3 +396,9 @@ LIFE-01 仍没有平台侧送达回执（网关连上只说明「能发」）；
 ### H1 · 提醒
 
 基线飞书 4/4 通过，其中一条实际模拟 HTTP 向错误目标送出第二条内容。修复后 `cargo test --locked -p yq-cli -p yq-life -p yq-core remind` 共 41 通过，5 条需真库另跑。飞书、Telegram 入口只领各自会话，查、改期、撤销均绑定入口传入的会话键。031 将可能已发出的旧远端抢占和新远端调用放入 review，成功才推进，失败或宕机不重发。绑定目标不会改投本地或第一人。review 由操作员核对后处理，重复提醒在核对前同样暂停。旧版不能与新版混跑。真库复测入口 `cargo test --locked -p yq-life --test homecoming -- --ignored` 需独立空库。下一步确认 h1db.log 并处理 HttpChat。
+
+### H2 · 续聊
+
+H1 真库用例通过，覆盖掉回执后重连、并发和异目标。H2 迁移 032 加 conversation_state，前台按入口和稳定 ID 绑定工具与检索，清单和两条消息同事务提交。API 拒绝伪装移动端标签，default 有固定身份。飞书、Telegram 和 API 都使用只含 memory/todo/time/ask/remind 的陪伴模式。REPL 只在显式指定 `--session feishu:原始chat_id` 或 `tg:原始chat_id` 时接续已建绑定，--continue 只接本地新格式记录。/new 切换 UUID。未归属旧全局记忆不猜归属。
+
+`cargo test --locked -p yq-cli homecoming_state -- --ignored` 真库通过。首次测试脚本替换库名时误替换了用户名，隔离库拒绝登录；已修复脚本并换空库。验证缓存容量 1、两个身份、重连、完成和进行中两种状态、旧版本写入被拒、检索和原文匹配隔离。下一步处理显式更正/遗忘、飞书发言与 Life。

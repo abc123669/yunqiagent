@@ -587,18 +587,12 @@ impl Agent {
     pub fn restrict_remote_tools(&mut self) {
         // 远程会话看不到服务器的本地收件箱：提醒缺省回推当前通道，否则「设了不响」。
         self.tools.set_remote_reminder_channel();
-        self.tools.retain(yq_core::tools::REMOTE_CHAT_TOOLS);
-        self.native_tools = build_tools_array(&self.tools.definitions());
+        self.restrict_companion_tools();
     }
 
-    /// 只把「到点提醒缺省投哪里」切到当前通道，**不动工具面**。
-    ///
-    /// 与 [`Self::restrict_remote_tools`] 的分工：那个连工具白名单一起收窄给
-    /// 陌生人可及的 QQ 群；`serve-telegram` 是操作员本人、白名单外的对话连模型
-    /// 都进不去，`bash` 与文件工具要留着，但提醒不能缺省落在服务器本机收件箱 ——
-    /// 手机上看不到那台机器的 `yq notices`，设了等于不响。
-    pub fn use_remote_reminder_channel(&mut self) {
-        self.tools.set_remote_reminder_channel();
+    pub fn restrict_companion_tools(&mut self) {
+        self.tools.retain(yq_core::tools::REMOTE_CHAT_TOOLS);
+        self.native_tools = build_tools_array(&self.tools.definitions());
     }
 
     /// 告诉 `remind`「这个 Agent 属于哪个会话」。
@@ -634,11 +628,9 @@ impl Agent {
         self.tools.swap_todos(items)
     }
 
-    /// 会话边界（REPL 的 `/new`）：清空本会话 todo 清单。
-    ///
-    /// 只在 `/new` 已把未收尾快照写进归档**之后**调用，让新会话从空清单开始。
-    pub fn clear_todos(&self) {
-        self.tools.clear_todos();
+    /// 保存完整清单，包括已完成项。
+    pub fn todo_snapshot(&self) -> Vec<yq_core::tools::todo::TodoItem> {
+        self.tools.todo_items_snapshot()
     }
 
     /// 为本轮任务启用持久化检查点。

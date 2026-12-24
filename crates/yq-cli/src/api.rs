@@ -886,7 +886,11 @@ pub fn parse_chat_body(body: &[u8]) -> Result<ChatPayload, u16> {
         None | Some(Value::Null) => "default".to_string(),
         Some(Value::String(s)) => {
             let s = s.trim();
-            if s.is_empty() || s.chars().count() > 64 || s.chars().any(char::is_control) {
+            if crate::continuity::validate_label("api", s).is_err()
+                || s.is_empty()
+                || s.chars().count() > 64
+                || s.chars().any(char::is_control)
+            {
                 return Err(400);
             }
             s.to_string()

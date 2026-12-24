@@ -36,7 +36,8 @@ pub const MAX_ITEM_CHARS: usize = 200;
 pub const MAX_ITEMS: usize = 50;
 
 /// 任务状态：pending 待办 / in_progress 进行中 / done 已完成。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum TodoStatus {
     Pending,
     InProgress,
@@ -88,7 +89,8 @@ pub fn unfinished_count(items: &[TodoItem]) -> usize {
 }
 
 /// 单条任务。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub struct TodoItem {
     pub text: String,
     pub status: TodoStatus,

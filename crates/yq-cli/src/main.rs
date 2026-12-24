@@ -26,6 +26,7 @@ mod agent;
 mod api;
 mod checkpoint;
 mod config;
+mod continuity;
 mod delivery;
 mod desktop;
 mod desktop_notify;
@@ -3172,7 +3173,8 @@ async fn cmd_tui(debug_cache_prefix: bool) -> Result<()> {
     // `[hub].interactive_workspace` 非空时，TUI 与 REPL 一样收进该目录。
     let boundary = interactive_boundary(&cfg)?;
     let pool = pool().await?;
-    let memories = Memories::new(pool.clone());
+    let session_id = Uuid::new_v4();
+    let memories = Memories::new(pool.clone()).for_conversation(&format!("tui:{session_id}"));
     // 抓取回调要在 `cfg.llm` 被部分移动之前构造。
     let fetcher = fetcher_for(&cfg);
     let agent = Agent::new(
@@ -3194,7 +3196,6 @@ async fn cmd_tui(debug_cache_prefix: bool) -> Result<()> {
     )?;
     announce_workspace_boundary(&agent);
     let memories_repo = memories.clone();
-    let session_id = Uuid::new_v4();
     // P4 采集：scope 用本次 TUI 会话的 UUID（与 sessions 归档同一 id）。
     if usage_on {
         agent.set_usage_recorder(usage_cli::make_companion_recorder(
@@ -3492,26 +3493,6 @@ where
 /// `sessions` 表里一条历史行：角色、正文、工具证据（JSON）。
 type HistoryRow = (String, String, Option<serde_json::Value>);
 
-/// 回读某个会话的最近 40 条历史。
-///
-/// 查询与桌面桥（`desktop.rs`）逐字一致：先按 id 倒序取最近 40 条，再正序还原
-/// 对话顺序。回读失败只记日志并返回空历史 —— 续不上话不该让 REPL 起不来。
-async fn load_session_history(pool: &sqlx::PgPool, session_id: Uuid) -> Vec<Message> {
-    let rows = sqlx::query_as::<_, HistoryRow>(
-        "SELECT role, COALESCE(content, ''), tool_calls FROM (SELECT id, role, content, tool_calls FROM sessions WHERE session_id=$1 ORDER BY id DESC LIMIT 40) recent ORDER BY id",
-    )
-    .bind(session_id)
-    .fetch_all(pool)
-    .await;
-    match rows {
-        Ok(rows) => messages_from_history_rows(rows),
-        Err(e) => {
-            tracing::warn!("回读会话历史失败（按新会话继续）: {}", e);
-            Vec::new()
-        }
-    }
-}
-
 /// 最近一份会话归档（`session_summary`），排除当前会话自己写的那一条。
 ///
 /// 开场时读一次就够：只取一条、只 SELECT 两个普通列（`created_at` 与
@@ -3523,7 +3504,7 @@ async fn last_session_summary(
     let scope = format!("conversation:repl:{current}");
     let row = sqlx::query_as::<_, (chrono::DateTime<chrono::Utc>, String)>(
         "SELECT created_at, content FROM memories \
-         WHERE kind = 'session_summary' AND COALESCE(scope, '') <> $1 \
+         WHERE kind = 'session_summary' AND scope LIKE 'conversation:repl:%' AND scope <> $1 AND (expires_at IS NULL OR expires_at>now()) \
          ORDER BY created_at DESC, id DESC LIMIT 1",
     )
     .bind(scope)
@@ -3781,7 +3762,7 @@ async fn cmd_serve_api(
     tls_key: Option<PathBuf>,
     debug_cache_prefix: bool,
 ) -> Result<()> {
-    let prefix = build_static_prefix();
+    let prefix = continuity::companion_prefix();
     if debug_cache_prefix {
         print_cache_prefix(&prefix);
     }
@@ -3824,32 +3805,8 @@ async fn cmd_serve_api(
 
     let pool = pool().await?;
     let memories = Memories::new(pool.clone());
-    let agent = build_agent(prefix, memories.clone(), Some(pool.clone()))?;
-    announce_workspace_boundary(&agent);
-
-    // `default` 接着最近一次会话聊：与 `repl --continue` 同一条判据，
-    // 手机端不必自己记会话号；其余标签按标签名派生固定 ID（见 `api_session_id`）。
-    let session_id = latest_session_id(&pool).await.unwrap_or_else(Uuid::new_v4);
-    let history = load_session_history(&pool, session_id).await;
-    if !history.is_empty() {
-        println!("  已接续会话 {session_id} 的最近 {} 条历史", history.len());
-    }
-    let mut sessions = ApiSessions::new(API_SESSION_CAP);
-    sessions.insert(
-        "default".to_string(),
-        ApiSession {
-            id: session_id,
-            history,
-            todos: Vec::new(),
-        },
-    );
-
-    let handler = Arc::new(HttpChat {
-        agent,
-        memories: memories.clone(),
-        pool: pool.clone(),
-        sessions: tokio::sync::Mutex::new(sessions),
-    });
+    let session_id = api_session_id("default");
+    let handler = Arc::new(HttpChat::new("api", prefix, memories.clone())?);
     // ── 到点提醒的常驻投递 ──
     //
     // serve-api 和 serve 一样是长进程：设下的提醒不该等到手机端再发一句话才响。
@@ -3911,7 +3868,7 @@ async fn cmd_serve_api(
 /// 发回去（见 `telegram.rs`）。
 ///
 /// 两处硬约束：
-/// · 白名单必填。机器人背后挂着 `bash`、文件读写与委派，Telegram 上任何人搜到
+/// · 白名单必填。Telegram 上任何人搜到
 ///   机器人名就能发消息，所以没有 `--allow-chat` 就拒绝启动，也不提供「全部允许」。
 /// · 令牌不进日志。它出现在 URL 路径里，错误消息只描述哪一步失败、什么原因。
 async fn cmd_serve_telegram(
@@ -3919,7 +3876,7 @@ async fn cmd_serve_telegram(
     allow_chat: Vec<i64>,
     debug_cache_prefix: bool,
 ) -> Result<()> {
-    let prefix = build_static_prefix();
+    let prefix = continuity::companion_prefix();
     if debug_cache_prefix {
         print_cache_prefix(&prefix);
     }
@@ -3957,19 +3914,7 @@ async fn cmd_serve_telegram(
 
     let pool = pool().await?;
     let memories = Memories::new(pool.clone());
-    let mut agent = build_agent(prefix, memories.clone(), Some(pool.clone()))?;
-    announce_workspace_boundary(&agent);
-    // Telegram 是「人不在那台机器前」的入口：`remind` 缺省要回推到这条对话，
-    // 而不是落在服务器的本机收件箱（手机上看不到 `yq notices`）。
-    // 工具面不动 —— 白名单内的对话就是操作员本人，`bash` 与文件工具要留着。
-    agent.use_remote_reminder_channel();
-
-    let handler = Arc::new(HttpChat {
-        agent,
-        memories: memories.clone(),
-        pool: pool.clone(),
-        sessions: tokio::sync::Mutex::new(ApiSessions::new(API_SESSION_CAP)),
-    });
+    let handler = Arc::new(HttpChat::new("tg", prefix, memories.clone())?);
 
     // 和 serve-api 一样是长进程：设下的提醒不该等到下一条消息才响。
     // 这里带的是**Telegram 出口**，不是本地收件箱：提醒回到当初设它的那个 chat
@@ -4039,7 +3984,7 @@ async fn cmd_serve_telegram(
 /// `/feishu/event`，我们回 200 再异步处理（见 `feishu.rs`）。
 ///
 /// 三条硬约束：
-/// · 白名单必填。机器人背后挂着 `bash`、文件读写与委派，飞书里任何人被拉进同一个
+/// · 白名单必填。飞书里任何人被拉进同一个
 ///   会话就能说话，所以没有 `--allow-chat` 就拒绝启动。
 /// · 校验令牌必填。飞书回调不带签名，缺了它谁都能伪造一条消息叫模型跑 bash。
 /// · 默认只听回环。明文 HTTP 不该直接暴露在公网：对外请套一层 HTTPS 反向代理，
@@ -4054,7 +3999,7 @@ async fn cmd_serve_feishu(
     allow_public_bind: bool,
     debug_cache_prefix: bool,
 ) -> Result<()> {
-    let prefix = build_static_prefix();
+    let prefix = continuity::companion_prefix();
     if debug_cache_prefix {
         print_cache_prefix(&prefix);
     }
@@ -4104,8 +4049,7 @@ async fn cmd_serve_feishu(
     let gate = feishu::ChatGate::new(allow_chat);
     if gate.is_empty() {
         anyhow::bail!(
-            "serve-feishu 需要至少一个 --allow-chat <chat_id>（形如 oc_…）：机器人背后挂着 \
-             bash 与文件工具，不给白名单就等于开放给所有能把它拉进会话的人"
+            "serve-feishu 需要至少一个 --allow-chat <chat_id>（形如 oc_…）：仅允许明确授权的会话"
         );
     }
 
@@ -4134,12 +4078,7 @@ async fn cmd_serve_feishu(
 
     let pool = pool().await?;
     let memories = Memories::new(pool.clone());
-    let mut agent = build_agent(prefix, memories.clone(), Some(pool.clone()))?;
-    announce_workspace_boundary(&agent);
-    // 工具面不动 —— 白名单内的会话就是操作员本人，`bash` 与文件工具要留着。
-    // 飞书是「人不在那台机器前」的入口：`remind` 缺省要回推到这条会话，
-    // 而不是落在服务器的本机收件箱（手机上看不到 `yq notices`）。
-    agent.use_remote_reminder_channel();
+    let handler = Arc::new(HttpChat::new("feishu", prefix, memories.clone())?);
 
     // 和 serve-api / serve-telegram 一样是长进程：设下的提醒不该等到下一条消息才响。
     // 只回推原会话，无法确认时保留待核。
@@ -4150,13 +4089,6 @@ async fn cmd_serve_feishu(
             allowed: allowed_chats,
         },
     );
-
-    let handler = Arc::new(HttpChat {
-        agent,
-        memories: memories.clone(),
-        pool: pool.clone(),
-        sessions: tokio::sync::Mutex::new(ApiSessions::new(API_SESSION_CAP)),
-    });
 
     // 语音转写与 Telegram 侧同一套：配了 `YQ_STT_URL` 就把语音留言转成文字再进
     // 模型，没配就逐字回到旧行为（回一句「还不会转成字」），不假装听懂了。
@@ -4230,7 +4162,7 @@ const API_SESSION_CAP: usize = 16;
 
 /// 客户端标签 → 会话 ID：同一标签每次启动都落回同一行历史（UUIDv5）。
 ///
-/// `default` 不从这里派生（它接着最近一次会话），只有显式给了标签才走这条。
+/// default 也有固定身份，不能自动接管最近一条私聊。
 fn api_session_id(name: &str) -> Uuid {
     Uuid::new_v5(
         &Uuid::NAMESPACE_URL,
@@ -4241,6 +4173,8 @@ fn api_session_id(name: &str) -> Uuid {
 /// 一个客户端标签对应的会话。
 struct ApiSession {
     id: Uuid,
+    revision: i64,
+    agent: Option<Agent>,
     history: Vec<Message>,
     /// 这条会话自己的 todo 清单：每轮换进注册表、跑完换回来。
     todos: Vec<yq_core::tools::todo::TodoItem>,
@@ -4282,25 +4216,31 @@ impl ApiSessions {
         }
     }
 
-    /// 取一段会话；没有就按标签派生的 ID 从库里读回历史。
-    ///
-    /// 读库失败只当空历史 —— 与 `load_session_history` 的既有语义一致。
-    async fn slot_or_load<'a>(&'a mut self, pool: &sqlx::PgPool, name: &str) -> &'a mut ApiSession {
-        if !self.slots.contains_key(name) {
-            let id = api_session_id(name);
-            let history = load_session_history(pool, id).await;
+    /// 即使缓存命中也检查版本，避免另一入口修改后沿用过时清单。
+    async fn slot_or_load<'a>(
+        &'a mut self,
+        pool: &sqlx::PgPool,
+        channel: &str,
+        name: &str,
+    ) -> Result<&'a mut ApiSession> {
+        let id = api_session_id(name);
+        let (revision, todos) = continuity::load_state(pool, id, channel).await?;
+        if !self.slots.get(name).is_some_and(|v| v.revision == revision) {
+            let history = continuity::history(pool, id).await?;
             self.insert(
                 name.to_string(),
                 ApiSession {
                     id,
+                    revision,
                     history,
-                    todos: Vec::new(),
+                    todos,
+                    agent: None,
                 },
             );
         } else {
             self.touch(name);
         }
-        self.slots.get_mut(name).expect("上面刚确认存在")
+        Ok(self.slots.get_mut(name).expect("刚加载的会话存在"))
     }
 
     /// 退出时的归档顺序：按「最久没用 → 最近用过」。
@@ -4326,18 +4266,32 @@ impl ApiSessions {
     }
 }
 
-/// HTTP 接口背后的一次对话：一个 Agent + 每个客户端标签一段滚动历史。
-///
-/// 只用一把锁：两条请求同时进来就排队，绝不交叉写历史。换清单（`swap_todos`）
-/// 因此在同一把锁里做，不会出现「A 的清单被 B 的请求看到」。
+/// 每个会话独立持有工具与记忆范围，仅连接池和固定前缀可共享。
 struct HttpChat {
-    agent: Agent,
+    channel: &'static str,
+    prefix: Arc<StaticPrefix>,
+    llm: yq_llm::LlmConfig,
+    shared: shared::SharedResources,
     memories: Memories,
     pool: sqlx::PgPool,
     sessions: tokio::sync::Mutex<ApiSessions>,
 }
 
 impl HttpChat {
+    fn new(channel: &'static str, prefix: Arc<StaticPrefix>, memories: Memories) -> Result<Self> {
+        let cfg = AppConfig::load();
+        cfg.validate()?;
+        Ok(Self {
+            channel,
+            prefix,
+            shared: shared::SharedResources::new(cfg.llm.clone()),
+            llm: cfg.llm,
+            pool: memories.pool().clone(),
+            memories,
+            sessions: tokio::sync::Mutex::new(ApiSessions::new(API_SESSION_CAP)),
+        })
+    }
+
     /// 退出时要把「聊了什么 + 还剩什么没做完」逐条交给归档。
     async fn archives(&self) -> Vec<(Uuid, Vec<Message>, Vec<String>, usize)> {
         let sessions = self.sessions.lock().await;
@@ -4359,16 +4313,34 @@ impl api::ChatHandler for HttpChat {
         let images = images.to_vec();
         Box::pin(async move {
             let mut sessions = self.sessions.lock().await;
-            // 提醒要知道「这条会话是谁」：`tg:123` / HTTP 客户端标签原样记下，
-            // 到点回推到这条对话，而不是最近活跃的那条。会话互斥持锁，
-            // 所以这个值在本轮内不会被另一条请求改掉。
-            self.agent.set_reminder_session_key(name);
-            // 先换进这条会话的清单：`todo` 工具看到的一直是「当前会话」那一份。
-            let slot = sessions.slot_or_load(&self.pool, name).await;
-            let saved_todos = self.agent.swap_todos(std::mem::take(&mut slot.todos));
-
-            let injected: Vec<String> = match self
-                .memories
+            continuity::validate_label(self.channel, name)?;
+            let slot = sessions
+                .slot_or_load(&self.pool, self.channel, name)
+                .await?;
+            let scope = format!("{}:{}", self.channel, slot.id);
+            let memories = self.memories.for_conversation(&scope);
+            if slot.agent.is_none() {
+                let mut agent = build_agent_from(
+                    self.llm.clone(),
+                    self.prefix.clone(),
+                    memories.clone(),
+                    Some(self.pool.clone()),
+                    None,
+                    None,
+                    Some(self.shared.clone()),
+                    None,
+                )?;
+                agent.set_reminder_session_key(if self.channel == "api" { &scope } else { name });
+                if self.channel == "api" {
+                    agent.restrict_companion_tools();
+                } else {
+                    agent.restrict_remote_tools();
+                }
+                slot.agent = Some(agent);
+            }
+            let agent = slot.agent.as_ref().unwrap();
+            agent.swap_todos(slot.todos.clone());
+            let injected: Vec<String> = match memories
                 .retrieve(message, agent_config_memory_limit() as usize)
                 .await
             {
@@ -4393,8 +4365,7 @@ impl api::ChatHandler for HttpChat {
                 }
             };
 
-            let reply = match self
-                .agent
+            let reply = agent
                 .respond_with_images(
                     &slot.history,
                     &injected,
@@ -4411,16 +4382,18 @@ impl api::ChatHandler for HttpChat {
                     },
                     crate::stop::StopSignal::new(),
                 )
-                .await
-            {
-                Ok(reply) => reply,
-                Err(e) => {
-                    // 失败也要把清单换回去，否则这条会话的清单会丢。
-                    slot.todos = self.agent.swap_todos(saved_todos);
-                    return Err(e);
-                }
-            };
-
+                .await?;
+            let todos = agent.todo_snapshot();
+            // 提交成功才更新缓存并返回回复。工具失败或写库失败不得冒充保存成功。
+            let mut tx = self.pool.begin().await?;
+            let revision =
+                continuity::persist(&mut tx, slot.id, self.channel, slot.revision, &todos).await?;
+            let evidence = serde_json::json!({"tool_trace":reply.tool_trace});
+            sqlx::query("INSERT INTO sessions(session_id,role,content,tool_calls) VALUES ($1,'user',$2,NULL),($1,'assistant',$3,$4)")
+              .bind(slot.id).bind(message).bind(&reply.text).bind(evidence).execute(&mut *tx).await?;
+            tx.commit().await?;
+            slot.todos = todos;
+            slot.revision = revision;
             if let Some(base) = reply.compacted_history.clone() {
                 slot.history.clear();
                 slot.history.extend(base);
@@ -4442,44 +4415,13 @@ impl api::ChatHandler for HttpChat {
             // token 估算也不计图片，压缩不一定触发。长驻的 Telegram 会话反复收图时
             // 内存会一直涨。只保留最近若干张、限定总量，并丢掉已滑出滚动窗口的图。
             bound_stored_images(&mut slot.history, AgentConfig::default().history_window);
-            // 跑完把清单收回这条会话（下一次换进别的标签时互不影响）。
-            slot.todos = self.agent.swap_todos(saved_todos);
-
-            // 与桌面桥同一张表：`repl --continue` 与「上次会话」都能读到这一段。
-            // 落库失败只告警 —— 答复已经生成，不该因为审计写不进去就变成 500。
-            let evidence = serde_json::json!({ "tool_trace": reply.tool_trace });
-            let rows = [
-                ("user", message.to_string(), None),
-                ("assistant", reply.text.clone(), Some(evidence)),
-            ];
-            let session_id = slot.id;
-            let write = async {
-                let mut tx = self.pool.begin().await?;
-                for (role, text, evidence) in rows {
-                    sqlx::query(
-                        "INSERT INTO sessions (session_id, role, content, tool_calls) \
-                         VALUES ($1,$2,$3,$4)",
-                    )
-                    .bind(session_id)
-                    .bind(role)
-                    .bind(text)
-                    .bind(evidence)
-                    .execute(&mut *tx)
-                    .await?;
-                }
-                tx.commit().await
-            };
-            if let Err(e) = write.await {
-                tracing::warn!("serve-api 写入会话记录失败（已忽略）: {e}");
-            }
-
             Ok(reply.text)
         })
     }
 }
 
 async fn latest_session_id(pool: &sqlx::PgPool) -> Option<Uuid> {
-    sqlx::query_scalar::<_, Uuid>("SELECT session_id FROM sessions ORDER BY id DESC LIMIT 1")
+    sqlx::query_scalar::<_, Uuid>("SELECT s.session_id FROM sessions s JOIN conversation_state c USING(session_id) WHERE c.channel='repl' ORDER BY s.id DESC LIMIT 1")
         .fetch_optional(pool)
         .await
         .ok()
@@ -4492,28 +4434,49 @@ async fn cmd_repl(
     continue_last: bool,
     debug_cache_prefix: bool,
 ) -> Result<()> {
-    let prefix = build_static_prefix();
-    if debug_cache_prefix {
-        print_cache_prefix(&prefix);
-    }
-
     let app_cfg = AppConfig::load();
     let llm_cfg = app_cfg.llm.clone();
-
     let pool = pool().await?;
-    let memories = Memories::new(pool.clone());
-
-    // 记忆仓储先建好再构造 Agent —— memory 工具需要它
-    // pool 已有（供 Memories 用），顺带交给 Agent 做审计落库
-    // `mut`：`/new` 是会话边界，要在那里把新读到的人格换进固定区。
-    let mut agent = build_agent(prefix.clone(), memories.clone(), Some(pool.clone()))?;
-    announce_workspace_boundary(&agent);
-
-    let session_id = match session {
-        Some(s) => Uuid::parse_str(&s).context("session 参数不是合法 UUID")?,
+    // 本地操作员须显式指定原会话，不能用最近活跃用户猜测目标。
+    let binding = session
+        .as_deref()
+        .filter(|s| s.starts_with("feishu:") || s.starts_with("tg:"));
+    let mut session_id = match session.as_deref() {
+        Some(label) if binding.is_some() => api_session_id(label),
+        Some(id) => {
+            Uuid::parse_str(id).context("请提供 UUID 或已绑定的 feishu:<chat_id> / tg:<chat_id>")?
+        }
         None if continue_last => latest_session_id(&pool).await.unwrap_or_else(Uuid::new_v4),
         None => Uuid::new_v4(),
     };
+    let mut channel = binding
+        .and_then(|s| s.split_once(':'))
+        .map(|p| p.0)
+        .unwrap_or("repl");
+    let (mut revision, todos) = continuity::load_state(&pool, session_id, channel).await?;
+    anyhow::ensure!(
+        binding.is_none() || revision > 0,
+        "该远程会话尚未绑定，请先从原入口完成一轮对话"
+    );
+    let prefix = if binding.is_some() {
+        continuity::companion_prefix()
+    } else {
+        build_static_prefix()
+    };
+    if debug_cache_prefix {
+        print_cache_prefix(&prefix);
+    }
+    let mut memories =
+        Memories::new(pool.clone()).for_conversation(&format!("{channel}:{session_id}"));
+    let mut agent = build_agent(prefix, memories.clone(), Some(pool.clone()))?;
+    if let Some(key) = binding {
+        agent.restrict_remote_tools();
+        agent.set_reminder_session_key(key);
+    } else {
+        agent.set_reminder_session_key(&format!("repl:{session_id}"));
+    }
+    agent.swap_todos(todos);
+    announce_workspace_boundary(&agent);
 
     // P4 采集：scope 用 session UUID（会话天然唯一键），
     // 与 sessions 归档同一 id，报表里可直接对账。
@@ -4562,7 +4525,7 @@ async fn cmd_repl(
     let mut actor_state =
         yq_actor::ActorState::initial(format!("repl:{session_id}"), chrono::Utc::now());
 
-    let mut history: Vec<Message> = load_session_history(&pool, session_id).await;
+    let mut history: Vec<Message> = continuity::history(&pool, session_id).await?;
     if !history.is_empty() {
         println!("  已接续会话 {session_id} 的最近 {} 条历史", history.len());
     }
@@ -4570,7 +4533,7 @@ async fn cmd_repl(
     // 「上次聊到哪儿」：只有全新会话（历史为空）才有这一行。
     // 刚关掉又打开（<30 分钟）或归档太旧（>30 天）时函数自己返回 None，
     // 提示就不会出现 —— 判据在 `yq_core::prompt::recall`，这里不做二次判断。
-    let mut welcome = if history.is_empty() {
+    let mut welcome = if history.is_empty() && channel == "repl" {
         match last_session_summary(&pool, session_id).await {
             Some((archived_at, summary)) => {
                 yq_core::prompt::welcome_back_hint(chrono::Utc::now(), archived_at, &summary)
@@ -4595,7 +4558,7 @@ async fn cmd_repl(
             Ok(NextInput::Quit) => {
                 archive_session_summary(
                     &memories,
-                    "repl",
+                    channel,
                     session_id,
                     &history,
                     &agent.unfinished_todos(),
@@ -4611,7 +4574,7 @@ async fn cmd_repl(
             Ok(NextInput::Eof) => {
                 archive_session_summary(
                     &memories,
-                    "repl",
+                    channel,
                     session_id,
                     &history,
                     &agent.unfinished_todos(),
@@ -4642,7 +4605,7 @@ async fn cmd_repl(
             ReplCommand::ResetHistory(text) => {
                 archive_session_summary(
                     &memories,
-                    "repl",
+                    channel,
                     session_id,
                     &history,
                     &agent.unfinished_todos(),
@@ -4650,18 +4613,28 @@ async fn cmd_repl(
                 )
                 .await;
                 history.clear();
-                // `/new` 开的是新会话：上一场的清单已随上面的归档留下线索，
-                // 这里清空，新会话的归档只描述它自己（否则旧的未收尾条目会
-                // 在新会话退出时再写一条归档，顶掉真正的上次会话摘要）。
-                agent.clear_todos();
-                println!("{}", text);
-                // 新会话 = 新前缀：把此刻的 persona.toml 读进来（可能刚被
-                // `yq persona set` 或 `persona` 工具改过）。人格没变时字节
-                // 相同、什么都不打印，`/new` 的输出与从前逐字一致。
-                if agent.reload_prefix(build_static_prefix()) {
-                    persona = load_persona();
-                    println!("  （人格文件有更新，这次新会话已按新设定重载）");
+                session_id = Uuid::new_v4();
+                revision = 0;
+                channel = "repl";
+                memories =
+                    Memories::new(pool.clone()).for_conversation(&format!("repl:{session_id}"));
+                let prefix = build_static_prefix();
+                if agent.reload_prefix(prefix.clone()) {
+                    println!("  （人格文件有更新，新会话已重载）");
                 }
+                agent = build_agent(prefix, memories.clone(), Some(pool.clone()))?;
+                agent.set_reminder_session_key(&format!("repl:{session_id}"));
+                if app_cfg.usage_enabled() {
+                    agent.set_usage_recorder(usage_cli::make_companion_recorder(
+                        pool.clone(),
+                        format!("repl:{session_id}"),
+                    ));
+                }
+                persona = load_persona();
+                actor_state =
+                    yq_actor::ActorState::initial(format!("repl:{session_id}"), chrono::Utc::now());
+                welcome = None;
+                println!("{text} 会话 ID: {session_id}");
                 continue;
             }
             ReplCommand::Compress => {
@@ -4672,16 +4645,9 @@ async fn cmd_repl(
             ReplCommand::PassThrough => {}
         }
 
-        // 1) 写入用户消息（原始会话归档）
-        if let Err(e) =
-            sqlx::query("INSERT INTO sessions (session_id, role, content) VALUES ($1, 'user', $2)")
-                .bind(session_id)
-                .bind(input)
-                .execute(&pool)
-                .await
-        {
-            tracing::warn!("写入用户消息失败: {}", e);
-        }
+        // 另一进程写过同一绑定时，不能继续沿用旧历史或旧清单执行工具。
+        let (current, _) = continuity::load_state(&pool, session_id, channel).await?;
+        anyhow::ensure!(current == revision, "会话已有新进度，请重新接续");
 
         // 2) 检索相关记忆（阶段一为基础实现：按重要度取最近若干条）
         //
@@ -4789,24 +4755,25 @@ async fn cmd_repl(
             );
         }
 
-        // 4) 写入助手消息
-        if let Err(e) = sqlx::query(
-            "INSERT INTO sessions (session_id, role, content) VALUES ($1, 'assistant', $2)",
+        let mut tx = pool.begin().await?;
+        revision = continuity::persist(
+            &mut tx,
+            session_id,
+            channel,
+            revision,
+            &agent.todo_snapshot(),
         )
-        .bind(session_id)
-        .bind(&reply.text)
-        .execute(&pool)
-        .await
-        {
-            tracing::warn!("写入助手消息失败: {}", e);
-        }
+        .await?;
+        sqlx::query("INSERT INTO sessions(session_id,role,content) VALUES ($1,'user',$2),($1,'assistant',$3)")
+            .bind(session_id).bind(input).bind(&reply.text).execute(&mut *tx).await?;
+        tx.commit().await?;
 
         let assistant_msg = Message::assistant(reply.history_text());
         if let Some(compacted) = reply.compacted_history {
             if let Some((_, summary_body, _)) =
                 yq_core::compaction::parse_existing_epoch(&compacted)
             {
-                let scope = format!("repl:{session_id}");
+                let scope = format!("{channel}:{session_id}");
                 let scoped = memories.for_conversation(&scope);
                 let clipped: String = summary_body.chars().take(420).collect();
                 if let Err(e) = scoped
@@ -8054,6 +8021,8 @@ mod api_session_tests {
     fn slot(name: &str) -> ApiSession {
         ApiSession {
             id: api_session_id(name),
+            revision: 0,
+            agent: None,
             history: Vec::new(),
             todos: Vec::new(),
         }
