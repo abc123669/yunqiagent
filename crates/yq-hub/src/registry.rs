@@ -451,6 +451,11 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
+        #[cfg(windows)]
+        let path = path.with_extension("cmd");
+        #[cfg(windows)]
+        std::fs::write(&path,"@echo off\r\nif exist \"%~f0.attempt\" (echo 2.5.0 & exit /b 0)\r\ntype nul > \"%~f0.attempt\"\r\nexit /b 1\r\n").unwrap();
+        #[cfg(not(windows))]
         std::fs::write(
             &path,
             "#!/bin/sh\nif [ -f \"$0.attempt\" ]; then printf '2.5.0\\n'; else : > \"$0.attempt\"; exit 1; fi\n",

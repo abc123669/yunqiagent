@@ -7502,7 +7502,7 @@ mod hub_cli_tests {
             .expect("已存在目录应能收边")
             .expect("配置非空应返回边界");
         assert_eq!(
-            boundary.root(),
+            std::fs::canonicalize(boundary.root()).unwrap(),
             std::fs::canonicalize(&root).unwrap(),
             "边界根应是规范化后的真实目录"
         );
@@ -7535,8 +7535,8 @@ mod hub_cli_tests {
         )
         .expect("边界内目录应通过");
         assert_eq!(
-            ok.workspace,
-            std::fs::canonicalize(&inside).unwrap().to_string_lossy()
+            std::fs::canonicalize(&ok.workspace).unwrap(),
+            std::fs::canonicalize(&inside).unwrap()
         );
 
         // 越界（含 `..` 与绝对路径）直接拒绝，不让适配器在边界外启动。

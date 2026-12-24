@@ -3095,6 +3095,97 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires fresh YQ_TEST_DATABASE_URL"]
+    async fn homecoming_feishu_http_model_and_persisted_delivery() {
+        let pool = yq_db::connect(&std::env::var("YQ_TEST_DATABASE_URL").unwrap())
+            .await
+            .unwrap();
+        yq_db::run_migrations(&pool).await.unwrap();
+        let model = spawn_lark().await;
+        let lark = spawn_lark().await;
+        let target = crate::api_session_id(&session_label(CHAT));
+        let repo = yq_memory::Memories::new(pool.clone());
+        for (key, marker) in [
+            (format!("feishu:{target}"), "云杉提袋"),
+            ("feishu:other".into(), "松石提袋"),
+        ] {
+            repo.for_conversation(&key)
+                .remember(
+                    yq_memory::MemoryKind::User,
+                    &format!("提袋偏好是{marker}"),
+                    0.9,
+                )
+                .await
+                .unwrap();
+        }
+        let mut prompts = Vec::new();
+        for (index, answer) in ["看过了，只用云杉提袋。", "旧草稿内容", "还有一处需要核对。"]
+            .into_iter()
+            .enumerate()
+        {
+            let cfg = yq_llm::LlmConfig {
+                base_url: format!("{}/v1", model.base),
+                api_key: "local-test".into(),
+                model: format!("fixture-{index}"),
+                ..Default::default()
+            };
+            let handler = Arc::new(crate::HttpChat {
+                channel: "feishu",
+                prefix: crate::continuity::companion_prefix(),
+                shared: crate::shared::SharedResources::new(cfg.clone()),
+                llm: cfg,
+                pool: pool.clone(),
+                memories: repo.clone(),
+                sessions: Mutex::new(crate::ApiSessions::new(1)),
+            });
+            let api = FeishuApi::with_base(&lark.base, "fixture", "stub").unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+            let service = tokio::spawn(serve(
+                listener,
+                api,
+                handler,
+                ChatGate::new([CHAT]),
+                ServerOptions::new(TOKEN),
+                async move {
+                    let _ = rx.await;
+                },
+            ));
+            model.sends.lock().unwrap().push_back((200,json!({"choices":[{"message":{"role":"assistant","content":answer},"finish_reason":"stop","index":0}]}).to_string()));
+            if index == 1 {
+                lark.sends
+                    .lock()
+                    .unwrap()
+                    .push_back((503, "{}".to_string()));
+            }
+            let text = if index == 0 {
+                "提袋偏好是哪一种？"
+            } else {
+                "继续核对"
+            };
+            let body = text_event(CHAT, &format!("om_{index}"), text);
+            assert_eq!(post(addr, "/feishu/event", &body).await.0, 200);
+            assert!(wait_for(|| lark.sent_texts().len() > index).await);
+            tx.send(()).unwrap();
+            service.await.unwrap().unwrap();
+            let prompt = model.requests().last().unwrap().1.clone();
+            assert!(prompt.contains("云杉提袋"));
+            assert!(!prompt.contains("松石提袋"));
+            assert!(!prompt.contains("旧草稿内容"));
+            prompts.push(prompt);
+        }
+        assert_eq!(lark.sent_texts().len(), 3, "5xx must not replay");
+        assert!(prompts[2].contains("看过了，只用云杉提袋。"));
+        let rows:Vec<(String,Option<String>,String)>=sqlx::query_as("SELECT role,content,tool_calls->>'delivery' FROM sessions WHERE session_id=$1 AND role<>'user' ORDER BY id")
+            .bind(target).fetch_all(&pool).await.unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].2, "accepted");
+        assert_eq!(rows[1], ("delivery".into(), None, "unconfirmed".into()));
+        assert_eq!(rows[2].2, "accepted");
+    }
+
+    #[tokio::test]
     async fn homecoming_silence_then_question_and_burst() {
         let h = harness("回", vec![CHAT]).await;
         for (id, text) in [

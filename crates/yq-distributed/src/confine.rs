@@ -88,7 +88,11 @@ pub fn pin_unattended_workdir(workspace: &str) -> Result<PathBuf, ConfineError> 
         ));
     }
     let boundary = WorkspaceBoundary::open(path)?;
-    if boundary.root() != path {
+    // Windows canonicalize emits a verbatim prefix. Compare canonical input
+    // before stripping it so device aliases and noncanonical spellings fail closed.
+    if boundary.root() != path
+        && !(cfg!(windows) && std::fs::canonicalize(path).is_ok_and(|v| v == path))
+    {
         return Err(ConfineError::Escape(format!(
             "无人值守工作目录必须是规范化后的真实目录，拒绝 {trimmed}"
         )));
@@ -223,7 +227,10 @@ fn lexical_normalize(path: &Path) -> PathBuf {
 }
 
 /// `canonicalize` 在 Windows 上会加 `\\?\` 前缀，和调用方持有的路径对不上。
-fn strip_verbatim(path: &Path) -> PathBuf {
+pub fn strip_verbatim(path: &Path) -> PathBuf {
+    if !cfg!(windows) {
+        return path.to_path_buf();
+    }
     let text = path.to_string_lossy();
     let Some(rest) = text.strip_prefix(r"\\?\") else {
         return path.to_path_buf();

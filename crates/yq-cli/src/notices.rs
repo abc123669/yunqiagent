@@ -49,30 +49,6 @@ pub struct Inbox {
     dir: PathBuf,
 }
 
-/// 对锁文件加排他 advisory 锁（阻塞直到拿到）；句柄关闭时自动释放。
-#[cfg(unix)]
-fn lock_exclusive(file: &fs::File) -> io::Result<()> {
-    use std::os::fd::AsRawFd;
-    loop {
-        // SAFETY: fd 来自仍然存活的 `file`，flock 只改内核里这把锁的状态。
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-        if rc == 0 {
-            return Ok(());
-        }
-        let err = io::Error::last_os_error();
-        if err.kind() != io::ErrorKind::Interrupted {
-            return Err(err);
-        }
-    }
-}
-
-/// 非 Unix 平台没有 flock：不加跨进程锁。临时文件名已按进程与序号区分，
-/// 即使并发写回交错，也不会互相删掉对方的 .seen.json。
-#[cfg(not(unix))]
-fn lock_exclusive(_file: &fs::File) -> io::Result<()> {
-    Ok(())
-}
-
 impl Inbox {
     /// 用默认通知目录（`~/.yunqiagent/notices`）建收件箱。
     pub fn default_inbox() -> Self {
@@ -114,23 +90,16 @@ impl Inbox {
     }
 
     /// 对收件箱目录加排他锁，返回的文件句柄被丢弃时自动解锁。
-    /// 目录不存在时先建出来；建不出来（例如只读）就不加锁，交给后续读写如实报错。
+    /// 不能拿到锁就报错，避免并发重复消费。
     fn lock_state(&self) -> io::Result<Option<fs::File>> {
-        if let Err(err) = fs::create_dir_all(&self.dir)
-            && err.kind() != io::ErrorKind::AlreadyExists
-        {
-            return Ok(None);
-        }
-        let file = match fs::OpenOptions::new()
+        fs::create_dir_all(&self.dir)?;
+        let file = fs::OpenOptions::new()
             .create(true)
             .truncate(false)
+            .read(true)
             .write(true)
-            .open(self.dir.join(LOCK_FILE))
-        {
-            Ok(file) => file,
-            Err(_) => return Ok(None),
-        };
-        lock_exclusive(&file)?;
+            .open(self.dir.join(LOCK_FILE))?;
+        file.lock()?;
         Ok(Some(file))
     }
 

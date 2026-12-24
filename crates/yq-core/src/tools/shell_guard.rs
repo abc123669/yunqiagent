@@ -196,7 +196,7 @@ enum Token {
 ///
 /// `root` 必须是已规范化的真实目录（[`yq_distributed::WorkspaceBoundary::root`]）。
 pub fn check_command_paths(root: &Path, command: &str) -> Result<(), ShellPathEscape> {
-    check_command_text(root, command, 0)
+    check_command_text(&yq_distributed::confine::strip_verbatim(root), command, 0)
 }
 
 /// 检查一段命令文本；`depth` 是已经展开的解释器脚本层数。
@@ -1325,6 +1325,7 @@ enum ScriptSourceLookup {
 /// 已经确认在工作区内、可以静态看到的脚本文件。
 struct ScriptSource {
     text: String,
+    #[cfg(unix)]
     metadata: std::fs::Metadata,
 }
 
@@ -1375,7 +1376,11 @@ fn read_script_source(root: &Path, word: &Word) -> Result<ScriptSourceLookup, Sh
         // 不是 UTF-8 的脚本按二进制处理，不猜内容。
         return Ok(ScriptSourceLookup::Missing);
     };
-    Ok(ScriptSourceLookup::Found(ScriptSource { text, metadata }))
+    Ok(ScriptSourceLookup::Found(ScriptSource {
+        text,
+        #[cfg(unix)]
+        metadata,
+    }))
 }
 
 /// vimscript 文件：`vim -S script.vim`、`vim -u vimrc` 与 ex 的 `:source file`。
@@ -4799,7 +4804,7 @@ fn canonicalize_existing_prefix(path: &Path) -> PathBuf {
     let mut current = path.to_path_buf();
     loop {
         if let Ok(canonical) = std::fs::canonicalize(&current) {
-            let mut out = canonical;
+            let mut out = yq_distributed::confine::strip_verbatim(&canonical);
             for part in rest.iter().rev() {
                 out.push(part);
             }
@@ -5258,7 +5263,7 @@ mod tests {
 
     fn root() -> (Scratch, PathBuf) {
         let scratch = Scratch::new("ws");
-        let root = scratch.path().to_path_buf();
+        let root = yq_distributed::confine::strip_verbatim(scratch.path());
         (scratch, root)
     }
 
@@ -5296,9 +5301,12 @@ mod tests {
     #[test]
     fn absolute_paths_are_allowed_inside_the_workspace() {
         let (_dir, root) = root();
-        let inside = root.join("src/lib.rs");
-        allowed(&root, &format!("cat {}", inside.display()));
-        allowed(&root, &format!("cd {} && ls", root.display()));
+        // Bash accepts slash paths on Windows. Verbatim backslashes are shell escapes.
+        let path = yq_distributed::confine::strip_verbatim(&root)
+            .to_string_lossy()
+            .replace('\\', "/");
+        allowed(&root, &format!("cat '{path}/src/lib.rs'"));
+        allowed(&root, &format!("cd '{path}' && ls"));
     }
 
     #[test]
@@ -5398,6 +5406,19 @@ mod tests {
         std::fs::write(&secret, "s").unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(outside.path(), root.join("escape")).unwrap();
+        #[cfg(windows)]
+        {
+            let link = root.join("escape");
+            if let Err(error) = std::os::windows::fs::symlink_dir(outside.path(), &link) {
+                // Junctions also exercise canonical traversal on Windows without Developer Mode.
+                let ok=std::process::Command::new("powershell.exe")
+                    .args(["-NoProfile","-NonInteractive","-Command","$ErrorActionPreference='Stop'; New-Item -ItemType Junction -Path $env:YQ_LINK -Target $env:YQ_OUTSIDE | Out-Null"])
+                    .env("YQ_LINK",yq_distributed::confine::strip_verbatim(&link))
+                    .env("YQ_OUTSIDE",yq_distributed::confine::strip_verbatim(outside.path()))
+                    .status().unwrap();
+                assert!(ok.success(), "cannot create test link: {error}");
+            }
+        }
         let escape = denied(&root, "cat escape/secret.txt");
         assert!(escape.reason.contains("解析为"), "{escape}");
     }
