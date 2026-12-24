@@ -152,6 +152,10 @@ pub(super) async fn respond(
 ) {
     let chat = &message.chat_id;
     let text = message.text.as_deref().unwrap().trim();
+    if message.chat_type != "p2p" && text.starts_with("/主动") {
+        send_text_chunks(api, chat, "主动联系只能在已授权的个人私聊中设置。").await;
+        return;
+    }
     if quiet(text) {
         tracing::info!(outcome = "explicit_silence", "飞书用户要求停止回复");
         return;

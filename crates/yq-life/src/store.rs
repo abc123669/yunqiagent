@@ -445,6 +445,17 @@ impl LifeStore {
 
     // ── life_interests ──
 
+    pub async fn has_planning_work(&self) -> Result<bool> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM life_interests WHERE NOT archived)
+              OR EXISTS(SELECT FROM life_threads WHERE status='active')
+              OR EXISTS(SELECT FROM life_share_candidates WHERE status IN ('pending','deferred')
+                         AND (defer_until IS NULL OR defer_until<=now()))",
+        )
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
     /// 取活跃兴趣，按 weight 降序 top-N。
     pub async fn top_interests(&self, limit: usize) -> Result<Vec<InterestState>> {
         let rows = sqlx::query_as::<_, InterestRecord>(

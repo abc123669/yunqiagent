@@ -750,6 +750,18 @@ impl LifeLoop {
                     seq = seq.wrapping_add(1);
                     continue;
                 }
+                // Scheduled planning requires actual work. Manual run_once is unaffected.
+                match inner.store.has_planning_work().await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        seq = seq.wrapping_add(1);
+                        continue;
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error,"Life 工作检查失败，本轮跳过");
+                        continue;
+                    }
+                }
                 let planned = scheduler::floor_minute(chrono::Utc::now());
                 let wake_id = wake_id_for(planned);
                 match run_scheduled_wake(

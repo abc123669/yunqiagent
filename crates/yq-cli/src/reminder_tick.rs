@@ -119,6 +119,8 @@ pub fn spawn_resident_loop(
         crate::life_cli::LifeNotifier::Local { .. } => None,
         other => Some(other),
     };
+    let feishu_life = matches!(notifier, Some(LifeNotifier::Feishu { .. }))
+        .then(|| crate::config::AppConfig::load().life_cfg());
     tokio::spawn(async move {
         let dir = yq_life::reminders::default_notices_dir();
         let mut ticker = tokio::time::interval(RESIDENT_INTERVAL);
@@ -150,6 +152,12 @@ pub fn spawn_resident_loop(
                 Ok(0) => {}
                 Ok(delivered) => tracing::info!("常驻入口投递到点提醒 {delivered} 条"),
                 Err(error) => tracing::warn!("常驻入口投递到点提醒失败（下一轮再试）: {error}"),
+            }
+            if let (Some(LifeNotifier::Feishu { api, allowed }), Some(cfg)) =
+                (&notifier, &feishu_life)
+                && let Err(error) = crate::followup::tick(&pool, cfg, api, allowed).await
+            {
+                tracing::warn!(%error,"飞书自主联系跳过");
             }
         }
     })

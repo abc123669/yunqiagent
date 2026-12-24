@@ -33,6 +33,7 @@ mod desktop_notify;
 mod digest;
 mod doctor;
 mod feishu;
+mod followup;
 mod gate;
 mod life_cli;
 mod media;
@@ -4085,6 +4086,13 @@ async fn cmd_serve_feishu(
     let pool = pool().await?;
     let memories = Memories::new(pool.clone());
     let handler = Arc::new(HttpChat::new("feishu", prefix, memories.clone())?);
+    let mut cfg = AppConfig::load();
+    cfg.hub.enabled = false;
+    let mut life = cfg.life_cfg();
+    life.delegation_enabled = false;
+    cfg.life = Some(life);
+    // Never expose unscoped Life candidates. Scoped verified results have a separate gate.
+    let _life_loop = life_cli::wire_life_on_serve(&cfg, &pool, None);
 
     // 和 serve-api / serve-telegram 一样是长进程：设下的提醒不该等到下一条消息才响。
     // 只回推原会话，无法确认时保留待核。
@@ -4364,6 +4372,13 @@ impl api::ChatHandler for HttpChat {
         Box::pin(async move {
             let mut sessions = self.sessions.lock().await;
             continuity::validate_label(self.channel, name)?;
+            if self.channel == "feishu" {
+                if let Some(answer) =
+                    followup::control(&self.pool, api_session_id(name), message).await?
+                {
+                    return Ok(answer);
+                }
+            }
             let slot = sessions
                 .slot_or_load(&self.pool, self.channel, name)
                 .await?;
