@@ -275,12 +275,12 @@ impl FeishuApi {
             .timeout(Duration::from_secs(20))
             .send()
             .await
-            .map_err(|e| ApiError::Transient(format!("发消息 {}", transport_reason(&e))))?;
+            .map_err(|e| ApiError::Rejected(format!("消息送达未确认 {}", transport_reason(&e))))?;
         let status = response.status();
         let text_body = response
             .text()
             .await
-            .map_err(|e| ApiError::Transient(format!("发消息 {}", transport_reason(&e))))?;
+            .map_err(|e| ApiError::Rejected(format!("消息送达未确认 {}", transport_reason(&e))))?;
         let payload: Value = serde_json::from_str(&text_body).unwrap_or(Value::Null);
         let code = payload.get("code").and_then(Value::as_i64).unwrap_or(-1);
         if status.is_success() && code == 0 {
@@ -293,7 +293,7 @@ impl FeishuApi {
         }
         let message = payload.get("msg").and_then(Value::as_str).unwrap_or("");
         let http = status.as_u16();
-        if http == 429 || status.is_server_error() {
+        if http == 429 {
             return Err(ApiError::Transient(format!(
                 "发消息 {message}（HTTP {http}）"
             )));
@@ -1218,89 +1218,51 @@ async fn worker_loop(
     mut close: watch::Receiver<bool>,
     transcriber: Option<Arc<crate::stt::Transcriber>>,
 ) {
-    let mut told: HashSet<String> = HashSet::new();
+    let mut told = HashSet::new();
+    let mut pending = VecDeque::new();
     loop {
-        tokio::select! {
-            biased;
-            changed = close.changed() => {
-                let closing = changed.is_err() || *close.borrow();
-                if closing {
-                    while let Ok(message) = jobs.try_recv() {
-                        handle_message(
-                            &api,
-                            handler.as_ref(),
-                            message,
-                            &mut told,
-                            transcriber.as_deref(),
-                        )
-                        .await;
-                    }
-                    return;
-                }
+        let mut message = if let Some(next) = pending.pop_front() {
+            next
+        } else {
+            tokio::select! {
+                biased;
+                _=close.changed(), if !jobs.is_closed()=>{jobs.close();continue;}
+                received=jobs.recv()=>match received{Some(m)=>m,None=>break}
             }
-            received = jobs.recv() => {
-                match received {
-                    Some(message) => {
-                        handle_message(
-                            &api,
-                            handler.as_ref(),
-                            message,
-                            &mut told,
-                            transcriber.as_deref(),
-                        )
-                        .await
-                    }
-                    None => return,
-                }
+        };
+        let _foreground = crate::gate::try_acquire_message_permit();
+        if message
+            .text
+            .as_deref()
+            .is_some_and(|t| !t.trim().is_empty())
+        {
+            told.remove(&message.chat_id);
+            if dialogue::opening(message.text.as_deref().unwrap()) {
+                dialogue::gather(&mut message, &mut jobs, &mut pending).await;
             }
+            dialogue::respond(&api, handler.as_ref(), message, &mut jobs, &mut pending).await;
+        } else {
+            handle_attachment(
+                &api,
+                handler.as_ref(),
+                message,
+                &mut told,
+                transcriber.as_deref(),
+            )
+            .await;
         }
     }
 }
 
-/// 处理一条消息：门禁已经过了（在 [`dispatch`] 里），这里只负责「交给模型」与回话。
-async fn handle_message(
+mod dialogue;
+
+async fn handle_attachment(
     api: &FeishuApi,
     handler: &dyn ChatHandler,
     message: MessageEvent,
     told: &mut HashSet<String>,
     transcriber: Option<&crate::stt::Transcriber>,
 ) {
-    let text = message
-        .text
-        .as_deref()
-        .map(str::trim)
-        .filter(|text| !text.is_empty());
-    if let Some(text) = text {
-        // 说了话就重新上膛：下次再发图片，再提醒一次。
-        told.remove(&message.chat_id);
-        let label = session_label(&message.chat_id);
-        let reply = match handler.chat(&label, text).await {
-            Ok(reply) => reply,
-            Err(error) => {
-                tracing::warn!("serve-feishu 处理失败（chat {}）: {error}", message.chat_id);
-                send_text_chunks(
-                    api,
-                    &message.chat_id,
-                    "刚才那条没处理成（内部错误），可以再说一次。",
-                )
-                .await;
-                return;
-            }
-        };
-        if reply.trim().is_empty() {
-            // 空回复也不能让对面干等：说清是「没说出内容」，不是「没收到」。
-            send_text_chunks(
-                api,
-                &message.chat_id,
-                "（这条我没接出内容，再说一次或者换个说法？）",
-            )
-            .await;
-            return;
-        }
-        send_text_chunks(api, &message.chat_id, &reply).await;
-        return;
-    }
-
     if let Some(image_key) = message.image.as_deref() {
         handle_image(api, handler, &message, image_key).await;
         return;
@@ -1415,7 +1377,7 @@ async fn handle_image(
         .await;
         return;
     }
-    send_text_chunks(api, &message.chat_id, &reply).await;
+    dialogue::deliver_attachment(api, handler, &message.chat_id, &reply).await;
 }
 
 /// 处理一段语音留言：取音频 → 转成文字 → 交给模型 → 切好发回。
@@ -1504,7 +1466,7 @@ async fn handle_audio(
         .await;
         return;
     }
-    send_text_chunks(api, &message.chat_id, &reply).await;
+    dialogue::deliver_attachment(api, handler, &message.chat_id, &reply).await;
 }
 
 /// 按飞书的长度上限把一段回复切成多条（复用 Telegram 的 4000 单元切法：
@@ -1518,7 +1480,7 @@ pub async fn send_text_chunks(api: &FeishuApi, chat_id: &str, text: &str) {
     }
 }
 
-/// 一条回复最多重试几次（只针对 429 / 5xx / 连接失败这类瞬时错误）。
+/// 一条回复最多重试几次（只重试明确限流或取令牌失败，发出后未收到确认不重试）。
 const SEND_RETRIES: u32 = 3;
 
 /// 发送一条文字；瞬时失败按 1、2、4 秒退避重试。
@@ -3130,6 +3092,69 @@ mod tests {
             200,
             "释放连接后应恢复处理"
         );
+    }
+
+    #[tokio::test]
+    async fn homecoming_silence_then_question_and_burst() {
+        let h = harness("回", vec![CHAT]).await;
+        for (id, text) in [
+            ("a", "先这样，不用回了"),
+            ("b", "车票几点开售？"),
+            ("c", "还有件事想跟你说"),
+            ("d", "车行打电话了"),
+            ("e", "车修好啦！"),
+        ] {
+            assert_eq!(
+                post(h.addr, "/feishu/event", &text_event(CHAT, id, text))
+                    .await
+                    .0,
+                200
+            );
+        }
+        assert!(wait_for(|| h.lark.sent_texts().len() == 2).await);
+        assert_eq!(
+            h.handler.prompts(),
+            vec![
+                "车票几点开售？",
+                "还有件事想跟你说\n车行打电话了\n车修好啦！"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn homecoming_correction_while_generating_suppresses_old_draft() {
+        let lark = spawn_lark().await;
+        let api = FeishuApi::with_base(lark.base.clone(), "cli_test", "test").unwrap();
+        let handler = SlowRecorder {
+            delay: Duration::from_millis(120),
+            finished: Arc::new(AtomicUsize::new(0)),
+        };
+        let event = |id, text| match parse_event(
+            &serde_json::from_str(&text_event(CHAT, id, text)).unwrap(),
+            TOKEN,
+        )
+        .unwrap()
+        {
+            Event::Message(m) => m,
+            _ => panic!(),
+        };
+        let (tx, mut rx) = mpsc::channel(4);
+        let mut backlog = VecDeque::new();
+        let draft = dialogue::respond(
+            &api,
+            &handler,
+            event("1", "拟一封邀请函"),
+            &mut rx,
+            &mut backlog,
+        );
+        let correction = async {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            tx.send(event("2", "等一下，改成三行")).await.unwrap()
+        };
+        tokio::join!(draft, correction);
+        assert!(lark.sent_texts().is_empty());
+        assert_eq!(backlog.len(), 1);
+        assert_eq!(handler.finished.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

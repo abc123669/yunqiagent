@@ -4180,6 +4180,7 @@ fn api_session_id(name: &str) -> Uuid {
 struct ApiSession {
     id: Uuid,
     revision: i64,
+    pending: Option<i64>,
     agent: Option<Agent>,
     history: Vec<Message>,
     /// 这条会话自己的 todo 清单：每轮换进注册表、跑完换回来。
@@ -4240,6 +4241,7 @@ impl ApiSessions {
                     revision,
                     history,
                     todos,
+                    pending: None,
                     agent: None,
                 },
             );
@@ -4306,6 +4308,48 @@ impl HttpChat {
 }
 
 impl api::ChatHandler for HttpChat {
+    fn finish_delivery<'a>(
+        &'a self,
+        name: &'a str,
+        accepted: &'a str,
+        outcome: &'static str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            let mut sessions = self.sessions.lock().await;
+            let Some(slot) = sessions.slots.get_mut(name) else {
+                return Ok(());
+            };
+            let Some(row) = slot.pending.take() else {
+                return Ok(());
+            };
+            let mut tx = self.pool.begin().await?;
+            let revision =
+                continuity::persist(&mut tx, slot.id, self.channel, slot.revision, &slot.todos)
+                    .await?;
+            let evidence: serde_json::Value = sqlx::query_scalar(
+                "UPDATE sessions SET role=CASE WHEN $3='' THEN 'delivery' ELSE 'assistant' END,
+                content=nullif($3,''),tool_calls=tool_calls||jsonb_build_object('delivery',$4::text)
+                WHERE session_id=$1 AND id=$2 AND role='pending' RETURNING tool_calls",
+            )
+            .bind(slot.id)
+            .bind(row)
+            .bind(accepted)
+            .bind(outcome)
+            .fetch_one(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            slot.revision = revision;
+            if !accepted.is_empty() {
+                slot.history
+                    .push(Message::assistant(desktop::history_with_tool_trace(
+                        accepted.into(),
+                        Some(&evidence),
+                    )));
+            }
+            Ok(())
+        })
+    }
+
     fn chat<'a>(&'a self, name: &'a str, message: &'a str) -> api::ChatFuture<'a> {
         self.chat_with_images(name, message, &[])
     }
@@ -4402,9 +4446,21 @@ impl api::ChatHandler for HttpChat {
             let revision =
                 continuity::persist(&mut tx, slot.id, self.channel, slot.revision, &todos).await?;
             let evidence = serde_json::json!({"tool_trace":reply.tool_trace});
-            sqlx::query("INSERT INTO sessions(session_id,role,content,tool_calls) VALUES ($1,'user',$2,NULL),($1,'assistant',$3,$4)")
-              .bind(slot.id).bind(message).bind(&reply.text).bind(evidence).execute(&mut *tx).await?;
+            let pending = if self.channel == "feishu" {
+                sqlx::query("INSERT INTO sessions(session_id,role,content) VALUES ($1,'user',$2)")
+                    .bind(slot.id)
+                    .bind(message)
+                    .execute(&mut *tx)
+                    .await?;
+                Some(sqlx::query_scalar::<_,i64>("INSERT INTO sessions(session_id,role,tool_calls) VALUES ($1,'pending',$2) RETURNING id")
+                    .bind(slot.id).bind(&evidence).fetch_one(&mut *tx).await?)
+            } else {
+                sqlx::query("INSERT INTO sessions(session_id,role,content,tool_calls) VALUES ($1,'user',$2,NULL),($1,'assistant',$3,$4)")
+                    .bind(slot.id).bind(message).bind(&reply.text).bind(&evidence).execute(&mut *tx).await?;
+                None
+            };
             tx.commit().await?;
+            slot.pending = pending;
             slot.todos = todos;
             slot.revision = revision;
             if let Some(base) = reply.compacted_history.clone() {
@@ -4419,11 +4475,16 @@ impl api::ChatHandler for HttpChat {
                 slot.history
                     .push(Message::user_with_images(message.to_string(), images));
             }
-            slot.history
-                .push(Message::assistant(desktop::history_with_tool_trace(
-                    reply.text.clone(),
-                    Some(&serde_json::json!({ "tool_trace": reply.tool_trace })),
-                )));
+            if pending.is_none() {
+                slot.history
+                    .push(Message::assistant(desktop::history_with_tool_trace(
+                        reply.text.clone(),
+                        Some(&evidence),
+                    )));
+            }
+            if slot.history.len() > 80 {
+                slot.history.drain(..slot.history.len() - 80);
+            }
             // 图片以完整 base64 留在会话历史里，而 slot.history 不会按滚动窗口裁剪，
             // token 估算也不计图片，压缩不一定触发。长驻的 Telegram 会话反复收图时
             // 内存会一直涨。只保留最近若干张、限定总量，并丢掉已滑出滚动窗口的图。
@@ -8046,6 +8107,7 @@ mod api_session_tests {
         ApiSession {
             id: api_session_id(name),
             revision: 0,
+            pending: None,
             agent: None,
             history: Vec::new(),
             todos: Vec::new(),

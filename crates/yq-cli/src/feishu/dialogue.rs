@@ -1,0 +1,230 @@
+//! Text turns. A bounded inbox remains open during generation and between shards.
+use super::*;
+
+fn plain(s: &str) -> &str {
+    s.trim()
+        .trim_end_matches(['。', '！', '!', '，', ',', '…', '.', '～', '~'])
+        .trim()
+}
+fn quiet(s: &str) -> bool {
+    let s = plain(s);
+    !s.contains(['?', '？'])
+        && [
+            "不用回了",
+            "不用回复",
+            "不用回复了",
+            "不用回",
+            "别回了",
+            "先别回",
+            "不必回复",
+            "不用再回了",
+            "不用回答了",
+        ]
+        .iter()
+        .any(|v| {
+            s == *v
+                || s.strip_suffix(v)
+                    .is_some_and(|p| p.ends_with(['，', ',', '。', ' ', '\n', '！']))
+        })
+}
+pub(super) fn opening(s: &str) -> bool {
+    let s = s.trim();
+    !s.starts_with('/')
+        && !s.contains(['?', '？'])
+        && s.chars().count() <= 25
+        && (s.ends_with(['，', ',', '：', ':', '…'])
+            || [
+                "跟你说",
+                "听我说",
+                "我想说",
+                "我有件事",
+                "我想问个事",
+                "有个事情",
+                "慢慢说",
+                "还没说完",
+                "我先说完",
+            ]
+            .iter()
+            .any(|p| plain(s).ends_with(p)))
+}
+fn correction(s: &str) -> bool {
+    quiet(s)
+        || [
+            "等等",
+            "等一下",
+            "先停",
+            "停一下",
+            "改成",
+            "改为",
+            "别发",
+            "先别发",
+            "算了",
+            "说错了",
+            "不对",
+            "撤回",
+            "取消",
+            "/忘记 ",
+            "/更正 ",
+        ]
+        .iter()
+        .any(|p| s.trim_start().starts_with(p))
+}
+
+pub(super) async fn gather(
+    message: &mut MessageEvent,
+    jobs: &mut mpsc::Receiver<MessageEvent>,
+    pending: &mut VecDeque<MessageEvent>,
+) {
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(1550);
+    for _ in 0..5 {
+        let next = if let Some(m) = pending.pop_front() {
+            m
+        } else {
+            let until = deadline.min(tokio::time::Instant::now() + Duration::from_millis(650));
+            match tokio::time::timeout_at(until, jobs.recv()).await {
+                Ok(Some(m)) => m,
+                _ => break,
+            }
+        };
+        if message.chat_id != next.chat_id
+            || message.sender_open_id != next.sender_open_id
+            || next
+                .text
+                .as_deref()
+                .is_none_or(|s| s.trim_start().starts_with('/'))
+        {
+            pending.push_front(next);
+            break;
+        }
+        let line = next.text.unwrap();
+        let text = message.text.as_mut().unwrap();
+        text.push('\n');
+        text.push_str(&line);
+        if line.ends_with(['?', '？', '。', '！', '!']) || quiet(&line) {
+            break;
+        }
+    }
+}
+
+fn superseded(message: &MessageEvent, pending: &VecDeque<MessageEvent>) -> bool {
+    pending.iter().any(|m| {
+        m.chat_id == message.chat_id
+            && m.sender_open_id == message.sender_open_id
+            && m.text.as_deref().is_some_and(correction)
+    })
+}
+
+async fn finish(handler: &dyn ChatHandler, chat: &str, accepted: &str, state: &'static str) {
+    tracing::info!(
+        outcome = state,
+        accepted_chars = accepted.chars().count(),
+        "feishu text delivery"
+    );
+    if let Err(error) = handler
+        .finish_delivery(&session_label(chat), accepted, state)
+        .await
+    {
+        tracing::warn!(%error,"飞书回执写库失败，保留 pending，禁止自动重发");
+    }
+}
+pub(super) async fn deliver_attachment(
+    api: &FeishuApi,
+    handler: &dyn ChatHandler,
+    chat: &str,
+    reply: &str,
+) {
+    let mut accepted = String::new();
+    for part in crate::telegram::split_reply(reply) {
+        if send_text_with_retry(api, chat, &part).await.is_err() {
+            return finish(handler, chat, &accepted, "unconfirmed").await;
+        }
+        accepted.push_str(&part);
+    }
+    finish(handler, chat, &accepted, "accepted").await;
+}
+
+pub(super) async fn respond(
+    api: &FeishuApi,
+    handler: &dyn ChatHandler,
+    message: MessageEvent,
+    jobs: &mut mpsc::Receiver<MessageEvent>,
+    pending: &mut VecDeque<MessageEvent>,
+) {
+    let chat = &message.chat_id;
+    let text = message.text.as_deref().unwrap().trim();
+    if quiet(text) {
+        tracing::info!(outcome = "explicit_silence", "飞书用户要求停止回复");
+        return;
+    }
+    let label = session_label(chat);
+    let generation = tokio::time::timeout(Duration::from_secs(120), handler.chat(&label, text));
+    tokio::pin!(generation);
+    let mut listening = true;
+    // Let an in-progress tool finish and persist its effects. Suppress its old draft only.
+    let result = loop {
+        tokio::select! {
+            biased;
+            next=jobs.recv(),if listening && pending.len()<JOB_QUEUE=>match next{Some(m)=>pending.push_back(m),None=>listening=false},
+            result=&mut generation=>break result
+        }
+    };
+    let reply = match result {
+        Ok(Ok(reply)) if !reply.trim().is_empty() => reply,
+        Ok(Ok(_)) => {
+            tracing::warn!(outcome = "empty", "模型返回空内容");
+            "这次没收到有效答复，请再试一次。".into()
+        }
+        Ok(Err(error)) => {
+            tracing::warn!(%error,outcome="error","飞书处理失败");
+            "刚才那条没处理成。涉及操作的结果请先核对。".into()
+        }
+        Err(_) => {
+            tracing::warn!(outcome = "timeout", "飞书处理超时");
+            "刚才那条处理超时了。涉及操作的结果请先核对。".into()
+        }
+    };
+    let mut accepted = String::new();
+    for part in crate::telegram::split_reply(&reply) {
+        while pending.len() < JOB_QUEUE {
+            match jobs.try_recv() {
+                Ok(m) => pending.push_back(m),
+                Err(_) => break,
+            }
+        }
+        if superseded(&message, pending) {
+            let state = if accepted.is_empty() {
+                "superseded"
+            } else {
+                "partial"
+            };
+            return finish(handler, chat, &accepted, state).await;
+        }
+        if let Err(error) = send_text_with_retry(api, chat, &part).await {
+            tracing::warn!(%error,"停止发送后续片段");
+            return finish(handler, chat, &accepted, "unconfirmed").await;
+        }
+        accepted.push_str(&part);
+    }
+    finish(handler, chat, &accepted, "accepted").await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn stops_require_a_clear_instruction_and_questions_do_not_wait() {
+        for text in ["收到，先别回。", "辛苦啦，不用回复了！", "不用回"] {
+            assert!(quiet(text));
+        }
+        for text in [
+            "他说不用回了是什么意思？",
+            "你不用回家吗",
+            "不必回复这四个字怎么写",
+            "我不是说不用回了",
+        ] {
+            assert!(!quiet(text));
+        }
+        assert!(!opening("停车费多少？"));
+        assert!(opening("还有件事想跟你说"));
+    }
+}

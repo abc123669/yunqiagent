@@ -74,6 +74,16 @@ pub const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// 一次对话的处理函数。返回给调用方的那句话会原样写进响应正文。
 pub trait ChatHandler: Send + Sync {
+    /// Persist only the shards actually acknowledged by the transport.
+    fn finish_delivery<'a>(
+        &'a self,
+        _session: &'a str,
+        _accepted: &'a str,
+        _outcome: &'static str,
+    ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
+        Box::pin(async { Ok(()) })
+    }
+
     fn chat<'a>(&'a self, session: &'a str, message: &'a str) -> ChatFuture<'a>;
 
     /// 带图片的一轮（`images` 每项是完整 `data:` URL）。
