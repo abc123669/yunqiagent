@@ -18,6 +18,10 @@ if not re.fullmatch("[A-Za-z0-9_]+",user) or not re.fullmatch("[A-Za-z0-9_-]+",p
 out = Path(sys.argv[1])
 out.mkdir(exist_ok=True)
 built = sp.check_output(["cargo","test","--locked","--workspace","--no-run","--message-format=json"])
+db_cases=set()
+for source in Path("crates").rglob("*.rs"):
+    code=source.read_text(encoding="utf8")
+    db_cases.update(re.findall(r'(?s)#\[ignore\s*=\s*"[^"]*YQ_TEST_DATABASE_URL[^"]*"\]\s*(?:#\[[^\]]+\]\s*)*(?:async\s+)?fn\s+(\w+)',code))
 results = []
 for line in built.splitlines():
     build = json.loads(line)
@@ -29,8 +33,8 @@ for line in built.splitlines():
         if not entry.endswith(": test"):
             continue
         name=entry.split(": test")[0]
-        if name in ("adapters::dsh::windows_tests::windows_desktop_launcher_runs_real_headless_task_from_environment",
-                    "adapters::opencode::tests::live_health_round_trip"):
+        # Only run ignored cases explicitly documented as local database tests.
+        if name.split("::")[-1] not in db_cases:
             continue
         if len(sys.argv)>2 and not re.search(sys.argv[2],name):
             continue

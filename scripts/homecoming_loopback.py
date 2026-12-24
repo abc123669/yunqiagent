@@ -20,11 +20,7 @@ parser.add_argument("binary", type=Path)
 parser.add_argument("output", type=Path)
 parser.add_argument("--memory", action="store_true")
 parser.add_argument("--rounds", type=int, default=100)
-args = parser.parse_args()
-url = os.environ["YQ_TEST_DATABASE_URL"]
-db = urlparse(url)
-if db.hostname != "127.0.0.1" or not re.fullmatch(r"/hc_[a-z0-9_]+",db.path):
-    raise SystemExit("Requires a fresh disposable hc_* database on 127.0.0.1")
+args = parser.parse_args() if __name__=="__main__" else None
 calls = []
 contexts = []
 canary = "foreign_scarlet_72916"
@@ -37,8 +33,11 @@ class FakeModel(BaseHTTPRequestHandler):
 
     def do_POST(self):
         req = json.loads(self.rfile.read(int(self.headers["content-length"])))
+        if getattr(self.server,"offline",False):
+            self.send_error(422,"fixture offline")
+            return
         payload = json.dumps(req, ensure_ascii=False)
-        if args.memory:
+        if args and args.memory:
             contexts.append(payload)
         # Only a deterministic echo; no assertions about language quality or inference speed.
         hits = re.findall(r"HC[0-9]{5}", payload)
@@ -69,6 +68,10 @@ def percentile(data,p):
 
 
 def run():
+    url = os.environ["YQ_TEST_DATABASE_URL"]
+    db = urlparse(url)
+    if db.hostname != "127.0.0.1" or not re.fullmatch(r"/hc_[a-z0-9_]+",db.path):
+        raise SystemExit("Requires a fresh disposable hc_* database on 127.0.0.1")
     binary = str(args.binary.resolve(strict=True))
     token = secrets.token_hex(24)
     with tempfile.TemporaryDirectory() as directory, ThreadingHTTPServer(("127.0.0.1",0),FakeModel) as model:
@@ -101,7 +104,7 @@ def run():
                     break
                 except OSError:
                     time.sleep(.1)
-            if args.memory:
+            if args and args.memory:
                 samples=json.loads(Path(__file__).with_name("homecoming_cases.json").read_text(encoding="utf8"))
                 def ask(label,text):
                     data={"session":"eval-"+label,"message":text}

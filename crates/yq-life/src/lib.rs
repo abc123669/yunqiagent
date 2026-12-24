@@ -2050,6 +2050,50 @@ mod tests {
         assert!(json.contains("skipped_disabled"));
     }
 
+    #[tokio::test]
+    #[ignore = "requires fresh YQ_TEST_DATABASE_URL; set HC_IDLE_SECONDS=7200 for the full observation"]
+    async fn homecoming_idle_scheduler_never_generates() {
+        let pool = yq_db::connect(&std::env::var("YQ_TEST_DATABASE_URL").unwrap())
+            .await
+            .unwrap();
+        yq_db::run_migrations(&pool).await.unwrap();
+        let seconds = std::env::var("HC_IDLE_SECONDS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(65);
+        assert!((65..=86400).contains(&seconds));
+        let server = crate::test_http::ScriptedServer::start(vec![crate::test_http::Reply::Drop]);
+        let llm = yq_llm::LlmClient::new(yq_llm::LlmConfig {
+            base_url: server.base_url().into(),
+            api_key: "fixture".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let life = LifeLoop::new(
+            pool.clone(),
+            std::sync::Arc::new(llm),
+            LifeConfig {
+                enabled: true,
+                interval_minutes: 1,
+                jitter_ratio: 0.,
+                ..Default::default()
+            },
+        );
+        assert!(!life.store().has_planning_work().await.unwrap());
+        let task = life.start().unwrap();
+        tokio::time::sleep(std::time::Duration::from_secs(seconds)).await;
+        assert!(!task.is_finished());
+        task.abort();
+        assert_eq!(server.hits(), 0);
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM cognitive_events")
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            0
+        );
+    }
+
     /// 到点提醒的真库投递：`pending` 到点后落一行本地收件箱并标 `delivered`，
     /// 再 flush 一次不得重复投递（`yq life remind flush` 与前台入口共用这条路径）。
     #[tokio::test]

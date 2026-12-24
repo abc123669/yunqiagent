@@ -426,3 +426,7 @@ scripts/homecoming_restore.py 实测以基线二进制建 v30、新二进制连�
 ### H7 · 回调交接
 
 迁移 034 增加入站状态，应用与 message_id 唯一。回调通过校验及白名单后预留队列位置，确认入库才回 200，满队列或未确认入库回 503。重启只加载 queued，复核现有白名单；领取即清 payload 并记 processing，处理不确定的行保留核对。明确沉默、空响应、超时、错误、部分和未确认分开记账。已结束状态在启动时清理 30 天前记录。`cargo test --locked -p yq-cli homecoming_ -- --ignored --test-threads=1` 4/4，包括同进程重建服务、重投、不复发、恢复队列和撤权。仍不保证网络和本地原子一致。后续按 v34 重做包、对照与恢复。
+
+### H8 · v34 候选构建
+
+File::lock 晚于工作区声明的最低工具链，已换成跨平台 fs2::FileExt 并固定依赖。GNU stable 1.99.1 本地 cargo clippy --locked --workspace --all-targets --keep-going -- -D warnings 通过，单独移除第三方工具 PATH 仍可启动 Windows exe。v30→34 恢复/回滚脚本通过，真实隔离 PG 进程重启前后样本库 23 记忆 / 60 消息 / 9 状态行一致，独立夹具的 done、in_progress、review 保留。新增空闲实际 LifeLoop 用例和本地进程驻留/故障脚本，观察数据以 status.json、samples.csv 和 exit 为准。下一步核定最终回归和候选包。

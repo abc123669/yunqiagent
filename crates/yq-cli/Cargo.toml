@@ -62,10 +62,9 @@ reqwest            = { version = "0.12", default-features = false, features = [
     "gzip",
 ] }
 
+# Cross-platform interprocess locks, compatible with the workspace MSRV.
+fs2 = "0.4.3"
+
 [dev-dependencies]
 # 测试里现生成一张自签证书，不往仓库里放私钥。
 rcgen = "0.13"
-
-[target.'cfg(unix)'.dependencies]
-# 收件箱记账的跨进程文件锁（flock）。不用 std::fs::File::lock：它要 1.89，仓库 MSRV 是 1.85。
-libc = "0.2"

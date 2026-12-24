@@ -99,7 +99,7 @@ impl Inbox {
             .read(true)
             .write(true)
             .open(self.dir.join(LOCK_FILE))?;
-        file.lock()?;
+        fs2::FileExt::lock_exclusive(&file)?;
         Ok(Some(file))
     }
 
