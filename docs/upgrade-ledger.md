@@ -434,3 +434,9 @@ File::lock 晚于工作区声明的最低工具链，已换成跨平台 fs2::Fil
 ### H9 · Windows 候选冻结
 
 v34 候选程序已存同级 homecoming-evidence/yunqiagent.exe，SHA-256 为 0026f3988e5bba1d869f9b8a01949c0f2cd9b29c2066550d3ba550a0d09aa7fe。修正启动帮助。生效时刻以各目录 status.json 为准。idle2h 运行真实 LifeLoop 空库测试，fault2h 和 resident24h 运行相同哈希的 serve-api、各自单独的回环假模型与 PG 临时集群。每项自带停止标志和退出清理。110 秒预演已通过。未接入真实飞书，不能将这些计成手机可见。恢复时先读 homecoming-evidence 下同名目录和 *.exit，勿重复启动；若为同一机器，编译缓存位于 %LOCALAPPDATA%/Temp/yq-hc-1224/gnu。
+
+### H10 · 试用交付
+
+2026-12-24 23:46，程序冻结 3031ffb，当前提交仅补说明。最终 Windows GNU 严格 Clippy 和格式通过。rc-workspace.log 1451 通过、0 失败、53 忽略；pg34/results.json 51/51 单独空库通过；余下两项外部执行器未跑。v30 → v34 重复升级、备份恢复和 v30 独立回滚通过。首次整轮 P95 51.77 → 76.32 ms 超出门槛，换序 200 轮/版 47.59 → 47.93 ms，P50 32.53 → 45.59 ms。无真实推理成本结论。详见 homecoming-results.md。
+
+交付目录 ../YunqiAgent-Homecoming-RC1。临时静态验收集群已停止；三个独立长测在各自临时集群中继续，结果写同级 homecoming-evidence。试用和盲评无真实记录。续做时先核对 git、SHA256SUMS.txt 和各观测状态，长测完成后记实际数据；不满足条件不得封版。
