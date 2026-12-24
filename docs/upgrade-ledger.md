@@ -448,3 +448,9 @@ v34 候选程序已存同级 homecoming-evidence/yunqiagent.exe，SHA-256 为 00
 ### H11 接线
 
 全 CLI 编译发现 SQLx 通用 Acquire future 不满足后台任务的 Send 生命周期，改用同一连接上的 run_direct。相反换行旧库保留校验值测试通过。最终 Windows 程序位于 ../homecoming-evidence/yunqiagent-rc1.exe，SHA-256 1c71baeb7a15abf568c45d79cc763b74e1c03b4d7089f21295cccf2cfcbce908。之前的三个短测目录已主动停止并保留，不能累计时长。
+
+### H12 · RC1 当前交付
+
+程序 712a0ac，基线 b417c8d，最终程序哈希见上条。最终 fmt、Clippy 严格、工作区 1451/0/53、隔离数据库 51/51、旧库 v30 升级与 v34 恢复、旧版回滚均通过，含相反换行和拒绝未知校验值。交付版顺序对照各 200 轮，基线 P50/P95 45.239/47.623 ms，交付版 45.754/47.662 ms，异身份标记 200→0。只证明本地合成接口。Windows 包内 homecoming.ps1 默认只校验。交付路径 ../YunqiAgent-Homecoming-RC1，台账、复测和已知局限见 homecoming-results.md。
+
+23:51 起三项重新计时，文件夹前缀 rc1-，不能与上个版本拼接。请优先读 ../homecoming-evidence/长测进度.md、接续.md、各目录 status.json 和 .exit。未来若有长测结论，单独补证据和台账，勿覆盖原始分发校验。未推送、未触发远程 CI、未对外发送。
