@@ -387,41 +387,39 @@ pub async fn list_reminders(
     include_all: bool,
     limit: i64,
 ) -> Result<Vec<Reminder>, sqlx::Error> {
-    let limit = limit.clamp(1, 100);
-    if include_all {
-        sqlx::query_as::<_, Reminder>(
-            "SELECT id, session_key, channel, content, due_at, status, delivered_at, created_at,
-                   repeat_rule
-             FROM life_reminders
-             ORDER BY due_at ASC
-             LIMIT $1",
-        )
-        .bind(limit)
-        .fetch_all(pool)
-        .await
-    } else {
-        sqlx::query_as::<_, Reminder>(
-            "SELECT id, session_key, channel, content, due_at, status, delivered_at, created_at,
-                   repeat_rule
-             FROM life_reminders
-             WHERE status = 'pending'
-             ORDER BY due_at ASC
-             LIMIT $1",
-        )
-        .bind(limit)
-        .fetch_all(pool)
-        .await
-    }
+    list_reminders_for(pool, include_all, limit, None).await
+}
+
+pub async fn list_reminders_for(
+    pool: &PgPool,
+    include_all: bool,
+    limit: i64,
+    owner: Option<&str>,
+) -> Result<Vec<Reminder>, sqlx::Error> {
+    sqlx::query_as::<_, Reminder>(
+        "SELECT id, session_key, channel, content, due_at, status, delivered_at, created_at,repeat_rule
+         FROM life_reminders WHERE ($1 OR status IN ('pending','review'))
+         AND ($2::text IS NULL OR session_key=$2) ORDER BY due_at,id LIMIT $3")
+        .bind(include_all).bind(owner).bind(limit.clamp(1,100)).fetch_all(pool).await
 }
 
 /// 取消一条待触发提醒。
 pub async fn cancel_reminder(pool: &PgPool, id: Uuid) -> Result<bool, sqlx::Error> {
+    cancel_reminder_for(pool, id, None).await
+}
+
+pub async fn cancel_reminder_for(
+    pool: &PgPool,
+    id: Uuid,
+    owner: Option<&str>,
+) -> Result<bool, sqlx::Error> {
     let affected = sqlx::query(
         "UPDATE life_reminders
          SET status = 'cancelled'
-         WHERE id = $1 AND status = 'pending'",
+         WHERE id = $1 AND ($2::text IS NULL OR session_key=$2) AND status = 'pending'",
     )
     .bind(id)
+    .bind(owner)
     .execute(pool)
     .await?
     .rows_affected();
@@ -433,13 +431,22 @@ pub async fn cancel_reminder(pool: &PgPool, id: Uuid) -> Result<bool, sqlx::Erro
 /// 改期要先知道原来的重复规则：`daily` 的「九点」在今天就该滚到明天，
 /// 一次性提醒却要如实拒绝过去时刻。只有读到行才知道走哪条。
 pub async fn get_reminder(pool: &PgPool, id: Uuid) -> Result<Option<Reminder>, sqlx::Error> {
+    get_reminder_for(pool, id, None).await
+}
+
+pub async fn get_reminder_for(
+    pool: &PgPool,
+    id: Uuid,
+    owner: Option<&str>,
+) -> Result<Option<Reminder>, sqlx::Error> {
     sqlx::query_as::<_, Reminder>(
         "SELECT id, session_key, channel, content, due_at, status, delivered_at, created_at,
                repeat_rule
          FROM life_reminders
-         WHERE id = $1",
+         WHERE id = $1 AND ($2::text IS NULL OR session_key=$2)",
     )
     .bind(id)
+    .bind(owner)
     .fetch_optional(pool)
     .await
 }
@@ -455,13 +462,23 @@ pub async fn reschedule_reminder(
     id: Uuid,
     due_at: DateTime<Utc>,
 ) -> Result<bool, sqlx::Error> {
+    reschedule_reminder_for(pool, id, due_at, None).await
+}
+
+pub async fn reschedule_reminder_for(
+    pool: &PgPool,
+    id: Uuid,
+    due_at: DateTime<Utc>,
+    owner: Option<&str>,
+) -> Result<bool, sqlx::Error> {
     let affected = sqlx::query(
         "UPDATE life_reminders
          SET due_at = $2
-         WHERE id = $1 AND status = 'pending'",
+         WHERE id = $1 AND ($3::text IS NULL OR session_key=$3) AND status = 'pending'",
     )
     .bind(id)
     .bind(due_at)
+    .bind(owner)
     .execute(pool)
     .await?
     .rows_affected();
@@ -535,32 +552,37 @@ pub async fn flush_due_reminders(
     notices_dir: &Path,
     now: DateTime<Utc>,
 ) -> Result<usize, sqlx::Error> {
-    flush_due_reminders_scoped(pool, sink, notices_dir, now, ReminderScope::WithoutTelegram).await
+    let scope = if sink.is_some() {
+        ReminderScope::LegacyQq
+    } else {
+        ReminderScope::Local
+    };
+    flush_due_reminders_scoped(pool, sink, notices_dir, now, scope).await
 }
 
-/// 哪个入口可以领走哪些到点提醒。
-///
-/// 提醒按会话键记住「当初是在哪儿设的」。Telegram 入口（#193）把 Telegram 里设的
-/// 提醒存成 `session_key = 'tg:<chat_id>'`、渠道 `qq`。如果别的入口（REPL / TUI /
-/// `notices --watch` / serve-api / QQ serve / LifeLoop）先抢到它，就会把它写进
-/// 本机收件箱或推到 QQ 群，并标成已送达 —— 手机上不再响，内容还可能出现在别的通道。
-/// 反过来 Telegram 出口也只该领 Telegram 会话的提醒。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReminderScope {
-    /// 不限（保留给需要旧行为的调用方）。
-    Any,
-    /// 非 Telegram 入口：跳过 `tg:` 会话键的提醒，留给 serve-telegram。
-    WithoutTelegram,
-    /// serve-telegram：只领 `tg:` 会话键的提醒。
+    LegacyQq,
+    Local,
+    Onebot,
+    Official,
     OnlyTelegram,
+    OnlyFeishu,
 }
 
 impl ReminderScope {
     fn sql_predicate(self) -> &'static str {
         match self {
-            Self::Any => "TRUE",
-            Self::WithoutTelegram => "(session_key IS NULL OR session_key NOT LIKE 'tg:%')",
-            Self::OnlyTelegram => "(session_key LIKE 'tg:%')",
+            Self::Local => {
+                "(session_key IS NULL OR session_key LIKE 'api:%' OR session_key LIKE 'repl:%' OR (channel='local' AND session_key NOT LIKE '%:%'))"
+            }
+            Self::LegacyQq => {
+                "(session_key IS NULL OR session_key LIKE 'group:%' OR session_key LIKE 'private:%' OR session_key LIKE 'qqc2c:%')"
+            }
+            Self::Onebot => "(session_key LIKE 'group:%' OR session_key LIKE 'private:%')",
+            Self::Official => "session_key LIKE 'qqc2c:%'",
+            Self::OnlyTelegram => "session_key LIKE 'tg:%'",
+            Self::OnlyFeishu => "session_key LIKE 'feishu:%'",
         }
     }
 }
@@ -605,49 +627,52 @@ pub async fn flush_due_reminders_scoped(
     for reminder in due {
         // 抢占：另一个入口（REPL / TUI / --watch / LifeLoop / serve）已经领走就跳过，
         // 不重复发一遍。
-        if !claim_reminder(pool, reminder.id, now).await? {
-            tracing::debug!("提醒 {} 已被别的入口领走，跳过", reminder.id);
+        // 抢占时再次核对时间及目标，避免旧快照把刚改期的提醒发出去。
+        // 远端调用之前先持久化 review。超时、进程退出或确认写库失败都不会自动重发。
+        let bound_remote = reminder.session_key.as_deref().is_some_and(|key| {
+            ["feishu:", "tg:", "group:", "private:", "qqc2c:"]
+                .iter()
+                .any(|prefix| key.starts_with(prefix))
+        });
+        let external = bound_remote || (sink.is_some() && reminder.channel != "local");
+        let state = if external { "review" } else { "delivering" };
+        let claimed = sqlx::query(
+            "UPDATE life_reminders SET status=$2,claimed_at=$3
+            WHERE id=$1 AND status='pending' AND due_at=$4 AND due_at <= $3
+            AND session_key IS NOT DISTINCT FROM $5",
+        )
+        .bind(reminder.id)
+        .bind(state)
+        .bind(now)
+        .bind(reminder.due_at)
+        .bind(&reminder.session_key)
+        .execute(pool)
+        .await?
+        .rows_affected();
+        if claimed != 1 {
             continue;
         }
-
-        let text = format_reminder_notice(&reminder);
-        let want_qq = matches!(reminder.channel.as_str(), "qq" | "both");
-        let want_local = matches!(reminder.channel.as_str(), "local" | "both");
-
-        let mut ok = true;
-        // QQ 那一路是否已经落进了本地收件箱：没有外部出口、或外部推送失败后降级落盘。
-        // `both` 这时本地那一路不能再写一遍，否则同一条提醒在收件箱里出现两次。
-        let mut qq_fell_back_to_local = false;
-        if want_qq {
-            if let Some(s) = sink {
-                // 带上这条提醒自己的会话键：同一个出口既能回到 A 群，也能回到 B 私聊。
-                if let Err(err) = s(text.clone(), reminder.session_key.clone()).await {
-                    tracing::warn!("定时提醒 {} 外部推送失败，降级本地落盘: {err}", reminder.id);
-                    if let Err(io_err) = write_local_notice(notices_dir, &reminder) {
-                        tracing::warn!("定时提醒 {} 本地落盘也失败: {io_err}", reminder.id);
-                        ok = false;
-                    }
-                    qq_fell_back_to_local = true;
+        let mut local = !external || reminder.channel == "both";
+        if external {
+            let result = match sink {
+                Some(send) => {
+                    send(
+                        format_reminder_notice(&reminder),
+                        reminder.session_key.clone(),
+                    )
+                    .await
                 }
-            } else {
-                if let Err(io_err) = write_local_notice(notices_dir, &reminder) {
-                    tracing::warn!(
-                        "定时提醒 {} 无外部出口且本地落盘失败: {io_err}",
-                        reminder.id
-                    );
-                    ok = false;
+                None => Err("没有对应出口".into()),
+            };
+            if result.is_err() {
+                if bound_remote {
+                    tracing::warn!(id=%reminder.id,"远端提醒未确认，保留 review，不改投或重试");
+                    continue;
                 }
-                qq_fell_back_to_local = true;
+                local = true;
             }
         }
-        if want_local
-            && !qq_fell_back_to_local
-            && let Err(io_err) = write_local_notice(notices_dir, &reminder)
-        {
-            tracing::warn!("定时提醒 {} 写入本地通知失败: {io_err}", reminder.id);
-            ok = false;
-        }
-
+        let ok = !local || write_local_notice(notices_dir, &reminder).is_ok();
         if ok {
             // 重复提醒：投完把**同一行**推向「下一次」并退回 `pending`，
             // 下一轮 flush 到点再响。条件 UPDATE 仍以 `delivering` 为栅栏，
@@ -664,10 +689,10 @@ pub async fn flush_due_reminders_scoped(
                     sqlx::query(
                         "UPDATE life_reminders
                          SET status = 'pending', due_at = $2, delivered_at = now(), claimed_at = NULL
-                         WHERE id = $1 AND status = 'delivering'",
+                         WHERE id = $1 AND status = $3",
                     )
                     .bind(reminder.id)
-                    .bind(next_due)
+                    .bind(next_due).bind(state)
                     .execute(pool)
                     .await?
                     .rows_affected()
@@ -676,9 +701,9 @@ pub async fn flush_due_reminders_scoped(
                     sqlx::query(
                         "UPDATE life_reminders
                          SET status = 'delivered', delivered_at = now(), claimed_at = NULL
-                         WHERE id = $1 AND status = 'delivering'",
+                         WHERE id = $1 AND status = $2",
                     )
-                    .bind(reminder.id)
+                    .bind(reminder.id).bind(state)
                     .execute(pool)
                     .await?
                     .rows_affected()

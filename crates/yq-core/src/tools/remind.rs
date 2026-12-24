@@ -34,7 +34,7 @@ use super::{Tool, ToolDefinition};
 use crate::error::ToolError;
 
 /// 参数 JSON Schema —— 编译期字面量，直接进固定区。
-pub const REMIND_INPUT_SCHEMA: &str = r#"{"type":"object","properties":{"action":{"type":"string","enum":["add","list","cancel","reschedule"],"description":"add=设一条提醒；list=看看还有哪些没到点；cancel=撤掉一条；reschedule=把一条还没到点的提醒改到新时刻（同一条，不新建）"},"content":{"type":"string","description":"到点要说的话（1..=500 字符），如「给妈妈打电话」"},"when":{"type":"string","description":"什么时候提醒：+15m / in 2h / 1d，或带时区偏移的 RFC3339（如 2026-12-14T09:00:00+08:00）。相对时长按本机当前时间算；reschedule 用它给新的时刻"},"channel":{"type":"string","enum":["local","qq","both"],"description":"投递渠道，缺省跟随入口：终端入口缺省 local（落本机通知收件箱，yq notices / TUI 都能看到），远程入口（QQ / 官方私聊 / Telegram）缺省 qq（到点回推当前聊天，推不出去降级落本地收件箱）"},"repeat":{"type":"string","enum":["none","daily","weekdays","weekly"],"description":"重复：none=只响一次（缺省），daily=每天同一钟点，weekdays=每个工作日（跳过周六周日），weekly=每周某一天（必须同时给 weekday，如「每周三交周报」）。重复提醒到点响完自动推下一次，不用重设"},"weekday":{"type":"string","enum":["mon","tue","wed","thu","fri","sat","sun"],"description":"repeat=weekly 时是星期几；其它情况不要传"},"id":{"type":"string","description":"cancel / reschedule 要操作的提醒 id（UUID，从 list 结果里拿）"},"all":{"type":"boolean","description":"list 时是否连已送达、已取消的一起列，缺省只看未到点"},"limit":{"type":"integer","description":"list 条数上限 1..=50，缺省 10"}},"required":["action"]}"#;
+pub const REMIND_INPUT_SCHEMA: &str = r#"{"type":"object","properties":{"action":{"type":"string","enum":["add","list","cancel","reschedule"],"description":"add=设一条提醒；list=看看还有哪些没到点；cancel=撤掉一条；reschedule=把一条还没到点的提醒改到新时刻（同一条，不新建）"},"content":{"type":"string","description":"到点要说的话（1..=500 字符），如「给妈妈打电话」"},"when":{"type":"string","description":"什么时候提醒：+15m / in 2h / 1d，或带时区偏移的 RFC3339（如 2026-12-14T09:00:00+08:00）。相对时长按本机当前时间算；reschedule 用它给新的时刻"},"channel":{"type":"string","enum":["local","qq","both"],"description":"投递渠道，缺省跟随入口：终端入口缺省 local（落本机通知收件箱，yq notices / TUI 都能看到），远程入口（QQ / 官方私聊 / Telegram）缺省 qq（到点回推当前聊天，无法确认时保留待核）"},"repeat":{"type":"string","enum":["none","daily","weekdays","weekly"],"description":"重复：none=只响一次（缺省），daily=每天同一钟点，weekdays=每个工作日（跳过周六周日），weekly=每周某一天（必须同时给 weekday，如「每周三交周报」）。重复提醒到点响完自动推下一次，不用重设"},"weekday":{"type":"string","enum":["mon","tue","wed","thu","fri","sat","sun"],"description":"repeat=weekly 时是星期几；其它情况不要传"},"id":{"type":"string","description":"cancel / reschedule 要操作的提醒 id（UUID，从 list 结果里拿）"},"all":{"type":"boolean","description":"list 时是否连已送达、已取消的一起列，缺省只看未到点"},"limit":{"type":"integer","description":"list 条数上限 1..=50，缺省 10"}},"required":["action"]}"#;
 
 /// 未接线时的描述（诚实披露）。
 pub const REMIND_PLACEHOLDER_DESCRIPTION: &str =
@@ -106,8 +106,9 @@ pub enum RemindOp {
 
 /// 提醒回调：`Ok(人话结果)` = 后端已落库；`Err(原因)` = 解析/写库失败。
 /// 错误串直接进工具结果（接线方负责脱敏，不得含连接串）。
-pub type RemindFn =
-    Arc<dyn Fn(RemindOp) -> BoxFuture<'static, Result<String, String>> + Send + Sync>;
+pub type RemindFn = Arc<
+    dyn Fn(RemindOp, Option<String>) -> BoxFuture<'static, Result<String, String>> + Send + Sync,
+>;
 
 /// remind 工具。`scheduler == None` 时诚实失败。
 pub struct RemindTool {
@@ -200,9 +201,24 @@ impl Tool for RemindTool {
 
     async fn execute(&self, args: Value) -> Result<String, ToolError> {
         let mut op = parse_op_with_default(&args, self.default_channel())?;
-        // 只给 add 补会话键：list / cancel 不需要知道「在哪个会话」。
-        if let RemindOp::Add { session_key, .. } = &mut op {
-            *session_key = self.current_session_key();
+        // 身份来自入口，模型参数不得选择别人的会话或把远程私聊写入共享收件箱。
+        let owner = self.current_session_key();
+        if self.remote_channel.load(Ordering::Relaxed) && owner.is_none() {
+            return Err(ToolError::Other("远程会话未绑定，未操作提醒".into()));
+        }
+        if let RemindOp::Add {
+            session_key,
+            channel,
+            ..
+        } = &mut op
+        {
+            *session_key = owner.clone();
+            if owner
+                .as_deref()
+                .is_some_and(|s| s.starts_with("feishu:") || s.starts_with("tg:"))
+            {
+                *channel = "qq".into();
+            }
         }
         let Some(scheduler) = &self.scheduler else {
             return Err(ToolError::Other(
@@ -211,7 +227,7 @@ impl Tool for RemindTool {
                     .into(),
             ));
         };
-        scheduler(op)
+        scheduler(op, owner)
             .await
             .map_err(|reason| ToolError::Other(format!("提醒没有记下来：{reason}")))
     }
@@ -384,7 +400,7 @@ mod tests {
     fn recording_scheduler() -> (RemindFn, Arc<Mutex<Vec<RemindOp>>>) {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&seen);
-        let f: RemindFn = Arc::new(move |op| {
+        let f: RemindFn = Arc::new(move |op, _| {
             let sink = Arc::clone(&sink);
             Box::pin(async move {
                 sink.lock().unwrap().push(op);
@@ -456,6 +472,7 @@ mod tests {
             .await
             .expect("终端入口应投 local");
         // 同一个工具实例（会话内不重建注册表）切到远程通道后，缺省随之为 qq。
+        *tool.session_key.lock().unwrap() = Some("group:42".into());
         flag.store(true, Ordering::Relaxed);
         tool.execute(json!({"action": "add", "content": "开会", "when": "+30m"}))
             .await
@@ -671,8 +688,9 @@ mod tests {
 
     #[tokio::test]
     async fn backend_error_is_surfaced_verbatim() {
-        let f: RemindFn =
-            Arc::new(|_op| Box::pin(async { Err("无法解析提醒时间 `soon`".to_string()) }));
+        let f: RemindFn = Arc::new(|_op, _| {
+            Box::pin(async { Err("无法解析提醒时间 `soon`".to_string()) })
+        });
         let tool = RemindTool::new(Some(f));
         let err = tool
             .execute(json!({"action": "add", "content": "交报告", "when": "soon"}))
@@ -689,32 +707,26 @@ mod tests {
         let tool =
             RemindTool::with_remote_flag_and_session(Some(scheduler), flag, Arc::clone(&key));
 
-        // 还没拨上会话键（例如旧接线）：如实为 None，行为与从前一致。
-        tool.execute(json!({"action": "add", "content": "交报告", "when": "+30m"}))
-            .await
-            .expect("应成功");
-        match &seen.lock().unwrap()[0] {
-            RemindOp::Add { session_key, .. } => assert!(session_key.is_none()),
-            other => panic!("应当是 add：{other:?}"),
-        }
+        assert!(tool.execute(json!({"action":"list"})).await.is_err());
+        assert!(seen.lock().unwrap().is_empty());
 
         // 入口取用 Agent 时拨上会话键：设下的提醒记住「在哪儿设的」。
         *key.lock().unwrap() = Some("group:931409187".to_string());
         tool.execute(json!({"action": "add", "content": "交报告", "when": "+30m"}))
             .await
             .expect("应成功");
-        match &seen.lock().unwrap()[1] {
+        match &seen.lock().unwrap()[0] {
             RemindOp::Add { session_key, .. } => {
                 assert_eq!(session_key.as_deref(), Some("group:931409187"))
             }
             other => panic!("应当是 add：{other:?}"),
         }
 
-        // list / cancel 不需要会话键（它们不写库、不投递）。
+        // list 的身份通过独立的回调参数传递。
         tool.execute(json!({"action": "list"}))
             .await
             .expect("应成功");
-        assert!(matches!(seen.lock().unwrap()[2], RemindOp::List { .. }));
+        assert!(matches!(seen.lock().unwrap()[1], RemindOp::List { .. }));
     }
 
     #[test]

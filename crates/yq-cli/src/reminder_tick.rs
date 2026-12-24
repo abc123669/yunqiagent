@@ -104,13 +104,14 @@ pub fn spawn_resident_loop(
     pool: PgPool,
     notifier: crate::life_cli::LifeNotifier,
 ) -> tokio::task::JoinHandle<()> {
-    // Telegram 出口只领 Telegram 会话里设的提醒；其它入口不领 `tg:` 会话的提醒，
-    // 免得先抢到的一方把它落到本机收件箱或推去 QQ，手机上就不再响。
+    use crate::life_cli::LifeNotifier;
+    use yq_life::reminders::ReminderScope;
     let scope = match &notifier {
-        crate::life_cli::LifeNotifier::Telegram { .. } => {
-            yq_life::reminders::ReminderScope::OnlyTelegram
-        }
-        _ => yq_life::reminders::ReminderScope::WithoutTelegram,
+        LifeNotifier::Telegram { .. } => ReminderScope::OnlyTelegram,
+        LifeNotifier::Feishu { .. } => ReminderScope::OnlyFeishu,
+        LifeNotifier::Onebot(_) => ReminderScope::Onebot,
+        LifeNotifier::Official { .. } => ReminderScope::Official,
+        LifeNotifier::Local { .. } => ReminderScope::Local,
     };
     // 本地收件箱出口不是「外部通道」：当成 sink 传进去，QQ 那一路会以「[分享]」前缀
     // 再写一遍收件箱，`both` 就重复。没有远程出口时按无 sink 处理，由 flush 自己落盘。
@@ -126,7 +127,7 @@ pub fn spawn_resident_loop(
         loop {
             ticker.tick().await;
             // 带会话键的出口：`group:…` 回那个群、`private:…` 回那个私聊、
-            // `qqc2c:…` 回那个官方私聊；键缺失或解析不出时退回既有缺省目标。
+            // `qqc2c:…` 回那个官方私聊；路由不明时拒绝发送。
             let sink: Option<yq_life::reminders::ReminderSink> = notifier.clone().map(|notifier| {
                 let sink: yq_life::reminders::ReminderSink =
                     std::sync::Arc::new(move |text: String, session_key: Option<String>| {

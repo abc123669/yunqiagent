@@ -2108,7 +2108,9 @@ pub(crate) fn remind_fn_for(pool: sqlx::PgPool) -> yq_core::tools::remind::Remin
     use yq_core::tools::delegate::BoxFuture;
     use yq_core::tools::remind::{RemindFn, RemindOp};
 
-    let caller = move |op: RemindOp| -> BoxFuture<'static, Result<String, String>> {
+    let caller = move |op: RemindOp,
+                       owner: Option<String>|
+          -> BoxFuture<'static, Result<String, String>> {
         let pool = pool.clone();
         Box::pin(async move {
             match op {
@@ -2164,7 +2166,7 @@ pub(crate) fn remind_fn_for(pool: sqlx::PgPool) -> yq_core::tools::remind::Remin
                     .map_err(|error| yq_redact::redact_secrets(&format!("写库失败: {error}")))?;
                     let deliver = match channel {
                         "local" => "到点落进本地通知收件箱（yq notices / TUI 都能看到）",
-                        "qq" => "到点走远程通道推送，推不出去会降级落本地收件箱",
+                        "qq" => "到点回推原会话，未确认需人工核对",
                         _ => "到点本地收件箱与远程通道各投一份",
                     };
                     // 重复规则的人话名与 `life remind`、通知正文共用
@@ -2187,11 +2189,12 @@ pub(crate) fn remind_fn_for(pool: sqlx::PgPool) -> yq_core::tools::remind::Remin
                     ))
                 }
                 RemindOp::List { all, limit } => {
-                    let rows = yq_life::reminders::list_reminders(&pool, all, limit)
-                        .await
-                        .map_err(|error| {
-                            yq_redact::redact_secrets(&format!("读库失败: {error}"))
-                        })?;
+                    let rows =
+                        yq_life::reminders::list_reminders_for(&pool, all, limit, owner.as_deref())
+                            .await
+                            .map_err(|error| {
+                                yq_redact::redact_secrets(&format!("读库失败: {error}"))
+                            })?;
                     if rows.is_empty() {
                         return Ok(if all {
                             "一条提醒都没有（含已送达、已取消）".to_string()
@@ -2227,11 +2230,12 @@ pub(crate) fn remind_fn_for(pool: sqlx::PgPool) -> yq_core::tools::remind::Remin
                 RemindOp::Cancel { id } => {
                     let uuid = uuid::Uuid::parse_str(id.trim())
                         .map_err(|_| format!("`{id}` 不是合法的提醒 id（应为 UUID）"))?;
-                    let cancelled = yq_life::reminders::cancel_reminder(&pool, uuid)
-                        .await
-                        .map_err(|error| {
-                            yq_redact::redact_secrets(&format!("写库失败: {error}"))
-                        })?;
+                    let cancelled =
+                        yq_life::reminders::cancel_reminder_for(&pool, uuid, owner.as_deref())
+                            .await
+                            .map_err(|error| {
+                                yq_redact::redact_secrets(&format!("写库失败: {error}"))
+                            })?;
                     Ok(if cancelled {
                         format!("已撤销提醒 {uuid}")
                     } else {
@@ -2243,10 +2247,13 @@ pub(crate) fn remind_fn_for(pool: sqlx::PgPool) -> yq_core::tools::remind::Remin
                         .map_err(|_| format!("`{id}` 不是合法的提醒 id（应为 UUID）"))?;
                     // 先读原行：改期要沿用它的重复规则（`daily` 的「九点」今天过了
                     // 就该滚到明天），也不能把已送达 / 已撤销的提醒「改活」。
-                    let existing = yq_life::reminders::get_reminder(&pool, uuid)
-                        .await
-                        .map_err(|error| yq_redact::redact_secrets(&format!("读库失败: {error}")))?
-                        .ok_or_else(|| format!("没有找到提醒 {uuid}，未改动"))?;
+                    let existing =
+                        yq_life::reminders::get_reminder_for(&pool, uuid, owner.as_deref())
+                            .await
+                            .map_err(|error| {
+                                yq_redact::redact_secrets(&format!("读库失败: {error}"))
+                            })?
+                            .ok_or_else(|| format!("没有找到提醒 {uuid}，未改动"))?;
                     if existing.status != "pending" {
                         return Err(format!(
                             "提醒 {uuid} 当前状态是 {}，改期只对还没到点的提醒有效；                             要重新安排请新设一条",
@@ -2267,11 +2274,14 @@ pub(crate) fn remind_fn_for(pool: sqlx::PgPool) -> yq_core::tools::remind::Remin
                             now.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M")
                         ));
                     }
-                    let moved = yq_life::reminders::reschedule_reminder(&pool, uuid, due_at)
-                        .await
-                        .map_err(|error| {
-                            yq_redact::redact_secrets(&format!("写库失败: {error}"))
-                        })?;
+                    let moved = yq_life::reminders::reschedule_reminder_for(
+                        &pool,
+                        uuid,
+                        due_at,
+                        owner.as_deref(),
+                    )
+                    .await
+                    .map_err(|error| yq_redact::redact_secrets(&format!("写库失败: {error}")))?;
                     Ok(if moved {
                         let repeat = existing
                             .repeat_rule
@@ -3928,8 +3938,6 @@ async fn cmd_serve_telegram(
         .unwrap_or("")
         .to_string();
 
-    // 提醒没有会话键时的落点：`--allow-chat` 的第一个。取完再交给门禁。
-    let default_chat = allow_chat.first().copied().unwrap_or_default();
     let allowed_chats: std::sync::Arc<std::collections::BTreeSet<i64>> =
         std::sync::Arc::new(allow_chat.iter().copied().collect());
     let gate = telegram::ChatGate::new(allow_chat);
@@ -3965,13 +3973,11 @@ async fn cmd_serve_telegram(
 
     // 和 serve-api 一样是长进程：设下的提醒不该等到下一条消息才响。
     // 这里带的是**Telegram 出口**，不是本地收件箱：提醒回到当初设它的那个 chat
-    //（会话键 `tg:<chat_id>`），没有会话键时回 `--allow-chat` 的第一个。
-    // 回推失败由 `flush_due_reminders` 降级落本地收件箱，不会静默丢掉。
+    // 缺失目标或回执时不改投。
     let _reminder_loop = reminder_tick::spawn_resident_loop(
         pool.clone(),
         life_cli::LifeNotifier::Telegram {
             api: api.clone(),
-            default_chat,
             allowed: allowed_chats,
         },
     );
@@ -4088,11 +4094,6 @@ async fn cmd_serve_feishu(
         .to_string();
     let encrypted = !encrypt_key.is_empty();
 
-    // 提醒没有会话键时的落点：`--allow-chat` 的第一个。取完再交给门禁。
-    let default_chat = allow_chat
-        .first()
-        .map(|id| id.trim().to_string())
-        .unwrap_or_default();
     let allowed_chats: std::sync::Arc<std::collections::BTreeSet<String>> = std::sync::Arc::new(
         allow_chat
             .iter()
@@ -4141,14 +4142,11 @@ async fn cmd_serve_feishu(
     agent.use_remote_reminder_channel();
 
     // 和 serve-api / serve-telegram 一样是长进程：设下的提醒不该等到下一条消息才响。
-    // 这里带的是**飞书出口**：提醒回到当初设它的那个 chat（会话键
-    // `feishu:<chat_id>`），没有会话键时回 `--allow-chat` 的第一个。
-    // 回推失败由 `flush_due_reminders` 降级落本地收件箱，不会静默丢掉。
+    // 只回推原会话，无法确认时保留待核。
     let _reminder_loop = reminder_tick::spawn_resident_loop(
         pool.clone(),
         life_cli::LifeNotifier::Feishu {
             api: api.clone(),
-            default_chat: default_chat.clone(),
             allowed: allowed_chats,
         },
     );

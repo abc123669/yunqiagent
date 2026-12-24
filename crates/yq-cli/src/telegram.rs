@@ -2179,7 +2179,6 @@ mod tests {
     fn notifier(mock: &MockBot, default_chat: i64) -> LifeNotifier {
         LifeNotifier::Telegram {
             api: BotApi::with_base(&mock.base, "123:abc").unwrap(),
-            default_chat,
             allowed: std::sync::Arc::new([default_chat, 777, -100123].into_iter().collect()),
         }
     }
@@ -2208,30 +2207,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reminder_without_a_telegram_session_key_lands_in_the_default_chat() {
-        // 终端 / 别的通道设的提醒、旧数据：退回 `--allow-chat` 的第一个，
-        // 而不是抛错不发（手机上看不到服务器本机收件箱）。
-        let mock = spawn_mock(vec![(
-            200,
-            r#"{"ok":true,"result":{"message_id":1}}"#.to_string(),
-        )])
-        .await;
+    async fn reminder_without_a_telegram_target_never_leaves_the_process() {
+        let mock = spawn_mock(vec![]).await;
         let notifier = notifier(&mock, 42);
-
-        notifier
-            .deliver_to("交报告".to_string(), None)
-            .await
-            .expect("回推应成功");
-        notifier
-            .deliver_to("交报告".to_string(), Some("group:931409187"))
-            .await
-            .expect("别处设的提醒也要发出去");
-
-        let sent = mock.bodies_ending_with("sendMessage");
-        assert_eq!(sent.len(), 2, "{sent:?}");
-        for body in &sent {
-            assert!(body.contains("\"chat_id\":42"), "{body}");
+        for key in [None, Some("group:931409187"), Some("tg:0")] {
+            assert!(notifier.deliver_to("私密内容".into(), key).await.is_err());
         }
+        assert!(mock.bodies_ending_with("sendMessage").is_empty());
     }
 
     #[tokio::test]

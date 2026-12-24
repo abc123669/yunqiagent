@@ -684,30 +684,13 @@ pub enum LifeNotifier {
         api: yq_qqofficial::api::OfficialApi,
         user_openid: String,
     },
-    /// Telegram 对话入口的出站口：到点提醒回到当初设它的那个 chat。
-    ///
-    /// `default_chat` 是「没有可用会话键」时的落点（终端设的、别的通道设的、
-    /// 旧数据）—— 取 `--allow-chat` 的第一个。宁可落回本人第一个对话，
-    /// 也不要抛错不发：手机上看不到服务器本机收件箱。
+    /// 仅回推明确绑定且仍在白名单内的原会话。
     Telegram {
         api: crate::telegram::BotApi,
-        default_chat: i64,
-        /// 当前 `--allow-chat` 白名单。回推前再核一次：从白名单里拿掉的对话
-        /// （包括曾经授权、后来移除的群）不再收到提醒，改为报错让
-        /// `flush_due_reminders` 降级落本地收件箱。
         allowed: std::sync::Arc<std::collections::BTreeSet<i64>>,
     },
-    /// 飞书对话入口的出站口：到点提醒回到**当初设它的那个会话**。
-    ///
-    /// 会话键 `feishu:<chat_id>`（`oc_…` 这类字符串）。`default_chat` 是键缺失
-    /// 或指向别的通道时的落点——取 `--allow-chat` 的第一个：手机上看不到服务器
-    /// 的本机收件箱，宁可落回本人第一个会话，也不要抛错不发。
     Feishu {
         api: crate::feishu::FeishuApi,
-        default_chat: String,
-        /// 当前 `--allow-chat` 白名单。回推前再核一次：从白名单里拿掉的会话
-        /// （包括曾经授权、后来移除的群）不再收到提醒，改为报错让
-        /// `flush_due_reminders` 降级落本地收件箱（与 Telegram 出口同规矩，#211）。
         allowed: std::sync::Arc<std::collections::BTreeSet<String>>,
     },
     /// 没有远程通道时的兜底：写进本机通知收件箱（`yq notices` 可见）。
@@ -738,8 +721,7 @@ where
 ///
 /// 只有能确定落到「谁」的键才返回 `Some`：`group:123` / `private:9`（OneBot），
 /// `qqc2c:OPENID`（官方私聊），`tg:<chat_id>`（Telegram，群里是负数）。
-/// 别的键（旧数据、官方群 `qqgroup:…`、别的通道）一律 `None`，由调用方退回
-/// 既有缺省目标 —— 宁可回错到默认群，也不要抛错不发。
+/// 未识别的键不能作为远端地址。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionTarget {
     Group(i64),
@@ -786,16 +768,24 @@ impl LifeNotifier {
     /// 把一条文本发到当前会话通道。返回明确发送结果，供 LifeLoop 进行有限
     /// 重试与 sent/deferred 状态推进；没有可用目标时如实返回错误。
     pub async fn deliver(&self, text: String) -> Result<(), String> {
-        self.deliver_to(text, None).await
+        self.send_target(text, None).await
     }
 
-    /// 按会话键投递：**回到当初设下这条提醒的那个会话**。
-    ///
-    /// `session_key = None` 或键解析不出具体目标时，逐字退回 [`Self::deliver`]
-    /// 的既有行为（OneBot 走配置群、官方走最近一次私聊），所以旧数据不会因为
-    /// 没有键就发不出去。
+    /// 提醒需要显式地址。主动分享另走 deliver，不能用分享的缺省目标补地址。
     pub async fn deliver_to(&self, text: String, session_key: Option<&str>) -> Result<(), String> {
         let target = session_key.and_then(parse_session_target);
+        match (self, &target) {
+            (Self::Onebot(_), Some(SessionTarget::Group(_) | SessionTarget::Private(_)))
+            | (Self::Official { .. }, Some(SessionTarget::C2c(_)))
+            | (Self::Telegram { .. }, Some(SessionTarget::Telegram(_)))
+            | (Self::Feishu { .. }, Some(SessionTarget::Feishu(_))) => {
+                self.send_target(text, target).await
+            }
+            _ => Err("提醒缺少匹配的原会话，未发送".into()),
+        }
+    }
+
+    async fn send_target(&self, text: String, target: Option<SessionTarget>) -> Result<(), String> {
         match self {
             Self::Onebot(actions) => {
                 let parts = yq_qq::format_reply(&text);
@@ -869,16 +859,9 @@ impl LifeNotifier {
                 })
                 .await
             }
-            Self::Telegram {
-                api,
-                default_chat,
-                allowed,
-            } => {
-                // 会话键是 `tg:<chat_id>` 时精确回推；终端或别的通道设的提醒
-                // 退回第一个允许的对话（`--allow-chat` 的首项）。
-                let chat_id = match target {
-                    Some(SessionTarget::Telegram(chat_id)) => chat_id,
-                    _ => *default_chat,
+            Self::Telegram { api, allowed } => {
+                let Some(SessionTarget::Telegram(chat_id)) = target else {
+                    return Err("缺少指定目标".into());
                 };
                 if !allowed.contains(&chat_id) {
                     return Err(format!(
@@ -897,21 +880,10 @@ impl LifeNotifier {
                 })
                 .await
             }
-            Self::Feishu {
-                api,
-                default_chat,
-                allowed,
-            } => {
-                // 会话键是 `feishu:<chat_id>` 时精确回推；终端或别的通道设的提醒
-                // 退回第一个允许的会话（`--allow-chat` 的首项）。
-                let chat_id = match target {
-                    Some(SessionTarget::Feishu(chat_id)) => chat_id,
-                    _ => default_chat.clone(),
+            Self::Feishu { api, allowed } => {
+                let Some(SessionTarget::Feishu(chat_id)) = target else {
+                    return Err("缺少指定目标".into());
                 };
-                if chat_id.trim().is_empty() {
-                    // 没有可用会话时别假装送到：如实报错，交给上层降级落本机收件箱。
-                    return Err("飞书没有可用的回推会话（缺 --allow-chat）".to_string());
-                }
                 if !allowed.contains(&chat_id) {
                     return Err(format!(
                         "飞书目标会话 {chat_id} 已不在 --allow-chat 白名单里，不回推"
@@ -1077,10 +1049,7 @@ fn build_serve_loop(
                 Box::pin(async move { share.deliver(text).await })
             }
         });
-        life = life.with_reminder_sink_result(move |text, session_key| {
-            let n = n.clone();
-            Box::pin(async move { n.deliver_to(text, session_key.as_deref()).await })
-        });
+        // 提醒由各入口的 resident loop 单独领取，不复用分享目标。
     }
     Arc::new(life)
 }

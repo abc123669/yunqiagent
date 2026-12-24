@@ -648,8 +648,7 @@ impl LifeLoop {
     /// 提醒出口：`text → (正文, 会话键)`。
     ///
     /// 与分享出口分开，是因为提醒要多带一个「当初设在哪个会话」的参数：
-    /// 同一个通道既能回 A 群，也能回 B 私聊。不设时退回分享出口，
-    /// 行为与从前一致（只是丢掉会话信息）。
+    /// 同一个通道既能回 A 群，也能回 B 私聊。不设时仅处理本地提醒。
     pub fn with_reminder_sink_result(
         mut self,
         f: impl Fn(String, Option<String>) -> BoxFuture<'static, Result<(), String>>
@@ -706,23 +705,7 @@ impl LifeLoop {
             // 语义即 MissedTickBehavior::Delay：一轮做完才开始等下一段，
             // 积压/慢轮不连发（对照 worker 教训）。
             let base = std::time::Duration::from_millis(inner.cfg.interval_minutes * 60_000);
-            // 提醒出口：优先用带会话键的那个；没设时退回分享出口（忽略会话键，
-            // 行为与从前一致 —— 只是回推不到「原来那个会话」）。
-            let reminder_sink: Option<reminders::ReminderSink> =
-                match (inner.reminder_sink.as_ref(), inner.notify_sink.as_ref()) {
-                    (Some(sink), _) => Some(std::sync::Arc::clone(sink)),
-                    (None, Some(share)) => {
-                        let share = std::sync::Arc::clone(share);
-                        Some(std::sync::Arc::new(
-                            move |text: String, _session_key: Option<String>| {
-                                let share = std::sync::Arc::clone(&share);
-                                Box::pin(async move { share(text).await })
-                                    as BoxFuture<'static, Result<(), String>>
-                            },
-                        ) as reminders::ReminderSink)
-                    }
-                    (None, None) => None,
-                };
+            // 绑定提醒由各通道自己的 resident loop 消费。分享目标不能代收提醒。
             let mut seq: u32 = 0;
             let mut poll = tokio::time::interval(std::time::Duration::from_secs(5));
             poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -741,7 +724,7 @@ impl LifeLoop {
                             let notices_dir = reminders::default_notices_dir();
                             if let Err(error) = reminders::flush_due_reminders(
                                 inner.store.pool(),
-                                reminder_sink.as_ref(),
+                                inner.reminder_sink.as_ref(),
                                 &notices_dir,
                                 Utc::now(),
                             ).await {
