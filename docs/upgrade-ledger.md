@@ -440,3 +440,7 @@ v34 候选程序已存同级 homecoming-evidence/yunqiagent.exe，SHA-256 为 00
 2026-12-24 23:46，程序冻结 3031ffb，当前提交仅补说明。最终 Windows GNU 严格 Clippy 和格式通过。rc-workspace.log 1451 通过、0 失败、53 忽略；pg34/results.json 51/51 单独空库通过；余下两项外部执行器未跑。v30 → v34 重复升级、备份恢复和 v30 独立回滚通过。首次整轮 P95 51.77 → 76.32 ms 超出门槛，换序 200 轮/版 47.59 → 47.93 ms，P50 32.53 → 45.59 ms。无真实推理成本结论。详见 homecoming-results.md。
 
 交付目录 ../YunqiAgent-Homecoming-RC1。临时静态验收集群已停止；三个独立长测在各自临时集群中继续，结果写同级 homecoming-evidence。试用和盲评无真实记录。续做时先核对 git、SHA256SUMS.txt 和各观测状态，长测完成后记实际数据；不满足条件不得封版。
+
+### H11 · 跨平台迁移修复
+
+在交付 ZIP 与 Git 源逐字节核对时发现老迁移有 LF、CRLF 及混合换行。使用相反换行的 SQLx 迁移建 029→030 旧库，原版本真实复现 VersionMismatch(1)。现以 .gitattributes 固定 001–030 的 Git 原始字节，新迁移固定 LF，旧脚本内容无修改。只在已落库的旧版本上核对 SQLx 根据相同原文和另一种换行计算的校验值，不改写迁移表。不同内容仍被拒绝。对照用例在 hceolmixed.log 通过，含旧表校验值不变、错误校验拒绝。重新编译交付版本；3031ffb 的观察保留为前一版短测。

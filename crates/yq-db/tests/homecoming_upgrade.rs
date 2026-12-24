@@ -13,7 +13,21 @@ async fn homecoming_upgrade_preserves_daily_weekdays_weekly_and_uncertain_delive
             MIGRATOR
                 .iter()
                 .filter(|m| m.version <= v)
-                .cloned()
+                .map(|m| {
+                    // Model a database originally migrated on the other platform.
+                    let sql = if m.sql.contains("\r\n") {
+                        m.sql.replace("\r\n", "\n")
+                    } else {
+                        m.sql.replace('\n', "\r\n")
+                    };
+                    sqlx::migrate::Migration::new(
+                        m.version,
+                        m.description.clone(),
+                        m.migration_type,
+                        Cow::Owned(sql),
+                        m.no_tx,
+                    )
+                })
                 .collect(),
         ),
         ..Migrator::DEFAULT
@@ -30,6 +44,15 @@ async fn homecoming_upgrade_preserves_daily_weekdays_weekly_and_uncertain_delive
     sqlx::query("INSERT INTO life_reminders(content,repeat_rule,due_at,status,channel,session_key)
         SELECT '4-'||d,'weekly:'||d,now(),'delivering','qq','feishu:oc_saved' FROM generate_series(1,7) d")
         .execute(&pool).await.unwrap();
+    let original: Vec<u8> =
+        sqlx::query_scalar("SELECT checksum FROM _sqlx_migrations WHERE version=1")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_ne!(
+        original.as_slice(),
+        MIGRATOR.iter().next().unwrap().checksum.as_ref()
+    );
     for _ in 0..2 {
         yq_db::run_migrations(&pool).await.unwrap();
     }
@@ -53,4 +76,22 @@ async fn homecoming_upgrade_preserves_daily_weekdays_weekly_and_uncertain_delive
             .await
             .is_err()
     );
+
+    let intact: Vec<u8> =
+        sqlx::query_scalar("SELECT checksum FROM _sqlx_migrations WHERE version=1")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(intact, original);
+    // An unrelated byte change is still a hard error.
+    sqlx::query("UPDATE _sqlx_migrations SET checksum=decode('00','hex') WHERE version=1")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        yq_db::run_migrations(&pool).await,
+        Err(yq_db::DbError::Migrate(
+            sqlx::migrate::MigrateError::VersionMismatch(1)
+        ))
+    ));
 }

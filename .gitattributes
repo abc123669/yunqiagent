@@ -1,0 +1,5 @@
+# Keep historical SQL byte-for-byte, including files originally committed with
+# mixed line endings. Normalize only newly introduced migrations.
+crates/yq-db/migrations/*.sql text eol=lf
+crates/yq-db/migrations/0[012]*.sql -text !eol
+crates/yq-db/migrations/030_*.sql -text !eol
