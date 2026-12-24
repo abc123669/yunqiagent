@@ -320,13 +320,21 @@ impl Update {
                 .and_then(|f| f.get("is_bot"))
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            // 带图的消息把说明文字放在 `caption` 里，不是 `text`。
+            // 带图的消息把说明文字放在 `caption` 里，不是 `text`。只有图片的 caption
+            // 才当作文字：视频、音频、文件的 caption 若被当成普通文字，就会绕过下面
+            // 「看不了」的提示，模型在不知道附件存在的情况下作答（甚至按 caption 调工具）。
+            let photo = Photo::parse(m);
             let text = m
                 .get("text")
-                .or_else(|| m.get("caption"))
+                .or_else(|| {
+                    if photo.is_some() {
+                        m.get("caption")
+                    } else {
+                        None
+                    }
+                })
                 .and_then(Value::as_str)
                 .map(str::to_string);
-            let photo = Photo::parse(m);
             let voice = Voice::parse(m);
             let unsupported = (text.is_none() && photo.is_none() && voice.is_none())
                 .then(|| unsupported_kind(m))
@@ -1616,6 +1624,23 @@ mod tests {
         assert_eq!(unsupported_kind(&both).as_deref(), Some("贴纸"));
         // 认不出就不硬叫名字：调用方只打一行日志，不编一个类型出来。
         assert_eq!(unsupported_kind(&json!({"chat": {"id": 1}})), None);
+    }
+
+    #[test]
+    fn caption_on_non_photo_attachment_stays_unsupported() {
+        for (field, label) in [("video", "视频"), ("audio", "音频"), ("document", "文件")] {
+            let update = json!({"update_id": 1, "message": {
+                "message_id": 1,
+                field: {"file_id": "F1"},
+                "caption": "这里面是什么？",
+                "chat": {"id": 42, "type": "private"},
+                "from": {"id": 42, "is_bot": false}
+            }});
+            let incoming = Update::parse(&update).unwrap().message.unwrap();
+            assert_eq!(incoming.text, None, "{field} 的 caption 不该被当成普通文字");
+            assert_eq!(incoming.unsupported.as_deref(), Some(label));
+            assert!(incoming.photo.is_none());
+        }
     }
 
     #[test]
