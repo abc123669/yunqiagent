@@ -74,6 +74,7 @@ pub(super) async fn gather(
     message: &mut MessageEvent,
     jobs: &mut mpsc::Receiver<MessageEvent>,
     pending: &mut VecDeque<MessageEvent>,
+    ids: &mut Vec<String>,
 ) {
     let deadline = tokio::time::Instant::now() + Duration::from_millis(1550);
     for _ in 0..5 {
@@ -96,6 +97,7 @@ pub(super) async fn gather(
             pending.push_front(next);
             break;
         }
+        ids.push(next.message_id);
         let line = next.text.unwrap();
         let text = message.text.as_mut().unwrap();
         text.push('\n');
@@ -149,16 +151,16 @@ pub(super) async fn respond(
     message: MessageEvent,
     jobs: &mut mpsc::Receiver<MessageEvent>,
     pending: &mut VecDeque<MessageEvent>,
-) {
+) -> &'static str {
     let chat = &message.chat_id;
     let text = message.text.as_deref().unwrap().trim();
     if message.chat_type != "p2p" && text.starts_with("/主动") {
         send_text_chunks(api, chat, "主动联系只能在已授权的个人私聊中设置。").await;
-        return;
+        return "private_only";
     }
     if quiet(text) {
         tracing::info!(outcome = "explicit_silence", "飞书用户要求停止回复");
-        return;
+        return "explicit_silence";
     }
     let label = session_label(chat);
     let generation = tokio::time::timeout(Duration::from_secs(120), handler.chat(&label, text));
@@ -172,17 +174,21 @@ pub(super) async fn respond(
             result=&mut generation=>break result
         }
     };
+    let mut state = "accepted";
     let reply = match result {
         Ok(Ok(reply)) if !reply.trim().is_empty() => reply,
         Ok(Ok(_)) => {
+            state = "empty";
             tracing::warn!(outcome = "empty", "模型返回空内容");
             "这次没收到有效答复，请再试一次。".into()
         }
         Ok(Err(error)) => {
+            state = "error";
             tracing::warn!(%error,outcome="error","飞书处理失败");
             "刚才那条没处理成。涉及操作的结果请先核对。".into()
         }
         Err(_) => {
+            state = "timeout";
             tracing::warn!(outcome = "timeout", "飞书处理超时");
             "刚才那条处理超时了。涉及操作的结果请先核对。".into()
         }
@@ -201,15 +207,18 @@ pub(super) async fn respond(
             } else {
                 "partial"
             };
-            return finish(handler, chat, &accepted, state).await;
+            finish(handler, chat, &accepted, state).await;
+            return state;
         }
         if let Err(error) = send_text_with_retry(api, chat, &part).await {
             tracing::warn!(%error,"停止发送后续片段");
-            return finish(handler, chat, &accepted, "unconfirmed").await;
+            finish(handler, chat, &accepted, "unconfirmed").await;
+            return "unconfirmed";
         }
         accepted.push_str(&part);
     }
-    finish(handler, chat, &accepted, "accepted").await;
+    finish(handler, chat, &accepted, state).await;
+    state
 }
 
 #[cfg(test)]

@@ -134,6 +134,7 @@ pub struct FeishuApi {
     app_secret: String,
     client: reqwest::Client,
     token: Arc<Mutex<Option<CachedToken>>>,
+    inbox: Option<sqlx::PgPool>,
 }
 
 /// 表示「这个令牌不认了」的错误码：清缓存重取一次，而不是直接把这条消息丢掉。
@@ -176,6 +177,7 @@ impl FeishuApi {
             app_secret,
             client,
             token: Arc::new(Mutex::new(None)),
+            inbox: None,
         })
     }
 
@@ -489,7 +491,7 @@ pub enum Event {
 }
 
 /// `im.message.receive_v1` 里我们真正用到的字段。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MessageEvent {
     pub chat_id: String,
     /// `p2p` / `group` / `topic`：只用来写日志，决定「谁在这里说话」。
@@ -954,8 +956,10 @@ where
 
     let (jobs, receiver) = mpsc::channel::<MessageEvent>(JOB_QUEUE);
     let (close, watcher) = watch::channel(false);
+    let backlog = api.recover(&gate).await?;
     let worker = tokio::spawn(worker_loop(
         api.clone(),
+        backlog,
         handler,
         receiver,
         watcher,
@@ -1091,7 +1095,7 @@ async fn respond(state: &State, mut stream: tokio::net::TcpStream) -> Result<()>
                         return Ok(());
                     }
                 };
-                dispatch(state, &body)
+                dispatch(state, &body).await
             }
         };
 
@@ -1104,7 +1108,7 @@ async fn respond(state: &State, mut stream: tokio::net::TcpStream) -> Result<()>
 }
 
 /// 一条回调 → 一个 (状态码, 回包)。**先回包再干活**：飞书只等 3 秒。
-fn dispatch(state: &State, body: &[u8]) -> (u16, Vec<u8>, Option<&'static str>) {
+async fn dispatch(state: &State, body: &[u8]) -> (u16, Vec<u8>, Option<&'static str>) {
     let value: Value = match serde_json::from_slice(body) {
         Ok(value) => value,
         Err(_) => return (400, api::error_body(400), None),
@@ -1156,34 +1160,34 @@ fn dispatch(state: &State, body: &[u8]) -> (u16, Vec<u8>, Option<&'static str>) 
                 }
                 return (200, ok_body(), None);
             }
-            let first_sight = state
-                .seen
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner())
-                .insert(&message.message_id);
-            if !first_sight {
-                tracing::info!(
-                    "serve-feishu 忽略重投的同一条消息（chat {} / {}）",
-                    message.chat_id,
-                    message.message_id
-                );
-                return (200, ok_body(), None);
+            let Ok(permit) = state.jobs.try_reserve() else {
+                tracing::warn!("飞书队列已满，未接收回调");
+                return (503, api::error_body(503), None);
+            };
+            if message.message_id.trim().is_empty() || message.message_id.len() > 256 {
+                return (400, api::error_body(400), None);
             }
-            match state.jobs.try_send(message.clone()) {
-                Ok(()) => (200, ok_body(), None),
-                Err(_) => {
-                    tracing::warn!(
-                        "serve-feishu 队列已满（{} 条），这条先回一句「忙」",
-                        JOB_QUEUE
-                    );
-                    let api = state.api.clone();
-                    tokio::spawn(async move {
-                        let line = "现在手上堆的消息有点多，这条没能排上——过一会儿再发一遍？";
-                        send_text_chunks(&api, &message.chat_id, line).await;
-                    });
-                    (200, ok_body(), None)
+            let fresh = if state.api.inbox.is_some() {
+                match tokio::time::timeout(Duration::from_millis(1500), state.api.enqueue(&message))
+                    .await
+                {
+                    Ok(Ok(inserted)) => inserted,
+                    _ => {
+                        tracing::warn!("飞书回调未确认入库");
+                        return (503, api::error_body(503), None);
+                    }
                 }
+            } else {
+                state
+                    .seen
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(&message.message_id)
+            };
+            if fresh {
+                permit.send(message);
             }
+            (200, ok_body(), None)
         }
         Err(EventError::Token) => {
             tracing::warn!(
@@ -1213,13 +1217,13 @@ fn ok_body() -> Vec<u8> {
 /// （对话本体本来就串行，多开只会让历史乱序）。
 async fn worker_loop(
     api: FeishuApi,
+    mut pending: VecDeque<MessageEvent>,
     handler: Arc<dyn ChatHandler>,
     mut jobs: mpsc::Receiver<MessageEvent>,
     mut close: watch::Receiver<bool>,
     transcriber: Option<Arc<crate::stt::Transcriber>>,
 ) {
     let mut told = HashSet::new();
-    let mut pending = VecDeque::new();
     loop {
         let mut message = if let Some(next) = pending.pop_front() {
             next
@@ -1231,16 +1235,25 @@ async fn worker_loop(
             }
         };
         let _foreground = crate::gate::try_acquire_message_permit();
-        if message
+        let mut ids = vec![message.message_id.clone()];
+        let text = message
             .text
             .as_deref()
-            .is_some_and(|t| !t.trim().is_empty())
-        {
-            told.remove(&message.chat_id);
-            if dialogue::opening(message.text.as_deref().unwrap()) {
-                dialogue::gather(&mut message, &mut jobs, &mut pending).await;
+            .is_some_and(|t| !t.trim().is_empty());
+        if text && dialogue::opening(message.text.as_deref().unwrap()) {
+            dialogue::gather(&mut message, &mut jobs, &mut pending, &mut ids).await;
+        }
+        match api.claim(&ids).await {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(error) => {
+                tracing::warn!(%error,"飞书领取未确认，待重启核对");
+                continue;
             }
-            dialogue::respond(&api, handler.as_ref(), message, &mut jobs, &mut pending).await;
+        }
+        let state = if text {
+            told.remove(&message.chat_id);
+            dialogue::respond(&api, handler.as_ref(), message, &mut jobs, &mut pending).await
         } else {
             handle_attachment(
                 &api,
@@ -1250,11 +1263,16 @@ async fn worker_loop(
                 transcriber.as_deref(),
             )
             .await;
+            "attachment_processed"
+        };
+        if let Err(error) = api.settle(&ids, state).await {
+            tracing::warn!(%error,"飞书入站状态未确认");
         }
     }
 }
 
 mod dialogue;
+mod inbox;
 
 async fn handle_attachment(
     api: &FeishuApi,
@@ -3138,7 +3156,9 @@ mod tests {
                 memories: repo.clone(),
                 sessions: Mutex::new(crate::ApiSessions::new(1)),
             });
-            let api = FeishuApi::with_base(&lark.base, "fixture", "stub").unwrap();
+            let api = FeishuApi::with_base(&lark.base, "fixture", "stub")
+                .unwrap()
+                .with_inbox(pool.clone());
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let (tx, rx) = tokio::sync::oneshot::channel::<()>();
@@ -3164,6 +3184,14 @@ mod tests {
             } else {
                 "继续核对"
             };
+            if index > 0 {
+                assert_eq!(
+                    post(addr, "/feishu/event", &text_event(CHAT, "om_0", "重投"))
+                        .await
+                        .0,
+                    200
+                );
+            }
             let body = text_event(CHAT, &format!("om_{index}"), text);
             assert_eq!(post(addr, "/feishu/event", &body).await.0, 200);
             assert!(wait_for(|| lark.sent_texts().len() > index).await);
@@ -3183,6 +3211,28 @@ mod tests {
         assert_eq!(rows[0].2, "accepted");
         assert_eq!(rows[1], ("delivery".into(), None, "unconfirmed".into()));
         assert_eq!(rows[2].2, "accepted");
+        let states:Vec<String>=sqlx::query_scalar("SELECT outcome FROM feishu_inbox WHERE app_id='fixture' AND payload IS NULL ORDER BY seq").fetch_all(&pool).await.unwrap();
+        assert_eq!(states, vec!["accepted", "unconfirmed", "accepted"]);
+        let api = FeishuApi::with_base(&lark.base, "fixture", "stub")
+            .unwrap()
+            .with_inbox(pool.clone());
+        for (chat, key) in [(CHAT, "q1"), ("oc_revoked", "q2")] {
+            let Event::Message(m) = parse_event(
+                &serde_json::from_str(&text_event(chat, key, "测试")).unwrap(),
+                TOKEN,
+            )
+            .unwrap() else {
+                unreachable!()
+            };
+            assert!(api.enqueue(&m).await.unwrap());
+        }
+        let gate = ChatGate::new([CHAT]);
+        let backlog = api.recover(&gate).await.unwrap();
+        assert_eq!(backlog.len(), 1);
+        assert_eq!(backlog[0].message_id, "q1");
+        assert!(api.claim(&["q1".into()]).await.unwrap());
+        assert!(api.recover(&gate).await.unwrap().is_empty());
+        assert!(!api.claim(&["q1".into()]).await.unwrap());
     }
 
     #[tokio::test]

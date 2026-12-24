@@ -4085,6 +4085,7 @@ async fn cmd_serve_feishu(
 
     let pool = pool().await?;
     let memories = Memories::new(pool.clone());
+    let api = api.with_inbox(pool.clone());
     let handler = Arc::new(HttpChat::new("feishu", prefix, memories.clone())?);
     let mut cfg = AppConfig::load();
     cfg.hub.enabled = false;

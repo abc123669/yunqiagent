@@ -98,8 +98,7 @@ pub fn frustration_hint(recent_user_texts: &[&str]) -> Option<&'static str> {
     let latest = recent_user_texts
         .iter()
         .map(|text| text.trim())
-        .filter(|text| !text.is_empty())
-        .next_back()?;
+        .rfind(|text| !text.is_empty())?;
     if looks_frustrated(latest) {
         Some(FRUSTRATION_HINT)
     } else {
