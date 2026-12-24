@@ -405,7 +405,12 @@ pub async fn run(config_path: &Path, persona_path: &Path, home_dir: Option<&Path
     checks.push(check_config_file(config_path));
 
     let cfg = match read_config(config_path) {
-        Ok(cfg) => cfg,
+        // 配置文件能解析时，程序仍会让环境变量覆盖个别项（`AppConfig::load_from`）。
+        // 这里同样覆盖，doctor 检查的才是实际生效的配置。
+        Ok(mut cfg) => {
+            cfg.apply_env_overrides();
+            cfg
+        }
         // 解析失败时按程序真实行为回退环境变量，后面的检查才和实际跑起来一致。
         Err(_) => AppConfig::from_env(),
     };

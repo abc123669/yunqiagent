@@ -49,7 +49,7 @@ use cbc::cipher::{BlockDecryptMut, KeyIvInit, block_padding::Pkcs7};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
-use tokio::sync::{Mutex, mpsc, watch};
+use tokio::sync::{Mutex, Semaphore, mpsc, watch};
 
 use crate::api::{self, ChatHandler};
 
@@ -494,6 +494,9 @@ pub struct MessageEvent {
     pub chat_id: String,
     /// `p2p` / `group` / `topic`：只用来写日志，决定「谁在这里说话」。
     pub chat_type: String,
+    /// 发信人的 `open_id`（`event.sender.sender_id.open_id`）。群聊按它核对发信人；
+    /// 缺失时为空串，群聊里按未授权处理。
+    pub sender_open_id: String,
     /// 去重键：飞书在 3 秒内没收到 200 会重投同一个 `message_id`。
     pub message_id: String,
     /// `text` / `image` / `file` / `audio` ……
@@ -649,6 +652,14 @@ pub fn parse_event(value: &Value, expected_token: &str) -> std::result::Result<E
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
+    let sender_open_id = event
+        .get("sender")
+        .and_then(|s| s.get("sender_id"))
+        .and_then(|s| s.get("open_id"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
     let kind = message
         .get("message_type")
         .and_then(Value::as_str)
@@ -683,6 +694,7 @@ pub fn parse_event(value: &Value, expected_token: &str) -> std::result::Result<E
     Ok(Event::Message(MessageEvent {
         chat_id,
         chat_type,
+        sender_open_id,
         message_id,
         kind,
         text,
@@ -716,31 +728,46 @@ fn parse_text_content(content: &str) -> Option<String> {
 /// 去掉 `@_user_1` / `@_all` 这类占位符。
 ///
 /// 飞书把 @ 的人放在 `mentions` 里，正文只剩占位符；模型看到一个 `@_user_1`
-/// 会以为那是内容。只删占位符本身，其余空白与换行原样留着（贴代码时不会被打乱）。
+/// 会以为那是内容。只删占位符本身：中文输入里 @ 后面常常没有空格
+/// （`@_user_1你好`、`@_user_1，今天几号？`），按空白切词会把整句话一起丢掉。
+/// 其余空白与换行原样留着（贴代码时不会被打乱）。
 fn strip_mentions(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    let mut word_start: Option<usize> = None;
-    for (idx, ch) in text.char_indices() {
-        if ch.is_whitespace() {
-            if let Some(start) = word_start.take() {
-                push_word(&mut out, &text[start..idx]);
-            }
-            out.push(ch);
-        } else if word_start.is_none() {
-            word_start = Some(idx);
+    let mut rest = text;
+    while let Some(at) = rest.find('@') {
+        out.push_str(&rest[..at]);
+        let tail = &rest[at..];
+        if let Some(len) = placeholder_len(tail) {
+            rest = &tail[len..];
+        } else {
+            out.push('@');
+            rest = &tail[1..];
         }
     }
-    if let Some(start) = word_start {
-        push_word(&mut out, &text[start..]);
-    }
+    out.push_str(rest);
     out.trim().to_string()
 }
 
-fn push_word(out: &mut String, word: &str) {
-    if word.starts_with("@_user_") || word == "@_all" {
-        return;
+/// `tail` 以占位符开头时返回它的字节长度。
+/// `@_user_` 后面至少跟一位 ASCII 字母或数字；`@_all` 后面不能紧跟标识符字符，
+/// 免得把 `@_allies` 这种普通文字当成占位符。
+fn placeholder_len(tail: &str) -> Option<usize> {
+    let ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    if let Some(after) = tail.strip_prefix("@_user_") {
+        let n = after
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric())
+            .count();
+        if n > 0 {
+            return Some("@_user_".len() + n);
+        }
     }
-    out.push_str(word);
+    if let Some(after) = tail.strip_prefix("@_all")
+        && !after.chars().next().is_some_and(ident)
+    {
+        return Some("@_all".len());
+    }
+    None
 }
 
 // ───────────────────────────── 白名单与去重 ─────────────────────────────
@@ -768,6 +795,24 @@ impl ChatGate {
 
     pub fn allows(&self, chat_id: &str) -> bool {
         self.allowed.contains(chat_id.trim())
+    }
+
+    /// 一条消息能不能进模型。
+    ///
+    /// · 对话本身必须在白名单里（私聊、群聊都一样）。
+    /// · 私聊（`p2p`）只有两个人，对话在白名单里就说明对面是操作员。
+    /// · 群聊 / 话题群里，同一个 `chat_id` 下任何人都能说话，所以还要求发信人的
+    ///   `open_id` 也在白名单里。只按 `chat_id` 放行，等于群里任何成员都能驱动
+    ///   `bash` 与文件工具（Telegram 入口的同类问题见审查 F-012）。
+    /// · `chat_type` 缺失或认不出时按群聊处理：宁可多核对一次发信人。
+    pub fn allows_message(&self, message: &MessageEvent) -> bool {
+        if !self.allows(&message.chat_id) {
+            return false;
+        }
+        if message.chat_type == "p2p" {
+            return true;
+        }
+        !message.sender_open_id.is_empty() && self.allowed.contains(&message.sender_open_id)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -830,6 +875,13 @@ pub struct ServerOptions {
     /// 飞书后台「事件订阅」里填的 Encrypt Key。`None` 表示后台没开加密回调；
     /// 配了就必须条条加密（明文回调一律拒绝，免得「配了加密还能被明文绕过」）。
     pub encrypt_key: Option<String>,
+    /// 读请求正文的上限时长。校验令牌在正文里，没有这个上限时，未认证的对端
+    /// 可以只发一半正文就把连接、任务和缓冲区一直占着。
+    pub body_timeout: Duration,
+    /// 同时处理的连接数上限。超出的连接直接关闭，不排队、不回包。
+    pub max_connections: usize,
+    /// 退出时最多等多久让队列里的消息处理完；超时就中止 worker，不再等在途的模型调用。
+    pub shutdown_budget: Duration,
 }
 
 impl ServerOptions {
@@ -840,6 +892,9 @@ impl ServerOptions {
             max_body: 256 * 1024,
             transcriber: None,
             encrypt_key: None,
+            body_timeout: Duration::from_secs(15),
+            max_connections: 64,
+            shutdown_budget: Duration::from_secs(10),
         }
     }
 
@@ -907,6 +962,7 @@ where
         options.transcriber.clone(),
     ));
 
+    let connections = Arc::new(Semaphore::new(options.max_connections.max(1)));
     let state = Arc::new(State {
         api,
         gate,
@@ -924,8 +980,15 @@ where
         };
         match accepted {
             Ok((stream, peer)) => {
+                let Ok(permit) = connections.clone().try_acquire_owned() else {
+                    // 连接数已满：直接关掉，别让未认证的连接在上限之外堆积。
+                    tracing::warn!("serve-feishu 连接数已满，关闭来自 {peer} 的新连接");
+                    drop(stream);
+                    continue;
+                };
                 let state = state.clone();
                 tokio::spawn(async move {
+                    let _permit = permit;
                     if let Err(error) = respond(&state, stream).await {
                         tracing::debug!("serve-feishu 连接 {peer} 结束: {error}");
                     }
@@ -939,13 +1002,20 @@ where
         }
     }
 
-    // 关队列：worker 把已经进队的话跑完才退出。
+    // 关队列：worker 把已经进队的话跑完才退出，但最多等 shutdown_budget。
+    // 超时后必须中止 worker 并等它真正结束：只丢下 JoinHandle 的话，worker 会继续
+    // 跑在途的模型 / 工具调用，而调用方随后写会话归档时要拿同一把 sessions 锁，
+    // 退出时间就不再受这个上限约束。
     let _ = close.send(true);
-    if tokio::time::timeout(Duration::from_secs(10), worker)
-        .await
-        .is_err()
-    {
-        tracing::warn!("serve-feishu 退出时还有消息没处理完（已等 10 秒）");
+    let budget = state.options.shutdown_budget;
+    let mut worker = worker;
+    if tokio::time::timeout(budget, &mut worker).await.is_err() {
+        tracing::warn!(
+            "serve-feishu 退出时还有消息没处理完（已等 {} 秒），中止处理并写会话归档",
+            budget.as_secs()
+        );
+        worker.abort();
+        let _ = worker.await;
     }
     Ok(())
 }
@@ -998,9 +1068,19 @@ async fn respond(state: &State, mut stream: tokio::net::TcpStream) -> Result<()>
                         .await?;
                     return Ok(());
                 }
-                let body = match api::read_body(&mut stream, head.content_length, leftover).await {
-                    Ok(body) => body,
-                    Err(status) => {
+                let body = match tokio::time::timeout(
+                    state.options.body_timeout,
+                    api::read_body(&mut stream, head.content_length, leftover),
+                )
+                .await
+                {
+                    Ok(Ok(body)) => body,
+                    Err(_) => {
+                        api::write_response(&mut stream, 408, Vec::new(), &api::error_body(408))
+                            .await?;
+                        return Ok(());
+                    }
+                    Ok(Err(status)) => {
                         api::write_response(
                             &mut stream,
                             status,
@@ -1054,13 +1134,26 @@ fn dispatch(state: &State, body: &[u8]) -> (u16, Vec<u8>, Option<&'static str>) 
             (200, ok_body(), None)
         }
         Ok(Event::Message(message)) => {
-            if !state.gate.allows(&message.chat_id) {
+            if !state.gate.allows_message(&message) {
                 // 不回复：一条「你没权限」等于告诉陌生人这只机器人存在且活着。
-                tracing::warn!(
-                    "serve-feishu 拒绝未授权对话 {}（{}）；把它加进 --allow-chat 才能用",
-                    message.chat_id,
-                    message.chat_type
-                );
+                if state.gate.allows(&message.chat_id) {
+                    tracing::warn!(
+                        "serve-feishu 拒绝已授权{} {} 里未授权发信人 {} 的消息；群里使用时把操作员自己的 open_id（ou_…）也加进 --allow-chat",
+                        message.chat_type,
+                        message.chat_id,
+                        if message.sender_open_id.is_empty() {
+                            "（缺 open_id）"
+                        } else {
+                            message.sender_open_id.as_str()
+                        }
+                    );
+                } else {
+                    tracing::warn!(
+                        "serve-feishu 拒绝未授权对话 {}（{}）；把它加进 --allow-chat 才能用",
+                        message.chat_id,
+                        message.chat_type
+                    );
+                }
                 return (200, ok_body(), None);
             }
             let first_sight = state
@@ -1418,9 +1511,39 @@ async fn handle_audio(
 /// 飞书文字上限更大，切小一点只有好处——手机上更好读）。
 pub async fn send_text_chunks(api: &FeishuApi, chat_id: &str, text: &str) {
     for part in crate::telegram::split_reply(text) {
-        if let Err(error) = api.send_text(chat_id, &part).await {
+        if let Err(error) = send_text_with_retry(api, chat_id, &part).await {
             tracing::warn!("serve-feishu 发送失败（chat {chat_id}）: {error}");
             return;
+        }
+    }
+}
+
+/// 一条回复最多重试几次（只针对 429 / 5xx / 连接失败这类瞬时错误）。
+const SEND_RETRIES: u32 = 3;
+
+/// 发送一条文字；瞬时失败按 1、2、4 秒退避重试。
+///
+/// 回调早已回了 200，`message_id` 也已记为处理过，飞书不会再投这一条；
+/// 这里不重试的话，一次 429 就会让用户永远等不到答复。
+async fn send_text_with_retry(
+    api: &FeishuApi,
+    chat_id: &str,
+    text: &str,
+) -> std::result::Result<(), ApiError> {
+    let mut attempt = 0;
+    loop {
+        match api.send_text(chat_id, text).await {
+            Ok(()) => return Ok(()),
+            Err(ApiError::Transient(reason)) if attempt < SEND_RETRIES => {
+                let wait = Duration::from_secs(1 << attempt);
+                attempt += 1;
+                tracing::warn!(
+                    "serve-feishu 发送遇到瞬时失败（chat {chat_id}）: {reason}，{} 秒后第 {attempt}/{SEND_RETRIES} 次重试",
+                    wait.as_secs()
+                );
+                tokio::time::sleep(wait).await;
+            }
+            Err(error) => return Err(error),
         }
     }
 }
@@ -1891,6 +2014,58 @@ mod tests {
         json!({ "encrypt": crate::media::base64_encode(&raw) }).to_string()
     }
 
+    fn group_text_event(chat_id: &str, message_id: &str, sender: &str, text: &str) -> String {
+        let mut value: Value =
+            serde_json::from_str(&text_event(chat_id, message_id, text)).unwrap();
+        value["event"]["message"]["chat_type"] = json!("group");
+        value["event"]["sender"]["sender_id"]["open_id"] = json!(sender);
+        value.to_string()
+    }
+
+    /// 慢对话处理器：模拟一轮要跑很久的模型 / 工具调用。
+    struct SlowRecorder {
+        delay: Duration,
+        finished: Arc<AtomicUsize>,
+    }
+
+    impl ChatHandler for SlowRecorder {
+        fn chat<'a>(&'a self, _session: &'a str, _message: &'a str) -> ChatFuture<'a> {
+            Box::pin(async move {
+                tokio::time::sleep(self.delay).await;
+                self.finished.fetch_add(1, Ordering::SeqCst);
+                Ok("慢答复".to_string())
+            })
+        }
+    }
+
+    async fn harness_with_options(
+        reply: &str,
+        allow: Vec<&str>,
+        options: ServerOptions,
+    ) -> Harness {
+        let lark = spawn_lark().await;
+        let api = FeishuApi::with_base(lark.base.clone(), "cli_test", "secret_test").unwrap();
+        let handler = Recorder::new(reply);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let gate = ChatGate::new(allow);
+        let (stop, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let serve_handler: Arc<dyn ChatHandler> = handler.clone();
+        tokio::spawn(async move {
+            let outcome = serve(listener, api, serve_handler, gate, options, async move {
+                let _ = stop_rx.await;
+            })
+            .await;
+            assert!(outcome.is_ok(), "serve 提前退出: {outcome:?}");
+        });
+        Harness {
+            addr,
+            handler,
+            lark,
+            _stop: stop,
+        }
+    }
+
     // ── 起服务、发请求、等结果 ──
 
     struct Harness {
@@ -2127,6 +2302,11 @@ mod tests {
         let notifier = crate::life_cli::LifeNotifier::Feishu {
             api,
             default_chat: CHAT.to_string(),
+            allowed: std::sync::Arc::new(
+                [CHAT.to_string(), "oc_set_here".to_string()]
+                    .into_iter()
+                    .collect(),
+            ),
         };
 
         notifier
@@ -2158,6 +2338,7 @@ mod tests {
         let notifier = crate::life_cli::LifeNotifier::Feishu {
             api,
             default_chat: CHAT.to_string(),
+            allowed: std::sync::Arc::new([CHAT.to_string()].into_iter().collect()),
         };
 
         let long = "提醒".repeat(3000); // 6000 个 UTF-16 单元 > 4000
@@ -2181,6 +2362,7 @@ mod tests {
         let notifier = crate::life_cli::LifeNotifier::Feishu {
             api,
             default_chat: CHAT.to_string(),
+            allowed: std::sync::Arc::new([CHAT.to_string()].into_iter().collect()),
         };
 
         let error = notifier
@@ -2188,6 +2370,26 @@ mod tests {
             .await
             .expect_err("被拒时应报错，不能当成已送达");
         assert!(error.contains("飞书投递失败"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn reminder_notifier_refuses_a_chat_removed_from_the_allowlist() {
+        // #211：群移出 --allow-chat 后，之前在该群设的提醒到点不能再回推过去，
+        // 应报错让上层降级落本机收件箱。
+        let lark = spawn_lark().await;
+        let api = FeishuApi::with_base(&lark.base, "cli_x", "sec_y").expect("客户端可建");
+        let notifier = crate::life_cli::LifeNotifier::Feishu {
+            api,
+            default_chat: CHAT.to_string(),
+            allowed: std::sync::Arc::new([CHAT.to_string()].into_iter().collect()),
+        };
+
+        let error = notifier
+            .deliver_to("交报告".to_string(), Some("feishu:oc_removed_group"))
+            .await
+            .expect_err("已移出白名单的群不应再收到回推");
+        assert!(error.contains("不在 --allow-chat 白名单"), "{error}");
+        assert!(lark.sent_texts().is_empty(), "拒绝时不能真的发出去");
     }
 
     #[test]
@@ -2805,5 +3007,180 @@ mod tests {
         let error = api.check_credentials().await.unwrap_err();
         assert!(matches!(error, ApiError::Fatal(_)), "{error:?}");
         assert!(error.to_string().contains("10014"), "{error}");
+    }
+
+    // ── 深度审查 #7 回归 ──
+
+    /// 发一次握手；连接被服务端直接关闭（没回包）时返回 0。
+    async fn handshake_status(addr: SocketAddr) -> u16 {
+        let Ok(mut stream) = TcpStream::connect(addr).await else {
+            return 0;
+        };
+        let body = r#"{"type":"url_verification","token":"verify-token-1","challenge":"c"}"#;
+        let request = format!(
+            "POST /feishu/event HTTP/1.1\r\nhost: test\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        if stream.write_all(request.as_bytes()).await.is_err() {
+            return 0;
+        }
+        let mut buf = Vec::new();
+        let _ = stream.read_to_end(&mut buf).await;
+        String::from_utf8_lossy(&buf)
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|code| code.parse::<u16>().ok())
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn strip_mentions_keeps_text_glued_to_placeholder() {
+        assert_eq!(strip_mentions("@_user_1你好"), "你好");
+        assert_eq!(strip_mentions("@_user_1，今天几号？"), "，今天几号？");
+        assert_eq!(strip_mentions("@_user_12 看 @_all这个"), "看 这个");
+        assert_eq!(strip_mentions("@_allies 不是占位符"), "@_allies 不是占位符");
+        assert_eq!(strip_mentions("邮箱 a@_user_ 不是"), "邮箱 a@_user_ 不是");
+    }
+
+    #[test]
+    fn group_gate_requires_the_sender_to_be_allowlisted() {
+        let gate = ChatGate::new(vec!["oc_group", "ou_owner"]);
+        let ev = |chat_type: &str, sender: &str| MessageEvent {
+            chat_id: "oc_group".into(),
+            chat_type: chat_type.into(),
+            sender_open_id: sender.into(),
+            message_id: "om".into(),
+            kind: "text".into(),
+            text: Some("hi".into()),
+            unsupported: None,
+        };
+        assert!(gate.allows_message(&ev("group", "ou_owner")));
+        assert!(!gate.allows_message(&ev("group", "ou_intruder")));
+        assert!(!gate.allows_message(&ev("group", "")));
+        assert!(!gate.allows_message(&ev("topic", "ou_intruder")));
+        assert!(!gate.allows_message(&ev("", "ou_intruder")));
+        // 私聊只看对话本身。
+        assert!(gate.allows_message(&ev("p2p", "ou_anyone")));
+    }
+
+    #[tokio::test]
+    async fn group_member_outside_the_allowlist_cannot_reach_the_model() {
+        let harness = harness("回", vec!["oc_group", "ou_owner"]).await;
+        let body = group_text_event("oc_group", "om_g1", "ou_intruder", "@_user_1 跑个命令");
+        assert_eq!(post(harness.addr, "/feishu/event", &body).await.0, 200);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(harness.handler.calls(), 0, "群里未授权成员的消息进了模型");
+        assert!(harness.lark.sent_texts().is_empty());
+
+        let body = group_text_event("oc_group", "om_g2", "ou_owner", "@_user_1你好");
+        assert_eq!(post(harness.addr, "/feishu/event", &body).await.0, 200);
+        assert!(
+            wait_for(|| harness.handler.calls() == 1).await,
+            "操作员在群里的消息没进模型"
+        );
+        assert_eq!(harness.handler.prompts(), vec!["你好".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn transient_send_failure_is_retried() {
+        let harness = harness("回", vec![CHAT]).await;
+        harness.lark.sends.lock().unwrap().push_back((
+            429,
+            json!({ "code": 99991400, "msg": "too many" }).to_string(),
+        ));
+        let body = text_event(CHAT, "om_retry", "你好");
+        assert_eq!(post(harness.addr, "/feishu/event", &body).await.0, 200);
+        assert!(
+            wait_for(|| !harness.lark.sent_texts().is_empty()).await,
+            "429 之后没有重试，答复丢了"
+        );
+    }
+
+    #[tokio::test]
+    async fn slow_request_body_is_cut_off_by_timeout() {
+        let mut options = ServerOptions::new(TOKEN);
+        options.body_timeout = Duration::from_millis(300);
+        let harness = harness_with_options("回", vec![CHAT], options).await;
+        let mut stream = TcpStream::connect(harness.addr).await.unwrap();
+        stream
+            .write_all(
+                b"POST /feishu/event HTTP/1.1\r\nhost: test\r\ncontent-length: 1000\r\n\r\n{",
+            )
+            .await
+            .unwrap();
+        let mut buf = Vec::new();
+        let read = tokio::time::timeout(Duration::from_secs(3), stream.read_to_end(&mut buf)).await;
+        assert!(read.is_ok(), "正文只发了一半，服务端一直不关连接");
+        let text = String::from_utf8_lossy(&buf);
+        assert!(text.starts_with("HTTP/1.1 408"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn connections_beyond_the_limit_are_closed() {
+        let mut options = ServerOptions::new(TOKEN);
+        options.max_connections = 2;
+        options.body_timeout = Duration::from_secs(20);
+        let harness = harness_with_options("回", vec![CHAT], options).await;
+        let mut held = Vec::new();
+        for _ in 0..2 {
+            let mut s = TcpStream::connect(harness.addr).await.unwrap();
+            s.write_all(
+                b"POST /feishu/event HTTP/1.1\r\nhost: test\r\ncontent-length: 1000\r\n\r\n{",
+            )
+            .await
+            .unwrap();
+            held.push(s);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let status = handshake_status(harness.addr).await;
+        assert_eq!(status, 0, "超过连接上限的请求仍被处理");
+        drop(held);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            handshake_status(harness.addr).await,
+            200,
+            "释放连接后应恢复处理"
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_stops_within_budget_even_during_a_slow_call() {
+        let lark = spawn_lark().await;
+        let api = FeishuApi::with_base(lark.base.clone(), "cli_test", "secret_test").unwrap();
+        let finished = Arc::new(AtomicUsize::new(0));
+        let handler: Arc<dyn ChatHandler> = Arc::new(SlowRecorder {
+            delay: Duration::from_secs(6),
+            finished: finished.clone(),
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut options = ServerOptions::new(TOKEN);
+        options.shutdown_budget = Duration::from_millis(300);
+        let (stop, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(serve(
+            listener,
+            api,
+            handler,
+            ChatGate::new(vec![CHAT]),
+            options,
+            async move {
+                let _ = stop_rx.await;
+            },
+        ));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let body = text_event(CHAT, "om_slow", "慢慢来");
+        assert_eq!(post(addr, "/feishu/event", &body).await.0, 200);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let started = Instant::now();
+        stop.send(()).unwrap();
+        let done = tokio::time::timeout(Duration::from_secs(3), task).await;
+        assert!(done.is_ok(), "退出超过预算仍在等在途的模型调用");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "退出耗时 {:?}",
+            started.elapsed()
+        );
+        assert_eq!(finished.load(Ordering::SeqCst), 0, "worker 没有被中止");
     }
 }

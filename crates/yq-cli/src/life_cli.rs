@@ -705,6 +705,10 @@ pub enum LifeNotifier {
     Feishu {
         api: crate::feishu::FeishuApi,
         default_chat: String,
+        /// 当前 `--allow-chat` 白名单。回推前再核一次：从白名单里拿掉的会话
+        /// （包括曾经授权、后来移除的群）不再收到提醒，改为报错让
+        /// `flush_due_reminders` 降级落本地收件箱（与 Telegram 出口同规矩，#211）。
+        allowed: std::sync::Arc<std::collections::BTreeSet<String>>,
     },
     /// 没有远程通道时的兜底：写进本机通知收件箱（`yq notices` 可见）。
     ///
@@ -893,7 +897,11 @@ impl LifeNotifier {
                 })
                 .await
             }
-            Self::Feishu { api, default_chat } => {
+            Self::Feishu {
+                api,
+                default_chat,
+                allowed,
+            } => {
                 // 会话键是 `feishu:<chat_id>` 时精确回推；终端或别的通道设的提醒
                 // 退回第一个允许的会话（`--allow-chat` 的首项）。
                 let chat_id = match target {
@@ -903,6 +911,11 @@ impl LifeNotifier {
                 if chat_id.trim().is_empty() {
                     // 没有可用会话时别假装送到：如实报错，交给上层降级落本机收件箱。
                     return Err("飞书没有可用的回推会话（缺 --allow-chat）".to_string());
+                }
+                if !allowed.contains(&chat_id) {
+                    return Err(format!(
+                        "飞书目标会话 {chat_id} 已不在 --allow-chat 白名单里，不回推"
+                    ));
                 }
                 let parts = crate::telegram::split_reply(&text);
                 send_parts(&parts, |part| {
