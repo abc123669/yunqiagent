@@ -444,3 +444,7 @@ v34 候选程序已存同级 homecoming-evidence/yunqiagent.exe，SHA-256 为 00
 ### H11 · 跨平台迁移修复
 
 在交付 ZIP 与 Git 源逐字节核对时发现老迁移有 LF、CRLF 及混合换行。使用相反换行的 SQLx 迁移建 029→030 旧库，原版本真实复现 VersionMismatch(1)。现以 .gitattributes 固定 001–030 的 Git 原始字节，新迁移固定 LF，旧脚本内容无修改。只在已落库的旧版本上核对 SQLx 根据相同原文和另一种换行计算的校验值，不改写迁移表。不同内容仍被拒绝。对照用例在 hceolmixed.log 通过，含旧表校验值不变、错误校验拒绝。重新编译交付版本；3031ffb 的观察保留为前一版短测。
+
+### H11 接线
+
+全 CLI 编译发现 SQLx 通用 Acquire future 不满足后台任务的 Send 生命周期，改用同一连接上的 run_direct。相反换行旧库保留校验值测试通过。最终 Windows 程序位于 ../homecoming-evidence/yunqiagent-rc1.exe，SHA-256 1c71baeb7a15abf568c45d79cc763b74e1c03b4d7089f21295cccf2cfcbce908。之前的三个短测目录已主动停止并保留，不能累计时长。

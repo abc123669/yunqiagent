@@ -171,7 +171,7 @@ pub async fn run_migrations(pool: &PgPool) -> Result<(), DbError> {
         migrations,
         ..Migrator::DEFAULT
     }
-    .run(&mut *conn)
+    .run_direct(&mut *conn)
     .await?;
     tracing::info!("数据库迁移已执行完毕");
     Ok(())
