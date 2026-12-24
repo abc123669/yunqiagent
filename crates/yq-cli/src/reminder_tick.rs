@@ -104,6 +104,14 @@ pub fn spawn_resident_loop(
     pool: PgPool,
     notifier: crate::life_cli::LifeNotifier,
 ) -> tokio::task::JoinHandle<()> {
+    // Telegram 出口只领 Telegram 会话里设的提醒；其它入口不领 `tg:` 会话的提醒，
+    // 免得先抢到的一方把它落到本机收件箱或推去 QQ，手机上就不再响。
+    let scope = match &notifier {
+        crate::life_cli::LifeNotifier::Telegram { .. } => {
+            yq_life::reminders::ReminderScope::OnlyTelegram
+        }
+        _ => yq_life::reminders::ReminderScope::WithoutTelegram,
+    };
     // 本地收件箱出口不是「外部通道」：当成 sink 传进去，QQ 那一路会以「[分享]」前缀
     // 再写一遍收件箱，`both` 就重复。没有远程出口时按无 sink 处理，由 flush 自己落盘。
     let notifier = match notifier {
@@ -129,11 +137,12 @@ pub fn spawn_resident_loop(
                     });
                 sink
             });
-            match yq_life::reminders::flush_due_reminders(
+            match yq_life::reminders::flush_due_reminders_scoped(
                 &pool,
                 sink.as_ref(),
                 &dir,
                 chrono::Utc::now(),
+                scope,
             )
             .await
             {

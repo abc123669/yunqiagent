@@ -692,6 +692,10 @@ pub enum LifeNotifier {
     Telegram {
         api: crate::telegram::BotApi,
         default_chat: i64,
+        /// 当前 `--allow-chat` 白名单。回推前再核一次：从白名单里拿掉的对话
+        /// （包括曾经授权、后来移除的群）不再收到提醒，改为报错让
+        /// `flush_due_reminders` 降级落本地收件箱。
+        allowed: std::sync::Arc<std::collections::BTreeSet<i64>>,
     },
     /// 飞书对话入口的出站口：到点提醒回到**当初设它的那个会话**。
     ///
@@ -861,13 +865,22 @@ impl LifeNotifier {
                 })
                 .await
             }
-            Self::Telegram { api, default_chat } => {
+            Self::Telegram {
+                api,
+                default_chat,
+                allowed,
+            } => {
                 // 会话键是 `tg:<chat_id>` 时精确回推；终端或别的通道设的提醒
                 // 退回第一个允许的对话（`--allow-chat` 的首项）。
                 let chat_id = match target {
                     Some(SessionTarget::Telegram(chat_id)) => chat_id,
                     _ => *default_chat,
                 };
+                if !allowed.contains(&chat_id) {
+                    return Err(format!(
+                        "Telegram 目标对话 {chat_id} 已不在 --allow-chat 白名单里，不回推"
+                    ));
+                }
                 let parts = crate::telegram::split_reply(&text);
                 send_parts(&parts, |part| {
                     let api = api.clone();

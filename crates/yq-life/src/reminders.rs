@@ -535,6 +535,45 @@ pub async fn flush_due_reminders(
     notices_dir: &Path,
     now: DateTime<Utc>,
 ) -> Result<usize, sqlx::Error> {
+    flush_due_reminders_scoped(pool, sink, notices_dir, now, ReminderScope::WithoutTelegram).await
+}
+
+/// 哪个入口可以领走哪些到点提醒。
+///
+/// 提醒按会话键记住「当初是在哪儿设的」。Telegram 入口（#193）把 Telegram 里设的
+/// 提醒存成 `session_key = 'tg:<chat_id>'`、渠道 `qq`。如果别的入口（REPL / TUI /
+/// `notices --watch` / serve-api / QQ serve / LifeLoop）先抢到它，就会把它写进
+/// 本机收件箱或推到 QQ 群，并标成已送达 —— 手机上不再响，内容还可能出现在别的通道。
+/// 反过来 Telegram 出口也只该领 Telegram 会话的提醒。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReminderScope {
+    /// 不限（保留给需要旧行为的调用方）。
+    Any,
+    /// 非 Telegram 入口：跳过 `tg:` 会话键的提醒，留给 serve-telegram。
+    WithoutTelegram,
+    /// serve-telegram：只领 `tg:` 会话键的提醒。
+    OnlyTelegram,
+}
+
+impl ReminderScope {
+    fn sql_predicate(self) -> &'static str {
+        match self {
+            Self::Any => "TRUE",
+            Self::WithoutTelegram => "(session_key IS NULL OR session_key NOT LIKE 'tg:%')",
+            Self::OnlyTelegram => "(session_key LIKE 'tg:%')",
+        }
+    }
+}
+
+/// 同 [`flush_due_reminders`]，但只领取 `scope` 允许的提醒；不在范围内的保持
+/// `pending`，由对应的入口投递。
+pub async fn flush_due_reminders_scoped(
+    pool: &PgPool,
+    sink: Option<&ReminderSink>,
+    notices_dir: &Path,
+    now: DateTime<Utc>,
+    scope: ReminderScope,
+) -> Result<usize, sqlx::Error> {
     // 重复提醒的「下一次」按本地墙钟推，并按目标那一天的真实偏移解析
     //（跨夏令时切换后仍是本地同一钟点，不沿用旧偏移）。
 
@@ -546,17 +585,21 @@ pub async fn flush_due_reminders(
         tracing::warn!("清理卡住的提醒抢占失败（本轮照常投递）: {error}");
     }
 
-    let due = sqlx::query_as::<_, Reminder>(
+    // 范围条件只来自 `ReminderScope::sql_predicate` 里的常量字符串，不拼接外部输入。
+    let sql = format!(
         "SELECT id, session_key, channel, content, due_at, status, delivered_at, created_at,
                    repeat_rule
          FROM life_reminders
          WHERE status = 'pending' AND due_at <= $1
+           AND {}
          ORDER BY due_at ASC
          LIMIT 20",
-    )
-    .bind(now)
-    .fetch_all(pool)
-    .await?;
+        scope.sql_predicate()
+    );
+    let due = sqlx::query_as::<_, Reminder>(&sql)
+        .bind(now)
+        .fetch_all(pool)
+        .await?;
 
     let mut delivered = 0usize;
     for reminder in due {
