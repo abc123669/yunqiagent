@@ -331,11 +331,10 @@ pub async fn recall(
     } else {
         format!("{} {}", input, plan.hint)
     };
-    let hits = repo.retrieve(&query, 20).await;
-    if let Ok(mut rows) = hits {
-        rows.retain(|r| {
-            r.vector_rank.is_some() || r.fulltext_rank.is_some() || r.substring_rank.is_some()
-        });
+    let hits = repo.cached_retrieve(&query, 20).await;
+    if let Ok((rows, hit)) = hits {
+        tracing::debug!(cache_hit = hit, deep = plan.deep, "scoped recall");
+        let rows = yq_memory::quotes::rank_facts(rows, input);
         let items = rows
             .into_iter()
             .map(|r| (r.prompt_kind(), r.content))
@@ -368,6 +367,48 @@ pub async fn recall(
         }
     }
     (blocks, start)
+}
+
+/// Explicit interest, at most one process-wide speculative job. Never runs on
+/// a timer and never calls the chat model. Dropping a slot cancels the job.
+#[derive(Default)]
+pub struct Prefetch(Option<tokio::task::JoinHandle<()>>);
+impl Drop for Prefetch {
+    fn drop(&mut self) {
+        self.cancel()
+    }
+}
+impl Prefetch {
+    pub fn cancel(&mut self) {
+        if let Some(job) = self.0.take() {
+            job.abort()
+        }
+    }
+    pub fn schedule(&mut self, repo: yq_memory::Memories, query: &str) -> &'static str {
+        self.cancel();
+        let query = query.trim().to_string();
+        if !(2..=128).contains(&query.chars().count()) || yq_memory::quotes::plan(&query, &[]).skip
+        {
+            return "请指定要准备的具体查询（2–128 字）。";
+        }
+        static LIMIT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        let Ok(permit) = LIMIT.try_acquire() else {
+            return "前台优先，本次没有预取。";
+        };
+        self.0 = Some(tokio::spawn(async move {
+            let _hold = permit;
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            if crate::gate::foreground_busy() {
+                return;
+            }
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_millis(900),
+                repo.cached_retrieve(&query, 20),
+            )
+            .await;
+        }));
+        "只为本次指定查询预取，最多缓存 30 秒；新消息优先。"
+    }
 }
 
 #[cfg(test)]

@@ -278,7 +278,7 @@ fn score(q: &Quote, terms: &[String], hints: &[String]) -> i32 {
     if q.role == "user" {
         weight += 3;
     }
-    if q.status() == "提问" {
+    if !hints.is_empty() && q.status() == "提问" {
         weight -= 1000
     }
     if q.role == "assistant" {
@@ -393,6 +393,34 @@ pub fn timeline(rows: &[Quote]) -> String {
     text
 }
 
+/// Preserve RRF order as a tie-breaker, prefer direct verified matches, never
+/// inject a row just because it was written recently.
+pub fn rank_facts(
+    mut hits: Vec<crate::search::SearchHit>,
+    question: &str,
+) -> Vec<crate::search::SearchHit> {
+    let tokens = grams(question);
+    let mut seen = HashSet::new();
+    hits.retain(|r| {
+        r.vector_rank.is_some() || r.fulltext_rank.is_some() || r.substring_rank.is_some()
+    });
+    hits.sort_by_cached_key(|r| {
+        let text = r.content.to_lowercase();
+        let count = tokens
+            .iter()
+            .filter(|t| text.contains(t.as_str()))
+            .count()
+            .min(10) as i32;
+        let score = count * 4
+            + i32::from(r.fulltext_rank.is_some()) * 6
+            + i32::from(r.vector_rank.is_some()) * 3
+            - i32::from(r.unverified) * 3
+            - i32::from(r.kind == "session_summary") * 2;
+        std::cmp::Reverse(score)
+    });
+    hits.retain(|r| seen.insert(r.content.trim().to_lowercase()));
+    hits
+}
 #[cfg(test)]
 mod tests {
     use super::*;

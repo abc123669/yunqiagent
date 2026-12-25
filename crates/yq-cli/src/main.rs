@@ -4191,6 +4191,7 @@ struct ApiSession {
     id: Uuid,
     revision: i64,
     pending: Option<i64>,
+    prefetch: continuity::Prefetch,
     agent: Option<Agent>,
     history: Vec<Message>,
     /// 这条会话自己的 todo 清单：每轮换进注册表、跑完换回来。
@@ -4252,6 +4253,7 @@ impl ApiSessions {
                     history,
                     todos,
                     pending: None,
+                    prefetch: Default::default(),
                     agent: None,
                 },
             );
@@ -4384,6 +4386,13 @@ impl api::ChatHandler for HttpChat {
             let slot = sessions
                 .slot_or_load(&self.pool, self.channel, name)
                 .await?;
+            slot.prefetch.cancel();
+            if let Some(query) = message.strip_prefix("/预取 ") {
+                let repo = self
+                    .memories
+                    .for_conversation(&format!("{}:{}", self.channel, slot.id));
+                return Ok(slot.prefetch.schedule(repo, query).to_string());
+            }
             if let Some(response) =
                 continuity::memory_command(&self.pool, slot.id, self.channel, message).await?
             {
@@ -8073,6 +8082,7 @@ mod api_session_tests {
             id: api_session_id(name),
             revision: 0,
             pending: None,
+            prefetch: Default::default(),
             agent: None,
             history: Vec::new(),
             todos: Vec::new(),
