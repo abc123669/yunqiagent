@@ -210,6 +210,21 @@ impl Turn {
 fn receipt_question(q: &str, role: &str, ev: &Value) -> Option<String> {
     use crate::presence::contains;
     let t = q.trim();
+    if contains(
+        t,
+        &[
+            "说到哪",
+            "聊到哪",
+            "写到哪",
+            "讲到哪",
+            "接着说",
+            "接着聊",
+            "读到哪",
+        ],
+    ) {
+        // Resume from the acknowledged prefix. Only progress inquiries use receipts alone.
+        return None;
+    }
     if t.chars().count() > 60
         || t.starts_with('请')
         || !contains(
@@ -389,6 +404,14 @@ mod tests {
         assert!(answer.contains("没有生成") && answer.contains("没有另外联系"));
         assert!(receipt_question("我上次给你发了照片吗？", "assistant", &ev).is_none());
         assert!(receipt_question("今天你觉得怎么样？", "assistant", &ev).is_none());
+        assert!(
+            receipt_question(
+                "刚才说到哪了？",
+                "assistant",
+                &json!({"delivery":"partial"})
+            )
+            .is_none()
+        );
     }
     #[test]
     fn private_trace_does_not_imply_delivery() {
