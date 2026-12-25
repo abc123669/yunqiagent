@@ -34,6 +34,9 @@ def run(binary,out):
         l.boot()
         for q in ["继续吧","这次明确要一张对照表，只有两行。","你叫什么？还记得我怎么称呼吗？"]:
             ask("oc_other",q)
+        # Same identity after model change in addition to the matched, isolated copy.
+        ask("oc_names","继续吧，还是只选一个。")
+        ask("oc_names","你叫什么，我叫什么？")
         results["compaction_requests"]=sum("上下文记忆压缩器" in str(c["messages"][0]) for c in l.calls)
         results["persona_file_written"]=l.config.with_name("persona.toml").exists()
         results["transcripts"]=records
