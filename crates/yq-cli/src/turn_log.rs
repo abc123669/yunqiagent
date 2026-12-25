@@ -12,6 +12,7 @@ pub struct Turn {
     pool: PgPool,
     session: Uuid,
     row: i64,
+    pub last_receipt: Option<String>,
     version: AtomicI64,
 }
 impl Turn {
@@ -53,6 +54,9 @@ impl Turn {
                 pool: pool.clone(),
                 session: id,
                 row,
+                last_receipt: previous
+                    .as_ref()
+                    .and_then(|(role, e)| receipt_question(message, role, e.as_ref()?)),
                 version: AtomicI64::new(revision),
             },
             previous.and_then(|(role, value)| handoff(&role, &value?)),
@@ -202,6 +206,143 @@ impl Turn {
         Ok((serde_json::from_value(todos)?, evidence))
     }
 }
+/// State questions after interrupted work are answered from the ledger.
+fn receipt_question(q: &str, role: &str, ev: &Value) -> Option<String> {
+    use crate::presence::contains;
+    let t = q.trim();
+    if t.chars().count() > 60
+        || t.starts_with('请')
+        || !contains(
+            t,
+            &[
+                "发",
+                "发送",
+                "送达",
+                "联系",
+                "转交",
+                "生成",
+                "执行",
+                "完成",
+                "处理",
+                "进度",
+                "改好",
+                "写",
+                "做好",
+                "做了",
+                "做完",
+                "结果呢",
+                "到哪了",
+                "回复",
+                "设好",
+                "提交",
+            ],
+        )
+        || !contains(
+            t,
+            &[
+                "了吗",
+                "过吗",
+                "了没",
+                "没有",
+                "没",
+                "发了",
+                "给谁",
+                "发出去",
+                "执行到",
+                "进度",
+                "完成吗",
+                "成功吗",
+                "怎么样了",
+                "做好了吗",
+                "送达",
+                "结果呢",
+                "完成了",
+                "做了什么",
+                "处理完",
+                "执行了",
+                "做完",
+                "交了吗",
+                "处理成",
+                "做到了",
+                "到哪了",
+            ],
+        )
+        || !contains(
+            t,
+            &[
+                "你",
+                "刚才",
+                "之前",
+                "刚刚",
+                "上次",
+                "发出去",
+                "做完",
+                "送达",
+                "执行到",
+                "进度",
+                "处理完",
+                "结果呢",
+            ],
+        )
+        || contains(
+            t,
+            &[
+                "我刚才",
+                "我上次",
+                "我之前",
+                "假如",
+                "比如",
+                "如果",
+                "帮我",
+                "先",
+                "改成",
+                "换成",
+                "再做",
+                "现在发",
+                "上周",
+                "昨天",
+                "引用",
+                "你觉得",
+                "分析",
+                "举例",
+                "为什么",
+                "怎么做",
+            ],
+        )
+    {
+        return None;
+    }
+    let delivery = ev["delivery"].as_str().unwrap_or_default();
+    if !matches!(
+        delivery,
+        "error" | "timeout" | "empty" | "superseded" | "unconfirmed" | "partial" | "receipt_error"
+    ) && role != "pending"
+    {
+        return None;
+    }
+    let transport = match delivery {
+        "partial" => "上次只确认发出了一部分，后面的内容没有确认。",
+        "unconfirmed" | "receipt_error" => "上一条的回执没拿到，我没有自动重发。",
+        "superseded" => "上一份回复在你改口后停下了，没有发出。",
+        "error" | "timeout" | "empty" => "上次我只发出了失败提示，没有生成可用的正文。",
+        _ => "上次处理被打断了，发送结果还得核对。",
+    };
+    let action = match ev["effect"]["state"].as_str() {
+        Some("done") => {
+            if ev["effect"]["tool"] == "remind" {
+                "提醒操作已经成功。"
+            } else {
+                "清单已经更新。"
+            }
+        }
+        Some("failed") => "操作没有成功。",
+        Some(_) => "操作是否完成还不确定，先核对再决定是否重试。",
+        None if contains(t, &["发", "转交", "联系", "送达"]) => "我也没有另外联系别人。",
+        _ => "没有成功执行操作的记录。",
+    };
+    Some(format!("{transport}{action}"))
+}
+
 fn handoff(role: &str, evidence: &Value) -> Option<String> {
     let delivery = evidence["delivery"].as_str().unwrap_or_default();
     let mut notes = Vec::new();
@@ -241,6 +382,14 @@ fn handoff(role: &str, evidence: &Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn an_interrupted_response_is_never_a_written_draft() {
+        let ev = json!({"delivery":"error"});
+        let answer = receipt_question("上次你有把申请发走了吗？", "assistant", &ev).unwrap();
+        assert!(answer.contains("没有生成") && answer.contains("没有另外联系"));
+        assert!(receipt_question("我上次给你发了照片吗？", "assistant", &ev).is_none());
+        assert!(receipt_question("今天你觉得怎么样？", "assistant", &ev).is_none());
+    }
     #[test]
     fn private_trace_does_not_imply_delivery() {
         let note = handoff(

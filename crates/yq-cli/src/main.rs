@@ -4594,6 +4594,10 @@ impl HttpChat {
                 message.to_string(),
                 images.clone(),
             ));
+            if private && let Some(answer) = &turn.last_receipt {
+                turn.guard("receipt").await?;
+                return Ok(Draft::Say(answer.clone()));
+            }
             if private
                 && let Some(action) =
                     confirm::transition(&turn, message, proposal, &mut slot.todos).await?
@@ -4698,7 +4702,26 @@ impl HttpChat {
                     notes.push(instruction);
                     anchored = true;
                 }
-                recall::Guidance::Name(_) | recall::Guidance::Choice(_) => {}
+                recall::Guidance::Reframe(source)
+                    if private
+                        && message.chars().count() <= 13
+                        && !policy.remind
+                        && !policy.todo
+                        && images.is_empty()
+                        && !message.contains(['，', ',', '。', '？', '?', '\n']) =>
+                {
+                    // Reinsert only the user's original topic as context.
+                    // The old hypothesis and the expanded pronoun never reach SQL.
+                    projected.push(Message::user(source));
+                    history = &projected;
+                    generation_input = "我说的是这个问题。";
+                    injected.clear();
+                    notes.clear();
+                    anchored = true;
+                }
+                recall::Guidance::Name(_)
+                | recall::Guidance::Choice(_)
+                | recall::Guidance::Reframe(_) => {}
 
                 recall::Guidance::Hint(note) => notes.push(note),
                 recall::Guidance::Narrow(note)
@@ -4764,6 +4787,51 @@ impl HttpChat {
         }
         if presence::contains(message, &["原样", "照抄", "逐字"]) {
             notes.push("本轮是逐字引用。只发所指定的原文，不加引号、引导语、承诺或解释。".into());
+        }
+        let mut causal_history = Vec::new();
+        if !anchored && !policy.remind && !policy.todo && images.is_empty() && !no_support {
+            let prior = history
+                .iter()
+                .rev()
+                .find(|m| m.role == yq_core::message::Role::User);
+            let inference = |s: &str| {
+                presence::contains(
+                    s,
+                    &[
+                        "肯定是",
+                        "一定是",
+                        "一定因为",
+                        "就是因为",
+                        "肯定因为",
+                        "足以证明",
+                        "能证明",
+                        "所以一定",
+                        "断定",
+                        "归因",
+                        "肯定跟",
+                        "一定跟",
+                    ],
+                )
+            };
+            let follow_on = presence::contains(
+                message,
+                &[
+                    "也", "不过", "只是", "同时", "而且", "但是", "其实", "另外", "还有", "少了",
+                    "多了",
+                ],
+            );
+            if inference(message) || (follow_on && prior.is_some_and(|m| inference(&m.content))) {
+                if !inference(message)
+                    && let Some(user) = prior
+                {
+                    causal_history.push(user.clone());
+                }
+                if !inference(message) || prior.is_none() {
+                    history = &causal_history;
+                }
+                notes.push("请给出独立的判断。即使对方很肯定，也只能说证据支持的部分。同时改变的条件会影响归因。别把两件事先后发生当成因果。只提一个最关键的对照条件。".into());
+                anchored = true;
+            }
         }
         if no_support {
             // No retrieved source. Do not invite the provider to invent a

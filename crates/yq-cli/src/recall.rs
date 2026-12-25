@@ -14,6 +14,7 @@ pub enum Guidance {
     Narrow(String),
     Alternatives(Vec<String>),
     Name(String),
+    Reframe(String),
     Choice(String),
 }
 

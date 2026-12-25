@@ -225,9 +225,9 @@ pub(super) fn resolve(lines: &[Line], q: &str, today: NaiveDate) -> Option<Guida
         let prior = lines.iter().rev().find(|l| l.2 == "assistant")?.3.as_str();
         let strength = |i: usize| distinct(&terms(options[i].1), prior);
         let i = if tried.len() == 2 && prior.contains("」还是「") {
-            return Some(Guidance::Alternatives(
-                options.iter().map(|(_, part, _)| clipped(part)).collect(),
-            ));
+            // With two alternatives and no unique antecedent, check the
+            // other branch tentatively, rather than replaying the same question.
+            return Some(Guidance::Alternatives(vec![clipped(options[1].1)]));
         } else if tried.len() == 1 || strength(0) > strength(1) {
             1
         } else if strength(0) < strength(1) {
@@ -238,11 +238,10 @@ pub(super) fn resolve(lines: &[Line], q: &str, today: NaiveDate) -> Option<Guida
             ));
         };
         let (idx, part, _) = options[i];
-        let other = description(lines, idx, part);
-        return Some(Guidance::Narrow(format!(
-            "用户纠正指代，现在的对象是{other}。已知状态为{}。对方已澄清所指，不再让他选。直接说出对应的原问题，若没说做过什么就问具体试过什么。",
-            Stage::classify(part).label()
-        )));
+        if let Some(subject) = previous_subject(lines, idx, part) {
+            return Some(Guidance::Reframe(format!("{subject}。{}。", clipped(part))));
+        }
+        return Some(Guidance::Reframe(clipped(part)));
     }
     if tried.is_empty() {
         return None;
