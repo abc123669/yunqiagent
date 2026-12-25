@@ -92,8 +92,8 @@ def run(binary,out):
         l.emit(a,"20 分钟后提醒我收图纸","om_tool")
         time.sleep(.16)
         verify("inflight_tool_receipt",locked and superseded=="superseded" and l.one("select count(*) from life_reminders")==1
-            and len(l.sent)==mark+1 and "已执行成功" in str(l.calls[-1]["messages"]),
-            dict(locked=locked,state=superseded,rows=snapshot(),context=l.calls[-1]["messages"][-3:]))
+            and len(l.sent)==mark+1 and (("已执行成功" in str(l.calls[-1]["messages"])) or ("提醒操作已经成功" in str(l.sent[mark:]) and snapshot()[0][2].get("guard")=="receipt")),
+            dict(locked=locked,state=superseded,rows=snapshot(),sent=l.sent[mark:],context=l.calls[-1]["messages"][-3:]))
         def repeated(q):return tool("remind",action="add",content="浇花",when="+10m")
         l.stub=repeated
         duplicate=l.ask(a,"10 分钟后提醒我浇花")

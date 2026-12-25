@@ -19,7 +19,6 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 from urllib.request import Request
 from urllib.parse import quote
-import psycopg
 from rc2_lab import Local, OPENER, post, save, MODEL
 
 BASE=Path(__file__).resolve().parent
@@ -68,7 +67,12 @@ def private_db(home):
     command("pg_ctl","-D",data,"-l",home/"postgres.log","-o",f"-h 127.0.0.1 -p {port} -c shared_buffers=48MB -c max_connections=24","-w","start")
     try:
         secret=quote(password.read_text(encoding="ascii").strip(),safe="")
-        yield f"postgres://local_trial:{secret}@127.0.0.1:{port}/postgres",env
+        def scalar(statement):
+            db_env=dict(env,PGHOST="127.0.0.1",PGPORT=str(port),PGUSER="local_trial",PGDATABASE="postgres",
+                        PGPASSWORD=password.read_text(encoding="ascii").strip())
+            return sp.check_output([str(pg/"psql.exe"),"-X","-At","-w","-v","ON_ERROR_STOP=1","-c",statement],
+                env=db_env,cwd=home,timeout=8,creationflags=FLAGS,stdin=sp.DEVNULL,stderr=sp.DEVNULL).decode("utf8").strip()
+        yield f"postgres://local_trial:{secret}@127.0.0.1:{port}/postgres",env,scalar
     finally:
         command("pg_ctl","-D",data,"-m","fast","-w","stop")
 
@@ -139,7 +143,7 @@ def loop(binary,home,revision,model,smoke):
     local=Session(model)
     counts=home/"trial-days.json"
     ledger=json.loads(counts.read_text(encoding="utf8")) if counts.exists() else {}
-    with local_model(model),private_db(home) as (url,env),ThreadingHTTPServer(("127.0.0.1",0),Bridge) as srv:
+    with local_model(model),private_db(home) as (url,env,scalar),ThreadingHTTPServer(("127.0.0.1",0),Bridge) as srv:
         srv.lab=local
         threading.Thread(target=srv.serve_forever,daemon=True).start()
         env.update(DATABASE_URL=url,YQ_FEISHU_APP_ID="cli_private_trial",YQ_FEISHU_APP_SECRET=local.platform,
@@ -154,32 +158,31 @@ def loop(binary,home,revision,model,smoke):
         try:
             if not until(lambda:app.poll() is None and post(callback,dict(type="url_verification",token=local.verify,challenge="ok"),1).get("challenge")=="ok",20):
                 raise SystemExit("本地回环服务未启动。请检查是否重复启动。")
-            with psycopg.connect(url,autocommit=True) as db:
-                print("\n小云在听。每次回车发一条，可以连续发。输入 /退出 结束。",flush=True)
-                print("这里是本机模拟私聊。不会连接飞书或把对话发到云端。记录在 "+str(home),flush=True)
-                if smoke:
-                    local.send(callback,"帮我")
-                    time.sleep(.75)
-                    last=local.send(callback,"用一句话说说雨后的草地。")
-                    if not until(lambda:db.execute("select outcome from feishu_inbox where message_id=%s",(last,)).fetchone()[0]=="accepted",130):raise SystemExit("合成回环未确认。")
-                    if local.received!=1:raise SystemExit("合成连发回归失败。")
-                    print("合成试聊通过，未计入试用天数。",flush=True)
-                    return
-                while app.poll() is None:
-                    try:t=input().strip()
-                    except (EOFError,KeyboardInterrupt):break
-                    if t in ("/exit","/退出"):break
-                    if not t:continue
-                    try:local.send(callback,t)
-                    except OSError:
-                        print("这条消息是否进队尚未确认，涉及操作请先核对。",flush=True)
-                        continue
-                    dates=ledger.setdefault(revision,{})
-                    day=dt.date.today().isoformat()
-                    dates[day]=dates.get(day,0)+1
-                    save(counts,ledger)
-                if not until(lambda:not db.execute("select exists(select from feishu_inbox where outcome in ('queued','processing'))").fetchone()[0],125):
-                    print("还有未确认的处理，重新进入后请核对。",flush=True)
+            print("\n小云在听。每次回车发一条，可以连续发。输入 /退出 结束。",flush=True)
+            print("这里是本机模拟私聊。不会连接飞书或把对话发到云端。记录在 "+str(home),flush=True)
+            if smoke:
+                local.send(callback,"帮我")
+                time.sleep(.75)
+                last=local.send(callback,"用一句话说说雨后的草地。")
+                if not until(lambda:scalar(f"select outcome from feishu_inbox where message_id='{last}'")=="accepted",130):raise SystemExit("合成回环未确认。")
+                if local.received!=1:raise SystemExit("合成连发回归失败。")
+                print("合成试聊通过，未计入试用天数。",flush=True)
+                return
+            while app.poll() is None:
+                try:t=input().strip()
+                except (EOFError,KeyboardInterrupt):break
+                if t in ("/exit","/退出"):break
+                if not t:continue
+                try:local.send(callback,t)
+                except OSError:
+                    print("这条消息是否进队尚未确认，涉及操作请先核对。",flush=True)
+                    continue
+                dates=ledger.setdefault(revision,{})
+                day=dt.date.today().isoformat()
+                dates[day]=dates.get(day,0)+1
+                save(counts,ledger)
+            if not until(lambda:scalar("select count(*) from feishu_inbox where outcome in ('queued','processing')")=="0",125):
+                print("还有未确认的处理，重新进入后请核对。",flush=True)
         finally:
             if app.poll() is None:app.terminate()
             app.wait(timeout=15)
@@ -202,5 +205,5 @@ if __name__=="__main__":
             home=Path(os.getenv("YQ_TRIAL_ROOT",str(Path(os.environ["LOCALAPPDATA"])/"YunqiAgent-Homecoming-II"/"trial")))
             home.mkdir(exist_ok=True,parents=True)
             loop(binary,home.resolve(),rev,opts.model,False)
-    except (OSError,sp.SubprocessError,psycopg.Error,ValueError) as exc:
+    except (OSError,sp.SubprocessError,ValueError) as exc:
         raise SystemExit("本机试用未能完成。请检查 PostgreSQL、pgvector、Ollama 和模型，保留本地试用目录。错误类型 "+type(exc).__name__) from None

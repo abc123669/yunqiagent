@@ -18,8 +18,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.request import build_opener, ProxyHandler, Request
 from urllib.parse import quote
-import psycopg
-from psycopg import sql
 
 MODEL = os.environ.get("LAB_MODEL","rafw007/qwen35-claude-coder:4b")
 OPTIONS=dict(num_ctx=8192,num_thread=2,seed=73,temperature=0.2,num_predict=320)
@@ -113,6 +111,8 @@ class Local(BaseHTTPRequestHandler):
 
 @contextlib.contextmanager
 def fresh_database():
+    import psycopg
+    from psycopg import sql
     e=os.environ
     if e.get("HC_DISPOSABLE")!="yes" or e.get("PGHOST")!="127.0.0.1" or not all(e.get(k) for k in ("PGUSER","PGPASSWORD","PGPORT")):
         raise ValueError("Set HC_DISPOSABLE=yes and PGHOST=127.0.0.1 for a new lab cluster")
@@ -199,7 +199,7 @@ class Lab:
         return self.db.execute(query,params).fetchone()[0]
     def seed(self,chat,rows):
         for days,role,text in rows:
-            self.db.execute("INSERT INTO sessions(session_id,role,content,created_at) VALUES(%s,%s,%s, date_trunc('day',now())-make_interval(days=>%s)+interval '18 hours')",(sid(chat),role,text,days))
+            self.db.execute("INSERT INTO sessions(session_id,role,content,created_at) VALUES(%s,%s,%s, LEAST(now()-interval '10 minutes',date_trunc('day',now())-make_interval(days=>%s)+interval '18 hours'))",(sid(chat),role,text,days))
     def emit(self,chat,text,mid=None,sender=None):
         self.count+=1
         mid=mid or "om_"+str(self.count)
