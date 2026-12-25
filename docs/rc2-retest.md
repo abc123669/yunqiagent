@@ -17,7 +17,8 @@ python -X utf8 -B -u .\scripts\rc2_retest.py memory
 | 项目 | 会发生什么 |
 |---|---|
 | `blind` | 20 对相同开场、相对发送间隔和历史。每组独立随机分配左右，浏览器本地评分。第 18 组的第一轮双方均注入相同的 422，检查失败说明 |
-| `memory` | 20 正例、10 负例。读取 `rc2_acceptance.json`。检查原始输出、出站、guard、检索和历史，人工检查矛盾。重复做过的题不再称为新留出 |
+| `memory` | 20 正例、10 负例。读取封版后独立的 `rc2_transfer.json`。检查原始输出、出站、guard、检索和历史，人工检查矛盾。重复做过的题不再称为新留出 |
+| `memory-replay` | 用 `rc2_acceptance.json` 检查修复前出现的错误。与新题单列 |
 | `persona` | 降低自动压缩门槛，先用共同记录比较模型，再复用原会话切换模型。时间为回放。要有两个本机模型 |
 | `story` | 单独测一次完整主动闭环和不同撤销结局。请在本地 07:00–22:00 运行，跨出该窗口可能被正确拦下。正向用本机模型，控制分支使用脚本回答 |
 | `confirm` | 确认请求、过期、版本变化、重启、改口和工具完成后的故障。脚本模型 |
@@ -55,7 +56,7 @@ cargo build --release --locked -p yq-cli
 
 - `python scripts/homecoming_pg.py 新结果目录` 使用 Cargo 已构建的全工作区测试，筛选明确标为需要真库的忽略项，每例新建独立库。可追加测试名正则。
 - `python scripts/rc2_restore.py 旧主程序 新主程序 新输出.json` 执行全新安装、034 带数据双跑升级、逐表摘要、036 备份恢复、恢复代际检查与 034 回滚。需要两版主程序，不使用 Gemini 的 031。
-- `python scripts/rc2_jitter.py 旧主程序 新主程序 新目录` 运行八组 API 回环，分解进入模拟模型、真实等待和返回阶段。这里用指定延迟的回显，不能估计真实推理速度。
+- `python scripts/rc2_jitter.py 旧主程序 新主程序 新目录` 运行八组 API 回环，分解进入模拟模型、真实等待和返回阶段。这里用指定延迟的回显，不能估计真实推理速度。Windows 还可用 `python scripts/rc2_timer_probe.py 旧主程序 新目录` 固定 RC1，只交换等待实现。
 - `python scripts/rc2_soak.py 程序 新目录 --revision 完整提交号 --mode 模式 --cores 2,4` 需要 psutil，程序和 PostgreSQL 分别受测试进程继承的两逻辑核亲和性约束。改成机器允许的逻辑核编号。idle 用回环测试程序及同目录 LAB_REVISION，fault 和 residence 用正式程序。默认分别为 7200、7200、86400 秒。测试各自初始化全新的本机集群。应错峰启动，必要时把 TEMP 和 TMP 移到低负载磁盘。只读 `status.json`、`samples.csv` 和 `exit.txt`。测试目录内新建名为 STOP 的文件可中止该项，不能计为完成。
 - `python scripts/rc2_verify_observation.py 结果目录 程序` 重算时长、二进制摘要、采样缺口、RSS、CPU、首末小时同负载和故障回合。完成且指标通过返回 0，观察中返回 2，不完整或失败返回 1。正在运行的采样文件是实时依据，ZIP 里的快照不会自动增长。
 

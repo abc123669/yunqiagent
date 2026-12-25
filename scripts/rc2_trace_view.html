@@ -1,0 +1,101 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'none'">
+<title>小云 · 对话核对</title>
+<style>
+:root{--ink:#20364b;--blue:#165691;--line:#ccdae5;--stage:#f3f7fb;--soft:#dcecff;--gray:#526b80;--warn:#973a37}
+*{box-sizing:border-box}body{margin:0;background:var(--stage);color:var(--ink);font:15px/1.75 "Microsoft YaHei UI","PingFang SC",sans-serif}header,main,footer{max-width:1360px;width:96%;margin:auto}header{padding:21px 0 16px;display:flex;align-items:center;gap:12px;flex-wrap:wrap}header b{font-size:20px}header span{font-size:13px;color:var(--gray)}header .rev{margin-left:auto}
+main{display:grid;grid-template-columns:212px minmax(0,1fr);background:white;border-radius:13px;overflow:hidden;border:1px solid var(--line)}
+aside{border-right:1px solid var(--line);padding:12px 8px;background:#f9fcff}
+button{cursor:pointer;line-height:1.7;font:inherit;color:inherit;padding:6px 10px;border:none;border-radius:7px;background:transparent;text-align:left;overflow-wrap:anywhere}
+button:hover{background:#edf4fb}button:focus-visible,summary:focus-visible{outline:3px solid #337dc0;outline-offset:1px}button[aria-pressed=true],button[aria-current=true]{background:var(--soft);color:var(--blue);font-weight:700}
+nav{display:flex;gap:2px;font-size:13px;border-bottom:1px solid var(--line);margin-bottom:8px;padding-bottom:11px}nav button{padding:4px 8px}
+#cases{max-height:calc(100vh - 178px);min-height:390px;overflow:auto}#cases button{display:block;width:100%;margin:3px 0}button.bad{color:var(--warn)}button.bad small{margin-left:9px}#cases button small{float:right}
+article{padding:24px 26px;min-width:0}h1{margin:0;font:700 27px/1.6 "Songti SC","SimSun",serif}h2{font-size:16px;line-height:1.7;margin:0 0 10px}p{margin:3px 0 16px}
+#desc{color:var(--gray);max-width:74ch}section{min-width:0}#prior{border-left:3px solid var(--line);padding-left:14px;color:var(--gray);font-size:14px;margin:8px 0 22px;overflow-wrap:anywhere}
+.cols{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.13fr);gap:24px;align-items:start}
+#turns{padding:9px;background:#f3f7fb;border-radius:10px;max-height:690px;overflow:auto}
+#turns button{font-size:15px;background:transparent;width:100%;display:flex;flex-direction:column;border:2px solid transparent;padding:8px;font-weight:400;color:var(--ink);gap:4px}
+#turns button[aria-current=true]{border-color:#508cc2;background:#e9f3fc}#turns button:hover{border-color:#75a2cc}
+#turns .bubble{padding:8px 12px;border-radius:3px 13px 13px;background:white;max-width:95%;white-space:pre-wrap;text-align:left}
+#turns .user{background:#d7eaff;align-self:flex-end;border-radius:13px 3px 13px 13px}
+#turns .quiet{color:var(--gray);align-self:center;font-size:13px}.time{color:var(--gray);font-size:12px}.tuser{align-self:flex-end}
+.pipe{border-left:2px solid #c7dbec;margin-left:5px;padding-left:18px}
+.stage{position:relative;margin:0 0 19px;overflow-wrap:anywhere}
+.stage:before{content:"";position:absolute;left:-24px;top:9px;background:white;border:2px solid var(--blue);border-radius:50%;width:7px;height:7px}
+.stage h3{margin:0 0 5px;color:var(--blue);font-size:15px}.stage small,footer{font-size:13px;color:var(--gray)}
+.plain{white-space:pre-wrap;overflow-wrap:anywhere}summary{cursor:pointer;color:var(--blue);font-size:14px;margin:5px 0}
+pre{font:13px/1.75 "Microsoft YaHei UI",sans-serif;white-space:pre-wrap;overflow-wrap:anywhere;background:var(--stage);padding:12px;max-height:415px;overflow:auto;border-radius:8px}
+footer{padding:16px 0 32px}
+@media(max-width:960px){main{grid-template-columns:1fr}aside{border-bottom:1px solid var(--line);border-right:0}#cases{display:flex;min-height:auto;max-height:76px;overflow-x:auto}#cases button{width:auto;flex-shrink:0}nav{padding-bottom:5px;margin:0}article{padding:16px}header .rev{margin-left:0}}
+@media(max-width:760px){.cols{grid-template-columns:minmax(0,1fr);gap:18px}#turns{max-height:415px}.stage{margin-bottom:12px}h1{font-size:24px}header{gap:4px 16px;padding:12px 0}header span{width:100%}main{display:block}#cases button{font-size:14px}}
+</style>
+<header><b>小云的对话记录</b><span>选择一轮，核对它看到了什么、你收到了什么。</span><span class="rev" id="rev"></span></header>
+<main>
+<aside><nav id="groups"></nav><div id="cases"></div></aside>
+<article><h1 id="title"></h1><p id="desc"></p><div id="prior"></div>
+<div class="cols">
+<section><h2>聊天顺序</h2><div id="turns"></div></section>
+<section><h2 id="which"></h2><div class="pipe" id="pipe"></div><div id="extra"></div></section>
+</div></article></main>
+<footer>全部为本地合成私聊，日期回放，回复来自本地推理或应用动作。毫秒从该轮第一条输入起算。平台回执为回环测试，不代表真机显示。原始数据只在此页内读取，没有评分或上传。</footer>
+<script type="application/json" id="book">__TRACE_BOOK__</script>
+<script>
+"use strict";
+const $=id=>document.getElementById(id), b=JSON.parse($("book").textContent), data=b.collections;
+const el=(tag,text,cls)=>{let v=document.createElement(tag);if(text!==undefined)v.textContent=text;if(cls)v.className=cls;return v};
+const details=(title,body)=>{const d=el("details");d.append(el("summary",title),el("pre",typeof body==="string"?body:JSON.stringify(body,null,2)));return d};
+const states={closed:"按上文收尾",accepted:"已确认",explicit_silence:"明确要求不回复",contact:"主动联系",model_silence:"模型选择留白",error:"处理失败",empty:"空输出",partial:"确认了部分文字",unconfirmed:"未确认"};
+let group="私聊",active=0,step=0;
+$("rev").textContent="本机回放　"+b.revision.slice(0,7);
+const stamp=(s,ms)=>s+(ms===null?"":"　+"+(ms/1000).toFixed(2)+" 秒");
+function select(j){
+ step=j;const d=data[active],t=d.turns[j];
+ [...$("turns").children].forEach((n,i)=>n.setAttribute("aria-current",i===step));
+ $("which").textContent="第 "+(j+1)+" 轮　"+(states[t.state]||t.state);
+ const pipe=$("pipe");pipe.replaceChildren();
+ function stage(n,txt,small){let p=el("div",undefined,"stage");p.append(el("h3",n),el("div",txt,"plain"));if(small)p.append(el("small",small));pipe.append(p);return p}
+ const a=stage("原始输入",t.inputs.length?t.inputs.map(v=>v.text).join("\n"):"授权观测经核对后触发，没有新的用户输入。");
+ if(t.inputs.length>1)a.append(el("small","合并 "+t.inputs.length+" 条。最后一条在 "+(t.inputs.at(-1).ms/1000).toFixed(2)+" 秒到达。"));
+ const calls=t.calls;
+ if(calls.length){
+ let p=stage("模型请求",calls.length+" 次生成　"+calls.at(-1).model);
+ for(const [k,c] of calls.entries()){
+ const ctx=c.messages.filter(v=>v.role==="system").slice(1).map(x=>x.content).join("\n\n");
+ p.append(details("第 "+(k+1)+" 次的回读及本轮提示",ctx||"本轮无额外提示"),details("核对完整消息和工具名",{messages:c.messages,tools:c.tools,metrics:c.metrics}));
+ }
+ const last=calls.at(-1);
+ const raw=last.reply?.content|| (last.error?"生成失败":"没有普通正文");
+ let orig=stage("模型原稿",raw,"生成耗时约 "+Math.round(last.end_ms-last.start_ms)+" 毫秒");
+ if(calls.length>1||last.reply?.tool_calls)orig.append(details("展开各次模型输出",calls.map(v=>v.reply||v.error)));
+ }else{stage("应用决定","没有发起模型生成。",states[t.state]||t.state)}
+ let ack=t.sent.filter(m=>m.ack).map(m=>m.text).join("");
+ const s=stage("出口确认",ack||"本轮没有确认发出的文字。",t.sent.length+" 次发送尝试"+(t.elapsed_ms===null?"":"，观察用时 "+Math.round(t.elapsed_ms)+" 毫秒"));
+ if(t.sent.length)s.append(details("本机回执",t.sent));
+ if(t.stored)s.append(details("该轮结束后的会话行",t.stored));
+ if(d.extra?.receipt)s.append(details("检索原文和投递元数据",{retrieved:d.extra.retrieved,receipt:d.extra.receipt}));
+ $("extra").replaceChildren();if(d.extra)$("extra").append(details("场景证据",d.extra));
+}
+function open(i){
+ active=i;const d=data[i];
+ [...$("cases").children].forEach(el=>el.setAttribute("aria-current",Number(el.dataset.i)===i));
+ $("title").textContent=d.title;$("desc").textContent=d.description;
+ $("prior").replaceChildren(...d.prior.map(([role,text])=>el("div",(role==="user"?"我":"小云")+"　"+text)));
+ $("prior").hidden=!d.prior.length;
+ $("turns").replaceChildren();
+ d.turns.forEach((t,j)=>{
+ let row=el("button");row.onclick=()=>select(j);row.setAttribute("aria-label","第 "+(j+1)+" 轮");
+ let events=t.inputs.map(m=>({...m,speaker:"我"})).concat(t.sent.filter(m=>m.ack).map(m=>({...m,speaker:"小云"}))).sort((a,b)=>a.ms-b.ms);
+ for(let m of events){let mine=m.speaker==="我";row.append(el("span",stamp(m.speaker,m.ms),"time"+(mine?" tuser":"")),el("span",m.text,"bubble"+(mine?" user":"")))}
+ if(!t.sent.some(m=>m.ack))row.append(el("span","没有发出气泡","quiet"));
+ $("turns").append(row)});
+ $("turns").scrollTop=0;select(0)
+}
+function groupBy(g){
+ group=g;$("cases").replaceChildren();$("cases").scrollLeft=0;
+ [...$("groups").children].forEach(el=>el.setAttribute("aria-pressed",el.textContent===g));
+ data.forEach((d,i)=>{if(d.group!==g)return;const n=el("button",d.title,d.mark?"bad":"");n.dataset.i=i;if(d.mark)n.append(el("small",d.mark));n.onclick=()=>open(i);$("cases").append(n)});
+ open(data.findIndex(d=>d.group===g))
+}
+for(const g of ["私聊","新题","防误答"]){let n=el("button",g);n.onclick=()=>groupBy(g);$("groups").append(n)}
+groupBy(group)
+</script></html>

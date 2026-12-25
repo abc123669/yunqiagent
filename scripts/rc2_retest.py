@@ -35,7 +35,7 @@ def execute(mode,out,model):
         db=urlsplit(url)
         os.environ.update(PGHOST="127.0.0.1",PGPORT=str(db.port),PGDATABASE="postgres",PGUSER=db.username,PGPASSWORD=db.password,
                           HC_DISPOSABLE="yes",PGCLIENTENCODING="UTF8",YQ_TEST_DATABASE_URL=url)
-        if mode in ("blind","memory","story","perf","persona","all"):
+        if mode in ("blind","memory","memory-replay","story","perf","persona","all"):
             stack.enter_context(local_model(model))
         from rc2_blind import run as blind
         from rc2_holdout import run as memory
@@ -48,7 +48,8 @@ def execute(mode,out,model):
         from rc2_persona import run as persona
         tests={
           "blind":lambda:blind(old,new,out/"book"),
-          "memory":lambda:memory(new,out/"memory.json","rc2_acceptance.json"),
+          "memory":lambda:memory(new,out/"memory.json","rc2_transfer.json"),
+          "memory-replay":lambda:memory(new,out/"memory-replay.json","rc2_acceptance.json"),
           "story":lambda:story(new,out/"story.json"),
           "edges":lambda:edges(new,out/"edges.json"),
           "confirm":lambda:confirm(new,out/"confirmation.json"),
@@ -72,7 +73,7 @@ def execute(mode,out,model):
             raise SystemExit("有未通过的项目，请查看 status.json 和对应记录。")
 if __name__=="__main__":
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument("mode",choices=["blind","memory","story","edges","confirm","privacy","legacy","perf","persona","all"],default="blind",nargs="?")
+    p.add_argument("mode",choices=["blind","memory","memory-replay","story","edges","confirm","privacy","legacy","perf","persona","all"],default="blind",nargs="?")
     p.add_argument("--out",type=Path)
     a=p.parse_args()
     default=Path(os.environ["LOCALAPPDATA"])/"YunqiAgent-Homecoming-II"/"tests"/(datetime.now().strftime("%Y%m%d-%H%M%S")+"-"+uuid.uuid4().hex[:6])
