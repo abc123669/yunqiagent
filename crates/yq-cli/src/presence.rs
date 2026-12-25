@@ -12,6 +12,7 @@ pub enum Draft {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Policy {
+    pub anchored: bool,
     pub close: bool,
     pub optional: bool,
     pub recall: bool,
@@ -165,6 +166,16 @@ impl Policy {
                 "那件",
                 "上一个",
                 "另一个",
+                "另一件",
+                "表格",
+                "对照表",
+                "怎么选",
+                "你倾向",
+                "我是谁",
+                "我的名字",
+                "称呼",
+                "还记得我",
+                "你叫什么",
                 "前者",
                 "后者",
                 "昨天",
@@ -321,7 +332,6 @@ impl Policy {
                 t,
                 &[
                     "待办",
-                    "第",
                     "清单",
                     "任务列表",
                     "打个勾",
@@ -346,6 +356,7 @@ impl Policy {
             ],
         );
         Self {
+            anchored: false,
             close,
             optional,
             recall,

@@ -4451,7 +4451,22 @@ impl HttpChat {
                 Ok(rows) => {
                     let items: Vec<(String, String)> = rows
                         .into_iter()
-                        .filter(|m| m.kind != "session_summary" && !m.unverified)
+                        .filter(|m| {
+                            m.kind != "session_summary"
+                                && (!m.unverified
+                                    || m.fulltext_rank.is_some()
+                                    || (m.kind == "user"
+                                        && m.substring_rank.is_some()
+                                        && yq_memory::search::bigrams(message)
+                                            .iter()
+                                            .filter(|k| {
+                                                k.chars().count() > 1
+                                                    && m.content.contains(k.as_str())
+                                            })
+                                            .take(2)
+                                            .count()
+                                            == 2))
+                        })
                         .filter(|m| {
                             m.substring_rank.is_some()
                                 || m.fulltext_rank.is_some()
@@ -4585,8 +4600,45 @@ impl HttpChat {
                     .to_string(),
             );
         }
+        let mut projected = Vec::new();
+        let mut generation_input = message;
+        let mut anchored = false;
         if let Some(guide) = focus {
             match guide {
+                recall::Guidance::Name(name)
+                    if private
+                        && !policy.remind
+                        && !policy.todo
+                        && message.chars().count() <= 35
+                        && images.is_empty() =>
+                {
+                    // A self-introduction belongs on the user side. The incoming text and
+                    // its timestamp remain unmodified in the transcript.
+                    projected.push(Message::user(format!("我叫{name}。")));
+                    history = &projected;
+                    injected.clear();
+                    notes.clear();
+                    if presence::contains(message, &["你叫", "你的名字", "你是谁"])
+                        && presence::contains(
+                            message,
+                            &["我叫", "我怎么称呼", "我的名字", "我是谁", "我名字"],
+                        )
+                    {
+                        generation_input = "请分别说出你自己和我的名字，先说你自己的，不要展开。";
+                    }
+                    anchored = true;
+                }
+                recall::Guidance::Choice(instruction)
+                    if private && !policy.remind && !policy.todo && images.is_empty() =>
+                {
+                    history = &[];
+                    notes.clear();
+                    injected.clear();
+                    notes.push(instruction);
+                    anchored = true;
+                }
+                recall::Guidance::Name(_) | recall::Guidance::Choice(_) => {}
+
                 recall::Guidance::Hint(note) => notes.push(note),
                 recall::Guidance::Narrow(note)
                     if private && !policy.remind && !policy.todo && images.is_empty() =>
@@ -4621,7 +4673,7 @@ impl HttpChat {
                     .into(),
             );
         }
-        if presence::contains(message, &["继续", "接着", "然后呢"]) {
+        if !anchored && presence::contains(message, &["继续", "接着", "然后呢"]) {
             notes.push("对方现在就在接着聊，直接推进上次留下的选择，不要再约明天。若有取舍，给你自己的倾向和一个关键依据。如果在二选一就只选一个，别造第三项。直接说理由，不复述‘继续’，不把决定推回用户。一般用两句话，除非这次要详细内容。".into());
         }
         if presence::contains(
@@ -4636,13 +4688,19 @@ impl HttpChat {
         if presence::contains(message, &["原样", "照抄", "逐字"]) {
             notes.push("本轮是逐字引用。只发所指定的原文，不加引号、引导语、承诺或解释。".into());
         }
+        if anchored {
+            agent.conversation = Some(presence::Policy {
+                anchored: true,
+                ..policy
+            });
+        }
         let extra = notes.join("\n");
         let mut reply = agent
             .respond_attached(
                 history,
                 &injected,
                 Some(&extra),
-                message,
+                generation_input,
                 images.clone(),
                 |_| {},
                 |_| {},

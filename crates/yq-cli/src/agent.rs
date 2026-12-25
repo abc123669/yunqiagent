@@ -1227,6 +1227,11 @@ impl Agent {
                 None => time_context,
             };
 
+            let merged_context = if self.conversation.is_some_and(|p| p.anchored) {
+                extra_context.unwrap_or_default().to_string()
+            } else {
+                merged_context
+            };
             let mem_tokens_now: usize = active_memories
                 .iter()
                 .map(|m| yq_core::compaction::estimate_text_tokens(m))
