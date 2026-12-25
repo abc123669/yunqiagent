@@ -12,6 +12,14 @@ use yq_life::{config::LifeConfig, scheduler, store::LifeStore, types::LifeMode};
 
 pub async fn control(pool: &PgPool, id: Uuid, text: &str) -> Result<Option<String>> {
     let text = text.trim().trim_end_matches(['。', '！', '!']);
+    // A targeted erase is handled inside erasure::scrub. Renewing consent here
+    // would invalidate unrelated interests even on an unsuccessful edit.
+    if text.starts_with("/忘记 ")
+        || text.starts_with("/更正 ")
+        || crate::continuity::natural_forget(text).is_some()
+    {
+        return Ok(None);
+    }
     let question = text.trim_end_matches(['?', '？']);
     if matches!(
         question,
@@ -105,14 +113,7 @@ pub async fn control(pool: &PgPool, id: Uuid, text: &str) -> Result<Option<Strin
         "解决了" | "不用管了" | "解决了，不用管了" | "这件事不用跟进了" | "/主动 撤销" => {
             None
         }
-        _ if busy
-            || resolved
-            || crate::continuity::natural_forget(text).is_some()
-            || text.starts_with("/忘记 ")
-            || text.starts_with("/更正 ") =>
-        {
-            None
-        }
+        _ if busy || resolved => None,
         _ => return Ok(None),
     };
     if let Some(enabled) = enabled {

@@ -17,6 +17,8 @@ def run(binary,out):
         l.ask(a,"/主动 开")
         observe(l,0,480)
         operator(l,"watch-metric",a,"gallery","preview_p95","--topic","旧书亭","--unit","ms","--min-change","40")
+        operator(l,"observe","lecture","noise","--source","meter-B","--value","35","--evidence","observed","--expected-revision","0")
+        operator(l,"watch-metric",a,"lecture","noise","--topic","讲座","--unit","dB","--min-change","4")
         text="旧书亭的代号是空篓，也叫叉尾燕。周四的讲座在石塔厅。"
         for c in [a,b]:
             r=l.ask(c,"/记住 "+text)
@@ -47,6 +49,8 @@ def run(binary,out):
         l.ask(a,"请忘记空篓")
         after=l.one("select epoch from conversation_epochs where scope=%s",scope)
         verify("epoch",after==old_epoch+1)
+        check=l.db.execute("select m.subject,t.status from companion_threads t join companion_watches m on m.id=t.watch_id join companion_consent p on p.session_id=m.session_id and p.enabled and p.since<=t.opened order by m.subject").fetchall()
+        verify("unrelated_same_turn_interest",check==[("lecture","open")])
         for name,stamp in [("unfenced",None),("stale",old_epoch)]:
             try:
                 with l.db.transaction():

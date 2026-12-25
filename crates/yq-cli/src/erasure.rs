@@ -217,10 +217,10 @@ pub async fn scrub(
             affected_lines.insert(*row);
         }
         if role == "user" && targets.hits(text) {
-            sqlx::query("DELETE FROM companion_threads WHERE source_id=$1")
-                .bind(row)
-                .execute(&mut **tx)
-                .await?;
+            let keep = targets.residual(text).unwrap_or_default();
+            sqlx::query("DELETE FROM companion_threads t USING companion_watches w
+                WHERE t.source_id=$1 AND w.id=t.watch_id AND w.session_id=$2 AND strpos(lower($3),lower(w.topic))=0")
+                .bind(row).bind(id).bind(keep).execute(&mut **tx).await?;
         }
     }
     for (row, kind, text, meta) in &memories {
@@ -379,6 +379,16 @@ pub async fn scrub(
                 .execute(&mut **tx)
                 .await?;
             count.watches += 1;
+        }
+    }
+    // Disable only legacy checks tied to this identity and the erased subject.
+    for (goal,key) in sqlx::query_as::<_,(Uuid,String)>("SELECT c.goal_id,concat_ws(' ',c.subject,c.predicate,g.title,g.completion_condition)
+        FROM agent_goal_checks c JOIN agent_goals g ON c.goal_id=g.id
+        WHERE c.memory_session=$1 AND c.enabled AND $2=concat('conversation:',c.memory_session) FOR UPDATE OF c")
+        .bind(format!("feishu:{id}")).bind(scope).fetch_all(&mut **tx).await?{
+        if targets.hits(&key){
+            sqlx::query("UPDATE agent_goal_checks SET enabled=false WHERE goal_id=$1")
+                .bind(goal).execute(&mut **tx).await?;
         }
     }
     if corrected.is_none() {
