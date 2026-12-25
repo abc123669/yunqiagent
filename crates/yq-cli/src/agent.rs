@@ -23,9 +23,7 @@ use yq_core::message::{Message, Role};
 use yq_core::prompt::StaticPrefix;
 use yq_core::tools::ToolRegistry;
 use yq_llm::client::LlmClient;
-use yq_llm::{
-    LlmConfig, ToolProtocol, ToolSpec, assemble::build_chat_request_with_context, build_tools_array,
-};
+use yq_llm::{LlmConfig, ToolProtocol, ToolSpec, assemble::build_turn_request, build_tools_array};
 
 /// Agent 运行配置。
 #[derive(Debug, Clone)]
@@ -1146,6 +1144,48 @@ impl Agent {
         // 循环收尾处结算进 usage_recorder（fire-and-forget）。
         let mut turn_usage = TurnUsageAccumulator::default();
 
+        // 时间感知：同一轮工具交互共用一次「现在（含星期与时区）」，并可选合并双轨动态舞台上下文。
+        // 它只进**动态区尾部**（用户消息之前），固定区字节不变，前缀缓存照旧命中。
+        let time_context = yq_core::prompt::current_time_notice();
+        // 语气自适应：用户最近几条都很短时压短回复（确定性判据，不叫模型猜）。
+        // 同样只进动态区尾部，固定区字节不变。
+        let recent_user_texts: Vec<&str> = working_history
+            .iter()
+            .rev()
+            .filter(|m| m.role == Role::User)
+            .filter(|m| !m.content.trim_start().starts_with("[TOOL_RESULT"))
+            .take(5)
+            .map(|m| m.content.as_str())
+            .collect();
+        // 场合感知：深夜时收敛回复与主动性（同样只进动态区尾部）。
+        let time_context = match yq_core::prompt::current_scene_hint() {
+            Some(hint) => format!("{time_context}\n{hint}"),
+            None => time_context,
+        };
+        let time_context = match yq_core::prompt::brevity_hint(&recent_user_texts) {
+            Some(hint) => format!("{time_context}\n{hint}"),
+            None => time_context,
+        };
+        // 情绪与关系远近：用户这轮偏急/偏烦躁时先接住情绪；关系阶段不同时
+        // 调整称呼与客套（同样只进动态区尾部，固定区字节不变）。
+        let session_turns = working_history
+            .iter()
+            .filter(|m| m.role == Role::User)
+            .filter(|m| !m.content.trim_start().starts_with("[TOOL_RESULT"))
+            .count();
+        let time_context = match yq_core::prompt::frustration_hint(&recent_user_texts) {
+            Some(hint) => format!("{time_context}\n{hint}"),
+            None => time_context,
+        };
+        let time_context = match yq_core::prompt::distance_hint(session_turns, &recent_user_texts) {
+            Some(hint) => format!("{time_context}\n{hint}"),
+            None => time_context,
+        };
+        let merged_context = match extra_context.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(extra) => format!("{time_context}\n\n{extra}"),
+            None => time_context,
+        };
+
         for iteration in 0..self.config.max_iterations {
             // ── 中断检查：用户发了 /stop 就立即收手 ──
             if stop.is_stopped() {
@@ -1203,58 +1243,16 @@ impl Agent {
                 Vec::new()
             };
 
-            // 时间感知：每轮重算「现在（含星期与时区）」，并可选合并双轨动态舞台上下文。
-            // 它只进**动态区尾部**（用户消息之前），固定区字节不变，前缀缓存照旧命中。
-            let time_context = yq_core::prompt::current_time_notice();
-            // 语气自适应：用户最近几条都很短时压短回复（确定性判据，不叫模型猜）。
-            // 同样只进动态区尾部，固定区字节不变。
-            let recent_user_texts: Vec<&str> = working_history
-                .iter()
-                .rev()
-                .filter(|m| m.role == Role::User)
-                .filter(|m| !m.content.trim_start().starts_with("[TOOL_RESULT"))
-                .take(5)
-                .map(|m| m.content.as_str())
-                .collect();
-            // 场合感知：深夜时收敛回复与主动性（同样只进动态区尾部）。
-            let time_context = match yq_core::prompt::current_scene_hint() {
-                Some(hint) => format!("{time_context}\n{hint}"),
-                None => time_context,
-            };
-            let time_context = match yq_core::prompt::brevity_hint(&recent_user_texts) {
-                Some(hint) => format!("{time_context}\n{hint}"),
-                None => time_context,
-            };
-            // 情绪与关系远近：用户这轮偏急/偏烦躁时先接住情绪；关系阶段不同时
-            // 调整称呼与客套（同样只进动态区尾部，固定区字节不变）。
-            let session_turns = working_history
-                .iter()
-                .filter(|m| m.role == Role::User)
-                .filter(|m| !m.content.trim_start().starts_with("[TOOL_RESULT"))
-                .count();
-            let time_context = match yq_core::prompt::frustration_hint(&recent_user_texts) {
-                Some(hint) => format!("{time_context}\n{hint}"),
-                None => time_context,
-            };
-            let time_context =
-                match yq_core::prompt::distance_hint(session_turns, &recent_user_texts) {
-                    Some(hint) => format!("{time_context}\n{hint}"),
-                    None => time_context,
-                };
-            let merged_context = match extra_context.map(str::trim).filter(|s| !s.is_empty()) {
-                Some(extra) => format!("{time_context}\n\n{extra}"),
-                None => time_context,
-            };
-
             let mem_tokens_now: usize = active_memories
                 .iter()
                 .map(|m| yq_core::compaction::estimate_text_tokens(m))
                 .sum();
-            let assembled = build_chat_request_with_context(
+            let assembled = build_turn_request(
                 &self.prefix,
                 &active_memories,
                 Some(&merged_context),
                 &working_history,
+                task_anchor,
                 &user_prompt,
                 &llm_cfg,
                 false,
@@ -1285,11 +1283,12 @@ impl Agent {
                                 yq_redact::redact_secrets(&err.to_string())
                             );
                             native_downgraded = true;
-                            let assembled = build_chat_request_with_context(
+                            let assembled = build_turn_request(
                                 &self.prefix,
                                 &active_memories,
                                 Some(&merged_context),
                                 &working_history,
+                                task_anchor,
                                 &user_prompt,
                                 &llm_cfg,
                                 false,
@@ -1343,11 +1342,12 @@ impl Agent {
                                 yq_redact::redact_secrets(&e.to_string())
                             );
                             native_downgraded = true;
-                            let assembled = build_chat_request_with_context(
+                            let assembled = build_turn_request(
                                 &self.prefix,
                                 &active_memories,
                                 Some(&merged_context),
                                 &working_history,
+                                task_anchor,
                                 &user_prompt,
                                 &llm_cfg,
                                 false,
