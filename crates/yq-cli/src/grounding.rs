@@ -201,8 +201,70 @@ pub fn unknown(text: &str) -> bool {
                 "没给我",
                 "你忘了",
                 "你没起",
+                "没聊过",
+                "没说过",
+                "没告诉过",
+                "没提起",
+                "未曾提",
+                "没跟我提",
+                "没跟我说",
+                "没听你说",
+                "你没有说",
+                "你从来",
             ],
         )
+}
+
+/// Allow a short qualifier inside a CJK term. Only a weak, local signal:
+/// never mine isolated characters and never turn an old question into proof.
+pub fn nearby(query: &str, statement: &str) -> bool {
+    if statement.contains(['?', '？']) || statement.ends_with('吗') {
+        return false;
+    }
+    fn informative(c: char) -> bool {
+        ('\u{4e00}'..='\u{9fff}').contains(&c)
+            && !"我的了还那个是过有吗你不他她它么这没在上下一些什么怎么哪谁以前说就做去到从"
+                .contains(c)
+    }
+    let pairs: Vec<_> = query
+        .chars()
+        .take(90)
+        .collect::<Vec<_>>()
+        .windows(2)
+        .filter(|w| informative(w[0]) && informative(w[1]))
+        .map(|w| (w[0], w[1]))
+        .collect();
+    if pairs.is_empty() {
+        return false;
+    }
+    let chars: Vec<_> = statement.chars().take(500).collect();
+    chars
+        .windows(3)
+        .any(|w| w[1].is_alphanumeric() && pairs.contains(&(w[0], w[2])))
+}
+
+/// If a matched first-person source already states a concrete detail in the
+/// recent window, do not suppress it just because the retrieval route missed.
+pub fn recent_support(answer: &str, query: &str, history: &[yq_core::message::Message]) -> bool {
+    let extra: Vec<_> = yq_memory::search::bigrams(answer)
+        .into_iter()
+        .filter(|k| k.chars().count() >= 2 && !query.contains(k.as_str()))
+        .take(64)
+        .collect();
+    history
+        .iter()
+        .rev()
+        .filter(|m| m.role == yq_core::message::Role::User)
+        .take(8)
+        .filter(|m| !m.content.contains(['?', '？']) && !m.content.ends_with('吗'))
+        .any(|m| {
+            extra
+                .iter()
+                .filter(|k| m.content.contains(k.as_str()))
+                .take(2)
+                .count()
+                == 2
+        })
 }
 
 pub fn split_candidates(source: &str) -> Option<[String; 2]> {
@@ -269,6 +331,9 @@ mod tests {
         assert!(!asks_for_record("你觉得我的房间挂什么好？"));
         assert!(unknown("我这里查不到舍友的姓名。"));
         assert!(!unknown("记不清，应该是十号楼。"));
+        assert!(!unknown("没印象了，咱俩还没聊过这个事儿呢。"));
+        assert!(nearby("我修车的习惯是什么", "修老车总会先检查后视镜"));
+        assert!(!nearby("我修车的习惯是什么", "你修老车吗？"));
         assert_eq!(
             split_candidates("最终只剩南窗和石桥。").unwrap(),
             ["南窗", "石桥"]

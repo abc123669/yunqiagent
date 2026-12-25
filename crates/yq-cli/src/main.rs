@@ -4445,6 +4445,7 @@ impl HttpChat {
         agent.swap_todos(slot.todos.clone());
         let start_recall = std::time::Instant::now();
         let mut referenced = Vec::new();
+        let mut facts = Vec::new();
         let mut injected: Vec<String> = if policy.recall {
             match memories
                 .retrieve(message, agent_config_memory_limit() as usize)
@@ -4478,6 +4479,12 @@ impl HttpChat {
                         })
                         .take(7)
                         .map(|m| {
+                            if m.kind == "user"
+                                && !m.unverified
+                                && (m.substring_rank.is_some() || m.fulltext_rank.is_some())
+                            {
+                                facts.push(m.content.clone());
+                            }
                             referenced.push(m.id);
                             (m.prompt_kind(), m.content)
                         })
@@ -4612,6 +4619,46 @@ impl HttpChat {
                     .to_string(),
             );
         }
+        let fact_lookup = private
+            && !policy.remind
+            && !policy.todo
+            && presence::contains(
+                message,
+                &[
+                    "谁",
+                    "什么",
+                    "哪",
+                    "多少",
+                    "几点",
+                    "几号",
+                    "叫什么",
+                    "怎么称呼",
+                ],
+            )
+            && !presence::contains(
+                message,
+                &[
+                    "之前",
+                    "当时",
+                    "以前",
+                    "原先",
+                    "请写",
+                    "帮我",
+                    "建议",
+                    "假如",
+                    "为什么",
+                    "如何",
+                    "觉得",
+                    "能不能",
+                    "原样",
+                    "照抄",
+                    "你叫",
+                    "举例",
+                ],
+            );
+        if fact_lookup && !facts.is_empty() {
+            notes.push("核对的是已记录的安排或信息，不代表已经执行。只提取问题要求的具体人名、时间、地点或细节，不擅加完成状态。".into());
+        }
         let mut projected = Vec::new();
         let mut generation_input = message;
         let mut anchored = false;
@@ -4721,7 +4768,7 @@ impl HttpChat {
         if no_support {
             // No retrieved source. Do not invite the provider to invent a
             // plausible default, or tell a user they never told us.
-            notes.push("当前可查的私人记录不足以确认这项细节。只说自己目前查不到或不能确定，不猜、不以常识代替、不追问，不声称对方从未说过。用一个自然短句。".into());
+            notes.push("这项个人信息在你可用的上下文里缺失。一句简短的第一人称不确定表达即可，不推断过去，不反问。".into());
             anchored = true;
         } else if lookup && !anchored && !policy.temporal && !injected.is_empty() {
             notes.push("对方在核对私人事实。只依据明确的原话或已确认的记录，所问属性没有证据就说明不确定，不补充别的细节。".into());
@@ -4749,10 +4796,39 @@ impl HttpChat {
             && !reply.text.trim().is_empty()
             && reply.tool_invocations == 0
             && !grounding::unknown(&reply.text)
+            && !grounding::recent_support(&reply.text, message, history)
         {
             reply.text = "我手边没有能确认这件事的记录。".into();
             if let Some(turn) = &slot.pending {
                 turn.guard("insufficient_evidence").await?;
+            }
+        }
+        if fact_lookup
+            && facts.len() == 1
+            && !reply.text.is_empty()
+            && presence::contains(
+                &reply.text,
+                &[
+                    "已经",
+                    "已交",
+                    "已给",
+                    "已送",
+                    "已完成",
+                    "已经做",
+                    "交给了",
+                    "送给了",
+                    "寄给了",
+                    "发给了",
+                ],
+            )
+            && !presence::contains(&facts[0], &["已", "了", "过", "完成", "确认"])
+            && reply.tool_invocations == 0
+            && !anchored
+            && facts[0].chars().count() <= 140
+        {
+            reply.text = format!("你记下的是「{}」。", facts[0]);
+            if let Some(turn) = &slot.pending {
+                turn.guard("status_not_verified").await?;
             }
         }
         // Keep contradictory self-introductions private. The fact-only fallback

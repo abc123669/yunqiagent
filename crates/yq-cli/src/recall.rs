@@ -586,6 +586,7 @@ fn rank(lines: &[Line], q: &str, now: NaiveDate, temporal: bool) -> Option<Readb
             "前者",
         ],
     );
+    let personal = crate::grounding::asks_for_record(q);
     let mut scores = Vec::new();
 
     let looking_back = contains(
@@ -607,7 +608,15 @@ fn rank(lines: &[Line], q: &str, now: NaiveDate, temporal: bool) -> Option<Readb
             continue;
         }
         let age = (now - stamp.with_timezone(&Local).date_naive()).num_days();
-        let match_terms = overlap(&query, text);
+        let mut match_terms = overlap(&query, text);
+        if personal {
+            if text.contains(['？', '?']) || text.ends_with('吗') {
+                continue;
+            }
+            if match_terms == 0 && crate::grounding::nearby(q, text) {
+                match_terms = 1;
+            }
+        }
         let mut score = match_terms.min(8) as i64 * 7;
         let requested = day.is_some_and(|d| d == age);
         if requested {
