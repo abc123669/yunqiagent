@@ -1,7 +1,7 @@
 """Build an offline, left/right-randomized trial. No scoring is performed here."""
 import json,sys,time,secrets,hashlib
 from pathlib import Path
-from rc2_lab import Lab,save,NOW,OPTIONS,MODEL
+from rc2_lab import Lab,PairedInputs,save,NOW,OPTIONS,MODEL
 def render(folder,raw):
     paths=Path(folder)
     blind=paths/"blind";blind.mkdir(exist_ok=True)
@@ -38,6 +38,7 @@ def run(old,new,out,corpus="rc2_trial_cases.json"):
     channels=["oc_book"+str(i) for i in range(20)]
     rows=[]
     with Lab(old,allow=channels) as a, Lab(new,allow=channels) as b:
+        a.paired=b.paired=PairedInputs()
         raw=dict(cases=cases,rows=rows,model=MODEL,options=OPTIONS,revisions={"RC1":a.revision,"RC2":b.revision},
                  case_sha256=hashlib.sha256(cases_path.read_bytes()).hexdigest(),condition="synthetic histories, live local chat model, 422 on one explicitly marked turn, loopback Feishu")
         for i,case in enumerate(cases):
@@ -49,11 +50,13 @@ def run(old,new,out,corpus="rc2_trial_cases.json"):
                 for k,utterance in enumerate(case["turns"]):
                     if k:time.sleep(.72)
                     l.stub=(lambda q:422) if k==case.get("fault") else None
+                    l.case_key=(i,k)
                     offset=round(1000*(NOW()-t0),1)
                     item=l.ask(who,utterance,True)
                     item["offset_ms"]=offset
                     sample[name].append(item)
             rows.append(sample)
+            raw["controls"]=a.paired.stats()
             save(path/"raw.json",raw)
             print(i+1,case["title"],[len(s) for s in sample.values()],flush=True)
     render(path,raw)

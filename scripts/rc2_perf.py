@@ -1,5 +1,5 @@
 """Paired Feishu latency run. All data is synthetic. Keep failures and warmups in the JSON."""
-from rc2_lab import Lab,NOW,MODEL,OPTIONS,save,sid
+from rc2_lab import Lab,PairedInputs,NOW,MODEL,OPTIONS,save,sid
 from pathlib import Path
 import sys,math,statistics,hashlib,os,re
 def quant(v):
@@ -37,6 +37,7 @@ def run(old,new,out):
         limits="Local Ollama, fake Feishu receipt, no physical client. Provider reports prompt and completion tokens, not cached token count. Non-streaming.",
         history=[[1,"user","最近喜欢在路上看点有意思的小事。"],[1,"assistant","好啊，遇到好玩的随时说。"]])
     with Lab(old,allow=channels) as a, Lab(new,allow=channels) as b:
+        a.paired=b.paired=PairedInputs()
         data["revisions"]={"RC1":a.revision,"RC2":b.revision}
         for l in [a,b]:
             l.env.update(RUST_LOG="warn,rc2_timings=info")
@@ -47,6 +48,7 @@ def run(old,new,out):
         def sample(l,key,i,kind,text,block):
             chat=channels[i] if kind=="chat" else ("oc_warm" if kind=="warm" else f"oc_quiet{i}")
             pos=(l.tmp/"log").stat().st_size
+            l.case_key=(kind,block,i)
             turn=l.ask(chat,text)
             mid="om_"+str(l.count)
             elapsed_ms=l.one("select (extract(epoch from (changed_at-received_at))*1000)::float8 from feishu_inbox where message_id=%s",mid)
@@ -72,7 +74,8 @@ def run(old,new,out):
                    prompt_tokens=metric("prompt_eval_count"),output_tokens=metric("eval_count"),
                    model_prefill_ms=metric("prompt_eval_duration",1e6),model_decode_ms=metric("eval_duration",1e6),
                    model_load_ms=metric("load_duration",1e6),cache_tokens=None,memory_ms=timing("memory_ms"),timeline_ms=timing("timeline_ms"),
-                   finish=[m.get("done_reason") for m in metrics],client_visible=None)
+                   finish=[m.get("done_reason") for m in metrics],client_visible=None,
+                   provider_tools=[t.get("function",{}).get("name") for c in calls for t in c.get("reply",{}).get("tool_calls",[])])
             rows.append(r)
         for block in range(10):
             for label,l in ([("RC1",a),("RC2",b)] if block%2==0 else [("RC2",b),("RC1",a)]):
@@ -86,6 +89,7 @@ def run(old,new,out):
             for n,text in enumerate(["行","哈哈哈哈","好","先这样，不用回了","嗯嗯","收到，不用回复"]):
                 sample(l,label,n,"silence",text,10)
         data["summary"]=summarize(rows)
+        data["controls"]=a.paired.stats()
         data["accounting"]={label:dict(total_model_calls=len(l.calls),chat_calls=sum(r["front_calls"] for r in rows if r["version"]==label and r["kind"]=="chat"),
            other_than_turns=len(l.calls)-sum(r["front_calls"] for r in rows if r["version"]==label),embedding_calls=0,life_enabled=False,cache_usage=None)
            for label,l in [("RC1",a),("RC2",b)]}

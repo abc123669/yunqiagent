@@ -55,6 +55,35 @@ def infer(request, model):
     metrics={k:a.get(k) for k in ["eval_count","prompt_eval_count","total_duration","prompt_eval_duration","eval_duration","load_duration","done_reason"]}
     return msg,metrics
 
+class PairedInputs:
+    """One clock display and one result for matching tool calls per synthetic case.
+    The real database and callback timers remain untouched.
+    """
+    def __init__(self):
+        self.clock=None
+        self.tools={}
+        self.observed=[]
+    def apply(self,request,key):
+        request=copy.deepcopy(request)
+        calls={}
+        for msg in request["messages"]:
+            if msg["role"]=="system" and msg.get("content","").startswith("【现在】"):
+                head,sep,tail=msg["content"].partition("\n")
+                self.clock=self.clock or head
+                msg["content"]=self.clock+sep+tail
+            for call in msg.get("tool_calls",[]):
+                calls[call["id"]]=json.dumps(call.get("function"),sort_keys=True,ensure_ascii=False)
+            if msg["role"]=="tool":
+                signature=calls.get(msg.get("tool_call_id"))
+                if signature:
+                    token=(str(key),signature)
+                    if token not in self.tools:self.tools[token]=msg["content"]
+                    msg["content"]=self.tools[token]
+                    self.observed.append(dict(case=key,tool=json.loads(signature)["name"],sha256=hashlib.sha256(msg["content"].encode("utf8")).hexdigest()))
+        return request
+    def stats(self):
+        return dict(clock=self.clock,observed=self.observed,distinct_tool_results=len(self.tools))
+
 class Local(BaseHTTPRequestHandler):
     def log_message(self,*a):pass
     def respond(self, data, code=200):
@@ -84,7 +113,11 @@ class Local(BaseHTTPRequestHandler):
             return self.respond({"code":0,"data":{"message_id":f"om_out_{len(lab.sent)}"}})
         if self.path!="/v1/chat/completions":
             return self.respond({"error":"unexpected route"},404)
-        call=dict(at=NOW(),messages=q["messages"],tools=[t["function"]["name"] for t in q.get("tools",[])],model=lab.model)
+        arrival=NOW()
+        original=q["messages"]
+        if getattr(lab,"paired",None) is not None:q=lab.paired.apply(q,lab.case_key)
+        call=dict(at=arrival,messages=q["messages"],tools=[t["function"]["name"] for t in q.get("tools",[])],model=lab.model)
+        if original!=q["messages"]:call["before_control"]=original
         lab.calls.append(call)
         try:
             if lab.stub:
@@ -234,9 +267,11 @@ class Lab:
         def ms(x):return round(1000*(x-t),2)
         calls=[]
         for call in self.calls[index:]:
-            c={k:v for k,v in call.items() if k not in ["messages","at","done"]}
+            c={k:v for k,v in call.items() if k not in ["messages","at","done","before_control"]}
             c.update(start_ms=ms(call["at"]),end_ms=ms(call.get("done",NOW())))
-            if include_context:c["messages"]=call["messages"]
+            if include_context:
+                c["messages"]=call["messages"]
+                if "before_control" in call:c["before_control"]=call["before_control"]
             calls.append(c)
         sent=[dict(ms=ms(x["at"]),chat=x["chat"],text=x["text"],ack=x["ack"],key=x["key"]) for x in self.sent[send:]]
         return dict(chat=chat,inputs=inputs,state=state,calls=calls,sent=sent,elapsed_ms=ms(NOW()),client_visible=None)
