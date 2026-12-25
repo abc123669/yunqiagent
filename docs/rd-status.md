@@ -4,7 +4,7 @@
 
 ## 2026-12-25 · 上下文与长期记忆
 
-当前独立分支 feat/homecoming-context-memory-codex，基于已确认的 RC1 f12d498a，未发现可核实的 RC2 源码。运行代码 f0c153a，数据库迁移至 039。请先读 [任务与接续](context-tasks.md)、[实测](context-results.md)、[试用和回滚](context-run.md)。以下为历史记录。RC1 24 小时观察在约 21 小时 44 分中断，没有通过，不与其他版本合并。
+当前独立分支 feat/homecoming-context-memory-codex，基于已确认的 RC1 f12d498a，未发现可核实的 RC2 源码。运行代码 6b33ad3，数据库迁移至 039。请先读 [任务与接续](context-tasks.md)、[实测](context-results.md)、[试用和回滚](context-run.md)。以下为历史记录。RC1 24 小时观察在约 21 小时 44 分中断，没有通过，不与其他版本合并。
 
 ## 归途计划 · 2026-12-24 夜间
 

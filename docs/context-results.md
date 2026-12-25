@@ -84,3 +84,8 @@ context_holdout.json 另换题材和提问，开发集修正后才进行一次�
 
 程序 f0c153a 的普通用例 1461/1461，60 条额外数据库用例全部通过。第一轮基线、新版、新版、基线的模拟回显对照，各 200 条，整轮 P95 48.367 → 59.338 ms，超过 10% 门槛。保留此失败。分析发现请求的目标范围内没有有效事实时仍重复启动四路检索和版本检查。改为版本查询同时确认是否存在有效事实，仅在明确为空时省略后续检索。原始历史检索独立。追加 --seed-current 条件确保真实需要的同范围资料不会被跳过。最终交付以最后一次回归和数据为准。
 
+## 最终证据
+
+- 运行源 6b33ad3478bee5606f9d6c9cc3f0863e03440fe6，Windows x64 GNU 试用程序 SHA-256 为 04c8c35081f078c24756347ccccf810cccdaf284bd2b3eb47d35b0cef483acc0。源码中的版本号仍为 0.1.0。
+- 最终工作区 1461 通过，62 忽略。其中 60 个真库用例逐库串行全部通过，两项外部执行器未执行。见 fast-workspace.log、fastpg/results.json、fast-clippy.log、fast-restore.json。Windows 测试夹具显式阻塞读取后限流重试原断言通过。
+- 两种工作负载的 1200 轮对照见 plain1–6、active1–6。真实本机模型回放见 local1.jsonl（base 是旧版，candidate 是中间版）、native-model.jsonl（新提示）、hold-baseline.jsonl、hold-model.jsonl。final-confirm.json 验证原始请求边界、调用次数、超限、向量开销及留出题。在 5 个基础场景和 10 条额外场景逐字核对回放输入，除日期、星期、时刻外，最终请求与预先捕获的回放文件消息及工具相同。实际模型回放其中五道基础场景和三道留出题，未执行模型提出的工具。实测答复和局限见 [候选验收](context-review.md)。

@@ -86,7 +86,7 @@ python scripts/homecoming_loopback.py <程序路径> perf.json
 python scripts/homecoming_loopback.py <程序路径> memory.json --memory
 ```
 
-旧程序用 f12d498 对应 RC1 的可执行文件，去掉 --stress，其余输入一致。基线 capture 命名为 base.wire，包含的只是本脚本临时 HOME 的合成任务、工具定义及默认人格，不保存 HTTP 认证头。不要用个人会话做回放文件。用 --holdout --story-capture stories.wire 可另存留出集请求。--stories 是调试集，--holdout 是冻结首次打分的独立集。默认压测前五条预热，随后一百轮。时间和输入估算以本机原始结果为准，缓存命中未知按未知记录。
+旧程序用 f12d498 对应 RC1 的可执行文件，去掉 --stress，其余输入一致。基线 capture 命名为 base.wire，包含的只是本脚本临时 HOME 的合成任务、工具定义及默认人格，不保存 HTTP 认证头。不要用个人会话做回放文件。用 --holdout --story-capture stories.wire 可另存留出集请求。--stories 是调试集，--holdout 是冻结首次打分的独立集。homecoming_loopback.py 可用 --seed-current 在十个标签分别放入不同的同主题事实，检查必需内容没有被省略、无错人。默认压测前五条预热，随后一百轮。时间和输入估算以本机原始结果为准，缓存命中未知按未知记录。
 
 本地模型对照需自行具备已安装的离线模型与受控回环 Ollama。命令为 python scripts/context_local.py base.wire new.wire answers.jsonl --port 51942 --model <本机已有模型名>。脚本只读取已存在的模型列表，没有下载操作。每个问题独立回放一次模型输出，记录答复和工具名称但不执行工具，不把模型推理过程写入结果。不要用它代替全链路延迟测试。--cases 0,5,6 --only candidate 可只回放留出集对应的三道题。
 
