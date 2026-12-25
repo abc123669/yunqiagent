@@ -3834,11 +3834,13 @@ async fn cmd_serve_api(
         },
     );
 
+    let shutdown = crate::stop::StopSignal::new();
     let handler = Arc::new(HttpChat {
         agent,
         memories: memories.clone(),
         pool: pool.clone(),
         sessions: tokio::sync::Mutex::new(sessions),
+        shutdown: shutdown.clone(),
     });
     // ── 到点提醒的常驻投递 ──
     //
@@ -3883,13 +3885,25 @@ async fn cmd_serve_api(
             }
         } => result?,
         _ = tokio::signal::ctrl_c() => {
-            println!("\n（收到 Ctrl-C，写会话归档后退出）");
+            // 先触发关停信号让在途轮次收手（#175）：只停 accept 循环的话，
+            // 在途的工具调用会在收到 Ctrl-C 后继续执行，归档还要等它跑完。
+            shutdown.trigger();
+            println!("\n（收到 Ctrl-C，停下在途请求，写会话归档后退出）");
         }
     }
 
     // 每条用过的会话各写一份归档：脚本那条不该被手机那条顶掉。
-    for (id, history, unfinished, total) in handler.archives().await {
-        archive_session_summary(&memories, "api", id, &history, &unfinished, total).await;
+    // 等锁有上限：非流式模型调用不与关停信号竞争，若它一直不回来，
+    // 归档让位于及时退出，而不是把进程拖到请求自然跑完（#175）。
+    match tokio::time::timeout(std::time::Duration::from_secs(5), handler.archives()).await {
+        Ok(archives) => {
+            for (id, history, unfinished, total) in archives {
+                archive_session_summary(&memories, "api", id, &history, &unfinished, total).await;
+            }
+        }
+        Err(_) => {
+            eprintln!("（在途请求 5 秒内未收手，跳过本次归档直接退出）");
+        }
     }
     Ok(())
 }
@@ -3961,6 +3975,7 @@ async fn cmd_serve_telegram(
         memories: memories.clone(),
         pool: pool.clone(),
         sessions: tokio::sync::Mutex::new(ApiSessions::new(API_SESSION_CAP)),
+        shutdown: crate::stop::StopSignal::new(),
     });
 
     // 和 serve-api 一样是长进程：设下的提醒不该等到下一条消息才响。
@@ -4158,6 +4173,7 @@ async fn cmd_serve_feishu(
         memories: memories.clone(),
         pool: pool.clone(),
         sessions: tokio::sync::Mutex::new(ApiSessions::new(API_SESSION_CAP)),
+        shutdown: crate::stop::StopSignal::new(),
     });
 
     // 语音转写与 Telegram 侧同一套：配了 `YQ_STT_URL` 就把语音留言转成文字再进
@@ -4337,6 +4353,11 @@ struct HttpChat {
     memories: Memories,
     pool: sqlx::PgPool,
     sessions: tokio::sync::Mutex<ApiSessions>,
+    /// 进程级关停信号：serve-api 收到 Ctrl-C 时触发，在途轮次随之收手
+    /// （流式调用与工具执行都与它竞争），排队请求进 `respond` 后立即
+    /// 以「已被中断」返回，不再把关停拖到全部跑完（#175）。
+    /// serve-telegram / serve-feishu 不触发它，行为不变。
+    shutdown: crate::stop::StopSignal,
 }
 
 impl HttpChat {
@@ -4411,7 +4432,7 @@ impl api::ChatHandler for HttpChat {
                             );
                         }
                     },
-                    crate::stop::StopSignal::new(),
+                    self.shutdown.clone(),
                 )
                 .await
             {
