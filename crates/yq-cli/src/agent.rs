@@ -1453,7 +1453,7 @@ impl Agent {
             // 字符串，需解析成 Value；解析失败走 preset 失败结果回灌）。
             // 文本路径：parse_tool_calls 解析 <tool_call> 块，行为与旧版一致。
             let native_calls = response.first_tool_calls();
-            let items: Vec<ToolCallItem> = if !native_calls.is_empty() {
+            let mut items: Vec<ToolCallItem> = if !native_calls.is_empty() {
                 let mut v = Vec::with_capacity(native_calls.len());
                 for c in native_calls {
                     // arguments 是 JSON 字符串：严格解析失败再走一次控制字符修复
@@ -1523,6 +1523,33 @@ impl Agent {
                     } else {
                         "这项操作还没执行。请明确说一下要变更的内容和范围。".to_string()
                     };
+                    break;
+                }
+            }
+            if let Some(turn) = &self.turn {
+                let mut refusal = None;
+                for item in &mut items {
+                    if item.call.tool == "todo"
+                        && !crate::confirm::exact_update(
+                            user,
+                            &item.call.arguments,
+                            &self.todo_snapshot(),
+                        )
+                    {
+                        refusal = Some(
+                            "清单还没改。请把要追加的原文或要完成的那一项说清楚，我会保留其他条目。",
+                        );
+                    }
+                    if item.call.tool == "remind"
+                        && !turn
+                            .complete_reminder_id(&mut item.call.arguments, user)
+                            .await?
+                    {
+                        refusal = Some("我还没改提醒。请说一下具体是哪条、要改成什么时间。");
+                    }
+                }
+                if let Some(reason) = refusal {
+                    final_text = reason.into();
                     break;
                 }
             }

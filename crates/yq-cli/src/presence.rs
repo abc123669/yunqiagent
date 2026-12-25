@@ -81,6 +81,7 @@ impl Policy {
                 "等你",
                 "选一个",
                 "接着说",
+                "接着讲",
                 "说完",
                 "需要你",
             ],
@@ -108,17 +109,29 @@ impl Policy {
             ],
         );
         let answered = !prior.is_empty() && !pending;
-        let close = private
-            && answered
-            && ((receipt
-                && (closing
-                    || !contains(
-                        prior,
-                        &[
-                            "待办", "提醒", "清单", "继续", "等会", "稍后", "打算", "要我",
-                        ],
-                    )))
-                || (laugh && closing));
+        let unfinished_story = history
+            .iter()
+            .rev()
+            .find(|m| m.role == Role::User)
+            .is_some_and(|m| {
+                contains(
+                    &m.content,
+                    &[
+                        "还没讲完",
+                        "我还没说完",
+                        "后面还有",
+                        "让我讲完",
+                        "等我说完",
+                        "我先说完",
+                        "没讲完",
+                    ],
+                )
+            });
+        let close = (private && laugh && unfinished_story)
+            || private
+                && answered
+                && ((receipt && (closing || !contains(prior, &["待办", "清单", "继续", "要我"])))
+                    || (laugh && closing));
         // Silence never follows a bare user question, a request, an unacknowledged
         // prior user message, a quote, or a pending decision.
         let optional = private
@@ -267,6 +280,8 @@ impl Policy {
                 t,
                 &[
                     "待办",
+                    "第二项",
+                    "第一项",
                     "清单",
                     "任务列表",
                     "打个勾",

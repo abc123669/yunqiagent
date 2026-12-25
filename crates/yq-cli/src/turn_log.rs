@@ -61,6 +61,72 @@ impl Turn {
         self.version.load(Ordering::Acquire)
     }
 
+    pub async fn confirmed_index(&self) -> Result<Option<usize>> {
+        // The latest two rows are the current user message and our empty
+        // outbound slot. The offer must be the row immediately preceding both.
+        let offer=sqlx::query_scalar::<_,Value>("SELECT tool_calls->'offer' FROM sessions
+            WHERE session_id=$1 AND id=(SELECT id FROM sessions WHERE session_id=$1 AND id<$2 ORDER BY id DESC OFFSET 1 LIMIT 1)
+            AND role='assistant' AND tool_calls->>'delivery'='accepted' AND tool_calls->'offer' IS NOT NULL
+            AND created_at BETWEEN now()-interval '10 minutes' AND now()")
+            .bind(self.session).bind(self.row).fetch_optional(&self.pool).await?;
+        Ok(offer
+            .filter(|o| o["revision"].as_i64() == Some(self.version() - 1))
+            .and_then(|o| o["index"].as_u64())
+            .and_then(|v| usize::try_from(v).ok()))
+    }
+
+    pub async fn complete_reminder_id(&self, args: &mut Value, user: &str) -> Result<bool> {
+        use crate::presence::contains;
+        match args["action"].as_str() {
+            Some("reschedule" | "cancel") => {
+                let candidates=sqlx::query_as::<_,(Uuid,String)>("SELECT r.id,r.content FROM life_reminders r JOIN companion_peers p
+                    ON r.session_key='feishu:'||p.chat_id WHERE p.session_id=$1 AND r.status='pending' ORDER BY r.due_at LIMIT 51")
+                    .bind(self.session).fetch_all(&self.pool).await?;
+                let mut matches = candidates.iter().filter(|(key, body)| {
+                    user.contains(key.to_string().as_str())
+                        || user.contains(body.as_str())
+                        || (candidates.len() == 1
+                            && contains(
+                                user,
+                                &[
+                                    "这个",
+                                    "那个",
+                                    "刚才",
+                                    "这条",
+                                    "上个",
+                                    "上条",
+                                    "上一个",
+                                    "上一条",
+                                    "该提醒",
+                                ],
+                            ))
+                });
+                let Some((key, _)) = matches.next() else {
+                    return Ok(false);
+                };
+                if matches.next().is_some() || candidates.len() > 50 {
+                    return Ok(false);
+                }
+                args["id"] = json!(key);
+                Ok(true)
+            }
+            Some("add") => Ok(args["content"]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty() && user.contains(s.trim()))),
+            _ => Ok(true),
+        }
+    }
+
+    pub async fn effect_state(&self) -> Result<Option<String>> {
+        Ok(sqlx::query_scalar(
+            "SELECT tool_calls#>>'{effect,state}' FROM sessions WHERE id=$1 AND session_id=$2",
+        )
+        .bind(self.row)
+        .bind(self.session)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
     pub async fn reserve(&self, tool: &str, op: &str) -> Result<()> {
         let n = sqlx::query(
             "UPDATE sessions s SET tool_calls=tool_calls||$4::jsonb

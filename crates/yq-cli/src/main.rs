@@ -26,6 +26,7 @@ mod agent;
 mod api;
 mod checkpoint;
 mod config;
+mod confirm;
 mod continuity;
 mod delivery;
 mod desktop;
@@ -4499,7 +4500,13 @@ impl HttpChat {
         }
         let before = slot.history.len();
         if self.channel == "feishu" {
-            let refs = serde_json::json!({"memory_ids":referenced,"source_ids":source_ids});
+            let proposal = if private {
+                confirm::propose(message, &slot.todos)
+            } else {
+                None
+            };
+            let refs = serde_json::json!({"memory_ids":referenced,"source_ids":source_ids,
+                "offer":confirm::receipt(proposal,slot.revision)});
             let (turn, note) = turn_log::Turn::begin(
                 &self.pool,
                 slot.id,
@@ -4516,11 +4523,22 @@ impl HttpChat {
             slot.revision = turn.version();
             let turn = Arc::new(turn);
             slot.pending = Some(turn.clone());
-            agent.turn = Some(turn);
+            agent.turn = Some(turn.clone());
             slot.history.push(Message::user_with_images(
                 message.to_string(),
                 images.clone(),
             ));
+            if private
+                && let Some(action) =
+                    confirm::transition(&turn, message, proposal, &mut slot.todos).await?
+            {
+                slot.revision = turn.version();
+                return Ok(Draft::Say(action));
+            }
+        }
+        if policy.todo || presence::contains(message, &["清单", "待办", "第几项", "第几条"])
+        {
+            notes.push(format!("此刻清单的完整状态，以它为准，索引从1开始。更新须有工具回执，新增必须保留已有条目。数据 {:?}",serde_json::to_string(&slot.todos)?));
         }
         let history = &slot.history[before.saturating_sub(18)..before];
         if history.iter().rev().take(6).any(|m| {
@@ -4536,7 +4554,7 @@ impl HttpChat {
             );
         }
         let extra = notes.join("\n");
-        let reply = agent
+        let mut reply = agent
             .respond_attached(
                 history,
                 &injected,
@@ -4549,6 +4567,44 @@ impl HttpChat {
             )
             .await?;
         let todos = agent.todo_snapshot();
+        if let Some(turn) = &slot.pending
+            && (policy.receipt || policy.todo || policy.remind || reply.tool_invocations > 0)
+        {
+            let state = turn.effect_state().await?;
+            let claims = presence::contains(
+                &reply.text,
+                &[
+                    "已完成",
+                    "完成了",
+                    "已改",
+                    "改好了",
+                    "已设",
+                    "设好了",
+                    "已添加",
+                    "加好了",
+                    "已更新",
+                    "改成了",
+                    "已标",
+                    "标记了",
+                    "勾掉了",
+                    "已取消",
+                    "已删除",
+                    "会提醒你",
+                    "到时候叫你",
+                    "到时提醒你",
+                    "已记下",
+                ],
+            );
+            if state.as_deref() == Some("failed") {
+                reply.text = "刚才这项操作没成功，没有确认变更。".into();
+            } else if state.is_none()
+                && claims
+                && (policy.receipt || policy.todo || policy.remind)
+                && reply.tool_invocations == 0
+            {
+                reply.text = "我没有执行新操作。要改哪一项，请把内容和范围说清楚。".into();
+            }
+        }
         let evidence = serde_json::json!({"tool_trace":reply.tool_trace});
         if self.channel != "feishu" {
             let mut tx = self.pool.begin().await?;
