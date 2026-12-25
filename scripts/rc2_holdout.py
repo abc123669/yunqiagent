@@ -2,8 +2,9 @@
 import json,sys,hashlib
 from pathlib import Path
 from rc2_lab import Lab,save,sid,MODEL,OPTIONS
-def run(exe,dst):
-    f=Path(__file__).with_name("rc2_holdout.json")
+def run(exe,dst,suite="rc2_holdout.json"):
+    if Path(dst).exists():raise ValueError("use a new output path")
+    f=Path(__file__).with_name(suite)
     items=json.loads(f.read_text(encoding="utf8"))
     assert len(items)==30 and len(set(c["id"] for c in items))==30
     rows=[]
@@ -44,9 +45,9 @@ def run(exe,dst):
                 expected_retrieved=includes(str(picked)),expected_injected=includes(inj),expected_context=includes(context),
                 expected_answer=includes(final),excluded_from_context=not any(x in context for x in c.get("forbid",[])),
                 excluded_from_answer=not any(x in final for x in c.get("forbid",[])),answer=final,
-                needs_manual_semantics=True,turn=result)
+                raw_model_text=(result['calls'][-1].get("reply",{}).get("content") if result["calls"] else None),
+                guard=evidence.get("guard"),needs_manual_semantics=True,turn=result)
             rows.append(record)
             save(dst,data)
             print(c["id"],record["expected_retrieved"],record["expected_injected"],record["expected_answer"],record["excluded_from_context"],final[:170],flush=True)
 if __name__=="__main__":run(*sys.argv[1:])
-
