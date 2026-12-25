@@ -320,6 +320,7 @@ pub struct Agent {
     discovery: crate::budget::Discovery,
     tools: ToolRegistry,
     prefix: Arc<StaticPrefix>,
+    native_prefix: Option<StaticPrefix>,
     config: AgentConfig,
     /// 累计用量（跨轮次累加，供 `/usage` 查询）
     usage: Arc<std::sync::Mutex<UsageStats>>,
@@ -543,6 +544,7 @@ impl Agent {
         Ok(Self {
             llm,
             discovery: Default::default(),
+            native_prefix: None,
             tools,
             prefix,
             config,
@@ -576,6 +578,9 @@ impl Agent {
         if prefix.sha256() == self.prefix.sha256() {
             return false;
         }
+        if self.native_prefix.is_some() {
+            self.native_prefix = prefix.native_variant(&ToolRegistry::render_for_remote_chat());
+        }
         self.prefix = prefix;
         true
     }
@@ -591,6 +596,9 @@ impl Agent {
     }
 
     pub fn restrict_companion_tools(&mut self) {
+        self.native_prefix = self
+            .prefix
+            .native_variant(&ToolRegistry::render_for_remote_chat());
         self.tools.retain(yq_core::tools::REMOTE_CHAT_TOOLS);
         self.native_tools = build_tools_array(&self.tools.definitions());
     }
@@ -1204,9 +1212,14 @@ impl Agent {
                 .await;
             llm_cfg.max_tokens = llm_cfg.max_tokens.min(window.output);
             let policy = window.compaction(&self.config.compaction);
+            let prefix = if want_native {
+                self.native_prefix.as_ref().unwrap_or(&self.prefix)
+            } else {
+                &self.prefix
+            };
             let build = |h: &[Message], at: usize, mem: &[String]| {
                 build_turn_request(
-                    &self.prefix,
+                    prefix,
                     mem,
                     Some(&merged_context),
                     h,
@@ -1977,7 +1990,16 @@ impl Agent {
         Ok(AgentReply {
             text: final_text,
             tool_invocations,
-            prefix_sha256: self.prefix.sha256().to_string(),
+            prefix_sha256: if self.config.tool_protocol != ToolProtocol::Text && !native_downgraded
+            {
+                self.native_prefix
+                    .as_ref()
+                    .unwrap_or(&self.prefix)
+                    .sha256()
+                    .to_string()
+            } else {
+                self.prefix.sha256().to_string()
+            },
             // 纯函数组装：空轮次得空串，超 600 字符截断（不撑爆下一轮上下文）
             tool_trace: assemble_tool_trace(&trace_entries),
             compacted_history: compacted_base,
