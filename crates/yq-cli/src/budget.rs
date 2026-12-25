@@ -330,16 +330,23 @@ mod tests {
     }
 
     #[test]
-    fn context_caps_shrink_results_without_touching_task_or_ids(){
-        use yq_core::message::{Message,ToolResult};
-        let mut history=vec![Message::user("核实故障原因"),Message::assistant(""),
-            Message::tool(ToolResult{tool_call_id:"pair".into(),tool_name:"read".into(),
-            content:format!("BEGIN{}END","输出".repeat(15000)),is_error:false})];
-        assert!(shrink_results(&mut history,0,300));
-        assert_eq!(history[0].content,"核实故障原因");
-        let result=history[2].tool_result.as_ref().unwrap();
-        assert_eq!(result.tool_call_id,"pair");
+    fn context_caps_shrink_results_without_touching_task_or_ids() {
+        use yq_core::message::{Message, ToolResult};
+        let mut history = vec![
+            Message::user("核实故障原因"),
+            Message::assistant(""),
+            Message::tool(ToolResult {
+                tool_call_id: "pair".into(),
+                tool_name: "read".into(),
+                content: format!("BEGIN{}END", "输出".repeat(15000)),
+                is_error: false,
+            }),
+        ];
+        assert!(shrink_results(&mut history, 0, 300));
+        assert_eq!(history[0].content, "核实故障原因");
+        let result = history[2].tool_result.as_ref().unwrap();
+        assert_eq!(result.tool_call_id, "pair");
         assert!(result.content.starts_with("BEGIN") && result.content.ends_with("END"));
-        assert!(result.content.chars().count()<=300);
+        assert!(result.content.chars().count() <= 300);
     }
 }
