@@ -91,4 +91,3 @@ def run(old,new,out):
            for label,l in [("RC1",a),("RC2",b)]}
         save(out,data)
 if __name__=="__main__":run(*sys.argv[1:])
-

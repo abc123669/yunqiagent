@@ -40,4 +40,3 @@ if __name__=="__main__":
     p.add_argument("directory")
     a=p.parse_args()
     build(a.revision,a.directory)
-

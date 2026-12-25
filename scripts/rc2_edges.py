@@ -179,4 +179,3 @@ def run(binary,out):
                dict(rows=rows,emitted=emitted))
     if not all(result["checks"].values()):raise SystemExit("see failed checks")
 if __name__=="__main__":run(*sys.argv[1:])
-

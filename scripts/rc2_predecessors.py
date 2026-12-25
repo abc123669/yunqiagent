@@ -73,4 +73,3 @@ def run(rc1,gem,rc2,dst):
     for path,name in [(rc1,"RC1"),(gem,"Gemini"),(rc2,"RC2")]:
         with Lab(path,stub=lambda q:"已经开了。") as l:measure(l,name)
 if __name__=="__main__":run(*sys.argv[1:])
-

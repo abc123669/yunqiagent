@@ -110,4 +110,3 @@ def story(binary,out):
     if not all(data["checks"].values()):raise SystemExit("incomplete story: inspect checks")
 if __name__=="__main__":
     story(*sys.argv[1:])
-

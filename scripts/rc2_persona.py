@@ -40,4 +40,3 @@ def run(binary,out):
         save(out,results)
         print("compactions",results["compaction_requests"],flush=True)
 if __name__=="__main__":run(*sys.argv[1:])
-

@@ -58,4 +58,3 @@ def run(old,new,out):
             print(i+1,case["title"],[len(s) for s in sample.values()],flush=True)
     render(path,raw)
 if __name__=="__main__":run(*sys.argv[1:])
-
