@@ -100,7 +100,7 @@ app=None
 
 
 def command(*cmd):
-    sp.run(cmd,cwd=home,env=env,stdin=sp.DEVNULL,stdout=sp.DEVNULL,stderr=sp.DEVNULL,check=True,timeout=90)
+    sp.run(cmd,cwd=home,env=env,stdin=sp.DEVNULL,stdout=sp.DEVNULL,stderr=sp.DEVNULL,check=True,timeout=300 if cmd[0]=='initdb' else 90)
 
 
 def db(on):
