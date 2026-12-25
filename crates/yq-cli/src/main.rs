@@ -4484,10 +4484,12 @@ impl HttpChat {
         let memory_ms = start_recall.elapsed().as_secs_f64() * 1000.;
         let scan = std::time::Instant::now();
         let mut source_ids = Vec::new();
+        let mut focus = None;
         match recall::read(&self.pool, slot.id, policy, message).await {
-            Ok(Some((block, ids))) => {
-                injected.push(block);
-                source_ids = ids;
+            Ok(Some(block)) => {
+                injected.push(block.excerpts);
+                source_ids = block.ids;
+                focus = block.guidance;
             }
             Ok(None) => {}
             Err(e) => tracing::warn!(%e,"回读失败，不能假定旧记录存在"),
@@ -4552,6 +4554,23 @@ impl HttpChat {
                 "你提过的建议只是建议。除非用户亲口说做了，不能说用户已经照做或宣称效果。"
                     .to_string(),
             );
+        }
+        if let Some(guide) = focus {
+            notes.push(guide);
+        }
+        if policy.temporal
+            && presence::contains(message, &["当初", "现在还", "值得", "有必要", "现在呢"])
+        {
+            notes.push(
+                "先区分当时的动机和现在的条件。用最新一条有关限制判断可行性，不假定限制消失。"
+                    .into(),
+            );
+        }
+        if presence::contains(message, &["继续", "接着", "然后呢"]) {
+            notes.push("对方现在就在接着聊，直接推进上次留下的选择，不要再约明天。若有取舍，给你自己的倾向和一个关键依据。一般用两句话，除非这次要详细内容。".into());
+        }
+        if presence::contains(message, &["原样", "照抄", "逐字"]) {
+            notes.push("本轮是逐字引用。只发所指定的原文，不加引号、引导语、承诺或解释。".into());
         }
         let extra = notes.join("\n");
         let mut reply = agent

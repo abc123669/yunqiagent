@@ -1253,10 +1253,11 @@ impl Agent {
                     let notice = m.pop().unwrap();
                     // Keep supporting material next to the current human turn,
                     // without splitting the native assistant-call / tool-result pair.
-                    let mut dynamic = vec![notice];
+                    let mut dynamic = Vec::new();
                     while m.get(1).is_some_and(|v| v.role == "system") {
                         dynamic.push(m.remove(1));
                     }
+                    dynamic.push(notice);
                     let at = m.iter().rposition(|v| v.role == "user").unwrap_or(1);
                     m.splice(at..at, dynamic);
                 }
