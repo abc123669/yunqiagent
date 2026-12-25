@@ -11,6 +11,7 @@ p.add_argument("out",type=Path)
 p.add_argument("--port",type=int,default=51942)
 p.add_argument("--model",default="rafw007/qwen35-claude-coder:4b")
 p.add_argument("--only",choices=["base","candidate"])
+p.add_argument("--cases",default="2,3,0,1,4")
 args=p.parse_args()
 opener=build_opener(ProxyHandler({}))
 base=f"http://127.0.0.1:{args.port}"
@@ -18,7 +19,7 @@ assert args.model in {m["name"] for m in json.load(opener.open(base+"/api/tags",
 samples=[json.loads(path.read_text(encoding="utf8")) for path in (args.baseline,args.candidate)]
 assert not args.out.exists()
 with args.out.open("x",encoding="utf-8") as out:
-    for pos,case in enumerate([2,3,0,1,4]):
+    for pos,case in enumerate(map(int,args.cases.split(","))):
         for index in [pos%2,1-pos%2]:
             if args.only and args.only!=["base","candidate"][index]:
                 continue

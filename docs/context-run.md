@@ -68,3 +68,26 @@ $env:RUST_LOG='info'
 停所有写入进程。用 `pg_dump -Fc -f before-context.dump <旧库>` 和单独的 HOME 备份保留旧版。用 `createdb hc_context_trial`、`pg_restore --exit-on-error -d hc_context_trial before-context.dump` 还原副本。将 DATABASE_URL 切到副本后执行 `yunqiagent migrate` 两次。035 建原文 GIN 索引，旧库较大时需要额外磁盘和建索引时间；036 私聊授权，037 图片，038 时间关系，039 自然接续许可。不要混用旧写进程。
 
 回滚时停新版，备份当前新库，在另一个空库还原 before-context.dump，恢复原配置、人格和对应旧程序，确认授权、遗忘与待发差异后再切换。不要删除迁移表记录或直接在新库上运行旧二进制。升级后新增和删除的资料不会自动回灌到旧备份。
+
+## 可重复实验
+
+先为每个试验准备全新且可丢弃的本机库。合成接口脚本只允许 127.0.0.1 的 hc_ctx_ 前缀库，并会迁移和写入样本。下面各行的 YQ_TEST_DATABASE_URL 需要分别切换到不同空库。不要用生产库。测试前设置独立 HOME；确认 shell 内没有真实模型、向量及外部执行器变量。
+
+```powershell
+cargo fmt --all -- --check
+cargo clippy --workspace --locked --all-targets -- -D warnings
+cargo test --workspace --locked -- --test-threads=1
+cargo test --workspace --locked context_ -- --include-ignored --nocapture --test-threads=1
+python scripts/context_watermarks.py
+python scripts/context_wire.py <程序路径> wire.json --stress --cost --capture new.wire
+python scripts/context_wire.py <程序路径> stories.json --stories
+python scripts/context_wire.py <程序路径> holdout.json --holdout
+python scripts/homecoming_loopback.py <程序路径> perf.json
+python scripts/homecoming_loopback.py <程序路径> memory.json --memory
+```
+
+旧程序用 f12d498 对应 RC1 的可执行文件，去掉 --stress，其余输入一致。基线 capture 命名为 base.wire，包含的只是本脚本临时 HOME 的合成任务、工具定义及默认人格，不保存 HTTP 认证头。不要用个人会话做回放文件。用 --holdout --story-capture stories.wire 可另存留出集请求。--stories 是调试集，--holdout 是冻结首次打分的独立集。默认压测前五条预热，随后一百轮。时间和输入估算以本机原始结果为准，缓存命中未知按未知记录。
+
+本地模型对照需自行具备已安装的离线模型与受控回环 Ollama。命令为 python scripts/context_local.py base.wire new.wire answers.jsonl --port 51942 --model <本机已有模型名>。脚本只读取已存在的模型列表，没有下载操作。每个问题独立回放一次模型输出，记录答复和工具名称但不执行工具，不把模型推理过程写入结果。不要用它代替全链路延迟测试。--cases 0,5,6 --only candidate 可只回放留出集对应的三道题。
+
+运行 scripts/homecoming_restore.py <旧程序> <新程序> 时显式设置 HC_DISPOSABLE=yes 及 YQ_TEST_DATABASE_URL；需一次性本机 PostgreSQL、pgvector 及有权创建和删除该脚本自建库的角色。脚本得到新库、旧库的独立备份和回滚摘要对照。scripts/homecoming_pg.py <新证据目录> 可批量运行注明需要 YQ_TEST_DATABASE_URL 的忽略用例，变量要求见 homecoming-results.md。Windows 上此脚本与另一个会重链接同一二进制的 cargo 进程不能同时运行。

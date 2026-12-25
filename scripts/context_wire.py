@@ -22,6 +22,7 @@ parser.add_argument("--capture",type=Path,help="Save the synthetic request messa
 parser.add_argument("--cost",action="store_true")
 parser.add_argument("--stories",action="store_true")
 parser.add_argument("--holdout",action="store_true")
+parser.add_argument("--story-capture",type=Path,help="Write synthetic story requests for offline replay")
 args = parser.parse_args()
 binary = str(args.binary.resolve(strict=True))
 url = os.environ["YQ_TEST_DATABASE_URL"]
@@ -176,6 +177,7 @@ with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(("127.0.0.1",0),C
                 roles=[m['role'] for m in data['messages']],history_lines=raw.count('花市'),
                 evidence=[k for k in ["青灰","米白","120GB","256GB"] if k in raw]))
         stories=[]
+        captured=[]
         for case in cases:
             pos=len(requests)
             req=Request("http://"+addr+"/v1/chat",json.dumps({"session":"story-"+case["id"],"message":case["q"]}).encode(),
@@ -183,6 +185,7 @@ with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(("127.0.0.1",0),C
             t=time.perf_counter()
             answer=json.load(opener.open(req,timeout=35))["reply"]
             text=json.dumps(requests[-1]["messages"],ensure_ascii=False)
+            captured.append(dict(messages=requests[-1]["messages"],tools=requests[-1].get("tools",[])))
             stories.append(dict(case=case["id"],question=case["q"],calls=len(requests)-pos,ms=round((time.perf_counter()-t)*1000,2),
                 missing=[w for w in case["needed"] if w not in text],unexpected=[w for w in case.get("exclude",[]) if w in text],
                 ambiguous_hint="多个对象" in text,has_sources="原话出处" in text,chars=len(text)))
@@ -230,6 +233,8 @@ with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(("127.0.0.1",0),C
                 common_bytes=common(*(json.dumps(d["messages"],ensure_ascii=False,separators=(",",":")).encode() for d in [a,b])),
                 stable_tools=a.get("tools")==b.get("tools"),system_chars=len(a["messages"][0]["content"]),
                 calls=len(requests),cached_tokens=None,actual_tokens=None,rows=rows)
+    if args.story_capture:
+        args.story_capture.write_text(json.dumps(captured,ensure_ascii=False),encoding="utf8")
     if args.capture:
         args.capture.write_text(json.dumps([dict(messages=req["messages"],tools=req.get("tools",[])) for req in requests[:5]],ensure_ascii=False),encoding="utf8")
     args.output.write_text(json.dumps(result,ensure_ascii=False,indent=2),encoding="utf8")
