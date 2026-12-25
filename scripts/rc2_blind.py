@@ -30,9 +30,9 @@ def render(folder,raw):
     payload=json.dumps(book,ensure_ascii=False).replace("<",r"\u003c")
     (blind/"打开盲评.html").write_text(template.replace("__ANONYMOUS_BOOK__",payload),encoding="utf8")
 
-def run(old,new,out):
+def run(old,new,out,corpus="rc2_trial_cases.json"):
     path=Path(out);path.mkdir(parents=True,exist_ok=False)
-    cases_path=Path(__file__).with_name("rc2_blind_cases.json")
+    cases_path=Path(__file__).with_name(corpus)
     cases=json.loads(cases_path.read_text(encoding="utf8"))
     assert len(cases)==20
     channels=["oc_book"+str(i) for i in range(20)]
