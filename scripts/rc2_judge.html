@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'none'; img-src data:">
+<title>如果是你，会想接着聊吗？ · 小云对话盲评</title>
+<style>
+:root{color-scheme:light;--ink:#182f4a;--blue:#215fa0;--line:#cbd9e7;--gray:#4c647c;--sky:#f0f5fa;--leaf:#1b6b60;--bubble:#daebff}
+*{box-sizing:border-box}body{margin:0;background:var(--sky);font:16px/1.65 "Microsoft YaHei UI","PingFang SC",sans-serif;color:var(--ink)}
+header,main,footer{width:min(1100px,94%);margin:auto}
+header,.line,.nav,.mini,.lead,.grades,.marks,.winner{display:flex;align-items:center}
+header{justify-content:space-between;min-height:70px;gap:1em;flex-wrap:wrap;padding:14px 0}
+.logo{display:flex;align-items:center;gap:10px;font-size:17px;font-weight:700}
+.logo svg{display:block;width:37px;height:32px}button,select,input,textarea{font:inherit;color:inherit}button,select,.pick{background:#fff;border:1px solid var(--line);padding:7px 13px;border-radius:8px;cursor:pointer;line-height:1.45;font-size:.91rem}
+button:disabled{opacity:.5;cursor:default}button:hover:not(:disabled),.pick:hover,select:hover{border-color:var(--blue)}:focus-visible{outline:3px solid #3783cc;outline-offset:3px}
+button[aria-pressed=true],button.primary{background:var(--blue);color:white;border-color:var(--blue)}
+.mini,.nav{gap:8px;flex-wrap:wrap}.mini{font-size:.85rem}.mini span,#status,.sub,footer{color:var(--gray);font-size:13px}
+#steps{display:grid;grid-template-columns:repeat(20,1fr);gap:5px;margin-bottom:26px}
+#steps button{padding:5px 0;background:transparent;border:0;border-top:4px solid var(--line);border-radius:1px;font-size:.86rem;color:var(--gray);font-variant-numeric:tabular-nums}
+#steps button.done{border-top-color:var(--leaf);color:var(--leaf)}#steps button[aria-current=true]{background:var(--ink);color:white;border-color:var(--ink)}
+.lead{align-items:baseline;gap:15px;flex-wrap:wrap}h1{font:700 clamp(25px,3.4vw,35px)/1.42 "Source Han Serif SC","Songti SC","SimSun",serif;margin:0}h2,h3{font-size:1rem;margin:0}
+#progress{color:var(--leaf);margin-left:auto;font-size:.9rem}
+#context{padding:14px 18px;background:#fff;border-radius:10px;line-height:1.8;margin-top:16px}
+.old{display:grid;grid-template-columns:88px 50px 1fr;align-items:baseline;font-size:.93rem}
+.old span:first-child,.old span:nth-child(2){font-size:.81rem;color:var(--gray)}
+.fork{height:28px;background:linear-gradient(var(--line),var(--line)) center top/2px 12px no-repeat;position:relative}
+.fork:after{content:"";position:absolute;inset:11px 25% 0;border:2px solid var(--line);border-bottom:0;border-radius:9px 9px 0 0}
+.pair{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:22px}
+.thread{padding:0 16px 14px;border-radius:12px;background:#e5eef8;overflow-wrap:anywhere}
+.thread h2{display:flex;align-items:center;justify-content:center;gap:8px;padding:10px 0;color:var(--blue);font-size:.95rem}
+.event{display:flex;flex-direction:column;align-items:flex-start;margin-bottom:12px}
+.event time{color:var(--gray);font-size:.74rem;font-variant-numeric:tabular-nums;margin:0 3px 3px}
+.bubble{background:white;border-radius:3px 15px 15px;padding:10px 14px;max-width:95%;white-space:pre-wrap;line-height:1.78}
+.event.me{align-items:flex-end}.me .bubble{background:var(--bubble);border:1px solid #c4dcf7;border-radius:15px 3px 15px 15px}
+.event.empty{align-items:center;color:var(--gray);font-size:.85rem;padding-top:7px}.empty .bubble{background:none;padding:0}
+.judge{background:#fff;padding:18px 22px;border-radius:12px;margin:20px 0 10px}
+.line{justify-content:space-between;gap:8px;flex-wrap:wrap}
+.marks{gap:5px;justify-content:flex-start;flex-wrap:wrap}.marks button{min-width:35px;padding:6px 8px}
+.grades{justify-content:space-between;gap:6px;flex-wrap:wrap;padding:5px 0}.grades span{font-size:.9rem}
+.sheet{margin:14px 0;border-top:1px solid #dfe9f3;padding-top:9px}.sheet section+section{border-left:1px solid var(--line);padding-left:20px}
+.overall{font-weight:700}.overall .marks button{border-color:#9fb9d4}
+.winner{gap:8px;flex-wrap:wrap;margin-top:10px}.winner strong{margin-right:6px}
+textarea{display:block;border-radius:8px;border:1px solid var(--line);width:100%;min-height:62px;resize:vertical;padding:8px 10px;margin-top:14px}
+.nav{justify-content:space-between;margin:17px 0}
+footer{padding:0 0 45px;line-height:1.9}details{margin-top:10px}summary{cursor:pointer;color:var(--blue)}
+#message{color:var(--leaf);margin-top:6px;white-space:pre-line}small{font-size:.82rem}
+@media(max-width:800px){.pair{gap:10px}.thread{padding:0 10px 8px}.grades{display:block}.marks{gap:4px}.marks button{min-width:31px;padding:6px}.sheet section+section{padding-left:9px}.judge{padding:12px}#steps{grid-template-columns:repeat(10,1fr);margin-bottom:18px}.mini{width:100%}.event{font-size:.9rem}.old{grid-template-columns:59px 40px 1fr}.lead{gap:8px}#progress{margin-left:0}#context{padding:10px}}
+@media(max-width:540px){.pair{grid-template-columns:1fr}.fork{display:none}.thread{margin-top:10px}.grades{display:flex}.sheet section+section{padding:9px 0 0;border-left:0;border-top:1px solid var(--line)}.bubble{max-width:100%}#status{width:100%}button{min-height:37px}.nav{justify-content:space-around}.old{font-size:.86rem}}
+@media print{#steps,.mini,.nav,.pick,footer{display:none}button[aria-pressed=false]{opacity:.45}}
+</style>
+<header>
+<div class="logo"><svg viewBox="0 0 42 35" aria-hidden="true"><path d="M9 25C-1 24 1 11 11 11C15 0 30 2 31 14C41 14 41 25 33 25H23L16 31V25Z" stroke="#215fa0" stroke-width="2.5" fill="#fff" stroke-linejoin="round"/><path d="M14 17h3m6 0h3" stroke="#215fa0" stroke-width="3" stroke-linecap="round"/></svg>小云的回信</div>
+<div class="mini"><span id="status" aria-live="polite"></span><button id="import">导入评分</button><input hidden type="file" id="scores" accept=".json"><button id="export">保存评分文件</button></div>
+</header>
+<main>
+<nav id="steps" aria-label="选择对话"></nav>
+<div class="lead"><h1 id="title"></h1><span id="progress"></span></div>
+<div id="context"></div>
+<div class="fork"></div><div class="pair" id="threads"></div>
+<div class="judge">
+ <div class="line"><h2>读完之后，你还想接着聊吗？</h2><span class="sub">1 分很差，5 分很好。没有涉及的项目选「略」。</span></div>
+ <div class="pair sheet" id="ratings"></div>
+ <div class="winner" id="winner"></div>
+ <textarea id="note" aria-label="随手记" placeholder="哪句话让你想接下去，或让你想关掉聊天？"></textarea>
+</div>
+<div class="nav"><button id="prev">上一组</button><button id="skip">找到未评的对话</button><button id="next" class="primary">下一组</button></div>
+</main>
+<footer>两边有相同的前文，每组独立抽签决定位置。时间从该段第一条输入起算，记录的是本机模拟飞书接口收到消息的时刻。显示「没有发出气泡」只描述结果，原因留到揭晓后再看。<br>总评由你单独给分，不取分项平均。每组两侧总评和选择填完即记为已评。评分只存于当前浏览器，换设备或移动文件前请导出。
+<details><summary>全部评完后核对版本</summary><p>选择另存的 map.json。页面只会在本地读取这份文件。</p><button id="reveal" disabled>核对答案</button><input type="file" hidden id="key" accept=".json"><div id="message" role="status"></div></details>
+</footer>
+<script id="book" type="application/json">__ANONYMOUS_BOOK__</script>
+<script>
+"use strict";
+const $=id=>document.getElementById(id),book=JSON.parse($("book").textContent),sets=book.groups,
+storage="yunqi.judge."+book.book,labels=["贴题","语气","记忆时机","失败说明","总评"],cols=["left","right"],side=["左侧","右侧"];
+let current=0,ratings={},saved=true;
+function valid(o){return o&&o.book===book.book&&typeof o.ratings==="object"&&o.ratings!==null}
+try{const keep=JSON.parse(localStorage.getItem(storage));if(valid(keep))ratings=keep.ratings}catch{saved=false}
+function node(tag,s,cls){let n=document.createElement(tag);if(s!==undefined)n.textContent=s;if(cls)n.className=cls;return n}
+const pad=n=>String(n).padStart(2,"0");
+function done(i){let v=ratings[i];return v&&v.winner&&cols.every(c=>[1,2,3,4,5].includes(v[c+"4"]))}
+function save(){try{localStorage.setItem(storage,JSON.stringify({book:book.book,ratings}));saved=true}catch{saved=false}update()}
+function update(){
+ $("status").textContent=saved?"仅保存在本机":"未能写入浏览器，请保存评分文件";
+ let total=sets.filter((_,i)=>done(i)).length;$("progress").textContent="已评 "+total+" / "+sets.length+" 组";
+ [...$("steps").children].forEach((b,i)=>{b.classList.toggle("done",!!done(i));b.setAttribute("aria-current",i===current)});
+ $("reveal").disabled=total!==sets.length;$("prev").disabled=current===0;$("next").disabled=current===sets.length-1;
+}
+function choices(parent,key,opts,name){
+ for(const value of opts){
+  let b=node("button",value);
+  b.setAttribute("aria-label",name+" "+value);
+  b.setAttribute("aria-pressed",ratings[current][key]===value);
+  b.onclick=()=>{
+    let rating=ratings[current];
+    if(rating[key]===value)delete rating[key];else rating[key]=value;
+    for(let other of parent.querySelectorAll("button"))other.setAttribute("aria-pressed",other.textContent===String(rating[key]));
+    $("message").textContent="";save()
+  };parent.append(b)
+ }
+}
+function draw(i,scroll=true){
+ current=i;const g=sets[i];ratings[i]??={};$("title").textContent=pad(i+1)+"　"+g.title;
+ const h=$("context");h.replaceChildren();
+ if(g.history.length){h.append(node("h3","共同前文"));for(const [days,role,text] of g.history){
+ let line=node("div",undefined,"old");line.append(node("span",days?days+" 天前":"稍早"),node("span",role==="user"?"我":"小云"),node("span",text));h.append(line)}}
+ else h.append(node("span","这段对话从第一条消息开始。","sub"));
+ $("threads").replaceChildren();$("ratings").replaceChildren();
+ cols.forEach((c,n)=>{
+  let article=node("section",undefined,"thread");article.append(node("h2",side[n]));
+  for(let turn of g[c])for(const e of turn.events){
+   let b=node("div",undefined,"event "+(e.speaker==="我"?"me":e.speaker==="记录"?"empty":""));
+   b.append(node("time",e.speaker+"　+"+((turn.offset_ms+e.ms)/1000).toFixed(2)+" 秒"),node("div",e.text,"bubble"));article.append(b)
+  }
+  $("threads").append(article);
+  let s=node("section");s.append(node("h3",side[n]));
+  labels.forEach((word,j)=>{
+   let row=node("div",undefined,"grades"+(j===4?" overall":"")),marks=node("div",undefined,"marks");
+   choices(marks,c+j,j===4?[1,2,3,4,5]:[1,2,3,4,5,"略"],side[n]+word);
+   row.append(node("span",word),marks);s.append(row)
+  });
+  $("ratings").append(s)
+ });
+ $("winner").replaceChildren(node("strong","这一组"));choices($("winner"),"winner",["左边更好","右边更好","平局","两版都差"],"选择");
+ $("note").value=ratings[i].note||"";$("message").textContent="";update();
+ if(scroll)window.scrollTo({top:0,behavior:"instant"})
+}
+sets.forEach((_,i)=>{let b=node("button",pad(i+1));b.setAttribute("aria-label","第 "+(i+1)+" 组");b.onclick=()=>draw(i);$("steps").append(b)});
+$("prev").onclick=()=>draw(current-1);$("next").onclick=()=>draw(current+1);
+$("skip").onclick=()=>{for(let k=1;k<=sets.length;k++){let n=(current+k)%sets.length;if(!done(n)){draw(n);return}}$("status").textContent="已全部评完，可以保存评分文件"};
+$("note").oninput=e=>{ratings[current].note=e.target.value;save()};
+$("export").onclick=()=>{let a=node("a"),file=new Blob([JSON.stringify({book:book.book,labels,ratings},null,2)],{type:"application/json"});a.href=URL.createObjectURL(file);a.download="小云盲评-"+book.book+".json";a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000)};
+$("import").onclick=()=>$("scores").click();
+$("scores").onchange=async e=>{try{
+ const v=JSON.parse(await e.target.files[0].text());if(!valid(v))throw Error();
+ if(Object.values(ratings).some(r=>Object.keys(r).length)&&!confirm("用所选文件替换本机评分？"))return;
+ ratings=v.ratings;draw(0);save()
+}catch{$("status").textContent="文件与这本盲评不匹配"}finally{e.target.value=""}};
+$("reveal").onclick=()=>$("key").click();
+$("key").onchange=async e=>{try{
+ const key=JSON.parse(await e.target.files[0].text());if(key.book!==book.book||!sets.every((_,i)=>done(i)&&cols.includes(key.RC2[String(i+1)])))throw Error();
+ let four=0,lines=sets.map((g,i)=>{let c=key.RC2[String(i+1)],v=ratings[i][c+"4"];if(v>=4)four++;return pad(i+1)+"　"+g.title+"　新版在"+side[cols.indexOf(c)]+"，总评 "+v+" 分"});
+ $("message").textContent="新版达到 4 分的有 "+four+" / "+sets.length+" 组。目标为至少 16 组。\n"+lines.join("\n")
+}catch{$("message").textContent="请先完成评分，并选择这本盲评对应的答案。"}finally{e.target.value=""}};
+draw(0,false);
+</script></html>
