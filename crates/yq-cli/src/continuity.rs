@@ -33,11 +33,14 @@ pub fn validate_label(channel: &str, name: &str) -> Result<()> {
 }
 
 pub async fn history(pool: &PgPool, id: Uuid) -> Result<Vec<Message>> {
+    history_slice(pool, id, HOT_ROWS).await
+}
+pub async fn history_slice(pool: &PgPool, id: Uuid, limit: usize) -> Result<Vec<Message>> {
     let rows = sqlx::query_as::<_, HistoryRow>(
         "SELECT role,COALESCE(content,''),tool_calls FROM (SELECT id,role,content,tool_calls
-         FROM sessions WHERE session_id=$1 AND role IN ('user','assistant') ORDER BY id DESC LIMIT 2048) recent ORDER BY id",
+         FROM sessions WHERE session_id=$1 AND role IN ('user','assistant') ORDER BY id DESC LIMIT $2) recent ORDER BY id",
     )
-    .bind(id)
+    .bind(id).bind(limit.min(HOT_ROWS) as i64)
     .fetch_all(pool)
     .await?;
     Ok(messages_from_history_rows(rows))
@@ -320,7 +323,7 @@ pub async fn archive(pool: &PgPool, id: Uuid, channel: &str) -> Result<()> {
         .into_iter()
         .map(|(id, role, text, tools)| {
             sources.push(id);
-            (role, text, tools)
+            (role, format!("[#{id}] {text}"), tools)
         })
         .collect();
     let text = super::build_session_summary(&messages_from_history_rows(rows), 240);
@@ -351,7 +354,8 @@ pub fn live_tail(history: &[Message], plan: &yq_memory::quotes::RecallPlan) -> u
     let quota = if plan.skip {
         240
     } else if plan.deep {
-        2800
+        // Direct quotes get the long-range budget, not hundreds of unrelated turns.
+        960
     } else if plan.fact_budget > 1000 {
         12000
     } else {
@@ -470,6 +474,9 @@ pub async fn recall(
             Err(_) => tracing::warn!("原文检索不可用"),
             _ => {}
         }
+    }
+    for block in &mut blocks {
+        *block = yq_redact::redact_secrets(block);
     }
     (blocks, start)
 }

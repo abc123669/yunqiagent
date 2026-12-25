@@ -21,6 +21,7 @@ parser.add_argument("--stress",action="store_true")
 parser.add_argument("--capture",type=Path,help="Save the synthetic request messages for offline replay")
 parser.add_argument("--cost",action="store_true")
 parser.add_argument("--stories",action="store_true")
+parser.add_argument("--holdout",action="store_true")
 args = parser.parse_args()
 binary = str(args.binary.resolve(strict=True))
 url = os.environ["YQ_TEST_DATABASE_URL"]
@@ -133,8 +134,8 @@ with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(("127.0.0.1",0),C
         SELECT '{key}',CASE WHEN n%2=0 THEN 'assistant' ELSE 'user' END,'今天的花市 '||n FROM generate_series(1,600)n;
         INSERT INTO sessions(session_id,role,content) VALUES ('{key}','user','还记得林姐之前送的存储卡吗？'),('{key}','assistant','你想确认哪一点？');""")
     cases=[]
-    if args.stories:
-        cases=json.loads(Path(__file__).with_name("context_stories.json").read_text(encoding="utf8"))
+    if args.stories or args.holdout:
+        cases=json.loads(Path(__file__).with_name("context_holdout.json" if args.holdout else "context_stories.json").read_text(encoding="utf8"))
         def literal(text):
             return "'"+text.replace("'","''")+"'"
         for case in cases:

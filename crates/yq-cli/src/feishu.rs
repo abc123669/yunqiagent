@@ -3113,6 +3113,92 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires fresh YQ_TEST_DATABASE_URL"]
+    async fn context_private_continuation_does_not_persist_peer_evidence() {
+        let pool = yq_db::connect(&std::env::var("YQ_TEST_DATABASE_URL").unwrap())
+            .await
+            .unwrap();
+        yq_db::run_migrations(&pool).await.unwrap();
+        let model = spawn_lark().await;
+        let make = |channel| {
+            let cfg = yq_llm::LlmConfig {
+                base_url: format!("{}/v1", model.base),
+                api_key: "local".into(),
+                ..Default::default()
+            };
+            crate::HttpChat {
+                channel,
+                prefix: crate::continuity::companion_prefix(),
+                shared: crate::shared::SharedResources::new(cfg.clone()),
+                llm: cfg,
+                pool: pool.clone(),
+                memories: yq_memory::Memories::new(pool.clone()),
+                sessions: Mutex::new(crate::ApiSessions::new(1)),
+            }
+        };
+        let mobile = make("feishu");
+        let peer = make("tg");
+        let a = "feishu:oc_private_probe";
+        let b = "tg:11426";
+        let send = |answer: &str| {
+            model.sends.lock().unwrap().push_back((200,json!({"choices":[{"message":{"role":"assistant","content":answer},"finish_reason":"stop","index":0}]}).to_string()))
+        };
+        assert!(
+            mobile
+                .chat(a, "/关联 发起 接续")
+                .await
+                .unwrap()
+                .contains("仅支持")
+        );
+        let invitation = mobile.private_text(a, "/关联 发起 接续").await.unwrap();
+        let parse = |s: &str| {
+            s.lines()
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .last()
+                .unwrap()
+                .to_string()
+        };
+        let acceptance = peer
+            .private_text(b, &format!("/关联 接受 {}", parse(&invitation)))
+            .await
+            .unwrap();
+        let ok = mobile
+            .private_text(a, &format!("/关联 确认 {}", parse(&acceptance)))
+            .await
+            .unwrap();
+        assert!(ok.contains("已关联"), "{ok}");
+        crate::continuity::record_input(
+            &pool,
+            crate::api_session_id(b),
+            "tg",
+            0,
+            "姑妈托我把凉茶寄到紫藤路",
+        )
+        .await
+        .unwrap();
+        send("你说的是紫藤路。");
+        let q = "之前凉茶寄往哪里？";
+        assert!(mobile.private_text(a, q).await.unwrap().contains("紫藤路"));
+        let payload = model.requests().last().unwrap().1.clone();
+        assert!(payload.contains("紫藤路"));
+        let req: Value = serde_json::from_str(&payload).unwrap();
+        assert!(
+            req.get("tools")
+                .is_none_or(|v| v.as_array().is_some_and(Vec::is_empty))
+        );
+        let history = crate::continuity::history(&pool, crate::api_session_id(a))
+            .await
+            .unwrap();
+        assert!(history.iter().all(|m| !m.content.contains("紫藤路")));
+        peer.private_text(b, "/关联 撤销").await.unwrap();
+        send("没找到。");
+        mobile.private_text(a, q).await.unwrap();
+        assert!(!model.requests().last().unwrap().1.contains("紫藤路"));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires fresh YQ_TEST_DATABASE_URL"]
     async fn homecoming_feishu_http_model_and_persisted_delivery() {
         let pool = yq_db::connect(&std::env::var("YQ_TEST_DATABASE_URL").unwrap())
             .await

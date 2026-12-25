@@ -4194,6 +4194,7 @@ struct ApiSession {
     revision: i64,
     pending: Option<i64>,
     prefetch: continuity::Prefetch,
+    partial_history: bool,
     agent: Option<Agent>,
     history: Vec<Message>,
     /// 这条会话自己的 todo 清单：每轮换进注册表、跑完换回来。
@@ -4237,16 +4238,33 @@ impl ApiSessions {
     }
 
     /// 即使缓存命中也检查版本，避免另一入口修改后沿用过时清单。
+    #[cfg(test)]
     async fn slot_or_load<'a>(
         &'a mut self,
         pool: &sqlx::PgPool,
         channel: &str,
         name: &str,
     ) -> Result<&'a mut ApiSession> {
+        self.load_for_turn(pool, channel, name, false).await
+    }
+
+    async fn load_for_turn<'a>(
+        &'a mut self,
+        pool: &sqlx::PgPool,
+        channel: &str,
+        name: &str,
+        light: bool,
+    ) -> Result<&'a mut ApiSession> {
         let id = api_session_id(name);
         let (revision, todos) = continuity::load_state(pool, id, channel).await?;
-        if !self.slots.get(name).is_some_and(|v| v.revision == revision) {
-            let history = continuity::history(pool, id).await?;
+        if !self
+            .slots
+            .get(name)
+            .is_some_and(|v| v.revision == revision && (light || !v.partial_history))
+        {
+            let history =
+                continuity::history_slice(pool, id, if light { 12 } else { continuity::HOT_ROWS })
+                    .await?;
             self.insert(
                 name.to_string(),
                 ApiSession {
@@ -4256,6 +4274,7 @@ impl ApiSessions {
                     todos,
                     pending: None,
                     prefetch: Default::default(),
+                    partial_history: light,
                     agent: None,
                 },
             );
@@ -4323,13 +4342,20 @@ impl HttpChat {
 
 impl api::ChatHandler for HttpChat {
     fn private_text<'a>(&'a self, name: &'a str, text: &'a str) -> api::ChatFuture<'a> {
-        if !private::applies(text) {
+        let control = private::applies(text);
+        if !control && (text.starts_with('/') || !yq_memory::quotes::plan(text, &[]).deep) {
             return self.chat(name, text);
         }
         Box::pin(async move {
             continuity::validate_label(self.channel, name)?;
             anyhow::ensure!(matches!(self.channel, "feishu" | "tg"), "仅限私人通道");
             let id = api_session_id(name);
+            if !control {
+                if let Some(answer) = private::linked_answer(self, id, text).await? {
+                    return Ok(answer);
+                }
+                return self.chat(name, text).await;
+            }
             if let Some(query) = text.strip_prefix("/跨端 ") {
                 return private::shared(&self.pool, id, self.channel, query.trim()).await;
             }
@@ -4415,7 +4441,12 @@ impl api::ChatHandler for HttpChat {
                 }
             }
             let slot = sessions
-                .slot_or_load(&self.pool, self.channel, name)
+                .load_for_turn(
+                    &self.pool,
+                    self.channel,
+                    name,
+                    yq_memory::quotes::plan(message, &[]).skip,
+                )
                 .await?;
             slot.prefetch.cancel();
             if let Some(query) = message.strip_prefix("/预取 ") {
@@ -8146,6 +8177,7 @@ mod api_session_tests {
             revision: 0,
             pending: None,
             prefetch: Default::default(),
+            partial_history: false,
             agent: None,
             history: Vec::new(),
             todos: Vec::new(),

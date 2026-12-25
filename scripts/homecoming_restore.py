@@ -50,6 +50,8 @@ def snapshot(db,extra=False):
     tables=["memories","sessions","life_reminders"]
     if extra:
         tables+=["conversation_state","companion_consent","companion_contacts"]
+        if sql(db,"SELECT to_regclass('context_edges') IS NOT NULL")=="t":
+            tables+=["context_images","context_links","context_edges","context_versions"]
     projection=" UNION ALL ".join(f"SELECT '{table}',row_to_json(r)::text FROM {table} r" for table in tables)
     return hashlib.sha256(sql(db,projection+" ORDER BY 1,2").encode()).hexdigest()
 
@@ -80,6 +82,12 @@ with tempfile.TemporaryDirectory() as temp:
         ('{key}','feishu','[{{"text":"上漆","status":"done"}},{{"text":"打孔","status":"pending"}}]');
         INSERT INTO companion_consent(session_id,enabled) VALUES ('{key}',false);
         INSERT INTO companion_contacts(local_day,event_id,session_id,outcome) VALUES(current_date,gen_random_uuid(),'{key}','review');""")
+        if sql(db,"SELECT to_regclass('context_edges') IS NOT NULL")=="t":
+            sql(db,f"""INSERT INTO context_images(session_id,note) VALUES ('{key}','仅说明的测试资料');
+                INSERT INTO context_links(code,owner,owner_channel,kind) VALUES(gen_random_uuid(),'{key}','feishu','记忆');
+                INSERT INTO context_edges(session_id,source_id,subject,predicate,object,state,observed)
+                  SELECT session_id,id,'收纳','讨论','收纳','发生',created_at FROM sessions WHERE role='user';
+                INSERT INTO memories(kind,scope,content) VALUES('user','conversation:feishu:{key}','测试搬运记录');""")
         after=snapshot(db,True)
         dump(db,base/"after.dump")
         resumed=restore(base/"after.dump")

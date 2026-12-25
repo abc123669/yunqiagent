@@ -1230,13 +1230,14 @@ impl Agent {
                     tools_arg.clone(),
                 )
             };
-            let prefix_tokens = Window::estimate(
-                &build(&working_history[task_anchor..], 0, &active_memories).request,
+            let mut assembled = build(&working_history, task_anchor, &active_memories);
+            let before = Window::estimate(&assembled.request);
+            // Count the complete envelope once; the remainder includes schema, live
+            // task, images, results, clock and recall. Avoid serializing images again.
+            let prefix_tokens = before.saturating_sub(
+                yq_core::compaction::estimate_messages_tokens(&working_history[..task_anchor]),
             );
-            // Current task, tool schemas, images, time and memory are included above.
             let mem_tokens_now = 0;
-            let before =
-                Window::estimate(&build(&working_history, task_anchor, &active_memories).request);
             let emergency = before > window.input;
             if (compacted_base.is_none() || emergency)
                 && let Some(plan) = yq_core::compaction::plan_compaction(
@@ -1255,6 +1256,7 @@ impl Agent {
                 working_history = compacted.messages;
                 task_anchor = working_history.len();
                 working_history.extend(task);
+                assembled = build(&working_history, task_anchor, &active_memories);
                 compaction_note = Some(format!(
                     "Epoch {}，{} 压缩 {} 条，估计 {} → {} tokens，目标 {}，{}",
                     compacted.epoch,
@@ -1270,7 +1272,6 @@ impl Agent {
                     }
                 ));
             }
-            let mut assembled = build(&working_history, task_anchor, &active_memories);
             let mut estimate = Window::estimate(&assembled.request);
             // Tool outputs can grow between consecutive provider calls. Keep the
             // complete protocol skeleton, even if only the ends of a result fit.
