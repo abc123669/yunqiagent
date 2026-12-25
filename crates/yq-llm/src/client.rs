@@ -2711,6 +2711,9 @@ mod fallback_tests {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
                             thread_connections.fetch_add(1, Ordering::Relaxed);
+                            // Winsock can inherit nonblocking mode from the polling
+                            // listener. A gap before the body is not a TCP abort.
+                            stream.set_nonblocking(false).unwrap();
                             stream.set_read_timeout(Some(Duration::from_secs(1))).ok();
                             stream.set_write_timeout(Some(Duration::from_secs(1))).ok();
                             stream.set_nodelay(true).ok();
@@ -3351,6 +3354,32 @@ mod fallback_tests {
             assert_eq!(primary.request_count(), 1);
             assert_eq!(backup.request_count(), 1);
         }
+    }
+
+    #[test]
+    fn mock_waits_for_a_split_request_body() {
+        let server = MockHttpServer::start(200, "text/plain", "ok", None);
+        let address = server
+            .base_url
+            .trim_start_matches("http://")
+            .split('/')
+            .next()
+            .unwrap();
+        let mut client = std::net::TcpStream::connect(address).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        client
+            .write_all(b"POST /v1 HTTP/1.1\r\nHost: local\r\nContent-Length: 3\r\n\r\na")
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(60));
+        assert_eq!(server.request_count(), 0);
+        client.write_all(b"bc").unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        assert!(response.ends_with("ok"));
+        assert_eq!(server.request_count(), 1);
+        assert_eq!(server.connection_count(), 1);
     }
 
     #[tokio::test]
