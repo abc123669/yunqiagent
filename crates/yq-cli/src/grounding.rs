@@ -230,6 +230,44 @@ pub fn unknown(text: &str) -> bool {
         )
 }
 
+/// An answer with a supported admission of uncertainty can also make
+/// unsupported assertions about the user's past. Preserve the model's own
+/// uncertainty clause instead of publishing the assertion as shared history.
+pub fn abstention_excerpt(text: &str) -> Option<String> {
+    let parts = text
+        .split(['，', ',', '。', '；', ';', '！', '!', '\n'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>();
+    let first = *parts.first()?;
+    if parts.len() < 2
+        || unknown(first)
+        || !contains(
+            first,
+            &[
+                "没",
+                "从未",
+                "并未",
+                "肯定",
+                "一定",
+                "绝对",
+                "根本",
+                "应该是",
+                "大概是",
+                "好像是",
+                "可能是",
+            ],
+        )
+    {
+        return None;
+    }
+    let admitted = parts
+        .iter()
+        .skip(1)
+        .find(|p| unknown(p) && !p.contains(['?', '？']))?;
+    Some(format!("{admitted}。"))
+}
+
 /// Allow a short qualifier inside a CJK term. Only a weak, local signal:
 /// never mine isolated characters and never turn an old question into proof.
 pub fn nearby(query: &str, statement: &str) -> bool {
@@ -338,6 +376,19 @@ pub fn split_candidates(source: &str) -> Option<[String; 2]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn partial_knowledge_cannot_imply_an_event_never_happened() {
+        assert_eq!(
+            abstention_excerpt("没有参加过，不知道是在哪儿办的。").as_deref(),
+            Some("不知道是在哪儿办的。")
+        );
+        assert_eq!(
+            abstention_excerpt("大概是红色，记不清了。").as_deref(),
+            Some("记不清了。")
+        );
+        assert_eq!(abstention_excerpt("你说是蓝色的，我不知道品牌。"), None);
+        assert_eq!(abstention_excerpt("我不知道哪天买的。"), None);
+    }
     #[test]
     fn absence_is_not_a_request_to_guess() {
         assert!(asks_for_record("我以前的宿舍在几号楼？"));

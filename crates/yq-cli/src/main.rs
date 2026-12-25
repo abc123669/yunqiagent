@@ -4860,6 +4860,18 @@ impl HttpChat {
                 crate::stop::StopSignal::new(),
             )
             .await?;
+        if lookup
+            && !anchored
+            && reply.tool_invocations == 0
+            && facts.is_empty()
+            && !grounding::recent_support(&reply.text, message, history)
+            && let Some(supported) = grounding::abstention_excerpt(&reply.text)
+        {
+            reply.text = supported;
+            if let Some(turn) = &slot.pending {
+                turn.guard("uncertain_clause_only").await?;
+            }
+        }
         if no_support
             && !reply.text.trim().is_empty()
             && reply.tool_invocations == 0
