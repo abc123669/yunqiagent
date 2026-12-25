@@ -210,6 +210,11 @@ fn handoff(role: &str, evidence: &Value) -> Option<String> {
             "上轮投递未确认。只有历史中的已确认文字可当作发过的部分，不要补写草稿或重发。"
                 .to_string(),
         );
+    } else if matches!(delivery, "timeout" | "empty" | "error") {
+        notes.push(
+            "上次只发出了失败说明，没有生成可用答复。没有成功的工具回执就不能声称执行过任何操作。"
+                .to_string(),
+        );
     } else if delivery == "partial" {
         notes.push("上轮只有历史中的前半段已发出，未发部分已作废。".to_string());
     } else if delivery == "superseded" {

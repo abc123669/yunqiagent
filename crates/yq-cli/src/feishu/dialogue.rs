@@ -327,7 +327,7 @@ pub(super) async fn respond(
         }
     };
     let mut state = "accepted";
-    let reply = match result {
+    let mut reply = match result {
         Ok(Ok(crate::presence::Draft::Quiet(reason))) => {
             finish(handler, chat, "", reason).await;
             return reason;
@@ -349,6 +349,27 @@ pub(super) async fn respond(
             "刚才那条处理超时了。涉及操作的结果请先核对。".into()
         }
     };
+    if state != "accepted"
+        && let Some(pool) = &api.inbox
+    {
+        let effect=sqlx::query_scalar::<_,Value>("SELECT s.tool_calls->'effect' FROM sessions s JOIN feishu_inbox i
+              ON i.session_id=s.session_id AND i.seq::text=s.tool_calls->>'inbox'
+              WHERE i.app_id=$1 AND i.message_id=$2 AND s.role='pending' AND s.tool_calls ? 'effect'")
+            .bind(&api.app_id).bind(&message.message_id).fetch_optional(pool).await;
+        if let Ok(Some(effect)) = effect {
+            let tool = if effect["tool"] == "remind" {
+                "提醒"
+            } else {
+                "清单"
+            };
+            let result = match effect["state"].as_str() {
+                Some("done") => "已经更新",
+                Some("failed") => "没有更新成功",
+                _ => "结果还待核对",
+            };
+            reply = format!("{tool}{result}。后面的回复没能生成，我没有重复执行。");
+        }
+    }
     let mut accepted = String::new();
     let mut parts = split_for_delivery(text, &reply).into_iter().peekable();
     let mut ordinal = 0;

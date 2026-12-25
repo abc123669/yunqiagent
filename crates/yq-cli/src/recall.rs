@@ -521,14 +521,48 @@ fn rank(lines: &[Line], q: &str, now: NaiveDate, temporal: bool) -> Option<Readb
             .filter(|x| x.3.chars().count() > 5)
             .collect();
         if let [src] = candidates.as_slice() {
-            let content = src.3.chars().take(760).collect::<String>();
-            let when = src.1.with_timezone(&Local).format("%Y年%m月%d日");
+            let mut content = src.3.chars().take(760).collect::<String>();
+            let day = src.1.with_timezone(&Local).date_naive();
+            // Resolve relative dates while the source timestamp is available,
+            // not after a later draft has silently shifted "tomorrow".
+            for (token, offset) in [("明天", 1), ("今天", 0), ("后天", 2), ("昨天", -1)] {
+                if let Some(date) = day.checked_add_signed(chrono::Duration::days(offset)) {
+                    content = content.replace(token, &date.format("%m月%d日").to_string());
+                }
+            }
+            let actions = clauses(&content)
+                .filter(|v| Stage::classify(v) == Stage::Tried)
+                .collect::<Vec<_>>();
+            let mut ids = vec![src.0];
+            if let [action] = actions.as_slice()
+                && clauses(&content).any(|v| Stage::classify(v) == Stage::Plan)
+                && let Some(feedback) = lines.iter().rev().find(|l| {
+                    l.0 > src.0
+                        && l.2 == "user"
+                        && contains(
+                            &l.3,
+                            &[
+                                "没用",
+                                "不行",
+                                "失败",
+                                "解决了",
+                                "还没好",
+                                "有用",
+                                "不太行",
+                                "有效果",
+                            ],
+                        )
+                })
+            {
+                let note = feedback.3.chars().take(100).collect::<String>();
+                content = format!("{action}。后来用户反馈「{note}」");
+                ids.push(feedback.0);
+            }
             return Some(Readback {
-                ids: vec![src.0],
+                ids,
                 excerpts: content.clone(),
                 guidance: Some(Guidance::Choice(format!(
-                    "要改写的原文已经找到，不向对方索要原文。引用于{when}，今天是{}。只返回用户要求的成品，不声称已发送给他人。下面引文中的相对日期以原文当天为准。\n原文「{content}」",
-                    now.format("%Y年%m月%d日")
+                    "以下是需要改写的材料，不必询问或索取。直接输出改好后的成品，不加前言，不添加未确定的信息。\n原文「{content}」"
                 ))),
             });
         }
@@ -726,7 +760,7 @@ fn rank(lines: &[Line], q: &str, now: NaiveDate, temporal: bool) -> Option<Readb
         ) {
         let direct = lines[*best].3.chars().take(390).collect::<String>();
         Some(Guidance::Choice(format!(
-            "这是用户本人陈述的约定。只回答问到的部分，不猜测，不否定这项约定。\n用户原话「{direct}」"
+            "这是个人事实核对。只用下列用户原话或本人确认的记录作答，不做其他推断；找不到所问细节就直说无法确定，禁止猜测。\n{direct}"
         )))
     } else if temporal {
         focus::resolve(lines, q, now)
