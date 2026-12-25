@@ -40,6 +40,13 @@ pub fn plan(question: &str, recent: &[&str]) -> RecallPlan {
             | "hi"
     );
     let vague = [
+        "以前",
+        "之前",
+        "上回",
+        "当初",
+        "那件",
+        "原话",
+        "曾经",
         "后来",
         "那个",
         "这件",
@@ -349,14 +356,51 @@ impl Memories {
         if terms.is_empty() {
             return Ok(vec![]);
         }
-        let rows=sqlx::query_as::<_,Quote>(
+        let mut rows=sqlx::query_as::<_,Quote>(
             "SELECT id,role,left(content,8192) AS content,created_at,left(tool_calls->>'tool_trace',320) AS trace
              FROM sessions WHERE session_id=$1 AND role IN ('user','assistant','tool')
                AND yq_context_terms(content) && $2::text[]
              ORDER BY cardinality(ARRAY(SELECT unnest(yq_context_terms(content)) INTERSECT SELECT unnest($2::text[]))) DESC,
                created_at DESC,id DESC LIMIT 64")
             .bind(id).bind(terms).fetch_all(&self.pool).await?;
-        Ok(rerank(rows, question, hint, limit))
+        // The rewrite seed is already in the live tail. Returning it as its
+        // own best source can hide the original event and its neighbouring use.
+        if !hint.is_empty() {
+            rows.retain(|r| r.content.trim() != hint.trim());
+        }
+        let ranked = rerank(rows, question, hint, limit);
+        if !ranked.is_empty() || hint.is_empty() {
+            return Ok(ranked);
+        }
+        // Chinese compounds may share only a single informative character.
+        // Restrict fallback to characters repeated across the question and hint,
+        // and to the same session. Never grant a match on a pronoun alone.
+        let mut chars = Vec::new();
+        for ch in question.chars().take(120) {
+            if ('\u{4e00}'..='\u{9fff}').contains(&ch) && hint.contains(ch)
+                && !"的一了是我他她它这那里和后前次个什怎有无谁哪呀么你们说想不就能来为到看在要还知没上下去过吗啊把很子真多时得记当给送用最近".contains(ch)
+                && !chars.contains(&ch.to_string()){
+                chars.push(ch.to_string());
+            }
+        }
+        chars.truncate(4);
+        if chars.is_empty() {
+            return Ok(vec![]);
+        }
+        let mut rows = sqlx::query_as::<_, Quote>(
+            "SELECT id,role,left(content,8192) AS content,created_at,NULL::text AS trace
+          FROM sessions WHERE session_id=$1 AND role='user' AND content<>$3
+          AND EXISTS (SELECT FROM unnest($2::text[]) c WHERE strpos(content,c)>0)
+          ORDER BY id DESC LIMIT 20",
+        )
+        .bind(id)
+        .bind(chars)
+        .bind(hint)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.retain(|q| q.status() != "提问");
+        rows.truncate(limit.min(3));
+        Ok(rows)
     }
 
     pub async fn around(&self, source: i64) -> Result<Vec<Quote>, MemoryError> {

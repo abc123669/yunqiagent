@@ -2710,6 +2710,10 @@ mod fallback_tests {
                 while !thread_stop.load(Ordering::Relaxed) {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
+                            // On Windows an accepted socket may inherit nonblocking mode.
+                            // The fixture reads synchronously and must not count WouldBlock
+                            // as an abandoned request under CPU contention.
+                            stream.set_nonblocking(false).unwrap();
                             thread_connections.fetch_add(1, Ordering::Relaxed);
                             stream.set_read_timeout(Some(Duration::from_secs(1))).ok();
                             stream.set_write_timeout(Some(Duration::from_secs(1))).ok();

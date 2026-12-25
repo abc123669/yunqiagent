@@ -19,6 +19,8 @@ parser.add_argument("binary", type=Path)
 parser.add_argument("output", type=Path)
 parser.add_argument("--stress",action="store_true")
 parser.add_argument("--capture",type=Path,help="Save the synthetic request messages for offline replay")
+parser.add_argument("--cost",action="store_true")
+parser.add_argument("--stories",action="store_true")
 args = parser.parse_args()
 binary = str(args.binary.resolve(strict=True))
 url = os.environ["YQ_TEST_DATABASE_URL"]
@@ -26,6 +28,7 @@ db = urlsplit(url)
 if db.hostname != "127.0.0.1" or not db.path.startswith("/hc_ctx_"):
     raise SystemExit("Expected a new hc_ctx_ database on loopback")
 requests = []
+embedding_calls=[]
 token = secrets.token_hex(24)
 
 
@@ -43,6 +46,13 @@ class Capture(FakeModel):
           {"id":"fixture-wire","context_length":32768,"max_input_tokens":22000,"max_output_tokens":768}]})
 
     def do_POST(self):
+        if self.path=="/embeddings":
+            request=json.loads(self.rfile.read(int(self.headers["content-length"])))
+            embedding_calls.extend(request["input"])
+            time.sleep(.015)
+            self.send_json(200,{"data":[{"index":i,"embedding":[1.0]+[0.0]*(request["dimensions"]-1)}
+                for i in range(len(request["input"]))]})
+            return
         if not self.path.endswith("/chat/completions"):
             self.send_error(404)
             return
@@ -98,6 +108,9 @@ with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(("127.0.0.1",0),C
                YQ_LIFE_ENABLED="false",YQ_USAGE_ENABLED="false",NO_PROXY="127.0.0.1,localhost",
                PGHOST=db.hostname,PGPORT=str(db.port),PGDATABASE=db.path[1:],PGUSER=db.username,
                PGPASSWORD=db.password,PGCLIENTENCODING="UTF8")
+    if args.cost:
+        env.update(YQ_EMBEDDING_URL=f"http://127.0.0.1:{server.server_port}/embeddings",YQ_EMBEDDING_MODEL="local-vector",
+            YQ_EMBEDDING_VERSION="fixture-v1",YQ_EMBEDDING_SESSION="api:"+sid("benchA"))
     child=dict(cwd=tmp,env=env,stdout=sp.DEVNULL,stderr=sp.DEVNULL)
     sp.run([binary,"migrate"],check=True,**child)
 
@@ -119,6 +132,18 @@ with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(("127.0.0.1",0),C
         INSERT INTO sessions(session_id,role,content)
         SELECT '{key}',CASE WHEN n%2=0 THEN 'assistant' ELSE 'user' END,'今天的花市 '||n FROM generate_series(1,600)n;
         INSERT INTO sessions(session_id,role,content) VALUES ('{key}','user','还记得林姐之前送的存储卡吗？'),('{key}','assistant','你想确认哪一点？');""")
+    cases=[]
+    if args.stories:
+        cases=json.loads(Path(__file__).with_name("context_stories.json").read_text(encoding="utf8"))
+        def literal(text):
+            return "'"+text.replace("'","''")+"'"
+        for case in cases:
+            session=sid("story-"+case["id"])
+            original=",".join(f"('{session}','user',{literal(line)},now()-interval '105 days'+interval '{idx} minute')" for idx,line in enumerate(case["old"]))
+            sql(f"""INSERT INTO sessions(session_id,role,content,created_at) VALUES {original};
+            INSERT INTO sessions(session_id,role,content)
+              SELECT '{session}',CASE WHEN n%2=0 THEN 'assistant' ELSE 'user' END,'山路见闻 '||n FROM generate_series(1,730)n;
+            INSERT INTO sessions(session_id,role,content) VALUES('{session}','user',{literal(case["hint"])});""")
     if args.stress:
         sql(f"""INSERT INTO sessions(session_id,role,content)
           SELECT '{sid("loop")}',CASE WHEN n%2=0 THEN 'assistant' ELSE 'user' END,'会前交流 '||n FROM generate_series(1,18)n;""")
@@ -149,6 +174,32 @@ with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(("127.0.0.1",0),C
                 elapsed_ms=round((time.perf_counter()-t)*1000,2),chars=len(raw),output_cap=data.get('max_tokens'),
                 roles=[m['role'] for m in data['messages']],history_lines=raw.count('花市'),
                 evidence=[k for k in ["青灰","米白","120GB","256GB"] if k in raw]))
+        stories=[]
+        for case in cases:
+            pos=len(requests)
+            req=Request("http://"+addr+"/v1/chat",json.dumps({"session":"story-"+case["id"],"message":case["q"]}).encode(),
+                 {"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+            t=time.perf_counter()
+            answer=json.load(opener.open(req,timeout=35))["reply"]
+            text=json.dumps(requests[-1]["messages"],ensure_ascii=False)
+            stories.append(dict(case=case["id"],question=case["q"],calls=len(requests)-pos,ms=round((time.perf_counter()-t)*1000,2),
+                missing=[w for w in case["needed"] if w not in text],unexpected=[w for w in case.get("exclude",[]) if w in text],
+                ambiguous_hint="多个对象" in text,has_sources="原话出处" in text,chars=len(text)))
+        costs={}
+        if args.cost:
+            for kind,text in [("repeated","榉木底座怎么配色？"),("casual","晚安")]:
+                samples=[]
+                prior=len(embedding_calls)
+                pos=len(requests)
+                for _ in range(8):
+                    data={"session":"benchA","message":text}
+                    req=Request("http://"+addr+"/v1/chat",json.dumps(data).encode(),
+                        {"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+                    t=time.perf_counter()
+                    json.load(opener.open(req,timeout=35))
+                    samples.append(round((time.perf_counter()-t)*1000,3))
+                costs[kind]=dict(ms=samples,median_ms=round(sum(sorted(samples)[3:5])/2,3),
+                    embedding_requests=len(embedding_calls)-prior,model_requests=len(requests)-pos)
         stress={}
         if args.stress:
             pos=len(requests)
@@ -173,7 +224,7 @@ with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(("127.0.0.1",0),C
         server.shutdown()
     a,b=requests[:2]
     same=common(a["messages"],b["messages"])
-    result=dict(stress=stress,common_messages=same,
+    result=dict(stories=stories,costs=costs,stress=stress,common_messages=same,
                 common_history=sum("相同对话片段" in m["content"] for m in a["messages"][:same]),
                 common_bytes=common(*(json.dumps(d["messages"],ensure_ascii=False,separators=(",",":")).encode() for d in [a,b])),
                 stable_tools=a.get("tools")==b.get("tools"),system_chars=len(a["messages"][0]["content"]),
@@ -181,6 +232,6 @@ with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(("127.0.0.1",0),C
     if args.capture:
         args.capture.write_text(json.dumps([dict(messages=req["messages"],tools=req.get("tools",[])) for req in requests[:5]],ensure_ascii=False),encoding="utf8")
     args.output.write_text(json.dumps(result,ensure_ascii=False,indent=2),encoding="utf8")
-    print({k:v for k,v in result.items() if k!="rows"})
+    print({k:v for k,v in result.items() if k not in ("rows","stories")})
     for r in rows:
         print(r["label"],r["calls"],r["history_lines"],r["evidence"],r["answer"])

@@ -463,7 +463,9 @@ pub async fn recall(
                 } else {
                     "缺少完成证据就不要推断已经完成。"
                 };
-                blocks.push(format!("原话出处（检索联想仅用于找资料）。{note}\n{data}"));
+                blocks.push(format!(
+                    "候选原话出处，字面相近不代表同一对象。{note}\n{data}"
+                ));
             }
             Err(_) => tracing::warn!("原文检索不可用"),
             _ => {}

@@ -10,6 +10,7 @@ p.add_argument("candidate",type=Path)
 p.add_argument("out",type=Path)
 p.add_argument("--port",type=int,default=51942)
 p.add_argument("--model",default="rafw007/qwen35-claude-coder:4b")
+p.add_argument("--only",choices=["base","candidate"])
 args=p.parse_args()
 opener=build_opener(ProxyHandler({}))
 base=f"http://127.0.0.1:{args.port}"
@@ -19,6 +20,8 @@ assert not args.out.exists()
 with args.out.open("x",encoding="utf-8") as out:
     for pos,case in enumerate([2,3,0,1,4]):
         for index in [pos%2,1-pos%2]:
+            if args.only and args.only!=["base","candidate"][index]:
+                continue
             capture=samples[index][case]
             req={"model":args.model,"messages":capture["messages"],"tools":capture["tools"],
                 "stream":False,"options":{"temperature":0,"seed":2718,"num_predict":384,"num_ctx":12288,"num_thread":4,"num_gpu":0}}
@@ -26,7 +29,7 @@ with args.out.open("x",encoding="utf-8") as out:
             row={"case":case,"build":["base","candidate"][index],"model":args.model}
             try:
                 data=json.load(opener.open(Request(base+"/api/chat",json.dumps(req).encode(),
-                    {"Content-Type":"application/json"}),timeout=360))
+                    {"Content-Type":"application/json"}),timeout=900))
                 msg=data["message"]
                 row.update(answer=msg.get("content",""),tools=[c.get("function",{}).get("name") for c in msg.get("tool_calls",[])],
                     input_tokens=data.get("prompt_eval_count"),output_tokens=data.get("eval_count"),
