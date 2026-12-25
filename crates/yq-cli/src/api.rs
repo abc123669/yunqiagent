@@ -73,7 +73,16 @@ pub const MIN_TOKEN_CHARS: usize = 16;
 pub const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// 一次对话的处理函数。返回给调用方的那句话会原样写进响应正文。
+pub type DraftFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<crate::presence::Draft>> + Send + 'a>>;
 pub trait ChatHandler: Send + Sync {
+    fn draft<'a>(&'a self, session: &'a str, text: &'a str, _private: bool) -> DraftFuture<'a> {
+        Box::pin(async move {
+            self.chat(session, text)
+                .await
+                .map(crate::presence::Draft::Say)
+        })
+    }
     /// Persist only the shards actually acknowledged by the transport.
     fn finish_delivery<'a>(
         &'a self,

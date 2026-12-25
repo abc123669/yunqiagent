@@ -120,6 +120,7 @@ impl Default for AgentConfig {
 /// 一次响应的产出。
 #[derive(Debug, Clone)]
 pub struct AgentReply {
+    pub(crate) leave_space: bool,
     /// 面向用户的最终文本
     pub text: String,
     /// 本轮共执行了多少次工具调用
@@ -318,6 +319,7 @@ fn normalized_similarity(a: &str, b: &str) -> f64 {
 
 /// Agent 循环驱动器。
 pub struct Agent {
+    pub(crate) conversation: Option<crate::presence::Policy>,
     llm: LlmClient,
     tools: ToolRegistry,
     prefix: Arc<StaticPrefix>,
@@ -542,6 +544,7 @@ impl Agent {
             None => yq_core::ops::BackupQueue::spawn(yq_core::ops::BackupConfig::default()),
         };
         Ok(Self {
+            conversation: None,
             llm,
             tools,
             prefix,
@@ -1120,6 +1123,7 @@ impl Agent {
             working_history.push(Message::user_with_images(user.to_string(), images));
         }
 
+        let mut leave_space = false;
         let mut tool_invocations = 0usize;
         // 本轮工具证据串的原始条目（每条形如 `bash(mkdir -p /tmp)✓`）。
         // 只在 respond 收尾时拼成 [TOOL_TRACE] 进 AgentReply.tool_trace，
@@ -1198,7 +1202,9 @@ impl Agent {
             // Auto 模式下若原生请求失败（网关不支持 tools 字段等），降级文本重试一次。
             let want_native = self.config.tool_protocol != ToolProtocol::Text && !native_downgraded;
             let tools_arg: Vec<ToolSpec> = if want_native {
-                self.native_tools.clone()
+                self.conversation
+                    .map(|p| p.tools(&self.native_tools, user))
+                    .unwrap_or_else(|| self.native_tools.clone())
             } else {
                 Vec::new()
             };
@@ -1241,6 +1247,11 @@ impl Agent {
                     Some(hint) => format!("{time_context}\n{hint}"),
                     None => time_context,
                 };
+            let time_context = if self.conversation.is_some() {
+                yq_core::prompt::current_time_notice()
+            } else {
+                time_context
+            };
             let merged_context = match extra_context.map(str::trim).filter(|s| !s.is_empty()) {
                 Some(extra) => format!("{time_context}\n\n{extra}"),
                 None => time_context,
@@ -1250,7 +1261,7 @@ impl Agent {
                 .iter()
                 .map(|m| yq_core::compaction::estimate_text_tokens(m))
                 .sum();
-            let assembled = build_chat_request_with_context(
+            let mut assembled = build_chat_request_with_context(
                 &self.prefix,
                 &active_memories,
                 Some(&merged_context),
@@ -1261,6 +1272,19 @@ impl Agent {
                 tools_arg,
             );
 
+            // Current input lives in working_history. A trailing system message
+            // after it made several chat templates answer the previous turn.
+            let order_context = |req: &mut yq_llm::assemble::AssembledRequest| {
+                let m = &mut req.request.messages;
+                if self.conversation.is_some()
+                    && m.len() > 2
+                    && m.last().is_some_and(|v| v.role == "system")
+                {
+                    let notice = m.pop().unwrap();
+                    m.insert(1, notice);
+                }
+            };
+            order_context(&mut assembled);
             let response = if self.config.streaming {
                 match self
                     .desktop_stream(
@@ -1285,7 +1309,7 @@ impl Agent {
                                 yq_redact::redact_secrets(&err.to_string())
                             );
                             native_downgraded = true;
-                            let assembled = build_chat_request_with_context(
+                            let mut assembled = build_chat_request_with_context(
                                 &self.prefix,
                                 &active_memories,
                                 Some(&merged_context),
@@ -1295,6 +1319,7 @@ impl Agent {
                                 false,
                                 Vec::new(),
                             );
+                            order_context(&mut assembled);
                             self.desktop_stream(
                                 assembled.request,
                                 &stop,
@@ -1343,7 +1368,7 @@ impl Agent {
                                 yq_redact::redact_secrets(&e.to_string())
                             );
                             native_downgraded = true;
-                            let assembled = build_chat_request_with_context(
+                            let mut assembled = build_chat_request_with_context(
                                 &self.prefix,
                                 &active_memories,
                                 Some(&merged_context),
@@ -1353,6 +1378,7 @@ impl Agent {
                                 false,
                                 Vec::new(),
                             );
+                            order_context(&mut assembled);
                             self.llm
                                 .complete_with_budget(assembled.request, &mut provider_budget)
                                 .await?
@@ -1424,34 +1450,15 @@ impl Agent {
 
             let text = response.first_text().unwrap_or_default();
 
-            // 推理模型兼容：思维链吃满 token 时 `content` 可能为空，
-            // 此时用思维链末尾兜底（避免"模型有输出却回空"）
-            let text = if text.trim().is_empty() {
-                if let Some(reasoning) = response.first_reasoning() {
-                    if !reasoning.trim().is_empty() {
-                        tracing::warn!("模型正文为空（推理模型 token 用尽？），降级使用思维链");
-                        let finish = response.finish_reason().unwrap_or_default();
-                        format!(
-                            "（模型思考过程未产出正式答复，finish_reason={}）\n{}",
-                            finish,
-                            tail_chars(&reasoning, 400)
-                        )
-                    } else {
-                        text
-                    }
-                } else {
-                    text
+            // Reasoning is private even if the provider exhausts its token budget.
+            // Empty native tool turns are valid. An empty final answer isn't consent to silence.
+            if text.trim().is_empty() && response.first_tool_calls().is_empty() {
+                if self.conversation.is_some() {
+                    break;
                 }
-            } else {
-                text
-            };
-
-            let text = if text.trim().is_empty() {
-                // 彻底空响应：明确告知，不静默
-                "（模型未返回任何内容，请重试或换模型）".to_string()
-            } else {
-                text
-            };
+                final_text = "（模型未返回任何内容，请重试或换模型）".into();
+                break;
+            }
 
             // 调试探针：落盘模型响应，便于诊断工具调用解析问题。
             // 这是完整诊断副本，凭据先抹掉再写盘；排版保留，方便看工具块结构。
@@ -1512,6 +1519,36 @@ impl Agent {
                     .collect()
             };
 
+            if let Some(policy) = self.conversation {
+                if policy.optional
+                    && tool_invocations == 0
+                    && items.len() == 1
+                    && items[0].native_id.is_some()
+                    && items[0].call.tool == crate::presence::LISTEN
+                    && items[0].preset.is_none()
+                    && items[0]
+                        .call
+                        .arguments
+                        .as_object()
+                        .is_some_and(|o| o.is_empty())
+                    && text.trim().is_empty()
+                    && response.finish_reason().as_deref() == Some("tool_calls")
+                {
+                    leave_space = true;
+                    break;
+                }
+                if items
+                    .iter()
+                    .any(|item| !policy.permits(&item.call.tool, &item.call.arguments, user))
+                {
+                    final_text = if items.iter().any(|i| i.call.tool == crate::presence::LISTEN) {
+                        "这次没收到有效答复，能再说一遍吗？".to_string()
+                    } else {
+                        "这项操作还没执行。请明确说一下要变更的内容和范围。".to_string()
+                    };
+                    break;
+                }
+            }
             let reasoning = response.first_reasoning();
 
             // 截断检测：finish_reason=length 说明输出被 max_tokens 腰斩，
@@ -1899,7 +1936,7 @@ impl Agent {
             }
         }
 
-        if final_text.is_empty() {
+        if final_text.is_empty() && self.conversation.is_none() {
             final_text = "（模型未产生有效答复）".to_string();
         }
 
@@ -1929,6 +1966,7 @@ impl Agent {
         }
 
         Ok(AgentReply {
+            leave_space,
             text: final_text,
             tool_invocations,
             prefix_sha256: self.prefix.sha256().to_string(),
@@ -2856,15 +2894,6 @@ fn render_tool_result(
     out.push_str("\n[/TOOL_RESULT]");
     out
 }
-/// 取字符串末尾 `n` 个字符（保留推理模型思考的收尾部分）。
-fn tail_chars(s: &str, n: usize) -> String {
-    let chars: Vec<char> = s.chars().collect();
-    if chars.len() <= n {
-        return s.to_string();
-    }
-    chars[chars.len() - n..].iter().collect()
-}
-
 /// Conservative completion-token estimate for providers that omit `usage`.
 /// ASCII text is approximated at 4 chars/token; non-ASCII characters count as
 /// one token each. This is a budget safeguard, never reported as a billable fact.
@@ -4930,6 +4959,7 @@ mod tests {
     fn reply_history_text_appends_trace_only_for_history() {
         // 有 trace：正文 + 换行 + trace（只用于内存历史）
         let r = AgentReply {
+            leave_space: false,
             text: "测试通过".to_string(),
             tool_invocations: 1,
             prefix_sha256: "deadbeef".to_string(),
@@ -4946,6 +4976,7 @@ mod tests {
 
         // 无 trace：历史文本 == 正文
         let r2 = AgentReply {
+            leave_space: false,
             text: "你好".to_string(),
             tool_invocations: 0,
             prefix_sha256: "deadbeef".to_string(),

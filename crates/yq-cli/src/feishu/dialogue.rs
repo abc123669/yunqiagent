@@ -32,7 +32,8 @@ pub(super) fn opening(s: &str) -> bool {
     !s.starts_with('/')
         && !s.contains(['?', '？'])
         && s.chars().count() <= 25
-        && (s.ends_with(['，', ',', '：', ':', '…'])
+        && (unfinished(s)
+            || s.ends_with(['，', ',', '：', ':', '…'])
             || [
                 "跟你说",
                 "听我说",
@@ -46,6 +47,44 @@ pub(super) fn opening(s: &str) -> bool {
             ]
             .iter()
             .any(|p| plain(s).ends_with(p)))
+}
+fn unfinished(s: &str) -> bool {
+    let s = s.trim();
+    !s.contains(['?', '？'])
+        && (matches!(
+            s,
+            "帮我"
+                | "麻烦你"
+                | "我想"
+                | "我想让你"
+                | "能不能帮我"
+                | "你能不能"
+                | "我跟你讲"
+                | "我还没说完"
+                | "我有个"
+                | "对了"
+                | "等等"
+                | "你先听"
+                | "等一下"
+                | "还有就是"
+        ) || (s.chars().count() <= 18
+            && ([
+                "那个",
+                "这件",
+                "那个事",
+                "那件事",
+                "那条",
+                "这个",
+                "把",
+                "给",
+                "改成",
+                "换成",
+                "我想让你",
+                "帮我把",
+            ]
+            .iter()
+            .any(|w| s.ends_with(w))
+                && !s.contains(['。', '！']))))
 }
 fn correction(s: &str) -> bool {
     quiet(s)
@@ -76,12 +115,16 @@ pub(super) async fn gather(
     pending: &mut VecDeque<MessageEvent>,
     ids: &mut Vec<String>,
 ) {
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(1550);
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(5200);
+    let mut fragment = unfinished(message.text.as_deref().unwrap_or_default());
     for _ in 0..5 {
         let next = if let Some(m) = pending.pop_front() {
             m
         } else {
-            let until = deadline.min(tokio::time::Instant::now() + Duration::from_millis(650));
+            let until = deadline.min(
+                tokio::time::Instant::now()
+                    + Duration::from_millis(if fragment { 2200 } else { 650 }),
+            );
             match tokio::time::timeout_at(until, jobs.recv()).await {
                 Ok(Some(m)) => m,
                 _ => break,
@@ -102,7 +145,12 @@ pub(super) async fn gather(
         let text = message.text.as_mut().unwrap();
         text.push('\n');
         text.push_str(&line);
-        if line.ends_with(['?', '？', '。', '！', '!']) || quiet(&line) {
+        let was_fragment = fragment;
+        fragment = opening(&line);
+        if (was_fragment && !fragment)
+            || line.ends_with(['?', '？', '。', '！', '!'])
+            || quiet(&line)
+        {
             break;
         }
     }
@@ -163,7 +211,10 @@ pub(super) async fn respond(
         return "explicit_silence";
     }
     let label = session_label(chat);
-    let generation = tokio::time::timeout(Duration::from_secs(120), handler.chat(&label, text));
+    let generation = tokio::time::timeout(
+        Duration::from_secs(120),
+        handler.draft(&label, text, message.chat_type == "p2p"),
+    );
     tokio::pin!(generation);
     let mut listening = true;
     // Let an in-progress tool finish and persist its effects. Suppress its old draft only.
@@ -176,7 +227,8 @@ pub(super) async fn respond(
     };
     let mut state = "accepted";
     let reply = match result {
-        Ok(Ok(reply)) if !reply.trim().is_empty() => reply,
+        Ok(Ok(crate::presence::Draft::Quiet(reason))) => return reason,
+        Ok(Ok(crate::presence::Draft::Say(reply))) if !reply.trim().is_empty() => reply,
         Ok(Ok(_)) => {
             state = "empty";
             tracing::warn!(outcome = "empty", "模型返回空内容");
