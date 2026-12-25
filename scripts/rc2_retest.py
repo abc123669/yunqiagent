@@ -40,6 +40,7 @@ def execute(mode,out,model):
         from rc2_blind import run as blind
         from rc2_holdout import run as memory
         from rc2_story import story
+        from rc2_limits import run as limits
         from rc2_edges import run as edges
         from rc2_confirm_checks import run as confirm
         from rc2_privacy import run as privacy
@@ -54,6 +55,7 @@ def execute(mode,out,model):
           "edges":lambda:edges(new,out/"edges.json"),
           "confirm":lambda:confirm(new,out/"confirmation.json"),
           "privacy":lambda:privacy(new,out/"privacy.json"),
+          "limits":lambda:limits(new,out/"limits.json"),
           "legacy":lambda:legacy(old,other,new,out/"legacy.json"),
           "perf":lambda:perf(old,new,out/"perf.json"),
           "persona":lambda:persona(new,out/"persona.json"),
@@ -73,7 +75,7 @@ def execute(mode,out,model):
             raise SystemExit("有未通过的项目，请查看 status.json 和对应记录。")
 if __name__=="__main__":
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument("mode",choices=["blind","memory","memory-replay","story","edges","confirm","privacy","legacy","perf","persona","all"],default="blind",nargs="?")
+    p.add_argument("mode",choices=["blind","memory","memory-replay","story","edges","confirm","privacy","limits","legacy","perf","persona","all"],default="blind",nargs="?")
     p.add_argument("--out",type=Path)
     a=p.parse_args()
     default=Path(os.environ["LOCALAPPDATA"])/"YunqiAgent-Homecoming-II"/"tests"/(datetime.now().strftime("%Y%m%d-%H%M%S")+"-"+uuid.uuid4().hex[:6])
