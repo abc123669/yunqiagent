@@ -5,7 +5,6 @@ from pathlib import Path
 import re
 import json
 import sys
-import statistics as stats
 from rc2_lab import save
 from rc2_perf import quant
 
