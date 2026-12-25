@@ -38,6 +38,7 @@ mod feishu;
 mod followup;
 mod followup_metrics;
 mod gate;
+mod grounding;
 mod life_cli;
 mod media;
 mod notices;
@@ -4543,6 +4544,16 @@ impl HttpChat {
         let timeline_ms = scan.elapsed().as_secs_f64() * 1000.;
         tracing::info!(target:"rc2_timings",memory_ms,timeline_ms,blocks=injected.len(),"recall");
         let mut notes = Vec::new();
+        let lookup = private
+            && !policy.todo
+            && !policy.remind
+            && images.is_empty()
+            && grounding::asks_for_record(message);
+        let no_support = lookup
+            && source_ids.is_empty()
+            && referenced.is_empty()
+            && focus.is_none()
+            && injected.is_empty();
         if policy.receipt {
             notes.push("这是对上一句的短回应，仅承接原问题。没有新增操作授权。".to_string());
         }
@@ -4707,6 +4718,14 @@ impl HttpChat {
         if presence::contains(message, &["原样", "照抄", "逐字"]) {
             notes.push("本轮是逐字引用。只发所指定的原文，不加引号、引导语、承诺或解释。".into());
         }
+        if no_support {
+            // No retrieved source. Do not invite the provider to invent a
+            // plausible default, or tell a user they never told us.
+            notes.push("当前可查的私人记录不足以确认这项细节。只说自己目前查不到或不能确定，不猜、不以常识代替、不追问，不声称对方从未说过。用一个自然短句。".into());
+            anchored = true;
+        } else if lookup && !anchored && !policy.temporal && !injected.is_empty() {
+            notes.push("对方在核对私人事实。只依据明确的原话或已确认的记录，所问属性没有证据就说明不确定，不补充别的细节。".into());
+        }
         if anchored {
             agent.conversation = Some(presence::Policy {
                 anchored: true,
@@ -4726,6 +4745,16 @@ impl HttpChat {
                 crate::stop::StopSignal::new(),
             )
             .await?;
+        if no_support
+            && !reply.text.trim().is_empty()
+            && reply.tool_invocations == 0
+            && !grounding::unknown(&reply.text)
+        {
+            reply.text = "我手边没有能确认这件事的记录。".into();
+            if let Some(turn) = &slot.pending {
+                turn.guard("insufficient_evidence").await?;
+            }
+        }
         // Keep contradictory self-introductions private. The fact-only fallback
         // is assembled from the active persona and an explicit, scoped user row.
         if let Some(user_name) = identity
@@ -4738,6 +4767,9 @@ impl HttpChat {
             && !presence::names_agree(&reply.text, my_name, &user_name)
         {
             reply.text = format!("我叫{my_name}，你叫{user_name}。");
+            if let Some(turn) = &slot.pending {
+                turn.guard("identity").await?;
+            }
         }
         let todos = agent.todo_snapshot();
         if let Some(turn) = &slot.pending

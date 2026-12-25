@@ -121,6 +121,19 @@ impl Turn {
         }
     }
 
+    pub async fn guard(&self, code: &str) -> Result<()> {
+        sqlx::query(
+            "UPDATE sessions SET tool_calls=tool_calls||jsonb_build_object('guard',$3::text)
+            WHERE session_id=$1 AND id=$2 AND role='pending'",
+        )
+        .bind(self.session)
+        .bind(self.row)
+        .bind(code)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     pub async fn effect_state(&self) -> Result<Option<String>> {
         Ok(sqlx::query_scalar(
             "SELECT tool_calls#>>'{effect,state}' FROM sessions WHERE id=$1 AND session_id=$2",

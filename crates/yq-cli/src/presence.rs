@@ -225,6 +225,7 @@ impl Policy {
         let recall = !receipt
             && !laugh
             && (temporal
+                || crate::grounding::asks_for_record(t)
                 || contains(
                     t,
                     &[
