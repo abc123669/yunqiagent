@@ -198,12 +198,37 @@ pub(super) fn resolve(lines: &[Line], q: &str, today: NaiveDate) -> Option<Guida
     if switching {
         let mut options = tried.clone();
         options.extend(planned);
+        if options.len() == 1 {
+            let (index, part, _) = options[0];
+            let reverse = if contains(part, &["后者", "第二个"]) {
+                Some(2)
+            } else if contains(part, &["前者", "第一个"]) {
+                Some(1)
+            } else {
+                None
+            };
+            if let Some(offset) = reverse
+                && let Some(paired) = lines[..index].iter().rev().take(12).find_map(|l| {
+                    let pieces = clauses(&l.3).collect::<Vec<_>>();
+                    (l.2 == "user" && pieces.len() >= 2)
+                        .then(|| clipped(pieces[pieces.len() - offset]))
+                })
+            {
+                return Some(Guidance::Narrow(format!(
+                    "用户说的另一件是「{paired}」。只接这件事，只有之前的描述，没有已尝试的步骤。简短确认你改回来的对象。"
+                )));
+            }
+        }
         if options.len() != 2 {
             return Some(Guidance::Hint("用户否定了上一轮猜测。用原话中的另一条线索重新理解，仍不唯一时问清对象。不要把猜测记成事实。".into()));
         }
         let prior = lines.iter().rev().find(|l| l.2 == "assistant")?.3.as_str();
         let strength = |i: usize| distinct(&terms(options[i].1), prior);
-        let i = if tried.len() == 1 || strength(0) > strength(1) {
+        let i = if tried.len() == 2 && prior.contains("」还是「") {
+            return Some(Guidance::Alternatives(
+                options.iter().map(|(_, part, _)| clipped(part)).collect(),
+            ));
+        } else if tried.len() == 1 || strength(0) > strength(1) {
             1
         } else if strength(0) < strength(1) {
             0
@@ -215,7 +240,7 @@ pub(super) fn resolve(lines: &[Line], q: &str, today: NaiveDate) -> Option<Guida
         let (idx, part, _) = options[i];
         let other = description(lines, idx, part);
         return Some(Guidance::Narrow(format!(
-            "用户纠正指代，现在的对象是{other}。已知状态为{}。先用一句话明确说出现在的对象。没有依据说他尝试了什么，若有必要只问尝试的那一步。",
+            "用户纠正指代，现在的对象是{other}。已知状态为{}。对方已澄清所指，不再让他选。直接说出对应的原问题，若没说做过什么就问具体试过什么。",
             Stage::classify(part).label()
         )));
     }

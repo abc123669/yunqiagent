@@ -275,7 +275,88 @@ fn day_hint(t: &str) -> Option<i64> {
         None
     }
 }
+fn personal_name(t: &str) -> Option<String> {
+    let phrase = t.trim().trim_start_matches(['嗯', '，', ' ']);
+    let value = [
+        "我叫",
+        "我的名字是",
+        "我的名字叫",
+        "我名字叫",
+        "我的昵称是",
+        "以后叫我",
+        "请叫我",
+        "可以叫我",
+    ]
+    .iter()
+    .find_map(|p| phrase.strip_prefix(p))?;
+    let word = value
+        .split(['，', ',', '。', '！', '？', ';', '；', '\n', '、'])
+        .next()?
+        .trim()
+        .trim_matches(['「', '」', '“', '”', '\'', '"']);
+    if !(1..=18).contains(&word.chars().count())
+        || word.contains(['?', '？'])
+        || !word
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '·'))
+        || contains(
+            word,
+            &[
+                "什么",
+                "谁",
+                "你",
+                "他",
+                "她",
+                "我",
+                "是不是",
+                "吗",
+                "呢",
+                "记得",
+                "帮",
+                "一下",
+                "名字",
+                "回来",
+                "起床",
+                "小名",
+                "人来",
+            ],
+        )
+    {
+        return None;
+    }
+    Some(word.to_string())
+}
+
 fn rank(lines: &[Line], q: &str, now: NaiveDate, temporal: bool) -> Option<Readback> {
+    if contains(
+        q,
+        &[
+            "称呼",
+            "你叫",
+            "我叫",
+            "我是谁",
+            "你是谁",
+            "我名字",
+            "你的名字",
+            "我的名字",
+            "你名字",
+            "我叫什么",
+            "我的昵称",
+        ],
+    ) && let Some((key, name)) = lines
+        .iter()
+        .rev()
+        .filter(|l| l.2 == "user")
+        .find_map(|l| personal_name(&l.3).map(|n| (l.0, n)))
+    {
+        return Some(Readback {
+            excerpts: format!("用户本人明确自称：{name}。"),
+            ids: vec![key],
+            guidance: Some(Guidance::Narrow(format!(
+                "对话双方的身份分开。对方亲口说自己的名字是「{name}」，这只用于称呼对方。你的名字严格取自固定人格的 name。各用自己的名字，别发明别名或复述档案。"
+            ))),
+        });
+    }
     let query = terms(q);
     let day = day_hint(q);
     let resume = contains(
@@ -482,7 +563,10 @@ pub async fn read(
         .iter()
         .any(|r| r.2 == "user" && overlap(&tokens, &r.3) > 0);
     if rows.len() == n && ((!recent_hit && !tokens.is_empty()) || policy.temporal) {
-        let keys: Vec<_> = tokens.into_iter().collect();
+        let mut keys: Vec<_> = tokens.into_iter().collect();
+        if contains(q, &["称呼", "你叫", "我叫", "我是谁", "我的名字"]) {
+            keys.extend(["我叫".into(), "叫我".into(), "名字".into()]);
+        }
         let mut old:Vec<Line>=sqlx::query_as("SELECT id,created_at,role,left(content,900) FROM sessions
             WHERE session_id=$1 AND id<$2 AND role='user' AND content IS NOT NULL AND created_at IS NOT NULL
             AND (EXISTS(SELECT 1 FROM unnest($3::text[]) AS term WHERE strpos(lower(content),term)>0)
@@ -499,6 +583,22 @@ pub async fn read(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_direct_names_are_an_identity_hint() {
+        assert_eq!(
+            personal_name("我叫青木，先聊聊花草").as_deref(),
+            Some("青木")
+        );
+        for text in [
+            "同学说我叫阿强",
+            "我叫什么名字",
+            "我叫他过来",
+            "我叫了外卖吗？",
+            "我叫你帮我",
+        ] {
+            assert!(personal_name(text).is_none());
+        }
+    }
     #[test]
     fn same_words_different_history() {
         let now = Local::now().date_naive();

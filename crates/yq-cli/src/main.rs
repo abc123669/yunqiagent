@@ -4481,6 +4481,36 @@ impl HttpChat {
             Vec::new()
         };
 
+        if !referenced.is_empty()
+            && presence::contains(
+                message,
+                &[
+                    "当初",
+                    "改前",
+                    "改之前",
+                    "以前叫",
+                    "旧名",
+                    "原先",
+                    "最早",
+                    "曾经",
+                    "原来是",
+                    "历史修订",
+                ],
+            )
+        {
+            let prior=sqlx::query_as::<_,(String,String)>("SELECT m.content,r.content FROM memories m
+               JOIN memory_revisions r ON (m.id,m.created_at)=(r.memory_id,r.memory_created_at)
+               WHERE m.scope=$1 AND m.id=ANY($2) AND m.meta->>'verification'='confirmed'
+               AND (m.expires_at IS NULL OR m.expires_at>now()) ORDER BY r.revision_id DESC LIMIT 4")
+                .bind(format!("conversation:{scope}")).bind(&referenced).fetch_all(&self.pool).await?;
+            for (now, then) in prior {
+                injected.push(format!(
+                    "更正记录，当前值为「{}」，以下旧值已经失效「{}」。",
+                    now.chars().take(160).collect::<String>(),
+                    then.chars().take(160).collect::<String>()
+                ));
+            }
+        }
         let memory_ms = start_recall.elapsed().as_secs_f64() * 1000.;
         let scan = std::time::Instant::now();
         let mut source_ids = Vec::new();
@@ -4592,7 +4622,16 @@ impl HttpChat {
             );
         }
         if presence::contains(message, &["继续", "接着", "然后呢"]) {
-            notes.push("对方现在就在接着聊，直接推进上次留下的选择，不要再约明天。若有取舍，给你自己的倾向和一个关键依据。一般用两句话，除非这次要详细内容。".into());
+            notes.push("对方现在就在接着聊，直接推进上次留下的选择，不要再约明天。若有取舍，给你自己的倾向和一个关键依据。如果在二选一就只选一个，别造第三项。直接说理由，不复述‘继续’，不把决定推回用户。一般用两句话，除非这次要详细内容。".into());
+        }
+        if presence::contains(
+            message,
+            &["对照表", "表格", "做张表", "一张表", "列个表", "列表比较"],
+        ) && !presence::contains(
+            message,
+            &["太长", "啰嗦", "不要", "不想", "不用", "别", "别再", "太多"],
+        ) {
+            notes.push("对方此刻明确要表。直接输出 Markdown 表格，包括表头、分隔行和数据行。不要写成编号列表，服从这次要求的行数，不另加说明。".into());
         }
         if presence::contains(message, &["原样", "照抄", "逐字"]) {
             notes.push("本轮是逐字引用。只发所指定的原文，不加引号、引导语、承诺或解释。".into());
