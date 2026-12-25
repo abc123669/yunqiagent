@@ -20,10 +20,11 @@ impl Memories {
     async fn stamp(
         &self,
         scope: &str,
-    ) -> Result<(i64, Option<chrono::DateTime<chrono::Utc>>), MemoryError> {
+    ) -> Result<(i64, Option<chrono::DateTime<chrono::Utc>>, bool), MemoryError> {
         Ok(sqlx::query_as(
             "SELECT COALESCE((SELECT version FROM context_versions WHERE scope=$1),0),
-            (SELECT min(expires_at) FROM memories WHERE scope=$1 AND expires_at>now())",
+            (SELECT min(expires_at) FROM memories WHERE scope=$1 AND expires_at>now()),
+             EXISTS(SELECT FROM memories WHERE scope=$1 AND (expires_at IS NULL OR expires_at>now()))",
         )
         .bind(scope)
         .fetch_one(&self.pool)
@@ -42,7 +43,7 @@ impl Memories {
         }
         let key = (scope.clone(), query.to_string(), limit);
         let start = Instant::now();
-        let (version, expiry) = self.stamp(scope).await?;
+        let (version, expiry, present) = self.stamp(scope).await?;
         {
             let mut queue = self.cache.0.lock().unwrap_or_else(|e| e.into_inner());
             queue.retain(|e| {
@@ -52,11 +53,18 @@ impl Memories {
                 return Ok((found.rows.clone(), true));
             }
         }
-        let rows = self.retrieve(query, limit).await?;
-        let (now_version, now_expiry) = self.stamp(scope).await?;
-        if now_version != version || expiry != now_expiry {
-            return Ok((Vec::new(), false));
-        }
+        // The same round trip that validated the version can prove an empty scope.
+        // Still check the DB version on every hit. Raw chat lookup is independent.
+        let rows = if present {
+            let rows = self.retrieve(query, limit).await?;
+            let (now_version, now_expiry, _) = self.stamp(scope).await?;
+            if now_version != version || expiry != now_expiry {
+                return Ok((Vec::new(), false));
+            }
+            rows
+        } else {
+            Vec::new()
+        };
         let ttl = expiry
             .map(|until| (until - chrono::Utc::now()).to_std().unwrap_or_default())
             .unwrap_or(Duration::from_secs(30))

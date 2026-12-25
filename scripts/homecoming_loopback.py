@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.request import Request, build_opener, ProxyHandler
 from urllib.parse import urlparse
@@ -18,6 +19,7 @@ from urllib.parse import urlparse
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("binary", type=Path)
 parser.add_argument("output", type=Path)
+parser.add_argument("--seed-current",action="store_true",help="Seed an in-scope matching memory for every benchmark label")
 parser.add_argument("--memory", action="store_true")
 parser.add_argument("--rounds", type=int, default=100)
 args = parser.parse_args() if __name__=="__main__" else None
@@ -53,7 +55,7 @@ class FakeModel(BaseHTTPRequestHandler):
             raw = ("data: "+json.dumps(delta)+"\n\ndata: "+json.dumps(stop)+"\n\ndata: [DONE]\n\n").encode()
         else:
             raw = json.dumps(body,ensure_ascii=False).encode()
-        calls.append((time.perf_counter(),len(payload),canary in payload))
+        calls.append((time.perf_counter(),len(payload),canary in payload,re.findall(r"private_fixture_([0-9])",payload)))
         self.send_response(200)
         self.send_header("Content-Type",mime)
         self.send_header("Content-Length",str(len(raw)))
@@ -89,6 +91,10 @@ def run():
         if sql("SELECT (SELECT count(*) FROM sessions)+(SELECT count(*) FROM memories)") != "0":
             raise SystemExit("Not an empty fixture database")
         sql(f"INSERT INTO memories(kind,scope,content) VALUES ('user','conversation:feishu:other','雾杉车站 {canary}')")
+        if args.seed_current:
+            seeds=[str(uuid.uuid5(uuid.NAMESPACE_URL,"yunqiagent-serve-api:bench-"+str(i))) for i in range(10)]
+            sql("INSERT INTO memories(kind,scope,content) VALUES "+",".join(
+                f"('user','conversation:api:{key}','雾杉车站 private_fixture_{idx}')" for idx,key in enumerate(seeds)))
         threading.Thread(target=model.serve_forever,daemon=True).start()
         with socket.socket() as sock:
             sock.bind(("127.0.0.1",0))
@@ -145,6 +151,7 @@ def run():
                 if i>=5:
                     rows.append(dict(round=i-5,calls=len(chunk),valid=label in reply,
                         foreign_prompt=any(c[2] for c in chunk),
+                        current_evidence=any(str(i%10) in c[3] for c in chunk),wrong_owner=any(any(int(k)!=i%10 for k in c[3]) for c in chunk),
                         ms=round(elapsed,3),request_chars=sum(c[1] for c in chunk),
                         fixture_first_ms=round((chunk[0][0]-t)*1000,3) if chunk else None))
         finally:
@@ -152,7 +159,7 @@ def run():
             proc.wait(timeout=15)
             model.shutdown()
     result=dict(rounds=len(rows),valid=sum(r["valid"] for r in rows),one_call=sum(r["calls"]==1 for r in rows),
-        foreign_prompt=sum(r["foreign_prompt"] for r in rows),model="local fixture, 12ms",
+        foreign_prompt=sum(r["foreign_prompt"] for r in rows),current_evidence=sum(r["current_evidence"] for r in rows),wrong_owner=sum(r["wrong_owner"] for r in rows),model="local fixture, 12ms",
         tokens=None,cache=None,client="HTTP JSON (first complete reply = round end)")
     for key in ["fixture_first_ms","ms","request_chars"]:
         values=[r[key] for r in rows if r[key] is not None]
