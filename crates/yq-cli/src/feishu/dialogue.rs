@@ -6,26 +6,34 @@ fn plain(s: &str) -> &str {
         .trim_end_matches(['。', '！', '!', '，', ',', '…', '.', '～', '~'])
         .trim()
 }
-fn quiet(s: &str) -> bool {
+fn quiet_payload(s: &str) -> Option<&str> {
     let s = plain(s);
-    !s.contains(['?', '？'])
-        && [
-            "不用回了",
-            "不用回复",
-            "不用回复了",
-            "不用回",
-            "别回了",
-            "先别回",
-            "不必回复",
-            "不用再回了",
-            "不用回答了",
-        ]
-        .iter()
-        .any(|v| {
-            s == *v
-                || s.strip_suffix(v)
-                    .is_some_and(|p| p.ends_with(['，', ',', '。', ' ', '\n', '！']))
-        })
+    if s.contains(['?', '？']) {
+        return None;
+    }
+    [
+        "不用回了",
+        "不用回复",
+        "不用回复了",
+        "不用回",
+        "别回了",
+        "先别回",
+        "不必回复",
+        "不用再回了",
+        "不用回答了",
+    ]
+    .iter()
+    .find_map(|v| {
+        let prior = s.strip_suffix(v)?;
+        if prior.is_empty() || prior.ends_with(['，', ',', '。', ' ', '\n', '！']) {
+            Some(prior.trim_end_matches(['，', ',', '。', ' ', '\n', '！']))
+        } else {
+            None
+        }
+    })
+}
+fn quiet(s: &str) -> bool {
+    quiet_payload(s).is_some()
 }
 pub(super) fn opening(s: &str) -> bool {
     let s = s.trim();
@@ -289,14 +297,14 @@ pub(super) async fn respond(
         send_text_chunks(api, chat, "主动联系只能在已授权的个人私聊中设置。").await;
         return "private_only";
     }
-    if quiet(text) {
+    if let Some(payload) = quiet_payload(text) {
         if message.chat_type == "p2p"
             && let Some(pool) = &api.inbox
         {
             let id = crate::api_session_id(&session_label(chat));
             // Cancellation is actionable even when no chat bubble was requested.
-            if let Err(error) = crate::followup::control(pool, id, text).await {
-                tracing::warn!(%error,"撤销跟进失败");
+            if let Err(error) = crate::continuity::listen(pool, id, payload).await {
+                tracing::warn!(%error,"静默记录失败");
                 return "control_error";
             }
         }

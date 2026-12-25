@@ -1730,8 +1730,14 @@ impl Agent {
                         .prepare_and_execute(&it.call, it.preset.clone(), &stop)
                         .await;
                     if let Some(turn) = ledger {
-                        turn.effect(!out.result.is_error, out.interrupted, &self.todo_snapshot())
-                            .await?;
+                        turn.effect(
+                            !out.result.is_error
+                                && !(it.call.tool == "remind"
+                                    && out.result.content.contains("未改动")),
+                            out.interrupted,
+                            &self.todo_snapshot(),
+                        )
+                        .await?;
                     }
                     vec![out]
                 } else {

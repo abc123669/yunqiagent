@@ -35,6 +35,28 @@ pub fn validate_label(channel: &str, name: &str) -> Result<()> {
     Ok(())
 }
 
+pub async fn listen(pool: &PgPool, id: Uuid, text: &str) -> Result<()> {
+    if text.is_empty() {
+        return Ok(());
+    }
+    if crate::followup::control(pool, id, text).await?.is_some() {
+        return Ok(());
+    }
+    if memory_command(pool, id, "feishu", text).await?.is_some() || text.starts_with('/') {
+        return Ok(());
+    }
+    let (version, todos) = load_state(pool, id, "feishu").await?;
+    let mut tx = pool.begin().await?;
+    persist(&mut tx, id, "feishu", version, &todos).await?;
+    sqlx::query("INSERT INTO sessions(session_id,role,content) VALUES($1,'user',$2)")
+        .bind(id)
+        .bind(text)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 pub(crate) async fn record_only(
     pool: &PgPool,
     slot: &mut crate::ApiSession,

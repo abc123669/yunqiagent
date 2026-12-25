@@ -4604,6 +4604,7 @@ impl HttpChat {
         let mut projected = Vec::new();
         let mut generation_input = message;
         let mut anchored = false;
+        let mut identity = None;
         if let Some(guide) = focus {
             match guide {
                 recall::Guidance::Name(name)
@@ -4625,7 +4626,8 @@ impl HttpChat {
                             &["我叫", "我怎么称呼", "我的名字", "我是谁", "我名字"],
                         )
                     {
-                        generation_input = "请分别说出你自己和我的名字，先说你自己的，不要展开。";
+                        generation_input = "你叫什么，我叫什么？";
+                        identity = Some(name);
                     }
                     anchored = true;
                 }
@@ -4674,6 +4676,22 @@ impl HttpChat {
                     .into(),
             );
         }
+        if presence::contains(
+            message,
+            &[
+                "只留",
+                "就留",
+                "入围",
+                "最后留下",
+                "就剩",
+                "选定这",
+                "筛到",
+                "二选一",
+            ],
+        ) && presence::contains(message, &["和", "、", "或者", "前者", "后者", "两个", "与"])
+        {
+            notes.push("这轮用户已经收窄范围。请只对用户给出的候选表达一个有理由的倾向。不起新名、不改名、不要引入新候选，一两句话即可。".into());
+        }
         if !anchored && presence::contains(message, &["继续", "接着", "然后呢"]) {
             notes.push("对方现在就在接着聊，直接推进上次留下的选择，不要再约明天。若有取舍，给你自己的倾向和一个关键依据。如果在二选一就只选一个，别造第三项。直接说理由，不复述‘继续’，不把决定推回用户。一般用两句话，除非这次要详细内容。".into());
         }
@@ -4708,6 +4726,19 @@ impl HttpChat {
                 crate::stop::StopSignal::new(),
             )
             .await?;
+        // Keep contradictory self-introductions private. The fact-only fallback
+        // is assembled from the active persona and an explicit, scoped user row.
+        if let Some(user_name) = identity
+            && let Some(my_name) = self
+                .prefix
+                .text()
+                .lines()
+                .find_map(|s| s.strip_prefix("name="))
+            && !reply.text.trim().is_empty()
+            && !presence::names_agree(&reply.text, my_name, &user_name)
+        {
+            reply.text = format!("我叫{my_name}，你叫{user_name}。");
+        }
         let todos = agent.todo_snapshot();
         if let Some(turn) = &slot.pending
             && (policy.receipt || policy.todo || policy.remind || reply.tool_invocations > 0)

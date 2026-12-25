@@ -31,6 +31,22 @@ pub fn plain(s: &str) -> &str {
         .trim_end_matches(['。', '！', '!', '，', ',', '…', '.', '～', '~', ' '])
         .trim()
 }
+pub fn names_agree(text: &str, me: &str, them: &str) -> bool {
+    let plain = text.replace(['“', '”', '「', '」', ' ', '\'', '"'], "");
+    if !plain.contains(me) || !plain.contains(them) {
+        return false;
+    }
+    if me == them {
+        return true;
+    }
+    !["我叫", "我是", "我名字是", "我的名字是", "叫我", "称呼我"]
+        .iter()
+        .any(|p| plain.contains(&format!("{p}{them}")))
+        && !["你叫", "你是", "你的名字是", "您叫", "您是"]
+            .iter()
+            .any(|p| plain.contains(&format!("{p}{me}")))
+}
+
 fn laughing(t: &str) -> bool {
     !t.is_empty()
         && t.chars().all(|c| {
@@ -95,7 +111,7 @@ impl Policy {
                 "先去",
                 "回来再",
                 "回头",
-                "下次",
+                "下次聊",
                 "好梦",
                 "改天",
                 "先忙",
@@ -431,6 +447,13 @@ impl Policy {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn speaker_and_addressee_cannot_swap_names() {
+        assert!(!names_agree("我叫星屿，你叫我榛子。", "星屿", "榛子"));
+        assert!(!names_agree("你是星屿，我叫榛子", "星屿", "榛子"));
+        assert!(names_agree("你叫榛子，我叫星屿。", "星屿", "榛子"));
+    }
+
     #[test]
     fn same_acknowledgement_is_not_a_grant() {
         let closed = Policy::for_text("行", &[Message::assistant("回见，先忙。")], true);
