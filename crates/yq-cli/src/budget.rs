@@ -349,4 +349,52 @@ mod tests {
         assert!(result.content.starts_with("BEGIN") && result.content.ends_with("END"));
         assert!(result.content.chars().count() <= 300);
     }
+
+    #[tokio::test]
+    async fn context_switch_reloads_deployment_and_honors_the_smaller_cap() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cfg = LlmConfig {
+            base_url: format!("http://{}/v1", listener.local_addr().unwrap()),
+            model: "p1".into(),
+            api_key: "fixture".into(),
+            ..Default::default()
+        };
+        let worker = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut conn, _) = listener.accept().await.unwrap();
+                let mut data = vec![0; 4096];
+                let n = conn.read(&mut data).await.unwrap();
+                assert!(data[..n].starts_with(b"GET /v1/models "));
+                let payload = r#"{"data":[{"id":"p1","max_model_len":24000},{"id":"p2","context_length":16000,"max_input_tokens":8000,"max_output_tokens":900}]}"#;
+                let body = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                );
+                conn.write_all(body.as_bytes()).await.unwrap();
+            }
+        });
+        let client = LlmClient::new(cfg.clone()).unwrap();
+        let discovery = Discovery::default();
+        for _ in 0..2 {
+            let first = discovery
+                .resolve(&client, &cfg, &CompactionConfig::default())
+                .await;
+            assert_eq!(first.total, Some(24000));
+            assert_eq!(first.source, "models");
+        }
+        client.set_model("p2").unwrap();
+        let second = discovery
+            .resolve(
+                &client,
+                &client.snapshot().unwrap(),
+                &CompactionConfig::default(),
+            )
+            .await;
+        assert_eq!(
+            (second.total, second.input, second.output),
+            (Some(16000), 7600, 900)
+        );
+        worker.await.unwrap();
+    }
 }

@@ -18,6 +18,15 @@ pub fn companion_prefix() -> Arc<StaticPrefix> {
     ))
 }
 
+/// Stable inside one room, different for the same account in a different group.
+/// A pseudonym, not a proof of identity or an authorization mechanism.
+pub fn speaker_tag(room: &str, account: &str) -> String {
+    Uuid::new_v5(&super::api_session_id(room), account.as_bytes())
+        .simple()
+        .to_string()[..12]
+        .to_string()
+}
+
 pub fn validate_label(channel: &str, name: &str) -> Result<()> {
     let valid = match channel {
         "api" => !name.starts_with("feishu:") && !name.starts_with("tg:"),
@@ -154,6 +163,22 @@ pub async fn memory_command(
                 out
             }));
         }
+        "/原文" => {
+            let (source, offset) = arg.split_once(' ').unwrap_or((arg, "0"));
+            let repo =
+                yq_memory::Memories::new(pool.clone()).for_conversation(&format!("{channel}:{id}"));
+            let result = repo
+                .page(
+                    source.trim_start_matches('#').parse().unwrap_or(0),
+                    offset.trim().parse().unwrap_or(-1),
+                )
+                .await?;
+            return Ok(Some(
+                result
+                    .map(|s| yq_redact::redact_secrets(&s))
+                    .unwrap_or_else(|| "当前范围没有可读的原文页。".into()),
+            ));
+        }
         "/原话" | "/前后" | "/时间线" => {
             let repo =
                 yq_memory::Memories::new(pool.clone()).for_conversation(&format!("{channel}:{id}"));
@@ -172,7 +197,7 @@ pub async fn memory_command(
             } else {
                 yq_memory::quotes::render_quotes(&rows, 3200)
             };
-            return Ok(Some(value));
+            return Ok(Some(yq_redact::redact_secrets(&value)));
         }
         "/记忆" => {
             let rows=sqlx::query_as::<_,(i64,String,String)>(
@@ -722,5 +747,111 @@ mod tests {
         let repo = Memories::new(pool.clone()).for_conversation(&format!("feishu:{id}"));
         assert_eq!(repo.around(source).await.unwrap().len(), 1);
         assert_eq!(load_state(&pool, id, "feishu").await.unwrap().0, 1);
+    }
+
+    #[test]
+    fn context_equal_names_never_join_principals_or_rooms() {
+        let a = speaker_tag("feishu:oc_a", "ou_1");
+        assert_ne!(a, speaker_tag("feishu:oc_a", "ou_2"));
+        assert_ne!(a, speaker_tag("feishu:oc_b", "ou_1"));
+        assert_eq!(a, speaker_tag("feishu:oc_a", "ou_1"));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires fresh YQ_TEST_DATABASE_URL"]
+    async fn context_four_compactions_then_erasure_across_restart_and_peer() {
+        use crate::private::{link, shared};
+        use yq_core::compaction::{
+            CompactionConfig, apply_compaction_result, deterministic_fallback_compact,
+            plan_compaction,
+        };
+        let url = std::env::var("YQ_TEST_DATABASE_URL").unwrap();
+        let pool = yq_db::connect(&url).await.unwrap();
+        yq_db::run_migrations(&pool).await.unwrap();
+        let a = Uuid::new_v4();
+        let b = Uuid::new_v4();
+        let old = "夜班规则：23 点后不主动打扰，主动问你要回，紧急故障除外，玩家进出不算故障";
+        let source = record_input(&pool, a, "feishu", 0, old).await.unwrap();
+        let code = |s: String| {
+            s.lines()
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .last()
+                .unwrap()
+                .to_string()
+        };
+        let invite = code(link(&pool, a, "feishu", "/关联 发起 原话").await.unwrap());
+        let accepted = code(
+            link(&pool, b, "tg", &format!("/关联 接受 {invite}"))
+                .await
+                .unwrap(),
+        );
+        link(&pool, a, "feishu", &format!("/关联 确认 {accepted}"))
+            .await
+            .unwrap();
+        let repo = Memories::new(pool.clone()).for_conversation(&format!("feishu:{a}"));
+        let question = "上次夜班规则怎么定的？";
+        let mut active = history(&pool, a).await.unwrap();
+        for _ in 0..4 {
+            sqlx::query("INSERT INTO sessions(session_id,role,content)
+                SELECT $1,CASE WHEN n%2=0 THEN 'assistant' ELSE 'user' END,'夏天的游园会' FROM generate_series(1,100)n")
+                .bind(a).execute(&pool).await.unwrap();
+            active.extend(history_slice(&pool, a, 100).await.unwrap());
+            let plan =
+                plan_compaction(&active, 100, 0, &CompactionConfig::default(), true).unwrap();
+            let fallback = deterministic_fallback_compact(&plan, 1000);
+            let result = apply_compaction_result(plan, fallback, 100, 0, 1000, false);
+            assert!(result.summary_text.contains(old));
+            active = result.messages;
+        }
+        assert!(
+            shared(&pool, b, "tg", "夜班规则")
+                .await
+                .unwrap()
+                .contains(old)
+        );
+        let before = recall(&repo, &active, question).await.0.join("");
+        assert!(before.contains(old));
+        // The previous foreground request included a rewrite hint. Prime the exact
+        // no-hint key too, then verify the version invalidates both forms.
+        let _ = repo.cached_retrieve(question, 20).await.unwrap();
+        assert!(repo.cached_retrieve(question, 20).await.unwrap().1);
+        let corrected = old.replace("23 点", "21 点");
+        memory_command(&pool, a, "feishu", &format!("/更正 23 点后 => {corrected}"))
+            .await
+            .unwrap();
+        assert!(repo.around(source).await.unwrap().is_empty());
+        assert!(
+            !shared(&pool, b, "tg", "夜班规则")
+                .await
+                .unwrap()
+                .contains(old)
+        );
+        let now = recall(&repo, &history(&pool, a).await.unwrap(), question)
+            .await
+            .0
+            .join("");
+        assert!(now.contains(&corrected) && !now.contains(old));
+        let mut prefetch = Prefetch::default();
+        prefetch.schedule(repo.clone(), question);
+        memory_command(&pool, a, "feishu", "/忘记 夜班规则")
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(320)).await;
+        archive(&pool, a, "feishu").await.unwrap();
+        let all = recall(&repo, &[], question).await.0.join("");
+        assert!(!all.contains(old) && !all.contains(&corrected));
+        pool.close().await;
+        let pool = yq_db::connect(&url).await.unwrap();
+        let fresh = Memories::new(pool.clone()).for_conversation(&format!("feishu:{a}"));
+        assert!(fresh.find_matches("夜班规则").await.unwrap().is_empty());
+        assert!(fresh.quotes("夜班规则", "", 3).await.unwrap().is_empty());
+        assert!(
+            !shared(&pool, b, "tg", "夜班规则")
+                .await
+                .unwrap()
+                .contains("故障")
+        );
     }
 }

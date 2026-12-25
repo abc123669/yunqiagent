@@ -1009,7 +1009,11 @@ async fn handle(
     let job = if message.chat_kind == "private" && message.chat_id > 0 {
         handler.private_text(&label, text)
     } else {
-        handler.chat(&label, text)
+        handler.group_text(
+            &label,
+            message.from_id.map(|id| id.to_string()).unwrap_or_default(),
+            text,
+        )
     };
     let reply = match job.await {
         Ok(reply) => reply,

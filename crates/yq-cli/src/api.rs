@@ -80,6 +80,16 @@ pub trait ChatHandler: Send + Sync {
         self.chat(session, text)
     }
 
+    /// A speaker hint is for attribution only. It never grants access.
+    fn group_text<'a>(
+        &'a self,
+        session: &'a str,
+        _sender: String,
+        text: &'a str,
+    ) -> ChatFuture<'a> {
+        self.chat(session, text)
+    }
+
     /// Persist only the shards actually acknowledged by the transport.
     fn finish_delivery<'a>(
         &'a self,

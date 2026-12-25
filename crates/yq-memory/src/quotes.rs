@@ -323,6 +323,9 @@ pub fn render_quotes(rows: &[Quote], max_chars: usize) -> String {
         }
         used += cost;
         output.push_str(&line);
+        if row.content.chars().count() > 380 {
+            output.push_str("（长原文用 around 携带本条 id 和 query=0 分页核对）");
+        }
         output.push('\n');
     }
     output
@@ -347,7 +350,8 @@ impl Memories {
         let Some(id) = self.conversation_id() else {
             return Ok(Vec::new());
         };
-        let mut terms = grams(question);
+        let primary = grams(question);
+        let mut terms = primary.clone();
         for t in grams(hint) {
             if !terms.contains(&t) {
                 terms.push(t)
@@ -359,10 +363,10 @@ impl Memories {
         let mut rows=sqlx::query_as::<_,Quote>(
             "SELECT id,role,left(content,8192) AS content,created_at,left(tool_calls->>'tool_trace',320) AS trace
              FROM sessions WHERE session_id=$1 AND role IN ('user','assistant','tool')
-               AND yq_context_terms(content) && $2::text[]
-             ORDER BY cardinality(ARRAY(SELECT unnest(yq_context_terms(content)) INTERSECT SELECT unnest($2::text[]))) DESC,
+               AND yq_context_terms(content) && $2::text[] AND content IS DISTINCT FROM NULLIF($3,'')
+             ORDER BY (yq_context_terms(content) && $4::text[]) DESC,cardinality(ARRAY(SELECT unnest(yq_context_terms(content)) INTERSECT SELECT unnest($2::text[]))) DESC,
                created_at DESC,id DESC LIMIT 64")
-            .bind(id).bind(terms).fetch_all(&self.pool).await?;
+            .bind(id).bind(terms).bind(hint).bind(primary).fetch_all(&self.pool).await?;
         // The rewrite seed is already in the live tail. Returning it as its
         // own best source can hide the original event and its neighbouring use.
         if !hint.is_empty() {
@@ -401,6 +405,33 @@ impl Memories {
         rows.retain(|q| q.status() != "提问");
         rows.truncate(limit.min(3));
         Ok(rows)
+    }
+
+    /// Deep links still resolve on the owning session and current raw row.
+    /// The offset is in Unicode characters, not bytes.
+    pub async fn page(&self, source: i64, offset: i32) -> Result<Option<String>, MemoryError> {
+        let Some(id) = self.conversation_id() else {
+            return Ok(None);
+        };
+        if !(0..=10000000).contains(&offset) {
+            return Ok(None);
+        }
+        let row=sqlx::query_as::<_,Quote>(
+          "SELECT id,role,substring(content FROM $3 FOR 1201) AS content,created_at,
+          left(tool_calls->>'tool_trace',240) AS trace FROM sessions
+          WHERE session_id=$1 AND id=$2 AND role IN ('user','assistant','tool') AND char_length(content)>=$3")
+          .bind(id).bind(source).bind(offset+1).fetch_optional(&self.pool).await?;
+        Ok(row.map(|r| {
+            let mut text = r.render(1200);
+            if r.content.chars().count() > 1200 {
+                text.push_str(&format!(
+                    "\n后续原文 /原文 #{source} {}，或 memory around 传 id 和 query=\"{}\"。",
+                    offset + 1200,
+                    offset + 1200
+                ));
+            }
+            text
+        }))
     }
 
     pub async fn around(&self, source: i64) -> Result<Vec<Quote>, MemoryError> {
@@ -538,6 +569,17 @@ mod tests {
         );
         let peer = Memories::new(pool.clone()).for_conversation(&format!("feishu:{b}"));
         assert!(peer.around(first).await.unwrap().is_empty());
+        let page:i64=sqlx::query_scalar("INSERT INTO sessions(session_id,role,content) VALUES($1,'user',repeat('长',1400)||'尾句') RETURNING id").bind(a).fetch_one(&pool).await.unwrap();
+        assert!(!repo.page(page, 0).await.unwrap().unwrap().contains("尾句"));
+        assert!(
+            repo.page(page, 1200)
+                .await
+                .unwrap()
+                .unwrap()
+                .contains("尾句")
+        );
+        assert!(peer.page(page, 1200).await.unwrap().is_none());
+        assert!(repo.page(page, -1).await.unwrap().is_none());
         assert!(
             Memories::new(pool.clone())
                 .quotes("硬盘", "", 5)

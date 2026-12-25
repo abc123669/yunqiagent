@@ -4341,6 +4341,23 @@ impl HttpChat {
 }
 
 impl api::ChatHandler for HttpChat {
+    fn group_text<'a>(
+        &'a self,
+        name: &'a str,
+        sender: String,
+        text: &'a str,
+    ) -> api::ChatFuture<'a> {
+        if text.trim_start().starts_with('/') {
+            return self.chat(name, text);
+        }
+        Box::pin(async move {
+            anyhow::ensure!(!sender.is_empty(), "缺少经门禁确认的发信人");
+            let speaker = continuity::speaker_tag(name, &sender);
+            self.chat(name, &format!("〔群成员 {speaker}〕{text}"))
+                .await
+        })
+    }
+
     fn private_text<'a>(&'a self, name: &'a str, text: &'a str) -> api::ChatFuture<'a> {
         let control = private::applies(text);
         if !control && (text.starts_with('/') || !yq_memory::quotes::plan(text, &[]).deep) {

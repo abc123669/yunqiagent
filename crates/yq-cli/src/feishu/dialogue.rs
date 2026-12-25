@@ -166,7 +166,7 @@ pub(super) async fn respond(
     let job = if message.chat_type == "p2p" {
         handler.private_text(&label, text)
     } else {
-        handler.chat(&label, text)
+        handler.group_text(&label, message.sender_open_id.clone(), text)
     };
     let generation = tokio::time::timeout(Duration::from_secs(120), job);
     tokio::pin!(generation);
