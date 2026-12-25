@@ -963,38 +963,6 @@ impl Agent {
             .await
     }
 
-    /// 带图片的一轮对话（`images` 每项是完整 `data:` URL）。
-    ///
-    /// 除了「用户这条消息多带几张图」，其余与 [`Self::respond`] 完全一致：
-    /// 图只跟着**这一条 user 消息**进历史，之后每一轮都在（模型看的是整段
-    /// 对话），工具调用与轮次预算不受影响。
-    pub async fn respond_with_images<F, H>(
-        &self,
-        history: &[Message],
-        memories: &[String],
-        user: &str,
-        images: Vec<String>,
-        on_delta: F,
-        on_progress: H,
-        stop: crate::stop::StopSignal,
-    ) -> Result<AgentReply>
-    where
-        F: FnMut(&str),
-        H: FnMut(&RoundProgress),
-    {
-        self.respond_attached(
-            history,
-            memories,
-            None,
-            user,
-            images,
-            on_delta,
-            on_progress,
-            stop,
-        )
-        .await
-    }
-
     /// 携带额外动态区尾部上下文（舞台调度 / 风格样本 / 顺嘴提起线索）的响应入口，
     /// 固定区前缀 `self.prefix` 保持逐字节不变。
     pub async fn respond_with_context<F, H>(
@@ -1024,7 +992,7 @@ impl Agent {
         .await
     }
 
-    /// 真正干活的那一层：`respond_with_context` 与 `respond_with_images` 都汇到这里。
+    /// 真正干活的那一层：文字和图片入口都汇到这里。
     ///
     /// `images` 为空时行为与旧版**逐字节相同**（历史里那条 user 消息不带图）。
     #[allow(clippy::too_many_arguments)]

@@ -41,6 +41,7 @@ mod notices;
 mod notify;
 mod persona_cli;
 mod presence;
+mod recall;
 mod reminder_tick;
 mod shared;
 mod state;
@@ -4440,7 +4441,8 @@ impl HttpChat {
         let agent = slot.agent.as_mut().unwrap();
         agent.conversation = Some(policy);
         agent.swap_todos(slot.todos.clone());
-        let injected: Vec<String> = if policy.recall || policy.temporal {
+        let start_recall = std::time::Instant::now();
+        let mut injected: Vec<String> = if policy.recall {
             match memories
                 .retrieve(message, agent_config_memory_limit() as usize)
                 .await
@@ -4448,12 +4450,18 @@ impl HttpChat {
                 Ok(rows) => {
                     let items: Vec<(String, String)> = rows
                         .into_iter()
+                        .filter(|m| m.kind != "session_summary" && !m.unverified)
+                        .filter(|m| {
+                            m.substring_rank.is_some()
+                                || m.fulltext_rank.is_some()
+                                || m.vector_rank.is_some()
+                                || policy.temporal
+                                || (m.kind == "user" && m.recency_rank.is_some_and(|r| r <= 4))
+                        })
+                        .take(7)
                         .map(|m| (m.prompt_kind(), m.content))
                         .collect();
-                    let (block, _) = yq_core::tools::memory::build_memory_block(
-                        &items,
-                        yq_core::tools::memory::INJECTION_CHAR_BUDGET,
-                    );
+                    let (block, _) = yq_core::tools::memory::build_memory_block(&items, 1050);
                     if block.trim().is_empty() {
                         Vec::new()
                     } else {
@@ -4469,9 +4477,19 @@ impl HttpChat {
             Vec::new()
         };
 
+        let memory_ms = start_recall.elapsed().as_secs_f64() * 1000.;
+        let scan = std::time::Instant::now();
+        match recall::read(&self.pool, slot.id, policy, message).await {
+            Ok(Some(block)) => injected.push(block),
+            Ok(None) => {}
+            Err(e) => tracing::warn!(%e,"回读失败，不能假定旧记录存在"),
+        }
+        let timeline_ms = scan.elapsed().as_secs_f64() * 1000.;
+        tracing::info!(target:"rc2_timings",memory_ms,timeline_ms,blocks=injected.len(),"recall");
+        let history = &slot.history[slot.history.len().saturating_sub(18)..];
         let reply = agent
             .respond_attached(
-                &slot.history,
+                history,
                 &injected,
                 policy
                     .receipt
