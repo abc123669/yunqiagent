@@ -7,6 +7,43 @@ impl FeishuApi {
         self
     }
 
+    /// Use a dedicated (never returned to the pool) connection. Multiple
+    /// launchers must not both recover the same app's interrupted work.
+    pub(crate) async fn start_receiver(&self, pool: &sqlx::PgPool) -> Result<sqlx::PgConnection> {
+        let mut owner = pool.acquire().await?.detach();
+        let held: bool = sqlx::query_scalar(
+            "SELECT pg_try_advisory_lock(hashtextextended('feishu.receiver.'||$1,0))",
+        )
+        .bind(&self.app_id)
+        .fetch_one(&mut owner)
+        .await?;
+        anyhow::ensure!(held, "同一飞书应用已在此数据库中运行");
+        sqlx::query("WITH interrupted AS (
+            UPDATE feishu_inbox SET outcome='interrupted_review',changed_at=now()
+            WHERE app_id=$1 AND outcome='processing' RETURNING session_id)
+            UPDATE companion_threads t SET status='withdrawn' FROM companion_watches w
+            WHERE t.watch_id=w.id AND w.session_id IN (SELECT session_id FROM interrupted) AND t.status='ready'")
+            .bind(&self.app_id).execute(&mut owner).await?;
+        Ok(owner)
+    }
+
+    pub(super) async fn wakeup_controls(&self, event: &MessageEvent) -> Result<Vec<String>> {
+        let Some(pool) = &self.inbox else {
+            return Ok(vec![]);
+        };
+        let id = crate::api_session_id(&session_label(&event.chat_id));
+        Ok(sqlx::query_scalar(
+            "SELECT payload->>'text' FROM feishu_inbox
+            WHERE app_id=$1 AND session_id=$2 AND outcome='queued' AND payload->>'sender_open_id'=$3
+            AND payload->>'text' IS NOT NULL ORDER BY seq LIMIT 64",
+        )
+        .bind(&self.app_id)
+        .bind(id)
+        .bind(&event.sender_open_id)
+        .fetch_all(pool)
+        .await?)
+    }
+
     pub(super) async fn enqueue(&self, event: &MessageEvent) -> Result<bool> {
         let Some(pool) = &self.inbox else {
             return Ok(true);
@@ -79,7 +116,32 @@ impl FeishuApi {
             .bind(&self.app_id).fetch_all(&mut *tx).await?;
         for (key, payload) in rows {
             let message: MessageEvent = serde_json::from_value(payload)?;
-            if key == message.message_id && gate.allows_message(&message) {
+            let id = crate::api_session_id(&session_label(&message.chat_id));
+            let private = message.chat_type == "p2p";
+            let sender = if private {
+                message.sender_open_id.as_str()
+            } else {
+                "group"
+            };
+            let valid = key == message.message_id
+                && gate.allows_message(&message)
+                && !sender.trim().is_empty();
+            let linked = if valid {
+                // Pre-035 queued events have no UUID. Bind them exactly once,
+                // applying the same live peer test used by enqueue.
+                sqlx::query("WITH peer AS (
+                    INSERT INTO companion_peers(session_id,app_id,sender,private,chat_id) VALUES($1,$2,$3,$4,$5)
+                    ON CONFLICT(session_id) DO UPDATE SET chat_id=EXCLUDED.chat_id
+                    WHERE companion_peers.app_id=EXCLUDED.app_id AND companion_peers.sender=EXCLUDED.sender
+                    AND companion_peers.private=EXCLUDED.private RETURNING session_id)
+                    UPDATE feishu_inbox SET session_id=peer.session_id FROM peer
+                    WHERE app_id=$2 AND message_id=$6 AND (feishu_inbox.session_id IS NULL OR feishu_inbox.session_id=peer.session_id)")
+                    .bind(id).bind(&self.app_id).bind(sender).bind(private).bind(&message.chat_id).bind(&key)
+                    .execute(&mut *tx).await?.rows_affected()==1
+            } else {
+                false
+            };
+            if linked {
                 backlog.push_back(message);
             } else {
                 sqlx::query(

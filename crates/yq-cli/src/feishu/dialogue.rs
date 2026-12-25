@@ -172,6 +172,33 @@ pub(super) async fn gather(
     }
 }
 
+fn split_for_delivery(request: &str, text: &str) -> Vec<String> {
+    let split = crate::presence::contains(
+        request,
+        &[
+            "分两条",
+            "分三条",
+            "分条发",
+            "分成两条",
+            "分成三条",
+            "一条条发",
+        ],
+    );
+    if split && !request.contains("不要分") && !request.contains("别分") {
+        let parts: Vec<_> = text
+            .split_inclusive('\n')
+            .filter(|s| !s.trim().is_empty())
+            .collect();
+        if (2..=3).contains(&parts.len()) {
+            return parts
+                .into_iter()
+                .flat_map(crate::telegram::split_reply)
+                .collect();
+        }
+    }
+    crate::telegram::split_reply(text)
+}
+
 fn superseded(message: &MessageEvent, pending: &VecDeque<MessageEvent>) -> bool {
     pending.iter().any(|m| {
         m.chat_id == message.chat_id
@@ -200,11 +227,20 @@ pub(super) async fn deliver_attachment(
     reply: &str,
 ) {
     let mut accepted = String::new();
-    for part in crate::telegram::split_reply(reply) {
+    let mut parts = crate::telegram::split_reply(reply).into_iter().peekable();
+    while let Some(part) = parts.next() {
         if send_text_with_retry(api, chat, &part).await.is_err() {
             return finish(handler, chat, &accepted, "unconfirmed").await;
         }
         accepted.push_str(&part);
+        if parts.peek().is_some()
+            && handler
+                .finish_delivery(&session_label(chat), &accepted, "checkpoint")
+                .await
+                .is_err()
+        {
+            return;
+        }
     }
     finish(handler, chat, &accepted, "accepted").await;
 }
@@ -306,7 +342,7 @@ pub(super) async fn respond(
         }
     };
     let mut accepted = String::new();
-    let mut parts = crate::telegram::split_reply(&reply).into_iter().peekable();
+    let mut parts = split_for_delivery(text, &reply).into_iter().peekable();
     let mut ordinal = 0;
     while let Some(part) = parts.next() {
         while pending.len() < JOB_QUEUE {
@@ -315,7 +351,17 @@ pub(super) async fn respond(
                 Err(_) => break,
             }
         }
-        if superseded(&message, pending) {
+        let mut stale = superseded(&message, pending);
+        if !stale && api.inbox.is_some() {
+            match api.wakeup_controls(&message).await {
+                Ok(lines) => stale = lines.iter().any(|s| correction(s)),
+                Err(_) => {
+                    finish(handler, chat, &accepted, "receipt_error").await;
+                    return "receipt_error";
+                }
+            }
+        }
+        if stale {
             let state = if accepted.is_empty() {
                 "superseded"
             } else {
@@ -364,6 +410,14 @@ pub(super) async fn respond(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn separate_bubbles_are_opt_in_and_preserve_line_order() {
+        let text = "甲\n乙";
+        assert_eq!(split_for_delivery("分两条发", text).concat(), text);
+        assert_eq!(split_for_delivery("分两条发", text).len(), 2);
+        assert_eq!(split_for_delivery("不要分两条", text).len(), 1);
+        assert_eq!(split_for_delivery("给我两行", text).len(), 1);
+    }
     #[test]
     fn stops_require_a_clear_instruction_and_questions_do_not_wait() {
         for text in ["收到，先别回。", "辛苦啦，不用回复了！", "不用回"] {

@@ -4092,6 +4092,10 @@ async fn cmd_serve_feishu(
     let pool = pool().await?;
     let memories = Memories::new(pool.clone());
     let api = api.with_inbox(pool.clone());
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .with_context(|| format!("监听 {addr} 失败（端口被占用？）"))?;
+    let _receiver = api.start_receiver(&pool).await?;
     let handler = Arc::new(HttpChat::new("feishu", prefix, memories.clone())?);
     let mut cfg = AppConfig::load();
     cfg.hub.enabled = false;
@@ -4133,9 +4137,6 @@ async fn cmd_serve_feishu(
         }
     };
 
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .with_context(|| format!("监听 {addr} 失败（端口被占用？）"))?;
     let local = listener.local_addr().unwrap_or(addr);
 
     println!("═══════════════════════════════════════════");
@@ -4152,7 +4153,7 @@ async fn cmd_serve_feishu(
         }
     );
     println!("  文字、图片、语音都能进模型；文件 / 卡片回一句「看不了」");
-    println!("  到点提醒回推到设它的会话（失败降级本机收件箱 yq notices）");
+    println!("  到点提醒只回原会话，回执不明时留待核对，不自动重发");
     println!("  Ctrl-C 退出并写会话归档");
     println!("═══════════════════════════════════════════");
 
