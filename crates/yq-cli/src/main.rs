@@ -34,6 +34,7 @@ mod digest;
 mod doctor;
 mod feishu;
 mod followup;
+mod followup_metrics;
 mod gate;
 mod life_cli;
 mod media;
@@ -4519,11 +4520,16 @@ impl HttpChat {
             continuity::persist(&mut tx, slot.id, self.channel, slot.revision, &todos).await?;
         let evidence = serde_json::json!({"tool_trace":reply.tool_trace});
         let pending = if self.channel == "feishu" {
-            sqlx::query("INSERT INTO sessions(session_id,role,content) VALUES ($1,'user',$2)")
-                .bind(slot.id)
-                .bind(message)
-                .execute(&mut *tx)
-                .await?;
+            let source = sqlx::query_scalar(
+                "INSERT INTO sessions(session_id,role,content) VALUES ($1,'user',$2) RETURNING id",
+            )
+            .bind(slot.id)
+            .bind(message)
+            .fetch_one(&mut *tx)
+            .await?;
+            if private {
+                followup_metrics::open(&mut tx, slot.id, source, message).await?;
+            }
             Some(sqlx::query_scalar::<_,i64>("INSERT INTO sessions(session_id,role,tool_calls) VALUES ($1,'pending',$2) RETURNING id")
                     .bind(slot.id).bind(&evidence).fetch_one(&mut *tx).await?)
         } else {

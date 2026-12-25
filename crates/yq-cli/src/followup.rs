@@ -1,6 +1,8 @@
 //! Feishu contact is opt-in and based on current, operator-authorized observations.
 //! Unscoped planner drafts must never enter this path.
 use crate::feishu::{FeishuApi, session_label};
+use crate::followup_metrics as metrics;
+use crate::presence::contains;
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use sqlx::PgPool;
@@ -10,7 +12,22 @@ use yq_life::{config::LifeConfig, scheduler, store::LifeStore, types::LifeMode};
 
 pub async fn control(pool: &PgPool, id: Uuid, text: &str) -> Result<Option<String>> {
     let text = text.trim().trim_end_matches(['。', '！', '!']);
-    if text == "/主动 依据" {
+    let question = text.trim_end_matches(['?', '？']);
+    if matches!(
+        question,
+        "/主动 依据"
+            | "你怎么知道的"
+            | "你是怎么知道的"
+            | "怎么知道的"
+            | "这个数据哪来的"
+            | "有依据吗"
+            | "在哪看到的"
+    ) {
+        if let Some(reading) = metrics::last(pool, id).await? {
+            return Ok(Some(reading.evidence()));
+        }
+        if question!="/主动 依据" && !sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM companion_contacts WHERE session_id=$1 AND outcome='accepted')").bind(id).fetch_one(pool).await? {return Ok(None);}
+
         let row=sqlx::query_as::<_,(String,String,i64)>("SELECT v.subject,v.predicate,v.observed_revision
             FROM companion_contacts a JOIN verified_experiences v USING(event_id)
             JOIN agent_goal_checks c ON c.goal_id=v.goal_id AND c.enabled AND c.memory_session=$2
@@ -24,13 +41,73 @@ pub async fn control(pool: &PgPool, id: Uuid, text: &str) -> Result<Option<Strin
             None => "当前没有可查的主动联系依据。".into(),
         }));
     }
+    let busy = contains(
+        text,
+        &[
+            "我在忙",
+            "我正忙",
+            "正忙着",
+            "现在忙",
+            "忙着呢",
+            "在开会",
+            "先别打扰",
+            "勿扰",
+            "晚点再说",
+            "别打扰",
+            "先不聊",
+            "先去忙",
+            "忙一会",
+            "忙呢",
+        ],
+    );
+    let resolved = !text.contains(['?', '？'])
+        && !contains(
+            text,
+            &[
+                "没解决",
+                "未解决",
+                "还没",
+                "不是",
+                "怎么",
+                "如果",
+                "假设",
+                "他说",
+                "听说",
+                "不知道",
+                "会不会",
+            ],
+        )
+        && contains(
+            text,
+            &[
+                "已解决",
+                "解决了",
+                "搞定了",
+                "修好了",
+                "不用跟进",
+                "不再需要",
+                "不用管",
+                "先搁置",
+                "别再提",
+                "已经好了",
+                "先放下",
+                "已经知道",
+                "我知道结果了",
+                "看过结果",
+                "已经看到了",
+            ],
+        );
     let enabled = match text {
         "/主动 开" => Some(true),
-        "/主动 关" => Some(false),
+        "/主动 关" | "关闭主动联系" | "别再主动联系我" | "撤回主动联系授权" => {
+            Some(false)
+        }
         "解决了" | "不用管了" | "解决了，不用管了" | "这件事不用跟进了" | "/主动 撤销" => {
             None
         }
-        _ if text.starts_with("/忘记 ") || text.starts_with("/更正 ") => None,
+        _ if busy || resolved || text.starts_with("/忘记 ") || text.starts_with("/更正 ") => {
+            None
+        }
         _ => return Ok(None),
     };
     if let Some(enabled) = enabled {
@@ -42,6 +119,7 @@ pub async fn control(pool: &PgPool, id: Uuid, text: &str) -> Result<Option<Strin
         .bind(enabled)
         .execute(pool)
         .await?;
+        metrics::close(pool, id, false).await?;
         return Ok(Some(if enabled {
             "已允许本私聊接收新核验结果，每天最多一次。服务端也需启用 Life。".into()
         } else {
@@ -52,6 +130,7 @@ pub async fn control(pool: &PgPool, id: Uuid, text: &str) -> Result<Option<Strin
         .bind(id)
         .execute(pool)
         .await?;
+    metrics::close(pool, id, false).await?;
     Ok((text == "/主动 撤销").then(|| "已撤销当前待发跟进，保留后续新结果的设置。".into()))
 }
 
@@ -105,22 +184,51 @@ pub async fn tick(
     api: &FeishuApi,
     allowed: &BTreeSet<String>,
 ) -> Result<()> {
-    let now = Utc::now();
-    if !available(pool, cfg, now).await? {
+    if !cfg.enabled {
         return Ok(());
     }
+    let now = Utc::now();
     let targets: Vec<_> = allowed
         .iter()
-        .filter(|key| key.starts_with("oc_"))
+        .filter(|t| t.starts_with("oc_"))
         .map(|chat| (crate::api_session_id(&session_label(chat)), chat))
         .collect();
-    let ids: Vec<_> = targets.iter().map(|(id, _)| *id).collect();
-    let Some((id, event, title)) = candidate(pool, &ids, cfg.share_ttl_hours, None).await? else {
+    let bound: Vec<_> = targets.iter().map(|t| t.0).collect();
+    let ids = api.contactable(pool, &bound).await?;
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let live = crate::config::AppConfig::load().life_cfg();
+    // A quiet interval invalidates an already prepared opportunity. Do not
+    // accumulate a backlog to drain on the first minute after quiet hours.
+    if !within_window(&live, now) || !within_window(cfg, now) {
+        for id in ids {
+            metrics::close(pool, id, true).await?;
+        }
+        return Ok(());
+    }
+    if !available(pool, &live, now).await? {
+        return Ok(());
+    }
+    let ttl = cfg.share_ttl_hours.min(live.share_ttl_hours);
+    let reading = metrics::candidate(pool, &ids, ttl, None).await?;
+    let (id, event, message) = if let Some(found) = &reading {
+        (found.session_id, found.id, found.message())
+    } else if let Some((id, event, title)) = candidate(pool, &ids, ttl, None).await? {
+        (
+            id,
+            event,
+            yq_redact::redact_secrets(&format!(
+                "「{title}」有了核验结果。最新观测已符合约定条件，你可以发 /主动 依据 查看记录。"
+            )),
+        )
+    } else {
         return Ok(());
     };
-    let Some((_, chat)) = targets.iter().find(|(key, _)| *key == id) else {
+    let Some((_, chat)) = targets.iter().find(|t| t.0 == id) else {
         return Ok(());
     };
+    api.check_credentials().await?;
     let day = scheduler::local_day(now);
     let claimed = sqlx::query(
         "INSERT INTO companion_contacts(local_day,event_id,session_id,outcome)
@@ -135,27 +243,55 @@ pub async fn tick(
     if claimed == 0 {
         return Ok(());
     }
-    let message = yq_redact::redact_secrets(&format!(
-        "「{title}」有了核验结果。最新观测已符合约定条件，你可以发 /主动 依据 查看记录。"
-    ));
-    api.check_credentials().await?;
-    let current = candidate(pool, &[id], cfg.share_ttl_hours, Some(event)).await?;
     let live = crate::config::AppConfig::load().life_cfg();
-    let status = if current != Some((id, event, title))
+    let current = if reading.is_some() {
+        metrics::candidate(pool, &[id], ttl, Some(event)).await? == reading
+    } else {
+        candidate(pool,&[id],ttl,Some(event)).await?.is_some_and(|(owner,key,title)|
+            owner==id && key==event && message==yq_redact::redact_secrets(&format!("「{title}」有了核验结果。最新观测已符合约定条件，你可以发 /主动 依据 查看记录。")))
+    };
+    if !current
         || !available(pool, &live, Utc::now()).await?
+        || api.contactable(pool, &[id]).await?.is_empty()
         || crate::gate::foreground_busy()
         || scheduler::local_day(Utc::now()) != day
     {
-        "withdrawn"
-    } else {
-        api.send_text(chat, &message).await?;
-        "accepted"
-    };
-    sqlx::query("UPDATE companion_contacts SET outcome=$2 WHERE event_id=$1")
+        sqlx::query("UPDATE companion_contacts SET outcome='withdrawn' WHERE event_id=$1")
+            .bind(event)
+            .execute(pool)
+            .await?;
+        metrics::close(pool, id, true).await?;
+        return Ok(());
+    }
+    // A lost acknowledgment leaves the daily fence in review, never retried blindly.
+    api.send_text_keyed(chat, &message, event).await?;
+    let mut tx = pool.begin().await?;
+    sqlx::query("UPDATE companion_contacts SET outcome='accepted' WHERE event_id=$1")
         .bind(event)
-        .bind(status)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
+    let valid = sqlx::query(
+        "UPDATE companion_threads SET status='accepted' WHERE id=$1 AND status='ready'",
+    )
+    .bind(event)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if reading.is_none() || valid == 1 {
+        sqlx::query("INSERT INTO conversation_state(session_id,channel) VALUES($1,'feishu')
+            ON CONFLICT(session_id) DO UPDATE SET revision=conversation_state.revision+1,updated_at=now()")
+            .bind(id).execute(&mut *tx).await?;
+        sqlx::query(
+            "INSERT INTO sessions(session_id,role,content,tool_calls)
+            VALUES($1,'assistant',$2,jsonb_build_object('delivery','accepted','contact',$3::text))",
+        )
+        .bind(id)
+        .bind(&message)
+        .bind(event.to_string())
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
     Ok(())
 }
 

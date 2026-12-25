@@ -11,16 +11,53 @@ impl FeishuApi {
         let Some(pool) = &self.inbox else {
             return Ok(true);
         };
+        let mut tx = pool.begin().await?;
+        let id = crate::api_session_id(&session_label(&event.chat_id));
+        let private = event.chat_type == "p2p";
+        let sender = if private {
+            event.sender_open_id.as_str()
+        } else {
+            "group"
+        };
+        if sender.trim().is_empty() {
+            return Ok(false);
+        }
         let row = sqlx::query(
-            "INSERT INTO feishu_inbox(app_id,message_id,payload)
-               VALUES($1,$2,$3) ON CONFLICT(app_id,message_id) DO NOTHING",
+            "WITH peer AS (
+            INSERT INTO companion_peers(session_id,app_id,sender,private) VALUES($1,$2,$3,$4)
+            ON CONFLICT(session_id) DO UPDATE SET sender=EXCLUDED.sender
+            WHERE companion_peers.app_id=EXCLUDED.app_id AND companion_peers.sender=EXCLUDED.sender
+                AND companion_peers.private=EXCLUDED.private RETURNING session_id)
+            INSERT INTO feishu_inbox(app_id,message_id,payload,session_id)
+            SELECT $2,$5,$6,session_id FROM peer ON CONFLICT(app_id,message_id) DO NOTHING",
         )
+        .bind(id)
         .bind(&self.app_id)
+        .bind(sender)
+        .bind(private)
         .bind(&event.message_id)
         .bind(serde_json::to_value(event)?)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(row.rows_affected() == 1)
+    }
+
+    pub(crate) async fn contactable(
+        &self,
+        pool: &sqlx::PgPool,
+        ids: &[uuid::Uuid],
+    ) -> Result<Vec<uuid::Uuid>> {
+        Ok(sqlx::query_scalar(
+            "SELECT p.session_id FROM companion_peers p WHERE p.app_id=$1 AND private
+            AND p.session_id=ANY($2) AND NOT EXISTS(SELECT 1 FROM feishu_inbox i
+                 WHERE i.app_id=$1 AND (i.session_id=p.session_id OR i.session_id IS NULL)
+                 AND i.outcome IN ('queued','processing'))",
+        )
+        .bind(&self.app_id)
+        .bind(ids)
+        .fetch_all(pool)
+        .await?)
     }
 
     pub(super) async fn recover(&self, gate: &ChatGate) -> Result<VecDeque<MessageEvent>> {

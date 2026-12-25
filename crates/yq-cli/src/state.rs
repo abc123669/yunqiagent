@@ -33,6 +33,24 @@ pub enum Transition {
 
 #[derive(Debug, Subcommand)]
 pub enum StateAction {
+    /// Explicitly allow a single numeric measurement in one known Feishu private chat.
+    WatchMetric {
+        chat: String,
+        subject: String,
+        predicate: String,
+        #[arg(long)]
+        topic: String,
+        #[arg(long)]
+        unit: String,
+        #[arg(long)]
+        min_change: f64,
+    },
+    /// Revoke the measurement binding and all unsent interests for it.
+    UnwatchMetric {
+        chat: String,
+        subject: String,
+        predicate: String,
+    },
     /// Record or revise a fact. Updating requires the expected revision.
     Observe {
         subject: String,
@@ -171,6 +189,39 @@ pub async fn run(action: StateAction) -> Result<()> {
 
 async fn execute(pool: &PgPool, action: StateAction) -> Result<Value> {
     match action {
+        StateAction::WatchMetric {
+            chat,
+            subject,
+            predicate,
+            topic,
+            unit,
+            min_change,
+        } => {
+            crate::followup_metrics::configure(
+                pool,
+                &chat,
+                bounded(&subject, 128)?,
+                bounded(&predicate, 128)?,
+                Some((topic.trim(), unit.trim(), min_change)),
+            )
+            .await?;
+            Ok(json!({"authorized":true}))
+        }
+        StateAction::UnwatchMetric {
+            chat,
+            subject,
+            predicate,
+        } => {
+            crate::followup_metrics::configure(
+                pool,
+                &chat,
+                bounded(&subject, 128)?,
+                bounded(&predicate, 128)?,
+                None,
+            )
+            .await?;
+            Ok(json!({"authorized":false}))
+        }
         StateAction::Observe {
             subject,
             predicate,
@@ -469,6 +520,9 @@ async fn write_fact(
         .bind(expected_revision)
         .fetch_optional(&mut *tx)
         .await?;
+    if revision.is_some() {
+        crate::followup_metrics::refresh(&mut tx, subject, predicate).await?;
+    }
     tx.commit().await?;
     revision.ok_or_else(|| {
         anyhow::anyhow!("world fact revision conflict; read the current revision and retry")

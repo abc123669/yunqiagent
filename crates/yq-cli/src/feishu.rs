@@ -242,13 +242,23 @@ impl FeishuApi {
 
     /// 往一个会话发一条文字消息（`receive_id_type=chat_id`）。
     pub async fn send_text(&self, chat_id: &str, text: &str) -> std::result::Result<(), ApiError> {
-        self.send_text_inner(chat_id, text, false).await
+        self.send_text_keyed(chat_id, text, uuid::Uuid::new_v4())
+            .await
+    }
+    pub(crate) async fn send_text_keyed(
+        &self,
+        chat_id: &str,
+        text: &str,
+        key: uuid::Uuid,
+    ) -> std::result::Result<(), ApiError> {
+        self.send_text_inner(chat_id, text, key, false).await
     }
 
     async fn send_text_inner(
         &self,
         chat_id: &str,
         text: &str,
+        key: uuid::Uuid,
         retried: bool,
     ) -> std::result::Result<(), ApiError> {
         let token = self.tenant_token().await?;
@@ -259,6 +269,7 @@ impl FeishuApi {
         // `content` 是**字符串化的 JSON**，不是对象：飞书这里认 json.dumps 的产物。
         let body = json!({
             "receive_id": chat_id,
+            "uuid": key.to_string(),
             "msg_type": "text",
             "content": json!({ "text": text }).to_string(),
         });
@@ -284,7 +295,7 @@ impl FeishuApi {
         if !retried && TOKEN_STALE_CODES.contains(&code) {
             // 令牌过期 / 被踢：缓存作废，重取一次再发。这一条消息还在手上。
             *self.token.lock().await = None;
-            return Box::pin(self.send_text_inner(chat_id, text, true)).await;
+            return Box::pin(self.send_text_inner(chat_id, text, key, true)).await;
         }
         let message = payload.get("msg").and_then(Value::as_str).unwrap_or("");
         let http = status.as_u16();
@@ -1117,6 +1128,11 @@ async fn dispatch(state: &State, body: &[u8]) -> (u16, Vec<u8>, Option<&'static 
         },
         None => value,
     };
+    if let Some(id) = value.pointer("/header/app_id").and_then(Value::as_str)
+        && id != state.api.app_id
+    {
+        return (403, api::error_body(403), None);
+    }
     match parse_event(&value, &state.options.verification_token) {
         Ok(Event::Challenge(challenge)) => {
             // 握手：原样回显，飞书后台才认这个地址。
@@ -1504,8 +1520,9 @@ async fn send_text_with_retry(
     text: &str,
 ) -> std::result::Result<(), ApiError> {
     let mut attempt = 0;
+    let key = uuid::Uuid::new_v4();
     loop {
-        match api.send_text(chat_id, text).await {
+        match api.send_text_keyed(chat_id, text, key).await {
             Ok(()) => return Ok(()),
             Err(ApiError::Transient(reason)) if attempt < SEND_RETRIES => {
                 let wait = Duration::from_secs(1 << attempt);
