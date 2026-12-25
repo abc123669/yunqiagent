@@ -50,6 +50,7 @@ mod stop;
 mod stt;
 mod sysmon;
 mod telegram;
+mod turn_log;
 mod usage_cli;
 
 use std::collections::{BTreeMap, VecDeque};
@@ -4192,7 +4193,7 @@ fn api_session_id(name: &str) -> Uuid {
 struct ApiSession {
     id: Uuid,
     revision: i64,
-    pending: Option<i64>,
+    pending: Option<Arc<turn_log::Turn>>,
     agent: Option<Agent>,
     history: Vec<Message>,
     /// 这条会话自己的 todo 清单：每轮换进注册表、跑完换回来。
@@ -4331,26 +4332,22 @@ impl api::ChatHandler for HttpChat {
             let Some(slot) = sessions.slots.get_mut(name) else {
                 return Ok(());
             };
-            let Some(row) = slot.pending.take() else {
+            let Some(turn) = slot.pending.clone() else {
                 return Ok(());
             };
-            let mut tx = self.pool.begin().await?;
-            let revision =
-                continuity::persist(&mut tx, slot.id, self.channel, slot.revision, &slot.todos)
-                    .await?;
-            let evidence: serde_json::Value = sqlx::query_scalar(
-                "UPDATE sessions SET role=CASE WHEN $3='' THEN 'delivery' ELSE 'assistant' END,
-                content=nullif($3,''),tool_calls=tool_calls||jsonb_build_object('delivery',$4::text)
-                WHERE session_id=$1 AND id=$2 AND role='pending' RETURNING tool_calls",
-            )
-            .bind(slot.id)
-            .bind(row)
-            .bind(accepted)
-            .bind(outcome)
-            .fetch_one(&mut *tx)
-            .await?;
-            tx.commit().await?;
-            slot.revision = revision;
+            let intermediate = outcome == "checkpoint";
+            let (todos, evidence) = turn
+                .acknowledge(accepted, if intermediate { "partial" } else { outcome })
+                .await?;
+            slot.revision = turn.version();
+            slot.todos = todos;
+            if intermediate {
+                return Ok(());
+            }
+            slot.pending = None;
+            if let Some(agent) = &mut slot.agent {
+                agent.turn = None;
+            }
             if !accepted.is_empty() {
                 slot.history
                     .push(Message::assistant(desktop::history_with_tool_trace(
@@ -4443,6 +4440,7 @@ impl HttpChat {
         agent.conversation = Some(policy);
         agent.swap_todos(slot.todos.clone());
         let start_recall = std::time::Instant::now();
+        let mut referenced = Vec::new();
         let mut injected: Vec<String> = if policy.recall {
             match memories
                 .retrieve(message, agent_config_memory_limit() as usize)
@@ -4460,7 +4458,10 @@ impl HttpChat {
                                 || (m.kind == "user" && m.recency_rank.is_some_and(|r| r <= 4))
                         })
                         .take(7)
-                        .map(|m| (m.prompt_kind(), m.content))
+                        .map(|m| {
+                            referenced.push(m.id);
+                            (m.prompt_kind(), m.content)
+                        })
                         .collect();
                     let (block, _) = yq_core::tools::memory::build_memory_block(&items, 1050);
                     if block.trim().is_empty() {
@@ -4487,73 +4488,84 @@ impl HttpChat {
         }
         let timeline_ms = scan.elapsed().as_secs_f64() * 1000.;
         tracing::info!(target:"rc2_timings",memory_ms,timeline_ms,blocks=injected.len(),"recall");
-        let history = &slot.history[slot.history.len().saturating_sub(18)..];
+        let mut notes = Vec::new();
+        if policy.receipt {
+            notes.push("这是对上一句的短回应，仅承接原问题。没有新增操作授权。".to_string());
+        }
+        let before = slot.history.len();
+        if self.channel == "feishu" {
+            let refs = serde_json::json!({"memory_ids":referenced});
+            let (turn, note) = turn_log::Turn::begin(
+                &self.pool,
+                slot.id,
+                slot.revision,
+                &slot.todos,
+                message,
+                private,
+                refs,
+            )
+            .await?;
+            if let Some(note) = note {
+                notes.push(note);
+            }
+            slot.revision = turn.version();
+            let turn = Arc::new(turn);
+            slot.pending = Some(turn.clone());
+            agent.turn = Some(turn);
+            slot.history.push(Message::user_with_images(
+                message.to_string(),
+                images.clone(),
+            ));
+        }
+        let history = &slot.history[before.saturating_sub(18)..before];
+        if history.iter().rev().take(6).any(|m| {
+            m.role == yq_core::message::Role::Assistant
+                && presence::contains(
+                    &m.content,
+                    &["试试", "要不", "不妨", "可以先", "建议", "不如"],
+                )
+        }) {
+            notes.push(
+                "你提过的建议只是建议。除非用户亲口说做了，不能说用户已经照做或宣称效果。"
+                    .to_string(),
+            );
+        }
+        let extra = notes.join("\n");
         let reply = agent
             .respond_attached(
                 history,
                 &injected,
-                policy
-                    .receipt
-                    .then_some("这是对上一句的短回应，仅承接原问题。没有新增操作授权。"),
+                Some(&extra),
                 message,
                 images.clone(),
                 |_| {},
-                |progress| {
-                    if let Some(text) = progress.render(false) {
-                        tracing::info!(
-                            "进度: {}",
-                            yq_redact::redact_secrets(&text.replace('\n', " | "))
-                        );
-                    }
-                },
+                |_| {},
                 crate::stop::StopSignal::new(),
             )
             .await?;
-        if reply.leave_space {
-            continuity::record_only(&self.pool, slot, self.channel, message).await?;
-            return Ok(Draft::Quiet("model_silence"));
-        }
         let todos = agent.todo_snapshot();
-        // 提交成功才更新缓存并返回回复。工具失败或写库失败不得冒充保存成功。
-        let mut tx = self.pool.begin().await?;
-        let revision =
-            continuity::persist(&mut tx, slot.id, self.channel, slot.revision, &todos).await?;
         let evidence = serde_json::json!({"tool_trace":reply.tool_trace});
-        let pending = if self.channel == "feishu" {
-            let source = sqlx::query_scalar(
-                "INSERT INTO sessions(session_id,role,content) VALUES ($1,'user',$2) RETURNING id",
-            )
-            .bind(slot.id)
-            .bind(message)
-            .fetch_one(&mut *tx)
-            .await?;
-            if private {
-                followup_metrics::open(&mut tx, slot.id, source, message).await?;
-            }
-            Some(sqlx::query_scalar::<_,i64>("INSERT INTO sessions(session_id,role,tool_calls) VALUES ($1,'pending',$2) RETURNING id")
-                    .bind(slot.id).bind(&evidence).fetch_one(&mut *tx).await?)
-        } else {
+        if self.channel != "feishu" {
+            let mut tx = self.pool.begin().await?;
+            let revision =
+                continuity::persist(&mut tx, slot.id, self.channel, slot.revision, &todos).await?;
             sqlx::query("INSERT INTO sessions(session_id,role,content,tool_calls) VALUES ($1,'user',$2,NULL),($1,'assistant',$3,$4)")
-                    .bind(slot.id).bind(message).bind(&reply.text).bind(&evidence).execute(&mut *tx).await?;
-            None
-        };
-        tx.commit().await?;
-        slot.pending = pending;
+                .bind(slot.id).bind(message).bind(&reply.text).bind(&evidence).execute(&mut *tx).await?;
+            tx.commit().await?;
+            slot.revision = revision;
+        } else if let Some(turn) = &slot.pending {
+            slot.revision = turn.version();
+        }
         slot.todos = todos;
-        slot.revision = revision;
-        if let Some(base) = reply.compacted_history.clone() {
-            slot.history.clear();
-            slot.history.extend(base);
-        }
-        // 图也进这条会话的历史：下一句「那这张呢」还指得到刚才那张。
-        // 只有内存里的这一段带图；落库的 `sessions` 仍只存文字。
-        if images.is_empty() {
-            slot.history.push(Message::user(message.to_string()));
-        } else {
+        if let Some(base) = reply.compacted_history {
+            slot.history = base;
             slot.history
-                .push(Message::user_with_images(message.to_string(), images));
+                .push(Message::user_with_images(message.to_owned(), images));
+        } else if self.channel != "feishu" {
+            slot.history
+                .push(Message::user_with_images(message.to_owned(), images));
         }
-        if pending.is_none() {
+        if self.channel != "feishu" {
             slot.history
                 .push(Message::assistant(desktop::history_with_tool_trace(
                     reply.text.clone(),
@@ -4567,6 +4579,9 @@ impl HttpChat {
         // token 估算也不计图片，压缩不一定触发。长驻的 Telegram 会话反复收图时
         // 内存会一直涨。只保留最近若干张、限定总量，并丢掉已滑出滚动窗口的图。
         bound_stored_images(&mut slot.history, AgentConfig::default().history_window);
+        if reply.leave_space {
+            return Ok(Draft::Quiet("model_silence"));
+        }
         Ok(Draft::Say(reply.text))
     }
 }

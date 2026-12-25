@@ -91,6 +91,21 @@ fn correction(s: &str) -> bool {
         || [
             "等等",
             "等一下",
+            "不是",
+            "先不要",
+            "先别",
+            "不用了",
+            "打住",
+            "停",
+            "重来",
+            "更正",
+            "换成",
+            "换个",
+            "我改主意",
+            "刚才说错",
+            "别弄",
+            "别改",
+            "另一个",
             "先停",
             "停一下",
             "改成",
@@ -193,6 +208,37 @@ pub(super) async fn deliver_attachment(
     finish(handler, chat, &accepted, "accepted").await;
 }
 
+async fn send_reply_part(
+    api: &FeishuApi,
+    chat: &str,
+    part: &str,
+    key: uuid::Uuid,
+    message: &MessageEvent,
+    jobs: &mut mpsc::Receiver<MessageEvent>,
+    pending: &mut VecDeque<MessageEvent>,
+) -> std::result::Result<(), ApiError> {
+    for attempt in 0..=SEND_RETRIES {
+        if attempt > 0 {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(1 << (attempt - 1));
+            while pending.len() < JOB_QUEUE {
+                match tokio::time::timeout_at(deadline, jobs.recv()).await {
+                    Ok(Some(next)) => pending.push_back(next),
+                    _ => break,
+                }
+                if superseded(message, pending) {
+                    return Err(ApiError::Rejected("改口，取消延迟重试".into()));
+                }
+            }
+            tokio::time::sleep_until(deadline).await;
+        }
+        match api.send_text_keyed(chat, part, key).await {
+            Err(ApiError::Transient(_)) if attempt < SEND_RETRIES => continue,
+            result => return result,
+        }
+    }
+    unreachable!()
+}
+
 pub(super) async fn respond(
     api: &FeishuApi,
     handler: &dyn ChatHandler,
@@ -237,7 +283,10 @@ pub(super) async fn respond(
     };
     let mut state = "accepted";
     let reply = match result {
-        Ok(Ok(crate::presence::Draft::Quiet(reason))) => return reason,
+        Ok(Ok(crate::presence::Draft::Quiet(reason))) => {
+            finish(handler, chat, "", reason).await;
+            return reason;
+        }
         Ok(Ok(crate::presence::Draft::Say(reply))) if !reply.trim().is_empty() => reply,
         Ok(Ok(_)) => {
             state = "empty";
@@ -256,7 +305,9 @@ pub(super) async fn respond(
         }
     };
     let mut accepted = String::new();
-    for part in crate::telegram::split_reply(&reply) {
+    let mut parts = crate::telegram::split_reply(&reply).into_iter().peekable();
+    let mut ordinal = 0;
+    while let Some(part) = parts.next() {
         while pending.len() < JOB_QUEUE {
             match jobs.try_recv() {
                 Ok(m) => pending.push_back(m),
@@ -272,12 +323,38 @@ pub(super) async fn respond(
             finish(handler, chat, &accepted, state).await;
             return state;
         }
-        if let Err(error) = send_text_with_retry(api, chat, &part).await {
+        let key = uuid::Uuid::new_v5(
+            &uuid::Uuid::NAMESPACE_URL,
+            format!(
+                "feishu/{}/{chat}/{}/{ordinal}",
+                api.app_id, message.message_id
+            )
+            .as_bytes(),
+        );
+        if let Err(error) = send_reply_part(api, chat, &part, key, &message, jobs, pending).await {
+            if superseded(&message, pending) {
+                let outcome = if accepted.is_empty() {
+                    "superseded"
+                } else {
+                    "partial"
+                };
+                finish(handler, chat, &accepted, outcome).await;
+                return outcome;
+            }
             tracing::warn!(%error,"停止发送后续片段");
             finish(handler, chat, &accepted, "unconfirmed").await;
             return "unconfirmed";
         }
         accepted.push_str(&part);
+        ordinal += 1;
+        if parts.peek().is_some()
+            && handler
+                .finish_delivery(&label, &accepted, "checkpoint")
+                .await
+                .is_err()
+        {
+            return "receipt_error";
+        }
     }
     finish(handler, chat, &accepted, state).await;
     state

@@ -320,6 +320,7 @@ fn normalized_similarity(a: &str, b: &str) -> f64 {
 /// Agent 循环驱动器。
 pub struct Agent {
     pub(crate) conversation: Option<crate::presence::Policy>,
+    pub(crate) turn: Option<Arc<crate::turn_log::Turn>>,
     llm: LlmClient,
     tools: ToolRegistry,
     prefix: Arc<StaticPrefix>,
@@ -545,6 +546,7 @@ impl Agent {
         };
         Ok(Self {
             conversation: None,
+            turn: None,
             llm,
             tools,
             prefix,
@@ -1679,9 +1681,25 @@ impl Agent {
                 let outcomes: Vec<ExecOutcome> = if run.len() == 1 {
                     // 单条（含全部写类工具）：串行路径
                     let it = &run[0];
+                    let op = it.call.arguments["action"].as_str().unwrap_or_default();
+                    let mutating = matches!(
+                        (it.call.tool.as_str(), op),
+                        ("remind", "add" | "cancel" | "reschedule") | ("todo", "write" | "update")
+                    );
+                    let ledger = self
+                        .turn
+                        .as_ref()
+                        .filter(|_| mutating && it.preset.is_none());
+                    if let Some(turn) = ledger {
+                        turn.reserve(&it.call.tool, op).await?;
+                    }
                     let out = self
                         .prepare_and_execute(&it.call, it.preset.clone(), &stop)
                         .await;
+                    if let Some(turn) = ledger {
+                        turn.effect(!out.result.is_error, out.interrupted, &self.todo_snapshot())
+                            .await?;
+                    }
                     vec![out]
                 } else {
                     // 只读批：并行执行，join_all 保序返回
@@ -2118,13 +2136,21 @@ impl Agent {
         use yq_core::ops::{AuditOutcome, AuditTool, audit_error_summary, audit_target};
 
         let tool = AuditTool::from_tool_name(&call.tool);
-        let target = audit_target(&call.tool, &redact_tool_arguments(&call.arguments));
+        let target = if self.conversation.is_some() {
+            "companion".to_owned()
+        } else {
+            audit_target(&call.tool, &redact_tool_arguments(&call.arguments))
+        };
         let outcome = AuditOutcome::from_is_error(is_error);
         // 错误摘要在限长之前脱敏。先截断会把凭据切成规则对不上的残片。
         // target 的二次脱敏在 `op_audit` 写入边界，避免这里和库各写一套。
         let error = audit_error_summary(
             is_error,
-            &yq_redact::redact_secrets(content),
+            &if self.conversation.is_some() {
+                "companion tool error".into()
+            } else {
+                yq_redact::redact_secrets(content)
+            },
             was_interrupted,
         );
 
