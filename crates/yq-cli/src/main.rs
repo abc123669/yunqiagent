@@ -4540,9 +4540,9 @@ impl HttpChat {
         }
         if policy.todo || presence::contains(message, &["清单", "待办", "第几项", "第几条"])
         {
-            notes.push(format!("此刻清单的完整状态，以它为准，索引从1开始。更新须有工具回执，新增必须保留已有条目。数据 {:?}",serde_json::to_string(&slot.todos)?));
+            notes.push(format!("此刻清单的完整状态，以它为准，索引从1开始。更新须有工具回执，新增必须保留已有条目。对用户用中文说状态。数据 {}",serde_json::to_string(&slot.todos)?));
         }
-        let history = &slot.history[before.saturating_sub(18)..before];
+        let mut history = &slot.history[before.saturating_sub(18)..before];
         if history.iter().rev().take(6).any(|m| {
             m.role == yq_core::message::Role::Assistant
                 && presence::contains(
@@ -4556,7 +4556,32 @@ impl HttpChat {
             );
         }
         if let Some(guide) = focus {
-            notes.push(guide);
+            match guide {
+                recall::Guidance::Hint(note) => notes.push(note),
+                recall::Guidance::Narrow(note)
+                    if private && !policy.remind && !policy.todo && images.is_empty() =>
+                {
+                    // The same unlabelled sentences also present in history made
+                    // small providers conflate attempted and hypothetical actions.
+                    history = &[];
+                    injected.clear();
+                    notes.push(note);
+                }
+                recall::Guidance::Narrow(note) => notes.push(note),
+                recall::Guidance::Alternatives(items)
+                    if private && !policy.remind && !policy.todo && images.is_empty() =>
+                {
+                    // Extractive clarification only: no guessed action is saved.
+                    let options = items
+                        .iter()
+                        .map(|item| format!("「{}」", yq_redact::redact_secrets(item)))
+                        .collect::<Vec<_>>();
+                    return Ok(Draft::Say(format!("{}？", options.join("还是"))));
+                }
+                recall::Guidance::Alternatives(_) => {
+                    notes.push("先核对指代，不能断定都失败。".into())
+                }
+            }
         }
         if policy.temporal
             && presence::contains(message, &["当初", "现在还", "值得", "有必要", "现在呢"])

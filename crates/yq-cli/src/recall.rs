@@ -9,10 +9,16 @@ use yq_memory::search::bigrams;
 
 #[path = "recall_focus.rs"]
 mod focus;
+pub enum Guidance {
+    Hint(String),
+    Narrow(String),
+    Alternatives(Vec<String>),
+}
+
 pub struct Readback {
     pub excerpts: String,
     pub ids: Vec<i64>,
-    pub guidance: Option<String>,
+    pub guidance: Option<Guidance>,
 }
 
 type Line = (i64, DateTime<Utc>, String, String);
@@ -502,11 +508,15 @@ mod tests {
             rank(&line(v), "昨天那个办法试过，还是不行", now, true)
                 .unwrap()
                 .guidance
-                .unwrap_or_default()
         };
-        assert!(hint("跑步表还没换电池，唱片机已经调了针压").contains("只接"));
-        assert!(hint("跑步表换了电池，唱片机调了针压").contains("指代不唯一"));
-        assert!(hint("准备换了电池再说，唱片机先停").is_empty());
+        assert!(matches!(
+            hint("跑步表还没换电池，唱片机已经调了针压"),
+            Some(Guidance::Narrow(_))
+        ));
+        assert!(
+            matches!(hint("跑步表换了电池，唱片机调了针压"),Some(Guidance::Alternatives(items)) if items.len()==2)
+        );
+        assert!(hint("准备换了电池再说，唱片机先停").is_none());
         assert!(rank(&line("刻字机已经换了刀"), "周末去哪里吃饭", now, false).is_none());
         assert_eq!(Stage::classify("又开始做这个"), Stage::Resumed);
         assert_eq!(Stage::classify("已经放弃"), Stage::Stopped);

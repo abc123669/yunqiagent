@@ -43,7 +43,9 @@ impl Turn {
         if private {
             followup_metrics::open(&mut tx, id, source, message).await?;
         }
-        let row=sqlx::query_scalar("INSERT INTO sessions(session_id,role,tool_calls) VALUES ($1,'pending',$2) RETURNING id")
+        let row=sqlx::query_scalar("INSERT INTO sessions(session_id,role,tool_calls)
+            SELECT $1,'pending',$2::jsonb||jsonb_build_object('inbox',(
+                SELECT max(seq) FROM feishu_inbox WHERE session_id=$1 AND outcome='processing')) RETURNING id")
             .bind(id).bind(&refs).fetch_one(&mut *tx).await?;
         tx.commit().await?;
         Ok((
@@ -67,6 +69,8 @@ impl Turn {
         let offer=sqlx::query_scalar::<_,Value>("SELECT tool_calls->'offer' FROM sessions
             WHERE session_id=$1 AND id=(SELECT id FROM sessions WHERE session_id=$1 AND id<$2 ORDER BY id DESC OFFSET 1 LIMIT 1)
             AND role='assistant' AND tool_calls->>'delivery'='accepted' AND tool_calls->'offer' IS NOT NULL
+            AND (tool_calls->>'inbox')::bigint=(SELECT max(seq) FROM feishu_inbox WHERE session_id=$1 AND
+                seq<(SELECT max(seq) FROM feishu_inbox WHERE session_id=$1 AND outcome='processing'))
             AND created_at BETWEEN now()-interval '10 minutes' AND now()")
             .bind(self.session).bind(self.row).fetch_optional(&self.pool).await?;
         Ok(offer

@@ -1,6 +1,6 @@
 //! A per-turn hypothesis, never stored as a user fact. Only source IDs are
 //! persisted for later erasure. Keep the original symptoms next to each trial.
-use super::{Line, Stage, clauses, day_hint, overlap, terms};
+use super::{Guidance, Line, Stage, clauses, day_hint, overlap, terms};
 use crate::presence::contains;
 use chrono::{Local, NaiveDate};
 use std::collections::HashSet;
@@ -73,7 +73,39 @@ fn distinct(tokens: &HashSet<String>, s: &str) -> usize {
         .count()
 }
 
-pub(super) fn resolve(lines: &[Line], q: &str, today: NaiveDate) -> Option<String> {
+pub(super) fn resolve(lines: &[Line], q: &str, today: NaiveDate) -> Option<Guidance> {
+    if q.chars().count() > 55
+        || contains(
+            q,
+            &[
+                "写成",
+                "压成",
+                "提炼",
+                "总结",
+                "改成",
+                "发给",
+                "给我",
+                "帮我",
+                "都试",
+                "分别",
+                "对比",
+                "两个",
+                "列出",
+                "是什么",
+                "几",
+                "多少",
+                "哪一个",
+                "还记得",
+                "不要",
+                "没试过",
+                "如果",
+                "说的是不是",
+                "原样",
+            ],
+        )
+    {
+        return None;
+    }
     let switching = contains(
         q,
         &[
@@ -167,7 +199,7 @@ pub(super) fn resolve(lines: &[Line], q: &str, today: NaiveDate) -> Option<Strin
         let mut options = tried.clone();
         options.extend(planned);
         if options.len() != 2 {
-            return Some("用户否定了上一轮猜测。用原话中的另一条线索重新理解，仍不唯一时问清对象。不要把猜测记成事实。".into());
+            return Some(Guidance::Hint("用户否定了上一轮猜测。用原话中的另一条线索重新理解，仍不唯一时问清对象。不要把猜测记成事实。".into()));
         }
         let prior = lines.iter().rev().find(|l| l.2 == "assistant")?.3.as_str();
         let strength = |i: usize| distinct(&terms(options[i].1), prior);
@@ -176,17 +208,16 @@ pub(super) fn resolve(lines: &[Line], q: &str, today: NaiveDate) -> Option<Strin
         } else if strength(0) < strength(1) {
             0
         } else {
-            return Some(
-                "上一次提了两种可能，但没有选定哪一个。不要假设两件都失败，只追问需要澄清的指代。"
-                    .into(),
-            );
+            return Some(Guidance::Hint(
+                "上一轮有两种解释，未确定指代，先弄清用户在纠正什么。".into(),
+            ));
         };
         let (idx, part, _) = options[i];
         let other = description(lines, idx, part);
-        return Some(format!(
-            "用户已否定上轮指代。现在只接这一件：{other}。之前是{}，别把另一件的步骤套上来。若不知道试过哪一步就问这一步。",
+        return Some(Guidance::Narrow(format!(
+            "用户纠正指代，现在的对象是{other}。已知状态为{}。先用一句话明确说出现在的对象。没有依据说他尝试了什么，若有必要只问尝试的那一步。",
             Stage::classify(part).label()
-        ));
+        )));
     }
     if tried.is_empty() {
         return None;
@@ -199,20 +230,45 @@ pub(super) fn resolve(lines: &[Line], q: &str, today: NaiveDate) -> Option<Strin
     if named.len() == 1 {
         tried = named;
     }
+    if !contains(
+        q,
+        &[
+            "不行",
+            "没用",
+            "没好",
+            "没变",
+            "失败",
+            "还是",
+            "无效",
+            "不管用",
+            "不灵",
+            "没效果",
+            "没解决",
+            "不太行",
+            "不成",
+            "不管事",
+            "不对",
+            "没改善",
+            "老样子",
+            "不好使",
+            "又出",
+        ],
+    ) {
+        return None;
+    }
     match tried.as_slice() {
-        [(idx, part, _)] => Some(format!(
-            "本轮只接最有依据的这项尝试：{}。区分原来的现象和做过的处理，略过其他尚未验证的计划。别替人猜新的故障。",
+        [(idx, part, _)] => Some(Guidance::Narrow(format!(
+            "本轮只接最有依据的这项尝试：{}。区分原来的现象和做过的处理，略过其他尚未验证的计划。不要杜撰新故障，最多问一个有用的问题。",
             description(lines, *idx, part)
-        )),
-        [_, _, ..] => Some(format!(
-            "指代不唯一。只发一个简短的二选一或多选问句，含各项动作的区别，不建议，不认定任一项成败。候选为{}。",
-            tried
-                .iter()
-                .take(3)
-                .map(|(_, part, _)| format!("「{}」", clipped(part)))
-                .collect::<Vec<_>>()
-                .join("或")
-        )),
+        ))),
+        [_, _, ..] if tried.len() <= 3 => {
+            let choices = tried.iter().map(|(_, p, _)| clipped(p)).collect::<Vec<_>>();
+            if choices.iter().all(|v| v.chars().count() <= 45) && choices[0] != choices[1] {
+                Some(Guidance::Alternatives(choices))
+            } else {
+                Some(Guidance::Hint("有多个尝试，请先确认指代。".into()))
+            }
+        }
         _ => None,
     }
 }
