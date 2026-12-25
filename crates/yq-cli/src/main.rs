@@ -4414,34 +4414,11 @@ impl api::ChatHandler for HttpChat {
             }
             let agent = slot.agent.as_ref().unwrap();
             agent.swap_todos(slot.todos.clone());
-            let injected: Vec<String> = match memories
-                .retrieve(message, agent_config_memory_limit() as usize)
-                .await
-            {
-                Ok(rows) => {
-                    let items: Vec<(String, String)> = rows
-                        .into_iter()
-                        .map(|m| (m.prompt_kind(), m.content))
-                        .collect();
-                    let (block, _) = yq_core::tools::memory::build_memory_block(
-                        &items,
-                        yq_core::tools::memory::INJECTION_CHAR_BUDGET,
-                    );
-                    if block.trim().is_empty() {
-                        Vec::new()
-                    } else {
-                        vec![block]
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!("serve-api 记忆检索失败（已跳过注入）: {e}");
-                    Vec::new()
-                }
-            };
+            let (injected, tail) = continuity::recall(&memories, &slot.history, message).await;
 
             let reply = agent
                 .respond_with_images(
-                    &slot.history,
+                    &slot.history[tail..],
                     &injected,
                     message,
                     images.clone(),
@@ -4499,8 +4476,9 @@ impl api::ChatHandler for HttpChat {
                         Some(&evidence),
                     )));
             }
-            if slot.history.len() > 80 {
-                slot.history.drain(..slot.history.len() - 80);
+            if slot.history.len() > continuity::HOT_ROWS {
+                slot.history
+                    .drain(..slot.history.len() - continuity::HOT_ROWS);
             }
             // 图片以完整 base64 留在会话历史里，而 slot.history 不会按滚动窗口裁剪，
             // token 估算也不计图片，压缩不一定触发。长驻的 Telegram 会话反复收图时
@@ -4751,37 +4729,7 @@ async fn cmd_repl(
         let (current, _) = continuity::load_state(&pool, session_id, channel).await?;
         anyhow::ensure!(current == revision, "会话已有新进度，请重新接续");
 
-        // 2) 检索相关记忆（阶段一为基础实现：按重要度取最近若干条）
-        //
-        // 用 build_memory_block 做**字符预算裁剪**：记忆条数会随使用增长，
-        // 全量注入迟早吃爆 context。这里只把预算内的条目拼成一段文本。
-        let injected: Vec<String> = match memories
-            .retrieve(input, agent_config_memory_limit() as usize)
-            .await
-        {
-            Ok(rows) => {
-                let items: Vec<(String, String)> = rows
-                    .iter()
-                    .map(|m| (m.prompt_kind(), m.content.clone()))
-                    .collect();
-                let (block, taken) = yq_core::tools::memory::build_memory_block(
-                    &items,
-                    yq_core::tools::memory::INJECTION_CHAR_BUDGET,
-                );
-                if taken < rows.len() {
-                    tracing::debug!("记忆注入裁剪：{} 条中纳入 {} 条", rows.len(), taken);
-                }
-                if block.trim().is_empty() {
-                    Vec::new()
-                } else {
-                    vec![block]
-                }
-            }
-            Err(e) => {
-                tracing::warn!("记忆检索失败（已跳过注入）: {}", e);
-                Vec::new()
-            }
-        };
+        let (injected, tail) = continuity::recall(&memories, &history, input).await;
 
         // 3) 表里双轨路由与外部状态机推进（日常闲聊注入舞台调度，明确任务冷静执行）
         let route = yq_actor::route_input(input, false);
@@ -4814,7 +4762,7 @@ async fn cmd_repl(
 
         let reply = match agent
             .respond_with_context(
-                &history,
+                &history[tail..],
                 &injected,
                 extra_context.as_deref(),
                 input,

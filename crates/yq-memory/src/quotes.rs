@@ -1,0 +1,489 @@
+//! Evidence retrieval from committed turns. Query hints are never promoted to facts.
+use super::{Memories, MemoryError};
+use chrono::{DateTime, Utc};
+use std::collections::{BTreeMap, HashSet};
+use uuid::Uuid;
+
+#[derive(Debug, Clone)]
+pub struct RecallPlan {
+    pub question: String,
+    pub hint: String,
+    pub deep: bool,
+    pub skip: bool,
+    pub fact_budget: usize,
+}
+pub fn plan(question: &str, recent: &[&str]) -> RecallPlan {
+    let q = question
+        .trim()
+        .trim_end_matches(['!', '！', '。', '~', '～', '，']);
+    let skip = matches!(
+        q,
+        "晚安"
+            | "早安"
+            | "早"
+            | "你好"
+            | "嗨"
+            | "谢谢"
+            | "多谢"
+            | "谢谢你"
+            | "好"
+            | "好的"
+            | "嗯"
+            | "嗯嗯"
+            | "哈哈"
+            | "再见"
+            | "拜拜"
+            | "收到"
+            | "ok"
+            | "OK"
+            | "good night"
+            | "hi"
+    );
+    let vague = [
+        "后来",
+        "那个",
+        "这件",
+        "上次",
+        "他送",
+        "她送",
+        "之后",
+        "继续",
+        "接着",
+        "然后呢",
+        "那时",
+        "当时",
+        "结果呢",
+        "装好",
+        "做完",
+        "那块",
+        "那张",
+        "那台",
+        "他给",
+        "她给",
+        "那次",
+        "原来",
+    ]
+    .iter()
+    .any(|s| q.contains(s));
+    let deep = vague
+        || [
+            "记得",
+            "以前",
+            "之前",
+            "说过",
+            "哪次",
+            "原话",
+            "几月",
+            "去年",
+            "上个月",
+            "约定",
+            "还欠",
+            "当初",
+            "答应",
+            "曾经",
+            "什么时候",
+            "最初",
+            "最后",
+            "改主意",
+            "哪天",
+        ]
+        .iter()
+        .any(|s| q.contains(s));
+    let hint = if vague {
+        recent
+            .iter()
+            .rev()
+            .filter(|s| !s.starts_with('【') && s.chars().count() >= 4)
+            .take(1)
+            .map(|s| s.chars().take(96).collect::<String>())
+            .collect::<Vec<_>>()
+            .join(" ")
+    } else {
+        String::new()
+    };
+    let engineering = [
+        "错误", "日志", "编译", "构建", "部署", "测试", "分析", "代码",
+    ]
+    .iter()
+    .any(|s| q.contains(s));
+    RecallPlan {
+        question: question.to_string(),
+        hint,
+        deep,
+        skip,
+        fact_budget: if skip {
+            0
+        } else if deep {
+            1550
+        } else if engineering {
+            1150
+        } else {
+            650
+        },
+    }
+}
+fn grams(text: &str) -> Vec<String> {
+    let mut terms = Vec::new();
+    let lower = text.to_lowercase();
+    let chars: Vec<_> = lower.chars().take(400).collect();
+    for pair in chars.windows(2) {
+        if pair.iter().any(|c| !c.is_alphanumeric()) {
+            continue;
+        }
+        let t = pair.iter().collect::<String>();
+        if !matches!(
+            t.as_str(),
+            "后来"
+                | "了吗"
+                | "上次"
+                | "记得"
+                | "之前"
+                | "前的"
+                | "那件"
+                | "那个"
+                | "这个"
+                | "什么"
+                | "怎么"
+                | "现在"
+                | "时候"
+                | "当时"
+                | "哪次"
+                | "我的"
+                | "我说"
+                | "说过"
+                | "你说"
+                | "后的"
+                | "然后"
+                | "还记"
+                | "得我"
+                | "我想"
+                | "我有"
+                | "可以"
+                | "一下"
+                | "接着"
+                | "继续"
+                | "还没"
+                | "是什"
+                | "上个"
+                | "来的"
+        ) && !terms.contains(&t)
+        {
+            terms.push(t)
+        }
+    }
+    if ["送给", "送我", "送了", "给我"]
+        .iter()
+        .any(|s| lower.contains(s))
+    {
+        for verb in ["送我", "送给", "送了", "给我"] {
+            if !terms.iter().any(|t| t == verb) {
+                terms.push(verb.into());
+            }
+        }
+    }
+    terms.truncate(48);
+    terms
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct Quote {
+    pub id: i64,
+    pub role: String,
+    pub content: String,
+    pub created_at: DateTime<Utc>,
+    pub trace: Option<String>,
+}
+impl Quote {
+    pub fn status(&self) -> &'static str {
+        let s = &self.content;
+        if self.role == "tool" {
+            return "工具记录";
+        }
+        if self.role == "assistant" {
+            return "助手陈述，非用户确认";
+        }
+        if s.ends_with(['?', '？']) {
+            return "提问";
+        }
+        if ["放弃", "取消", "改成", "改为", "更正", "不再"]
+            .iter()
+            .any(|t| s.contains(t))
+        {
+            return "变更";
+        }
+        if ["没", "不算", "不要", "除外", "别", "禁止"]
+            .iter()
+            .any(|t| s.contains(t))
+        {
+            return "否定或条件";
+        }
+        if [
+            "打算", "准备", "计划", "想要", "考虑", "预计", "将要", "可能", "想装",
+        ]
+        .iter()
+        .any(|t| s.contains(t))
+        {
+            return "意向，不能证明完成";
+        }
+        if ["答应", "约定", "承诺", "到时候"]
+            .iter()
+            .any(|t| s.contains(t))
+        {
+            return "约定";
+        }
+        if ["已经", "装好了", "做完", "解决了", "完成了"]
+            .iter()
+            .any(|t| s.contains(t))
+        {
+            return "本人报告结果";
+        }
+        "本人原话"
+    }
+    pub fn render(&self, limit: usize) -> String {
+        let mut text = self.content.chars().take(limit).collect::<String>();
+        if self.content.chars().count() > limit {
+            text.push('…');
+        }
+        let trace = self
+            .trace
+            .as_ref()
+            .filter(|s| !s.is_empty())
+            .map(|s| format!(" [工具轨迹 {}]", s.chars().take(160).collect::<String>()))
+            .unwrap_or_default();
+        format!(
+            "[#{} {} {} {}] {}{}",
+            self.id,
+            self.created_at.format("%Y-%m-%d %H:%M UTC"),
+            self.role,
+            self.status(),
+            text,
+            trace
+        )
+    }
+}
+fn score(q: &Quote, terms: &[String], hints: &[String]) -> i32 {
+    let s = q.content.to_lowercase();
+    let overlap = |v: &[String]| v.iter().filter(|t| s.contains(t.as_str())).count() as i32;
+    let direct = overlap(terms);
+    let context = overlap(hints);
+    if direct + context == 0 {
+        return 0;
+    }
+    // With an elliptical follow-up, overlap with the latest subject outranks
+    // a generic completion verb shared by an unrelated project.
+    if hints.len() >= 2 && context == 0 && direct < 2 {
+        return 0;
+    }
+    let mut weight = direct * 9 + context * 7;
+    if q.role == "user" {
+        weight += 3;
+    }
+    if q.status() == "提问" {
+        weight -= 1000
+    }
+    if q.role == "assistant" {
+        weight -= 6;
+    }
+    if s.contains("改为") || s.contains("更正") {
+        weight += 2
+    }
+    weight
+}
+pub fn rerank(rows: Vec<Quote>, question: &str, hint: &str, limit: usize) -> Vec<Quote> {
+    let primary = grams(question);
+    let secondary = grams(hint);
+    let mut rows = rows
+        .into_iter()
+        .map(|q| (score(&q, &primary, &secondary), q))
+        .filter(|r| r.0 > 0)
+        .collect::<Vec<_>>();
+    rows.sort_by_key(|(s, q)| std::cmp::Reverse((*s, q.created_at, q.id)));
+    let mut seen = HashSet::new();
+    rows.into_iter()
+        .filter(|(_, q)| seen.insert((q.role.clone(), q.content.trim().to_lowercase())))
+        .take(limit.min(20))
+        .map(|(_, q)| q)
+        .collect()
+}
+pub fn render_quotes(rows: &[Quote], max_chars: usize) -> String {
+    let mut output = String::new();
+    let mut used = 0;
+    for row in rows {
+        let line = row.render(380);
+        let cost = line.chars().count() + 1;
+        if used + cost > max_chars {
+            continue;
+        }
+        used += cost;
+        output.push_str(&line);
+        output.push('\n');
+    }
+    output
+}
+
+impl Memories {
+    pub fn conversation_id(&self) -> Option<Uuid> {
+        let key = self.scope.as_deref()?.strip_prefix("conversation:")?;
+        let (channel, rest) = key.split_once(':')?;
+        if !matches!(channel, "feishu" | "tg" | "api" | "repl") {
+            return None;
+        }
+        Uuid::parse_str(rest).ok()
+    }
+
+    pub async fn quotes(
+        &self,
+        question: &str,
+        hint: &str,
+        limit: usize,
+    ) -> Result<Vec<Quote>, MemoryError> {
+        let Some(id) = self.conversation_id() else {
+            return Ok(Vec::new());
+        };
+        let mut terms = grams(question);
+        for t in grams(hint) {
+            if !terms.contains(&t) {
+                terms.push(t)
+            }
+        }
+        if terms.is_empty() {
+            return Ok(vec![]);
+        }
+        let rows=sqlx::query_as::<_,Quote>(
+            "SELECT id,role,left(content,8192) AS content,created_at,left(tool_calls->>'tool_trace',320) AS trace
+             FROM sessions WHERE session_id=$1 AND role IN ('user','assistant','tool')
+               AND yq_context_terms(content) && $2::text[]
+             ORDER BY cardinality(ARRAY(SELECT unnest(yq_context_terms(content)) INTERSECT SELECT unnest($2::text[]))) DESC,
+               created_at DESC,id DESC LIMIT 64")
+            .bind(id).bind(terms).fetch_all(&self.pool).await?;
+        Ok(rerank(rows, question, hint, limit))
+    }
+
+    pub async fn around(&self, source: i64) -> Result<Vec<Quote>, MemoryError> {
+        let Some(id) = self.conversation_id() else {
+            return Ok(Vec::new());
+        };
+        Ok(sqlx::query_as::<_,Quote>(
+           "WITH anchor AS (SELECT id FROM sessions WHERE session_id=$1 AND id=$2 AND role IN ('user','assistant','tool')),
+            nearby AS ((SELECT * FROM sessions WHERE session_id=$1 AND id<=(SELECT id FROM anchor)
+               AND role IN ('user','assistant','tool') ORDER BY id DESC LIMIT 3)
+               UNION ALL (SELECT * FROM sessions WHERE session_id=$1 AND id>(SELECT id FROM anchor)
+               AND role IN ('user','assistant','tool') ORDER BY id LIMIT 2))
+            SELECT id,role,left(content,8192) AS content,created_at,left(tool_calls->>'tool_trace',320) AS trace
+            FROM nearby ORDER BY id").bind(id).bind(source).fetch_all(&self.pool).await?)
+    }
+}
+
+pub fn timeline(rows: &[Quote]) -> String {
+    // Recompute the hierarchy from source IDs, never summarize an earlier summary.
+    let mut months = BTreeMap::new();
+    for row in rows {
+        let month = row.created_at.format("%Y-%m").to_string();
+        months.entry(month).or_insert_with(Vec::new).push(row);
+    }
+    let mut text = String::new();
+    for (month, mut group) in months {
+        group.sort_by_key(|r| (r.created_at, r.id));
+        text.push_str(&format!("{} · {} 条记录\n", month, group.len()));
+        for r in group {
+            text.push_str(&r.render(180));
+            text.push('\n');
+        }
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn context_intent_and_rerank_leave_uncertainty_visible() {
+        let example = plan("后来那台怎么样？", &["临时聊点别的", "沈姨借给我的相机"]);
+        assert_eq!(example.question, "后来那台怎么样？");
+        assert!(example.deep && example.hint.contains("相机"));
+        assert!(plan("晚安！", &[]).skip);
+        assert!(!plan("晚安之前说过几点出发？", &[]).skip);
+        let row = |id, role: &str, text: &str| Quote {
+            id,
+            role: role.into(),
+            content: text.into(),
+            trace: None,
+            created_at: Utc::now(),
+        };
+        let rows = vec![
+            row(3, "assistant", "相机一定修好了"),
+            row(2, "user", "小唐的相机换过镜头"),
+            row(1, "user", "沈姨的相机打算下周送修"),
+        ];
+        let sorted = rerank(rows, "沈姨那台相机后来怎样？", "", 3);
+        assert_eq!(sorted[0].id, 1);
+        assert!(sorted[0].status().contains("意向"));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires fresh YQ_TEST_DATABASE_URL"]
+    async fn context_originals_survive_restart_and_obey_scope() {
+        let url = std::env::var("YQ_TEST_DATABASE_URL").unwrap();
+        let pool = yq_db::connect(&url).await.unwrap();
+        yq_db::run_migrations(&pool).await.unwrap();
+        let a = Uuid::new_v4();
+        let b = Uuid::new_v4();
+        let first:i64=sqlx::query_scalar("INSERT INTO sessions(session_id,role,content,created_at) VALUES($1,'user','同事阿南给了我一块128GB硬盘，打算装服务器',now()-interval '94 days') RETURNING id")
+           .bind(a).fetch_one(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO sessions(session_id,role,content,tool_calls) VALUES
+            ($1,'assistant','可以先验盘','{\"tool_trace\":\"disk-check:skipped\"}'),
+            ($1,'user','阿西送的512GB硬盘已经装在笔记本里',NULL),
+            ($2,'user','同事阿南的128GB硬盘确实已经装好',NULL)",
+        )
+        .bind(a)
+        .bind(b)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO sessions(session_id,role,content)
+           SELECT $1,'user','周末看球 '||n FROM generate_series(1,12000)n",
+        )
+        .bind(a)
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+        let pool = yq_db::connect(&url).await.unwrap();
+        let repo = Memories::new(pool.clone()).for_conversation(&format!("feishu:{a}"));
+        let query = plan("后来装好了吗？", &["刚说到阿南给的硬盘"]);
+        let matches = repo.quotes(&query.question, &query.hint, 5).await.unwrap();
+        assert_eq!(matches[0].id, first);
+        assert!(matches[0].status().contains("意向"));
+        assert!(!render_quotes(&matches, 1800).contains("确实"));
+        assert!(
+            repo.around(first)
+                .await
+                .unwrap()
+                .iter()
+                .any(|q| q.trace.is_some())
+        );
+        let peer = Memories::new(pool.clone()).for_conversation(&format!("feishu:{b}"));
+        assert!(peer.around(first).await.unwrap().is_empty());
+        assert!(
+            Memories::new(pool.clone())
+                .quotes("硬盘", "", 5)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let summary = repo
+            .remember(super::super::MemoryKind::SessionSummary, "不应保留", 0.7)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM sessions WHERE id=$1")
+            .bind(first)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(repo.around(first).await.unwrap().is_empty());
+        assert!(repo.find_matches("不应保留").await.unwrap().is_empty());
+        assert!(repo.history(summary.0).await.unwrap().is_empty());
+    }
+}

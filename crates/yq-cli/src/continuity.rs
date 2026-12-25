@@ -35,7 +35,7 @@ pub fn validate_label(channel: &str, name: &str) -> Result<()> {
 pub async fn history(pool: &PgPool, id: Uuid) -> Result<Vec<Message>> {
     let rows = sqlx::query_as::<_, HistoryRow>(
         "SELECT role,COALESCE(content,''),tool_calls FROM (SELECT id,role,content,tool_calls
-         FROM sessions WHERE session_id=$1 ORDER BY id DESC LIMIT 40) recent ORDER BY id",
+         FROM sessions WHERE session_id=$1 AND role IN ('user','assistant') ORDER BY id DESC LIMIT 2048) recent ORDER BY id",
     )
     .bind(id)
     .fetch_all(pool)
@@ -94,6 +94,26 @@ pub async fn memory_command(
     let arg = arg.trim();
     let scope = format!("conversation:{channel}:{id}");
     match op {
+        "/原话" | "/前后" | "/时间线" => {
+            let repo =
+                yq_memory::Memories::new(pool.clone()).for_conversation(&format!("{channel}:{id}"));
+            let rows = if op == "/前后" {
+                let Ok(source) = arg.trim_start_matches('#').parse() else {
+                    return Ok(Some("用法 /前后 消息编号".into()));
+                };
+                repo.around(source).await?
+            } else {
+                repo.quotes(arg, "", 12).await?
+            };
+            let value = if rows.is_empty() {
+                "当前会话没有找到可核对的原话。".into()
+            } else if op == "/时间线" {
+                yq_memory::quotes::timeline(&rows)
+            } else {
+                yq_memory::quotes::render_quotes(&rows, 3200)
+            };
+            return Ok(Some(value));
+        }
         "/记忆" => {
             let rows=sqlx::query_as::<_,(i64,String,String)>(
                 "SELECT id,content,COALESCE(meta->>'verification','unknown') FROM memories
@@ -213,9 +233,19 @@ pub async fn archive(pool: &PgPool, id: Uuid, channel: &str) -> Result<()> {
         return Ok(());
     };
     let todos: Vec<TodoItem> = serde_json::from_value(value)?;
-    let rows=sqlx::query_as::<_,HistoryRow>("SELECT role,COALESCE(content,''),tool_calls FROM
-          (SELECT id,role,content,tool_calls FROM sessions WHERE session_id=$1 ORDER BY id DESC LIMIT 40) t ORDER BY id")
-         .bind(id).fetch_all(&mut *tx).await?;
+    let rows=sqlx::query_as::<_,(i64,String,String,Option<serde_json::Value>)>(
+        "SELECT id,role,COALESCE(content,''),tool_calls FROM
+        (SELECT id,role,content,tool_calls FROM sessions WHERE session_id=$1 AND role IN ('user','assistant')
+         ORDER BY id DESC LIMIT 64) t ORDER BY id")
+        .bind(id).fetch_all(&mut *tx).await?;
+    let mut sources = Vec::new();
+    let rows = rows
+        .into_iter()
+        .map(|(id, role, text, tools)| {
+            sources.push(id);
+            (role, text, tools)
+        })
+        .collect();
     let text = super::build_session_summary(&messages_from_history_rows(rows), 240);
     let unfinished = super::unfinished_todos_prefix(
         &yq_core::tools::todo::unfinished_items(&todos),
@@ -229,12 +259,115 @@ pub async fn archive(pool: &PgPool, id: Uuid, channel: &str) -> Result<()> {
         .join(" ");
     if !content.is_empty() {
         sqlx::query("INSERT INTO memories(scope,kind,content,importance,meta)
-          SELECT $1,'session_summary',$2,0.6,'{\"source\":\"archive\",\"verification\":\"unverified\"}'::jsonb
+          SELECT $1,'session_summary',$2,0.6,jsonb_build_object('source','archive','verification','unverified','source_ids',$3::bigint[])
           WHERE NOT EXISTS(SELECT 1 FROM memories WHERE scope=$1 AND kind='session_summary' AND content=$2)")
-          .bind(format!("conversation:{channel}:{id}")).bind(content).execute(&mut *tx).await?;
+          .bind(format!("conversation:{channel}:{id}")).bind(content).bind(&sources).execute(&mut *tx).await?;
     }
     tx.commit().await?;
     Ok(())
+}
+
+/// Durable storage is authoritative. Limit only the foreground working set; full
+/// source messages remain searchable after cache eviction or compaction.
+pub const HOT_ROWS: usize = 2048;
+pub fn live_tail(history: &[Message], plan: &yq_memory::quotes::RecallPlan) -> usize {
+    let quota = if plan.skip {
+        240
+    } else if plan.deep {
+        2800
+    } else if plan.fact_budget > 1000 {
+        12000
+    } else {
+        4800
+    };
+    let mut left: usize = quota;
+    let mut first = history.len();
+    for (i, m) in history.iter().enumerate().rev() {
+        let n = yq_core::compaction::estimate_message_tokens(m);
+        if left < n && first < history.len() {
+            break;
+        }
+        first = i;
+        left = left.saturating_sub(n);
+    }
+    if first > 0
+        && history
+            .get(first)
+            .is_some_and(|m| m.role == yq_core::message::Role::Assistant)
+    {
+        first -= 1
+    }
+    if first > 0 {
+        tracing::debug!(
+            first,
+            quota,
+            "older sources available through memory.quotes"
+        );
+    }
+    first
+}
+
+pub async fn recall(
+    repo: &yq_memory::Memories,
+    history: &[Message],
+    input: &str,
+) -> (Vec<String>, usize) {
+    let recent = history
+        .iter()
+        .rev()
+        .filter(|m| m.role == yq_core::message::Role::User)
+        .take(5)
+        .map(|m| m.content.as_str())
+        .collect::<Vec<_>>();
+    let recent = recent.into_iter().rev().collect::<Vec<_>>();
+    let plan = yq_memory::quotes::plan(input, &recent);
+    let start = live_tail(history, &plan);
+    if plan.skip {
+        return (Vec::new(), start);
+    }
+    let mut blocks = Vec::new();
+    let query = if plan.hint.is_empty() {
+        input.to_string()
+    } else {
+        format!("{} {}", input, plan.hint)
+    };
+    let hits = repo.retrieve(&query, 20).await;
+    if let Ok(mut rows) = hits {
+        rows.retain(|r| {
+            r.vector_rank.is_some() || r.fulltext_rank.is_some() || r.substring_rank.is_some()
+        });
+        let items = rows
+            .into_iter()
+            .map(|r| (r.prompt_kind(), r.content))
+            .collect::<Vec<_>>();
+        let (block, n) = yq_core::tools::memory::build_memory_block(&items, plan.fact_budget);
+        if n > 0 {
+            blocks.push(block)
+        }
+    } else {
+        tracing::warn!("记忆查询不可用，不能视为事实不存在");
+    }
+    if plan.deep {
+        match repo.quotes(input, &plan.hint, 6).await {
+            Ok(rows) if !rows.is_empty() => {
+                let data = yq_memory::quotes::render_quotes(&rows, 1800);
+                let note = if rows
+                    .iter()
+                    .filter(|r| r.role == "user" && r.status() != "提问")
+                    .count()
+                    >= 2
+                {
+                    "可能涉及多个对象，先核对人物和事件；无法唯一对应时只问一句。"
+                } else {
+                    "缺少完成证据就不要推断已经完成。"
+                };
+                blocks.push(format!("原话出处（检索联想仅用于找资料）。{note}\n{data}"));
+            }
+            Err(_) => tracing::warn!("原文检索不可用"),
+            _ => {}
+        }
+    }
+    (blocks, start)
 }
 
 #[cfg(test)]
