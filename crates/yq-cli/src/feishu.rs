@@ -1738,8 +1738,14 @@ mod tests {
                     };
                     recorder.lock().unwrap().push((path.clone(), body));
                     let (status, content_type, payload): (u16, &str, Vec<u8>) = if path
-                        .contains("tenant_access_token")
+                        .ends_with("/models")
                     {
+                        (
+                            200,
+                            "application/json",
+                            json!({"data":[]}).to_string().into_bytes(),
+                        )
+                    } else if path.contains("tenant_access_token") {
                         (
                             200,
                             "application/json",

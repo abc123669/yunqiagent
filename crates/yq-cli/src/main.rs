@@ -24,6 +24,7 @@
 
 mod agent;
 mod api;
+mod budget;
 mod checkpoint;
 mod config;
 mod continuity;

@@ -145,7 +145,7 @@ fn is_cjk_or_fullwidth(ch: char) -> bool {
 
 /// 估算单条消息（含角色 framing 与 tool_calls JSON）的 Token 占用。
 pub fn estimate_message_tokens(msg: &Message) -> usize {
-    let mut total = 6 + estimate_text_tokens(&msg.content);
+    let mut total = 8 + estimate_text_tokens(&msg.content) + msg.images.len() * 1536;
     for tc in &msg.tool_calls {
         total += 8 + estimate_text_tokens(&tc.tool_name);
         if let Ok(serialized) = serde_json::to_string(&tc.arguments) {
@@ -153,7 +153,7 @@ pub fn estimate_message_tokens(msg: &Message) -> usize {
         }
     }
     if let Some(res) = &msg.tool_result {
-        total += 6 + estimate_text_tokens(&res.tool_name) + estimate_text_tokens(&res.content);
+        total += estimate_text_tokens(&res.tool_call_id);
     }
     total
 }
