@@ -32,6 +32,7 @@ mod desktop;
 mod desktop_notify;
 mod digest;
 mod doctor;
+mod erasure;
 mod feishu;
 mod followup;
 mod followup_metrics;
@@ -4481,8 +4482,12 @@ impl HttpChat {
 
         let memory_ms = start_recall.elapsed().as_secs_f64() * 1000.;
         let scan = std::time::Instant::now();
+        let mut source_ids = Vec::new();
         match recall::read(&self.pool, slot.id, policy, message).await {
-            Ok(Some(block)) => injected.push(block),
+            Ok(Some((block, ids))) => {
+                injected.push(block);
+                source_ids = ids;
+            }
             Ok(None) => {}
             Err(e) => tracing::warn!(%e,"回读失败，不能假定旧记录存在"),
         }
@@ -4494,7 +4499,7 @@ impl HttpChat {
         }
         let before = slot.history.len();
         if self.channel == "feishu" {
-            let refs = serde_json::json!({"memory_ids":referenced});
+            let refs = serde_json::json!({"memory_ids":referenced,"source_ids":source_ids});
             let (turn, note) = turn_log::Turn::begin(
                 &self.pool,
                 slot.id,

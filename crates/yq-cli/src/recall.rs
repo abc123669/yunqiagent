@@ -32,6 +32,14 @@ impl Stage {
         }
     }
     fn classify(s: &str) -> Self {
+        if [
+            "请", "帮我", "改成", "换成", "麻烦", "要不", "试试", "你能", "能否",
+        ]
+        .iter()
+        .any(|v| s.starts_with(v))
+        {
+            return Self::Plan;
+        }
         if contains(
             s,
             &[
@@ -253,7 +261,7 @@ fn day_hint(t: &str) -> Option<i64> {
         None
     }
 }
-fn rank(lines: &[Line], q: &str, now: NaiveDate, temporal: bool) -> Option<String> {
+fn rank(lines: &[Line], q: &str, now: NaiveDate, temporal: bool) -> Option<(String, Vec<i64>)> {
     let query = terms(q);
     let day = day_hint(q);
     let resume = contains(
@@ -390,6 +398,7 @@ fn rank(lines: &[Line], q: &str, now: NaiveDate, temporal: bool) -> Option<Strin
         return None;
     }
     let mut rows = Vec::new();
+    let mut origins = Vec::new();
     let mut left: usize = 1250;
     let mut focus = Vec::new();
     for idx in picked.iter().rev() {
@@ -410,6 +419,7 @@ fn rank(lines: &[Line], q: &str, now: NaiveDate, temporal: bool) -> Option<Strin
             format!("用户 {}", parts.join("；"))
         };
         rows.push(format!("{date} {body}"));
+        origins.push(lines[*idx].0);
         for (_, part) in attempts.iter().filter(|it| it.0 == *idx) {
             if !focus.contains(part) && focus.len() < 4 {
                 focus.push(*part);
@@ -437,7 +447,7 @@ fn rank(lines: &[Line], q: &str, now: NaiveDate, temporal: bool) -> Option<Strin
             _ => {}
         }
     }
-    Some(out)
+    Some((out, origins))
 }
 
 pub async fn read(
@@ -445,7 +455,7 @@ pub async fn read(
     id: Uuid,
     policy: Policy,
     q: &str,
-) -> anyhow::Result<Option<String>> {
+) -> anyhow::Result<Option<(String, Vec<i64>)>> {
     if !policy.recall {
         return Ok(None);
     }
@@ -493,7 +503,11 @@ mod tests {
         let now = Local::now().date_naive();
         let prior = Utc::now() - chrono::Duration::days(1);
         let line = |s: &str| vec![(1, prior, "user".into(), s.into())];
-        let hint = |v: &str| rank(&line(v), "昨天那个办法试过，还是不行", now, true).unwrap();
+        let hint = |v: &str| {
+            rank(&line(v), "昨天那个办法试过，还是不行", now, true)
+                .unwrap()
+                .0
+        };
         assert!(hint("跑步表还没换电池，唱片机已经调了针压").contains("只有「唱片机"));
         assert!(hint("跑步表换了电池，唱片机调了针压").contains("多项"));
         assert!(!hint("准备换了电池再说，唱片机先停").contains("只有"));

@@ -87,7 +87,8 @@ fn unfinished(s: &str) -> bool {
                 && !s.contains(['。', '！']))))
 }
 fn correction(s: &str) -> bool {
-    quiet(s)
+    crate::continuity::natural_forget(s).is_some()
+        || quiet(s)
         || [
             "等等",
             "等一下",

@@ -105,7 +105,12 @@ pub async fn control(pool: &PgPool, id: Uuid, text: &str) -> Result<Option<Strin
         "解决了" | "不用管了" | "解决了，不用管了" | "这件事不用跟进了" | "/主动 撤销" => {
             None
         }
-        _ if busy || resolved || text.starts_with("/忘记 ") || text.starts_with("/更正 ") => {
+        _ if busy
+            || resolved
+            || crate::continuity::natural_forget(text).is_some()
+            || text.starts_with("/忘记 ")
+            || text.starts_with("/更正 ") =>
+        {
             None
         }
         _ => return Ok(None),

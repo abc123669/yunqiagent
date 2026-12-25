@@ -24,8 +24,8 @@ impl FeishuApi {
         }
         let row = sqlx::query(
             "WITH peer AS (
-            INSERT INTO companion_peers(session_id,app_id,sender,private) VALUES($1,$2,$3,$4)
-            ON CONFLICT(session_id) DO UPDATE SET sender=EXCLUDED.sender
+            INSERT INTO companion_peers(session_id,app_id,sender,private,chat_id) VALUES($1,$2,$3,$4,$7)
+            ON CONFLICT(session_id) DO UPDATE SET chat_id=EXCLUDED.chat_id
             WHERE companion_peers.app_id=EXCLUDED.app_id AND companion_peers.sender=EXCLUDED.sender
                 AND companion_peers.private=EXCLUDED.private RETURNING session_id)
             INSERT INTO feishu_inbox(app_id,message_id,payload,session_id)
@@ -37,6 +37,7 @@ impl FeishuApi {
         .bind(private)
         .bind(&event.message_id)
         .bind(serde_json::to_value(event)?)
+        .bind(&event.chat_id)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;

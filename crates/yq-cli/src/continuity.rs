@@ -105,6 +105,23 @@ pub async fn persist(
     Ok(revision + 1)
 }
 
+pub fn natural_forget(input: &str) -> Option<&str> {
+    let s = input.trim().trim_end_matches(['。', '！', '!']);
+    if s.contains(['?', '？', '\n']) || s.starts_with('/') {
+        return None;
+    }
+    let target = s
+        .strip_prefix("请忘记")
+        .or_else(|| s.strip_prefix("请忘掉"))
+        .or_else(|| s.strip_prefix("忘掉我说过的"))
+        .or_else(|| {
+            s.strip_prefix("把")
+                .and_then(|v| v.strip_suffix("忘了").or_else(|| v.strip_suffix("忘掉")))
+        })?;
+    let target = target.trim().trim_matches(['「', '」', '“', '”']);
+    (!target.is_empty() && !target.contains(['，', '；', '。'])).then_some(target)
+}
+
 /// Only direct user input may invoke these operations. Never pass it to the model.
 pub async fn memory_command(
     pool: &PgPool,
@@ -112,6 +129,9 @@ pub async fn memory_command(
     channel: &str,
     input: &str,
 ) -> Result<Option<String>> {
+    let natural = natural_forget(input);
+    let expanded = natural.map(|t| format!("/忘记 {t}"));
+    let input = expanded.as_deref().unwrap_or(input);
     let (op, arg) = input
         .trim()
         .split_once(char::is_whitespace)
@@ -154,11 +174,12 @@ pub async fn memory_command(
             "请提供 2–500 字的原文片段，新事实为 1–500 字。".into(),
         ));
     }
-    let (version, todos) = load_state(pool, id, channel).await?;
+    let (version, mut todos) = load_state(pool, id, channel).await?;
     let mut tx = pool.begin().await?;
     persist(&mut tx, id, channel, version, &todos).await?;
-    let mut removed = 0;
-    let mut turns = 0;
+    use crate::erasure;
+    erasure::stamp(&mut tx, &scope, !needle.is_empty()).await?;
+    let mut count = erasure::Count::default();
     if !needle.is_empty() {
         let hits:Vec<i64>=sqlx::query_scalar("SELECT id FROM memories WHERE scope=$1 AND kind<>'session_summary' AND strpos(content,$2)>0 FOR UPDATE")
             .bind(&scope).bind(needle).fetch_all(&mut *tx).await?;
@@ -168,43 +189,12 @@ pub async fn memory_command(
                 hits.len()
             )));
         }
-        // A user message and its response share a turn. Remove both sides, including tool traces.
-        turns = sqlx::query(
-            "WITH lines AS (
-            SELECT id, sum((role='user')::int) OVER (ORDER BY id) AS turn,
-            strpos(COALESCE(content,''),$2)>0 OR strpos(COALESCE(tool_calls::text,''),$2)>0 AS hit
-            FROM sessions WHERE session_id=$1)
-            DELETE FROM sessions WHERE session_id=$1 AND id IN
-            (SELECT id FROM lines WHERE turn IN (SELECT turn FROM lines WHERE hit))",
-        )
-        .bind(id)
-        .bind(needle)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
-        // Summaries may paraphrase the text. Invalidate every one in this scope, never a neighbour.
-        sqlx::query("DELETE FROM memories WHERE scope=$1 AND kind='session_summary'")
-            .bind(&scope)
-            .execute(&mut *tx)
-            .await?;
-        if op == "/更正" {
-            sqlx::query("UPDATE memories SET content=$3,updated_at=now(),meta='{\"source\":\"user\",\"verification\":\"confirmed\"}'::jsonb
-                WHERE scope=$1 AND id=$2")
-                .bind(&scope).bind(hits[0]).bind(new).execute(&mut *tx).await?;
-        } else {
-            removed = sqlx::query("DELETE FROM memories WHERE scope=$1 AND strpos(content,$2)>0")
-                .bind(&scope)
-                .bind(needle)
-                .execute(&mut *tx)
-                .await?
-                .rows_affected();
-            sqlx::query("DELETE FROM memory_revisions r USING memories m
-                WHERE (r.memory_id,r.memory_created_at)=(m.id,m.created_at) AND m.scope=$1 AND strpos(r.content,$2)>0")
-                .bind(&scope).bind(needle).execute(&mut *tx).await?;
+        let corrected = if op == "/更正" { Some(hits[0]) } else { None };
+        count = erasure::scrub(&mut tx, &scope, id, needle, corrected, &mut todos).await?;
+        if let Some(row) = corrected {
+            sqlx::query("UPDATE memories SET content=$3,updated_at=now(),meta='{\"source\":\"user\",\"verification\":\"confirmed\"}'::jsonb WHERE scope=$1 AND id=$2")
+                .bind(&scope).bind(row).bind(new).execute(&mut *tx).await?;
         }
-        sqlx::query("DELETE FROM memory_change_proposals p USING memories m
-            WHERE (p.memory_id,p.memory_created_at)=(m.id,m.created_at) AND m.scope=$1 AND strpos(p.proposed_content,$2)>0")
-            .bind(&scope).bind(needle).execute(&mut *tx).await?;
     } else {
         sqlx::query("INSERT INTO memories(scope,kind,content,importance,meta)
            SELECT $1,'user',$2,0.9,'{\"source\":\"user\",\"verification\":\"confirmed\"}'::jsonb
@@ -215,10 +205,12 @@ pub async fn memory_command(
     Ok(Some(match op {
         "/记住" => "已在当前会话记下，来源为你本人。".into(),
         "/更正" => format!(
-            "已更新这条记忆，旧值只保留在修订记录里。已移除命中原文的 {turns} 条消息和本会话摘要。"
+            "已更新记忆。旧值在修订里标作历史，清理了 {} 条相关消息。",
+            count.lines
         ),
         _ => format!(
-            "已删除当前会话中匹配原文的 {removed} 条记忆、相关修订和 {turns} 条消息，并清除本会话摘要。未处理改写、待办、提醒、平台副本、日志或备份。"
+            "已清理本会话中 {} 条记忆及摘要、{} 条消息、{} 项待办、{} 条相关提醒、{} 项关注。没有来源的改写可能漏掉。平台、日志和备份不在范围内。",
+            count.memories, count.lines, count.tasks, count.reminders, count.watches
         ),
     }))
 }
@@ -237,6 +229,7 @@ pub async fn archive(pool: &PgPool, id: Uuid, channel: &str) -> Result<()> {
     else {
         return Ok(());
     };
+    crate::erasure::stamp(&mut tx, &format!("conversation:{channel}:{id}"), false).await?;
     let todos: Vec<TodoItem> = serde_json::from_value(value)?;
     let rows=sqlx::query_as::<_,HistoryRow>("SELECT role,COALESCE(content,''),tool_calls FROM
           (SELECT id,role,content,tool_calls FROM sessions WHERE session_id=$1 ORDER BY id DESC LIMIT 40) t ORDER BY id")
