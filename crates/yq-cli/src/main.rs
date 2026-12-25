@@ -4455,8 +4455,12 @@ impl api::ChatHandler for HttpChat {
             let agent = slot.agent.as_ref().unwrap();
             agent.swap_todos(slot.todos.clone());
             let (injected, tail) = continuity::recall(&memories, &slot.history, message).await;
+            let source =
+                continuity::record_input(&self.pool, slot.id, self.channel, slot.revision, message)
+                    .await?;
+            let input_revision = slot.revision + 1;
 
-            let reply = agent
+            let result = agent
                 .respond_with_images(
                     &slot.history[tail..],
                     &injected,
@@ -4473,20 +4477,24 @@ impl api::ChatHandler for HttpChat {
                     },
                     crate::stop::StopSignal::new(),
                 )
-                .await?;
+                .await;
             let todos = agent.todo_snapshot();
+            let reply = match result {
+                Ok(reply) => reply,
+                Err(error) => {
+                    // A completed todo call should survive a later provider failure.
+                    let mut tx = self.pool.begin().await?;
+                    continuity::persist(&mut tx, slot.id, self.channel, input_revision, &todos)
+                        .await?;
+                    tx.commit().await?;
+                    return Err(error);
+                }
+            };
             // 提交成功才更新缓存并返回回复。工具失败或写库失败不得冒充保存成功。
             let mut tx = self.pool.begin().await?;
             let revision =
-                continuity::persist(&mut tx, slot.id, self.channel, slot.revision, &todos).await?;
+                continuity::persist(&mut tx, slot.id, self.channel, input_revision, &todos).await?;
             let evidence = serde_json::json!({"tool_trace":reply.tool_trace});
-            let source = sqlx::query_scalar(
-                "INSERT INTO sessions(session_id,role,content) VALUES ($1,'user',$2) RETURNING id",
-            )
-            .bind(slot.id)
-            .bind(message)
-            .fetch_one(&mut *tx)
-            .await?;
             let replay = message.starts_with("【回看图片 #");
             let retained = if !replay && let Some(image) = images.first() {
                 photos::retain(&mut tx, slot.id, source, image).await?
@@ -4778,6 +4786,8 @@ async fn cmd_repl(
         anyhow::ensure!(current == revision, "会话已有新进度，请重新接续");
 
         let (injected, tail) = continuity::recall(&memories, &history, input).await;
+        continuity::record_input(&pool, session_id, channel, revision, input).await?;
+        revision += 1;
 
         // 3) 表里双轨路由与外部状态机推进（日常闲聊注入舞台调度，明确任务冷静执行）
         let route = yq_actor::route_input(input, false);
@@ -4832,6 +4842,17 @@ async fn cmd_repl(
             Err(e) => {
                 let raw_err = yq_redact::redact_secrets(&e.to_string());
                 tracing::error!("REPL 调用模型失败: {}", raw_err);
+                let mut tx = pool.begin().await?;
+                revision = continuity::persist(
+                    &mut tx,
+                    session_id,
+                    channel,
+                    revision,
+                    &agent.todo_snapshot(),
+                )
+                .await?;
+                tx.commit().await?;
+                history.push(Message::user(input.to_owned()));
                 let fault = yq_actor::classify_error_message(&raw_err);
                 let in_char =
                     yq_actor::render_in_character(fault, &persona, actor_state.mood_valence, true);
@@ -4862,8 +4883,11 @@ async fn cmd_repl(
             &agent.todo_snapshot(),
         )
         .await?;
-        sqlx::query("INSERT INTO sessions(session_id,role,content) VALUES ($1,'user',$2),($1,'assistant',$3)")
-            .bind(session_id).bind(input).bind(&reply.text).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO sessions(session_id,role,content) VALUES ($1,'assistant',$2)")
+            .bind(session_id)
+            .bind(&reply.text)
+            .execute(&mut *tx)
+            .await?;
         tx.commit().await?;
 
         let assistant_msg = Message::assistant(reply.history_text());

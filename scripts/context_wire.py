@@ -17,6 +17,8 @@ from homecoming_loopback import FakeModel, ThreadingHTTPServer, opener
 parser = argparse.ArgumentParser()
 parser.add_argument("binary", type=Path)
 parser.add_argument("output", type=Path)
+parser.add_argument("--stress",action="store_true")
+parser.add_argument("--capture",type=Path,help="Save the synthetic request messages for offline replay")
 args = parser.parse_args()
 binary = str(args.binary.resolve(strict=True))
 url = os.environ["YQ_TEST_DATABASE_URL"]
@@ -28,6 +30,18 @@ token = secrets.token_hex(24)
 
 
 class Capture(FakeModel):
+    def send_json(self,code,obj):
+        body=json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type","application/json")
+        self.send_header("Content-Length",str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        self.send_json(200,{"data":[{"id":"different-deployment","max_model_len":1000},
+          {"id":"fixture-wire","context_length":32768,"max_input_tokens":22000,"max_output_tokens":768}]})
+
     def do_POST(self):
         if not self.path.endswith("/chat/completions"):
             self.send_error(404)
@@ -36,6 +50,18 @@ class Capture(FakeModel):
         req = json.loads(body)
         requests.append(req)
         raw = body.decode()
+        if args.stress and "工具压力-847" in raw:
+            has_result=any(m["role"]=="tool" for m in req["messages"])
+            if not has_result:
+                args1={"action":"write","items":[{"text":"核对回执","status":"done"}]}
+                call={"id":"call_probe","type":"function","function":{"name":"todo","arguments":json.dumps(args1)}}
+                self.send_json(200,{"choices":[{"index":0,"message":{"role":"assistant","content":"","tool_calls":[call]},"finish_reason":"tool_calls"}]})
+            elif not getattr(self.server,"retried",False):
+                self.server.retried=True
+                self.send_json(400,{"error":{"code":"context_length_exceeded","message":"maximum context length exceeded"}})
+            else:
+                self.send_json(200,{"choices":[{"index":0,"message":{"role":"assistant","content":"已核对工具回执"},"finish_reason":"stop"}]})
+            return
         # A deliberately narrow evidence reader, used to compare context availability only.
         content = "证据不足，哪件事？"
         if "榉木底座" in raw:
@@ -93,6 +119,9 @@ with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(("127.0.0.1",0),C
         INSERT INTO sessions(session_id,role,content)
         SELECT '{key}',CASE WHEN n%2=0 THEN 'assistant' ELSE 'user' END,'今天的花市 '||n FROM generate_series(1,600)n;
         INSERT INTO sessions(session_id,role,content) VALUES ('{key}','user','还记得林姐之前送的存储卡吗？'),('{key}','assistant','你想确认哪一点？');""")
+    if args.stress:
+        sql(f"""INSERT INTO sessions(session_id,role,content)
+          SELECT '{sid("loop")}',CASE WHEN n%2=0 THEN 'assistant' ELSE 'user' END,'会前交流 '||n FROM generate_series(1,18)n;""")
     threading.Thread(target=server.serve_forever,daemon=True).start()
     with socket.socket() as sock:
         sock.bind(("127.0.0.1",0))
@@ -117,20 +146,40 @@ with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(("127.0.0.1",0),C
             data=requests[-1]
             raw=json.dumps(data["messages"],ensure_ascii=False)
             rows.append(dict(label=name,question=q,answer=answer,calls=len(requests)-start,
-                elapsed_ms=round((time.perf_counter()-t)*1000,2),chars=len(raw),
+                elapsed_ms=round((time.perf_counter()-t)*1000,2),chars=len(raw),output_cap=data.get('max_tokens'),
                 roles=[m['role'] for m in data['messages']],history_lines=raw.count('花市'),
                 evidence=[k for k in ["青灰","米白","120GB","256GB"] if k in raw]))
+        stress={}
+        if args.stress:
+            pos=len(requests)
+            data={"session":"loop","message":"工具压力-847：请维护待办并核实实际结果。"}
+            req=Request("http://"+addr+"/v1/chat",json.dumps(data).encode(),
+                {"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+            answer=json.load(opener.open(req,timeout=35))["reply"]
+            tool_rounds=[req for req in requests[pos:] if any("工具压力-847" in str(m.get("content")) for m in req["messages"])]
+            assert len(tool_rounds)==3 and answer=="已核对工具回执"
+            for index,turn in enumerate(tool_rounds):
+                assert turn["max_tokens"]<=768
+                assert sum("工具压力-847" in str(m.get("content")) for m in turn["messages"])==1
+                if index:
+                    pair=turn["messages"][-2:]
+                    assert pair[0]["tool_calls"][0]["id"]==pair[1]["tool_call_id"]=="call_probe"
+            assert sql(f"select todos->0->>'status' from conversation_state where session_id='{sid('loop')}'")=="done"
+            stress=dict(task_copies=[1,1,1],matched_pairs=2,tool_rounds=len(tool_rounds),total_calls=len(requests)-pos,
+                        provider_output_limits=[r["max_tokens"] for r in tool_rounds],todo="done",reply=answer)
     finally:
         proc.terminate()
         proc.wait(timeout=15)
         server.shutdown()
     a,b=requests[:2]
     same=common(a["messages"],b["messages"])
-    result=dict(common_messages=same,
+    result=dict(stress=stress,common_messages=same,
                 common_history=sum("相同对话片段" in m["content"] for m in a["messages"][:same]),
                 common_bytes=common(*(json.dumps(d["messages"],ensure_ascii=False,separators=(",",":")).encode() for d in [a,b])),
                 stable_tools=a.get("tools")==b.get("tools"),system_chars=len(a["messages"][0]["content"]),
                 calls=len(requests),cached_tokens=None,actual_tokens=None,rows=rows)
+    if args.capture:
+        args.capture.write_text(json.dumps([dict(messages=req["messages"],tools=req.get("tools",[])) for req in requests[:5]],ensure_ascii=False),encoding="utf8")
     args.output.write_text(json.dumps(result,ensure_ascii=False,indent=2),encoding="utf8")
     print({k:v for k,v in result.items() if k!="rows"})
     for r in rows:

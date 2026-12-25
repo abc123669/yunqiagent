@@ -57,6 +57,26 @@ pub async fn load_state(pool: &PgPool, id: Uuid, channel: &str) -> Result<(i64, 
     Ok((version, serde_json::from_value(value)?))
 }
 
+/// Save a user turn and advance the revision in a single statement *before*
+/// inference. A timeout cannot turn an unacknowledged draft into an answer.
+pub async fn record_input(
+    pool: &PgPool,
+    id: Uuid,
+    channel: &str,
+    revision: i64,
+    text: &str,
+) -> Result<i64> {
+    let source=sqlx::query_scalar("WITH claimed AS (
+       INSERT INTO conversation_state(session_id,channel)
+       SELECT $1,$2 WHERE $3::bigint=0 OR EXISTS(SELECT FROM conversation_state WHERE session_id=$1)
+       ON CONFLICT(session_id) DO UPDATE SET revision=conversation_state.revision+1,updated_at=now()
+       WHERE conversation_state.channel=$2 AND conversation_state.revision=$3
+       RETURNING session_id)
+       INSERT INTO sessions(session_id,role,content) SELECT session_id,'user',$4 FROM claimed RETURNING id")
+       .bind(id).bind(channel).bind(revision).bind(text).fetch_optional(pool).await?;
+    source.ok_or_else(|| anyhow::anyhow!("会话已变更，原话未重复写入，请重新接续"))
+}
+
 pub async fn persist(
     tx: &mut Transaction<'_, Postgres>,
     id: Uuid,
@@ -195,10 +215,26 @@ pub async fn memory_command(
         let hits:Vec<i64>=sqlx::query_scalar("SELECT id FROM memories WHERE scope=$1 AND kind<>'session_summary' AND strpos(content,$2)>0 FOR UPDATE")
             .bind(&scope).bind(needle).fetch_all(&mut *tx).await?;
         if op == "/更正" && hits.len() != 1 {
-            return Ok(Some(format!(
-                "匹配到 {} 条当前记忆。请用 /记忆 核对唯一片段，未改动。",
-                hits.len()
-            )));
+            let count:i64=sqlx::query_scalar("SELECT count(*) FROM sessions WHERE session_id=$1 AND role='user' AND strpos(content,$2)>0")
+                .bind(id).bind(needle).fetch_one(&mut *tx).await?;
+            if !hits.is_empty() || count != 1 {
+                return Ok(Some(format!(
+                    "匹配到 {} 条记忆、{count} 条用户原话。请提供唯一片段，未改动。",
+                    hits.len()
+                )));
+            }
+        }
+        if op == "/忘记" {
+            sqlx::query("DELETE FROM image_consents WHERE session_id=$1 AND strpos(note,$2)>0")
+                .bind(id)
+                .bind(needle)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("DELETE FROM context_images WHERE session_id=$1 AND strpos(note,$2)>0")
+                .bind(id)
+                .bind(needle)
+                .execute(&mut *tx)
+                .await?;
         }
         // A user message and its response share a turn. Remove both sides, including tool traces.
         turns = sqlx::query(
@@ -219,7 +255,11 @@ pub async fn memory_command(
             .bind(&scope)
             .execute(&mut *tx)
             .await?;
-        if op == "/更正" {
+        if op == "/更正" && hits.is_empty() {
+            sqlx::query("INSERT INTO memories(scope,kind,content,importance,meta)
+              VALUES($1,'user',$2,0.9,'{\"source\":\"user\",\"verification\":\"confirmed\"}'::jsonb)")
+              .bind(&scope).bind(new).execute(&mut *tx).await?;
+        } else if op == "/更正" {
             sqlx::query("UPDATE memories SET content=$3,updated_at=now(),meta='{\"source\":\"user\",\"verification\":\"confirmed\"}'::jsonb
                 WHERE scope=$1 AND id=$2")
                 .bind(&scope).bind(hits[0]).bind(new).execute(&mut *tx).await?;
@@ -247,7 +287,7 @@ pub async fn memory_command(
     Ok(Some(match op {
         "/记住" => "已在当前会话记下，来源为你本人。".into(),
         "/更正" => format!(
-            "已更新这条记忆，旧值只保留在修订记录里。已移除命中原文的 {turns} 条消息和本会话摘要。"
+            "已更新这条记忆，已有记忆的旧值仅供修订回顾。已移除命中原文的 {turns} 条消息和本会话摘要。"
         ),
         _ => format!(
             "已删除当前会话中匹配原文的 {removed} 条记忆、相关修订和 {turns} 条消息，并清除本会话摘要。未处理改写、待办、提醒、平台副本、日志或备份。"
@@ -394,7 +434,25 @@ pub async fn recall(
         }
         match repo.quotes(input, &plan.hint, 6).await {
             Ok(rows) if !rows.is_empty() => {
-                let data = yq_memory::quotes::render_quotes(&rows, 1800);
+                let mut data = yq_memory::quotes::render_quotes(&rows, 1350);
+                // A follow-up often names the use but not the gift. The
+                // neighbourhood is evidence, never an inferred link.
+                if let Some(best) = rows.first()
+                    && let Ok(mut neighbours) = repo.around(best.id).await
+                {
+                    neighbours.retain(|m| {
+                        !rows.iter().any(|r| r.id == m.id)
+                            && m.created_at
+                                .signed_duration_since(best.created_at)
+                                .num_hours()
+                                .unsigned_abs()
+                                < 48
+                    });
+                    if !neighbours.is_empty() {
+                        data.push_str("相邻记录，需另核是否同一件事：\n");
+                        data.push_str(&yq_memory::quotes::render_quotes(&neighbours, 640));
+                    }
+                }
                 let note = if rows
                     .iter()
                     .filter(|r| r.role == "user" && r.status() != "提问")
@@ -579,5 +637,81 @@ mod tests {
         assert_eq!(slot.history.len(), 1);
         assert_eq!(slot.todos[0].status, TodoStatus::Done);
         assert_eq!(slot.todos[1].status, TodoStatus::InProgress);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires fresh YQ_TEST_DATABASE_URL"]
+    async fn context_policy_correction_forgetting_and_cache_do_not_revive() {
+        let pool = yq_db::connect(&std::env::var("YQ_TEST_DATABASE_URL").unwrap())
+            .await
+            .unwrap();
+        yq_db::run_migrations(&pool).await.unwrap();
+        let id = Uuid::new_v4();
+        let key = format!("feishu:{id}");
+        let rule = "夜间值守约定，23 点后不主动打扰，主动问你要回，紧急故障除外，玩家进出不算故障";
+        sqlx::query("INSERT INTO sessions(session_id,role,content) VALUES($1,'user',$2),($1,'assistant','明白了')").bind(id).bind(rule).execute(&pool).await.unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        persist(&mut tx, id, "feishu", 0, &[]).await.unwrap();
+        tx.commit().await.unwrap();
+        let repo = Memories::new(pool.clone()).for_conversation(&key);
+        let query = "还记得夜间值守约定吗？";
+        let initial = recall(&repo, &[], query).await.0.join("");
+        for part in [
+            "23 点",
+            "不主动",
+            "主动问你要回",
+            "紧急故障除外",
+            "玩家进出不算故障",
+        ] {
+            assert!(initial.contains(part), "{initial}");
+        }
+        archive(&pool, id, "feishu").await.unwrap();
+        let refs:serde_json::Value=sqlx::query_scalar("SELECT meta->'source_ids' FROM memories WHERE scope=$1 AND kind='session_summary' LIMIT 1")
+            .bind(format!("conversation:{key}")).fetch_one(&pool).await.unwrap();
+        assert_eq!(refs.as_array().unwrap().len(), 2);
+        memory_command(&pool,id,"feishu","/更正 23 点后 => 夜间值守约定，22 点后不主动打扰，主动问你要回，紧急故障除外，玩家进出不算故障").await.unwrap();
+        let updated = recall(&repo, &[], query).await.0.join("");
+        assert!(
+            !updated.contains("23 点") && updated.contains("22 点"),
+            "{updated}"
+        );
+        assert!(repo.cached_retrieve(query, 20).await.unwrap().1);
+        let mut prefetch = Prefetch::default();
+        prefetch.schedule(repo.clone(), query);
+        prefetch.cancel();
+        assert!(prefetch.0.is_none());
+        memory_command(&pool, id, "feishu", "/忘记 夜间值守约定")
+            .await
+            .unwrap();
+        archive(&pool, id, "feishu").await.unwrap();
+        assert!(recall(&repo, &[], query).await.0.is_empty());
+        assert!(repo.quotes("夜间值守", "", 10).await.unwrap().is_empty());
+        assert!(repo.catalog("", "夜间值守").await.unwrap().is_empty());
+        assert!(recall(&repo, &[], "晚安").await.0.is_empty());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires fresh YQ_TEST_DATABASE_URL"]
+    async fn context_interruption_keeps_user_turn_but_not_a_failed_draft() {
+        let pool = yq_db::connect(&std::env::var("YQ_TEST_DATABASE_URL").unwrap())
+            .await
+            .unwrap();
+        yq_db::run_migrations(&pool).await.unwrap();
+        let id = Uuid::new_v4();
+        let source = record_input(&pool, id, "feishu", 0, "明年准备做个书柜")
+            .await
+            .unwrap();
+        assert!(
+            record_input(&pool, id, "feishu", 0, "重复写入")
+                .await
+                .is_err()
+        );
+        assert!(record_input(&pool, id, "api", 1, "会话冲突").await.is_err());
+        let messages = history(&pool, id).await.unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].role, yq_core::message::Role::User);
+        let repo = Memories::new(pool.clone()).for_conversation(&format!("feishu:{id}"));
+        assert_eq!(repo.around(source).await.unwrap().len(), 1);
+        assert_eq!(load_state(&pool, id, "feishu").await.unwrap().0, 1);
     }
 }

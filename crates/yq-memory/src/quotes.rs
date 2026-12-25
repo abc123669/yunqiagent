@@ -514,4 +514,47 @@ mod tests {
         assert!(repo.find_matches("不应保留").await.unwrap().is_empty());
         assert!(repo.history(summary.0).await.unwrap().is_empty());
     }
+
+    #[test]
+    fn context_ablation_same_pool_ranked_or_recent() {
+        let scenarios = [
+            (
+                "镇上的缝纫机后来怎么样？",
+                "去镇上那台缝纫机要先修踏板",
+                "我给缝纫机买了条皮带",
+            ),
+            ("旧相簿送去哪里？", "旧相簿送去博物馆", "相簿放回客厅"),
+            (
+                "上次青石巷取景用什么镜头？",
+                "在青石巷取景用了移轴镜头",
+                "桥边取景忘了带镜头",
+            ),
+            ("橘子树浇水用量", "橘子树每次浇水半升", "给花园浇水"),
+            ("云台项目负责人", "云台项目负责人是小许", "新项目负责人待定"),
+            ("去年的青瓷碗", "去年的青瓷碗给了外婆", "青瓷碗没有库存"),
+        ];
+        let mut recent = 0;
+        let mut ranked = 0;
+        for (index, (question, desired, distractor)) in scenarios.iter().enumerate() {
+            let row = |id, text: &str| Quote {
+                id,
+                role: "user".into(),
+                content: text.to_string(),
+                created_at: Utc::now(),
+                trace: None,
+            };
+            let mut pool = vec![row(1, desired), row(2, distractor)];
+            if index % 2 == 0 {
+                pool.reverse()
+            }
+            recent += usize::from(pool[0].id == 1);
+            let sorted = rerank(pool, question, "", 1);
+            ranked += usize::from(sorted.first().is_some_and(|q| q.id == 1));
+        }
+        println!(
+            "lexical ablation n={} original_order={recent} rerank={ranked}",
+            scenarios.len()
+        );
+        assert!(ranked > recent);
+    }
 }

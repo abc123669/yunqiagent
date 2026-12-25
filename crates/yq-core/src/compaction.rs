@@ -821,4 +821,58 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn context_window_sweep_replays_actual_fallback() {
+        for (hi, lo) in [(65, 45), (76, 50), (82, 58), (88, 65), (92, 80)] {
+            let capacity = 12000;
+            let cfg = CompactionConfig {
+                trigger_tokens: capacity * hi / 100,
+                target_tokens: capacity * lo / 100,
+                keep_recent_messages: 8,
+                max_summary_chars: 2000,
+                enabled: true,
+            };
+            let facts = [
+                "不要把设备借给其他人，检修除外。",
+                "准备去看展，还没买票。",
+                "答应周三归还相册。",
+                "路费上限 300 元。",
+            ];
+            let mut history: Vec<Message> = facts.iter().map(|s| Message::user(*s)).collect();
+            let mut compressions = 0;
+            let mut total = 0;
+            let mut lost = 0;
+            for turn in 0..320 {
+                history.push(Message::user(
+                    "下班路上又去花市看了看。".repeat(1 + turn % 15),
+                ));
+                history.push(Message::assistant("这次看到什么了？"));
+                if let Some(plan) = plan_compaction(&history, 2000, 150, &cfg, false) {
+                    let text = deterministic_fallback_compact(&plan, cfg.max_summary_chars);
+                    let out = apply_compaction_result(
+                        plan,
+                        text,
+                        2000,
+                        150,
+                        cfg.max_summary_chars,
+                        false,
+                    );
+                    lost += facts
+                        .iter()
+                        .filter(|fact| !out.summary_text.contains(*fact))
+                        .count();
+                    history = out.messages;
+                    compressions += 1;
+                }
+                total += estimate_messages_tokens(&history) + 2150;
+            }
+            println!(
+                "sweep {hi}/{lo} n=320 compactions={compressions} input_mean={} missed_critical={lost}",
+                total / 320
+            );
+            assert!(compressions > 1);
+            assert_eq!(lost, 0);
+        }
+    }
 }

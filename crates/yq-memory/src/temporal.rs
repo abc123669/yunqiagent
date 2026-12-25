@@ -42,7 +42,16 @@ impl Memories {
         let Some(id) = self.conversation_id() else {
             return Ok(String::new());
         };
-        let rows:Vec<(String,String,String,String,i64,DateTime<Utc>,Option<DateTime<Utc>>)>=sqlx::query_as(
+        type Edge = (
+            String,
+            String,
+            String,
+            String,
+            i64,
+            DateTime<Utc>,
+            Option<DateTime<Utc>>,
+        );
+        let rows:Vec<Edge>=sqlx::query_as(
           "SELECT e.subject,e.predicate,e.object,e.state,e.source_id,e.observed,e.ended
            FROM context_edges e JOIN sessions s ON e.source_id=s.id AND e.session_id=s.session_id
            WHERE e.session_id=$1 AND ($2='' OR strpos($2,e.subject)>0 OR strpos($2,e.object)>0 OR strpos(e.subject,$2)>0)
