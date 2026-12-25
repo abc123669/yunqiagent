@@ -163,7 +163,12 @@ pub(super) async fn respond(
         return "explicit_silence";
     }
     let label = session_label(chat);
-    let generation = tokio::time::timeout(Duration::from_secs(120), handler.chat(&label, text));
+    let job = if message.chat_type == "p2p" {
+        handler.private_text(&label, text)
+    } else {
+        handler.chat(&label, text)
+    };
+    let generation = tokio::time::timeout(Duration::from_secs(120), job);
     tokio::pin!(generation);
     let mut listening = true;
     // Let an in-progress tool finish and persist its effects. Suppress its old draft only.

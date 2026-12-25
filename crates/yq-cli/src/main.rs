@@ -41,6 +41,7 @@ mod media;
 mod notices;
 mod notify;
 mod persona_cli;
+mod private;
 mod reminder_tick;
 mod shared;
 mod state;
@@ -4320,6 +4321,21 @@ impl HttpChat {
 }
 
 impl api::ChatHandler for HttpChat {
+    fn private_text<'a>(&'a self, name: &'a str, text: &'a str) -> api::ChatFuture<'a> {
+        if !private::applies(text) {
+            return self.chat(name, text);
+        }
+        Box::pin(async move {
+            continuity::validate_label(self.channel, name)?;
+            anyhow::ensure!(matches!(self.channel, "feishu" | "tg"), "仅限私人通道");
+            let id = api_session_id(name);
+            if let Some(query) = text.strip_prefix("/跨端 ") {
+                return private::shared(&self.pool, id, self.channel, query.trim()).await;
+            }
+            private::link(&self.pool, id, self.channel, text).await
+        })
+    }
+
     fn finish_delivery<'a>(
         &'a self,
         name: &'a str,
@@ -4376,6 +4392,9 @@ impl api::ChatHandler for HttpChat {
         Box::pin(async move {
             let mut sessions = self.sessions.lock().await;
             continuity::validate_label(self.channel, name)?;
+            if private::applies(message) {
+                return Ok("这项操作仅支持已授权的私人文字会话。".into());
+            }
             if self.channel == "feishu" {
                 if let Some(answer) =
                     followup::control(&self.pool, api_session_id(name), message).await?

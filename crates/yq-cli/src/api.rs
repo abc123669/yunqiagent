@@ -74,6 +74,12 @@ pub const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// 一次对话的处理函数。返回给调用方的那句话会原样写进响应正文。
 pub trait ChatHandler: Send + Sync {
+    /// Private commands are reachable only after the transport's whitelist
+    /// and chat-type checks, never by choosing a client session label.
+    fn private_text<'a>(&'a self, session: &'a str, text: &'a str) -> ChatFuture<'a> {
+        self.chat(session, text)
+    }
+
     /// Persist only the shards actually acknowledged by the transport.
     fn finish_delivery<'a>(
         &'a self,

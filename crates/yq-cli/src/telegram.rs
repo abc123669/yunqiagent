@@ -1006,7 +1006,12 @@ async fn handle(
     api.send_typing(message.chat_id).await;
 
     let label = session_label(message.chat_id);
-    let reply = match handler.chat(&label, text).await {
+    let job = if message.chat_kind == "private" && message.chat_id > 0 {
+        handler.private_text(&label, text)
+    } else {
+        handler.chat(&label, text)
+    };
+    let reply = match job.await {
         Ok(reply) => reply,
         Err(e) => {
             tracing::warn!("serve-telegram 处理失败（chat {}）: {e}", message.chat_id);
