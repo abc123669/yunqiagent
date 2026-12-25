@@ -207,6 +207,16 @@ pub(super) async fn respond(
         return "private_only";
     }
     if quiet(text) {
+        if message.chat_type == "p2p"
+            && let Some(pool) = &api.inbox
+        {
+            let id = crate::api_session_id(&session_label(chat));
+            // Cancellation is actionable even when no chat bubble was requested.
+            if let Err(error) = crate::followup::control(pool, id, text).await {
+                tracing::warn!(%error,"撤销跟进失败");
+                return "control_error";
+            }
+        }
         tracing::info!(outcome = "explicit_silence", "飞书用户要求停止回复");
         return "explicit_silence";
     }

@@ -134,6 +134,26 @@ pub async fn control(pool: &PgPool, id: Uuid, text: &str) -> Result<Option<Strin
     Ok((text == "/主动 撤销").then(|| "已撤销当前待发跟进，保留后续新结果的设置。".into()))
 }
 
+/// A malformed file must not silently discard DND and fall back to an environment enable.
+fn live_config() -> LifeConfig {
+    use crate::config::AppConfig;
+    let path = AppConfig::default_path();
+    let cfg = match std::fs::read_to_string(path) {
+        Ok(data) => match toml::from_str::<AppConfig>(&data) {
+            Ok(app) => app,
+            Err(_) => return LifeConfig::default(),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => AppConfig::from_env(),
+        Err(_) => return LifeConfig::default(),
+    };
+    if cfg.life.as_ref().is_some_and(|c| {
+        LifeMode::parse(&c.mode).is_none() || c.quiet_hours.is_some() && c.quiet_minutes().is_none()
+    }) {
+        return LifeConfig::default();
+    }
+    cfg.life_cfg()
+}
+
 fn within_window(cfg: &LifeConfig, now: DateTime<Utc>) -> bool {
     let minute = scheduler::local_minute_of_day(now);
     cfg.enabled
@@ -198,10 +218,20 @@ pub async fn tick(
     if ids.is_empty() {
         return Ok(());
     }
-    let live = crate::config::AppConfig::load().life_cfg();
+    let live = live_config();
     // A quiet interval invalidates an already prepared opportunity. Do not
     // accumulate a backlog to drain on the first minute after quiet hours.
     if !within_window(&live, now) || !within_window(cfg, now) {
+        for id in ids {
+            metrics::close(pool, id, true).await?;
+        }
+        return Ok(());
+    }
+    let rhythm = LifeStore::new(pool.clone()).all_rhythm().await?;
+    if yq_life::effective_quiet(&rhythm, &live)
+        .is_some_and(|w| w.contains(scheduler::local_minute_of_day(now)))
+        || yq_life::effective_mode(&rhythm, &live) != LifeMode::Full
+    {
         for id in ids {
             metrics::close(pool, id, true).await?;
         }
@@ -243,7 +273,7 @@ pub async fn tick(
     if claimed == 0 {
         return Ok(());
     }
-    let live = crate::config::AppConfig::load().life_cfg();
+    let live = live_config();
     let current = if reading.is_some() {
         metrics::candidate(pool, &[id], ttl, Some(event)).await? == reading
     } else {

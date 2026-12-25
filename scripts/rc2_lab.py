@@ -160,7 +160,7 @@ class Lab:
                 YQ_LLM_MODEL=self.model,YQ_USAGE_ENABLED="false",YQ_LIFE_ENABLED=str(self.life).lower(),RUST_LOG="warn")
             self.config=self.tmp/".yunqiagent/config.toml"
             self.config.parent.mkdir()
-            self.config.write_text('[database]\nurl="unused"\n[llm]\napi_key="fixture"\nmodel="local"\nbase_url="http://127.0.0.1:1/v1"\n[usage]\nenabled=false\n[life]\nenabled='+str(self.life).lower()+'\nmode="full"\ndelegation_enabled=false\n',encoding="utf8")
+            self.config.write_text('[database]\nurl="unused"\n[llm]\napi_key="fixture"\nmodel="local"\nbase_url="http://127.0.0.1:1/v1"\ntemperature=0.2\nmax_tokens=320\ntimeout_secs=120\n[usage]\nenabled=false\n[life]\nenabled='+str(self.life).lower()+'\nmode="full"\ndelegation_enabled=false\n',encoding="utf8")
             self.log=self.resources.enter_context((self.tmp/"log").open("wb"))
             self.args=dict(cwd=self.tmp,env=self.env,stdout=self.log,stderr=self.log)
             sp.run([str(self.bin),"migrate"],check=True,**self.args)
