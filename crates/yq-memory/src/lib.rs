@@ -13,6 +13,7 @@ mod cache;
 pub mod embedding;
 pub mod quotes;
 pub mod search;
+pub mod temporal;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};

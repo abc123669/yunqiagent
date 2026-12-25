@@ -94,6 +94,43 @@ pub async fn memory_command(
     let arg = arg.trim();
     let scope = format!("conversation:{channel}:{id}");
     match op {
+        "/目录" | "/关系" | "/标注" => {
+            let repo =
+                yq_memory::Memories::new(pool.clone()).for_conversation(&format!("{channel}:{id}"));
+            let out = match op {
+                "/目录" => {
+                    let (date, topic) = arg.split_once(' ').unwrap_or((arg, ""));
+                    if date.starts_with(|c: char| c.is_ascii_digit()) {
+                        repo.catalog(date, topic).await?
+                    } else {
+                        repo.catalog("", arg).await?
+                    }
+                }
+                "/关系" => repo.relationships(arg).await?,
+                _ => {
+                    let words = arg.split_whitespace().collect::<Vec<_>>();
+                    let [source, subject, predicate, object, state] = words.as_slice() else {
+                        return Ok(Some(
+                            "用法 /标注 #原话编号 主体 关系 客体 计划或发生或变更或取消".into(),
+                        ));
+                    };
+                    let key = source.trim_start_matches('#').parse().unwrap_or(0);
+                    if repo
+                        .record_relation(key, subject, predicate, object, state)
+                        .await?
+                    {
+                        "已按本人原话的时间记下，/关系 可查看。".into()
+                    } else {
+                        "请核对原话编号、主体、客体和状态。重复或不匹配的记录不会新增。".into()
+                    }
+                }
+            };
+            return Ok(Some(if out.is_empty() {
+                "没有对应的资料。".into()
+            } else {
+                out
+            }));
+        }
         "/原话" | "/前后" | "/时间线" => {
             let repo =
                 yq_memory::Memories::new(pool.clone()).for_conversation(&format!("{channel}:{id}"));
@@ -347,6 +384,14 @@ pub async fn recall(
         tracing::warn!("记忆查询不可用，不能视为事实不存在");
     }
     if plan.deep {
+        if let Ok(relations) = repo.relationships(&query).await
+            && !relations.is_empty()
+        {
+            blocks.push(format!(
+                "人工标注的变化记录，已失效的只用于回顾。\n{}",
+                relations.chars().take(950).collect::<String>()
+            ));
+        }
         match repo.quotes(input, &plan.hint, 6).await {
             Ok(rows) if !rows.is_empty() => {
                 let data = yq_memory::quotes::render_quotes(&rows, 1800);

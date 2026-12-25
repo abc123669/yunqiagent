@@ -43,7 +43,7 @@ pub const MAX_ENTRY_CHARS: usize = 2000;
 ///
 /// 注意：`input_schema` 是 `&'static str` 字面量 —— 进固定区的内容
 /// **绝不**经 `serde_json::Value` 序列化（保字节稳定）。
-pub const MEMORY_SCHEMA: &str = r#"{"type":"object","properties":{"action":{"type":"string","enum":["add","replace","remove","list","search","history","quotes","around","timeline"],"description":"add=新增一条记忆；replace=改已有；remove=删；list=预览；search=按 query 检索记忆，quotes=查聊天原话（query 给人物或事件），around=按原话 id 读前后，timeline=按 query 查看原话时间线"},"kind":{"type":"string","enum":["user","env","skill","session_summary"],"description":"记忆类别：user=用户身份偏好；env=环境与项目事实；skill=可复用流程；session_summary=会话归档"},"content":{"type":"string","description":"记忆正文（add/replace 必填）。写成陈述性事实，不要写成给自己的指令"},"id":{"type":"integer","description":"history 的记忆 ID"},"query":{"type":"string","description":"search 的检索词"},"old_text":{"type":"string","description":"replace/remove 用它定位目标：一段能唯一识别该条记忆的短文本"},"importance":{"type":"number","description":"重要度 0~1（可选，默认 0.5）。越高越优先注入后续对话"}},"required":["action"]}"#;
+pub const MEMORY_SCHEMA: &str = r#"{"type":"object","properties":{"action":{"type":"string","enum":["add","replace","remove","list","search","history","quotes","around","timeline","catalog","relations"],"description":"add=新增一条记忆；replace=改已有；remove=删；list=预览；search=按 query 检索记忆，quotes=查聊天原话（query 给人物或事件），around=按原话 id 读前后，timeline=按 query 查看原话时间线，catalog=用 query 指定年月或日期下钻目录，relations=按 query 查询有来源的关系"},"kind":{"type":"string","enum":["user","env","skill","session_summary"],"description":"记忆类别：user=用户身份偏好；env=环境与项目事实；skill=可复用流程；session_summary=会话归档"},"content":{"type":"string","description":"记忆正文（add/replace 必填）。写成陈述性事实，不要写成给自己的指令"},"id":{"type":"integer","description":"history 的记忆 ID"},"query":{"type":"string","description":"search 的检索词"},"old_text":{"type":"string","description":"replace/remove 用它定位目标：一段能唯一识别该条记忆的短文本"},"importance":{"type":"number","description":"重要度 0~1（可选，默认 0.5）。越高越优先注入后续对话"}},"required":["action"]}"#;
 
 /// 记忆工具。
 pub struct MemoryTool {
@@ -79,6 +79,20 @@ impl Tool for MemoryTool {
             "remove" => self.remove(&args).await,
             "list" => self.list().await,
             "search" => self.search(&args).await,
+            "catalog" | "relations" => {
+                let query = args.get("query").and_then(Value::as_str).unwrap_or("");
+                let text = if action == "catalog" {
+                    self.memories.catalog(query, "").await
+                } else {
+                    self.memories.relationships(query).await
+                };
+                let text = text.map_err(|e| ToolError::Other(format!("无法读取来源 {e}")))?;
+                Ok(if text.is_empty() {
+                    "没有可核对的来源。".into()
+                } else {
+                    format!("仅供核对的历史资料。\n{text}")
+                })
+            }
             "quotes" | "around" | "timeline" => {
                 let rows = if action == "around" {
                     let id = args
