@@ -1,3 +1,7 @@
+**Homecoming II · RC2 试用版**　[Windows 启动、升级和回滚](docs/rc2-start.md)　[实测对话和失败样本](docs/rc2-results.md)　[设计与隐私边界](docs/rc2-design.md)　[复测](docs/rc2-retest.md)　[开发记录](docs/rc2-ledger.md)
+
+飞书陪伴使用独立私聊会话，默认关闭主机操作和主动联系。以 034 为升级起点，迁移到 036。请先用副本验证。独立的 Gemini 031 不能混装。
+
 <div align="center">
 
 # ✦ YunqiAgent ✦
