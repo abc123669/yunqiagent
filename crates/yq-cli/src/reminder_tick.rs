@@ -128,6 +128,11 @@ pub fn spawn_resident_loop(
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             ticker.tick().await;
+            if feishu_life.is_some() || matches!(notifier, Some(LifeNotifier::Telegram { .. })) {
+                if let Err(error) = crate::photos::expire(&pool).await {
+                    tracing::warn!(%error,"清理过期资料失败");
+                }
+            }
             // 带会话键的出口：`group:…` 回那个群、`private:…` 回那个私聊、
             // `qqc2c:…` 回那个官方私聊；路由不明时拒绝发送。
             let sink: Option<yq_life::reminders::ReminderSink> = notifier.clone().map(|notifier| {

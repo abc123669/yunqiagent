@@ -41,6 +41,7 @@ mod media;
 mod notices;
 mod notify;
 mod persona_cli;
+mod photos;
 mod private;
 mod reminder_tick;
 mod shared;
@@ -4332,6 +4333,17 @@ impl api::ChatHandler for HttpChat {
             if let Some(query) = text.strip_prefix("/跨端 ") {
                 return private::shared(&self.pool, id, self.channel, query.trim()).await;
             }
+            if ["/留图", "/图册", "/看图", "/删图"]
+                .iter()
+                .any(|op| text.starts_with(op))
+            {
+                return match photos::command(&self.pool, id, text).await? {
+                    photos::View::Reply(body) => Ok(body),
+                    photos::View::Image(prompt, data) => {
+                        self.chat_with_images(name, &prompt, &[data]).await
+                    }
+                };
+            }
             private::link(&self.pool, id, self.channel, text).await
         })
     }
@@ -4468,17 +4480,25 @@ impl api::ChatHandler for HttpChat {
             let revision =
                 continuity::persist(&mut tx, slot.id, self.channel, slot.revision, &todos).await?;
             let evidence = serde_json::json!({"tool_trace":reply.tool_trace});
+            let source = sqlx::query_scalar(
+                "INSERT INTO sessions(session_id,role,content) VALUES ($1,'user',$2) RETURNING id",
+            )
+            .bind(slot.id)
+            .bind(message)
+            .fetch_one(&mut *tx)
+            .await?;
+            let replay = message.starts_with("【回看图片 #");
+            let retained = if !replay && let Some(image) = images.first() {
+                photos::retain(&mut tx, slot.id, source, image).await?
+            } else {
+                false
+            };
             let pending = if self.channel == "feishu" {
-                sqlx::query("INSERT INTO sessions(session_id,role,content) VALUES ($1,'user',$2)")
-                    .bind(slot.id)
-                    .bind(message)
-                    .execute(&mut *tx)
-                    .await?;
                 Some(sqlx::query_scalar::<_,i64>("INSERT INTO sessions(session_id,role,tool_calls) VALUES ($1,'pending',$2) RETURNING id")
                     .bind(slot.id).bind(&evidence).fetch_one(&mut *tx).await?)
             } else {
-                sqlx::query("INSERT INTO sessions(session_id,role,content,tool_calls) VALUES ($1,'user',$2,NULL),($1,'assistant',$3,$4)")
-                    .bind(slot.id).bind(message).bind(&reply.text).bind(&evidence).execute(&mut *tx).await?;
+                sqlx::query("INSERT INTO sessions(session_id,role,content,tool_calls) VALUES ($1,'assistant',$2,$3)")
+                    .bind(slot.id).bind(&reply.text).bind(&evidence).execute(&mut *tx).await?;
                 None
             };
             tx.commit().await?;
@@ -4491,7 +4511,7 @@ impl api::ChatHandler for HttpChat {
             }
             // 图也进这条会话的历史：下一句「那这张呢」还指得到刚才那张。
             // 只有内存里的这一段带图；落库的 `sessions` 仍只存文字。
-            if images.is_empty() {
+            if images.is_empty() || replay || retained {
                 slot.history.push(Message::user(message.to_string()));
             } else {
                 slot.history
