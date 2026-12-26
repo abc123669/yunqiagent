@@ -8,12 +8,7 @@ use uuid::Uuid;
 use yq_core::tools::todo::TodoItem;
 
 pub fn companion_prefix() -> Arc<StaticPrefix> {
-    let mut persona = load_persona();
-    if persona.name == yq_core::persona::Persona::default().name
-        && !std::path::Path::new(&crate::dirs_persona_path()).exists()
-    {
-        persona.name = "小云".into();
-    }
+    let persona = load_persona();
     Arc::new(StaticPrefix::build_for_chat(
         "你是与对方长期相处的伙伴。按下方人格自然聊下去，有自己的判断，不虚构经历。",
         &ToolRegistry::render_for_remote_chat(),
@@ -358,9 +353,14 @@ pub async fn memory_command(
               .bind(&scope).bind(new).execute(&mut *tx).await?;
         }
     } else {
+        // erasure::stamp and the tool repository lock the same epoch
+        // before checking for duplicates. Promote, never duplicate a tool hint.
+        sqlx::query("UPDATE memories SET meta=jsonb_build_object('source','user','verification','confirmed'),updated_at=now()
+           WHERE scope=$1 AND content=$2 AND kind='user' AND meta->>'verification'='unverified' AND (expires_at IS NULL OR expires_at>now())")
+            .bind(&scope).bind(arg).execute(&mut *tx).await?;
         sqlx::query("INSERT INTO memories(scope,kind,content,importance,meta)
-           SELECT $1,'user',$2,0.9,'{\"source\":\"user\",\"verification\":\"confirmed\"}'::jsonb
-           WHERE NOT EXISTS(SELECT 1 FROM memories WHERE scope=$1 AND content=$2 AND meta->>'verification'='confirmed')")
+           SELECT $1,'user',$2,0.9,jsonb_build_object('source','user','verification','confirmed')
+           WHERE NOT EXISTS(SELECT 1 FROM memories WHERE scope=$1 AND content=$2 AND kind='user' AND (expires_at IS NULL OR expires_at>now()))")
            .bind(&scope).bind(arg).execute(&mut *tx).await?;
     }
     tx.commit().await?;
@@ -539,6 +539,7 @@ pub fn live_tail(history: &[Message], plan: &yq_memory::quotes::RecallPlan) -> u
     first
 }
 
+#[cfg(test)]
 pub async fn recall(
     repo: &yq_memory::Memories,
     history: &[Message],
@@ -736,6 +737,88 @@ mod tests {
     use yq_core::tools::todo::TodoStatus;
     use yq_memory::{Memories, MemoryKind};
 
+    #[tokio::test]
+    #[ignore = "fresh isolated PostgreSQL with vector"]
+    async fn audit_delivery_consent_and_membership() {
+        use crate::{confirm, turn_log::Turn};
+        let pool = yq_db::connect(&std::env::var("YQ_TEST_DATABASE_URL").unwrap())
+            .await
+            .unwrap();
+        yq_db::run_migrations(&pool).await.unwrap();
+        let id = Uuid::new_v4();
+        let mut items = vec![TodoItem {
+            text: "领门票".into(),
+            status: TodoStatus::Pending,
+        }];
+        let refs = serde_json::json!({"offer":confirm::receipt(Some(0),0)});
+        let (offer, _) = Turn::begin(&pool, "tg", id, 0, &items, "先问我再标记领门票", true, refs)
+            .await
+            .unwrap();
+        assert_eq!(history(&pool, id).await.unwrap().len(), 1);
+        offer
+            .acknowledge("确认把领门票标为已完成吗？", "accepted")
+            .await
+            .unwrap();
+        let (ack, _) = Turn::begin(
+            &pool,
+            "tg",
+            id,
+            offer.version(),
+            &items,
+            "行",
+            true,
+            serde_json::json!({}),
+        )
+        .await
+        .unwrap();
+        assert!(
+            confirm::transition(&ack, "行", None, &mut items)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(items[0].status, TodoStatus::Done);
+        assert_eq!(
+            load_state(&pool, id, "tg").await.unwrap().1[0].status,
+            TodoStatus::Done
+        );
+        let who = Uuid::new_v4();
+        crate::followup::control(&pool, who, "/主动 开")
+            .await
+            .unwrap();
+        let previous = sqlx::query_scalar::<_, chrono::DateTime<chrono::Utc>>(
+            "SELECT since FROM companion_consent WHERE session_id=$1",
+        )
+        .bind(who)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        for line in [
+            "晚餐已经搞定了",
+            "开会是前天的事了",
+            "昨天在开会，手机关机了",
+        ] {
+            crate::followup::control(&pool, who, line).await.unwrap();
+        }
+        assert!(sqlx::query_scalar::<_,bool>("SELECT enabled AND since=$2 AND paused_until IS NULL FROM companion_consent WHERE session_id=$1")
+            .bind(who).bind(previous).fetch_one(&pool).await.unwrap());
+        let invite = crate::private::link(&pool, who, "feishu", "/关联 发起 记忆")
+            .await
+            .unwrap();
+        assert!(!invite.is_empty());
+        assert_eq!(
+            crate::private::reconcile(&pool, "feishu", &[who])
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            crate::private::reconcile(&pool, "feishu", &[Uuid::new_v4()])
+                .await
+                .unwrap(),
+            1
+        );
+    }
     #[tokio::test]
     #[ignore = "fresh isolated PostgreSQL with vector"]
     async fn audit_generation_fences_block_late_writes_but_allow_new_work() {

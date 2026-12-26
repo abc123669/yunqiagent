@@ -1011,7 +1011,12 @@ fn configured_openid(name: &str) -> Option<String> {
 
 /// 加载 persona：优先 `~/.yunqiagent/persona.toml`，缺失则用默认。
 fn load_persona() -> Persona {
-    PersonaStore::new(dirs_persona_path()).load()
+    let path = dirs_persona_path();
+    let mut p = PersonaStore::new(path.clone()).load();
+    if !std::path::Path::new(&path).exists() && p.name == Persona::default().name {
+        p.name = "小云".into();
+    }
+    p
 }
 
 /// persona 文件路径：`~/.yunqiagent/persona.toml`。
@@ -2929,6 +2934,13 @@ fn spawn_maintenance_tasks(pool: sqlx::PgPool) {
         loop {
             ticker.tick().await;
             maintenance_partition_tick(&pool).await;
+            if let Some(days) = std::env::var("YQ_AUDIT_RETENTION_DAYS")
+                .ok()
+                .and_then(|v| v.parse::<i64>().ok())
+                .filter(|d| *d > 0)
+            {
+                yq_db::audit::purge_old_audit(Some(&pool), days).await;
+            }
             if let Err(e) = photos::expire(&pool).await {
                 tracing::warn!(
                     "清理过期图片失败: {}",
@@ -3885,6 +3897,11 @@ async fn cmd_serve_telegram(
     let pool = pool().await?;
     let memories = Memories::new(pool.clone());
     spawn_maintenance_tasks(pool.clone());
+    let ids = allowed_chats
+        .iter()
+        .map(|v| api_session_id(&telegram::session_label(*v)))
+        .collect::<Vec<_>>();
+    private::reconcile(&pool, "tg", &ids).await?;
     let handler = Arc::new(HttpChat::new("tg", prefix, memories.clone())?);
 
     // 和 serve-api 一样是长进程：设下的提醒不该等到下一条消息才响。
@@ -4055,6 +4072,11 @@ async fn cmd_serve_feishu(
         .with_context(|| format!("监听 {addr} 失败（端口被占用？）"))?;
     let mut receiver = api.start_receiver(&pool).await?;
     spawn_maintenance_tasks(pool.clone());
+    let ids = allowed_chats
+        .iter()
+        .map(|v| api_session_id(&feishu::session_label(v)))
+        .collect::<Vec<_>>();
+    private::reconcile(&pool, "feishu", &ids).await?;
     let handler = Arc::new(HttpChat::new("feishu", prefix, memories.clone())?);
     let mut cfg = AppConfig::load();
     cfg.hub.enabled = false;
@@ -4338,6 +4360,7 @@ impl HttpChat {
     fn new(channel: &'static str, prefix: Arc<StaticPrefix>, memories: Memories) -> Result<Self> {
         let cfg = AppConfig::load();
         cfg.validate()?;
+        crate::sysmon::spawn_memory_monitor(Default::default());
         Ok(Self {
             channel,
             prefix,
@@ -4469,7 +4492,8 @@ impl api::ChatHandler for HttpChat {
         images: &'a [String],
     ) -> api::ChatFuture<'a> {
         Box::pin(async move {
-            match self.compose(name, message, images, false, None).await? {
+            let personal = matches!(self.channel, "tg" | "feishu") && !name.contains(":member:");
+            match self.compose(name, message, images, personal, None).await? {
                 presence::Draft::Say(text) => Ok(text),
                 presence::Draft::Quiet(_) => anyhow::bail!("非私聊入口不能静默"),
             }
@@ -4571,6 +4595,7 @@ impl HttpChat {
             sessions.recent.retain(|n| n != name);
             return Ok(Draft::Say(response));
         }
+        let _permit = crate::gate::try_acquire_message_permit().context("当前会话并发已满")?;
         let scope = format!("{}:{}", self.channel, slot.id);
         let memories = self.memories.for_conversation(&scope);
         if slot.agent.is_none() {
@@ -4599,7 +4624,8 @@ impl HttpChat {
             slot.agent = Some(agent);
         }
         let mut policy = presence::Policy::for_text(message, &slot.history, private);
-        if quote.is_some() {
+        let untrusted_media = !images.is_empty() || message.starts_with("（语音留言转写）");
+        if quote.is_some() || untrusted_media {
             policy.todo = false;
             policy.remind = false;
         }
@@ -4698,7 +4724,7 @@ impl HttpChat {
         let source;
         let expects_ack = matches!(self.channel, "feishu" | "tg");
         if expects_ack {
-            let proposal = if private {
+            let proposal = if private && !untrusted_media && quote.is_none() {
                 confirm::propose(message, &slot.todos)
             } else {
                 None
@@ -4733,6 +4759,8 @@ impl HttpChat {
                 return Ok(Draft::Say(answer.clone()));
             }
             if private
+                && !untrusted_media
+                && quote.is_none()
                 && let Some(action) =
                     confirm::transition(&turn, message, proposal, &mut slot.todos).await?
             {
@@ -4919,6 +4947,16 @@ impl HttpChat {
         // token 估算也不计图片，压缩不一定触发。长驻的 Telegram 会话反复收图时
         // 内存会一直涨。只保留最近若干张、限定总量，并丢掉已滑出滚动窗口的图。
         bound_stored_images(&mut slot.history, AgentConfig::default().history_window);
+        // 16 idle sessions together keep at most 32 MiB of base64 data.
+        let mut left = 2 * 1024 * 1024usize;
+        for item in slot.history.iter_mut().rev() {
+            let bytes = item.images.iter().map(String::len).sum::<usize>();
+            if bytes > left {
+                item.images.clear()
+            } else {
+                left -= bytes;
+            }
+        }
         if reply.leave_space {
             return Ok(Draft::Quiet("model_silence"));
         }

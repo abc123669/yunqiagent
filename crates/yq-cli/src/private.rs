@@ -11,6 +11,25 @@ pub fn applies(text: &str) -> bool {
         .any(|s| text.trim().starts_with(s))
 }
 
+/// A database belongs to one configured identity per channel. On restart
+/// the live allowlist is authoritative, even for unexpired two-sided links.
+pub async fn reconcile(pool: &PgPool, channel: &str, allowed: &[Uuid]) -> Result<u64> {
+    anyhow::ensure!(
+        matches!(channel, "tg" | "feishu") && !allowed.is_empty(),
+        "私人通道名单未核验"
+    );
+    Ok(sqlx::query(
+        "DELETE FROM context_links WHERE
+        (owner_channel=$1 AND NOT (owner=ANY($2))) OR
+        (peer_channel=$1 AND peer IS NOT NULL AND NOT (peer=ANY($2)))",
+    )
+    .bind(channel)
+    .bind(allowed)
+    .execute(pool)
+    .await?
+    .rows_affected())
+}
+
 pub async fn link(pool: &PgPool, id: Uuid, channel: &str, text: &str) -> Result<String> {
     anyhow::ensure!(matches!(channel, "tg" | "feishu"), "仅限受信私聊");
     let words = text.split_whitespace().collect::<Vec<_>>();

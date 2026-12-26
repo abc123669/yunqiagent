@@ -1447,6 +1447,7 @@ async fn handle_image(
     {
         Ok(reply) => reply,
         Err(error) => {
+            let _ = handler.finish_delivery(&label, "", "error").await;
             tracing::warn!(
                 "serve-feishu 看图失败（chat {}）: {}",
                 message.chat_id,
@@ -1462,6 +1463,7 @@ async fn handle_image(
         }
     };
     if reply.trim().is_empty() {
+        let _ = handler.finish_delivery(&label, "", "empty").await;
         send_text_chunks(
             api,
             &message.chat_id,
@@ -1548,9 +1550,11 @@ async fn handle_audio(
     let reply = match handler.chat(&label, &prompt).await {
         Ok(reply) => reply,
         Err(error) => {
+            let _ = handler.finish_delivery(&label, "", "error").await;
             tracing::warn!(
-                "serve-feishu 处理语音失败（chat {}）: {error}",
-                message.chat_id
+                "serve-feishu 处理语音失败（chat {}）: {}",
+                message.chat_id,
+                yq_redact::redact_secrets(&error.to_string())
             );
             send_text_chunks(
                 api,
@@ -1562,6 +1566,7 @@ async fn handle_audio(
         }
     };
     if reply.trim().is_empty() {
+        let _ = handler.finish_delivery(&label, "", "empty").await;
         send_text_chunks(
             api,
             &message.chat_id,
