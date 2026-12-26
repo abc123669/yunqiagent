@@ -4,7 +4,7 @@ from urllib.request import Request
 from pathlib import Path
 from rc2_lab import fresh_database,OPENER,save
 
-def bench(binary,out,counts):
+def bench(binary,out,counts,wide=False):
     binary=str(Path(binary).resolve(strict=True))
     data=[]
     with fresh_database() as (db,url),tempfile.TemporaryDirectory() as tmp:
@@ -18,9 +18,10 @@ def bench(binary,out,counts):
             tag=f"large{n}"
             key=uuid.uuid5(uuid.NAMESPACE_URL,"yunqiagent-serve-api:"+tag)
             db.execute("insert into conversation_state(session_id,channel) values(%s,'api')",(key,))
-            db.execute("""insert into sessions(session_id,role,content)
+            condition="i%%4=3" if wide else "i=7"
+            db.execute(f"""insert into sessions(session_id,role,content)
                  select %s,case when i%%2=1 then 'user' else 'assistant' end,
-                 case when i=7 then '废弃样品R392' else '散步日记 '||i||repeat('沿河往东，风很大。',8) end
+                 case when {condition} then '废弃样品R392' else '散步日记 '||i||repeat('沿河往东，风很大。',8) end
                  from generate_series(1,%s) i""",(key,n))
             with socket.socket() as sock:
                 sock.bind(("127.0.0.1",0))
@@ -57,10 +58,10 @@ def bench(binary,out,counts):
                         locked+=1
                 elapsed=time.perf_counter()-started
                 left=db.execute("select count(*) from sessions where session_id=%s",(key,)).fetchone()[0]
-                data.append(dict(rows=n,seconds=round(elapsed,3),initial=initial,peak=peak,locked=locked,probes=attempts,answer=lat,remaining=left))
+                data.append(dict(rows=n,wide=wide,seconds=round(elapsed,3),initial=initial,peak=peak,locked=locked,probes=attempts,answer=lat,remaining=left))
                 print(data[-1],flush=True)
                 save(out,data)
-                assert left==n-2
+                assert left==n-2*((n+1)//4 if wide else 1)
             finally:
                 p.terminate()
                 p.wait(timeout=20)

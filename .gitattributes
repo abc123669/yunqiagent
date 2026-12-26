@@ -6,3 +6,4 @@ crates/yq-db/migrations/030_*.sql -text !eol
 scripts/rc3-linux.sh text eol=lf
 scripts/Start-RC3.cmd text eol=crlf
 scripts/Start-RC3a.cmd text eol=crlf
+scripts/Start-RC4.cmd text eol=crlf

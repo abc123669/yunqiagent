@@ -1,3 +1,9 @@
+# YunqiAgent Homecoming IV RC4.1
+
+当前交叉审查候选继承原始 RC4。先看 [独立结论](docs/rc4-verdict.md)、[启动与约束](docs/rc4-start.md)、[47 项复核](docs/rc4-47.md)、[旧 3.0 迁移](docs/rc4-legacy.md) 及 [接续记录](docs/rc4-handoff.md)。旧 3.0 禁止原地执行新 migrate。下方为历史里程碑，不作为本次上线许可。
+
+---
+
 # YunqiAgent Homecoming III RC3a
 
 审计修订版的入口是 [启动与运行](docs/rc3a-start.md)、[对话实测](docs/rc3a-results.md)、[47 项复核](docs/rc3a-audit.md)、[数据库 048 升级与回退](docs/rc3a-migration.md)、[通道授权](docs/rc3a-channels.md) 和 [接续簿](docs/rc3a-ledger.md)。后面的 RC3 与更早版本均为历史记录。
