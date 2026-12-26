@@ -314,23 +314,14 @@ pub(super) async fn respond(
     }
     let label = event_label(&message);
     let private = message.chat_type == "p2p";
-    let tagged;
-    let input = if private || text.trim_start().starts_with('/') {
-        text
-    } else {
-        if message.sender_open_id.is_empty() {
-            return "missing_sender";
-        }
-        tagged = format!(
-            "〔群成员 {}〕{}",
-            crate::continuity::speaker_tag(&label, &message.sender_open_id),
-            text
-        );
-        &tagged
-    };
+    // The stable label already identifies the speaker. Keep the actual
+    // utterance intact for quotes, commands and exact-match erasure.
+    if !private && message.sender_open_id.is_empty() {
+        return "missing_sender";
+    }
     let generation = tokio::time::timeout(
         Duration::from_secs(120),
-        handler.draft(&label, input, private),
+        handler.draft(&label, text, private),
     );
     tokio::pin!(generation);
     let mut listening = true;

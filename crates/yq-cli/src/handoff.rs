@@ -49,6 +49,23 @@ pub fn assent(user: &str) -> bool {
             | "你自己处理吧"
     )
 }
+pub fn neutral_question(q: &str, answer: &str) -> bool {
+    let q = q.trim();
+    ["顺便问", "插一句", "题外话", "打岔问"]
+        .iter()
+        .any(|s| q.starts_with(s))
+        && q.ends_with(['？', '?'])
+        && q.chars().count() <= 48
+        && !contains(
+            q,
+            &[
+                "取消", "撤", "改", "停", "不", "别", "算了", "清单", "待办", "确认", "完成", "勾",
+                "换", "还是", "等", "暂", "原来", "之前", "那", "这", "先", "等等", "\n",
+            ],
+        )
+        && !answer.contains(['？', '?'])
+        && !suggests(answer)
+}
 fn suggests(body: &str) -> bool {
     contains(
         body,
@@ -120,7 +137,7 @@ impl Track {
             // Exclude current user row when searching backwards.
             let items = offers_before(&self.pool, self.session, self.source).await?;
             if items.len() == 1 {
-                notes.push_str(&format!("近期有一条待回应的提议，核对指代后直接承接，没有执行权限就直说。提议原文「{}」",items[0]));
+                notes.push_str(&format!("请明确说出对方同意的具体内容。以下是你提出的建议，尚未执行，这次简短同意未触发执行。不要承诺会在后台完成。建议原文「{}」",items[0]));
             } else if items.len() > 1 {
                 notes.push_str("近期有多个提议，只用一句话问清所指，不执行。");
             } else {
@@ -213,5 +230,69 @@ impl Track {
             .bind(state).bind(evidence).bind(row).bind(self.session).bind(self.source).execute(&self.pool).await?.rows_affected();
         ensure!(n == 1, "原始请求已撤回，停止旧任务");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn aside_cannot_revoke_or_replace_a_commitment() {
+        assert!(neutral_question("顺便问一句，今天周几？", "周一。"));
+        for q in [
+            "/记忆",
+            "插一句，先别动？",
+            "题外话，能取消吗？",
+            "你想怎么改？",
+        ] {
+            assert!(!neutral_question(q, "没问题。"));
+        }
+        assert!(!neutral_question("顺便问，几点？", "三点。要不要提醒你？"));
+    }
+    #[tokio::test]
+    #[ignore = "requires fresh YQ_TEST_DATABASE_URL"]
+    async fn receipts_survive_restart_isolate_and_retire() {
+        let url = std::env::var("YQ_TEST_DATABASE_URL").unwrap();
+        let pool = yq_db::connect(&url).await.unwrap();
+        yq_db::run_migrations(&pool).await.unwrap();
+        let session = Uuid::new_v4();
+        let source = crate::continuity::record_input(&pool, session, "repl", 0, "核对松林交付单")
+            .await
+            .unwrap();
+        let t = Track {
+            pool: pool.clone(),
+            session,
+            channel: "repl".into(),
+            source,
+        };
+        let args = serde_json::json!({"path":"a"});
+        let write = t.reserve("write", &args, "保存").await.unwrap();
+        assert!(t.reserve("write", &args, "保存").await.is_err());
+        t.finish(write, "returned 419", false, false).await.unwrap();
+        let unknown = t.reserve("edit", &args, "编辑").await.unwrap();
+        assert!(unknown > write);
+        pool.close().await;
+        let pool = yq_db::connect(&url).await.unwrap();
+        let mut next = Track {
+            pool: pool.clone(),
+            session,
+            channel: "repl".into(),
+            source: crate::continuity::record_input(&pool, session, "repl", 1, "继续")
+                .await
+                .unwrap(),
+        };
+        let note = next.context("继续").await.unwrap();
+        assert!(note.contains("419") && note.contains("松林") && note.contains("unknown"));
+        assert!(next.reserve("edit", &args, "编辑").await.is_err());
+        assert!(next.reserve("write", &args, "继续").await.is_err());
+        assert!(next.reserve("bash", &args, "可以").await.is_err());
+        let peer = Uuid::new_v4();
+        next.session = peer;
+        assert!(!next.context("继续").await.unwrap().contains("419"));
+        next.session = session;
+        crate::continuity::memory_command(&pool, session, "repl", "/忘记 松林")
+            .await
+            .unwrap();
+        assert!(!next.context("继续").await.unwrap().contains("419"));
     }
 }

@@ -170,6 +170,7 @@ pub async fn scrub(
     id: Uuid,
     needle: &str,
     corrected: Option<i64>,
+    replacement: Option<&str>,
     todos: &mut Vec<TodoItem>,
 ) -> Result<Count> {
     let mut targets = Targets::new(needle);
@@ -276,6 +277,9 @@ pub async fn scrub(
         }
         if role == "user"
             && let Some(kept) = targets.residual(text)
+            // A correction can restate all remaining clauses. Retire the
+            // old citation in that case, but keep independent material.
+            && !replacement.is_some_and(|new| new.contains(&kept))
         {
             sqlx::query(
                 "UPDATE sessions SET content=$3,tool_calls=NULL WHERE session_id=$1 AND id=$2",

@@ -70,18 +70,63 @@ impl Turn {
     }
 
     pub async fn confirmed_index(&self) -> Result<Option<usize>> {
-        // The latest two rows are the current user message and our empty
-        // outbound slot. The offer must be the row immediately preceding both.
-        let offer=sqlx::query_scalar::<_,Value>("SELECT tool_calls->'offer' FROM sessions
-            WHERE session_id=$1 AND id=(SELECT id FROM sessions WHERE session_id=$1 AND id<$2 ORDER BY id DESC OFFSET 1 LIMIT 1)
-            AND role='assistant' AND tool_calls->>'delivery'='accepted' AND tool_calls->'offer' IS NOT NULL
-            AND (tool_calls->>'inbox')::bigint=(SELECT max(seq) FROM feishu_inbox WHERE session_id=$1 AND
-                seq<(SELECT max(seq) FROM feishu_inbox WHERE session_id=$1 AND outcome='processing'))
-            AND created_at BETWEEN now()-interval '10 minutes' AND now()")
-            .bind(self.session).bind(self.row).fetch_optional(&self.pool).await?;
-        Ok(offer
-            .filter(|o| o["revision"].as_i64() == Some(self.version() - 1))
-            .and_then(|o| o["index"].as_u64())
+        // A single aside is admissible only if every intervening row is
+        // accounted for: one incoming question, one delivered answer, no
+        // action, command, other proposal, extra inbox item or revision drift.
+        let rows = sqlx::query_as::<_, (String, String, Value)>(
+            "SELECT role,coalesce(content,''),coalesce(tool_calls,'{}')
+            FROM sessions WHERE session_id=$1 AND id<$2
+            AND created_at BETWEEN now()-interval '10 minutes' AND now() ORDER BY id DESC LIMIT 8",
+        )
+        .bind(self.session)
+        .bind(self.source)
+        .fetch_all(&self.pool)
+        .await?;
+        let Some((pos, (_, _, e))) = rows
+            .iter()
+            .enumerate()
+            .find(|(_, (_, _, v))| v["offer"].is_object())
+        else {
+            return Ok(None);
+        };
+        if !matches!(pos, 0 | 2) || rows[pos].0 != "assistant" || e["delivery"] != "accepted" {
+            return Ok(None);
+        }
+        if pos == 2 {
+            let (role, answer, meta) = &rows[0];
+            let (side, q, _) = &rows[1];
+            if side != "user"
+                || role != "assistant"
+                || meta["delivery"] != "accepted"
+                || !meta["effect"].is_null()
+                || !crate::handoff::neutral_question(q, answer)
+                || rows
+                    .iter()
+                    .skip(pos + 1)
+                    .any(|(_, _, v)| v["offer"].is_object())
+            {
+                return Ok(None);
+            }
+        }
+        let Some(seq) = e["inbox"].as_i64() else {
+            return Ok(None);
+        };
+        let intervening: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM feishu_inbox WHERE session_id=$1 AND seq>$2 AND
+             seq<(SELECT max(seq) FROM feishu_inbox WHERE session_id=$1 AND outcome='processing')",
+        )
+        .bind(self.session)
+        .bind(seq)
+        .fetch_one(&self.pool)
+        .await?;
+        let offer = &e["offer"];
+        if intervening != pos as i64 / 2
+            || offer["revision"].as_i64() != Some(self.version() - 1 - pos as i64)
+        {
+            return Ok(None);
+        }
+        Ok(offer["index"]
+            .as_u64()
             .and_then(|v| usize::try_from(v).ok()))
     }
 

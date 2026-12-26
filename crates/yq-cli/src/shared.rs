@@ -60,6 +60,8 @@ const DISTRIBUTED_MAX_CONNECTIONS: u32 = 4;
 /// 会话 Agent 复用。
 #[derive(Clone)]
 pub struct SharedResources {
+    /// 与 HTTP 池同生命周期。只复用部署窗口探测，不共享会话、用量或模型选择。
+    pub(crate) discovery: std::sync::Arc<crate::budget::Discovery>,
     /// 共享的 LLM 连接池句柄（`reqwest::Client` 的共享包装）。
     ///
     /// `None` = 构造失败（LLM 配置非法），此时每会话 Agent 走回
@@ -113,6 +115,7 @@ impl SharedResources {
                 }
             });
         Self {
+            discovery: Default::default(),
             http,
             backup_queue: BackupQueue::spawn(BackupConfig::default()),
             distributed_pool,

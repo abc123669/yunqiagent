@@ -45,6 +45,8 @@ pub struct IncomingMessage {
     pub references: Vec<Reference>,
     /// 原始消息 ID（便于引用回复）
     pub message_id: Option<i64>,
+    /// IDs of same-speaker follow-up fragments admitted into this turn.
+    pub merged_ids: Vec<i64>,
 }
 
 impl IncomingMessage {
@@ -85,6 +87,7 @@ impl Router {
             text: elements.text,
             references: elements.references,
             message_id: event.message_id,
+            merged_ids: Vec::new(),
         })
     }
 

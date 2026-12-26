@@ -207,12 +207,12 @@ with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(("127.0.0.1",0),C
         stress={}
         if args.stress:
             pos=len(requests)
-            data={"session":"loop","message":"工具压力-847：请维护待办并核实实际结果。"}
+            data={"session":"loop","message":"工具压力-847：请在待办里加一项核对回执，并标为完成，核实实际结果。"}
             req=Request("http://"+addr+"/v1/chat",json.dumps(data).encode(),
                 {"Authorization":"Bearer "+token,"Content-Type":"application/json"})
             answer=json.load(opener.open(req,timeout=35))["reply"]
             tool_rounds=[req for req in requests[pos:] if any("工具压力-847" in str(m.get("content")) for m in req["messages"])]
-            assert len(tool_rounds)==3 and answer=="已核对工具回执"
+            assert len(tool_rounds)==3 and answer=="已核对工具回执", (len(tool_rounds), answer)
             for index,turn in enumerate(tool_rounds):
                 assert turn["max_tokens"]<=768
                 assert sum("工具压力-847" in str(m.get("content")) for m in turn["messages"])==1

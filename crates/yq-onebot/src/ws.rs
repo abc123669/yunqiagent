@@ -91,7 +91,12 @@ impl Rpc {
 }
 
 async fn ingest(text: &str, events: &mpsc::Sender<Event>, pending: &Pending) -> bool {
-    if let Ok(event) = serde_json::from_str::<Event>(text) {
+    if let Ok(mut event) = serde_json::from_str::<Event>(text) {
+        if event.post_type == "notice"
+            && let Ok(raw) = serde_json::from_str::<serde_json::Value>(text)
+        {
+            event.sub_type = raw["notice_type"].as_str().map(str::to_owned);
+        }
         return events.send(event).await.is_ok();
     }
     if let Some(response) = parse_response(text)

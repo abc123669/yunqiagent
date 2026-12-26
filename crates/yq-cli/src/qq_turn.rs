@@ -11,6 +11,128 @@ use yq_onebot::{Action, ws::Rpc};
 use yq_qq::{IncomingMessage, elements::Reference};
 use yq_qqofficial::adapter::OfficialMessage;
 
+use tokio::time::{Duration, Instant};
+
+struct Burst {
+    msg: IncomingMessage,
+    expires: Instant,
+    deadline: Instant,
+    count: usize,
+}
+
+/// A small, process-local window before admission. Never backlogs running
+/// tools, blocks the socket reader, or combines commands with ordinary text.
+#[derive(Default)]
+pub struct Bursts(Vec<Burst>);
+
+impl Bursts {
+    fn push(&mut self, msg: IncomingMessage, now: Instant) -> Option<IncomingMessage> {
+        let same = |v: &Burst| {
+            (v.msg.self_id, v.msg.group_id, v.msg.user_id)
+                == (msg.self_id, msg.group_id, msg.user_id)
+        };
+        let reset = matches!(
+            yq_qq::parse(&msg.text),
+            yq_qq::ParseResult::Command(yq_qq::Command::New)
+        );
+        let privacy = matches!(msg.text.split_whitespace().next(), Some("/忘记" | "/更正"))
+            || continuity::natural_forget(&msg.text).is_some();
+        if super::is_stop_command(&msg.text) || reset || privacy {
+            self.0.retain(|v| !same(v));
+            return Some(msg);
+        }
+        if msg.text.starts_with('/')
+            || !msg.references.is_empty()
+            || msg.text.len() > 1024
+            || continuity::natural_forget(&msg.text).is_some()
+        {
+            return Some(msg);
+        }
+        let quiet = now + Duration::from_millis(450);
+        if let Some(v) = self.0.iter_mut().find(|v| same(v)) {
+            if let Some(id) = msg.message_id {
+                if v.msg.message_id == Some(id) || v.msg.merged_ids.contains(&id) {
+                    return None;
+                }
+                v.msg.merged_ids.push(id);
+            }
+            v.msg.text.push('\n');
+            v.msg.text.push_str(&msg.text);
+            v.count += 1;
+            v.expires = if v.count >= 8 {
+                now
+            } else {
+                quiet.min(v.deadline)
+            };
+            return None;
+        }
+        if self.0.len() >= 64 {
+            return Some(msg);
+        }
+        self.0.push(Burst {
+            msg,
+            expires: quiet,
+            deadline: now + Duration::from_millis(1500),
+            count: 1,
+        });
+        None
+    }
+
+    pub async fn next(
+        &mut self,
+        events: &mut yq_onebot::EventStream,
+        policy: &yq_qq::TriggerPolicy,
+    ) -> Option<IncomingMessage> {
+        loop {
+            let next = self
+                .0
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, v)| v.expires)
+                .map(|(i, v)| (i, v.expires));
+            let event = if let Some((i, deadline)) = next {
+                tokio::select! {
+                    biased;
+                    _=tokio::time::sleep_until(deadline)=> return Some(self.0.swap_remove(i).msg),
+                    ev=events.recv()=>ev?,
+                }
+            } else {
+                events.recv().await?
+            };
+            let Some(me) = event.self_id.filter(|id| *id > 0) else {
+                continue;
+            };
+            if event.post_type == "notice"
+                && matches!(
+                    event.sub_type.as_deref(),
+                    Some("group_recall" | "friend_recall")
+                )
+                && let Some(id) = event.message_id
+            {
+                self.0.retain(|v| {
+                    !(v.msg.self_id == me
+                        && v.msg.group_id == event.group_id
+                        && Some(v.msg.user_id) == event.user_id
+                        && (v.msg.message_id == Some(id) || v.msg.merged_ids.contains(&id)))
+                });
+                continue;
+            }
+            let yq_qq::TriggerDecision::Respond { kind } = policy.decide(&event, me) else {
+                continue;
+            };
+            let Some(msg) = yq_qq::Router::build(&event, kind.into()) else {
+                continue;
+            };
+            if yq_qq::Router::is_empty_text(&msg) {
+                continue;
+            }
+            if let Some(ready) = self.push(msg, Instant::now()) {
+                return Some(ready);
+            }
+        }
+    }
+}
+
 pub enum Ingress<'a> {
     OneBot(&'a IncomingMessage, &'a Rpc),
     Official(&'a OfficialMessage),
@@ -19,6 +141,7 @@ pub enum Ingress<'a> {
 pub struct Outcome {
     pub text: String,
     pub source: Option<i64>,
+    cache: Option<(Vec<Message>, Message)>,
 }
 
 impl Outcome {
@@ -26,6 +149,7 @@ impl Outcome {
         Self {
             text: text.into(),
             source: None,
+            cache: None,
         }
     }
 }
@@ -167,9 +291,30 @@ pub async fn run(
         },
     )
     .await?;
-    let policy = crate::presence::Policy::for_text(text, &history, private);
-    let quiet = refs.is_empty() && policy.close && !policy.receipt;
-    let (mut injected, tail) = continuity::recall(&repo, &history, text).await;
+    let mut policy = crate::presence::Policy::for_text(text, &history, private);
+    if !refs.is_empty() {
+        policy.remind = false;
+        policy.todo = false;
+    }
+    let quiet = refs.is_empty()
+        && policy.close
+        && (!policy.receipt
+            || crate::handoff::offers_before(pool, id, i64::MAX)
+                .await?
+                .is_empty());
+    let continuity::Retrieved {
+        blocks: mut injected,
+        start: tail,
+        referenced,
+        mut source_ids,
+        ..
+    } = continuity::recall_evidence(&repo, &history, text).await;
+    if !refs.is_empty() {
+        // Record local dependencies without storing the quoted payload twice.
+        let linked:Vec<i64>=sqlx::query_scalar("SELECT id FROM sessions WHERE session_id=$1 AND role IN ('assistant','user') AND left(content,3000)=ANY($2) ORDER BY id DESC LIMIT 16")
+            .bind(id).bind(refs.iter().flatten().collect::<Vec<_>>()).fetch_all(pool).await?;
+        source_ids.extend(linked);
+    }
     if let Some(life) = life {
         let items = crate::life_cli::items_with_today(Vec::new(), Some(life)).await;
         let (block, n) = yq_core::tools::memory::build_memory_block(&items, 1200);
@@ -180,6 +325,11 @@ pub async fn run(
     let source = continuity::record_input(pool, id, channel, revision, text).await?;
     if let Some(message) = message_id.as_deref() {
         index(pool, id, source, message).await;
+    }
+    if let Ingress::OneBot(msg, _) = &ingress {
+        for fragment in &msg.merged_ids {
+            index(pool, id, source, &fragment.to_string()).await;
+        }
     }
     if quiet || signal.is_stopped() {
         return Ok(Outcome::notice(""));
@@ -236,7 +386,7 @@ pub async fn run(
         tx.commit().await?;
         return Ok(Outcome::notice(""));
     }
-    let evidence = serde_json::json!({"tool_trace":reply.tool_trace,"delivery":"unknown"});
+    let evidence = serde_json::json!({"tool_trace":reply.tool_trace,"delivery":"unknown","source_ids":source_ids,"memory_ids":referenced});
     let assistant: i64 = sqlx::query_scalar(
         "INSERT INTO sessions(session_id,role,content,tool_calls)
         VALUES ($1,'qq_pending',$2,$3) RETURNING id",
@@ -248,16 +398,9 @@ pub async fn run(
     .await?;
     tx.commit().await?;
     let assistant_msg = Message::assistant(reply.history_text());
-    {
-        let mut s = store.lock().await;
-        s.apply_compacted_history(
-            key,
-            reply
-                .compacted_history
-                .unwrap_or_else(|| history[tail..].to_vec()),
-        );
-        s.push_history(key, text, assistant_msg);
-    }
+    let base = reply
+        .compacted_history
+        .unwrap_or_else(|| history[tail..].to_vec());
     if next % 32 < 2
         && let Err(e) = continuity::archive(pool, id, channel).await
     {
@@ -269,20 +412,42 @@ pub async fn run(
     Ok(Outcome {
         text: reply.text,
         source: Some(assistant),
+        cache: Some((base, assistant_msg)),
     })
+}
+
+impl Outcome {
+    pub async fn delivered(
+        self,
+        pool: &PgPool,
+        id: Uuid,
+        messages: &[String],
+        store: &Arc<Mutex<SessionStore>>,
+        key: &str,
+        text: &str,
+    ) {
+        if let (Some(source), Some((base, assistant))) = (self.source, self.cache)
+            && accepted(pool, id, source, messages).await
+        {
+            let mut s = store.lock().await;
+            s.apply_compacted_history(key, base);
+            s.push_history(key, text, assistant);
+        }
+    }
 }
 
 /// A generated draft is never confirmation evidence until every shard is
 /// acknowledged. A crash in the gap leaves it unconfirmed.
-pub async fn accepted(pool: &PgPool, id: Uuid, source: i64, messages: &[String]) {
-    if let Err(e) = sqlx::query(r#"WITH accepted AS (
+async fn accepted(pool: &PgPool, id: Uuid, source: i64, messages: &[String]) -> bool {
+    match sqlx::query_scalar::<_,bool>(r#"WITH accepted AS (
         UPDATE sessions SET role='assistant',tool_calls=jsonb_set(tool_calls,'{delivery}','"accepted"')
         WHERE session_id=$1 AND id=$2 AND role='qq_pending' RETURNING session_id,id)
-        INSERT INTO qq_message_sources (session_id,message_id,source_id)
+        , links AS (INSERT INTO qq_message_sources (session_id,message_id,source_id)
         SELECT session_id,msg,id FROM accepted CROSS JOIN unnest($3::text[]) msg
-        WHERE length(msg) BETWEEN 1 AND 512 ON CONFLICT DO NOTHING"#)
-        .bind(id).bind(source).bind(messages).execute(pool).await {
-        tracing::warn!("QQ receipt not committed: {}",yq_redact::redact_secrets(&e.to_string()));
+        WHERE length(msg) BETWEEN 1 AND 512 ON CONFLICT DO NOTHING) SELECT EXISTS(SELECT FROM accepted)"#)
+        .bind(id).bind(source).bind(messages).fetch_one(pool).await {
+        Ok(done)=>done,
+        Err(e)=>{tracing::warn!("QQ receipt not committed: {}",yq_redact::redact_secrets(&e.to_string())); false}
     }
 }
 
@@ -343,6 +508,40 @@ mod tests {
             assert!(local(&pool, id, "-19").await?.is_none());
         }
         Ok(())
+    }
+
+    #[test]
+    fn fragments_are_scoped_bounded_and_stoppable() {
+        let mut pending = Bursts::default();
+        let msg = |user, id, text: &str| IncomingMessage {
+            kind: yq_qq::MessageKind::Private,
+            group_id: None,
+            user_id: user,
+            self_id: 7,
+            message_id: Some(id),
+            merged_ids: Vec::new(),
+            text: text.into(),
+            references: Vec::new(),
+        };
+        let t = Instant::now();
+        assert!(pending.push(msg(1, 11, "我想"), t).is_none());
+        assert!(pending.push(msg(2, 12, "无关"), t).is_none());
+        assert!(pending.push(msg(1, 13, "聊聊昨天"), t).is_none());
+        assert!(pending.push(msg(1, 13, "重复事件"), t).is_none());
+        assert_eq!(pending.0[0].msg.text, "我想\n聊聊昨天");
+        assert_eq!(pending.0[0].msg.merged_ids, vec![13]);
+        assert!(pending.push(msg(1, 14, "/stop"), t).is_some());
+        assert_eq!(pending.0.len(), 1);
+        assert_eq!(pending.0[0].msg.user_id, 2);
+        for n in 0..7 {
+            pending.push(msg(2, 20 + n, "再来"), t);
+        }
+        assert_eq!(pending.0[0].expires, t);
+        for control in ["/new", "/忘记 蓝图", "请忘记蓝图", "/更正 蓝图 => 红图"] {
+            pending.push(msg(2, 41, "蓝图"), t);
+            assert!(pending.push(msg(2, 42, control), t).is_some());
+            assert!(pending.0.is_empty());
+        }
     }
 
     #[test]

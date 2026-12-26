@@ -114,7 +114,7 @@ fn scoped_reply(data: &Value, id: i64, group: Option<i64>, user: i64, me: i64) -
     let author = number(&data["sender"]["user_id"])?;
     let peer = number(&data["target_id"]);
     match (group, data["message_type"].as_str()) {
-        (Some(g), Some("group")) if number(&data["group_id"]) == Some(g) => {}
+        (Some(g), Some("group")) if number(&data["group_id"]) == Some(g) && author == user => {}
         (None, Some("private"))
             if data["group_id"].is_null()
                 && ((author == user && peer.is_none_or(|v| v == me))

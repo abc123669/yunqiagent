@@ -70,7 +70,7 @@ impl Notifier {
     ///
     /// `what` 是「哪一步出错了」，`detail` 是具体原因。
     pub async fn error(&self, what: &str, detail: &str) {
-        let text = format!("⚠️ 出错了：{what}\n原因：{detail}");
+        let text = format!("{what}。请稍后再试。");
         self.send(&text).await;
         tracing::error!(
             "已向用户报告错误 —— {}: {}",
@@ -97,13 +97,6 @@ impl Notifier {
             what,
             yq_redact::redact_secrets(detail)
         );
-    }
-
-    /// 报告一个警告（降级但继续）。
-    pub async fn warn(&self, text: &str) {
-        let text = format!("⚠️ {text}");
-        self.send(&text).await;
-        tracing::warn!("已向用户报告警告 —— {}", yq_redact::redact_secrets(&text));
     }
 
     /// 发送一条提示（不做任何包装，调用方自己写好）。

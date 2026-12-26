@@ -3161,7 +3161,7 @@ mod tests {
                 llm: cfg,
                 pool: pool.clone(),
                 memories: yq_memory::Memories::new(pool.clone()),
-                sessions: Mutex::new(crate::ApiSessions::new(1)),
+                sessions: std::array::from_fn(|_| Mutex::new(crate::ApiSessions::new(1))),
             }
         };
         let mobile = make("feishu");
@@ -3268,7 +3268,7 @@ mod tests {
                 llm: cfg,
                 pool: pool.clone(),
                 memories: repo.clone(),
-                sessions: Mutex::new(crate::ApiSessions::new(1)),
+                sessions: std::array::from_fn(|_| Mutex::new(crate::ApiSessions::new(1))),
             });
             let api = FeishuApi::with_base(&lark.base, "fixture", "stub")
                 .unwrap()

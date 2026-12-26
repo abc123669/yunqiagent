@@ -214,7 +214,7 @@ pub const COMPRESS_PLACEHOLDER: &str = "（此前对话已压缩为摘要）";
 /// 完整帮助（含只在 serve 路径生效的 `/verbose` `/stop`）。
 pub fn help_text_full() -> String {
     format!(
-        "{}\n· /verbose on|off —— 详细汇报（连思考片段一起发）\n· /stop —— 中断正在执行的任务",
+        "{}\n· /verbose —— 查看诊断说明\n· /stop —— 中断正在执行的任务",
         help_text()
     )
 }
@@ -223,14 +223,14 @@ pub fn help_text_full() -> String {
 pub fn verbose_state_text(on: bool) -> String {
     format!(
         "详细汇报当前：{}\n（/verbose on 开启，/verbose off 关闭）\n\
-         开启后每轮会把模型的思考片段一起发给你。",
+         诊断信息仅保留在本机。",
         if on { "开启" } else { "关闭" }
     )
 }
 
 /// `/verbose on` 的回复。
 pub fn verbose_on_text() -> String {
-    "详细汇报已开启：之后每轮会附带模型思考片段。".to_string()
+    "本机诊断已开启，聊天中只发最终答复。".to_string()
 }
 
 /// `/verbose off` 的回复。

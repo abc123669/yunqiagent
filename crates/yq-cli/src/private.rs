@@ -189,7 +189,9 @@ pub async fn linked_answer(chat: &crate::HttpChat, id: Uuid, text: &str) -> Resu
         Some(http) => yq_llm::LlmClient::with_shared_http(http, config.clone())?,
         None => yq_llm::LlmClient::new(config.clone())?,
     };
-    let window = crate::budget::Discovery::default()
+    let window = chat
+        .shared
+        .discovery
         .resolve(
             &llm,
             &config,

@@ -321,7 +321,7 @@ pub struct Agent {
     pub(crate) conversation: Option<crate::presence::Policy>,
     pub(crate) turn: Option<Arc<crate::turn_log::Turn>>,
     llm: LlmClient,
-    discovery: crate::budget::Discovery,
+    discovery: Arc<crate::budget::Discovery>,
     tools: ToolRegistry,
     prefix: Arc<StaticPrefix>,
     native_prefix: Option<StaticPrefix>,
@@ -550,7 +550,10 @@ impl Agent {
             conversation: None,
             turn: None,
             llm,
-            discovery: Default::default(),
+            discovery: shared
+                .as_ref()
+                .map(|s| s.discovery.clone())
+                .unwrap_or_default(),
             native_prefix: None,
             tools,
             prefix,
@@ -1208,6 +1211,7 @@ impl Agent {
                 merged_context.push_str(&evidence);
             }
         }
+        let mut checked_claim = false;
         for iteration in 0..self.config.max_iterations {
             // ── 中断检查：用户发了 /stop 就立即收手 ──
             if stop.is_stopped() {
@@ -1762,6 +1766,34 @@ impl Agent {
                         task_anchor.saturating_add(self.config.max_working_history),
                         &mut task_anchor,
                     );
+                    continue;
+                }
+                // Give the model one chance to reconcile a claimed mutation
+                // with an empty dispatch ledger. No draft has been published.
+                if conversation.is_some()
+                    && !checked_claim
+                    && !last_round
+                    && tool_invocations == 0
+                    && (crate::handoff::assent(user) || crate::handoff::resuming(user))
+                    && crate::presence::contains(
+                        &text,
+                        &[
+                            "执行完",
+                            "我会执行",
+                            "我这就",
+                            "我来执行",
+                            "我先按",
+                            "已执行",
+                            "成功",
+                            "已跑通",
+                            "我已经",
+                            "马上改",
+                            "我会帮你改",
+                        ],
+                    )
+                {
+                    checked_claim = true;
+                    merged_context.push_str("\n核对后再答。当前渠道本轮没有执行任何操作，也没安排后台执行。用一句话概括你理解的计划与实际状态，不替用户承诺。");
                     continue;
                 }
                 final_text = text;

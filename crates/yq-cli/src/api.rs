@@ -99,6 +99,19 @@ pub trait ChatHandler: Send + Sync {
         self.chat(session, text)
     }
 
+    /// The quote is untrusted and must be checked in the authenticated
+    /// conversation before use. Never concatenate it to executable input.
+    fn quoted_text<'a>(
+        &'a self,
+        _name: &'a str,
+        _text: &'a str,
+        _quote: &'a str,
+    ) -> ChatFuture<'a> {
+        Box::pin(async {
+            Ok("我没能核对到引用原文，能把相关那句话贴过来吗？".to_owned())
+        })
+    }
+
     /// A speaker hint is for attribution only. It never grants access.
     fn group_text<'a>(
         &'a self,

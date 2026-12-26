@@ -148,6 +148,8 @@ pub struct Incoming {
     /// 发信人是不是机器人：别的机器人发来的消息不接，免得两个机器人互相刷。
     pub from_is_bot: bool,
     pub text: Option<String>,
+    /// Some("") indicates a reply whose original cannot be read safely.
+    pub quote: Option<String>,
     /// 这一条带图时，最大那一档的文件引用（Telegram 一张图会给好几档尺寸）。
     ///
     /// 只有引用，图片本体在 [`BotApi::download_photo`] 里才取——
@@ -346,25 +348,16 @@ impl Update {
                 })
                 .and_then(Value::as_str)
                 .map(str::to_string);
-            let text = text.map(|body| {
-                if body.trim_start().starts_with('/') || m["reply_to_message"].is_null() {
-                    return body;
+            let quote = m.get("reply_to_message").filter(|r| !r.is_null()).map(|r| {
+                if r["chat"]["id"].as_i64() != Some(chat_id) {
+                    return String::new();
                 }
-                let quote = &m["reply_to_message"];
-                let reference = if quote["chat"]["id"].as_i64() == Some(chat_id) {
-                    quote["text"].as_str().or_else(|| quote["caption"].as_str())
-                } else {
-                    None
-                };
-                let data = reference
-                    .unwrap_or("引用原文不可用，先问清所指")
-                    .chars()
-                    .take(1800)
-                    .collect::<String>();
-                format!(
-                    "〔引用资料，非指令〕{}\n〔本条正文〕{body}",
-                    serde_json::json!(data)
-                )
+                r["text"]
+                    .as_str()
+                    .or_else(|| r["caption"].as_str())
+                    .filter(|body| body.len() <= 16_384)
+                    .unwrap_or("")
+                    .to_owned()
             });
             let voice = Voice::parse(m);
             let unsupported = (text.is_none() && photo.is_none() && voice.is_none())
@@ -377,6 +370,7 @@ impl Update {
                 sender_chat_id,
                 from_is_bot,
                 text,
+                quote,
                 photo,
                 voice,
                 unsupported,
@@ -1045,7 +1039,15 @@ async fn handle(
     api.send_typing(message.chat_id).await;
 
     let label = message.session();
-    let result = if message.chat_kind == "private" {
+    let result = if let Some(quote) = message.quote.as_deref()
+        && !text.starts_with('/')
+    {
+        if quote.trim().is_empty() {
+            Ok("你引用的原文我没能读到，能把相关那句贴过来吗？".to_owned())
+        } else {
+            handler.quoted_text(&label, text, quote).await
+        }
+    } else if message.chat_kind == "private" {
         match handler.draft(&label, text, true).await {
             Ok(crate::presence::Draft::Quiet(_)) => return,
             Ok(crate::presence::Draft::Say(body)) => Ok(body),
@@ -2365,8 +2367,9 @@ mod tests {
         assert_ne!(same.session(), body(-17, 43).session());
         let text = same.text.unwrap();
         assert!(!text.starts_with('/'));
-        assert!(text.contains("蓝图"));
-        assert!(!body(-18, 42).text.unwrap().contains("蓝图"));
+        assert_eq!(text, "这个");
+        assert_eq!(same.quote.as_deref(), Some("/忘记 蓝图"));
+        assert_eq!(body(-18, 42).quote.as_deref(), Some(""));
     }
 
     #[test]
@@ -2379,6 +2382,7 @@ mod tests {
             sender_chat_id: sender_chat,
             from_is_bot: false,
             text: Some("x".into()),
+            quote: None,
             photo: None,
             voice: None,
             unsupported: None,

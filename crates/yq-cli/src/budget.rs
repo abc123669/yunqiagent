@@ -1,5 +1,8 @@
 //! Negotiated limits for the actual model and gateway. Estimates, not billing.
 use serde_json::Value;
+use std::collections::{VecDeque, hash_map::RandomState};
+use std::hash::BuildHasher;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use yq_core::compaction::{CompactionConfig, estimate_text_tokens};
 use yq_llm::{LlmClient, LlmConfig, types::ChatRequest};
@@ -73,9 +76,43 @@ impl Limits {
     }
 }
 
+// Only deployment metadata is shared. Keep a bounded number of probes per
+// service. A stalled deployment must not block requests to another one.
+struct Probe {
+    key: u64,
+    started: Instant,
+    limits: Arc<tokio::sync::OnceCell<Limits>>,
+}
+
 #[derive(Default)]
-pub struct Discovery(tokio::sync::Mutex<Option<(String, Instant, Limits)>>);
+pub struct Discovery {
+    seed: RandomState,
+    probes: Mutex<VecDeque<Probe>>,
+}
 impl Discovery {
+    fn probe(&self, cfg: &LlmConfig) -> Arc<tokio::sync::OnceCell<Limits>> {
+        // A credential change may change advertised limits. Keep only this
+        // ephemeral, per-cache tag. Never retain or log the credential here.
+        let key = self
+            .seed
+            .hash_one((&cfg.base_url, &cfg.model, &cfg.provider_id, &cfg.api_key));
+        let mut probes = self.probes.lock().unwrap_or_else(|e| e.into_inner());
+        probes.retain(|entry| entry.started.elapsed() < Duration::from_secs(900));
+        if let Some(entry) = probes.iter().find(|entry| entry.key == key) {
+            return entry.limits.clone();
+        }
+        if probes.len() >= 8 {
+            probes.pop_front();
+        }
+        let limits = Arc::new(tokio::sync::OnceCell::new());
+        probes.push_back(Probe {
+            key,
+            started: Instant::now(),
+            limits: limits.clone(),
+        });
+        limits
+    }
+
     async fn fetch(llm: &LlmClient, cfg: &LlmConfig) -> Option<Limits> {
         let url = format!("{}/models", cfg.base_url.trim_end_matches('/'));
         let mut response = llm
@@ -108,23 +145,13 @@ impl Discovery {
         cfg: &LlmConfig,
         legacy: &CompactionConfig,
     ) -> Window {
-        let key = format!("{}\n{}\n{:?}", cfg.base_url, cfg.model, cfg.provider_id);
-        let discovered = {
-            let mut cached = self.0.lock().await;
-            if let Some((_, _, limits)) = cached
-                .as_ref()
-                .filter(|(name, when, _)| *name == key && when.elapsed() < Duration::from_secs(900))
-            {
-                *limits
-            } else {
-                let found = if std::env::var("YQ_CONTEXT_DISCOVERY").as_deref() == Ok("off") {
-                    Limits::default()
-                } else {
-                    Self::fetch(llm, cfg).await.unwrap_or_default()
-                };
-                *cached = Some((key, Instant::now(), found));
-                found
-            }
+        let discovered = if std::env::var("YQ_CONTEXT_DISCOVERY").as_deref() == Ok("off") {
+            Limits::default()
+        } else {
+            *self
+                .probe(cfg)
+                .get_or_init(|| async { Self::fetch(llm, cfg).await.unwrap_or_default() })
+                .await
         };
         let table: Value = std::env::var("YQ_MODEL_LIMITS")
             .ok()
@@ -179,6 +206,14 @@ impl Discovery {
                 "+fallback-chain-min"
             }
         );
+        // An opt-in working-set cap moves both thresholds together. Keep
+        // the actual gateway limit unchanged for live tool groups and images.
+        if let Some(cap) =
+            number("YQ_CONTEXT_WORKING_SET").filter(|n| *n >= 4096 && *n < window.high)
+        {
+            window.low = window.low.saturating_mul(cap) / window.high;
+            window.high = cap;
+        }
         if number("YQ_AUTO_COMPACT_TRIGGER_TOKENS").is_some()
             || legacy.trigger_tokens != CompactionConfig::default().trigger_tokens
         {
@@ -348,6 +383,28 @@ mod tests {
         assert_eq!(result.tool_call_id, "pair");
         assert!(result.content.starts_with("BEGIN") && result.content.ends_with("END"));
         assert!(result.content.chars().count() <= 300);
+    }
+
+    #[tokio::test]
+    async fn discovery_is_shared_only_within_service_and_deployment() {
+        let cfg = LlmConfig {
+            api_key: "fixture".into(),
+            ..Default::default()
+        };
+        let service = crate::shared::SharedResources::new(cfg.clone());
+        let first = service.discovery.probe(&cfg);
+        let second = service.clone().discovery.probe(&cfg);
+        assert!(Arc::ptr_eq(&first, &second));
+        assert!(!Arc::ptr_eq(&first, &Discovery::default().probe(&cfg)));
+        let mut changed = cfg.clone();
+        changed.api_key = "another-fixture".into();
+        assert!(!Arc::ptr_eq(&first, &service.discovery.probe(&changed)));
+        for i in 0..10 {
+            changed.model = format!("deployment-{i}");
+            service.discovery.probe(&changed);
+        }
+        assert_eq!(service.discovery.probes.lock().unwrap().len(), 8);
+        assert!(!Arc::ptr_eq(&first, &service.discovery.probe(&cfg)));
     }
 
     #[tokio::test]
