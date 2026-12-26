@@ -66,7 +66,64 @@ pub fn neutral_question(q: &str, answer: &str) -> bool {
         && !answer.contains(['？', '?'])
         && !suggests(answer)
 }
+// Conditional action proposals can be used to explain a receipt, never to
+// mint a grant. Generic questions and simple social invitations stay in chat.
+fn conditional_action(body: &str) -> bool {
+    contains(
+        body,
+        &[
+            "同意",
+            "授权",
+            "点头",
+            "确认后",
+            "确认再",
+            "等你确认",
+            "你说声",
+            "你说一声",
+        ],
+    ) && contains(
+        body,
+        &[
+            "调整",
+            "修改",
+            "我再改",
+            "我就改",
+            "更改",
+            "变更",
+            "替换",
+            "删除",
+            "写入",
+            "执行",
+            "重启",
+            "提交",
+            "发送",
+            "部署",
+            "取消",
+            "启用",
+            "关闭",
+            "清空",
+        ],
+    )
+}
+
+pub fn proposal_status(offers: &[String]) -> Option<String> {
+    if !offers.iter().any(|s| conditional_action(s)) {
+        return None;
+    }
+    // Quote only the already delivered proposal, never a hidden tool trace.
+    match offers {
+        [one] => Some(format!(
+            "我理解你同意的是这条提议：「{one}」这次没有执行变更。"
+        )),
+        [a, b, ..] => Some(format!("你指的是「{a}」还是「{b}」？这次没有执行变更。")),
+        _ => None,
+    }
+}
+
 fn suggests(body: &str) -> bool {
+    if conditional_action(body) {
+        return true;
+    }
     contains(
         body,
         &[
@@ -300,6 +357,16 @@ mod tests {
         assert_eq!(literal("只原样输出 {\"n\":null}"), Some("{\"n\":null}"));
         assert!(ungrounded("稍等，正在执行调整。"));
         assert!(!ungrounded("我没有执行修改。"));
+    }
+    #[test]
+    fn proposed_actions_do_not_become_effects_by_generated_wording() {
+        assert!(proposal_status(&["等你回来聊。".into()]).is_none());
+        let a = "等你点头再提交这份表格。".to_string();
+        let b = "你说一声，我就关闭提醒。".to_string();
+        let one = proposal_status(std::slice::from_ref(&a)).unwrap();
+        assert!(one.contains(&a) && one.contains("没有执行"));
+        let two = proposal_status(&[a.clone(), b.clone()]).unwrap();
+        assert!(two.contains(&a) && two.contains(&b) && two.contains("还是"));
     }
     #[test]
     fn aside_cannot_revoke_or_replace_a_commitment() {

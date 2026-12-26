@@ -1211,9 +1211,25 @@ impl Agent {
         // Verbatim text is a local data operation. Do not expose the
         // supplied text to an external model or parse it as a tool call.
         let literal = conversation.and_then(|_| crate::handoff::literal(user));
+        // Typed confirmations (such as a unique, delivered todo transition)
+        // have already been handled before entering the model loop. A chat
+        // model cannot turn an unbound suggestion into an execution receipt.
+        let proposal_status = if crate::handoff::assent(user)
+            && let Some(track) = track
+        {
+            let offers =
+                crate::handoff::offers_before(&track.pool, track.session, track.source).await?;
+            crate::handoff::proposal_status(&offers)
+        } else {
+            None
+        };
         let mut checked_claim = false;
         let mut retried_empty = false;
         for iteration in 0..self.config.max_iterations {
+            if let Some(status) = proposal_status.as_ref() {
+                final_text = status.clone();
+                break;
+            }
             if let Some(body) = literal {
                 final_text = body.to_owned();
                 break;
