@@ -1678,6 +1678,11 @@ impl Agent {
                     });
                     continue;
                 }
+                // An acknowledged ingress owns its empty/error notice and ledger.
+                // Never persist our diagnostic as an accepted model answer.
+                if self.turn.is_some() {
+                    anyhow::bail!("模型没有返回可见答复，已停止本轮生成");
+                }
                 final_text = if tool_invocations > 0 {
                     "工具已调用，但模型没能生成总结。请先核对执行记录，不要重复操作。"
                 } else if response.finish_reason().as_deref() == Some("length") {
