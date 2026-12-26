@@ -9,6 +9,7 @@
 use yq_onebot::protocol::Event;
 
 use crate::filter::{TriggerKind, strip_mention};
+use crate::format::strip_delivery_artifacts;
 
 /// 消息来源类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -176,7 +177,7 @@ impl Router {
         } else {
             extract_text_from_segments(event, kind, self_id)
         };
-        let text = base_text.trim().to_string();
+        let text = strip_delivery_artifacts(base_text.trim()).trim().to_string();
 
         Some(IncomingMessage {
             kind,

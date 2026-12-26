@@ -105,9 +105,45 @@ fn split_line_for_qq(line: &str, max_chars: usize) -> Vec<String> {
     out
 }
 
+/// 去掉投递层混进正文的噪声（用户可见文本的最终关口）。
+///
+/// 两类真实故障：
+/// 1. **开头孤立的 `null`** —— 上游把 JSON `null` 当文本拼进了正文，
+///    客户端会显示成「null现在开始校验…」。只吃掉开头那一个 token，
+///    且后面必须紧跟空白/标点/换行，避免误伤 `nullable` 这类正常词。
+/// 2. **客户端占位串** —— 引用、合并转发等无法解析的元素，客户端会把它
+///    当正文发回来（`不支持此类型消息` / `不支持的元素类型`）。整行剔除。
+pub fn strip_delivery_artifacts(text: &str) -> String {
+    let mut s = text.trim_start();
+    loop {
+        let head: String = s.chars().take(4).collect::<String>().to_ascii_lowercase();
+        if head != "null" {
+            break;
+        }
+        let rest = &s[4..];
+        match rest.chars().next() {
+            Some(c) if c.is_ascii_alphanumeric() => break,
+            _ => {
+                s = rest.trim_start_matches(['\n', '\r', ' ', '\t', '：', ':', ',', '，']);
+            }
+        }
+    }
+    let kept: Vec<&str> = s
+        .lines()
+        .filter(|line| {
+            !matches!(
+                line.trim(),
+                "不支持此类型消息" | "不支持的元素类型" | "不支持的消息类型"
+            )
+        })
+        .collect();
+    kept.join("\n")
+}
+
 /// 格式化一次普通回复（分片 + 续条标记）。
 pub fn format_reply(text: &str) -> Vec<String> {
-    let parts = split_for_qq(text, QQ_MAX_MESSAGE_CHARS);
+    let cleaned = strip_delivery_artifacts(text);
+    let parts = split_for_qq(&cleaned, QQ_MAX_MESSAGE_CHARS);
     mark_continuation(parts)
 }
 
@@ -116,7 +152,8 @@ pub fn format_reply(text: &str) -> Vec<String> {
 /// 官方开放平台路径应传 [`QQ_OFFICIAL_MAX_CHARS`]（900），
 /// 避免正常长度的回复被无谓切分。
 pub fn format_reply_with_limit(text: &str, max_chars: usize) -> Vec<String> {
-    let parts = split_for_qq(text, max_chars);
+    let cleaned = strip_delivery_artifacts(text);
+    let parts = split_for_qq(&cleaned, max_chars);
     mark_continuation(parts)
 }
 
@@ -535,6 +572,30 @@ mod tests {
         assert!(prepared.chunks.len() >= 2);
         for chunk in &prepared.chunks {
             assert!(!chunk.contains("**"), "降级纯文本不应残留粗体标记: {chunk}");
+        }
+    }
+
+    #[test]
+    fn strip_delivery_artifacts_drops_leading_null_and_client_placeholders() {
+        // 现场原文：客户端把 JSON null 当正文显示
+        assert_eq!(strip_delivery_artifacts("null现在验证是否真的能跑通"), "现在验证是否真的能跑通");
+        assert_eq!(strip_delivery_artifacts("null\n先全量校验"), "先全量校验");
+        assert_eq!(strip_delivery_artifacts("null：好的"), "好的");
+        // 正常词不能被误伤
+        assert_eq!(strip_delivery_artifacts("nullable 字段要判空"), "nullable 字段要判空");
+        // 引用/转发等不支持元素留下的占位串
+        assert_eq!(strip_delivery_artifacts("正文第一行\n不支持此类型消息"), "正文第一行");
+        assert_eq!(strip_delivery_artifacts("不支持的元素类型\n真正的问题"), "真正的问题");
+        // 空输入不 panic
+        assert_eq!(strip_delivery_artifacts(""), "");
+    }
+
+    #[test]
+    fn format_reply_strips_artifacts_before_splitting() {
+        let parts = format_reply("null云栖，我在。");
+        assert_eq!(parts, vec!["云栖，我在。".to_string()]);
+        for part in format_reply("好的\n不支持此类型消息") {
+            assert!(!part.contains("不支持"), "{part}");
         }
     }
 

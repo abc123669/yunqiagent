@@ -105,7 +105,11 @@ pub fn format_repl_error_receipt(
     (receipt, rendered)
 }
 
-/// QQ（OneBot / 官方 QQ）错误回执格式化（保持场内人设，附带短关联 ID 便于反查日志）。
+/// QQ（OneBot / 官方 QQ）错误回执格式化（保持场内人设）。
+///
+/// **关联 ID 只进日志与结构化回执，不再拼进用户可见正文**：
+/// 之前是 `"{正文} [cid:xxxx]"`，用户看到的是一串莫名其妙的中括号噪声。
+/// 反查日志仍然用 receipt.correlation_id（日志里本来就会打）。
 pub fn format_qq_error_receipt(
     err: &anyhow::Error,
     correlation_id: &CorrelationId,
@@ -116,12 +120,13 @@ pub fn format_qq_error_receipt(
     let in_char =
         crate::partner_runtime::render_partner_fault(&raw_redacted, persona, mood_valence, false);
     let receipt = build_anyhow_receipt(err, correlation_id, &in_char);
-    let rendered = format!(
-        "{} [cid:{}]",
-        receipt.user_message,
-        receipt.correlation_id.short()
+    tracing::warn!(
+        correlation_id = %receipt.correlation_id,
+        category = ?receipt.category,
+        code = %receipt.code,
+        "QQ 错误回执（关联 ID 仅入日志，不外显）"
     );
-    (receipt, rendered)
+    (receipt.clone(), receipt.user_message)
 }
 
 /// Gateway 聊天失败时的 HTTP 状态码映射（将上游模型鉴权失败与客户端 401 区分开）。
@@ -246,6 +251,8 @@ mod tests {
         let (qq_receipt, qq_rendered) = format_qq_error_receipt(&secret_err, &cid, &persona, 0.0);
         assert_eq!(qq_receipt.category, ErrorCategory::Auth);
         assert!(!qq_rendered.contains("sk-live-secret987654321098765432109876"));
-        assert!(qq_rendered.contains("[cid:cid-repl]"), "{qq_rendered}");
+        // 关联 ID 只进日志/结构化回执，绝不进用户可见正文（2026-12-25 用户投诉的 [cid:] 噪声）
+        assert!(!qq_rendered.contains("[cid:"), "{qq_rendered}");
+        assert_eq!(qq_receipt.user_message, qq_rendered);
     }
 }
