@@ -2,7 +2,7 @@
 #  yunqiagent 持续集成 —— 格式检查 / 静态检查 / 单元测试
 #
 #  触发时机：
-#    push / pull_request 到 main
+#    主线、3.x、autopilot 和修复分支的 push / pull_request
 #
 #  关于 clippy 的 -D warnings：
 #    2026-10-07 已把存量 clippy 警告清零（曾经 50 条），因此这里**启用**
@@ -21,9 +21,9 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, yunqiagent-3.0, "autopilot/**", "feat/v3.*", "fix/**"]
   pull_request:
-    branches: [main]
+    branches: [main, yunqiagent-3.0, "autopilot/**", "feat/v3.*", "fix/**"]
 
 # 同一分支连续推送时取消上一轮，避免排队浪费配额
 concurrency:

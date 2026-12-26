@@ -31,9 +31,9 @@ name: DB tests
 
 on:
   push:
-    branches: [main]
+    branches: [main, yunqiagent-3.0, "autopilot/**", "feat/v3.*", "fix/**"]
   pull_request:
-    branches: [main]
+    branches: [main, yunqiagent-3.0, "autopilot/**", "feat/v3.*", "fix/**"]
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
