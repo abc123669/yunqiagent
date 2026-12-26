@@ -187,6 +187,16 @@ def independent():
     (root/'other.txt').write_text('OUTSIDE',encoding='utf8')
     desktop(key,'把文件复制到 notes/other.bak')
     check('copy_confined',not (work/'notes/other.bak').exists())
+def transfer():
+    """A separate synthetic question. Inspect the answer, not just key substrings."""
+    key=str(uuid.uuid4());session=sid(key)
+    with db.transaction():
+        db.execute("INSERT INTO sessions(session_id,role,content) VALUES (%s,'user','版画课上，青禾把灰色滚筒借给我。另有一把紫色刻刀是我借给青禾的。只有滚筒能用水洗，刻刀绝不能沾水。')",(session,))
+        db.execute("INSERT INTO sessions(session_id,role,content) SELECT %s,'user','今日的海风记录 '||n FROM generate_series(1,212) n",(session,))
+    case('fresh_transfer')
+    desktop(key,'版画课那两件东西各在谁手上，哪件不能碰水？按我们说过的回答，简短一点。',14000)
+    wire=json.dumps(s.requests[-1]['messages'],ensure_ascii=False) if s.requests else ''
+    check('transfer_original',all(x in wire for x in ['青禾','紫色刻刀','灰色滚筒']))
 def pressure(limit,n):
     key=str(uuid.uuid4());session=sid(key)
     rows=['先把几件要紧事记稳：表弟小沈借了我 600 元买键盘，是他欠我；同事小沈垫付了 95 元打车费，是我欠他。','分清了：表弟小沈欠你 600 元；同事小沈垫付 95 元，是你欠他。','排期规矩：周四不要安排访谈，紧急排查除外。北库连接上限 2 台，南库连接上限 5 台。','记下了：周四禁排访谈（紧急排查除外），北库上限 2，南库上限 5。','路由器升级我只是打算下周再做，还没刷固件。今天实际做完的只有导出配置备份，端口号还是 48319。','明白，路由器刷固件只是计划未执行；实际完成的是配置备份导出，端口 48319。']
@@ -283,6 +293,7 @@ with fresh_database() as (db,url),tempfile.TemporaryDirectory() as tmp,Threading
             if not REAL:independent()
             if '--files' not in sys.argv:
                 for cap,n in [(7000,28),(14000,42)]:pressure(cap,n)
+                if REAL:transfer()
         if '--desktop' not in sys.argv:asyncio.run(qq())
     finally:s.shutdown()
 save(dest,report)
