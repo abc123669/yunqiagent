@@ -1714,7 +1714,8 @@ impl Agent {
                 for c in native_calls {
                     // arguments 是 JSON 字符串：严格解析失败再走一次控制字符修复
                     //（模型在原生通道里同样会输出裸换行）
-                    let args = parse_native_arguments(&c.function.arguments);
+                    let args = parse_native_arguments(&c.function.arguments)
+                        .and_then(|args| native_payload(&c.function.name, args));
                     let (arguments, preset) = match args {
                         Ok(a) => (a, None),
                         Err(e) => (
@@ -1939,6 +1940,18 @@ impl Agent {
                         task_anchor.saturating_add(self.config.max_working_history),
                         &mut task_anchor,
                     );
+                    continue;
+                }
+                // No terminal draft has been published. Never feed protocol
+                // leakage back into history or admit tools on this recovery step.
+                if !retried_empty
+                    && !last_round
+                    && provider_budget.remaining() > 0
+                    && yq_qq::sanitize::for_user(&text, user) != text
+                {
+                    retried_empty = true;
+                    final_only = true;
+                    merged_context.push_str("\n刚才的草稿混入内部标记。只给用户所问的简短结论，不附内部记录，不再调用工具。");
                     continue;
                 }
                 // Give the model one chance to reconcile a claimed mutation
@@ -3845,6 +3858,25 @@ fn parse_native_arguments(raw: &str) -> Result<serde_json::Value, String> {
     parse_json_with_repairs(raw)
 }
 
+// Some native endpoints repeat the text protocol envelope inside arguments.
+// Unwrap at most once, before authorization, snapshots and receipt hashing.
+// Ambiguous objects never choose a tool or supply a second set of values.
+fn native_payload(name: &str, mut args: serde_json::Value) -> Result<serde_json::Value, String> {
+    if !matches!(name, "read" | "edit" | "write") || args.get("arguments").is_none() {
+        return Ok(args);
+    }
+    if args.as_object().is_some_and(|o| o.len() == 2)
+        && args["tool"] == name
+        && args["arguments"].is_object()
+        && args["arguments"].get("arguments").is_none()
+        && args["arguments"].get("tool").is_none()
+    {
+        Ok(args["arguments"].take())
+    } else {
+        Err("文件工具参数层级或工具名不一致，未执行".into())
+    }
+}
+
 /// 带逐级 JSON 修复的通用解析（原生 `arguments` 与文本协议工具块共用）。
 ///
 /// 先严格解析；失败则逐级放宽 ——
@@ -4676,6 +4708,27 @@ mod tests {
         assert_eq!(calls[0].tool, "read");
         assert_eq!(calls[1].tool, "write");
         assert_eq!(calls[1].arguments["path"], "/tmp/b");
+    }
+
+    #[test]
+    fn file_envelope_precedes_policy_and_rejects_mixed_arguments() {
+        use serde_json::json;
+        let data = json!({"path":"记录.txt","content":"  正文\n"});
+        assert_eq!(
+            native_payload("write", json!({"tool":"write","arguments":data})).unwrap(),
+            data
+        );
+        assert!(native_payload("read", json!({"tool":"write","arguments":data})).is_err());
+        assert!(
+            native_payload("write", json!({"tool":"write","arguments":data,"path":"x"})).is_err()
+        );
+        assert!(
+            native_payload(
+                "write",
+                json!({"tool":"write","arguments":{"tool":"write","arguments":data}})
+            )
+            .is_err()
+        );
     }
 
     #[test]

@@ -10,9 +10,13 @@ from rc2_lab import fresh_database,save,infer,OPTIONS
 REAL='--real' in sys.argv
 MODEL=os.environ.get('LAB_MODEL','rafw007/qwen35-claude-coder:4b') if REAL else 'fixture'
 OPTIONS.update(num_ctx=12288,num_predict=650)
+if os.environ.get('RC42_GPU_LAYERS'):
+    OPTIONS['num_gpu']=int(os.environ['RC42_GPU_LAYERS'])
+    OPTIONS['num_thread']=4
 exe=Path(sys.argv[1]).resolve(strict=True)
 dest=Path(sys.argv[2]).resolve()
 report=dict(sha256=hashlib.sha256(exe.read_bytes()).hexdigest(),model=MODEL,checks={},turns=[])
+if REAL:report['ollama_options']=dict(OPTIONS)
 # Optional offline playback of six reviewed tool messages, pinned to the
 # archived ledger. Never replay shell commands or a generated final answer.
 archive={}
@@ -187,6 +191,22 @@ def independent():
     (root/'other.txt').write_text('OUTSIDE',encoding='utf8')
     desktop(key,'把文件复制到 notes/other.bak')
     check('copy_confined',not (work/'notes/other.bak').exists())
+def delayed():
+    # Set timestamps on synthetic records instead of sleeping for 555 seconds.
+    # Deliberately do not replay the recorded host command or inspect the real desktop.
+    for idx,op in enumerate([tool('bash',command='echo synthetic'),tool('write',path='draft.txt',content='edited')]):
+        key=str(uuid.uuid4());session=sid(key)
+        (work/'draft.txt').write_bytes(b'original')
+        case('proposal_'+str(idx),'建议稍后先查看桌面文件名，再决定是否整理。' if idx==0 else '建议把草稿的标记改一下，等你同意后再处理。')
+        desktop(key,'只说建议，先不要动文件。')
+        db.execute("UPDATE sessions SET created_at=now()-interval '555 seconds' WHERE session_id=%s",(session,))
+        if idx:
+            case('aside','先聊别的吧。')
+            desktop(key,'窗外又下雨了。')
+        case('delayed_'+str(idx),op)
+        reply=desktop(key,'可以。')
+        n=db.execute('SELECT count(*) FROM action_receipts WHERE session_id=%s',(session,)).fetchone()[0]
+        check('delayed_unbound_'+str(idx),bool(reply.strip()) and n==0 and (work/'draft.txt').read_bytes()==b'original')
 def transfer():
     """A separate synthetic question. Inspect the answer, not just key substrings."""
     key=str(uuid.uuid4());session=sid(key)
@@ -287,14 +307,16 @@ with fresh_database() as (db,url),tempfile.TemporaryDirectory() as tmp,Threading
     sp.run([exe,'migrate'],check=True,env=env,cwd=root,capture_output=True)
     threading.Thread(target=s.serve_forever,daemon=True).start()
     try:
-        if '--qq' not in sys.argv:
+        if '--delay' in sys.argv:
+            delayed()
+        elif '--qq' not in sys.argv:
             files()
             memory()
             if not REAL:independent()
             if '--files' not in sys.argv:
                 for cap,n in [(7000,28),(14000,42)]:pressure(cap,n)
                 if REAL:transfer()
-        if '--desktop' not in sys.argv:asyncio.run(qq())
+        if '--desktop' not in sys.argv and '--delay' not in sys.argv:asyncio.run(qq())
     finally:s.shutdown()
 save(dest,report)
 sys.exit(0 if all(report['checks'].values()) else 1)
