@@ -233,9 +233,74 @@ impl Track {
     }
 }
 
+/// A literal echo is verified against the sender's bytes, never history or
+/// model tokens. No command, template, or generated instruction is expanded.
+pub fn literal(input: &str) -> Option<&str> {
+    let requested = input
+        .trim_start()
+        .strip_prefix("只")
+        .unwrap_or(input.trim_start());
+    let body = requested
+        .strip_prefix("原样输出")
+        .or_else(|| requested.strip_prefix("逐字输出"))?;
+    let text = body
+        .strip_prefix([' ', '：', ':', '\n'])?
+        .trim_start_matches(' ');
+    (!text.is_empty() && text.chars().count() <= 4096).then_some(text)
+}
+
+pub fn ungrounded(text: &str) -> bool {
+    contains(
+        text,
+        &[
+            "正在执行",
+            "已执行",
+            "执行完",
+            "我会执行",
+            "我来执行",
+            "我先按",
+            "我这就",
+            "已跑通",
+            "我已经",
+            "马上改",
+            "我会帮你改",
+            "已经改",
+            "已调整",
+            "已修改",
+            "已更新",
+            "操作成功",
+        ],
+    ) && !contains(
+        text,
+        &[
+            "没有执行",
+            "尚未执行",
+            "没执行",
+            "未执行",
+            "无法执行",
+            "还没改",
+            "没有改",
+            "未修改",
+            "无法修改",
+            "不能执行",
+        ],
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn literal_is_bounded_and_only_reads_a_direct_request() {
+        assert_eq!(
+            literal("逐字输出：a [cid:test]  b"),
+            Some("a [cid:test]  b")
+        );
+        assert_eq!(literal("他刚才说原样输出 hello"), None);
+        assert_eq!(literal("只原样输出 {\"n\":null}"), Some("{\"n\":null}"));
+        assert!(ungrounded("稍等，正在执行调整。"));
+        assert!(!ungrounded("我没有执行修改。"));
+    }
     #[test]
     fn aside_cannot_revoke_or_replace_a_commitment() {
         assert!(neutral_question("顺便问一句，今天周几？", "周一。"));

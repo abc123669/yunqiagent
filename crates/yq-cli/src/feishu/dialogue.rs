@@ -189,6 +189,8 @@ fn split_for_delivery(request: &str, text: &str) -> Vec<String> {
         &[
             "分两条",
             "分三条",
+            "分四条",
+            "分成四条",
             "分条发",
             "分成两条",
             "分成三条",
@@ -200,7 +202,7 @@ fn split_for_delivery(request: &str, text: &str) -> Vec<String> {
             .split_inclusive('\n')
             .filter(|s| !s.trim().is_empty())
             .collect();
-        if (2..=3).contains(&parts.len()) {
+        if (2..=4).contains(&parts.len()) {
             return parts
                 .into_iter()
                 .flat_map(crate::telegram::split_reply)
@@ -453,6 +455,7 @@ mod tests {
         assert_eq!(split_for_delivery("分两条发", text).len(), 2);
         assert_eq!(split_for_delivery("不要分两条", text).len(), 1);
         assert_eq!(split_for_delivery("给我两行", text).len(), 1);
+        assert_eq!(split_for_delivery("分成四条发", "春\n夏\n秋\n冬").len(), 4);
     }
     #[test]
     fn stops_require_a_clear_instruction_and_questions_do_not_wait() {

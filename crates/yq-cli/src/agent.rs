@@ -1211,8 +1211,16 @@ impl Agent {
                 merged_context.push_str(&evidence);
             }
         }
+        // Verbatim text is a local data operation. Do not expose the
+        // supplied text to an external model or parse it as a tool call.
+        let literal = conversation.and_then(|_| crate::handoff::literal(user));
         let mut checked_claim = false;
+        let mut retried_empty = false;
         for iteration in 0..self.config.max_iterations {
+            if let Some(body) = literal {
+                final_text = body.to_owned();
+                break;
+            }
             // ── 中断检查：用户发了 /stop 就立即收手 ──
             if stop.is_stopped() {
                 tracing::info!("检测到中断请求，停止本轮任务");
@@ -1571,6 +1579,13 @@ impl Agent {
             // Empty native tool turns are valid. An empty final answer isn't consent to silence.
             if text.trim().is_empty() && response.first_tool_calls().is_empty() {
                 if conversation.is_some() {
+                    if tool_invocations == 0 && !retried_empty && !last_round {
+                        retried_empty = true;
+                        merged_context.push_str(
+                            "\n上一次返回为空。请给出可见的简短答复，若需操作请用当前声明的工具。",
+                        );
+                        continue;
+                    }
                     break;
                 }
                 final_text = "（模型未返回任何内容，请重试或换模型）".into();
@@ -1771,30 +1786,29 @@ impl Agent {
                 // Give the model one chance to reconcile a claimed mutation
                 // with an empty dispatch ledger. No draft has been published.
                 if conversation.is_some()
-                    && !checked_claim
-                    && !last_round
                     && tool_invocations == 0
                     && (crate::handoff::assent(user) || crate::handoff::resuming(user))
-                    && crate::presence::contains(
-                        &text,
-                        &[
-                            "执行完",
-                            "我会执行",
-                            "我这就",
-                            "我来执行",
-                            "我先按",
-                            "已执行",
-                            "成功",
-                            "已跑通",
-                            "我已经",
-                            "马上改",
-                            "我会帮你改",
-                        ],
-                    )
+                    && crate::handoff::ungrounded(&text)
                 {
-                    checked_claim = true;
-                    merged_context.push_str("\n核对后再答。当前渠道本轮没有执行任何操作，也没安排后台执行。用一句话概括你理解的计划与实际状态，不替用户承诺。");
-                    continue;
+                    if !checked_claim && !last_round {
+                        checked_claim = true;
+                        merged_context.push_str("\n核对后再答。当前渠道本轮没有执行任何操作，也没安排后台执行。请概括对方同意的具体内容和实际进度，并明确还没有改动。");
+                        continue;
+                    }
+                    if let Some(track) = track {
+                        let offers =
+                            crate::handoff::offers_before(&track.pool, track.session, track.source)
+                                .await?;
+                        if let [proposal] = offers.as_slice() {
+                            final_text = format!(
+                                "我理解你说的是这条提议：「{}」这次没有执行变更。",
+                                proposal
+                            );
+                            break;
+                        }
+                    }
+                    final_text = "这一步还没有执行，我没有拿到操作回执。".into();
+                    break;
                 }
                 final_text = text;
                 break;

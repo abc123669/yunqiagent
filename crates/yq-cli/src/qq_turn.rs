@@ -384,7 +384,10 @@ pub async fn run(
     };
     if reply.text.trim().is_empty() {
         tx.commit().await?;
-        return Ok(Outcome::notice(""));
+        if reply.leave_space {
+            return Ok(Outcome::notice(""));
+        }
+        anyhow::bail!("模型未提供可发送的答复");
     }
     let evidence = serde_json::json!({"tool_trace":reply.tool_trace,"delivery":"unknown","source_ids":source_ids,"memory_ids":referenced});
     let assistant: i64 = sqlx::query_scalar(
