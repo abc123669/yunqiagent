@@ -4723,7 +4723,7 @@ fn check_short_option_values(root: &Path, word: &Word) -> Result<(), ShellPathEs
         let value = match fragment.strip_prefix('-') {
             Some(rest) => {
                 let tail = rest.trim_start_matches(|c: char| c.is_ascii_alphanumeric());
-                if tail.starts_with(':') && tail.len() < rest.len() {
+                if tail.starts_with(':') && !tail.starts_with("::") && tail.len() < rest.len() {
                     &rest[rest.len() - tail.len() - 1..]
                 } else {
                     tail
