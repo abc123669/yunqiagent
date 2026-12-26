@@ -121,7 +121,9 @@ async fn request() -> Result<()> {
         memories.clone(),
         crate::agent::AgentConfig {
             streaming: true,
-            tool_protocol: yq_llm::ToolProtocol::Text,
+            tool_protocol: std::env::var("YQ_TOOL_PROTOCOL")
+                .map(|s| yq_llm::ToolProtocol::parse(&s))
+                .unwrap_or(yq_llm::ToolProtocol::Text),
             ..crate::agent::AgentConfig::default()
         },
         Some(pool.clone()),

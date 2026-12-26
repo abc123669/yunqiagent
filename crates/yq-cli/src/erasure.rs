@@ -61,6 +61,48 @@ fn normalized(t: &str) -> String {
         .flat_map(char::to_lowercase)
         .collect()
 }
+// A quoted fact may have an extra leading character (e.g. a verb) compared
+// with a legacy noun-phrase clause. Require the whole remaining clause,
+// sufficient length and one unique row. Never loosen a negation or a number.
+pub async fn unique_clause(
+    tx: &mut Tx<'_>,
+    scope: &str,
+    session: Uuid,
+    needle: &str,
+) -> Result<Option<String>> {
+    let Some(head) = needle.chars().next() else {
+        return Ok(None);
+    };
+    let short = &needle[head.len_utf8()..];
+    if !('一'..='龥').contains(&head)
+        || "不没无非别未否禁勿仅只限免从去已再原新".contains(head)
+        || short.chars().count() < 7
+        || short.contains(['，', '。', '；', ';', '|'])
+    {
+        return Ok(None);
+    }
+    // Do not infer a different object merely from a suffix. The owner
+    // must also have used the complete expression in the original history.
+    if !sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM sessions WHERE session_id=$1 AND role='user' AND (strpos(content,$2)>0 OR strpos(replace(content,'也',''),$2)>0))")
+        .bind(session).bind(needle).fetch_one(&mut **tx).await? {return Ok(None);}
+    let rows=sqlx::query_scalar::<_,String>("SELECT content FROM memories WHERE scope=$1 AND kind='user' AND strpos(content,$2)>0 LIMIT 2")
+        .bind(scope).bind(short).fetch_all(&mut **tx).await?;
+    Ok((rows.len() == 1
+        && rows[0]
+            .split(['。', '；', ';', '，', ',', '！', '？', '\n'])
+            .any(|s| s.trim() == short))
+    .then(|| short.to_owned()))
+}
+pub fn correct_clauses(text: &str, needle: &str, new: &str) -> String {
+    let Some(other) = Targets::new(needle).residual(text) else {
+        return new.to_string();
+    };
+    if other == text || new.contains(&other) {
+        return new.to_owned();
+    }
+    format!("{other}；{new}")
+}
+
 #[derive(Default)]
 struct Targets(BTreeSet<String>);
 impl Targets {
@@ -82,7 +124,13 @@ impl Targets {
             return false;
         }
         let t = normalized(text);
-        self.0.iter().any(|v| t.contains(v))
+        self.0.iter().any(|v| {
+            t.contains(v)
+                || (v.chars().count() >= 7
+                    && !v.contains('也')
+                    && t.contains('也')
+                    && t.replace('也', "").contains(v))
+        })
     }
     fn aliases(&mut self, text: &str) {
         // Only user-authored, explicit equivalences within a single statement.
@@ -196,6 +244,9 @@ pub async fn scrub(
                   AND right(d.chat_key,12) ~ '^[0-9a-f]{12}$'))")
             .bind(id).execute(&mut **tx).await?;
     }
+    // A handoff can paraphrase any source. Never reuse it across an epoch.
+    sqlx::query("UPDATE sessions SET tool_calls=tool_calls-'compact' WHERE session_id=$1 AND role='assistant' AND tool_calls ? 'compact'")
+        .bind(id).execute(&mut **tx).await?;
     // Receipts can quote another source. Invalidate all derived excerpts in this scope.
     sqlx::query("UPDATE action_receipts SET evidence='' WHERE session_id=$1 AND evidence<>''")
         .bind(id)
@@ -398,7 +449,7 @@ pub async fn scrub(
         if matched
             && kind != "session_summary"
             && !via_source
-            && meta["source"] == "user"
+            && (meta["source"] == "user" || (kind == "user" && meta.get("source").is_none()))
             && let Some(rest) = targets.residual(text)
         {
             sqlx::query("UPDATE memories SET content=$3,updated_at=now() WHERE scope=$1 AND id=$2")
@@ -507,6 +558,23 @@ pub async fn scrub(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn explicit_quoted_request_is_distinct_from_discussion() {
+        use crate::continuity::natural_forget;
+        assert_eq!(
+            natural_forget("请忘掉「旧柜号是三号」这件事吧。今天还下雨吗？"),
+            Some("旧柜号是三号")
+        );
+        for s in [
+            "忘掉“旧柜号”是什么意思？",
+            "忘掉“旧柜号”这条吗？",
+            "请忘掉“旧柜号”，先不要动",
+            "她说忘掉“旧柜号”",
+            "如果我说忘掉“旧柜号”呢",
+        ] {
+            assert_eq!(natural_forget(s), None, "{s}");
+        }
+    }
     #[test]
     fn preserve_unrelated_clause_and_literal_punctuation() {
         let mut t = Targets::new("旧 名");

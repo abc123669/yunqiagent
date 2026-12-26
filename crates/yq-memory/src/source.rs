@@ -90,6 +90,10 @@ pub(crate) async fn fence(
     }
 }
 
+pub fn active_input() -> Option<i64> {
+    ACTIVE.try_with(|s| s.input).ok().flatten()
+}
+
 pub(crate) fn ids() -> Vec<i64> {
     ACTIVE
         .try_with(|source| source.input)

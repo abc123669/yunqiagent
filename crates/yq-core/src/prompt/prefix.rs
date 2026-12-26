@@ -138,6 +138,20 @@ impl StaticPrefix {
         })
     }
 
+    /// Keep persona, system and policy bytes intact for small text-mode
+    /// deployments. Replace only the registry, never the caller's rules.
+    pub fn compact_registry(&self, schema: &str) -> Option<Self> {
+        let span = self.registry.clone()?;
+        let mut text = self.text.clone();
+        text.replace_range(span, schema);
+        Some(Self {
+            sha256: Self::hash(&text),
+            text,
+            registry: None,
+            protocol_end: 0,
+        })
+    }
+
     /// 计算字符串的 SHA256（十六进制小写）。
     fn hash(input: &str) -> String {
         let mut hasher = Sha256::new();

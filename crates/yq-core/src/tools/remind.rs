@@ -213,9 +213,10 @@ impl Tool for RemindTool {
         } = &mut op
         {
             *session_key = owner.clone();
-            if owner
-                .as_deref()
-                .is_some_and(|s| s.starts_with("feishu:") || s.starts_with("tg:"))
+            if self.remote_channel.load(Ordering::Relaxed)
+                || owner
+                    .as_deref()
+                    .is_some_and(|s| s.starts_with("feishu:") || s.starts_with("tg:"))
             {
                 *channel = "qq".into();
             }

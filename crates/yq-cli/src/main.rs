@@ -97,6 +97,13 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
+    /// 从原生 gzip 快照校验并恢复到一个新文件，不覆盖已有文件。
+    RestoreFile {
+        #[arg(long)]
+        backup: std::path::PathBuf,
+        #[arg(long)]
+        output: std::path::PathBuf,
+    },
     /// Windows 桌面客户端使用的 SSH / NDJSON 桥接（日志输出到 stderr）。
     DesktopStdio,
     /// 运行数据库迁移
@@ -569,15 +576,57 @@ enum HubAction {
     },
 }
 
+struct BackgroundStderr(Option<std::sync::mpsc::SyncSender<Vec<u8>>>);
+impl BackgroundStderr {
+    fn spawn() -> std::sync::mpsc::SyncSender<Vec<u8>> {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(128);
+        std::thread::spawn(move || {
+            use std::io::Write;
+            for line in rx {
+                if std::io::stderr().write_all(&line).is_err() {
+                    break;
+                }
+            }
+        });
+        tx
+    }
+}
+impl std::io::Write for BackgroundStderr {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        if let Some(tx) = &self.0 {
+            let _ = tx.try_send(b[..b.len().min(16384)].to_vec());
+            Ok(b.len())
+        } else {
+            std::io::stderr().write(b)
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        if self.0.is_none() {
+            std::io::stderr().flush()?;
+        }
+        Ok(())
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
+    // A supervisor can stop draining a child pipe. Do not block the
+    // WebSocket reactor (including pongs) on synchronous log writes.
+    let stderr = if std::env::args_os()
+        .nth(1)
+        .is_some_and(|s| s == "serve" || s == "serve-official")
+    {
+        Some(BackgroundStderr::spawn())
+    } else {
+        None
+    };
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .with_target(false)
-        .with_writer(std::io::stderr)
+        .with_writer(move || BackgroundStderr(stderr.clone()))
         .init();
 
     // 尝试加载 .env（缺失不报错；主要用于 CI / 临时调试）
@@ -586,6 +635,15 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
+        Command::RestoreFile { backup, output } => {
+            let tmp = output.with_file_name(format!(".{}.verified", uuid::Uuid::new_v4()));
+            yq_core::ops::restore_file(&backup, &tmp)?;
+            let publish = std::fs::hard_link(&tmp, &output);
+            std::fs::remove_file(tmp)?;
+            publish?;
+            println!("已恢复并校验 {}", output.display());
+            Ok(())
+        }
         Command::DesktopStdio => desktop::run().await,
         Command::Migrate => cmd_migrate().await,
         Command::Doctor => cmd_doctor().await,

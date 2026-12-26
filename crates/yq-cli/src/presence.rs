@@ -274,6 +274,10 @@ impl Policy {
                         "曾经",
                     ],
                 ));
+        let normalized_omission = t
+            .replace("不要忘了提醒", "别忘了提醒")
+            .replace("不要忘记提醒", "别忘记提醒");
+        let t = normalized_omission.as_str();
         let quoted = contains(
             t,
             &[
@@ -300,7 +304,13 @@ impl Policy {
                 "\x60",
             ],
         );
+        // A negated omission is a request, unlike a report about a missed reminder.
+        let missed = ["忘了提醒", "忘记提醒"].iter().any(|term| {
+            t.match_indices(term)
+                .any(|(at, _)| !t[..at].ends_with('别'))
+        });
         let remind = !quoted
+            && !missed
             && !contains(
                 t,
                 &[
@@ -309,7 +319,17 @@ impl Policy {
                     "他提醒我",
                     "她提醒我",
                     "不用提醒",
-                    "忘了提醒",
+                    "不提醒",
+                    "没让",
+                    "不让",
+                    "别给",
+                    "别替",
+                    "别帮",
+                    "不要再",
+                    "提醒过我",
+                    "说过",
+                    "不需要",
+                    "不必",
                     "为什么",
                     "之前提醒",
                     "记得提醒我的事",
@@ -344,6 +364,34 @@ impl Policy {
                 ],
             );
         let todo = !quoted
+            && !contains(
+                t,
+                &[
+                    "别加",
+                    "不加",
+                    "没有让",
+                    "没让",
+                    "别往",
+                    "别把",
+                    "别给",
+                    "不想",
+                    "取消",
+                    "他说",
+                    "她说",
+                    "怎么加",
+                    "如何加",
+                    "是不是",
+                    "是否",
+                    "打算",
+                    "考虑",
+                    "加了",
+                    "加过",
+                    "写过",
+                    "写了",
+                    "先问",
+                ],
+            )
+            && !t.contains(['"', '\''])
             && (t.contains("项")
                 || !t.contains('第')
                 || contains(t, &["待办", "清单", "任务列表", "打勾", "划掉", "勾掉"]))
@@ -397,6 +445,16 @@ impl Policy {
             })
             .cloned()
             .collect();
+        for t in &mut offered {
+            if t.function.name == "remind"
+                && let Ok(mut schema) = serde_json::from_str::<Value>(&t.function.parameters_json)
+                && let Some(fields) = schema["properties"].as_object_mut()
+            {
+                fields.remove("channel");
+                t.function.parameters_json = schema.to_string();
+                t.function.description = "只管理当前聊天的提醒，内容取自本次明确请求。".into();
+            }
+        }
         if self.recall || yq_memory::quotes::plan(input, &[]).deep {
             offered.extend(build_tools_array(&[ToolDefinition{name:"memory",description:"只读查本会话，quotes 查原话，around 按 id 展开，timeline 查变化。修订仅是历史。已有答案则直接说。",input_schema:r#"{"type":"object","properties":{"action":{"type":"string","enum":["search","history","list","quotes","around","timeline","catalog","relations"]},"query":{"type":"string"},"id":{"type":"integer"}},"required":["action"]}"#}]));
         }
@@ -445,6 +503,22 @@ impl Policy {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn remind_omission_is_not_past_tense() {
+        for s in ["后天要去山里\n别忘记提醒我带雨披", "请不要忘了提醒我续证"]
+        {
+            assert!(Policy::for_text(s, &[], true).remind);
+        }
+        for s in [
+            "你昨天忘记提醒我了",
+            "他忘了提醒我",
+            "先别提醒我续证",
+            "如果提醒我一次会怎样",
+            "不要提醒我还书",
+        ] {
+            assert!(!Policy::for_text(s, &[], true).remind);
+        }
+    }
     #[test]
     fn speaker_and_addressee_cannot_swap_names() {
         assert!(!names_agree("我叫星屿，你叫我榛子。", "星屿", "榛子"));

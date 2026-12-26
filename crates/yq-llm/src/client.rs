@@ -1748,7 +1748,11 @@ impl LlmClient {
                                 stream_finish_reason =
                                     ev.choices.first().and_then(|c| c.finish_reason.clone());
                                 let calls = tool_calls.finish();
-                                let has_output = sent_any || !calls.is_empty();
+                                // A reasoning-only length stop is a valid terminal event.
+                                // Preserve usage and the reason so the agent can budget one retry.
+                                let has_output = sent_any
+                                    || !calls.is_empty()
+                                    || stream_finish_reason.as_deref() == Some("length");
                                 let (error, class) = if has_output {
                                     (None, None)
                                 } else {

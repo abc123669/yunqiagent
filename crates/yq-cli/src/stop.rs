@@ -179,7 +179,7 @@ impl RollbackReport {
 ///   · 若操作前**不存在**该文件 → 删除它（撤销"新建"）
 ///   · 若操作前**存在** → 用备份产物恢复
 ///
-/// 备份产物是 tar.zst（见 `yq-core::ops`），这里用 `tar` 命令还原。
+/// 文件使用原生恢复，旧版目录包仍用 tar.zst。
 pub async fn rollback(journal: &OpJournal) -> RollbackReport {
     let mut report = RollbackReport::default();
 
@@ -241,6 +241,13 @@ fn delete_path(path: &Path) -> std::io::Result<()> {
 /// `tar -C <parent> -cf - <name> | zstd` 生成的（只含目标自身的相对路径），
 /// 因此还原时解到同一个 parent 目录即可覆盖。
 async fn restore_from_backup(backup: &Path, target: &Path) -> Result<(), String> {
+    if backup.extension().is_some_and(|s| s == "gz") {
+        let (b, t) = (backup.to_owned(), target.to_owned());
+        return tokio::task::spawn_blocking(move || yq_core::ops::restore_file(&b, &t))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string());
+    }
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
 
     let cmd = format!(
@@ -411,37 +418,36 @@ mod tests {
 
     /// 端到端：真实文件的备份 → 篡改 → 回滚（恢复原内容）。
     ///
-    /// 备份产物格式与 `yq-core::ops` 一致：`tar -C <parent> -cf - <name> | zstd`。
+    /// 使用真实队列，缺少 shell 时也必须通过。
     #[tokio::test]
     async fn rollback_restores_modified_file_from_backup() {
         let dir = std::env::temp_dir().join(format!("yq_stop_restore_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let target = dir.join("important.txt");
-        let backup = dir.join("important.tar.zst");
-
-        // 原始内容
+        use yq_core::ops::*;
         std::fs::write(&target, "原始内容").unwrap();
-
-        // 用与 ops.rs 相同的方式生成备份
-        let cmd = format!(
-            "tar -C {} -cf - {} | zstd -q -3 -o {}",
-            dir.to_string_lossy(),
-            "important.txt",
-            backup.to_string_lossy()
-        );
-        let st = tokio::process::Command::new("bash")
-            .arg("-c")
-            .arg(&cmd)
-            .status()
+        let queue = BackupQueue::spawn(BackupConfig {
+            backup_dir: dir.join("备份 with spaces"),
+            ..Default::default()
+        });
+        let op = DangerOp {
+            op_id: new_op_id(OpType::Edit),
+            op_type: OpType::Edit,
+            target: target.display().to_string(),
+            backup_state: BackupState::Pending,
+            backup_path: None,
+            notified: false,
+        };
+        let backup = queue
+            .enqueue_and_wait(op, target.clone())
             .await
-            .expect("备份命令应能执行");
-
-        if !st.success() || !backup.exists() {
-            eprintln!("跳过：环境缺少 tar/zstd，无法验证恢复路径");
-            let _ = std::fs::remove_dir_all(&dir);
-            return;
-        }
-
+            .unwrap()
+            .artifact
+            .unwrap();
+        let bad = backup.with_file_name(format!("invalid-{}.gz", "0".repeat(64)));
+        std::fs::copy(&backup, &bad).unwrap();
+        assert!(restore_from_backup(&bad, &target).await.is_err());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "原始内容");
         // 篡改文件
         std::fs::write(&target, "被改坏的內容").unwrap();
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "被改坏的內容");

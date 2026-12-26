@@ -5,7 +5,7 @@
 //!   · **不审批，直接执行**
 //!   · 执行前，将被操作的目录加入备份队列
 //!   · 备份**后台慢速**进行，6 小时窗口内完成即可（树莓派 CPU 弱）
-//!   · 压缩（zstd），按天归档：`~/.yunqiagent/backups/YYYY-MM-DD/<op_id>.tar.zst`
+//!   · 普通文件为带 SHA-256 校验的 gzip，目录沿用 tar.zst，按天归档。
 //!   · 保留策略：默认 7 天
 //!   · 后台 task 限制 CPU（nice）和 IO（ionice），不得影响交互响应
 //!
@@ -286,9 +286,15 @@ pub struct BackupConfig {
 
 impl Default for BackupConfig {
     fn default() -> Self {
-        let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+        let home = ["HOME", "USERPROFILE"]
+            .into_iter()
+            .filter_map(std::env::var_os)
+            .map(PathBuf::from)
+            .find(|p| p.is_absolute());
         Self {
-            backup_dir: PathBuf::from(home).join(".yunqiagent/backups"),
+            backup_dir: home
+                .map(|p| p.join(".yunqiagent/backups"))
+                .unwrap_or_default(),
             retention_days: 7,
             window: Duration::from_secs(6 * 60 * 60),
         }
@@ -352,17 +358,163 @@ impl BackupQueue {
     }
 }
 
+// Single files are streamed natively. No shell, archive entry paths or partial
+// destination writes. Verify the stored bytes before allowing the mutation.
+const FILE_CAP: u64 = 100 * 1024 * 1024;
+fn transfer(
+    mut src: impl std::io::Read,
+    mut dst: impl std::io::Write,
+    deadline: std::time::Instant,
+) -> std::io::Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    let mut buf = [0u8; 32768];
+    let mut size = 0u64;
+    loop {
+        if std::time::Instant::now() >= deadline {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        let n = src.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        size += n as u64;
+        if size > FILE_CAP {
+            return Err(std::io::Error::other("超过文件备份上限"));
+        }
+        dst.write_all(&buf[..n])?;
+        hash.update(&buf[..n]);
+    }
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+fn snapshot(src: &Path, dir: &Path, id: &str, window: Duration) -> std::io::Result<PathBuf> {
+    use std::fs::{self, File};
+    let deadline = std::time::Instant::now() + window;
+    let meta = fs::symlink_metadata(src)?;
+    if !meta.is_file() || meta.len() > FILE_CAP {
+        return Err(std::io::Error::other("只支持普通文件"));
+    }
+    let tmp = dir.join(format!(".{}.part", uuid::Uuid::new_v4()));
+    let mut options = File::options();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.create_new(true).write(true).open(&tmp)?;
+    let res = (|| {
+        let mut out = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+        let hash = transfer(File::open(src)?, &mut out, deadline)?;
+        out.finish()?.sync_all()?;
+        let verify = flate2::read::MultiGzDecoder::new(File::open(&tmp)?);
+        if transfer(verify, std::io::sink(), deadline)? != hash
+            || transfer(File::open(src)?, std::io::sink(), deadline)? != hash
+        {
+            return Err(std::io::Error::other("备份校验失败或源文件已变化"));
+        }
+        let dest = dir.join(format!("{id}-{hash}.gz"));
+        fs::rename(&tmp, &dest)?;
+        Ok(dest)
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    res
+}
+
+pub fn copy_new_file(src: &Path, dst: &Path) -> std::io::Result<u64> {
+    use std::fs::{self, File};
+    let deadline = std::time::Instant::now() + Duration::from_secs(600);
+    let meta = fs::symlink_metadata(src)?;
+    if !meta.is_file() || meta.len() > FILE_CAP {
+        return Err(std::io::Error::other("只支持上限内的普通文件"));
+    }
+    let tmp = dst.with_file_name(format!(".{}.copy", uuid::Uuid::new_v4()));
+    let mut options = File::options();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.create_new(true).write(true).open(&tmp)?;
+    let result = (|| {
+        let hash = transfer(File::open(src)?, &mut file, deadline)?;
+        file.sync_all()?;
+        drop(file);
+        if transfer(File::open(&tmp)?, std::io::sink(), deadline)? != hash
+            || transfer(File::open(src)?, std::io::sink(), deadline)? != hash
+        {
+            return Err(std::io::Error::other("副本校验失败"));
+        }
+        fs::hard_link(&tmp, dst)?;
+        Ok(meta.len())
+    })();
+    let _ = fs::remove_file(tmp);
+    result
+}
+
+pub fn restore_file(backup: &Path, target: &Path) -> std::io::Result<()> {
+    use std::fs::{self, File};
+    let hash = backup
+        .file_stem()
+        .and_then(|v| v.to_str())
+        .and_then(|s| s.rsplit('-').next())
+        .filter(|s| s.len() == 64)
+        .ok_or_else(|| std::io::Error::other("缺少文件校验值"))?;
+    let perm = match fs::symlink_metadata(target) {
+        Ok(m) if m.is_file() => Some(m.permissions()),
+        Ok(_) => return Err(std::io::Error::other("恢复目标不是普通文件")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    let tmp = target.with_file_name(format!(".{}.restore", uuid::Uuid::new_v4()));
+    let mut options = File::options();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.create_new(true).write(true).open(&tmp)?;
+    let res = (|| {
+        let input = flate2::read::MultiGzDecoder::new(File::open(backup)?);
+        if transfer(
+            input,
+            &mut file,
+            std::time::Instant::now() + Duration::from_secs(600),
+        )? != hash
+        {
+            return Err(std::io::Error::other("备份内容校验失败"));
+        }
+        if let Some(mode) = perm {
+            file.set_permissions(mode)?;
+        }
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, target)
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    res
+}
+
 /// 执行一次备份（在 worker task 中运行）。
 async fn run_backup(task: &BackupTask, config: &BackupConfig) -> BackupOutcome {
     let op_id = task.op.op_id.clone();
     let source = task.source.clone();
 
-    if !source.exists() {
+    if !source.exists()
+        || !config.backup_dir.is_absolute()
+        || !op_id
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+    {
         return BackupOutcome {
             op_id,
             state: BackupState::Failed,
             artifact: None,
-            error: Some(format!("源路径不存在: {}", source.display())),
+            error: Some(format!("备份目录、编号或源路径无效: {}", source.display())),
         };
     }
 
@@ -377,6 +529,26 @@ async fn run_backup(task: &BackupTask, config: &BackupConfig) -> BackupOutcome {
         };
     }
 
+    if source.is_file() {
+        let limit = config.window;
+        let tag = op_id.clone();
+        let result =
+            tokio::task::spawn_blocking(move || snapshot(&source, &out_dir, &tag, limit)).await;
+        return match result {
+            Ok(Ok(path)) => BackupOutcome {
+                op_id,
+                state: BackupState::Done,
+                artifact: Some(path),
+                error: None,
+            },
+            other => BackupOutcome {
+                op_id,
+                state: BackupState::Failed,
+                artifact: None,
+                error: Some(format!("文件备份失败 {other:?}")),
+            },
+        };
+    }
     let artifact = out_dir.join(format!("{}.tar.zst", op_id));
 
     // 低优先级：nice +19，ionice idle
@@ -464,6 +636,9 @@ async fn run_backup_command(
 
 /// 清理超过保留天数的备份目录。
 pub async fn cleanup_old_backups(config: &BackupConfig) -> Result<usize, std::io::Error> {
+    if !config.backup_dir.is_absolute() {
+        return Ok(0);
+    }
     let cutoff = Local::now().date_naive() - chrono::Duration::days(config.retention_days as i64);
     let mut removed = 0usize;
 
@@ -487,8 +662,9 @@ pub async fn cleanup_old_backups(config: &BackupConfig) -> Result<usize, std::io
 /// 生成操作 ID（含时间戳，**注意：此 ID 绝不进入 KV-cache 前缀**）。
 pub fn new_op_id(op_type: OpType) -> String {
     format!(
-        "{}-{}",
+        "{}-{}-{}",
         op_type.as_str(),
+        uuid::Uuid::new_v4(),
         Local::now().format("%Y%m%d%H%M%S%3f")
     )
 }

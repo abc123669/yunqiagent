@@ -317,6 +317,10 @@ async fn references(pool: &PgPool, id: Uuid, ingress: &Ingress<'_>) -> Result<Ve
 pub fn error(e: &anyhow::Error) -> Outcome {
     let cid = Uuid::new_v4();
     tracing::error!(%cid, "QQ turn failed: {}", yq_redact::redact_secrets(&format!("{e:#}")));
+    if e.to_string().starts_with("QQ 会话") || e.to_string().starts_with("旧会话尚未验证归属")
+    {
+        return Outcome::notice("会话绑定异常，请联系管理员核对。此次没有读写聊天记录。");
+    }
     Outcome::notice("刚才这一步中断了，结果还没确认。接着做之前我会先核对进度。")
 }
 
@@ -448,13 +452,22 @@ pub async fn run(
         messages.retain(|m| !seen.contains(m));
         fresh.as_str()
     };
-    if let Some(reply) = continuity::memory_command(pool, id, channel, text).await? {
+    let refs = references(pool, id, &ingress).await?;
+    let explicit = if private && refs.is_empty() {
+        direct_note(text)
+    } else {
+        None
+    };
+    let note = explicit.map(|body| format!("/记住 {body}"));
+    if refs.is_empty()
+        && let Some(reply) =
+            continuity::memory_command(pool, id, channel, note.as_deref().unwrap_or(text)).await?
+    {
         let mut guard = store.lock().await;
         guard.histories.remove(key);
         guard.agents.remove(key);
         return Ok(Outcome::notice(&reply));
     }
-    let refs = references(pool, id, &ingress).await?;
     let history = continuity::history_slice(
         pool,
         id,
@@ -518,7 +531,24 @@ pub async fn run(
     if private && refs.is_empty() {
         let proposal = crate::confirm::propose(text, &todos);
         let mut message = None;
-        if let Some(i) = proposal {
+        let mut append = serde_json::json!({"action":"write"});
+        crate::confirm::bind_append(text, &mut append, &todos);
+        let mut effect = None;
+        if policy.todo
+            && append["items"].is_array()
+            && crate::confirm::exact_update(text, &append, &todos)
+        {
+            let next: Vec<yq_core::tools::todo::TodoItem> =
+                serde_json::from_value(append["items"].take())?;
+            if next.len() <= yq_core::tools::todo::MAX_ITEMS
+                && let Some(last) = next.last()
+                && last.text.chars().count() <= yq_core::tools::todo::MAX_ITEM_CHARS
+            {
+                effect = Some("todo.write");
+                message = Some(format!("已加到待办里了：{}", last.text));
+                todos = next;
+            }
+        } else if let Some(i) = proposal {
             message = Some(format!(
                 "确认把第 {} 项「{}」标为已完成吗？",
                 i + 1,
@@ -543,7 +573,7 @@ pub async fn run(
         if let Some(body) = message {
             let mut tx = pool.begin().await?;
             continuity::persist(&mut tx, id, channel, revision + 1, &todos).await?;
-            let evidence = serde_json::json!({"offer":crate::confirm::receipt(proposal,revision),"delivery":"unknown","effect":if proposal.is_none(){Some("todo.done")}else{None}});
+            let evidence = serde_json::json!({"offer":crate::confirm::receipt(proposal,revision),"delivery":"unknown","effect":effect.or_else(||proposal.is_none().then_some("todo.done"))});
             let row=sqlx::query_scalar("INSERT INTO sessions(session_id,role,content,tool_calls) VALUES($1,'qq_pending',$2,$3) RETURNING id")
                 .bind(id).bind(&body).bind(evidence).fetch_one(&mut *tx).await?;
             tx.commit().await?;
@@ -661,6 +691,33 @@ async fn accepted(pool: &PgPool, id: Uuid, source: i64, messages: &[String]) -> 
         Ok(done)=>done,
         Err(e)=>{tracing::warn!("QQ receipt not committed: {}",yq_redact::redact_secrets(&e.to_string())); false}
     }
+}
+
+fn direct_note(input: &str) -> Option<&str> {
+    let s = input.trim().trim_end_matches(['。', '！', '!']);
+    let s = s.strip_prefix("请").unwrap_or(s);
+    let s = s.strip_prefix("帮我").unwrap_or(s);
+    let (head, body) = s.split_once(['：', ':', '，', ',', '\n'])?;
+    let body = body.trim();
+    (matches!(
+        head.trim(),
+        "记住" | "记一下" | "记下" | "记着" | "记下来" | "记到记忆里"
+    ) && !body.is_empty()
+        && !body.contains(['？', '?', '\n'])
+        && !crate::presence::contains(
+            body,
+            &[
+                "开玩笑",
+                "别记",
+                "不要记",
+                "不用记",
+                "先别",
+                "举例",
+                "假如",
+                "如果",
+            ],
+        ))
+    .then_some(body)
 }
 
 pub fn is_memory_command(input: &str) -> bool {

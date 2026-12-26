@@ -299,7 +299,11 @@ impl Window {
         let caps = limits.with_fallback();
         let output = requested
             .min(caps.output.unwrap_or(usize::MAX))
-            .min(caps.total.map(|n| (n / 4).max(1)).unwrap_or(usize::MAX))
+            .min(
+                caps.total
+                    .map(|n| (n / 4).max(2048.min(n / 3)).max(1))
+                    .unwrap_or(usize::MAX),
+            )
             .max(1);
         // An independent input-only ceiling already excludes generation.
         let ceiling = caps

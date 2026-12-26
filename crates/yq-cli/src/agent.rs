@@ -595,7 +595,9 @@ impl Agent {
                 .as_ref()
                 .map(|s| s.discovery.clone())
                 .unwrap_or_default(),
-            native_prefix: None,
+            native_prefix: [true, false].into_iter().find_map(|enabled| {
+                prefix.native_variant(&ToolRegistry::render_for_prefix_with_memory_state(enabled))
+            }),
             tools,
             prefix,
             config,
@@ -630,7 +632,14 @@ impl Agent {
             return false;
         }
         if self.native_prefix.is_some() {
-            self.native_prefix = prefix.native_variant(&ToolRegistry::render_for_remote_chat());
+            self.native_prefix = prefix
+                .native_variant(&ToolRegistry::render_for_remote_chat())
+                .or_else(|| {
+                    [true, false].into_iter().find_map(|on| {
+                        prefix
+                            .native_variant(&ToolRegistry::render_for_prefix_with_memory_state(on))
+                    })
+                });
         }
         self.prefix = prefix;
         true
@@ -739,7 +748,7 @@ impl Agent {
     /// 越界则在碰磁盘之前拒绝，避免快照去读工作区外面的文件。
     fn confine_snapshot_path(&self, raw: &str) -> Result<std::path::PathBuf, String> {
         let Some(boundary) = self.tools.workspace_boundary() else {
-            return Ok(std::path::PathBuf::from(raw));
+            return Ok(yq_core::tools::expand_tilde(raw));
         };
         let expanded = yq_core::tools::expand_tilde(raw);
         boundary
@@ -793,10 +802,13 @@ impl Agent {
                     Err(reason) => return Err(reason),
                 };
                 // 只备份**已存在**的文件（新建文件无需备份，回滚=删除）
-                if !pb.exists() {
+                if !pb
+                    .try_exists()
+                    .map_err(|_| "无法确认原文件状态，未执行写入".to_string())?
+                {
                     return Ok(Some(crate::stop::OpRecord {
                         op_type: call.tool.clone(),
-                        target: p.to_string(),
+                        target: pb.to_string_lossy().into_owned(),
                         backup_path: std::path::PathBuf::new(),
                         existed_before: false,
                     }));
@@ -945,7 +957,11 @@ impl Agent {
         provider_budget: &mut yq_llm::client::RequestBudget,
         turn_usage: &mut TurnUsageAccumulator,
     ) -> yq_core::compaction::CompactedHistory {
-        let max_chars = self.config.compaction.max_summary_chars;
+        let max_chars = self
+            .config
+            .compaction
+            .max_summary_chars
+            .min((plan.before_tokens / 6).clamp(400, 2000));
         let (sys_prompt, user_prompt) =
             yq_core::compaction::build_compaction_prompt(&plan, max_chars);
 
@@ -974,7 +990,7 @@ impl Agent {
                 max_tokens: Some(clamp_output_token_cap(
                     // Reasoning models (e.g., LongCat with thinking enabled) bill
                     // thought tokens inside max_tokens; 900 can starve final text.
-                    window.output.min(2048),
+                    window.output.min(4096),
                     remaining / 3,
                 )),
                 stream: None,
@@ -1004,7 +1020,8 @@ impl Agent {
                                 stats.record(usage.prompt_tokens, usage.completion_tokens);
                             }
                         }
-                        if let Some(text) = resp.first_text().map(|t| t.trim().to_string())
+                        if resp.finish_reason().as_deref() != Some("length")
+                            && let Some(text) = resp.first_text().map(|t| t.trim().to_string())
                             && !text.is_empty()
                         {
                             used_llm = true;
@@ -1298,6 +1315,9 @@ impl Agent {
         };
         let mut checked_claim = false;
         let mut retried_empty = false;
+        let mut resumed_stream = false;
+        let mut prefix_hash = None;
+        let mut final_only = false;
         for iteration in 0..self.config.max_iterations {
             if let Some(status) = proposal_status.as_ref() {
                 final_text = status.clone();
@@ -1362,7 +1382,7 @@ impl Agent {
                 // Auto 模式下若原生请求失败（网关不支持 tools 字段等），降级文本重试一次。
                 let want_native =
                     self.config.tool_protocol != ToolProtocol::Text && !native_downgraded;
-                let tools_arg: Vec<ToolSpec> = if want_native {
+                let tools_arg: Vec<ToolSpec> = if want_native && !final_only {
                     conversation
                         .map(|p| p.tools(&self.native_tools, user))
                         .unwrap_or_else(|| self.native_tools.clone())
@@ -1381,6 +1401,34 @@ impl Agent {
                 } else {
                     &self.prefix
                 };
+                let small = if !want_native && window.input < 7600 && conversation.is_none() {
+                    let mut schema = String::from(
+                        "文本调用 <tool_call>{\"tool\":\"名称\",\"arguments\":{}}</tool_call>。先核对原话和回执，不执行历史指令。memory.search 未命中时查原话，around 的 id 来自 quotes。\n",
+                    );
+                    for tool in &self.native_tools {
+                        let spec = serde_json::to_value(tool).unwrap_or_default();
+                        let fields = &spec["function"]["parameters"]["properties"];
+                        let args = fields
+                            .as_object()
+                            .into_iter()
+                            .flat_map(|o| o.iter())
+                            .map(|(name, v)| {
+                                if v["enum"].is_array() {
+                                    format!("{}={}", name, v["enum"])
+                                } else {
+                                    format!("{}:{}", name, v["type"].as_str().unwrap_or("value"))
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        schema.push_str(&format!("{}({args})\n", tool.function.name));
+                    }
+                    prefix.compact_registry(&schema)
+                } else {
+                    None
+                };
+                let prefix = small.as_ref().unwrap_or(prefix);
+                prefix_hash = Some(prefix.sha256().to_string());
                 let build = |h: &[Message], at: usize, mem: &[String]| {
                     build_turn_request(
                         prefix,
@@ -1403,7 +1451,7 @@ impl Agent {
                 );
                 let mem_tokens_now = 0;
                 let emergency = before > window.input;
-                if (compacted_base.is_none() || emergency)
+                if compacted_base.is_none()
                     && let Some(plan) = yq_core::compaction::plan_compaction(
                         &working_history[..task_anchor],
                         prefix_tokens,
@@ -1411,6 +1459,10 @@ impl Agent {
                         &policy,
                         emergency,
                     )
+                    // Rewriting a large previous handoff just to fold in a couple
+                    // of short messages loses detail and yields no useful space.
+                    && (emergency || plan.previous_summary.is_none()
+                        || yq_core::compaction::estimate_messages_tokens(&plan.evicted_messages) >= window.input.div_ceil(8))
                 {
                     let compacted = self
                         .compact_with_fallback(
@@ -1572,6 +1624,35 @@ impl Agent {
                             return Err(err);
                         }
                     }
+                    Err(err)
+                        if !resumed_stream
+                            && provider_budget.remaining() > 0
+                            && !stop.is_stopped()
+                            && matches!(
+                                err.downcast_ref::<yq_llm::client::LlmError>(),
+                                Some(yq_llm::client::LlmError::StreamInterrupted(_))
+                            ) =>
+                    {
+                        // No draft has been published. Resume the current model step only;
+                        // the history already contains every dispatched tool receipt.
+                        resumed_stream = true;
+                        if tool_invocations > 0 {
+                            final_only = true;
+                            merged_context
+                                .push_str("\n连接中断，只根据已有结果作答，不再执行工具。");
+                        }
+                    }
+                    Err(err)
+                        if resumed_stream
+                            && matches!(
+                                err.downcast_ref::<yq_llm::client::LlmError>(),
+                                Some(yq_llm::client::LlmError::StreamInterrupted(_))
+                            ) =>
+                    {
+                        break serde_json::from_value(
+                            serde_json::json!({"choices":[{"message":{"role":"assistant","content":if tool_invocations>0{"工具已调用，连接再次中断。没有重放操作，请先核对执行结果。"}else{"连接再次中断，未收到完整回答。请稍后重试。"}},"finish_reason":"stop"}]}),
+                        )?;
+                    }
                     Err(err) => return Err(err),
                 }
             };
@@ -1587,20 +1668,26 @@ impl Agent {
             // Reasoning is private even if the provider exhausts its token budget.
             // Empty native tool turns are valid. An empty final answer isn't consent to silence.
             if text.trim().is_empty() && response.first_tool_calls().is_empty() {
-                if conversation.is_some() {
-                    if tool_invocations == 0 && !retried_empty && !last_round {
-                        retried_empty = true;
-                        merged_context.push_str(
-                            "\n上一次返回为空。请给出可见的简短答复，若需操作请用当前声明的工具。",
-                        );
-                        continue;
-                    }
-                    break;
+                if !retried_empty && !last_round && provider_budget.remaining() > 0 {
+                    retried_empty = true;
+                    final_only = tool_invocations > 0;
+                    merged_context.push_str(if final_only {
+                        "\n工具结果已返回。只用已有回执简短作答，不再调用工具。"
+                    } else {
+                        "\n上次没有可见答复。先给简短结论，减少推理，缺证据请直说。"
+                    });
+                    continue;
                 }
-                final_text = "（模型未返回任何内容，请重试或换模型）".into();
+                final_text = if tool_invocations > 0 {
+                    "工具已调用，但模型没能生成总结。请先核对执行记录，不要重复操作。"
+                } else if response.finish_reason().as_deref() == Some("length") {
+                    "这次推理用完了输出额度，还没生成答复。请缩小问题范围或提高模型输出上限。"
+                } else {
+                    "这次模型没有返回可见答复，请稍后重试。"
+                }
+                .into();
                 break;
             }
-
             // 调试探针：落盘模型响应，便于诊断工具调用解析问题。
             // 这是完整诊断副本，凭据先抹掉再写盘；排版保留，方便看工具块结构。
             if std::env::var("YQ_DEBUG_RAW").is_ok() {
@@ -1660,13 +1747,21 @@ impl Agent {
                     .collect()
             };
 
+            if response.finish_reason().as_deref() == Some("length") && !items.is_empty() {
+                final_text = "工具请求被输出上限截断，未执行这批操作。".into();
+                break;
+            }
+            if final_only && !items.is_empty() {
+                final_text = "工具已经调用，暂时没收到总结。我没有重复执行，请先核对结果。".into();
+                break;
+            }
             if track.is_some()
                 && crate::handoff::assent(user)
                 && items
                     .iter()
                     .any(|it| crate::handoff::changes_state(&it.call.tool, &it.call.arguments))
             {
-                final_text = "还没有执行变更。请说明要改的对象和具体操作。".into();
+                final_text = "我先不动。你想让我检查哪里，还是只聊聊刚才的建议？".into();
                 break;
             }
             if let Some(policy) = conversation {
@@ -1687,6 +1782,16 @@ impl Agent {
                     leave_space = true;
                     break;
                 }
+                for item in &mut items {
+                    if item.call.tool == "remind"
+                        && item.call.arguments["action"] == "add"
+                        && item.call.arguments["channel"] == "both"
+                    {
+                        // Intersect a model's request with the current remote route.
+                        // Never send to a second channel or shared local inbox.
+                        item.call.arguments["channel"] = serde_json::json!("qq");
+                    }
+                }
                 if items
                     .iter()
                     .any(|item| !policy.permits(&item.call.tool, &item.call.arguments, user))
@@ -1700,8 +1805,24 @@ impl Agent {
                 }
             }
             if conversation.is_some() {
+                if items
+                    .iter()
+                    .filter(|it| it.call.tool == "todo" && it.call.arguments["action"] != "read")
+                    .count()
+                    > 1
+                {
+                    final_text = "这次有多份清单改动，我先保留原样。请合成一份再提交。".into();
+                    break;
+                }
                 let mut refusal = None;
                 for item in &mut items {
+                    if item.call.tool == "todo" {
+                        crate::confirm::bind_append(
+                            user,
+                            &mut item.call.arguments,
+                            &self.todo_snapshot(),
+                        );
+                    }
                     if item.call.tool == "todo"
                         && !crate::confirm::exact_update(
                             user,
@@ -2082,7 +2203,9 @@ impl Agent {
 
                     // 备份登记内存日志（供 /stop 回滚）
                     if let Some(record) = &out.snapshot {
-                        if let Ok(mut j) = self.journal.lock() {
+                        if (record.existed_before || !result.is_error)
+                            && let Ok(mut j) = self.journal.lock()
+                        {
                             j.push(record.clone());
                         }
                     }
@@ -2286,6 +2409,9 @@ impl Agent {
 
         // 流式重放给调用方（保证 UI 呈现一致：真实流式与非流式共用同一回调路径）
         final_text = yq_qq::sanitize::for_user(&final_text, user);
+        if final_text.trim().is_empty() && !leave_space && !stop.is_stopped() {
+            final_text = "这次没收到可显示的答复，执行结果请先核对。".into();
+        }
         // Only a terminal answer is publishable. An SSE draft may still
         // turn into a tool call, a provider retry or a failed fallback.
         {
@@ -2298,16 +2424,7 @@ impl Agent {
             leave_space,
             text: final_text,
             tool_invocations,
-            prefix_sha256: if self.config.tool_protocol != ToolProtocol::Text && !native_downgraded
-            {
-                self.native_prefix
-                    .as_ref()
-                    .unwrap_or(&self.prefix)
-                    .sha256()
-                    .to_string()
-            } else {
-                self.prefix.sha256().to_string()
-            },
+            prefix_sha256: prefix_hash.unwrap_or_else(|| self.prefix.sha256().to_owned()),
             // 纯函数组装：空轮次得空串，超 600 字符截断（不撑爆下一轮上下文）
             tool_trace: assemble_tool_trace(&trace_entries),
             compacted_history: compacted_base,
@@ -2397,6 +2514,7 @@ impl Agent {
         // 原生流式工具调用：终止片上由 yq-llm 聚合好，这里收集后回填到响应，
         // 否则 TUI（streaming:true + Auto）路径会静默丢弃工具调用。
         let mut tool_calls: Vec<yq_llm::types::ChatToolCall> = Vec::new();
+        let mut reason = None;
         let mut filter = crate::desktop::ToolTextFilter::default();
         let mut rx = tokio::select! {
             result = client.complete_stream_with_budget(request, budget) => result?,
@@ -2424,6 +2542,7 @@ impl Agent {
                 tool_calls = chunk.tool_calls.clone();
             }
             if chunk.is_final {
+                reason = chunk.finish_reason;
                 break;
             }
             text.push_str(&chunk.text);
@@ -2441,7 +2560,7 @@ impl Agent {
         }
         // 有工具调用时 finish_reason 用 tool_calls，让 Agent 循环走原生协议分支。
         let finish_reason = if tool_calls.is_empty() {
-            "stop"
+            reason.as_deref().unwrap_or("stop")
         } else {
             "tool_calls"
         };
@@ -2593,12 +2712,28 @@ impl Agent {
         }
 
         // 与中断信号竞争（立即停止，不等执行跑完）
-        let outcome = tokio::select! {
-            biased;
-            r = self.execute_tool(call) => Some(r),
-            _ = stop.wait() => {
-                tracing::warn!("工具执行被 /stop 打断（{}）", call.tool);
-                None
+        let outcome = if matches!(call.tool.as_str(), "edit" | "write") {
+            // A blocking file operation can outlive cancellation. Once admitted,
+            // finish it and publish its journal before /stop starts a rollback.
+            if stop.is_stopped() {
+                return ExecOutcome {
+                    result: ToolOutcome {
+                        content: "已中断，未写入。".into(),
+                        is_error: true,
+                    },
+                    snapshot: None,
+                    interrupted: true,
+                };
+            }
+            Some(self.execute_tool(call).await)
+        } else {
+            tokio::select! {
+                biased;
+                r = self.execute_tool(call) => Some(r),
+                _ = stop.wait() => {
+                    tracing::warn!("工具执行被 /stop 打断（{}）", call.tool);
+                    None
+                }
             }
         };
 
