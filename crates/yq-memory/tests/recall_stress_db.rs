@@ -85,7 +85,7 @@ async fn recall_accuracy_precision_cost_and_latency() {
         if ids.iter().take(3).any(|id| *id == want_id) {
             hits_top3 += 1;
         }
-        if ids.iter().any(|id| *id == want_id) {
+        if ids.contains(&want_id) {
             hits_top5 += 1;
         }
         for h in &hits {

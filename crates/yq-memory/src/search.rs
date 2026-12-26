@@ -37,6 +37,12 @@
 //! **可选自建镜像优化项**（详见 `docs/chinese-retrieval-eval.md`；历史迁移
 //! `001_init.sql` 保持只读不可变，以保证既有部署的 sqlx checksum 兼容）。
 //!
+//! 第四路（子串路）不依赖任何 PG 扩展：把最近 [`CJK_SUBSTRING_WINDOW`] 行
+//! 拉进 Rust，用字符 bigram 集合的重叠率打分并参与 RRF 融合。重叠率按词元
+//! **稀有度加权**（[`token_idf`]）：窗口里几乎每条都有的词元（「用户」「设置」）
+//! 权重低，只出现在少数几条上的词元（「暗色主题」）权重高 —— 否则泛泛而谈的
+//! 记录会把真正相关的那条挤下去。
+//!
 //! **上限与演进点**：`CJK_SUBSTRING_WINDOW = 500`（按 id 倒序扫描最近 500 行）
 //! 覆盖个人高频热记忆；超出 500 行的冷历史记忆由向量路（HNSW 全表索引）兜底。
 //! 当单库记忆超过 1 万行且未启用向量索引时，再评估按需引入 `pg_trgm` GIN 索引
@@ -375,6 +381,77 @@ pub fn bigrams(s: &str) -> Vec<String> {
 /// 若除以长句全长会掉到 0.05，永远排不过别的记录）。
 const LENGTH_PENALTY_FLOOR: f64 = 0.5;
 
+/// 词元稀有度（IDF-lite）：窗口内越少见越值钱。
+///
+/// `idf = ln(1 + N / (1 + df))`：`df = 0` 的极端情况也不会除零（虽然那种词元
+/// 根本不会参与打分）。这个公式只用于**给查询词元排权重**，不改变
+/// 「命中 / 未命中」的判定 —— 一条记忆是否进第四路仍由重叠是否为零决定。
+pub fn token_idf(window_size: usize, doc_freq: usize) -> f64 {
+    let n = window_size.max(1) as f64;
+    let df = doc_freq as f64;
+    (1.0 + n / (1.0 + df)).ln()
+}
+
+/// 按词元稀有度加权的子串打分（**纯函数**）。
+///
+/// 与 [`substring_overlap_score`] 的唯一区别是分子分母都换成**加权**的：
+///
+/// ```text
+/// overlap = Σ idf(t) [t ∈ candidate] / Σ idf(t) [t ∈ query]
+/// ```
+///
+/// 为什么需要它：个人记忆里「用户」「设置」这类词几乎每条都有，而
+/// 「暗色主题」「7428」只出现在少数几条上。等权重时，「命中一个常见词元」
+/// 与「命中一个稀有词元」得分一样，检索就会把泛泛而谈的记录排到真正相关
+/// 的记录前面 —— 这正是清单里「召回质量」那一条。
+///
+/// `idf` 缺失的词元按等权 1.0 计（退化为旧行为）。
+pub fn substring_overlap_score_weighted(
+    query_bigrams: &[String],
+    candidate: &Candidate,
+    idf: &std::collections::BTreeMap<String, f64>,
+) -> Option<f64> {
+    if query_bigrams.is_empty() {
+        return None;
+    }
+    let cand_bigrams = bigrams(&candidate.content);
+    if cand_bigrams.is_empty() {
+        return None;
+    }
+
+    let cand_set: std::collections::BTreeSet<&str> =
+        cand_bigrams.iter().map(|s| s.as_str()).collect();
+    let q_set: std::collections::BTreeSet<&str> =
+        query_bigrams.iter().map(|s| s.as_str()).collect();
+
+    let weight = |token: &str| idf.get(token).copied().unwrap_or(1.0).max(0.0);
+
+    let total: f64 = q_set.iter().map(|t| weight(t)).sum();
+    if total <= 0.0 {
+        return None;
+    }
+    let hit: f64 = q_set
+        .iter()
+        .filter(|t| cand_set.contains(*t))
+        .map(|t| weight(t))
+        .sum();
+    if hit <= 0.0 {
+        return None;
+    }
+
+    let overlap = (hit / total).min(1.0);
+
+    // 长度归一（BM25-lite）：命中词元数 / 双方词元数均值，夹在 [FLOOR, 1]
+    let q_len = q_set.len() as f64;
+    let c_len = cand_bigrams.len() as f64; // 候选按出现次数计（重复词元轻微稀释）
+    let norm = (q_len / ((q_len + c_len) / 2.0)).clamp(LENGTH_PENALTY_FLOOR, 1.0);
+
+    let imp = (1.0 + (f64::from(candidate.importance) - 0.5) * 0.4).max(0.0);
+
+    let score = overlap * norm * imp;
+    if score > 0.0 { Some(score) } else { None }
+}
+
 /// 子串路打分（**纯函数**）：bigram 重叠率 × importance 加权。
 ///
 /// ```text
@@ -708,20 +785,60 @@ impl Searcher {
 /// 名次来自**实际命中**（分数 `> 0`）的候选，按分数降序、同分按 id 升序
 /// （与 [`rank_by`] 一致的可复现规则）。未命中的候选完全退出第四路，
 /// 不影响它们在其它路的名次。
+///
+/// **一条记忆只占一个名次**：`candidates` 来自四路 `UNION ALL`，同一条记忆可能
+/// 有多行 —— 时间路取最近 50 条、子串窗取最近 500 条，两个集合高度重叠，
+/// 一条记忆同时落进这两路就会出现两次。若不去重，它会连占两个名次：后面的
+/// 记忆整体往后挤，它自己的名次又会被后写的那一行覆盖成更差的
+/// （[`rrf_fuse`] 里 `table.entry(id).3 = Some(rank)` 是后写覆盖，不是取最优），
+/// 「谁该排在前面」因此被重复行污染。
 pub fn score_substring_window(
     candidates: &[Candidate],
     route_ranks: &[(i64, i32, usize)],
     query_bigrams: &[String],
 ) -> Vec<(i64, usize)> {
-    let mut scored: Vec<(i64, f64)> = candidates
+    use std::collections::BTreeSet;
+
+    // 只在本路窗口（route 3）内打分，避免与其它路的集合混淆
+    let window: BTreeSet<i64> = route_ranks
         .iter()
-        // 只在本路窗口（route 3）内打分，避免与其它路的集合混淆
-        .filter(|c| {
-            route_ranks
-                .iter()
-                .any(|(id, route, _)| *id == c.id && *route == 3)
-        })
-        .filter_map(|c| substring_overlap_score(query_bigrams, c).map(|s| (c.id, s)))
+        .filter(|(_, route, _)| *route == 3)
+        .map(|(id, _, _)| *id)
+        .collect();
+
+    // 每个 id 只打分一次（见「一条记忆只占一个名次」）
+    let mut seen: BTreeSet<i64> = BTreeSet::new();
+    let in_window: Vec<&Candidate> = candidates
+        .iter()
+        .filter(|c| window.contains(&c.id))
+        .filter(|c| seen.insert(c.id))
+        .collect();
+
+    // 词元稀有度：先数一遍这条窗口里每个查询词元出现在多少条记忆里，
+    // 再按 `token_idf` 折成权重。窗口很小或词元都同样常见时，权重趋于一致，
+    // 打分退化成等权（与旧行为一致）。
+    let idf = {
+        let mut doc_freq: std::collections::BTreeMap<String, usize> =
+            std::collections::BTreeMap::new();
+        let q_set: BTreeSet<&String> = query_bigrams.iter().collect();
+        for candidate in &in_window {
+            let cand_set: BTreeSet<String> = bigrams(&candidate.content).into_iter().collect();
+            for token in &q_set {
+                if cand_set.contains(*token) {
+                    *doc_freq.entry((*token).clone()).or_insert(0) += 1;
+                }
+            }
+        }
+        let window_size = in_window.len();
+        doc_freq
+            .into_iter()
+            .map(|(token, df)| (token, token_idf(window_size, df)))
+            .collect::<std::collections::BTreeMap<String, f64>>()
+    };
+
+    let mut scored: Vec<(i64, f64)> = in_window
+        .into_iter()
+        .filter_map(|c| substring_overlap_score_weighted(query_bigrams, c, &idf).map(|s| (c.id, s)))
         .collect();
 
     scored.sort_by(|a, b| {
@@ -1038,11 +1155,105 @@ mod tests {
     }
 
     #[test]
+    fn token_idf_rewards_rare_tokens() {
+        // 同一窗口里，出现 1 次比出现 4 次更值钱，且永远为正
+        let rare = token_idf(10, 1);
+        let common = token_idf(10, 4);
+        assert!(rare > common, "稀有词元权重应更高：{rare} vs {common}");
+        assert!(common > 0.0);
+        // 窗口为空/词元从未出现也不炸、不除零
+        assert!(token_idf(0, 0) > 0.0);
+    }
+
+    #[test]
+    fn rare_token_beats_a_common_one_in_the_substring_route() {
+        // 真实问题：用户问「设置暗色」，一条记忆只命中常见的「设置」，
+        // 另一条只命中稀有的「暗色」。等权重时两者重叠都是 1/3，排序靠 id
+        // 撞运气；按稀有度加权后，命中稀有词元的那条必须排前面。
+        let candidates = vec![
+            cand_with_content(1, "用户设置面板", 0.5),
+            cand_with_content(2, "暗色主题", 0.5),
+            cand_with_content(3, "设置里的一栏", 0.5),
+            cand_with_content(4, "设置里的二栏", 0.5),
+            cand_with_content(5, "设置里的三栏", 0.5),
+        ];
+        let route_ranks: Vec<(i64, i32, usize)> = (1..=5).map(|id| (id, 3, id as usize)).collect();
+        let q = bigrams("设置暗色"); // 设置 / 置暗 / 暗色
+        let ranks = score_substring_window(&candidates, &route_ranks, &q);
+
+        assert_eq!(ranks[0].0, 2, "命中稀有词元「暗色」的应排第一：{ranks:?}");
+        assert!(
+            ranks.iter().position(|(id, _)| *id == 1) < ranks.iter().position(|(id, _)| *id == 3),
+            "同为常见词元命中时，仍按原有次序（id 小者在前）：{ranks:?}"
+        );
+    }
+
+    #[test]
+    fn weighted_scoring_still_rejects_zero_overlap_and_keeps_empty_idf_working() {
+        let idf = std::collections::BTreeMap::new(); // 空权重表 = 等权（旧行为）
+        let q = bigrams("用户偏好");
+        assert!(
+            substring_overlap_score_weighted(&q, &cand_with_content(1, "无关内容", 0.5), &idf)
+                .is_none(),
+            "零重叠必须退出本路"
+        );
+        let score =
+            substring_overlap_score_weighted(&q, &cand_with_content(2, "用户偏好", 0.5), &idf)
+                .expect("完全命中有分");
+        let legacy = substring_overlap_score(&q, &cand_with_content(2, "用户偏好", 0.5))
+            .expect("旧函数同样有分");
+        assert!((score - legacy).abs() < 1e-9, "空权重表应与旧打分逐字一致");
+    }
+
+    #[test]
     fn score_substring_window_ignores_non_route3_rows() {
         // 只在时间路（route 2）出现的候选不得进入第四路名次
         let candidates = vec![cand_with_content(7, "用户偏好", 0.5)];
         let route_ranks: Vec<(i64, i32, usize)> = vec![(7, 2, 1)];
         let q = bigrams("用户偏好");
         assert!(score_substring_window(&candidates, &route_ranks, &q).is_empty());
+    }
+
+    #[test]
+    fn substring_window_scores_each_memory_once() {
+        // 真实候选里同一条记忆会出现两次：一条 SQL 的 UNION ALL 把时间路（最近 50 条）
+        // 与子串窗（最近 500 条）并在一起，两个集合高度重叠。这里显式构造这种重复。
+        let hit = cand_with_content(1, "部署端口是 7428", 0.5);
+        let candidates = vec![
+            hit.clone(), // 子串窗（route 3）那一行
+            hit,         // 时间路（route 2）那一行
+            cand_with_content(2, "部署端口是 7428", 0.5),
+        ];
+        let route_ranks: Vec<(i64, i32, usize)> = vec![(1, 3, 1), (1, 2, 1), (2, 3, 2)];
+        let q = bigrams("部署端口"); // 部署 / 署端 / 端口
+        let ranks = score_substring_window(&candidates, &route_ranks, &q);
+
+        assert_eq!(
+            ranks,
+            vec![(1, 1), (2, 2)],
+            "重复候选不得连占两个名次，也不得把后面的记忆往后挤：{ranks:?}"
+        );
+    }
+
+    #[test]
+    fn substring_window_duplicate_rows_do_not_shift_later_ranks() {
+        // 三条都命中，其中 2 号在候选里出现两次（route 2 + route 3）。
+        // 名次必须是密集的 1/2/3，而不是 1/2/3/4（4 号位置被重复行占掉）。
+        let dup = cand_with_content(2, "用户偏好：暗色主题", 0.5);
+        let candidates = vec![
+            cand_with_content(1, "用户偏好：暗色主题", 0.5),
+            dup.clone(),
+            dup,
+            cand_with_content(3, "用户偏好：暗色主题", 0.5),
+        ];
+        let route_ranks: Vec<(i64, i32, usize)> = vec![(1, 3, 1), (2, 3, 2), (2, 2, 1), (3, 3, 3)];
+        let q = bigrams("用户偏好");
+        let ranks = score_substring_window(&candidates, &route_ranks, &q);
+        let ids: Vec<i64> = ranks.iter().map(|(id, _)| *id).collect();
+        assert_eq!(ids, vec![1, 2, 3], "重复行不能挤掉别人的名次：{ranks:?}");
+        assert!(
+            ranks.iter().enumerate().all(|(i, (_, r))| *r == i + 1),
+            "名次必须从 1 开始且密集：{ranks:?}"
+        );
     }
 }

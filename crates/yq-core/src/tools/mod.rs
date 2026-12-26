@@ -11,6 +11,7 @@
 //!   · 工具**结果**只能进入动态区，绝不出现在固定区
 //!   · 所有标识符 snake_case
 
+pub mod ask;
 pub mod ask_user;
 pub mod bash;
 pub mod delegate;
@@ -20,9 +21,12 @@ pub mod fetch;
 pub mod memory;
 pub mod notify;
 pub mod read;
+#[allow(dead_code)]
 mod regex_engine;
+pub mod remind;
 pub mod search;
 pub mod shell_guard;
+pub mod time;
 pub mod timezone;
 pub mod todo;
 pub mod write;
@@ -132,10 +136,57 @@ pub trait Tool: Send + Sync {
 /// 五工具注册表。
 ///
 /// 内部 `Vec` 的顺序即固定区中的定义顺序 —— **注册顺序写死，永不重排**。
+/// 远程聊天（QQ / 官方通道）可用的工具定义表：`(名字, 描述, schema)`。
+///
+/// 远程入口没有主机执行权，这里只放**会话内**能力：记忆、清单、时间换算、
+/// 向用户提问、记提醒。顺序即固定区里的索引顺序，只能往末尾追加（追加一次固定区
+/// 变长一次，属重启边界，会话内字节稳定）。
+pub const REMOTE_CHAT_DEFS: &[(&str, &str, &str)] = &[
+    ("memory", "检索和维护当前会话记忆。", memory::MEMORY_SCHEMA),
+    ("todo", "维护当前会话的任务清单。", todo::TODO_SCHEMA),
+    (
+        "ask_user",
+        ask_user::ASK_USER_DESCRIPTION,
+        ask_user::ASK_USER_SCHEMA,
+    ),
+    (
+        "timezone",
+        timezone::TIMEZONE_DESCRIPTION,
+        timezone::TIMEZONE_INPUT_SCHEMA,
+    ),
+    ("time", time::TIME_DESCRIPTION, time::TIME_INPUT_SCHEMA),
+    ("ask", ask::ASK_DESCRIPTION, ask::ASK_INPUT_SCHEMA),
+    (
+        "remind",
+        remind::REMOTE_REMIND_STATIC_DESCRIPTION,
+        remind::REMIND_INPUT_SCHEMA,
+    ),
+];
+
+/// 远程聊天运行时真正保留的工具名，顺序与 [`REMOTE_CHAT_DEFS`] 一致。
+///
+/// `restrict_remote_tools` 直接用它 retain，避免「前缀列了、运行时没有」或
+/// 反过来「运行时有、模型看不见」的两处漂移。
+pub const REMOTE_CHAT_TOOLS: &[&str] = &[
+    "memory", "todo", "ask_user", "timezone", "time", "ask", "remind",
+];
+
 pub struct ToolRegistry {
     tools: Vec<Box<dyn Tool>>,
     /// `None` 是交互操作员的默认：read/write/edit/bash 不收进某个目录。
     boundary: Option<WorkspaceBoundary>,
+    /// 「当前在远程通道里」的开关，与 `remind` 工具共享。
+    ///
+    /// 远程入口（QQ / 官方私聊）看不到服务器的本地收件箱，所以同一份
+    /// `remind` 工具在那里必须缺省投 `qq`；`restrict_remote_tools` 顺手把它拨上。
+    remind_remote: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// 当前会话键的句柄，与 `remind` 工具共享（到点回推原来那个会话）。
+    remind_session: Option<std::sync::Arc<std::sync::Mutex<Option<String>>>>,
+    /// todo 清单的共享句柄（`None` = 这份注册表没有 `todo` 工具）。
+    ///
+    /// 清单本身仍是「本会话内」的，不落独立表；留句柄只为会话收尾时能
+    /// 只读地取一次「还没做完」的快照，写进会话归档（见 `unfinished_todos`）。
+    todo_items: Option<std::sync::Arc<std::sync::Mutex<Vec<todo::TodoItem>>>>,
 }
 
 impl ToolRegistry {
@@ -168,7 +219,13 @@ impl ToolRegistry {
                 None => Box::new(delegate::DelegateTool::new()),
             },
         ];
-        Self { tools, boundary }
+        Self {
+            tools,
+            boundary,
+            remind_remote: None,
+            remind_session: None,
+            todo_items: None,
+        }
     }
 
     /// 当前注册表的工作区边界。默认交互注册表返回 `None`。
@@ -253,11 +310,12 @@ impl ToolRegistry {
         boundary: Option<WorkspaceBoundary>,
         fetcher: Option<fetch::FetchFn>,
     ) -> Self {
-        Self::with_all_tools(memories, master, delegator, boundary, fetcher, None)
+        Self::with_all_tools_and_reminder(
+            memories, master, delegator, boundary, fetcher, None, None,
+        )
     }
 
-    /// 全量工具构造（固定顺序 0..=12，末尾追加 `timezone` 独立时区换算工具，
-    /// 前 12 个工具的索引与顺序完全不变）。
+    /// 全量工具构造（不含自定义提醒回调；保留 3.0 签名兼容）。
     pub fn with_all_tools(
         memories: yq_memory::Memories,
         master: Option<yq_master::MasterStore>,
@@ -266,10 +324,44 @@ impl ToolRegistry {
         fetcher: Option<fetch::FetchFn>,
         asker: Option<ask_user::AskUserFn>,
     ) -> Self {
+        Self::with_all_tools_and_reminder(
+            memories, master, delegator, boundary, fetcher, asker, None,
+        )
+    }
+
+    /// 与 [`Self::with_memory_todo_master_boundary_and_fetcher`] 同序，另注入
+    /// 提醒后端（`None` = 未接线，`remind` 保持诚实失败）。
+    pub fn with_memory_todo_master_boundary_fetcher_and_reminder(
+        memories: yq_memory::Memories,
+        master: Option<yq_master::MasterStore>,
+        delegator: Option<delegate::DelegateFn>,
+        boundary: Option<WorkspaceBoundary>,
+        fetcher: Option<fetch::FetchFn>,
+        reminder: Option<remind::RemindFn>,
+    ) -> Self {
+        Self::with_all_tools_and_reminder(
+            memories, master, delegator, boundary, fetcher, None, reminder,
+        )
+    }
+
+    /// 全量工具统一构造（固定顺序 0..=15：`ask_user`、`timezone`、`time`、`ask`、`remind` 顺序追加）。
+    pub fn with_all_tools_and_reminder(
+        memories: yq_memory::Memories,
+        master: Option<yq_master::MasterStore>,
+        delegator: Option<delegate::DelegateFn>,
+        boundary: Option<WorkspaceBoundary>,
+        fetcher: Option<fetch::FetchFn>,
+        asker: Option<ask_user::AskUserFn>,
+        reminder: Option<remind::RemindFn>,
+    ) -> Self {
         let search_boundary = boundary.clone();
         let mut reg = Self::new_default_with_delegator(delegator, boundary);
+        let todo_items = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         reg.tools.push(Box::new(memory::MemoryTool::new(memories)));
-        reg.tools.push(Box::new(todo::TodoTool::new()));
+        reg.tools
+            .push(Box::new(todo::TodoTool::with_items(std::sync::Arc::clone(
+                &todo_items,
+            ))));
         reg.tools
             .push(Box::new(distributed_task::DistributedTaskTool::new(master)));
         reg.tools.push(Box::new(
@@ -280,6 +372,19 @@ impl ToolRegistry {
             .push(Box::new(search::SearchTool::with_boundary(search_boundary)));
         reg.tools.push(Box::new(ask_user::AskUserTool::new(asker)));
         reg.tools.push(Box::new(timezone::TimezoneTool::new()));
+        reg.tools.push(Box::new(time::TimeTool::new()));
+        reg.tools.push(Box::new(ask::AskTool::new()));
+        let remind_remote = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let remind_session = std::sync::Arc::new(std::sync::Mutex::new(None));
+        reg.tools
+            .push(Box::new(remind::RemindTool::with_remote_flag_and_session(
+                reminder,
+                std::sync::Arc::clone(&remind_remote),
+                std::sync::Arc::clone(&remind_session),
+            )));
+        reg.remind_remote = Some(remind_remote);
+        reg.remind_session = Some(remind_session);
+        reg.todo_items = Some(todo_items);
         reg
     }
 
@@ -294,6 +399,100 @@ impl ToolRegistry {
         }
     }
 
+    /// 远程聊天入口：把 `remind` 的缺省投递渠道切到该通道（`qq`）。
+    ///
+    /// 只改「没显式写 channel 时投哪儿」：模型显式给了 `local` / `both` 时照给定，
+    /// 毕竟有人就是想把提醒留在这台机器上。
+    pub fn set_remote_reminder_channel(&mut self) {
+        if let Some(flag) = &self.remind_remote {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// 拨上「当前会话键」：`remind` 设下的提醒记在哪个会话，到点就回哪儿。
+    ///
+    /// 只影响之后新建的提醒；已经在库里的那几条按它们各自记下的键投递。
+    /// 没接线的注册表（无数据库路径）上是空操作。
+    ///
+    /// 取 `&self`：会话键存在注册表内部的 `Arc<Mutex<…>>` 里，同一个 Agent
+    /// 会被常驻入口按请求复用（如 `serve-api` / `serve-telegram` 的 `HttpChat`），
+    /// 那些地方拿到的是 `&self`，不该为了拨一个键就要求独占整个 Agent。
+    pub fn set_reminder_session_key(&self, key: &str) {
+        if let Some(slot) = &self.remind_session
+            && let Ok(mut guard) = slot.lock()
+        {
+            *guard = Some(key.to_string());
+        }
+    }
+
+    /// 本会话清单里**还没收尾**的条目（`pending` / `in_progress`），最多 3 条。
+    ///
+    /// 只读快照，不改状态。没有 `todo` 工具（如远程通道 restrict 之后）或
+    /// 清单为空时返回空 `Vec` —— 调用方据此决定要不要往归档里加这一句。
+    pub fn unfinished_todos(&self) -> Vec<String> {
+        match &self.todo_items {
+            Some(items) => match items.lock() {
+                Ok(guard) => todo::unfinished_items(&guard),
+                Err(_) => Vec::new(),
+            },
+            None => Vec::new(),
+        }
+    }
+
+    /// 未收尾条目的总数（不受「最多 3 条」截断，供「另有 N 条」）。
+    pub fn unfinished_todo_count(&self) -> usize {
+        match &self.todo_items {
+            Some(items) => match items.lock() {
+                Ok(guard) => todo::unfinished_count(&guard),
+                Err(_) => 0,
+            },
+            None => 0,
+        }
+    }
+
+    /// 取一份清单副本（多会话入口在切走会话前保存用）。
+    ///
+    /// 没有 `todo` 工具时返回空 `Vec`，与 [`Self::unfinished_todos`] 同一套
+    /// 空操作语义。
+    pub fn todo_items_snapshot(&self) -> Vec<todo::TodoItem> {
+        match &self.todo_items {
+            Some(items) => match items.lock() {
+                Ok(guard) => guard.clone(),
+                Err(_) => Vec::new(),
+            },
+            None => Vec::new(),
+        }
+    }
+
+    /// 用给定清单整体替换当前清单，返回替换前的旧清单。
+    ///
+    /// 只给**多会话入口**（`serve-api` 一条进程服务多个客户端标签）用：
+    /// 每轮开始把该会话的清单换进来，跑完再换回去。单会话入口（repl / tui /
+    /// 桌面 / QQ）永远只有一份清单，不需要调它。清单仍是「本会话内」的，
+    /// 不落独立表。
+    pub fn swap_todos(&self, items: Vec<todo::TodoItem>) -> Vec<todo::TodoItem> {
+        match &self.todo_items {
+            Some(shared) => match shared.lock() {
+                Ok(mut guard) => std::mem::replace(&mut *guard, items),
+                Err(_) => Vec::new(),
+            },
+            None => Vec::new(),
+        }
+    }
+
+    /// 会话边界（REPL 的 `/new`）：清空本会话的 todo 清单。
+    ///
+    /// `/new` 之前的清单已经随归档写进「未收尾」线索；如果不清，同一个
+    /// `Agent` 会把上一场的未收尾条目继续带进新会话：新会话退出时再写一条
+    /// 只含旧清单的归档，顶掉真正的上次会话摘要；新会话聊过再退出，旧条目
+    /// 也会被当成新会话的未收尾。没有 `todo` 工具时是空操作。
+    pub fn clear_todos(&self) {
+        if let Some(items) = &self.todo_items
+            && let Ok(mut guard) = items.lock()
+        {
+            guard.clear();
+        }
+    }
     pub fn retain(&mut self, allowed: &[&str]) {
         self.tools
             .retain(|tool| allowed.contains(&tool.definition().name));
@@ -311,19 +510,27 @@ impl ToolRegistry {
     }
 
     /// Fixed prefix for remote chat that has no host execution authority.
+    ///
+    /// 渲染源是 [`REMOTE_CHAT_DEFS`] —— 与 [`REMOTE_CHAT_TOOLS`] 同一张表，
+    /// 前缀里列出的工具和运行时真正 retain 的工具不可能对不上（此前是两处
+    /// 手写：前缀只写 memory/todo，retain 也只留 memory/todo，加一个工具要
+    /// 记得改两个地方）。前两个工具的字节与历史完全一致。
     pub fn render_for_remote_chat() -> String {
-        format!(
-            "[tool 0] name=memory\ndescription=检索和维护当前会话记忆。\ninput_schema={}\n\
-             [tool 1] name=todo\ndescription=维护当前会话的任务清单。\ninput_schema={}\n\
-             [tool 2] name=ask_user\ndescription={}\ninput_schema={}\n\
-             [tool 3] name=timezone\ndescription={}\ninput_schema={}\n",
-            memory::MEMORY_SCHEMA,
-            todo::TODO_SCHEMA,
-            ask_user::ASK_USER_DESCRIPTION,
-            ask_user::ASK_USER_SCHEMA,
-            timezone::TIMEZONE_DESCRIPTION,
-            timezone::TIMEZONE_INPUT_SCHEMA,
-        )
+        let mut out = String::new();
+        for (idx, (name, description, schema)) in REMOTE_CHAT_DEFS.iter().enumerate() {
+            out.push_str("[tool ");
+            out.push_str(&idx.to_string());
+            out.push_str("] name=");
+            out.push_str(name);
+            out.push('\n');
+            out.push_str("description=");
+            out.push_str(description);
+            out.push('\n');
+            out.push_str("input_schema=");
+            out.push_str(schema);
+            out.push('\n');
+        }
+        out
     }
 
     /// 远程聊天经认证通过的管理员/本人只读扩展前缀（固定顺序，KV-cache 友好）。
@@ -336,7 +543,10 @@ impl ToolRegistry {
              [tool 4] name=fetch\ndescription={}\ninput_schema={}\n\
              [tool 5] name=search\ndescription=在工作区里按文件名或文件内容找东西（只读，支持可选正则）。\ninput_schema={}\n\
              [tool 6] name=ask_user\ndescription={}\ninput_schema={}\n\
-             [tool 7] name=timezone\ndescription={}\ninput_schema={}\n",
+             [tool 7] name=timezone\ndescription={}\ninput_schema={}\n\
+             [tool 8] name=time\ndescription={}\ninput_schema={}\n\
+             [tool 9] name=ask\ndescription={}\ninput_schema={}\n\
+             [tool 10] name=remind\ndescription={}\ninput_schema={}\n",
             read::ReadTool::default().definition().input_schema,
             memory::MEMORY_SCHEMA,
             todo::TODO_SCHEMA,
@@ -349,6 +559,12 @@ impl ToolRegistry {
             ask_user::ASK_USER_SCHEMA,
             timezone::TIMEZONE_DESCRIPTION,
             timezone::TIMEZONE_INPUT_SCHEMA,
+            time::TIME_DESCRIPTION,
+            time::TIME_INPUT_SCHEMA,
+            ask::ASK_DESCRIPTION,
+            ask::ASK_INPUT_SCHEMA,
+            remind::REMOTE_REMIND_STATIC_DESCRIPTION,
+            remind::REMIND_INPUT_SCHEMA,
         )
     }
 
@@ -509,6 +725,34 @@ impl ToolRegistry {
         out.push_str(timezone::TIMEZONE_INPUT_SCHEMA);
         out.push('\n');
 
+        // Index 13 is the standalone time tool (纯计算，不需要接线).
+        out.push_str("[tool 13] name=time\n");
+        out.push_str("description=");
+        out.push_str(time::TIME_DESCRIPTION);
+        out.push('\n');
+        out.push_str("input_schema=");
+        out.push_str(time::TIME_INPUT_SCHEMA);
+        out.push('\n');
+
+        // Index 14 is the "ask the user" channel (暂停语义在 Agent 循环里).
+        out.push_str("[tool 14] name=ask\n");
+        out.push_str("description=");
+        out.push_str(ask::ASK_DESCRIPTION);
+        out.push('\n');
+        out.push_str("input_schema=");
+        out.push_str(ask::ASK_INPUT_SCHEMA);
+        out.push('\n');
+
+        // Index 15 is the reminder tool. 固定区用**中性**描述（不写接线状态）：
+        // 「没接线」写进前缀会让模型干脆不调它，接线态只体现在工具定义与真实
+        // 调用结果上（见 `remind::REMIND_STATIC_DESCRIPTION` 的说明）。
+        out.push_str("[tool 15] name=remind\n");
+        out.push_str("description=");
+        out.push_str(remind::REMIND_STATIC_DESCRIPTION);
+        out.push('\n');
+        out.push_str("input_schema=");
+        out.push_str(remind::REMIND_INPUT_SCHEMA);
+        out.push('\n');
         out
     }
 }
@@ -543,7 +787,7 @@ mod registry_tests {
             .definition()
             .description;
         assert_eq!(
-            active.replace(&ac_desc, &ph_desc),
+            active.replace(ac_desc, ph_desc),
             placeholder,
             "除 delegate 描述外，固定区必须逐字节一致"
         );
@@ -557,16 +801,81 @@ mod registry_tests {
         assert!(rendered.contains("[tool 9] name=fetch\n"), "{rendered}");
         // 索引 10 = search：同样只能追加，不重排前面的工具
         assert!(rendered.contains("[tool 10] name=search\n"), "{rendered}");
-        // 索引 11 = ask_user，索引 12 = timezone：均追加在末尾，前序工具顺序不变
+        // 索引 11 = ask_user，索引 12 = timezone，索引 13 = time，索引 14 = ask，索引 15 = remind
         assert!(rendered.contains("[tool 11] name=ask_user\n"), "{rendered}");
         assert!(rendered.contains("[tool 12] name=timezone\n"), "{rendered}");
-        assert!(!rendered.contains("[tool 13]"), "{rendered}");
+        assert!(rendered.contains("[tool 13] name=time\n"), "{rendered}");
+        assert!(rendered.contains("[tool 14] name=ask\n"), "{rendered}");
+        assert!(rendered.contains("[tool 15] name=remind\n"), "{rendered}");
+        assert!(!rendered.contains("[tool 16]"), "{rendered}");
         let persona_at = rendered.find("[tool 8] name=persona").expect("persona");
         let fetch_at = rendered.find("[tool 9] name=fetch").expect("fetch");
         let ask_at = rendered.find("[tool 11] name=ask_user").expect("ask_user");
         let tz_at = rendered.find("[tool 12] name=timezone").expect("timezone");
         assert!(persona_at < fetch_at);
         assert!(ask_at < tz_at);
+    }
+
+    /// 远程聊天前缀的前两个工具必须与历史字节完全一致：补工具只能追加。
+    #[test]
+    fn remote_chat_prefix_keeps_first_two_tools_byte_identical() {
+        let rendered = ToolRegistry::render_for_remote_chat();
+        let expected_head = format!(
+            "[tool 0] name=memory\ndescription=检索和维护当前会话记忆。\ninput_schema={}\n\
+             [tool 1] name=todo\ndescription=维护当前会话的任务清单。\ninput_schema={}\n",
+            memory::MEMORY_SCHEMA,
+            todo::TODO_SCHEMA,
+        );
+        assert!(
+            rendered.starts_with(&expected_head),
+            "前两个工具字节被改动: {rendered}"
+        );
+    }
+
+    /// 前缀里列出的工具 == 运行时 retain 的工具，顺序一致、无主机执行权工具。
+    #[test]
+    fn remote_chat_prefix_and_retain_list_stay_in_sync() {
+        let rendered = ToolRegistry::render_for_remote_chat();
+        let names: Vec<&str> = REMOTE_CHAT_DEFS.iter().map(|(name, _, _)| *name).collect();
+        assert_eq!(names, REMOTE_CHAT_TOOLS.to_vec(), "两张表必须同序同名");
+        for (idx, name) in REMOTE_CHAT_TOOLS.iter().enumerate() {
+            let marker = format!("[tool {idx}] name={name}\n");
+            assert!(rendered.contains(&marker), "缺 {marker}: {rendered}");
+        }
+        assert!(
+            !rendered.contains(&format!("[tool {}]", REMOTE_CHAT_TOOLS.len())),
+            "多渲染了工具: {rendered}"
+        );
+        // 远程入口无主机执行权：文件、shell、委派、联网、检索都不给。
+        for forbidden in [
+            "name=read",
+            "name=write",
+            "name=edit",
+            "name=bash",
+            "name=delegate",
+            "name=fetch",
+            "name=search",
+            "name=persona",
+            "name=distributed_task",
+        ] {
+            assert!(
+                !rendered.contains(forbidden),
+                "远程入口不应出现 {forbidden}: {rendered}"
+            );
+        }
+    }
+
+    /// 远程清单里的每个工具都必须真的注册在完整注册表里，否则模型会看到
+    /// 一个调不通的工具。
+    #[test]
+    fn remote_chat_tools_are_all_registered() {
+        let full = ToolRegistry::render_for_prefix_with_memory();
+        for name in REMOTE_CHAT_TOOLS {
+            assert!(
+                full.contains(&format!("name={name}\n")),
+                "远程工具 {name} 没有注册在完整注册表里"
+            );
+        }
     }
 }
 
@@ -940,5 +1249,39 @@ mod boundary_tests {
             out.contains(&canonical.display().to_string()),
             "bash cwd should be the workspace, got {out}"
         );
+    }
+
+    #[tokio::test]
+    async fn clear_todos_starts_the_next_session_with_an_empty_list() {
+        // `/new` 之后新会话的归档不应再带上一场的未收尾条目。
+        // 与 `with_memory_todo_...` 注册 todo 的方式相同：工具与注册表共享同一把锁。
+        let items = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let todo = todo::TodoTool::with_items(std::sync::Arc::clone(&items));
+        let mut reg = ToolRegistry::new_default();
+        reg.todo_items = Some(items);
+        todo.execute(serde_json::json!({"action":"write","items":[
+            {"text":"旧会话任务甲","status":"pending"},
+            {"text":"旧会话任务乙","status":"in_progress"}
+        ]}))
+        .await
+        .expect("todo write");
+        assert_eq!(reg.unfinished_todo_count(), 2);
+        assert_eq!(reg.unfinished_todos().len(), 2);
+
+        reg.clear_todos();
+        assert_eq!(reg.unfinished_todo_count(), 0, "会话边界后清单应为空");
+        assert!(reg.unfinished_todos().is_empty());
+        // 清空后工具本身看到的也是同一份空清单（共享同一把锁）。
+        let out = todo
+            .execute(serde_json::json!({"action":"read"}))
+            .await
+            .unwrap();
+        assert!(!out.contains("旧会话任务甲"), "{out}");
+
+        // 新会话重新规划后，快照只含新会话自己的条目。
+        todo.execute(serde_json::json!({"action":"write","items":[{"text":"新会话任务丙"}]}))
+            .await
+            .unwrap();
+        assert_eq!(reg.unfinished_todos(), vec!["新会话任务丙".to_string()]);
     }
 }

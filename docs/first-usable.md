@@ -20,7 +20,7 @@
 ## 不在范围内
 
 - 桌面桥 `desktop-stdio` 和全屏 `tui`。它们在二进制里，但不是这条线的前提。
-- 没有名为 `serve-api` 的旧子命令；**3.0.0 起对外本地/内网 HTTP + WebSocket 接口统一由 `yunqiagent gateway` 提供**（默认仅监听回环 `127.0.0.1:7430`，监听非回环地址时强制要求非空鉴权令牌，详见下文「服务、Gateway 与 3.0 新入口」）。`serve` 仍是 OneBot11 WebSocket，`serve-official` 仍是 QQ 开放平台机器人；Hub 里 OpenCode 标成 `http`，是去连外部已经启动的 `opencode serve`（默认 `http://127.0.0.1:4096`），那个端口不属于 `yunqiagent`。
+- 跨端 HTTP + WebSocket 网关 `yunqiagent gateway`（默认 `127.0.0.1:7430`，非回环强制鉴权）、轻量本机 HTTP 接口 `serve-api`（默认只听回环、必须带 `YQ_API_TOKEN` ≥16 字符、支持可选 `--tls-cert`/`--tls-key` 与每会话限速）、手机入口 `serve-telegram` 与 `serve-feishu` 均已纳入 `3.1.0`，但都不是第一天冒烟的前提。`serve` 仍是 OneBot11 WebSocket，`serve-official` 仍是 QQ 开放平台机器人；Hub 里 OpenCode 标成 `http`，是去连外部已经启动的 `opencode serve`（默认 `http://127.0.0.1:4096`），那个端口不属于 `yunqiagent`。
 - 二进制包只含上面两个程序、许可证和说明，没有 Linux 图形桌面，也没有 Windows 图形客户端。`desktop-stdio` 仍在 `yunqiagent` 里，给已经另有 Windows 桌面客户端的人做 NDJSON 桥。旧的 [v0.2.18](https://github.com/abc123669/yunqiagent/releases/tag/v0.2.18) AppImage / exe 是另一条桌面源码，不要和这个包混用。台账开头说的「完整包」是当时的源码归档，不是这个发布。
 - `systemd/install-official.sh` 在 3.0.0 已清理旧主机硬编码并改为默认 fail-closed（未传 `--i-understand-override` 拒绝执行，支持 `--dry-run` 与全路径参数化），同时 `systemd/` 已补齐 `yunqiagent-gateway.service` 与 `yunqiagent-worker.service` 模板。但**已有现网服务的升级切换仍禁止未经人工 diff 审查直接覆写系统 unit**，发布约束见 [release-rollback.md](release-rollback.md) 与 [deploy-runbook.md](deploy-runbook.md)。
 - `verify_phase1.sh` 不是这条入口。它假定特定磁盘、代理和本机容器用户。
@@ -133,6 +133,18 @@ postgres://yunqi:<你的口令>@127.0.0.1:5432/yunqiagent
 
 成功时打印内嵌迁移数量（3.0.0 共 29 个迁移：`001`–`029`）和「数据库迁移完成」。没有 `vector` 扩展时，`001` 会失败，这是预期，换带 pgvector 的库再跑。
 
+## 自检：`doctor`
+
+库连上、迁移跑完之后，先敲这一条只读命令，它逐项说清这台机器还差什么：
+
+```bash
+"$YQ" doctor
+```
+
+检查八项：配置目录、配置文件能不能解析、数据库地址是不是还留着模板占位符、模型密钥填没填、人格文件、库连不连得上、`vector` 扩展、迁移版本。每项一行结论，后面跟一句「下一步」；有硬阻塞（配置文件写坏、库连不上）时退出码是 1，脚本里 `"$YQ" doctor && ...` 就能当门禁。
+
+它**只读**：不建表、不迁移、不改配置，也不打印连接串和密钥——要修就按每项后面的提示自己敲命令。`⚠️` 是能用但会走降级路径（例如没填 `[llm].api_key` 时 `repl` 用不了、迁移和 `hub scan` 照跑）；`⏭️` 是前置条件没满足、这次没法判断，不是通过。
+
 ## 冒烟
 
 ### 不需要数据库
@@ -182,9 +194,9 @@ postgres://yunqi:<你的口令>@127.0.0.1:5432/yunqiagent
 
 听一个回环端口不是跨机器验收，也不是断电验收。
 
-## 服务、Gateway 与 3.0 核心入口（以及不存在的 `serve-api`）
+## 服务、Gateway、HTTP API 与多渠道入口（3.0 / 3.1）
 
-仓库里依然没有名为 `serve-api` 的命令；**3.0.0 起跨端 HTTP + WebSocket API 入口为 `yunqiagent gateway`**。
+`3.1.0` 同时提供完整跨端网关 `yunqiagent gateway`（默认 `127.0.0.1:7430`，HTTP + WS）与轻量本机 HTTP 接口 `serve-api`（`POST /v1/chat`、`GET /healthz`、`GET /v1/notices`，默认只听回环、必须带 `YQ_API_TOKEN` ≥16 字符，配 `--tls-cert`/`--tls-key` 才允许监听非回环地址，内置多会话标签、限速与 60s 常驻提醒投递），以及手机入口 `serve-telegram`（长轮询、文字/图片/语音转写与提醒回推）和 `serve-feishu`（事件订阅回调、可选 `Encrypt Key` AES-256-CBC 解密、文字/图片/语音转写与提醒回推）。
 
 | 命令 | 实际做什么 | 第一天 / 安全处理建议 |
 | --- | --- | --- |
@@ -192,6 +204,9 @@ postgres://yunqi:<你的口令>@127.0.0.1:5432/yunqiagent
 | `yunqiagent serve` | OneBot11 服务，外加心跳 | 先别开。模板里的反向端点是 `0.0.0.0:6700`，会听所有网卡。非回环要配 `YQ_ONEBOT_ACCESS_TOKEN`。主机工具默认只给 `YQ_TRUSTED_ONEBOT_USER_ID` 指向的私聊，或按 `[remote_auth]` 分级授权 |
 | `yunqiagent serve-kenkin` | 连 Kenkin 的反向 WebSocket | 需要你自己的令牌，写在 `[kenkin]`，不要提交 |
 | `yunqiagent serve-official --probe` | 用官方机器人凭据取 token 并查机器人信息，然后退出 | 有自己的 AppID / Secret 才跑。成功只说明网关认这个机器人，不是 Life 分享已经送到 QQ |
+| `yunqiagent serve-api` | 本机回环上的 HTTP 对话接口（`POST /v1/chat`、`GET /healthz`、`GET /v1/notices` 收件箱） | 先 `export YQ_API_TOKEN=$(openssl rand -hex 24)`；非回环地址默认会被拒绝启动，要对外请同时配 `--tls-cert` / `--tls-key` |
+| `yunqiagent serve-telegram` | Telegram 机器人入口：手机上加机器人就能对话，与 `serve-api` 共用同一个 Agent、同一张 `sessions` 表 | 先 `export YQ_TELEGRAM_TOKEN=123456:AA…`，并**至少给一个 `--allow-chat <chat_id>`**；不给白名单直接拒绝启动（机器人背后挂着 `bash` 与文件工具）。重启后会先丢弃停机期间积压的消息，不重放 |
+| `yunqiagent serve-feishu` | 飞书机器人入口：手机飞书里跟应用机器人说话，与 `serve-api` / `serve-telegram` 共用同一个 Agent、同一张 `sessions` 表 | 先把 App ID / Secret 放进 `YQ_FEISHU_APP_ID` / `YQ_FEISHU_APP_SECRET`（或 `--secret-file`），把飞书后台「事件订阅」里的 Verification Token 放进 `YQ_FEISHU_VERIFICATION_TOKEN`（后台勾了 `Encrypt Key` 就再加 `--encrypt-key` / `YQ_FEISHU_ENCRYPT_KEY`，否则每条回调都会被拒），并**至少给一个 `--allow-chat <chat_id>`**；缺白名单或缺令牌都直接拒绝启动。回调地址必须 HTTPS，对外套反向代理，本进程只监听回环 |
 | `yunqiagent master` | Worker 的 WebSocket 控制面（协议 v3） | 见上一节，只绑你显式给出的地址 |
 
 官方机器人凭据放在 `[qq_official]` 的 `app_id` / `client_secret`，或环境变量 `QQ_OPEN_APPID` / `QQ_OPEN_SECRET`。Life 主动私聊收件人是 `YQ_LIFE_OFFICIAL_C2C_OPENID`。这些都留在本机。

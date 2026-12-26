@@ -208,6 +208,9 @@ pub enum RemindAction {
         /// 关联会话键（可选）
         #[arg(long)]
         session: Option<String>,
+        /// 重复规则：none（默认，只响一次）/ daily（每天同一钟点）/ weekdays（每个工作日）/ 每周三（也可写 weekly:wed、weekly:3）
+        #[arg(long)]
+        repeat: Option<String>,
     },
     /// 列出定时提醒
     List {
@@ -219,6 +222,13 @@ pub enum RemindAction {
     },
     /// 取消一条待触发提醒
     Cancel { id: uuid::Uuid },
+    /// 把一条还没到点的提醒改到新时刻（同一条，不新建）
+    Reschedule {
+        /// 要改的提醒 id
+        id: uuid::Uuid,
+        /// 新的触发时间（如 +10m、in 2h、2026-12-13T09:00:00+08:00）
+        due: String,
+    },
     /// 立即派发当前已到点的本地提醒
     Flush,
 }
@@ -248,11 +258,23 @@ async fn cmd_life_remind(action: RemindAction) -> Result<()> {
             content,
             channel,
             session,
+            repeat,
         } => {
             let channel =
                 yq_life::reminders::normalize_channel(&channel).map_err(anyhow::Error::msg)?;
-            let due_at = yq_life::reminders::parse_due_time(&due, chrono::Utc::now())
-                .map_err(anyhow::Error::msg)?;
+            let repeat_rule = repeat
+                .as_deref()
+                .map(yq_life::reminders::normalize_repeat)
+                .transpose()
+                .map_err(anyhow::Error::msg)?
+                .flatten();
+            let now = chrono::Utc::now();
+            let due_at =
+                yq_life::reminders::parse_due_time(&due, now).map_err(anyhow::Error::msg)?;
+            // 重复提醒的钟点今天已经过去：从下一次开始（一次性提醒仍拒绝过去的时刻）。
+            let due_at =
+                yq_life::reminders::align_repeat_due(due_at, repeat_rule, now, &chrono::Local);
+            anyhow::ensure!(due_at > now, "提醒时刻 `{due}` 已经过去了，要设在未来");
             let trimmed = content.trim();
             anyhow::ensure!(
                 !trimmed.is_empty() && trimmed.chars().count() <= 500,
@@ -264,6 +286,7 @@ async fn cmd_life_remind(action: RemindAction) -> Result<()> {
                 channel,
                 trimmed,
                 due_at,
+                repeat_rule,
             )
             .await?;
             println!("{}", serde_json::to_string_pretty(&created)?);
@@ -279,6 +302,36 @@ async fn cmd_life_remind(action: RemindAction) -> Result<()> {
                 serde_json::to_string_pretty(&serde_json::json!({
                     "id": id,
                     "cancelled": cancelled,
+                }))?
+            );
+        }
+        RemindAction::Reschedule { id, due } => {
+            // 原行还在不在、是不是还没到点：这两条决定「能不能改」，先读再写。
+            let existing = yq_life::reminders::get_reminder(&pool, id)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("没有找到提醒 {id}"))?;
+            anyhow::ensure!(
+                existing.status == "pending",
+                "提醒 {id} 当前状态是 {}，只有还没到点的提醒能改期",
+                existing.status
+            );
+            let now = chrono::Utc::now();
+            let parsed =
+                yq_life::reminders::parse_due_time(&due, now).map_err(anyhow::Error::msg)?;
+            let due_at = yq_life::reminders::align_repeat_due(
+                parsed,
+                existing.repeat_rule.as_deref(),
+                now,
+                &chrono::Local,
+            );
+            anyhow::ensure!(due_at > now, "新时刻 `{due}` 已经过去了，要改到未来");
+            let moved = yq_life::reminders::reschedule_reminder(&pool, id, due_at).await?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "id": id,
+                    "rescheduled": moved,
+                    "due_at": due_at,
                 }))?
             );
         }
@@ -618,8 +671,13 @@ async fn cmd_life_run_once(verbose: bool) -> Result<()> {
 ///   · `serve-official`（官方机器人）→ `OfficialApi` + 最近一次会话的
 ///     scene/openid：真实 HTTP，内部 spawn，sink 立刻返回。
 ///
-/// 两者都没有时传 `None`：`notify_sink=None` 在 yq-life 里记 `outcome=logged`，
-/// 候选收成 `logged_only`，不计分享配额，也不当成已经送达。
+/// 飞书（`serve-feishu`）→ [`FeishuApi`](crate::feishu::FeishuApi)：真实 HTTP，
+/// 按 4000 单元切片后逐条发。
+///
+/// 都没有时传 `Local`：写进本机通知收件箱（`yq notices` 可见）。
+/// 传 `None` 只用于查询态（`life run` 之类无副作用入口）：`notify_sink=None`
+/// 在 yq-life 里记 `outcome=logged`，候选收成 `logged_only`，不计分享配额，
+/// 也不当成已经送达。
 #[derive(Clone)]
 pub enum LifeNotifier {
     /// OneBot11 出站队列（目标群沿用既有缺省 `YQ_HEARTBEAT_GROUP`）。
@@ -630,6 +688,36 @@ pub enum LifeNotifier {
         user_openid: String,
         markdown: bool,
     },
+    /// Telegram 对话入口的出站口：到点提醒回到当初设它的那个 chat。
+    ///
+    /// `default_chat` 是「没有可用会话键」时的落点（终端设的、别的通道设的、
+    /// 旧数据）—— 取 `--allow-chat` 的第一个。宁可落回本人第一个对话，
+    /// 也不要抛错不发：手机上看不到服务器本机收件箱。
+    Telegram {
+        api: crate::telegram::BotApi,
+        default_chat: i64,
+        /// 当前 `--allow-chat` 白名单。回推前再核一次：从白名单里拿掉的对话
+        /// （包括曾经授权、后来移除的群）不再收到提醒，改为报错让
+        /// `flush_due_reminders` 降级落本地收件箱。
+        allowed: std::sync::Arc<std::collections::BTreeSet<i64>>,
+    },
+    /// 飞书对话入口的出站口：到点提醒回到**当初设它的那个会话**。
+    ///
+    /// 会话键 `feishu:<chat_id>`（`oc_…` 这类字符串）。`default_chat` 是键缺失
+    /// 或指向别的通道时的落点——取 `--allow-chat` 的第一个：手机上看不到服务器
+    /// 的本机收件箱，宁可落回本人第一个会话，也不要抛错不发。
+    Feishu {
+        api: crate::feishu::FeishuApi,
+        default_chat: String,
+        /// 当前 `--allow-chat` 白名单。回推前再核一次：从白名单里拿掉的会话
+        /// （包括曾经授权、后来移除的群）不再收到提醒，改为报错让
+        /// `flush_due_reminders` 降级落本地收件箱（与 Telegram 出口同规矩，#211）。
+        allowed: std::sync::Arc<std::collections::BTreeSet<String>>,
+    },
+    /// 没有远程通道时的兜底：写进本机通知收件箱（`yq notices` 可见）。
+    ///
+    /// 目录由调用方给（生产是 `~/.yunqiagent/notices`），测试才能用临时目录。
+    Local { dir: std::path::PathBuf },
 }
 
 /// 按顺序发送分片。第 0 片失败时错误保持原样，整段还可以重试。
@@ -659,38 +747,137 @@ where
     send_items(parts, |part| send_one(part.as_str())).await
 }
 
+/// 会话键解析出的投递目标。
+///
+/// 只有能确定落到「谁」的键才返回 `Some`：`group:123` / `private:9`（OneBot），
+/// `qqc2c:OPENID`（官方私聊），`tg:<chat_id>`（Telegram，群里是负数）。
+/// 别的键（旧数据、官方群 `qqgroup:…`、别的通道）一律 `None`，由调用方退回
+/// 既有缺省目标 —— 宁可回错到默认群，也不要抛错不发。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionTarget {
+    Group(i64),
+    Private(i64),
+    C2c(String),
+    Telegram(i64),
+    /// 飞书会话的 chat_id（`oc_…` 字符串）。
+    Feishu(String),
+}
+
+/// 把会话键解析成具体目标。纯函数，便于单测。
+pub fn parse_session_target(key: &str) -> Option<SessionTarget> {
+    let (kind, rest) = key.trim().split_once(':')?;
+    let rest = rest.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    match kind {
+        "group" => rest
+            .parse::<i64>()
+            .ok()
+            .filter(|id| *id > 0)
+            .map(SessionTarget::Group),
+        "private" => rest
+            .parse::<i64>()
+            .ok()
+            .filter(|id| *id > 0)
+            .map(SessionTarget::Private),
+        "qqc2c" => Some(SessionTarget::C2c(rest.to_string())),
+        // Telegram 的 chat id 可以是负数（群 / 超级群），所以这里不用 `> 0` 过滤；
+        // 0 不是合法目标，排除掉。
+        "tg" => rest
+            .parse::<i64>()
+            .ok()
+            .filter(|id| *id != 0)
+            .map(SessionTarget::Telegram),
+        // 飞书的 chat_id 不是数字（`oc_…` / `ou_…`），按字符串原样带过去。
+        "feishu" => Some(SessionTarget::Feishu(rest.to_string())),
+        _ => None,
+    }
+}
 impl LifeNotifier {
     /// 把一条文本发到当前会话通道。返回明确发送结果，供 LifeLoop 进行有限
     /// 重试与 sent/deferred 状态推进；没有可用目标时如实返回错误。
     pub async fn deliver(&self, text: String) -> Result<(), String> {
+        self.deliver_to(text, None).await
+    }
+
+    /// 按会话键投递：**回到当初设下这条提醒的那个会话**。
+    ///
+    /// `session_key = None` 或键解析不出具体目标时，逐字退回 [`Self::deliver`]
+    /// 的既有行为（OneBot 走配置群、官方走最近一次私聊），所以旧数据不会因为
+    /// 没有键就发不出去。
+    pub async fn deliver_to(&self, text: String, session_key: Option<&str>) -> Result<(), String> {
+        let target = session_key.and_then(parse_session_target);
         match self {
             Self::Onebot(actions) => {
-                let Some(gid) = crate::events_group_cache() else {
-                    tracing::debug!("心迹分享未投递（未配置 YQ_HEARTBEAT_GROUP），仅落库");
-                    return Err("未配置 YQ_HEARTBEAT_GROUP".into());
-                };
                 let parts = yq_qq::format_reply(&text);
-                send_parts(&parts, |part| {
-                    let action = yq_onebot::Action::send_group_msg(gid, part.to_string());
-                    async move {
-                        actions
-                            .try_send(action)
-                            .map_err(|e| format!("OneBot 出站队列不可用: {e}"))
+                let actions = actions.clone();
+                match target {
+                    Some(SessionTarget::Group(gid)) => {
+                        send_parts(&parts, |part| {
+                            let actions = actions.clone();
+                            let action = yq_onebot::Action::send_group_msg(gid, part.to_string());
+                            async move {
+                                actions
+                                    .try_send(action)
+                                    .map_err(|e| format!("OneBot 出站队列不可用: {e}"))
+                            }
+                        })
+                        .await
                     }
-                })
-                .await
+                    Some(SessionTarget::Private(user_id)) => {
+                        send_parts(&parts, |part| {
+                            let actions = actions.clone();
+                            let action =
+                                yq_onebot::Action::send_private_msg(user_id, part.to_string());
+                            async move {
+                                actions
+                                    .try_send(action)
+                                    .map_err(|e| format!("OneBot 出站队列不可用: {e}"))
+                            }
+                        })
+                        .await
+                    }
+                    _ => {
+                        let Some(gid) = crate::events_group_cache() else {
+                            // 没有目标群时至少落到本地收件箱：终端用户不该因为没配群就
+                            // 永远看不到它想说的话。
+                            tracing::debug!(
+                                "心迹分享未投递（未配置 YQ_HEARTBEAT_GROUP），改投本地收件箱"
+                            );
+                            return spill_to_local_inbox(&text);
+                        };
+                        send_parts(&parts, |part| {
+                            let actions = actions.clone();
+                            let action = yq_onebot::Action::send_group_msg(gid, part.to_string());
+                            async move {
+                                actions
+                                    .try_send(action)
+                                    .map_err(|e| format!("OneBot 出站队列不可用: {e}"))
+                            }
+                        })
+                        .await
+                    }
+                }
             }
             Self::Official {
                 api,
                 user_openid,
                 markdown,
             } => {
+                // 只有「官方私聊」的会话键能精确回推；官方群沿用既有缺省私聊目标。
+                let openid = match target {
+                    Some(SessionTarget::C2c(openid)) => openid,
+                    _ => user_openid.clone(),
+                };
                 let sanitized = yq_qq::sanitize_or_replace(&text);
                 let items = crate::notify::build_official_bodies(&sanitized, "", || 1, *markdown);
                 send_items(&items, |(_part, body)| {
                     let body = body.clone();
+                    let api = api.clone();
+                    let openid = openid.clone();
                     async move {
-                        api.send_c2c_message(user_openid, &body)
+                        api.send_c2c_message(&openid, &body)
                             .await
                             .map(|_| ())
                             .map_err(|e| format!("官方机器人投递失败: {e}"))
@@ -698,8 +885,87 @@ impl LifeNotifier {
                 })
                 .await
             }
+            Self::Telegram {
+                api,
+                default_chat,
+                allowed,
+            } => {
+                // 会话键是 `tg:<chat_id>` 时精确回推；终端或别的通道设的提醒
+                // 退回第一个允许的对话（`--allow-chat` 的首项）。
+                let chat_id = match target {
+                    Some(SessionTarget::Telegram(chat_id)) => chat_id,
+                    _ => *default_chat,
+                };
+                if !allowed.contains(&chat_id) {
+                    return Err(format!(
+                        "Telegram 目标对话 {chat_id} 已不在 --allow-chat 白名单里，不回推"
+                    ));
+                }
+                let parts = crate::telegram::split_reply(&text);
+                send_parts(&parts, |part| {
+                    let api = api.clone();
+                    let part = part.to_string();
+                    async move {
+                        api.send_message(chat_id, &part)
+                            .await
+                            .map_err(|e| format!("Telegram 投递失败: {e}"))
+                    }
+                })
+                .await
+            }
+            Self::Feishu {
+                api,
+                default_chat,
+                allowed,
+            } => {
+                // 会话键是 `feishu:<chat_id>` 时精确回推；终端或别的通道设的提醒
+                // 退回第一个允许的会话（`--allow-chat` 的首项）。
+                let chat_id = match target {
+                    Some(SessionTarget::Feishu(chat_id)) => chat_id,
+                    _ => default_chat.clone(),
+                };
+                if chat_id.trim().is_empty() {
+                    // 没有可用会话时别假装送到：如实报错，交给上层降级落本机收件箱。
+                    return Err("飞书没有可用的回推会话（缺 --allow-chat）".to_string());
+                }
+                if !allowed.contains(&chat_id) {
+                    return Err(format!(
+                        "飞书目标会话 {chat_id} 已不在 --allow-chat 白名单里，不回推"
+                    ));
+                }
+                let parts = crate::telegram::split_reply(&text);
+                send_parts(&parts, |part| {
+                    let api = api.clone();
+                    let chat_id = chat_id.clone();
+                    let part = part.to_string();
+                    async move {
+                        api.send_text(&chat_id, &part)
+                            .await
+                            .map_err(|e| format!("飞书投递失败: {e}"))
+                    }
+                })
+                .await
+            }
+            Self::Local { dir } => {
+                let line = format!("[分享] {text}");
+                yq_life::reminders::append_notice_line(dir, &line)
+                    .map(|_| ())
+                    .map_err(|e| format!("写本地通知失败: {e}"))
+            }
         }
     }
+}
+
+/// 远程通道不可用时的兜底：把这一行写进默认本地收件箱。
+///
+/// 写成功即视为送达（收件箱就是终端用户的入口）；写失败如实返回错误，
+/// 由 LifeLoop 记 `logged_only`，不会把没送到的消息当成已送达。
+fn spill_to_local_inbox(text: &str) -> Result<(), String> {
+    let dir = yq_life::reminders::default_notices_dir();
+    let line = format!("[分享] {text}");
+    yq_life::reminders::append_notice_line(&dir, &line)
+        .map(|_| ())
+        .map_err(|e| format!("写本地通知失败: {e}"))
 }
 
 /// LLM 客户端构造（失败时降级为"注定调用失败"的客户端，绝不 panic）。
@@ -819,9 +1085,18 @@ fn build_serve_loop(
     }
 
     if let Some(n) = notifier {
-        life = life.with_notify_sink_result(move |text| {
+        // 分享出口（回最近活跃会话）与提醒出口（回当初设提醒的那个会话）分开接线：
+        // 提醒多带一个会话键，分享没有。
+        life = life.with_notify_sink_result({
+            let share = n.clone();
+            move |text| {
+                let share = share.clone();
+                Box::pin(async move { share.deliver(text).await })
+            }
+        });
+        life = life.with_reminder_sink_result(move |text, session_key| {
             let n = n.clone();
-            Box::pin(async move { n.deliver(text).await })
+            Box::pin(async move { n.deliver_to(text, session_key.as_deref()).await })
         });
     }
     Arc::new(life)
@@ -1282,6 +1557,93 @@ shares = 2
         assert!(!cfg.life_enabled());
         let pool = lazy_pool();
         assert!(wire_life_on_serve(&cfg, &pool, None).is_none());
+    }
+
+    #[test]
+    fn session_target_parses_only_routable_keys() {
+        assert_eq!(
+            parse_session_target("group:931409187"),
+            Some(SessionTarget::Group(931409187))
+        );
+        assert_eq!(
+            parse_session_target("private:10001"),
+            Some(SessionTarget::Private(10001))
+        );
+        // 官方私聊的 openid 不是数字，按字符串原样带过去。
+        assert_eq!(
+            parse_session_target("qqc2c:U9_AB"),
+            Some(SessionTarget::C2c("U9_AB".to_string()))
+        );
+        // Telegram：chat id 可以是负数（群 / 超级群），不能照 OneBot 那样只认正数。
+        assert_eq!(
+            parse_session_target("tg:777"),
+            Some(SessionTarget::Telegram(777))
+        );
+        assert_eq!(
+            parse_session_target("tg:-1001234567890"),
+            Some(SessionTarget::Telegram(-1001234567890))
+        );
+        // 飞书 chat_id 是 `oc_…` 这类字符串，原样带过去。
+        assert_eq!(
+            parse_session_target("feishu:oc_abc123"),
+            Some(SessionTarget::Feishu("oc_abc123".to_string()))
+        );
+        // 官方群的 openid 目前没有出站动作可用：退回缺省目标，而不是发错地方。
+        assert_eq!(parse_session_target("qqgroup:F7E0840E"), None);
+        for junk in [
+            "",
+            ":",
+            "group:",
+            "private:0",
+            "group:abc",
+            "nonsense",
+            "tg:",
+            "tg:0",
+            "tg:abc",
+            "feishu:",
+            "feishu:   ",
+        ] {
+            assert_eq!(parse_session_target(junk), None, "不该解析出目标: {junk}");
+        }
+    }
+
+    #[tokio::test]
+    async fn onebot_reminder_goes_back_to_the_session_it_was_set_in() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let notifier = LifeNotifier::Onebot(tx);
+
+        notifier
+            .deliver_to("交报告".to_string(), Some("group:931409187"))
+            .await
+            .expect("入队应成功");
+        let action = rx.recv().await.expect("应当入队一条动作");
+        assert_eq!(action.action, "send_group_msg");
+        assert_eq!(action.params["group_id"], 931409187);
+
+        notifier
+            .deliver_to("交报告".to_string(), Some("private:10001"))
+            .await
+            .expect("入队应成功");
+        let action = rx.recv().await.expect("应当入队一条动作");
+        assert_eq!(action.action, "send_private_msg");
+        assert_eq!(action.params["user_id"], 10001);
+    }
+
+    #[tokio::test]
+    async fn local_notifier_writes_one_line_into_the_inbox() {
+        let dir = std::env::temp_dir().join(format!("yq-life-local-{}", uuid::Uuid::new_v4()));
+        let notifier = LifeNotifier::Local { dir: dir.clone() };
+        notifier
+            .deliver("第一行\n第二行".to_string())
+            .await
+            .expect("写本地收件箱应成功");
+        let text = std::fs::read_to_string(dir.join(format!(
+            "reminders-{}.md",
+            chrono::Utc::now().format("%Y-%m-%d")
+        )))
+        .expect("收件箱文件应存在");
+        assert_eq!(text, "- [分享] 第一行 第二行\n");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

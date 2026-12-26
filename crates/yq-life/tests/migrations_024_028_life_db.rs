@@ -255,6 +255,7 @@ async fn reminders_026_and_actor_partner_027_028_round_trip() {
         "local",
         "喝水并复查迁移日志",
         now - ChronoDuration::minutes(2),
+        None,
     )
     .await
     .unwrap();
@@ -264,6 +265,7 @@ async fn reminders_026_and_actor_partner_027_028_round_trip() {
         "local",
         "稍后取消的提醒",
         now + ChronoDuration::hours(2),
+        None,
     )
     .await
     .unwrap();

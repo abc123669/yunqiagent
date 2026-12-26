@@ -461,6 +461,8 @@ pub enum DiscardReason {
     DndWindow,
     ModeBlocked,
     QuotaExceeded,
+    /// 命中了人格里的禁忌词（文案写着不让说的词，不靠模型自觉）
+    PersonaTaboo,
 }
 
 impl DiscardReason {
@@ -472,6 +474,7 @@ impl DiscardReason {
             Self::DndWindow => "dnd_window",
             Self::ModeBlocked => "mode_blocked",
             Self::QuotaExceeded => "quota_exceeded",
+            Self::PersonaTaboo => "persona_taboo",
         }
     }
 }

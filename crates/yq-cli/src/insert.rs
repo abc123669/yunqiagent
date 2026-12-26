@@ -75,11 +75,9 @@ impl InsertInbox {
             Err(poisoned) => poisoned.into_inner(),
         };
         let mut dropped_now = false;
-        if queue.len() >= self.capacity {
-            if queue.pop_front().is_some() {
-                dropped_now = true;
-                self.dropped.fetch_add(1, Ordering::SeqCst);
-            }
+        if queue.len() >= self.capacity && queue.pop_front().is_some() {
+            dropped_now = true;
+            self.dropped.fetch_add(1, Ordering::SeqCst);
         }
         queue.push_back(text);
         drop(queue);

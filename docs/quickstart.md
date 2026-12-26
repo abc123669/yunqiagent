@@ -154,6 +154,30 @@ $env:HOME = "C:\path\to\custom-home"
 
 > **Windows 实验性支持提示**：Windows 发行包与 `scripts/quickstart.ps1` 目前仅经 CI 编译与静态检查，尚未在真实 Windows 宿主机完成端到端冒烟，且 Windows 进程树回收（Job Object）目前仅覆盖 `yunqiagent-worker`。
 
+## 出问题先跑一遍自检（`3.1.0` 新增 `doctor`）
+
+配置写坏、库没起、迁移落后，这三件事以前各表现成一句底层报错。现在有一条只读命令把它们一起说清：
+
+```bash
+./yunqiagent doctor
+```
+
+每项一行结论，末尾一句总结；有硬阻塞时退出码是 1。它不建表、不迁移、不改配置，也不打印连接串和密钥。
+
+```text
+yunqiagent 自检（只读，不建表、不迁移、不改配置）
+✅ 配置目录    /home/you/.yunqiagent
+✅ 配置文件    /home/you/.yunqiagent/config.toml 可解析
+✅ 数据库地址   已填（doctor 不打印连接串）
+✅ 模型配置   已配密钥（模型 deepseek-chat，网关 http://127.0.0.1:3000/v1）
+✅ 人格文件   没有 persona.toml，用内置默认人格
+✅ 数据库连接   连上了
+✅ pgvector   已安装 vector 扩展
+✅ 迁移版本    30 / 30（已是最新）
+8 项检查：8 项通过、0 项提醒、0 项失败、0 项跳过
+```
+
+`⚠️` 是能用但会走降级路径（例如没填 `api_key` 就只能跑迁移和 Hub 冒烟）；`❌` 是必须先修；`⏭️` 表示前置条件没满足、这次没法判断（不是通过）。
 ## 看到什么算跑通了
 
 按顺序核对，每一步都有明确的「成功长相」：
@@ -161,7 +185,8 @@ $env:HOME = "C:\path\to\custom-home"
 1. **二进制能跑**：`./yunqiagent --help` 印出子命令列表，含 `repl`、`tui`、`migrate`、`config`。
 2. **容器起来了**：`docker ps` 里 `yunqiagent-pg` 是 `Up`，`docker exec yunqiagent-pg pg_isready -U yunqi -d yunqiagent` 回 `accepting connections`。
 3. **迁移过了**：脚本打印「数据库迁移完成」。
-4. **能对话**：`repl` 里第一句话有回复，不是报错。
+4. **自检全绿**：`./yunqiagent doctor` 末尾那行是「0 项失败」。
+5. **能对话**：`repl` 里第一句话有回复，不是报错。
 
 ## 确认 worker 在跑
 

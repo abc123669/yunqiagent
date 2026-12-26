@@ -578,14 +578,26 @@ mod tests {
     #[test]
     fn strip_delivery_artifacts_drops_leading_null_and_client_placeholders() {
         // 现场原文：客户端把 JSON null 当正文显示
-        assert_eq!(strip_delivery_artifacts("null现在验证是否真的能跑通"), "现在验证是否真的能跑通");
+        assert_eq!(
+            strip_delivery_artifacts("null现在验证是否真的能跑通"),
+            "现在验证是否真的能跑通"
+        );
         assert_eq!(strip_delivery_artifacts("null\n先全量校验"), "先全量校验");
         assert_eq!(strip_delivery_artifacts("null：好的"), "好的");
         // 正常词不能被误伤
-        assert_eq!(strip_delivery_artifacts("nullable 字段要判空"), "nullable 字段要判空");
+        assert_eq!(
+            strip_delivery_artifacts("nullable 字段要判空"),
+            "nullable 字段要判空"
+        );
         // 引用/转发等不支持元素留下的占位串
-        assert_eq!(strip_delivery_artifacts("正文第一行\n不支持此类型消息"), "正文第一行");
-        assert_eq!(strip_delivery_artifacts("不支持的元素类型\n真正的问题"), "真正的问题");
+        assert_eq!(
+            strip_delivery_artifacts("正文第一行\n不支持此类型消息"),
+            "正文第一行"
+        );
+        assert_eq!(
+            strip_delivery_artifacts("不支持的元素类型\n真正的问题"),
+            "真正的问题"
+        );
         // 空输入不 panic
         assert_eq!(strip_delivery_artifacts(""), "");
     }

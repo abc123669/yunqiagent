@@ -207,6 +207,22 @@ pub fn extract_inline_image_refs(raw: &str) -> (String, Vec<ImageAttachment>) {
     (cleaned.trim().to_string(), images)
 }
 
+impl From<String> for ImageAttachment {
+    fn from(url: String) -> Self {
+        Self {
+            url,
+            detail: None,
+            caption: None,
+        }
+    }
+}
+
+impl From<&str> for ImageAttachment {
+    fn from(url: &str) -> Self {
+        Self::from(url.to_string())
+    }
+}
+
 /// 一条对话消息。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Message {
@@ -220,7 +236,7 @@ pub struct Message {
     /// 工具结果（role=Tool 时使用；可选）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_result: Option<ToolResult>,
-    /// 多模态图片附件（仅动态区，严禁进入固定区）
+    /// 多模态图片附件（支持 `ImageAttachment` 与 `data:` URL；仅动态区，严禁进入固定区）
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<ImageAttachment>,
 }
@@ -237,14 +253,17 @@ impl Message {
         }
     }
 
-    /// 构造一条附带图片的多模态用户消息。
-    pub fn user_with_images(content: impl Into<String>, images: Vec<ImageAttachment>) -> Self {
+    /// 构造一条附带图片的多模态用户消息（接受 `Vec<ImageAttachment>` 或 `Vec<String>`）。
+    pub fn user_with_images<I: Into<ImageAttachment>>(
+        content: impl Into<String>,
+        images: Vec<I>,
+    ) -> Self {
         Self {
             role: Role::User,
             content: content.into(),
             tool_calls: Vec::new(),
             tool_result: None,
-            images,
+            images: images.into_iter().map(Into::into).collect(),
         }
     }
 

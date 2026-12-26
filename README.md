@@ -5,7 +5,7 @@
 ### 让智能跨越时间，让陪伴不止于此。
 
 ![Rust](https://img.shields.io/badge/Rust-核心运行时-DEA584?style=for-the-badge&logo=rust&logoColor=white)
-![Version](https://img.shields.io/badge/Version-3.0.0-6366F1?style=for-the-badge)
+![Version](https://img.shields.io/badge/Version-3.1.0-6366F1?style=for-the-badge)
 ![PostgreSQL](https://img.shields.io/badge/PostgreSQL-持久化记忆-4169E1?style=for-the-badge&logo=postgresql&logoColor=white)
 ![AI](https://img.shields.io/badge/AI-Autonomous_Agent-0D9488?style=for-the-badge)
 

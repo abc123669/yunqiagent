@@ -13,6 +13,7 @@ serde       = { workspace = true }
 serde_json  = { workspace = true }
 toml        = { workspace = true }
 chrono      = { workspace = true }
+chrono-tz   = { workspace = true }
 thiserror   = { workspace = true }
 tracing     = { workspace = true }
 async-trait = "0.1"
@@ -23,6 +24,12 @@ yq-redact   = { workspace = true }
 uuid        = { workspace = true }
 sha2        = "0.10"
 url         = { workspace = true }
+regex       = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[dev-dependencies]
+# 真库用例（tests/steer_tool_db.rs）：走与生产同一个 MasterStore
+yq-db = { workspace = true }
+sqlx  = { workspace = true }

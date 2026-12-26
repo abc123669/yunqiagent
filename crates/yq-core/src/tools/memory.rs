@@ -27,6 +27,8 @@
 //! 工具结果只进**动态区**（SPEC 铁律），因此记忆的读写**不会**影响
 //! KV-cache 固定区前缀的字节稳定性。
 
+use std::collections::HashSet;
+
 use async_trait::async_trait;
 use serde_json::Value;
 
@@ -432,38 +434,101 @@ pub fn scan_suspicious(content: &str) -> Option<String> {
 /// 超出预算时按重要度截断（见 `build_memory_block`）。
 pub const INJECTION_CHAR_BUDGET: usize = 4000;
 
+/// 记忆块的表头（同样占用预算）。
+pub const MEMORY_BLOCK_HEADER: &str = "【相关记忆】\n";
+
+/// 规范化一条记忆用于判重：折叠空白、忽略大小写。
+///
+/// 只用于**判断是否重复**，不改变注入时的原文 —— 措辞与大小写照旧保留。
+fn normalize_for_dedupe(content: &str) -> String {
+    content
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+/// 记忆注入的**二次筛选**：决定检索结果里哪几条真正进 prompt。
+///
+/// 检索（`Memories::retrieve`）已经按相关度排好序，但只有前几条进得了预算。
+/// 若照顺序贪心截断，会出现两种浪费：
+///
+/// 1. **同一种 kind 霸占预算** —— 连着十几条 `user` 偏好进来，`env` / `skill`
+///    里更要紧的那一条被挤掉；
+/// 2. **重复条目各占一行** —— 同一条记忆的不同写法被检索返回两次。
+///
+/// 所以这里做两步：先去重（规范化后完全相同的只留第一次出现），再按 `kind`
+/// **轮流**取；最后按下标升序返回，渲染仍用原始的相关度顺序 —— 顺序不乱，
+/// 只是保证每种 kind 都有机会挤进预算。
+pub fn select_for_injection(items: &[(String, String)], budget: usize) -> Vec<usize> {
+    let header_cost = MEMORY_BLOCK_HEADER.chars().count();
+    if budget <= header_cost {
+        return Vec::new();
+    }
+
+    let mut seen: HashSet<String> = HashSet::new();
+    // (kind, 该 kind 下按相关度排好的下标)
+    let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
+    for (idx, (kind, content)) in items.iter().enumerate() {
+        if content.trim().is_empty() {
+            continue;
+        }
+        if !seen.insert(normalize_for_dedupe(content)) {
+            continue; // 同一条记忆的重复写法：只带一次
+        }
+        match groups.iter_mut().find(|(k, _)| k == kind) {
+            Some((_, ids)) => ids.push(idx),
+            None => groups.push((kind.clone(), vec![idx])),
+        }
+    }
+    if groups.is_empty() {
+        return Vec::new();
+    }
+
+    let mut used = header_cost;
+    let mut cursor = vec![0usize; groups.len()];
+    let mut picked: Vec<usize> = Vec::new();
+    let mut progressed = true;
+    while progressed {
+        progressed = false;
+        for (g, (_, ids)) in groups.iter().enumerate() {
+            while cursor[g] < ids.len() {
+                let idx = ids[cursor[g]];
+                cursor[g] += 1;
+                let (kind, content) = &items[idx];
+                let cost = format!("[{}] {}\n", kind, content).chars().count();
+                if used + cost <= budget {
+                    used += cost;
+                    picked.push(idx);
+                    progressed = true;
+                    break; // 本 kind 这一轮只取一条，把机会让给后面的 kind
+                }
+                // 装不下就跳过，继续在本 kind 里找更短的（不 break）
+            }
+        }
+    }
+    picked.sort_unstable();
+    picked
+}
+
 /// 把记忆列表压成一段注入文本，受字符预算约束。
 ///
 /// 规则：
-///   · 按传入顺序（调用方已按重要度排序）逐条纳入
-///   · 累计字符超预算即停止（宁可少带，不可占爆 context）
+///   · 先做二次筛选（去重 + 按 kind 轮转，见 [`select_for_injection`]）
+///   · 渲染顺序仍按传入顺序（调用方已按相关度排序），不重排
+///   · 单条装不下就跳过该条，继续尝试后面的（宁可少带，不可占爆 context）
 ///   · 返回实际纳入的条数，便于日志观测
 pub fn build_memory_block(items: &[(String, String)], budget: usize) -> (String, usize) {
-    if items.is_empty() {
+    let picked = select_for_injection(items, budget);
+    if picked.is_empty() {
         return (String::new(), 0);
     }
-
-    let mut out = String::from("【相关记忆】\n");
-    let mut used = out.chars().count();
-    let mut taken = 0usize;
-
-    for (kind, content) in items {
-        let line = format!("[{}] {}\n", kind, content);
-        let cost = line.chars().count();
-        if used + cost > budget {
-            // One oversized high-rank item must not hide later compact, useful
-            // facts from the same retrieval result.
-            continue;
-        }
-        out.push_str(&line);
-        used += cost;
-        taken += 1;
+    let mut out = String::from(MEMORY_BLOCK_HEADER);
+    for idx in &picked {
+        let (kind, content) = &items[*idx];
+        out.push_str(&format!("[{}] {}\n", kind, content));
     }
-
-    if taken == 0 {
-        return (String::new(), 0);
-    }
-    (out, taken)
+    (out, picked.len())
 }
 
 /// 语境敏感的二次精筛记忆块组装：
@@ -576,5 +641,65 @@ mod tests {
         assert!(required_str(&args, "content").is_err());
         let ok = json!({"content": "hi"});
         assert_eq!(required_str(&ok, "content").unwrap(), "hi");
+    }
+
+    #[test]
+    fn duplicate_memory_is_injected_once() {
+        // 同一条记忆的两种写法（空白/大小写不同）只占一行预算
+        let items = vec![
+            ("user".to_string(), "Use   PostgreSQL 16".to_string()),
+            ("env".to_string(), "use postgresql 16".to_string()),
+            ("skill".to_string(), "完全不同的一条".to_string()),
+        ];
+        let (block, taken) = build_memory_block(&items, 4000);
+        assert_eq!(taken, 2, "重复条目应被丢掉，只留第一次出现");
+        assert_eq!(block.matches("PostgreSQL 16").count(), 1);
+        assert!(block.contains("完全不同的一条"));
+    }
+
+    #[test]
+    fn empty_memory_content_is_skipped() {
+        let items = vec![
+            ("user".to_string(), "   ".to_string()),
+            ("env".to_string(), "有内容".to_string()),
+        ];
+        let (block, taken) = build_memory_block(&items, 4000);
+        assert_eq!(taken, 1);
+        assert!(block.contains("有内容"));
+        assert!(!block.contains("[user]"));
+    }
+
+    #[test]
+    fn later_kind_gets_budget_instead_of_being_starved() {
+        // 五条长 user 偏好 + 一条要紧的 env。按顺序贪心会把预算全给 user，
+        // 二次筛选应保证 env 也能进来。
+        let mut items: Vec<(String, String)> = (0..5)
+            .map(|i| ("user".to_string(), format!("{}{}", "偏".repeat(60), i)))
+            .collect();
+        items.push(("env".to_string(), "树莓派 4B aarch64".to_string()));
+        let budget = 220;
+        let (block, taken) = build_memory_block(&items, budget);
+        assert!(
+            block.contains("树莓派 4B aarch64"),
+            "后面的 kind 不应被同一种 kind 挤掉"
+        );
+        assert!(block.chars().count() <= budget, "不得超预算");
+        assert_eq!(
+            taken,
+            block.matches("] ").count(),
+            "返回条数应与渲染行数一致"
+        );
+        assert!(taken < items.len(), "预算不足时不全部纳入");
+    }
+
+    #[test]
+    fn selection_keeps_relevance_order() {
+        let items = vec![
+            ("user".to_string(), "第一条".to_string()),
+            ("env".to_string(), "第二条".to_string()),
+            ("user".to_string(), "第三条".to_string()),
+        ];
+        let picked = select_for_injection(&items, 4000);
+        assert_eq!(picked, vec![0, 1, 2], "选中后应回到原始相关度顺序");
     }
 }

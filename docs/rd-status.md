@@ -5,7 +5,7 @@
 ## 基线
 
 - 仓库：https://github.com/abc123669/yunqiagent
-- 工作区版本：**`3.0.0`**（19 个 Rust crate，PostgreSQL 迁移 `001`–`029` 共 29 个，分布式协议 **v3**）
+- 工作区版本：**`3.1.0`**（基于 `3.0.0` 并入上游 `main`，19 个 Rust crate，PostgreSQL 迁移 `001`–`030` 共 30 个，含 `024`–`029` 伙伴/压缩与 `030` 提醒抢占/重复，分布式协议 **v3**）
 - 当前发布冲刺分支：**`feat/v3.0`**（在 `feat/partner-evolution` 基础上完成 3.0.0 封版前冲刺：全量 `rustfmt`、版本与打包流升级至 `3.0.0`、`yunqiagent gateway` 安全加固、40/40 隔离真库验证、5 分钟短档 soak + 单机断连模拟、文档与 `systemd/` 模板对齐）
 - 工具链：仓库根目录 `rust-toolchain.toml` 锁定 **`rustc 1.90.0`**（含 `rustfmt`、`clippy` 组件）；根 `Cargo.toml` 声明 `rust-version = "1.85"`、edition 2024。可选 `yq-plugin --features wasm` 仅在 CI 单一步骤使用 `1.97.0`（因 `wasmtime 51` 要求 `rustc >= 1.97`）。
 - 历史操作基线：`main` @ `6801455`（PR #1 合入协议 v3 与迁移 022）及 `812c670`（2026-12-11 真机 v11→v23 部署实测）。发布与回滚见 `docs/release-rollback.md`，soak 与跨机入口见 `docs/soak-acceptance.md`。

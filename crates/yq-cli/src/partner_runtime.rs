@@ -774,6 +774,7 @@ mod tests {
             "local",
             "提醒复核 v3.0 数据库集成报告",
             now - ChronoDuration::minutes(1),
+            None,
         )
         .await
         .unwrap();

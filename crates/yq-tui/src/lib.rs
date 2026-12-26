@@ -36,8 +36,13 @@ pub enum TuiCommand {
 pub enum TuiEvent {
     Delta(String),
     Progress(String),
-    Done { text: String, tools: usize },
+    Done {
+        text: String,
+        tools: usize,
+    },
     Error(String),
+    /// 收件箱里的新通知（Life 循环 / 定时提醒落盘的消息），由宿主的轮询任务投递。
+    Notice(String),
 }
 
 pub async fn run_tui(

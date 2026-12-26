@@ -58,7 +58,9 @@ pub mod experience;
 pub mod explore;
 pub mod interruptibility;
 pub mod outbox;
+pub mod persona;
 pub mod planner;
+pub mod relationship;
 pub mod reminders;
 pub mod scheduler;
 pub mod share;
@@ -526,6 +528,7 @@ async fn retry_due_candidates(
             shares_sent: budget.shares_sent,
             daily_share_cap: budget.cap_shares.unwrap_or(cfg.caps.shares),
             recent_sent,
+            forbidden_words: crate::persona::forbidden_words(),
             dedup_threshold: cfg.dedup_threshold,
         };
         let facts = share::CandidateFacts {
@@ -655,6 +658,8 @@ pub struct LifeLoop {
     submit: Option<SubmitFn>,
     queue_probe: Option<QueueProbe>,
     notify_sink: Option<NotifySinkResult>,
+    /// 提醒专用出口（带会话键）。没设时退回 `notify_sink`（忽略会话键的旧行为）。
+    reminder_sink: Option<reminders::ReminderSink>,
     foreground_busy: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
@@ -667,6 +672,7 @@ impl LifeLoop {
             submit: None,
             queue_probe: None,
             notify_sink: None,
+            reminder_sink: None,
             foreground_busy: None,
         }
     }
@@ -724,6 +730,26 @@ impl LifeLoop {
         self.notify_sink = sink;
     }
 
+    /// 提醒出口：`text → (正文, 会话键)`。
+    ///
+    /// 与分享出口分开，是因为提醒要多带一个「当初设在哪个会话」的参数：
+    /// 同一个通道既能回 A 群，也能回 B 私聊。不设时退回分享出口，
+    /// 行为与从前一致（只是丢掉会话信息）。
+    pub fn with_reminder_sink_result(
+        mut self,
+        f: impl Fn(String, Option<String>) -> BoxFuture<'static, Result<(), String>>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.reminder_sink = Some(Arc::new(f));
+        self
+    }
+
+    pub fn set_reminder_sink_result(&mut self, sink: Option<reminders::ReminderSink>) {
+        self.reminder_sink = sink;
+    }
+
     pub fn set_notify_sink(&mut self, sink: Option<NotifySink>) {
         self.notify_sink = sink.map(|f| {
             Arc::new(move |text| {
@@ -757,6 +783,7 @@ impl LifeLoop {
             submit: self.submit.clone(),
             queue_probe: self.queue_probe.clone(),
             notify_sink: self.notify_sink.clone(),
+            reminder_sink: self.reminder_sink.clone(),
             foreground_busy: self.foreground_busy.clone(),
         };
         Some(tokio::spawn(async move {
@@ -764,6 +791,23 @@ impl LifeLoop {
             // 语义即 MissedTickBehavior::Delay：一轮做完才开始等下一段，
             // 积压/慢轮不连发（对照 worker 教训）。
             let base = std::time::Duration::from_millis(inner.cfg.interval_minutes * 60_000);
+            // 提醒出口：优先用带会话键的那个；没设时退回分享出口（忽略会话键，
+            // 行为与从前一致 —— 只是回推不到「原来那个会话」）。
+            let reminder_sink: Option<reminders::ReminderSink> =
+                match (inner.reminder_sink.as_ref(), inner.notify_sink.as_ref()) {
+                    (Some(sink), _) => Some(std::sync::Arc::clone(sink)),
+                    (None, Some(share)) => {
+                        let share = std::sync::Arc::clone(share);
+                        Some(std::sync::Arc::new(
+                            move |text: String, _session_key: Option<String>| {
+                                let share = std::sync::Arc::clone(&share);
+                                Box::pin(async move { share(text).await })
+                                    as BoxFuture<'static, Result<(), String>>
+                            },
+                        ) as reminders::ReminderSink)
+                    }
+                    (None, None) => None,
+                };
             let mut seq: u32 = 0;
             let mut poll = tokio::time::interval(std::time::Duration::from_secs(
                 inner.cfg.poll_interval_secs.max(1),
@@ -784,7 +828,7 @@ impl LifeLoop {
                             let notices_dir = reminders::default_notices_dir();
                             if let Err(error) = reminders::flush_due_reminders(
                                 inner.store.pool(),
-                                inner.notify_sink.as_ref(),
+                                reminder_sink.as_ref(),
                                 &notices_dir,
                                 Utc::now(),
                             ).await {
@@ -976,6 +1020,8 @@ struct LifeLoopInner {
     submit: Option<SubmitFn>,
     queue_probe: Option<QueueProbe>,
     notify_sink: Option<NotifySinkResult>,
+    /// 提醒专用出口（带会话键）；`None` 时退回 `notify_sink`。
+    reminder_sink: Option<reminders::ReminderSink>,
     foreground_busy: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
@@ -1100,12 +1146,28 @@ async fn run_once_core(
         budget.shares_sent,
         budget.cap_shares.unwrap_or(cfg.caps.shares),
     );
+    // 关系远近：同一句分享，对刚认识的人和聊了半年的朋友重量不同。
+    // 统计失败只是少一行提示（关系是提示，不是门禁），绝不能因此跳过整轮唤醒。
+    let relationship = match store.relationship_turns().await {
+        Ok((first_seen, recent_turns)) => crate::relationship::Relationship::from_stats(
+            first_seen,
+            recent_turns.len(),
+            recent_turns.len() >= crate::relationship::TURN_WINDOW,
+            planned_at,
+        ),
+        Err(error) => {
+            tracing::warn!(%error, "life 关系统计失败，本轮分享不按关系远近调整");
+            None
+        }
+    };
     let ctx = PlannerContext {
         interests,
         threads: threads.clone(),
         recent,
         now: planned_at,
         budget_line,
+        persona: crate::persona::load_default(),
+        relationship,
     };
     let outcome_plan = planner::plan_with_notification(
         llm,
@@ -1458,6 +1520,7 @@ async fn run_once_core(
             shares_sent: budget.shares_sent,
             daily_share_cap: budget.cap_shares.unwrap_or(cfg.caps.shares),
             recent_sent,
+            forbidden_words: crate::persona::forbidden_words(),
             dedup_threshold: cfg.dedup_threshold,
         };
         let facts = share::CandidateFacts {
@@ -2134,5 +2197,399 @@ mod tests {
         assert_eq!(r.skipped, Some(ActivityOutcome::SkippedDisabled));
         let json = serde_json::to_string(&r).unwrap();
         assert!(json.contains("skipped_disabled"));
+    }
+
+    /// 到点提醒的真库投递：`pending` 到点后落一行本地收件箱并标 `delivered`，
+    /// 再 flush 一次不得重复投递（`yq life remind flush` 与前台入口共用这条路径）。
+    #[tokio::test]
+    #[ignore = "requires YQ_TEST_DATABASE_URL pointing at a disposable PostgreSQL database"]
+    async fn due_reminders_deliver_once_against_real_db() {
+        let _db_test_guard = serialize_real_db_test().await;
+        let url = std::env::var("YQ_TEST_DATABASE_URL").expect("set YQ_TEST_DATABASE_URL");
+        let pool = yq_db::connect(&url).await.expect("connect");
+        yq_db::run_migrations(&pool).await.expect("migrations");
+        let dir = std::env::temp_dir().join(format!("yq-remind-db-{}", Uuid::new_v4()));
+        let now = chrono::Utc::now();
+        let reminder = reminders::create_reminder(
+            &pool,
+            None,
+            "local",
+            "真库到点投递",
+            now - chrono::Duration::minutes(1),
+            None,
+        )
+        .await
+        .expect("insert reminder");
+
+        let delivered = reminders::flush_due_reminders(&pool, None, &dir, now)
+            .await
+            .expect("first flush");
+        assert_eq!(delivered, 1, "到点提醒应当只投递这一条");
+
+        let file = std::fs::read_dir(&dir)
+            .expect("notices dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .find(|path| path.extension().and_then(|ext| ext.to_str()) == Some("md"))
+            .expect("应当落一个本地通知文件");
+        let text = std::fs::read_to_string(&file).expect("read notice");
+        assert!(text.contains("[提醒] 真库到点投递"), "通知正文: {text}");
+
+        let status: String = sqlx::query_scalar("SELECT status FROM life_reminders WHERE id = $1")
+            .bind(reminder.id)
+            .fetch_one(&pool)
+            .await
+            .expect("read status");
+        assert_eq!(status, "delivered");
+
+        let again = reminders::flush_due_reminders(&pool, None, &dir, now)
+            .await
+            .expect("second flush");
+        assert_eq!(again, 0, "已投递的提醒不得重复投递");
+
+        let _ = std::fs::remove_dir_all(&dir);
+        pool.close().await;
+    }
+
+    /// 改期的真库语义：`pending` 的提醒只挪 `due_at`（内容 / 渠道 / 重复规则不动），
+    /// 已经送达或已撤销的一律拒绝 —— 改期不是「复活」。
+    ///
+    /// 这条守的是模型侧「晚十分钟 / 改成十点半」的入口：取消再新建会换 id、
+    /// 丢重复规则，还会在列表里留一条已取消的残行。
+    #[tokio::test]
+    #[ignore = "requires YQ_TEST_DATABASE_URL pointing at a disposable PostgreSQL database"]
+    async fn reschedule_moves_pending_reminder_and_refuses_settled_ones_against_real_db() {
+        let _db_test_guard = serialize_real_db_test().await;
+        let url = std::env::var("YQ_TEST_DATABASE_URL").expect("set YQ_TEST_DATABASE_URL");
+        let pool = yq_db::connect(&url).await.expect("connect");
+        yq_db::run_migrations(&pool).await.expect("migrations");
+        let dir = std::env::temp_dir().join(format!("yq-remind-rs-{}", Uuid::new_v4()));
+        let now = chrono::Utc::now();
+
+        let reminder = reminders::create_reminder(
+            &pool,
+            Some("private:9"),
+            "qq",
+            "改期的真库用例",
+            now + chrono::Duration::minutes(30),
+            Some("daily"),
+        )
+        .await
+        .expect("insert reminder");
+        let later = now + chrono::Duration::hours(3);
+        assert!(
+            reminders::reschedule_reminder(&pool, reminder.id, later)
+                .await
+                .expect("reschedule pending"),
+            "pending 的提醒应当可以改期"
+        );
+        let moved = reminders::get_reminder(&pool, reminder.id)
+            .await
+            .expect("read back")
+            .expect("row exists");
+        // PostgreSQL 的 `timestamptz` 只到微秒，`Utc::now()` 带纳秒：
+        // 按微秒比，别让「库里存得下、断言要求更细」这种精度差把用例判红。
+        assert_eq!(moved.due_at.timestamp_micros(), later.timestamp_micros());
+        assert_eq!(moved.status, "pending");
+        assert_eq!(moved.content, reminder.content);
+        assert_eq!(moved.channel, "qq");
+        assert_eq!(moved.repeat_rule.as_deref(), Some("daily"));
+        assert_eq!(moved.session_key.as_deref(), Some("private:9"));
+
+        // 已撤销：拒绝，并且原来的时刻一个字节都不动。
+        assert!(
+            reminders::cancel_reminder(&pool, reminder.id)
+                .await
+                .expect("cancel")
+        );
+        assert!(
+            !reminders::reschedule_reminder(&pool, reminder.id, now + chrono::Duration::hours(5))
+                .await
+                .expect("reschedule cancelled"),
+            "已撤销的提醒不能被改期（那等于复活）"
+        );
+
+        // 已送达：同样拒绝。用一条已经到点的提醒走真实 flush 落 delivered。
+        let due = reminders::create_reminder(
+            &pool,
+            None,
+            "local",
+            "已经响过的提醒",
+            now - chrono::Duration::minutes(1),
+            None,
+        )
+        .await
+        .expect("insert due reminder");
+        assert_eq!(
+            reminders::flush_due_reminders(&pool, None, &dir, now)
+                .await
+                .expect("flush"),
+            1
+        );
+        assert!(
+            !reminders::reschedule_reminder(&pool, due.id, now + chrono::Duration::hours(1))
+                .await
+                .expect("reschedule delivered"),
+            "已送达的提醒不能被改期"
+        );
+        let delivered_status: String =
+            sqlx::query_scalar("SELECT status FROM life_reminders WHERE id = $1")
+                .bind(due.id)
+                .fetch_one(&pool)
+                .await
+                .expect("read status");
+        assert_eq!(delivered_status, "delivered");
+
+        let _ = std::fs::remove_dir_all(&dir);
+        pool.close().await;
+    }
+
+    /// 到点提醒的**并发**投递：两个入口同时 flush 时，每条提醒只能被投一次。
+    ///
+    /// 真实现场：REPL 每轮开头、TUI 的 30 秒轮询、`yq notices --watch`、
+    /// 心迹每一轮唤醒，以及 serve 常驻进程的 tick 都会调 `flush_due_reminders`。
+    /// 此前是「先投、后标 delivered」，两边各自读到同一批 pending，于是同一条
+    /// 提醒被发两遍、三遍；库里只记一次送达，用户收到的是重复通知。
+    #[tokio::test]
+    #[ignore = "requires YQ_TEST_DATABASE_URL pointing at a disposable PostgreSQL database"]
+    async fn concurrent_flushes_deliver_each_reminder_once_against_real_db() {
+        let _db_test_guard = serialize_real_db_test().await;
+        let url = std::env::var("YQ_TEST_DATABASE_URL").expect("set YQ_TEST_DATABASE_URL");
+        let pool = yq_db::connect(&url).await.expect("connect");
+        yq_db::run_migrations(&pool).await.expect("migrations");
+
+        let now = chrono::Utc::now();
+        let mut ids = Vec::new();
+        for label in ["并发一", "并发二", "并发三"] {
+            let reminder = reminders::create_reminder(
+                &pool,
+                None,
+                "both",
+                label,
+                now - chrono::Duration::minutes(1),
+                None,
+            )
+            .await
+            .expect("insert reminder");
+            ids.push(reminder.id);
+        }
+
+        // 外部出口计数：每投一次算一次，用来抓「同一条投了两遍」
+        let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let make_sink = |counter: Arc<std::sync::atomic::AtomicUsize>| -> reminders::ReminderSink {
+            Arc::new(move |_text: String, _session_key: Option<String>| {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async { Ok(()) })
+            })
+        };
+        let sink_a = make_sink(Arc::clone(&sent));
+        let sink_b = make_sink(Arc::clone(&sent));
+
+        let dir_a = std::env::temp_dir().join(format!("yq-remind-conc-a-{}", Uuid::new_v4()));
+        let dir_b = std::env::temp_dir().join(format!("yq-remind-conc-b-{}", Uuid::new_v4()));
+
+        let (a, b) = tokio::join!(
+            reminders::flush_due_reminders(&pool, Some(&sink_a), &dir_a, now),
+            reminders::flush_due_reminders(&pool, Some(&sink_b), &dir_b, now),
+        );
+        let a = a.expect("flush a");
+        let b = b.expect("flush b");
+
+        assert_eq!(a + b, 3, "三条提醒合计只能投递三次（实际 {a} + {b}）");
+        assert_eq!(
+            sent.load(std::sync::atomic::Ordering::SeqCst),
+            3,
+            "外部出口只该被调三次：多出来就是同一条被投了两遍"
+        );
+        for id in &ids {
+            let status: String =
+                sqlx::query_scalar("SELECT status FROM life_reminders WHERE id = $1")
+                    .bind(id)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("read status");
+            assert_eq!(status, "delivered", "提醒 {id} 应已送达");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+        pool.close().await;
+    }
+
+    /// 到点提醒要回到**当初设它的那个会话**：`session_key` 必须一路传给出站口。
+    ///
+    /// 真实现场：QQ 群里说「明天九点提醒我」，serve 常驻循环到点把提醒推回
+    /// 配置里的缺省群 —— 用户在另一个群里设的提醒，响在了别人那儿。库里
+    /// 早就存了 `session_key`（迁移 026），但投递时没往下传。
+    #[tokio::test]
+    #[ignore = "requires YQ_TEST_DATABASE_URL pointing at a disposable PostgreSQL database"]
+    async fn reminder_delivery_carries_the_session_key_against_real_db() {
+        let _db_test_guard = serialize_real_db_test().await;
+        let url = std::env::var("YQ_TEST_DATABASE_URL").expect("set YQ_TEST_DATABASE_URL");
+        let pool = yq_db::connect(&url).await.expect("connect");
+        yq_db::run_migrations(&pool).await.expect("migrations");
+
+        let now = chrono::Utc::now();
+        let reminder = reminders::create_reminder(
+            &pool,
+            Some("group:931409187"),
+            "qq",
+            "在哪儿设的就回哪儿",
+            now - chrono::Duration::minutes(1),
+            None,
+        )
+        .await
+        .expect("insert reminder");
+
+        let seen: Arc<std::sync::Mutex<Vec<Option<String>>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink_seen = Arc::clone(&seen);
+        let sink: reminders::ReminderSink =
+            Arc::new(move |_text: String, session_key: Option<String>| {
+                sink_seen.lock().unwrap().push(session_key);
+                Box::pin(async { Ok(()) })
+            });
+
+        let dir = std::env::temp_dir().join(format!("yq-remind-route-{}", Uuid::new_v4()));
+        let delivered = reminders::flush_due_reminders(&pool, Some(&sink), &dir, now)
+            .await
+            .expect("flush");
+        assert_eq!(delivered, 1, "这条提醒应当投递出去");
+
+        let keys = seen.lock().unwrap().clone();
+        assert_eq!(
+            keys,
+            vec![Some("group:931409187".to_string())],
+            "出站口必须拿到「设在哪个会话」"
+        );
+
+        let status: String = sqlx::query_scalar("SELECT status FROM life_reminders WHERE id = $1")
+            .bind(reminder.id)
+            .fetch_one(&pool)
+            .await
+            .expect("read status");
+        assert_eq!(status, "delivered");
+
+        let _ = std::fs::remove_dir_all(&dir);
+        pool.close().await;
+    }
+
+    /// 抢到了却没投完（进程崩溃 / 断电）：`delivering` 卡住的行要被放回队列，
+    /// 否则那条提醒永远不会再响。
+    #[tokio::test]
+    #[ignore = "requires YQ_TEST_DATABASE_URL pointing at a disposable PostgreSQL database"]
+    async fn stale_claim_is_requeued_and_delivered_against_real_db() {
+        let _db_test_guard = serialize_real_db_test().await;
+        let url = std::env::var("YQ_TEST_DATABASE_URL").expect("set YQ_TEST_DATABASE_URL");
+        let pool = yq_db::connect(&url).await.expect("connect");
+        yq_db::run_migrations(&pool).await.expect("migrations");
+
+        let now = chrono::Utc::now();
+        let reminder = reminders::create_reminder(
+            &pool,
+            None,
+            "local",
+            "崩溃后要能重来",
+            now - chrono::Duration::minutes(1),
+            None,
+        )
+        .await
+        .expect("insert reminder");
+
+        // 模拟「上一轮抢到了、还没投就死了」：状态 delivering，抢占时间远早于现在
+        sqlx::query(
+            "UPDATE life_reminders SET status = 'delivering', claimed_at = $2 WHERE id = $1",
+        )
+        .bind(reminder.id)
+        .bind(now - chrono::Duration::minutes(30))
+        .execute(&pool)
+        .await
+        .expect("simulate stale claim");
+
+        let dir = std::env::temp_dir().join(format!("yq-remind-stale-{}", Uuid::new_v4()));
+        let delivered = reminders::flush_due_reminders(&pool, None, &dir, now)
+            .await
+            .expect("flush");
+        assert_eq!(delivered, 1, "卡住的提醒应被放回队列后投递");
+
+        let status: String = sqlx::query_scalar("SELECT status FROM life_reminders WHERE id = $1")
+            .bind(reminder.id)
+            .fetch_one(&pool)
+            .await
+            .expect("read status");
+        assert_eq!(status, "delivered");
+
+        let _ = std::fs::remove_dir_all(&dir);
+        pool.close().await;
+    }
+
+    /// 重复提醒：响完之后**同一行**推向下一次并退回 `pending`，
+    /// 不重设、不重复投递，也不会因为停机错过几天就连发补课。
+    ///
+    /// 真实现场：用户说「每天早上九点提醒我吃药」，而提醒只能响一次 ——
+    /// 第二天得自己再设一遍。重复规则落在 `repeat_rule` 列（迁移 029）。
+    #[tokio::test]
+    #[ignore = "requires YQ_TEST_DATABASE_URL pointing at a disposable PostgreSQL database"]
+    async fn repeating_reminder_rearms_after_delivery_against_real_db() {
+        let _db_test_guard = serialize_real_db_test().await;
+        let url = std::env::var("YQ_TEST_DATABASE_URL").expect("set YQ_TEST_DATABASE_URL");
+        let pool = yq_db::connect(&url).await.expect("connect");
+        yq_db::run_migrations(&pool).await.expect("migrations");
+
+        let now = chrono::Utc::now();
+        let reminder = reminders::create_reminder(
+            &pool,
+            None,
+            "local",
+            "每天九点吃药",
+            now - chrono::Duration::minutes(1),
+            Some("daily"),
+        )
+        .await
+        .expect("insert reminder");
+        assert_eq!(reminder.repeat_rule.as_deref(), Some("daily"));
+
+        let dir = std::env::temp_dir().join(format!("yq-remind-repeat-{}", Uuid::new_v4()));
+        let delivered = reminders::flush_due_reminders(&pool, None, &dir, now)
+            .await
+            .expect("first flush");
+        assert_eq!(delivered, 1, "到点的重复提醒应当投递一次");
+
+        // 投完不是 delivered，而是推向下一次的 pending。
+        let (status, next_due, repeat_rule): (
+            String,
+            chrono::DateTime<chrono::Utc>,
+            Option<String>,
+        ) = sqlx::query_as("SELECT status, due_at, repeat_rule FROM life_reminders WHERE id = $1")
+            .bind(reminder.id)
+            .fetch_one(&pool)
+            .await
+            .expect("read rearmed reminder");
+        assert_eq!(status, "pending", "重复提醒投完要回到 pending 等下轮");
+        assert_eq!(repeat_rule.as_deref(), Some("daily"));
+        assert!(next_due > now, "下一次必须晚于现在（实际 {next_due}）");
+        let gap = next_due - reminder.due_at;
+        assert!(
+            gap >= chrono::Duration::hours(23) && gap <= chrono::Duration::hours(25),
+            "每天重复的间隔应在 24 小时上下（实际 {gap}）"
+        );
+
+        // 同一个「现在」再 flush 一次：还没到点，不能重发。
+        let again = reminders::flush_due_reminders(&pool, None, &dir, now)
+            .await
+            .expect("second flush");
+        assert_eq!(again, 0, "推向下一次的提醒不该在同一个 now 重发");
+
+        // 收件箱里只有一行。
+        let lines: usize = std::fs::read_dir(&dir)
+            .expect("notices dir")
+            .filter_map(Result::ok)
+            .map(|entry| std::fs::read_to_string(entry.path()).unwrap_or_default())
+            .map(|text| text.lines().count())
+            .sum();
+        assert_eq!(lines, 1, "重复提醒只该落一行通知");
+
+        let _ = std::fs::remove_dir_all(&dir);
+        pool.close().await;
     }
 }

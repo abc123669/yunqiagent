@@ -22,7 +22,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use serde::Deserialize;
-use yq_core::message::Message;
+use yq_core::message::{Message, Role};
 use yq_core::prompt::StaticPrefix;
 use yq_core::tools::ToolRegistry;
 use yq_llm::client::LlmClient;
@@ -786,12 +786,17 @@ impl Agent {
             .or(pool.as_ref())
             .map(|pool| yq_master::MasterStore::new(pool.clone()));
 
-        let tools = ToolRegistry::with_memory_todo_master_boundary_and_fetcher(
+        // 提醒后端：与 `fetch` 同一种接法 —— 有库才有得设，没库就诚实失败。
+        // 回调持池的克隆，`remind` 设下的提醒落 `life_reminders` 表，与
+        // `yq life remind add` 命令写的是同一张表、同一套校验。
+        let reminder = pool.as_ref().map(|pool| crate::remind_fn_for(pool.clone()));
+        let tools = ToolRegistry::with_memory_todo_master_boundary_fetcher_and_reminder(
             memories.clone(),
             master,
             delegator,
             boundary,
             fetcher,
+            reminder,
         );
         // 工具注册后固定，原生协议的 tools 数组构建一次即可
         let native_tools = build_tools_array(&tools.definitions());
@@ -834,9 +839,29 @@ impl Agent {
         self.tools.set_asker(asker);
     }
 
+    /// 在会话边界上换成新算出来的固定区（`/new` 重新读 persona 时用）。
+    ///
+    /// 只允许在会话边界调用：KV-cache 纪律要求**一场会话内**固定区逐字节
+    /// 不变，而 `/new` 开的是新会话、历史已经清空，前缀本来就要重算一次。
+    /// 这时把新人格换进来，既不会让正在使用的缓存失效，也不用以「重启进程」
+    /// 作为换人格的唯一出口。字节完全相同时不换对象、返回 `false`，
+    /// 人格文件没改的 `/new` 因此与从前逐字一致。
+    pub fn reload_prefix(&mut self, prefix: Arc<StaticPrefix>) -> bool {
+        if prefix.sha256() == self.prefix.sha256() {
+            return false;
+        }
+        self.prefix = prefix;
+        true
+    }
+
+    /// 远程聊天（QQ / 官方通道）只留会话内能力：记忆、清单、提问、时区、时间换算、提醒。
+    ///
+    /// 白名单来自 `yq_core::tools::REMOTE_CHAT_TOOLS` —— 与固定区前缀
+    /// `render_for_remote_chat()` 同源，避免「前缀列了、运行时没有」的漂移。
     pub fn restrict_remote_tools(&mut self) {
-        self.tools
-            .retain(&["memory", "todo", "ask_user", "timezone"]);
+        // 远程会话看不到服务器的本地收件箱：提醒缺省回推当前通道，否则「设了不响」。
+        self.tools.set_remote_reminder_channel();
+        self.tools.retain(yq_core::tools::REMOTE_CHAT_TOOLS);
         self.native_tools = build_tools_array(&self.tools.definitions());
     }
 
@@ -848,7 +873,7 @@ impl Agent {
 
     /// 在当前会话 Agent 末尾追加一个渠道专属工具（例如 OneBot 管理员私聊的 `recall_message`
     /// 或 QQ 官方授权私聊的 `notify`），同步刷新原生 function-calling schema，并登记到
-    /// 动态区工具上下文（固定区 `0..=12` 字节完全不变）。
+    /// 动态区工具上下文（固定区核心工具顺序完全不变）。
     pub fn append_tool(&mut self, tool: Box<dyn yq_core::tools::Tool>) {
         let def = tool.definition();
         if !self.dynamic_tools.iter().any(|d| d.name == def.name) {
@@ -890,6 +915,55 @@ impl Agent {
         Some(out)
     }
 
+    /// 只把「到点提醒缺省投哪里」切到当前通道，**不动工具面**。
+    ///
+    /// 与 [`Self::restrict_remote_tools`] 的分工：那个连工具白名单一起收窄给
+    /// 陌生人可及的 QQ 群；`serve-telegram` 是操作员本人、白名单外的对话连模型
+    /// 都进不去，`bash` 与文件工具要留着，但提醒不能缺省落在服务器本机收件箱 ——
+    /// 手机上看不到那台机器的 `yq notices`，设了等于不响。
+    pub fn use_remote_reminder_channel(&mut self) {
+        self.tools.set_remote_reminder_channel();
+    }
+
+    /// 告诉 `remind`「这个 Agent 属于哪个会话」。
+    ///
+    /// 远程入口（QQ 群 / 私聊 / 官方通道 / Telegram）的 Agent 要么按会话键分开建，
+    /// 要么由入口在处理每个请求时拨一次，到点提醒都要回到**当初设它的那个会话**，
+    /// 而不是跟着「最近活跃」走。终端入口不叫它，提醒就照旧落本机收件箱。
+    pub fn set_reminder_session_key(&self, key: &str) {
+        self.tools.set_reminder_session_key(key);
+    }
+
+    /// 本会话清单里**还没收尾**的条目（`pending` / `in_progress`，最多 3 条）。
+    ///
+    /// 会话收尾时写归档用：`/new`、EOF、退出都会调一次，让下一场开场
+    /// 能顺口提一句「上次还有两件没收尾」。只读，不改清单状态。
+    pub fn unfinished_todos(&self) -> Vec<String> {
+        self.tools.unfinished_todos()
+    }
+
+    /// 未收尾条目的总数（不受「最多 3 条」截断，供归档里的「另有 N 条」）。
+    pub fn unfinished_todo_count(&self) -> usize {
+        self.tools.unfinished_todo_count()
+    }
+
+    /// 多会话入口（`serve-api`）：把当前会话的清单换进注册表，返回旧的。
+    ///
+    /// 同一个 Agent 服务多个客户端标签时，每轮开始换进「这条会话」的清单、
+    /// 跑完换回去，`todo` 工具看到的始终是当前会话那一份。
+    pub fn swap_todos(
+        &self,
+        items: Vec<yq_core::tools::todo::TodoItem>,
+    ) -> Vec<yq_core::tools::todo::TodoItem> {
+        self.tools.swap_todos(items)
+    }
+
+    /// 会话边界（REPL 的 `/new`）：清空本会话 todo 清单。
+    ///
+    /// 只在 `/new` 已把未收尾快照写进归档**之后**调用，让新会话从空清单开始。
+    pub fn clear_todos(&self) {
+        self.tools.clear_todos();
+    }
     /// 为本轮任务启用持久化检查点。
     ///
     /// 启用后，每次工具调用完成都会 fsync 一条检查点；进程崩溃后可从最后一条
@@ -1368,6 +1442,38 @@ impl Agent {
             .await
     }
 
+    /// 带图片的一轮对话（`images` 每项是完整 `data:` URL）。
+    ///
+    /// 除了「用户这条消息多带几张图」，其余与 [`Self::respond`] 完全一致：
+    /// 图只跟着**这一条 user 消息**进历史，之后每一轮都在（模型看的是整段
+    /// 对话），工具调用与轮次预算不受影响。
+    pub async fn respond_with_images<F, H>(
+        &self,
+        history: &[Message],
+        memories: &[String],
+        user: &str,
+        images: Vec<String>,
+        on_delta: F,
+        on_progress: H,
+        stop: crate::stop::StopSignal,
+    ) -> Result<AgentReply>
+    where
+        F: FnMut(&str),
+        H: FnMut(&RoundProgress),
+    {
+        self.respond_attached(
+            history,
+            memories,
+            None,
+            user,
+            images,
+            on_delta,
+            on_progress,
+            stop,
+        )
+        .await
+    }
+
     /// 携带额外动态区尾部上下文（舞台调度 / 风格样本 / 顺嘴提起线索）的响应入口，
     /// 固定区前缀 `self.prefix` 保持逐字节不变。
     pub async fn respond_with_context<F, H>(
@@ -1384,17 +1490,50 @@ impl Agent {
         F: FnMut(&str),
         H: FnMut(&RoundProgress),
     {
+        self.respond_attached(
+            history,
+            memories,
+            extra_context,
+            user,
+            Vec::new(),
+            on_delta,
+            on_progress,
+            stop,
+        )
+        .await
+    }
+
+    /// 真正干活的那一层：`respond_with_context` 与 `respond_with_images` 都汇到这里。
+    ///
+    /// `images` 为空时行为与旧版**逐字节相同**（历史里那条 user 消息不带图）。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn respond_attached<F, H>(
+        &self,
+        history: &[Message],
+        memories: &[String],
+        extra_context: Option<&str>,
+        user: &str,
+        images: Vec<String>,
+        on_delta: F,
+        on_progress: H,
+        stop: crate::stop::StopSignal,
+    ) -> Result<AgentReply>
+    where
+        F: FnMut(&str),
+        H: FnMut(&RoundProgress),
+    {
         use tracing::Instrument as _;
         let correlation_id = yq_core::current_or_new_correlation_id();
         let span = tracing::info_span!("agent_turn", correlation_id = %correlation_id);
         yq_core::with_correlation_id(
             correlation_id.clone(),
-            self.respond_with_context_inner(
+            self.respond_attached_inner(
                 correlation_id,
                 history,
                 memories,
                 extra_context,
                 user,
+                images,
                 on_delta,
                 on_progress,
                 stop,
@@ -1405,13 +1544,14 @@ impl Agent {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn respond_with_context_inner<F, H>(
+    async fn respond_attached_inner<F, H>(
         &self,
         correlation_id: yq_core::CorrelationId,
         history: &[Message],
         memories: &[String],
         extra_context: Option<&str>,
         user: &str,
+        images: Vec<String>,
         mut on_delta: F,
         mut on_progress: H,
         stop: crate::stop::StopSignal,
@@ -1526,7 +1666,13 @@ impl Agent {
         //
         // 正确做法（pi-mono / Hermes 同款）：任务作为对话流的**第一条 user 消息**
         // 留在历史里，后续轮次不再重复注入。
-        working_history.push(Message::user(user.to_string()));
+        // 图只挂在**这一条**用户消息上：之后的轮次里它跟着历史一起回传，
+        // 模型不必被反复提醒「前面还有张图」。
+        if images.is_empty() {
+            working_history.push(Message::user(user.to_string()));
+        } else {
+            working_history.push(Message::user_with_images(user.to_string(), images));
+        }
 
         let mut tool_invocations = 0usize;
         // 本轮工具证据串的原始条目（每条形如 `bash(mkdir -p /tmp)✓`）。
@@ -1635,6 +1781,37 @@ impl Agent {
             // 时间感知：每轮重算「现在（含星期与时区）」，并可选合并动态渠道工具与双轨动态舞台上下文。
             // 它们只进**动态区尾部**（用户消息之前），固定区字节不变，前缀缓存照旧命中。
             let time_context = yq_core::prompt::current_time_notice();
+            // 语气自适应 / 场合感知 / 情绪与关系远近：均只进动态区尾部，固定区字节不变。
+            let recent_user_texts: Vec<&str> = working_history
+                .iter()
+                .rev()
+                .filter(|m| m.role == Role::User)
+                .filter(|m| !m.content.trim_start().starts_with("[TOOL_RESULT"))
+                .take(5)
+                .map(|m| m.content.as_str())
+                .collect();
+            let time_context = match yq_core::prompt::current_scene_hint() {
+                Some(hint) => format!("{time_context}\n{hint}"),
+                None => time_context,
+            };
+            let time_context = match yq_core::prompt::brevity_hint(&recent_user_texts) {
+                Some(hint) => format!("{time_context}\n{hint}"),
+                None => time_context,
+            };
+            let session_turns = working_history
+                .iter()
+                .filter(|m| m.role == Role::User)
+                .filter(|m| !m.content.trim_start().starts_with("[TOOL_RESULT"))
+                .count();
+            let time_context = match yq_core::prompt::frustration_hint(&recent_user_texts) {
+                Some(hint) => format!("{time_context}\n{hint}"),
+                None => time_context,
+            };
+            let time_context =
+                match yq_core::prompt::distance_hint(session_turns, &recent_user_texts) {
+                    Some(hint) => format!("{time_context}\n{hint}"),
+                    None => time_context,
+                };
             let mut context_parts: Vec<String> = vec![time_context];
             if let Some(dyn_tools) = self.render_dynamic_tools_context() {
                 context_parts.push(dyn_tools);
@@ -2040,6 +2217,8 @@ impl Agent {
             let mut round_tools: Vec<ToolNote> = Vec::new();
             // 本轮是否有任何工具**成功**（无进展检测用）
             let mut any_success = false;
+            // 本轮是否请求了用户输入（`ask` 工具）：成功即暂停，把问题当作答复返回
+            let mut paused_question: Option<String> = None;
 
             // ── 分组执行：连续的只读工具并行，写类工具逐个串行 ──
             //
@@ -2134,6 +2313,18 @@ impl Agent {
                                 await_user_question = Some(q.to_string());
                             }
                         }
+                    }
+
+                    // `ask` 是「停下来问一句」：问题内容就是工具结果，本轮结束
+                    // 后由调用方原样呈现给用户（交互入口等用户下一条回答，
+                    // 非交互入口如实交回调用方）。多个 ask 只认第一个。
+                    if paused_question.is_none() {
+                        paused_question = ask_pause(
+                            &it.call.tool,
+                            &result.content,
+                            result.is_error,
+                            was_interrupted,
+                        );
                     }
 
                     // 快照已在 `prepare_and_execute` 执行真实工具前预先登记进 `self.journal`，
@@ -2257,10 +2448,19 @@ impl Agent {
                 }
             }
 
-            if !final_text.is_empty() {
+            // ── ask 暂停：问题已经交给用户，本轮到此为止 ──
+            //
+            // 为什么不在工具内部阻塞读输入：REPL 持有 stdin 锁、各入口没有统一
+            // 的输入通道；把「暂停」放在循环层，交互入口自然用下一条消息回答，
+            // 非交互入口也不会自己编一个答案继续跑。
+            if let Some(question) = paused_question {
+                final_text = question;
                 break;
             }
 
+            if !final_text.is_empty() {
+                break;
+            }
             // ── 无进展检测：所有工具都失败 + 正文与上轮高度重复 → 停止 ──
             //
             // 判据刻意保守（宁可多跑一轮也别误杀）：
@@ -2632,7 +2832,7 @@ impl Agent {
             },
             None => ToolOutcome {
                 content: format!(
-                    "未知工具 `{}`。可用工具：read / write / edit / bash / delegate / memory / todo",
+                    "未知工具 `{}`。可用工具：read / write / edit / bash / delegate / memory / todo / persona / fetch / search / time / ask",
                     call.tool
                 ),
                 is_error: true,
@@ -5167,6 +5367,17 @@ fn trace_arg_summary(tool: &str, args: &serde_json::Value) -> String {
 }
 
 /// 组装一条证据：`{tool}({参数摘要}){标记}`。
+/// `ask` 工具的暂停判据：成功执行时才把问题当作本轮答复。
+///
+/// 失败（参数不合法）与被 `/stop` 打断都不暂停——那时没有可信的问题可呈现，
+/// 照常把错误回灌给模型让它改。
+fn ask_pause(tool: &str, content: &str, is_error: bool, interrupted: bool) -> Option<String> {
+    if is_error || interrupted || tool != yq_core::tools::ask::ASK_TOOL_NAME {
+        return None;
+    }
+    Some(content.to_string())
+}
+
 fn trace_entry(tool: &str, args: &serde_json::Value, is_error: bool, interrupted: bool) -> String {
     format!(
         "{}({}){}",
@@ -5197,6 +5408,65 @@ fn assemble_tool_trace(entries: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ask_pauses_only_on_success() {
+        // 成功：问题原样返回，交给调用方呈现
+        assert_eq!(
+            ask_pause("ask", "要合并吗？", false, false).as_deref(),
+            Some("要合并吗？")
+        );
+        // 其它工具：不暂停
+        assert_eq!(ask_pause("bash", "ok", false, false), None);
+        // ask 自身失败（参数不合法）：不暂停，照常回灌错误
+        assert_eq!(ask_pause("ask", "工具执行失败", true, false), None);
+        // 被 /stop 打断：不暂停
+        assert_eq!(ask_pause("ask", "（执行被 /stop 中断）", false, true), None);
+    }
+
+    #[tokio::test]
+    async fn session_boundary_reload_swaps_prefix_only_when_persona_changed() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(50))
+            .connect_lazy("postgres://u:p@127.0.0.1:1/yq_test")
+            .expect("lazy pool");
+        let prefix = crate::build_static_prefix_for(false);
+        let original = prefix.sha256().to_string();
+        let mut agent = Agent::new(
+            LlmConfig {
+                api_key: "test-only".into(),
+                ..LlmConfig::default()
+            },
+            prefix,
+            yq_memory::Memories::new(pool),
+            AgentConfig::default(),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("agent construction");
+
+        // 人格文件没动：重算出来的前缀字节相同，`/new` 不换对象、不多说一句。
+        assert!(!agent.reload_prefix(crate::build_static_prefix_for(false)));
+        assert_eq!(agent.prefix.sha256(), original.as_str());
+
+        // 人格换过之后：新会话的前缀跟着换，且换进来的是新那一份。
+        let persona = crate::load_persona();
+        let refreshed = Arc::new(StaticPrefix::build(
+            &persona.render_system_prompt(),
+            "工具定义占位",
+            &persona,
+            "静态规则占位",
+        ));
+        let refreshed_sha = refreshed.sha256().to_string();
+        assert_ne!(refreshed_sha, original);
+        assert!(agent.reload_prefix(refreshed.clone()));
+        assert_eq!(agent.prefix.sha256(), refreshed_sha.as_str());
+        // 同一份再来一次不算变化（幂等，`/new` 连按不会重复换）。
+        assert!(!agent.reload_prefix(refreshed));
+    }
 
     #[tokio::test]
     async fn database_backed_agent_wires_distributed_task_to_master() {

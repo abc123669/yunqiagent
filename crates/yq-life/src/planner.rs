@@ -24,6 +24,8 @@ use yq_llm::LlmClient;
 use yq_llm::client::RequestBudget;
 use yq_llm::types::{ChatMessage, ChatRequest, ToolFunctionSpec, ToolSpec};
 
+use crate::persona::SharePersona;
+use crate::relationship::Relationship;
 use crate::types::{ActivityEvent, ActivityKind, ExplorationThread, InterestState, WakeDecision};
 
 /// planner 的上下文输入（调用方从 store 组装；全部为已过滤的确定性数据）。
@@ -37,6 +39,10 @@ pub struct PlannerContext {
     pub now: DateTime<Utc>,
     /// 剩余预算说明串（如 "wakes 5/24, model_calls 3/16, shares 0/1"）
     pub budget_line: String,
+    /// 人格里能确定的那一面（称呼 / 语气 / 禁忌词）；没有人格文件时为 `None`
+    pub persona: Option<SharePersona>,
+    /// 关系远近（认识多久 / 聊过多少）；没说过话或统计失败时为 `None`
+    pub relationship: Option<Relationship>,
 }
 
 /// 手impl Default：`DateTime<Utc>` 无 Default，取当前时刻。
@@ -48,6 +54,8 @@ impl Default for PlannerContext {
             recent: Vec::new(),
             now: Utc::now(),
             budget_line: String::new(),
+            persona: None,
+            relationship: None,
         }
     }
 }
@@ -81,6 +89,21 @@ pub fn build_user_prompt(ctx: &PlannerContext) -> String {
     let mut s = String::new();
     let _ = writeln!(s, "当前时间（UTC）：{}", ctx.now.format("%Y-%m-%d %H:%M"));
     let _ = writeln!(s, "今日预算余量：{}", ctx.budget_line);
+    // 人设与关系：分享文案是「说给这个人听」的，称呼与语气跟着人格走。
+    // 没有人格文件时这一行整行不出现，prompt 逐字回到旧行为。
+    if let Some(persona) = &ctx.persona {
+        let _ = writeln!(s, "{}（起草 share 时按这行来写）", persona.prompt_line());
+    }
+    // 关系远近：同一句「你又熬夜了」，对刚认识的人和聊了半年的朋友重量不同。
+    // 判据在 `crate::relationship`（确定性、可单测），这里只负责渲染；
+    // 统计不到时整行不出现，prompt 逐字回到旧行为。
+    if let Some(relationship) = &ctx.relationship {
+        let _ = writeln!(
+            s,
+            "{}（起草 share 时按这行来写）",
+            relationship.prompt_line()
+        );
+    }
 
     let _ = s.push_str("INTERESTS（按权重）：\n");
     if ctx.interests.is_empty() {
@@ -695,12 +718,88 @@ mod tests {
             recent: vec![],
             now: now(),
             budget_line: "wakes 5/24, model_calls 3/16".into(),
+            persona: None,
+            relationship: None,
         };
         let p = build_user_prompt(&ctx);
         assert!(p.contains("rust 异步生态"));
         assert!(p.contains("550e8400"));
         assert!(p.contains("wakes 5/24"));
         assert!(p.contains("2026-11-10"));
+    }
+
+    #[test]
+    fn user_prompt_renders_persona_line_when_configured() {
+        let ctx = PlannerContext {
+            persona: Some(crate::persona::SharePersona {
+                address: "云栖".into(),
+                tone: "松弛".into(),
+                forbidden_words: vec!["内卷".into()],
+            }),
+            ..Default::default()
+        };
+        let p = build_user_prompt(&ctx);
+        assert!(p.contains("人设与关系：称呼用户「云栖」"));
+        assert!(p.contains("语气：松弛"));
+        assert!(p.contains("不要出现：内卷"));
+        assert!(p.contains("起草 share 时按这行来写"));
+    }
+
+    #[test]
+    fn user_prompt_omits_persona_line_when_absent() {
+        let p = build_user_prompt(&PlannerContext::default());
+        assert!(!p.contains("人设与关系"), "没有配置人格时不该凭空多一行");
+    }
+
+    #[test]
+    fn user_prompt_renders_relationship_line_when_known() {
+        let ctx = PlannerContext {
+            relationship: Some(
+                crate::relationship::Relationship::from_stats(
+                    Some(chrono::Utc::now() - chrono::Duration::days(12)),
+                    130,
+                    false,
+                    chrono::Utc::now(),
+                )
+                .expect("给了首次发言时间就必须有结果"),
+            ),
+            ..Default::default()
+        };
+        let p = build_user_prompt(&ctx);
+        assert!(p.contains("关系：第 12 天"), "关系行应带上认识天数：{p}");
+        assert!(p.contains("聊过 130 句"), "关系行应带上发言条数：{p}");
+        assert!(p.contains("familiar"), "关系行应带上阶段标识：{p}");
+        assert!(p.contains("起草 share 时按这行来写"));
+    }
+
+    #[test]
+    fn user_prompt_omits_relationship_line_when_unknown() {
+        let p = build_user_prompt(&PlannerContext::default());
+        assert!(!p.contains("关系：第"), "统计不到关系时不该凭空多一行");
+    }
+
+    #[test]
+    fn relationship_line_does_not_touch_the_system_prefix() {
+        let with_rel = build_messages(
+            &PlannerContext {
+                relationship: Some(
+                    crate::relationship::Relationship::from_stats(
+                        Some(chrono::Utc::now() - chrono::Duration::days(2)),
+                        10,
+                        false,
+                        chrono::Utc::now(),
+                    )
+                    .expect("给了首次发言时间就必须有结果"),
+                ),
+                ..Default::default()
+            },
+            800,
+        );
+        let without = build_messages(&PlannerContext::default(), 800);
+        assert_eq!(
+            with_rel.messages[0].content, without.messages[0].content,
+            "关系行进 user 消息，固定区必须字节不变"
+        );
     }
 
     #[test]

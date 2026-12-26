@@ -35,7 +35,8 @@ pub use persona::{
 };
 pub use prompt::{
     ACTOR_RULES, BuiltContext, ContextBuilder, STATIC_RULES, SYSTEM_PROMPT, StaticPrefix,
-    current_time_notice, time_notice,
+    brevity_hint, current_scene_hint, current_time_notice, distance_hint, frustration_hint,
+    scene_hint, time_notice,
 };
 pub use text::{truncate, truncate_ellipsis, truncate_with_marker};
 pub use tools::{

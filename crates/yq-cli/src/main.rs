@@ -26,30 +26,41 @@
 #![allow(clippy::assertions_on_constants)]
 
 mod agent;
+mod api;
 mod checkpoint;
 mod config;
 mod delivery;
 mod desktop;
+mod desktop_notify;
 mod diagnostics;
+mod digest;
+mod doctor;
+mod feishu;
 mod gate;
 mod gateway;
 mod insert;
 mod life_cli;
+mod media;
+mod notices;
 mod notify;
 mod onboarding;
 mod onebot_recall;
 mod partner_runtime;
 mod persona_cli;
+mod reminder_tick;
 mod remote_auth;
 mod shared;
 mod state;
 mod stop;
+mod stt;
 mod sysmon;
+mod telegram;
 mod usage_cli;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -86,6 +97,9 @@ enum Command {
     DesktopStdio,
     /// 运行数据库迁移
     Migrate,
+
+    /// 只读自检：配置文件、数据库、pgvector、迁移版本、人格，一条命令说清还差什么
+    Doctor,
 
     /// 在指定的 Tailnet 地址启动分布式 Master
     Master {
@@ -231,6 +245,74 @@ enum Command {
         probe: bool,
     },
 
+    /// 启动本机 HTTP 对话接口（手机端 / 脚本用的最小通路）
+    ///
+    /// 只监听回环地址，令牌从环境变量 `YQ_API_TOKEN` 读（至少 16 个字符）：
+    /// `POST /v1/chat` 进一句、回一句 JSON；`GET /healthz` 不需要令牌。
+    /// 这个接口没有 TLS，远程访问请自建 SSH 隧道，不要改成对外监听。
+    ServeApi {
+        /// 监听地址，默认 127.0.0.1:8787（也可用环境变量 YQ_API_BIND）
+        #[arg(long)]
+        bind: Option<String>,
+        /// TLS 证书（PEM，含完整链）。与 --tls-key 同时给出才启用 TLS
+        #[arg(long, value_name = "PEM")]
+        tls_cert: Option<PathBuf>,
+        /// TLS 私钥（PEM）。与 --tls-cert 同时给出才启用 TLS
+        #[arg(long, value_name = "PEM")]
+        tls_key: Option<PathBuf>,
+    },
+
+    /// 启动 **Telegram** 机器人入口（手机上的日常对话入口）
+    ///
+    /// 令牌从 `YQ_TELEGRAM_TOKEN` 或 `--token-file` 读；`--allow-chat` 至少给一个，
+    /// 否则拒绝启动 —— 机器人背后挂着 `bash` 与文件工具，白名单是这里的安全边界。
+    ServeTelegram {
+        /// 令牌文件（取第一条非空、非 `#` 开头的行）；不给则读 YQ_TELEGRAM_TOKEN
+        #[arg(long, value_name = "FILE")]
+        token_file: Option<PathBuf>,
+        /// 允许对话的 chat id，可重复给（群里是负数）。先给机器人发一句话，
+        /// 再用 `getUpdates` 或日志里的「拒绝未授权对话 <id>」拿到这个数字。
+        #[arg(long = "allow-chat", value_name = "ID")]
+        allow_chat: Vec<i64>,
+    },
+
+    /// 启动 **飞书 / Lark** 机器人入口（事件订阅回调 + 应用机器人）
+    ///
+    /// 应用凭据从 `YQ_FEISHU_APP_ID` / `YQ_FEISHU_APP_SECRET`（或 `--secret-file`）读，
+    /// 回调校验令牌从 `YQ_FEISHU_VERIFICATION_TOKEN`（或 `--verification-token`）读；
+    /// `--allow-chat` 至少给一个，否则拒绝启动 —— 机器人背后挂着 `bash` 与文件工具，
+    /// 白名单与校验令牌是这里的两道边界。
+    ServeFeishu {
+        /// 应用 App ID（cli_…）。不给则读 YQ_FEISHU_APP_ID
+        #[arg(long, value_name = "APP_ID")]
+        app_id: Option<String>,
+        /// 放应用 App Secret 的文件（取第一条非空、非 `#` 开头的行）；
+        /// 不给则读 YQ_FEISHU_APP_SECRET
+        #[arg(long, value_name = "FILE")]
+        secret_file: Option<PathBuf>,
+        /// 飞书后台「事件订阅」里的 Verification Token。不给则读
+        /// YQ_FEISHU_VERIFICATION_TOKEN；两者都没有直接拒绝启动
+        #[arg(long = "verification-token", value_name = "TOKEN")]
+        verification_token: Option<String>,
+        /// 飞书后台「事件订阅」里填的 Encrypt Key（开了加密回调才需要）。
+        /// 不给则读 YQ_FEISHU_ENCRYPT_KEY；都没有就按明文回调处理
+        #[arg(long = "encrypt-key", value_name = "KEY")]
+        encrypt_key: Option<String>,
+        /// 允许对话的 chat_id（`oc_…`），可重复给。先发一句话，日志里会打出
+        /// 「拒绝未授权对话 <chat_id>」或直接用飞书的会话 ID。
+        /// 群聊里还要求发信人的 open_id（`ou_…`）也在这里：在群里使用时，
+        /// 把操作员自己的 open_id 一并加上（日志会打出被拒发信人的 open_id）
+        #[arg(long = "allow-chat", value_name = "CHAT_ID")]
+        allow_chat: Vec<String>,
+        /// 监听地址，默认 127.0.0.1:8790。飞书要求回调是 HTTPS，对外请在前面套
+        /// 一层反向代理
+        #[arg(long, value_name = "ADDR", default_value = "127.0.0.1:8790")]
+        bind: String,
+        /// 允许监听非回环地址（默认只接本机反向代理，不直接暴露明文端口）
+        #[arg(long)]
+        allow_public_bind: bool,
+    },
+
     /// Manage persisted world facts and operator goals.
     State {
         #[command(subcommand)]
@@ -253,6 +335,36 @@ enum Command {
     Life {
         #[command(subcommand)]
         action: life_cli::LifeAction,
+    },
+
+    /// （内部）把一场会话的归档改写成语义版；由 repl / tui / serve 收尾时拉起
+    ///
+    /// 不是给人敲的命令：父进程退出前 spawn 本子命令，把对话稿从 stdin 递进来，
+    /// 改写完成后自己退出。手敲也能用（stdin 喂对话稿），但一般不这么用。
+    #[command(hide = true)]
+    SessionDigest {
+        /// 要改写的 `memories.id`
+        #[arg(long)]
+        row: i64,
+        /// 该行的 `scope`，形如 `repl:<uuid>`；不匹配就拒绝改写
+        #[arg(long)]
+        scope: String,
+        /// 归档最前面那段「未收尾：…」，由父进程原样给出、原样保留
+        #[arg(long)]
+        unfinished: Option<String>,
+    },
+
+    /// 查看你不在时攒下的通知（Life 循环与定时提醒落盘的消息）
+    Notices {
+        /// 最多显示多少条
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        /// 同时发一条系统桌面通知（Linux 走 notify-send，macOS 走 osascript）
+        #[arg(long)]
+        desktop: bool,
+        /// 常驻盯着通知目录：每隔这么多秒检查一次新通知并弹桌面通知（Ctrl-C 退出）
+        #[arg(long, value_name = "SECONDS")]
+        watch: Option<u64>,
     },
 
     /// Usage Center（用量中心）：今日/本月/按 agent/按模型用量与 Codex 配额
@@ -578,6 +690,7 @@ async fn main() -> Result<()> {
     match cli.command {
         Command::DesktopStdio => desktop::run().await,
         Command::Migrate => cmd_migrate().await,
+        Command::Doctor => cmd_doctor().await,
         Command::Master { bind, local_only } => cmd_master(bind, local_only).await,
         Command::ProvisionWorker { name } => cmd_provision_worker(&name).await,
         Command::Workers => cmd_workers().await,
@@ -652,10 +765,50 @@ async fn main() -> Result<()> {
         Command::Mem { action } => cmd_mem(action).await,
         Command::Hub { action } => cmd_hub(action).await,
         Command::Life { action } => life_cli::cmd_life(action).await,
+        Command::SessionDigest {
+            row,
+            scope,
+            unfinished,
+        } => cmd_session_digest(row, scope, unfinished).await,
+        Command::Notices {
+            limit,
+            desktop,
+            watch,
+        } => cmd_notices(limit, desktop, watch).await,
         Command::Usage { action } => usage_cli::cmd_usage(action).await,
         Command::Persona { action } => persona_cli::cmd_persona(action),
         Command::Config { init, enable_life } => cmd_config(init, enable_life),
         Command::ServeOfficial { probe } => cmd_serve_official(probe).await,
+        Command::ServeApi {
+            bind,
+            tls_cert,
+            tls_key,
+        } => cmd_serve_api(bind, tls_cert, tls_key, cli.debug_cache_prefix).await,
+        Command::ServeTelegram {
+            token_file,
+            allow_chat,
+        } => cmd_serve_telegram(token_file, allow_chat, cli.debug_cache_prefix).await,
+        Command::ServeFeishu {
+            app_id,
+            secret_file,
+            verification_token,
+            encrypt_key,
+            allow_chat,
+            bind,
+            allow_public_bind,
+        } => {
+            cmd_serve_feishu(
+                app_id,
+                secret_file,
+                verification_token,
+                encrypt_key,
+                allow_chat,
+                bind,
+                allow_public_bind,
+                cli.debug_cache_prefix,
+            )
+            .await
+        }
         Command::Checkpoint {
             dir,
             task_id,
@@ -689,6 +842,83 @@ async fn main() -> Result<()> {
             ),
         },
         Command::Gateway { bind, token } => gateway::run_gateway(bind, token).await,
+    }
+}
+
+/// `notices`：把 Life 循环与定时提醒落盘的通知拿到前台。
+///
+/// QQ 服务与桌面桥各自有推送通道，CLI 用户只有这里能看到「它想说的话」。
+/// 带 `--desktop` 时同一批通知再弹一次系统通知；带 `--watch` 时变成常驻轮询，
+/// 新通知一到就弹出来 —— 不用再等人主动来问。
+async fn cmd_notices(limit: usize, desktop: bool, watch: Option<u64>) -> Result<()> {
+    let inbox = notices::Inbox::default_inbox();
+    let backend = desktop_notify::detect();
+
+    // 到点提醒先落成通知，再念给用户：心迹（LifeLoop）没开也照样响。
+    // 连不上库时安静跳过 —— 通知面板离线可用，不因为数据库没起来就卡住。
+    reminder_tick::flush_due_from_config().await;
+
+    if let Some(secs) = watch {
+        let every = std::time::Duration::from_secs(secs.clamp(5, 3600));
+        if let desktop_notify::Backend::Unsupported(why) = &backend {
+            println!("（这台机器暂时发不出桌面通知：{why}；新通知仍会打在终端上）");
+        }
+        println!(
+            "👀 盯着通知目录：{}（每 {} 秒检查一次，Ctrl-C 退出）",
+            inbox.dir().display(),
+            every.as_secs()
+        );
+        let mut warned = false;
+        loop {
+            // 常驻盯着的时候也负责投递：设了提醒就该在这一轮弹出来，而不是等心迹。
+            reminder_tick::flush_due_from_config().await;
+            for line in inbox.take_unseen(limit)? {
+                println!("  {line}");
+                if let Err(err) =
+                    desktop_notify::push(&backend, desktop_notify::DEFAULT_TITLE, &line)
+                    && !warned
+                {
+                    eprintln!("（桌面通知没发出去：{err}）");
+                    warned = true;
+                }
+            }
+            tokio::time::sleep(every).await;
+        }
+    }
+
+    let lines = inbox.take_unseen(limit)?;
+    if lines.is_empty() {
+        println!("（没有未读通知）");
+    } else {
+        println!("📬 未读通知（{} 条）：", lines.len());
+        for line in &lines {
+            println!("  {line}");
+        }
+        if desktop {
+            for line in &lines {
+                if let Err(err) =
+                    desktop_notify::push(&backend, desktop_notify::DEFAULT_TITLE, line)
+                {
+                    eprintln!("（桌面通知没发出去：{err}）");
+                }
+            }
+        }
+    }
+    println!("通知目录：{}", inbox.dir().display());
+    Ok(())
+}
+
+/// REPL 启动时把未读通知念一遍（读过的不会重复念）。
+fn show_unseen_notices(limit: usize) {
+    match notices::Inbox::default_inbox().take_unseen(limit) {
+        Ok(lines) if lines.is_empty() => {}
+        Ok(lines) => {
+            println!("📬 你不在时，它攒下了 {} 条想说的：", lines.len());
+            for line in lines {
+                println!("  {line}");
+            }
+        }
+        Err(err) => eprintln!("（读取通知失败：{err}）"),
     }
 }
 
@@ -2279,6 +2509,208 @@ pub(crate) fn fetcher_for(cfg: &AppConfig) -> Option<yq_core::tools::fetch::Fetc
     Some(Arc::new(caller) as FetchFn)
 }
 
+/// `remind` 工具的真实提醒后端（「明天九点提醒我」在对话里就能落地）。
+///
+/// 时间解析、渠道规范化与落库全部复用 `yq-cli life remind add` 那一套
+/// （`yq_life::reminders`），这里只负责把模型给的原样文本交给它，并把结果
+/// 渲染成本机时区的人话。
+///
+/// 没有数据库池的路径不接线：`remind` 保持诚实失败，不会出现「界面说设好了、
+/// 库里其实没有」这种假成功。
+pub(crate) fn remind_fn_for(pool: sqlx::PgPool) -> yq_core::tools::remind::RemindFn {
+    use std::sync::Arc;
+    use yq_core::tools::delegate::BoxFuture;
+    use yq_core::tools::remind::{RemindFn, RemindOp};
+
+    let caller = move |op: RemindOp| -> BoxFuture<'static, Result<String, String>> {
+        let pool = pool.clone();
+        Box::pin(async move {
+            match op {
+                RemindOp::Add {
+                    content,
+                    when,
+                    channel,
+                    repeat,
+                    session_key,
+                } => {
+                    let now = chrono::Utc::now();
+                    let parsed = yq_life::reminders::parse_due_time(&when, now)?;
+                    let channel = yq_life::reminders::normalize_channel(&channel)?;
+                    let repeat_rule = repeat
+                        .as_deref()
+                        .map(yq_life::reminders::normalize_repeat)
+                        .transpose()?
+                        .flatten();
+                    // 重复提醒的「九点」指的是下一次九点：今天这个点已经过去时
+                    // 往后滚到明天，而不是回一句「已经过去了」。
+                    let due_at = yq_life::reminders::align_repeat_due(
+                        parsed,
+                        repeat_rule,
+                        now,
+                        &chrono::Local,
+                    );
+                    // 一次性提醒过去的时刻设下去就永远不会响：当场说清楚，别静默躺着。
+                    if due_at <= now {
+                        return Err(format!(
+                            "提醒时刻 `{when}` 已经过去了（本机现在 {}），要设在未来",
+                            now.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M")
+                        ));
+                    }
+                    let rolled_note = if due_at != parsed {
+                        format!(
+                            "（今天这个点已过，从 {} 开始）",
+                            due_at.with_timezone(&chrono::Local).format("%m-%d %H:%M")
+                        )
+                    } else {
+                        String::new()
+                    };
+                    // 会话键随提醒落库：到点回推「设它的那个会话」，而不是
+                    // 跟着最近活跃的会话走。终端入口这里通常是 None（落本地收件箱）。
+                    let reminder = yq_life::reminders::create_reminder(
+                        &pool,
+                        session_key.as_deref(),
+                        channel,
+                        &content,
+                        due_at,
+                        repeat_rule,
+                    )
+                    .await
+                    .map_err(|error| yq_redact::redact_secrets(&format!("写库失败: {error}")))?;
+                    let deliver = match channel {
+                        "local" => "到点落进本地通知收件箱（yq notices / TUI 都能看到）",
+                        "qq" => "到点走远程通道推送，推不出去会降级落本地收件箱",
+                        _ => "到点本地收件箱与远程通道各投一份",
+                    };
+                    // 重复规则的人话名与 `life remind`、通知正文共用
+                    // `yq_life::reminders::repeat_label`，不各写一份 match。
+                    let repeat_note = match repeat_rule {
+                        None => String::new(),
+                        Some(rule) => match yq_life::reminders::repeat_label(rule) {
+                            Some(label) => format!("，{label}重复{rolled_note}"),
+                            None => format!("，重复规则 {rule}{rolled_note}"),
+                        },
+                    };
+                    Ok(format!(
+                        "⏰ 已记下（id {}）：{}（本机时区）提醒「{}」，渠道 {channel}{repeat_note} —— {deliver}",
+                        reminder.id,
+                        reminder
+                            .due_at
+                            .with_timezone(&chrono::Local)
+                            .format("%Y-%m-%d %H:%M"),
+                        reminder.content
+                    ))
+                }
+                RemindOp::List { all, limit } => {
+                    let rows = yq_life::reminders::list_reminders(&pool, all, limit)
+                        .await
+                        .map_err(|error| {
+                            yq_redact::redact_secrets(&format!("读库失败: {error}"))
+                        })?;
+                    if rows.is_empty() {
+                        return Ok(if all {
+                            "一条提醒都没有（含已送达、已取消）".to_string()
+                        } else {
+                            "现在没有未到点的提醒".to_string()
+                        });
+                    }
+                    let mut out = format!(
+                        "{} 条提醒（本机时区）：",
+                        if all { "全部" } else { "未到点" }
+                    );
+                    for r in rows {
+                        // 重复规则跟状态一起列出来：用户一眼能看出哪条是每天 / 每周三响的。
+                        let repeat = r
+                            .repeat_rule
+                            .as_deref()
+                            .and_then(yq_life::reminders::repeat_label)
+                            .map(|label| format!(" · {label}"))
+                            .unwrap_or_default();
+                        out.push_str(&format!(
+                            "\n- {} · {}{} · {} · id {}",
+                            r.due_at
+                                .with_timezone(&chrono::Local)
+                                .format("%Y-%m-%d %H:%M"),
+                            r.status,
+                            repeat,
+                            r.content,
+                            r.id
+                        ));
+                    }
+                    Ok(out)
+                }
+                RemindOp::Cancel { id } => {
+                    let uuid = uuid::Uuid::parse_str(id.trim())
+                        .map_err(|_| format!("`{id}` 不是合法的提醒 id（应为 UUID）"))?;
+                    let cancelled = yq_life::reminders::cancel_reminder(&pool, uuid)
+                        .await
+                        .map_err(|error| {
+                            yq_redact::redact_secrets(&format!("写库失败: {error}"))
+                        })?;
+                    Ok(if cancelled {
+                        format!("已撤销提醒 {uuid}")
+                    } else {
+                        format!("没有找到这条待触发提醒（{uuid} 可能已送达或已撤销），未改动")
+                    })
+                }
+                RemindOp::Reschedule { id, when } => {
+                    let uuid = uuid::Uuid::parse_str(id.trim())
+                        .map_err(|_| format!("`{id}` 不是合法的提醒 id（应为 UUID）"))?;
+                    // 先读原行：改期要沿用它的重复规则（`daily` 的「九点」今天过了
+                    // 就该滚到明天），也不能把已送达 / 已撤销的提醒「改活」。
+                    let existing = yq_life::reminders::get_reminder(&pool, uuid)
+                        .await
+                        .map_err(|error| yq_redact::redact_secrets(&format!("读库失败: {error}")))?
+                        .ok_or_else(|| format!("没有找到提醒 {uuid}，未改动"))?;
+                    if existing.status != "pending" {
+                        return Err(format!(
+                            "提醒 {uuid} 当前状态是 {}，改期只对还没到点的提醒有效；                             要重新安排请新设一条",
+                            existing.status
+                        ));
+                    }
+                    let now = chrono::Utc::now();
+                    let parsed = yq_life::reminders::parse_due_time(&when, now)?;
+                    let due_at = yq_life::reminders::align_repeat_due(
+                        parsed,
+                        existing.repeat_rule.as_deref(),
+                        now,
+                        &chrono::Local,
+                    );
+                    if due_at <= now {
+                        return Err(format!(
+                            "新时刻 `{when}` 已经过去了（本机现在 {}），要改到未来",
+                            now.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M")
+                        ));
+                    }
+                    let moved = yq_life::reminders::reschedule_reminder(&pool, uuid, due_at)
+                        .await
+                        .map_err(|error| {
+                            yq_redact::redact_secrets(&format!("写库失败: {error}"))
+                        })?;
+                    Ok(if moved {
+                        let repeat = existing
+                            .repeat_rule
+                            .as_deref()
+                            .and_then(yq_life::reminders::repeat_label)
+                            .map(|label| format!(" · {label}"))
+                            .unwrap_or_default();
+                        format!(
+                            "⏰ 已改到 {}（本机时区）：{}{repeat}（id {uuid}，内容与渠道没动）",
+                            due_at
+                                .with_timezone(&chrono::Local)
+                                .format("%Y-%m-%d %H:%M"),
+                            existing.content
+                        )
+                    } else {
+                        // 读到 pending 之后、写之前被别人处理掉了（投递或撤销）。
+                        format!("提醒 {uuid} 在改期前刚被处理（送达或撤销），未改动")
+                    })
+                }
+            }
+        })
+    };
+    Arc::new(caller) as RemindFn
+}
+
 /// 构造 Agent（LLM 配置来自 ~/.yunqiagent/config.toml）。
 ///
 /// `memories` 透传给 `Agent::new`，使 `memory` 工具对模型可用
@@ -2755,9 +3187,14 @@ impl SessionStore {
             boundary,
             self.compaction.clone(),
         )?;
+        // 提醒要知道「这条会话是谁」：到点回推原来那个群 / 私聊，而不是最近活跃的那个。
+        agent.set_reminder_session_key(key);
         match tier {
-            crate::remote_auth::RemoteTier::TrustedOwner => {}
+            crate::remote_auth::RemoteTier::TrustedOwner => {
+                agent.use_remote_reminder_channel();
+            }
             crate::remote_auth::RemoteTier::AdminReadonly => {
+                agent.use_remote_reminder_channel();
                 let allowed: Vec<&str> = self
                     .remote_auth
                     .readonly_tools
@@ -2789,7 +3226,7 @@ impl SessionStore {
             }
         }
         // 仅在 QQ 官方渠道（serve-official）且会话通过权限门禁（AdminReadonly / TrustedOwner 私聊）
-        // 时于动态区挂载受控 `notify` 工具；Guest 与群聊会话绝不注册，固定区 `0..=12` 顺序不变。
+        // 时于动态区挂载受控 `notify` 工具；Guest 与群聊会话绝不注册，固定区顺序不变。
         if let Some(ref wire) = self.official_notify {
             if crate::notify::should_register_official_notify(key, tier) {
                 if let Some(notify_tool) = wire.build_tool_for_session(key, tier) {
@@ -3113,6 +3550,29 @@ async fn cmd_migrate() -> Result<()> {
     Ok(())
 }
 
+/// `doctor`：只读自检，不建表、不迁移、不改配置。
+///
+/// 有硬阻塞（配置写坏、库连不上、迁移落后）时退出码为 1 —— 脚本里
+/// `yunqiagent doctor && yunqiagent repl` 才有意义。
+async fn cmd_doctor() -> Result<()> {
+    // 路径口径与 CLI 其它子命令一致：只看 HOME（Windows 上没有 HOME 时 CLI 会写到
+    // 当前目录的 .yunqiagent，这一条由 doctor 自己提醒，不替程序改行为）。
+    let home_dir = std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".yunqiagent"));
+    let config_path = home_dir
+        .clone()
+        .map_or_else(AppConfig::default_path, |dir| dir.join("config.toml"));
+    let persona_path = home_dir
+        .clone()
+        .map_or_else(dirs_persona_path, |dir| dir.join("persona.toml"));
+
+    let checks = doctor::run(&config_path, &persona_path, home_dir.as_deref()).await;
+    print!("{}", doctor::render(&checks));
+    if doctor::exit_code(&checks) != 0 {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
 /// 编译期内嵌的迁移清单（版本区间 + 条数）。
 fn embedded_migration_summary() -> String {
     let versions: Vec<i64> = yq_db::MIGRATOR.iter().map(|m| m.version).collect();
@@ -3412,7 +3872,19 @@ async fn cmd_tui(debug_cache_prefix: bool) -> Result<()> {
     let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();
     let worker_tx = event_tx.clone();
 
-    let worker = tokio::spawn(async move {
+    // 提醒投递要在 worker 拿走 `pool` 之前先留一份句柄：同一个连接池，
+    // 只是多一个引用，TUI 轮询靠它把到点提醒投出来。
+    let reminder_pool = pool.clone();
+    // 「上次聊到哪儿」：与 REPL 同一条判据、同一张表。TUI 也是每天打开的
+    // 入口，开场不该永远是「初次见面」；线索只进第一轮的动态区，
+    // 固定区字节不变。
+    let mut tui_welcome =
+        last_session_summary(&pool, session_id)
+            .await
+            .and_then(|(archived_at, summary)| {
+                yq_core::prompt::welcome_back_hint(chrono::Utc::now(), archived_at, &summary)
+            });
+    let mut worker = tokio::spawn(async move {
         let mut history = Vec::<Message>::new();
         while let Some(command) = command_rx.recv().await {
             let input = match command {
@@ -3448,10 +3920,13 @@ async fn cmd_tui(debug_cache_prefix: bool) -> Result<()> {
                 .await
                 .unwrap_or(0);
             let stop = crate::stop::StopSignal::new();
+            // 只给第一轮：说过一次就够，之后靠对话历史自然承接。
+            let welcome_hint = tui_welcome.take();
             let outcome = {
-                let response = agent.respond(
+                let response = agent.respond_with_context(
                     &history,
                     &injected,
+                    welcome_hint.as_deref(),
                     &input,
                     |delta| {
                         let _ = worker_tx.send(yq_tui::TuiEvent::Delta(delta.to_string()));
@@ -3508,6 +3983,40 @@ async fn cmd_tui(debug_cache_prefix: bool) -> Result<()> {
                 }
             }
         }
+        // 退出前补一次会话归档：TUI 是常驻入口，聊完直接关窗口。不写这一笔，
+        // 下一场「上次聊到哪儿」就永远看不到这段对话（REPL 有、TUI 没有）。
+        // 写入失败只 warn，退出不等人。
+        archive_session_summary(
+            &memories_repo,
+            "tui",
+            session_id,
+            &history,
+            &agent.unfinished_todos(),
+            agent.unfinished_todo_count(),
+        )
+        .await;
+    });
+    // 收件箱轮到 TUI：它想说的话直接进对话，不必让人再跑一次 `yq notices`。
+    // 30 秒一次 —— 与 Life 循环的小时级节奏比足够快，又不至于空转。
+    let notice_tx = event_tx.clone();
+    // 到点提醒的投递也挂在同一个轮询里：TUI 是常驻前台入口，最该「到点就响」。
+    let reminder_notices_dir = yq_life::reminders::default_notices_dir();
+    let notice_poller = tokio::spawn(async move {
+        let inbox = notices::Inbox::default_inbox();
+        loop {
+            reminder_tick::flush_due(&reminder_pool, &reminder_notices_dir).await;
+            match inbox.take_unseen(10) {
+                Ok(lines) => {
+                    for line in lines {
+                        if notice_tx.send(yq_tui::TuiEvent::Notice(line)).is_err() {
+                            return;
+                        }
+                    }
+                }
+                Err(error) => tracing::warn!("TUI 通知轮询失败，下一轮再试: {error}"),
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        }
     });
     let persona_name = load_persona().name;
     let ui_result = yq_tui::run_tui_with_name(
@@ -3517,7 +4026,16 @@ async fn cmd_tui(debug_cache_prefix: bool) -> Result<()> {
         event_rx,
     )
     .await;
-    worker.abort();
+    // UI 退出时 `run_tui` 已经发过 `Exit` 并关掉命令通道；这里等 worker 把
+    // 收尾做完（写会话归档）再退出，别让 `abort()` 抢在归档前面。
+    // 有请求还在跑时最多等 10 秒：到点仍没结束就照旧 abort，归档是尽力而为。
+    if tokio::time::timeout(std::time::Duration::from_secs(10), &mut worker)
+        .await
+        .is_err()
+    {
+        worker.abort();
+    }
+    notice_poller.abort();
     ui_result
 }
 
@@ -3667,6 +4185,32 @@ async fn load_session_history(pool: &sqlx::PgPool, session_id: Uuid) -> Vec<Mess
     crate::agent::load_resumable_session_history(pool, session_id, 80).await
 }
 
+/// 最近一份会话归档（`session_summary`），排除当前会话自己写的那一条。
+///
+/// 开场时读一次就够：只取一条、只 SELECT 两个普通列（`created_at` 与
+/// `content`），失败就当作「没有上次」—— 记不起上次不该让 REPL 开不了场。
+async fn last_session_summary(
+    pool: &sqlx::PgPool,
+    current: Uuid,
+) -> Option<(chrono::DateTime<chrono::Utc>, String)> {
+    let scope = format!("conversation:repl:{current}");
+    let row = sqlx::query_as::<_, (chrono::DateTime<chrono::Utc>, String)>(
+        "SELECT created_at, content FROM memories \
+         WHERE kind = 'session_summary' AND COALESCE(scope, '') <> $1 \
+         ORDER BY created_at DESC, id DESC LIMIT 1",
+    )
+    .bind(scope)
+    .fetch_optional(pool)
+    .await;
+    match row {
+        Ok(row) => row,
+        Err(e) => {
+            tracing::debug!("读取上次会话归档失败（按初次见面继续）: {}", e);
+            None
+        }
+    }
+}
+
 /// 把历史行映射成消息：只保留 user / assistant（工具结果行由 Agent 自己重建）。
 #[cfg(test)]
 fn messages_from_history_rows(rows: Vec<HistoryRow>) -> Vec<Message> {
@@ -3684,8 +4228,11 @@ fn messages_from_history_rows(rows: Vec<HistoryRow>) -> Vec<Message> {
 
 /// 生成紧凑的会话归档摘要（确定性、零额外模型成本，不阻塞退出与 `/new`）。
 ///
-/// 剥离内部 `[TOOL_TRACE]` 段落，保留首尾轮次要点与总轮次，受 `max_chars` 严格裁剪。
+/// 剥离内部 `[TOOL_TRACE]` 段落；历史不超过 `SUMMARY_MAX_SNIPPETS` 条时逐条保留，
+/// 更多时按等距采样（首尾必取），让中间轮次的关键结论也有机会留在归档里，
+/// 而不是只记得开场与最后两句。整体受 `max_chars` 严格裁剪。
 fn build_session_summary(history: &[Message], max_chars: usize) -> Option<String> {
+    const SUMMARY_MAX_SNIPPETS: usize = 6;
     if history.is_empty() || max_chars < 32 {
         return None;
     }
@@ -3709,35 +4256,156 @@ fn build_session_summary(history: &[Message], max_chars: usize) -> Option<String
         return None;
     }
     let total = cleaned.len();
-    let mut parts = vec![format!("会话归档（共 {total} 条消息）")];
-    if let Some((r, text)) = cleaned.first() {
-        parts.push(format!("起：{r}: {text}"));
-    }
-    if total > 2 {
-        let (r, text) = &cleaned[total - 2];
-        parts.push(format!("近：{r}: {text}"));
-    }
-    if total > 1
-        && let Some((r, text)) = cleaned.last()
-    {
-        parts.push(format!("末：{r}: {text}"));
+    // 采样下标：不超过上限就逐条保留；更多时等距取若干条，首尾必取。
+    let picks: Vec<usize> = if total <= SUMMARY_MAX_SNIPPETS {
+        (0..total).collect()
+    } else {
+        (0..SUMMARY_MAX_SNIPPETS)
+            .map(|k| k * (total - 1) / (SUMMARY_MAX_SNIPPETS - 1))
+            .collect()
+    };
+    let header = format!("会话归档（共 {total} 条消息）");
+    // 每条片段的预算：先扣掉标题、分隔符与「起：助手: 」这类标签开销，再均分，
+    // 下限 24 字符，保证即便轮次很多也还能看出这一条在说什么。
+    let separators = picks.len().saturating_sub(1) * 3; // " | "
+    let overhead = picks.len() * 6; // "起：助手: "
+    let budget = max_chars.saturating_sub(header.chars().count() + separators + overhead);
+    let per = (budget / picks.len()).max(24);
+    let mut parts = vec![header];
+    for (n, &idx) in picks.iter().enumerate() {
+        let (role, text) = &cleaned[idx];
+        let label = if n == 0 {
+            "起"
+        } else if idx + 1 == total {
+            "末"
+        } else {
+            "中"
+        };
+        let snippet: String = text.chars().take(per).collect();
+        parts.push(format!("{label}：{role}: {snippet}"));
     }
     let joined = parts.join(" | ");
     let clipped: String = joined.chars().take(max_chars).collect();
     Some(clipped)
 }
 
-async fn archive_session_summary(memories: &Memories, session_id: Uuid, history: &[Message]) {
-    let Some(summary) = build_session_summary(history, 420) else {
-        return;
+/// 归档摘要的「未收尾」开头：把本会话清单里没做完的几条放在**最前面**。
+///
+/// 为什么放最前：`welcome_back_hint` 只取归档正文前 400 字符压成一行，
+/// 放末尾等于白写。空清单返回 `None`，归档正文与旧行为逐字相同。
+fn unfinished_todos_prefix(
+    unfinished: &[String],
+    total: usize,
+    max_chars: usize,
+) -> Option<String> {
+    if unfinished.is_empty() || max_chars < 16 {
+        return None;
+    }
+    let mut line = format!("未收尾：{}", unfinished.join("；"));
+    if total > unfinished.len() {
+        line.push_str(&format!("（另有 {} 条）", total - unfinished.len()));
+    }
+    if line.chars().count() > max_chars {
+        let mut clipped: String = line.chars().take(max_chars.saturating_sub(1)).collect();
+        clipped.push('…');
+        line = clipped;
+    }
+    Some(line)
+}
+
+/// 会话收尾：把「上次聊到哪儿」与「还有什么没做完」一起写进归档。
+///
+/// `unfinished` 是本会话清单里还没收尾的条目（最多 3 条），`unfinished_total`
+/// 是未收尾总数。两者都空时归档正文与旧行为逐字相同；有内容时它排在摘要**最前面**，
+/// 因为开场线索只截前 400 字符。
+///
+/// `channel` 只进归档的 scope：REPL 写 `repl:`、TUI 写 `tui:`，两条入口
+/// 的会话键因此不会互相覆盖，而开场读归档时又是同一张表、同一种 kind ——
+/// 换句话说，TUI 聊过的内容，下一次开 REPL 也能被「上次会话」提到。
+/// 会话历史里保留图片的上限：张数与 base64 总字节数。
+const STORED_IMAGES_MAX_COUNT: usize = 4;
+const STORED_IMAGES_MAX_BYTES: usize = 12 * 1024 * 1024;
+
+/// 限制内存会话历史里保留的图片。
+///
+/// 从最新往旧看：滑出滚动窗口（模型本来就看不到）的图片直接丢；窗口内最多保留
+/// `STORED_IMAGES_MAX_COUNT` 张、合计不超过 `STORED_IMAGES_MAX_BYTES`。最新一张
+/// 即使超过字节上限也保留，保证「这一张」总能被看到。只清图片，不动文字。
+fn bound_stored_images(history: &mut [Message], window: usize) {
+    let keep_from = history.len().saturating_sub(window);
+    let mut kept = 0usize;
+    let mut bytes = 0usize;
+    for (idx, msg) in history.iter_mut().enumerate().rev() {
+        if msg.images.is_empty() {
+            continue;
+        }
+        let size: usize = msg.images.iter().map(|img| img.url.len()).sum();
+        let fits = kept < STORED_IMAGES_MAX_COUNT && bytes + size <= STORED_IMAGES_MAX_BYTES;
+        if idx >= keep_from && (fits || kept == 0) {
+            kept += 1;
+            bytes += size;
+        } else {
+            msg.images.clear();
+        }
+    }
+}
+
+async fn archive_session_summary(
+    memories: &Memories,
+    channel: &str,
+    session_id: Uuid,
+    history: &[Message],
+    unfinished: &[String],
+    unfinished_total: usize,
+) {
+    let prefix = unfinished_todos_prefix(unfinished, unfinished_total, 160);
+    // 有前缀时给摘要让出预算：两者合起来仍落在开场线索的 400 字符里。
+    let summary_budget = if prefix.is_some() { 240 } else { 420 };
+    let summary = build_session_summary(history, summary_budget);
+    // 前缀由父进程原样交给子进程（它含空格与括号，事后再从正文里拆一定拆错）。
+    let prefix_for_digest = prefix.clone();
+    let archive = match (prefix, summary) {
+        (None, None) => return,
+        (Some(prefix), None) => prefix,
+        (None, Some(summary)) => summary,
+        (Some(prefix), Some(summary)) => format!("{prefix} {summary}"),
     };
-    let scope = format!("repl:{session_id}");
+    let scope = format!("{channel}:{session_id}");
+    // 落库时 `for_conversation` 会再加 `conversation:` 前缀；子进程按库里的
+    // 原样 scope 定位这一行，所以这里把加过前缀的键也备好。
+    let db_scope = format!("conversation:{scope}");
     let scoped = memories.for_conversation(&scope);
-    if let Err(e) = scoped
-        .remember(yq_memory::MemoryKind::SessionSummary, &summary, 0.6)
+    // 同一场会话被 `--session` / `--continue` 重开、没有新消息就退出时，确定性归档
+    // 与上次相同；但上次那一行可能已被语义改写，正文对不上，`remember` 的精确去重
+    // 会再插一行。先按记下的确定性正文（meta.archive_source）找原来那一行，找到就
+    // 不再插入、也不再拉起子进程。查询失败时退回原来的写入路径。
+    match digest::find_existing_archive(scoped.pool(), &db_scope, &archive).await {
+        Ok(Some(row)) => {
+            tracing::debug!("会话归档已存在（row={row}），跳过重复归档与语义改写");
+            return;
+        }
+        Ok(None) => {}
+        Err(e) => tracing::debug!("查找已有会话归档失败（按原路径写入）: {e}"),
+    }
+    match scoped
+        .remember(yq_memory::MemoryKind::SessionSummary, &archive, 0.6)
         .await
     {
-        tracing::warn!("写入会话归档摘要失败（已忽略）: {}", e);
+        Err(e) => tracing::warn!("写入会话归档摘要失败（已忽略）: {}", e),
+        Ok((row, _)) => {
+            if let Err(e) =
+                digest::record_archive_source(scoped.pool(), row, &db_scope, &archive).await
+            {
+                tracing::debug!("记录归档去重键失败（已忽略）: {e}");
+            }
+            // 确定性摘要已经落库，收尾到此为止：语义改写交给脱离终端的子进程，
+            // 它慢、它失败、它连不上模型，都不影响这次退出（见 `digest` 模块）。
+            if let Some(transcript) =
+                digest::transcript_for_digest(history, digest::TRANSCRIPT_MAX_CHARS)
+            {
+                digest::spawn_digest(&db_scope, row, prefix_for_digest.as_deref(), &transcript);
+            }
+        }
     }
     // 自动从本次会话的用户发言里收割轻量「未竟之事 / 近期关注点」注入 life 关注池
     let user_texts: Vec<&str> = history
@@ -3748,6 +4416,782 @@ async fn archive_session_summary(memories: &Memories, session_id: Uuid, history:
     let cues = yq_life::consolidation::extract_care_cues(&user_texts);
     if !cues.is_empty() {
         let _ = yq_life::consolidation::persist_care_cues(memories.pool(), &cues).await;
+    }
+}
+
+/// `session-digest`：把一场会话的归档改写成语义版（内部子命令）。
+///
+/// 只在父进程收尾时被拉起；一切失败都只写 debug 日志并以 0 退出——
+/// 确定性摘要仍在库里，这里失败等于「这次没加分」，不是错误。
+async fn cmd_session_digest(row: i64, scope: String, unfinished: Option<String>) -> Result<()> {
+    let transcript = match digest::read_transcript_from_stdin() {
+        Ok(t) => t,
+        Err(e) => {
+            tracing::debug!("语义归档跳过（读对话稿失败）: {}", e);
+            return Ok(());
+        }
+    };
+    let cfg = AppConfig::load();
+    let job = digest::DigestJob {
+        row,
+        scope,
+        unfinished,
+    };
+    let pool = match yq_db::connect(&cfg.database.url).await {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::debug!("语义归档跳过（连库失败）: {}", e);
+            return Ok(());
+        }
+    };
+    if let Err(e) = digest::rewrite_archive_row(&pool, &cfg.llm, &job, &transcript).await {
+        tracing::debug!("语义归档跳过: {}", e);
+    }
+    Ok(())
+}
+
+/// `serve-api`：本机 HTTP 对话接口（手机端 / 脚本用）。
+///
+/// 与 repl / tui 同一条线：同一个 Agent、同一份记忆、同一张 `sessions` 表；
+/// 退出（Ctrl-C）时按 `api:` 前缀写会话归档，于是下一条入口的「上次会话」
+/// 也能提到这里聊过的内容。
+///
+/// 一条进程服务多个客户端标签：请求里的 `session` 是**客户端自己的标签**
+/// （手机一个、脚本一个），同名标签共享一段历史与一份 todo 清单，互不串话；
+/// 省略时是 `default` —— 接着最近一次会话，保持 `repl --continue` 的连续性。
+async fn cmd_serve_api(
+    bind: Option<String>,
+    tls_cert: Option<PathBuf>,
+    tls_key: Option<PathBuf>,
+    debug_cache_prefix: bool,
+) -> Result<()> {
+    let prefix = build_static_prefix();
+    if debug_cache_prefix {
+        print_cache_prefix(&prefix);
+    }
+
+    let token = std::env::var("YQ_API_TOKEN")
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if token.is_empty() {
+        anyhow::bail!(
+            "serve-api 需要令牌：先设 YQ_API_TOKEN（例如 `export YQ_API_TOKEN=$(openssl rand -hex 24)`）再启动"
+        );
+    }
+
+    let spec = bind
+        .or_else(|| std::env::var("YQ_API_BIND").ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "127.0.0.1:8787".to_string());
+    let addr: SocketAddr = spec
+        .parse()
+        .with_context(|| format!("--bind 不是合法地址: {spec}"))?;
+    // 两个 TLS 参数要么都给、要么都不给：只给一半是最容易配错的形态，
+    // 与其静默退回明文，不如启动就拒绝。
+    let tls = match (tls_cert, tls_key) {
+        (Some(cert), Some(key)) => Some(api::TlsFiles { cert, key }),
+        (None, None) => None,
+        _ => anyhow::bail!("--tls-cert 与 --tls-key 必须同时给出（要么都不给，默认走回环明文）"),
+    };
+    // 先判定监听地址：不合格就当场拒绝，不必等到连上数据库才发现。
+    // 配了 TLS 才允许监听非回环地址——令牌 + 加密是远程接入的最低条件。
+    if tls.is_none() {
+        api::ensure_loopback(addr)?;
+    }
+    // 证书也在这里先装载：文件缺失或私钥与证书不匹配，都该在端口起来之前失败。
+    let acceptor = match &tls {
+        Some(files) => Some(files.load()?),
+        None => None,
+    };
+
+    let pool = pool().await?;
+    let memories = Memories::new(pool.clone());
+    let agent = build_agent(prefix, memories.clone(), Some(pool.clone()))?;
+    announce_workspace_boundary(&agent);
+
+    // `default` 接着最近一次会话聊：与 `repl --continue` 同一条判据，
+    // 手机端不必自己记会话号；其余标签按标签名派生固定 ID（见 `api_session_id`）。
+    let session_id = latest_session_id(&pool).await.unwrap_or_else(Uuid::new_v4);
+    let history = load_session_history(&pool, session_id).await;
+    if !history.is_empty() {
+        println!("  已接续会话 {session_id} 的最近 {} 条历史", history.len());
+    }
+    let mut sessions = ApiSessions::new(API_SESSION_CAP);
+    sessions.insert(
+        "default".to_string(),
+        ApiSession {
+            id: session_id,
+            history,
+            todos: Vec::new(),
+        },
+    );
+
+    let shutdown = crate::stop::StopSignal::new();
+    let handler = Arc::new(HttpChat {
+        agent,
+        memories: memories.clone(),
+        pool: pool.clone(),
+        sessions: tokio::sync::Mutex::new(sessions),
+        shutdown: shutdown.clone(),
+    });
+    // ── 到点提醒的常驻投递 ──
+    //
+    // serve-api 和 serve 一样是长进程：设下的提醒不该等到手机端再发一句话才响。
+    // 它没有远程出口（QQ / 官方私聊），投递落本地收件箱 —— 手机端用
+    // `GET /v1/notices` 取，`yq notices` 同样看得到。并发安全仍由「先抢占、
+    // 再投递」保证（迁移 028），与 REPL / TUI / serve 同时跑也不会重发。
+    let _reminder_loop = reminder_tick::spawn_resident_loop(
+        pool.clone(),
+        life_cli::LifeNotifier::Local {
+            dir: yq_life::reminders::default_notices_dir(),
+        },
+    );
+
+    let listener = api::bind_with(addr, tls.is_some()).await?;
+    let server = Arc::new(api::ApiServer::new(token, handler.clone())?);
+
+    let local = listener.local_addr()?;
+    let scheme = if tls.is_some() { "https" } else { "http" };
+    let scope = if tls.is_some() {
+        "TLS + 令牌"
+    } else {
+        "只回环"
+    };
+    println!("═══════════════════════════════════════════");
+    println!("  yunqiagent HTTP API");
+    println!("  监听: {scheme}://{local}（{scope}）");
+    println!("  默认会话 ID: {session_id}");
+    println!("  POST /v1/chat  {{\"message\":\"…\"}}  需 Authorization: Bearer $YQ_API_TOKEN");
+    println!("       可选 session（客户端标签，≤64 字符）：同名标签共享历史与清单，默认 default");
+    println!("  GET  /healthz  只回运行状态，不需要令牌");
+    println!("  GET  /v1/notices  收件箱（心迹分享与到点提醒），需令牌；默认只看不改账");
+    println!("      加 ?consume=1 才推进已读偏移（REPL / TUI 那边就看不到了）");
+    println!("  Ctrl-C 退出并写会话归档");
+    println!("═══════════════════════════════════════════");
+
+    tokio::select! {
+        result = async {
+            match acceptor {
+                Some(acceptor) => api::serve_tls(listener, server, acceptor).await,
+                None => api::serve(listener, server).await,
+            }
+        } => result?,
+        _ = tokio::signal::ctrl_c() => {
+            // 先触发关停信号让在途轮次收手（#175）：只停 accept 循环的话，
+            // 在途的工具调用会在收到 Ctrl-C 后继续执行，归档还要等它跑完。
+            shutdown.trigger();
+            println!("\n（收到 Ctrl-C，停下在途请求，写会话归档后退出）");
+        }
+    }
+
+    // 每条用过的会话各写一份归档：脚本那条不该被手机那条顶掉。
+    // 等锁有上限：非流式模型调用不与关停信号竞争，若它一直不回来，
+    // 归档让位于及时退出，而不是把进程拖到请求自然跑完（#175）。
+    match tokio::time::timeout(std::time::Duration::from_secs(5), handler.archives()).await {
+        Ok(archives) => {
+            for (id, history, unfinished, total) in archives {
+                archive_session_summary(&memories, "api", id, &history, &unfinished, total).await;
+            }
+        }
+        Err(_) => {
+            eprintln!("（在途请求 5 秒内未收手，跳过本次归档直接退出）");
+        }
+    }
+    Ok(())
+}
+
+/// `serve-telegram`：把 Telegram 接成一条真正的日常对话入口。
+///
+/// 与 `serve-api` 共用同一个 [`HttpChat`]：同一张 `sessions` 表、同一套 todo
+/// 清单与记忆检索，差异只在传输层——长轮询拉更新、按 chat 分会话、按长度切片
+/// 发回去（见 `telegram.rs`）。
+///
+/// 两处硬约束：
+/// · 白名单必填。机器人背后挂着 `bash`、文件读写与委派，Telegram 上任何人搜到
+///   机器人名就能发消息，所以没有 `--allow-chat` 就拒绝启动，也不提供「全部允许」。
+/// · 令牌不进日志。它出现在 URL 路径里，错误消息只描述哪一步失败、什么原因。
+async fn cmd_serve_telegram(
+    token_file: Option<PathBuf>,
+    allow_chat: Vec<i64>,
+    debug_cache_prefix: bool,
+) -> Result<()> {
+    let prefix = build_static_prefix();
+    if debug_cache_prefix {
+        print_cache_prefix(&prefix);
+    }
+
+    let raw_token = match &token_file {
+        Some(path) => std::fs::read_to_string(path)
+            .with_context(|| format!("读不到令牌文件 {}", path.display()))?,
+        None => std::env::var("YQ_TELEGRAM_TOKEN").unwrap_or_default(),
+    };
+    // 令牌文件允许注释与空行：取第一条真正的内容。这样 `chmod 600` 的密钥文件
+    // 里可以顺手写一行「这是 @xxx_bot 的令牌」，不至于误把注释当令牌。
+    let token = raw_token
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with('#'))
+        .unwrap_or("")
+        .to_string();
+
+    // 提醒没有会话键时的落点：`--allow-chat` 的第一个。取完再交给门禁。
+    let default_chat = allow_chat.first().copied().unwrap_or_default();
+    let allowed_chats: std::sync::Arc<std::collections::BTreeSet<i64>> =
+        std::sync::Arc::new(allow_chat.iter().copied().collect());
+    let gate = telegram::ChatGate::new(allow_chat);
+    if gate.is_empty() {
+        anyhow::bail!(
+            "serve-telegram 需要至少一个 --allow-chat <chat_id>：机器人背后挂着 bash 与文件工具，\
+             不给白名单就等于开放给所有搜到它的人。先给机器人发一句话，日志里会打出「拒绝未授权对话 <id>」"
+        );
+    }
+
+    let api = telegram::BotApi::new(&token)?;
+    // 先问一句「我是谁」：令牌错了就在这里失败，而不是等第一条消息进来才发现。
+    let me = api
+        .get_me()
+        .await
+        .map_err(|e| anyhow::anyhow!("Telegram 握手失败：{e}"))?;
+
+    let pool = pool().await?;
+    let memories = Memories::new(pool.clone());
+    let mut agent = build_agent(prefix, memories.clone(), Some(pool.clone()))?;
+    announce_workspace_boundary(&agent);
+    // Telegram 是「人不在那台机器前」的入口：`remind` 缺省要回推到这条对话，
+    // 而不是落在服务器的本机收件箱（手机上看不到 `yq notices`）。
+    // 工具面不动 —— 白名单内的对话就是操作员本人，`bash` 与文件工具要留着。
+    agent.use_remote_reminder_channel();
+
+    let handler = Arc::new(HttpChat {
+        agent,
+        memories: memories.clone(),
+        pool: pool.clone(),
+        sessions: tokio::sync::Mutex::new(ApiSessions::new(API_SESSION_CAP)),
+        shutdown: crate::stop::StopSignal::new(),
+    });
+
+    // 和 serve-api 一样是长进程：设下的提醒不该等到下一条消息才响。
+    // 这里带的是**Telegram 出口**，不是本地收件箱：提醒回到当初设它的那个 chat
+    //（会话键 `tg:<chat_id>`），没有会话键时回 `--allow-chat` 的第一个。
+    // 回推失败由 `flush_due_reminders` 降级落本地收件箱，不会静默丢掉。
+    let _reminder_loop = reminder_tick::spawn_resident_loop(
+        pool.clone(),
+        life_cli::LifeNotifier::Telegram {
+            api: api.clone(),
+            default_chat,
+            allowed: allowed_chats,
+        },
+    );
+
+    // 语音转写是可选的：配了 `YQ_STT_URL` 就把语音留言转成文字再进模型；
+    // 没配就逐字回到旧行为（回一句「还不会转成字」），不会假装听懂了。
+    let stt = match stt::SttConfig::from_env() {
+        Some(cfg) => match stt::Transcriber::new(cfg) {
+            Ok(transcriber) => {
+                println!(
+                    "  语音留言：先转成文字再交给模型（{}）",
+                    transcriber.describe()
+                );
+                Some(Arc::new(transcriber))
+            }
+            Err(e) => {
+                println!("  语音留言：转写端点没启用（{e}）");
+                None
+            }
+        },
+        None => {
+            println!("  语音留言：还不会转成字（配 YQ_STT_URL 可开，见 docs/first-usable.md）");
+            None
+        }
+    };
+
+    println!("═══════════════════════════════════════════");
+    println!("  yunqiagent Telegram 入口");
+    println!("  机器人: @{}（id {}）", me.username, me.id);
+    println!("  允许的对话: {} 个 chat id，其余一律不回应", gate.len());
+    println!("  只接文本、图片与语音；到点提醒回推到设它的对话（失败降级本机收件箱）");
+    println!("  Ctrl-C 退出并写会话归档");
+    println!("═══════════════════════════════════════════");
+
+    let outcome = telegram::serve_with_stt(
+        api,
+        handler.clone(),
+        gate,
+        telegram::LoopOptions::default(),
+        stt,
+        async {
+            let _ = tokio::signal::ctrl_c().await;
+        },
+    )
+    .await;
+
+    // 无论正常退出还是异常退出，聊过的内容都要归档：`tg:` 前缀与这次
+    // `serve-telegram` 一一对应，`repl --continue` 与「上次会话」都读得到。
+    for (id, history, unfinished, total) in handler.archives().await {
+        archive_session_summary(&memories, "tg", id, &history, &unfinished, total).await;
+    }
+    outcome
+}
+
+/// `serve-feishu`：把飞书接成一条真正的日常对话入口。
+///
+/// 与 `serve-api` / `serve-telegram` 共用同一个 [`HttpChat`]：同一张 `sessions`
+/// 表、同一套 todo 清单与记忆检索，差异只在传输层——飞书把事件 POST 到
+/// `/feishu/event`，我们回 200 再异步处理（见 `feishu.rs`）。
+///
+/// 三条硬约束：
+/// · 白名单必填。机器人背后挂着 `bash`、文件读写与委派，飞书里任何人被拉进同一个
+///   会话就能说话，所以没有 `--allow-chat` 就拒绝启动。
+/// · 校验令牌必填。飞书回调不带签名，缺了它谁都能伪造一条消息叫模型跑 bash。
+/// · 默认只听回环。明文 HTTP 不该直接暴露在公网：对外请套一层 HTTPS 反向代理，
+///   确实要直接监听非回环地址时显式加 `--allow-public-bind`。
+async fn cmd_serve_feishu(
+    app_id: Option<String>,
+    secret_file: Option<PathBuf>,
+    verification_token: Option<String>,
+    encrypt_key: Option<String>,
+    allow_chat: Vec<String>,
+    bind: String,
+    allow_public_bind: bool,
+    debug_cache_prefix: bool,
+) -> Result<()> {
+    let prefix = build_static_prefix();
+    if debug_cache_prefix {
+        print_cache_prefix(&prefix);
+    }
+
+    let app_id = app_id
+        .or_else(|| std::env::var("YQ_FEISHU_APP_ID").ok())
+        .unwrap_or_default();
+    let raw_secret = match &secret_file {
+        Some(path) => std::fs::read_to_string(path)
+            .with_context(|| format!("读不到密钥文件 {}", path.display()))?,
+        None => std::env::var("YQ_FEISHU_APP_SECRET").unwrap_or_default(),
+    };
+    // 密钥文件允许注释与空行：取第一条真正的内容，和 `--token-file` 一个规矩。
+    let app_secret = raw_secret
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with('#'))
+        .unwrap_or("")
+        .to_string();
+    let verification_token = verification_token
+        .or_else(|| std::env::var("YQ_FEISHU_VERIFICATION_TOKEN").ok())
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if verification_token.is_empty() {
+        anyhow::bail!(
+            "serve-feishu 需要 --verification-token 或 YQ_FEISHU_VERIFICATION_TOKEN：\
+             飞书回调不带签名，缺了这个谁都能伪造一条消息叫模型跑 bash"
+        );
+    }
+    // 加密回调的密钥可选：后台没开 Encrypt Key 就不配；开了就必须配，
+    // 否则每条回调都只会被拒绝（启动横幅会把这个状态说清楚）。
+    let encrypt_key = encrypt_key
+        .or_else(|| std::env::var("YQ_FEISHU_ENCRYPT_KEY").ok())
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let encrypted = !encrypt_key.is_empty();
+
+    // 提醒没有会话键时的落点：`--allow-chat` 的第一个。取完再交给门禁。
+    let default_chat = allow_chat
+        .first()
+        .map(|id| id.trim().to_string())
+        .unwrap_or_default();
+    let allowed_chats: std::sync::Arc<std::collections::BTreeSet<String>> = std::sync::Arc::new(
+        allow_chat
+            .iter()
+            .map(|id| id.trim().to_string())
+            .filter(|id| !id.is_empty())
+            .collect(),
+    );
+    let gate = feishu::ChatGate::new(allow_chat);
+    if gate.is_empty() {
+        anyhow::bail!(
+            "serve-feishu 需要至少一个 --allow-chat <chat_id>（形如 oc_…）：机器人背后挂着 \
+             bash 与文件工具，不给白名单就等于开放给所有能把它拉进会话的人"
+        );
+    }
+
+    let addr: std::net::SocketAddr = bind
+        .parse()
+        .with_context(|| format!("--bind {bind} 不是合法的监听地址（形如 127.0.0.1:8790）"))?;
+    if !addr.ip().is_loopback() && !allow_public_bind {
+        anyhow::bail!(
+            "serve-feishu 默认只监听回环地址：飞书要求回调是 HTTPS，明文 HTTP 不该直接 \
+             暴露在公网。请让反向代理（Caddy / nginx）转发到 {addr}，确实要直接监听 \
+             非回环地址时加 --allow-public-bind"
+        );
+    }
+    if !addr.ip().is_loopback() {
+        println!(
+            "  ⚠ 正在监听非回环地址 {addr}：明文 HTTP 只靠校验令牌把关，\
+             请确认前面有 HTTPS 反向代理"
+        );
+    }
+
+    let api = feishu::FeishuApi::new(&app_id, &app_secret)?;
+    // 先换一次 token：凭据错了就在这里失败，而不是等飞书投回调过来才发现。
+    api.check_credentials()
+        .await
+        .map_err(|e| anyhow::anyhow!("飞书握手失败：{e}"))?;
+
+    let pool = pool().await?;
+    let memories = Memories::new(pool.clone());
+    let mut agent = build_agent(prefix, memories.clone(), Some(pool.clone()))?;
+    announce_workspace_boundary(&agent);
+    // 工具面不动 —— 白名单内的会话就是操作员本人，`bash` 与文件工具要留着。
+    // 飞书是「人不在那台机器前」的入口：`remind` 缺省要回推到这条会话，
+    // 而不是落在服务器的本机收件箱（手机上看不到 `yq notices`）。
+    agent.use_remote_reminder_channel();
+
+    // 和 serve-api / serve-telegram 一样是长进程：设下的提醒不该等到下一条消息才响。
+    // 这里带的是**飞书出口**：提醒回到当初设它的那个 chat（会话键
+    // `feishu:<chat_id>`），没有会话键时回 `--allow-chat` 的第一个。
+    // 回推失败由 `flush_due_reminders` 降级落本地收件箱，不会静默丢掉。
+    let _reminder_loop = reminder_tick::spawn_resident_loop(
+        pool.clone(),
+        life_cli::LifeNotifier::Feishu {
+            api: api.clone(),
+            default_chat: default_chat.clone(),
+            allowed: allowed_chats,
+        },
+    );
+
+    let handler = Arc::new(HttpChat {
+        agent,
+        memories: memories.clone(),
+        pool: pool.clone(),
+        sessions: tokio::sync::Mutex::new(ApiSessions::new(API_SESSION_CAP)),
+        shutdown: crate::stop::StopSignal::new(),
+    });
+
+    // 语音转写与 Telegram 侧同一套：配了 `YQ_STT_URL` 就把语音留言转成文字再进
+    // 模型，没配就逐字回到旧行为（回一句「还不会转成字」），不假装听懂了。
+    let stt = match stt::SttConfig::from_env() {
+        Some(cfg) => match stt::Transcriber::new(cfg) {
+            Ok(transcriber) => {
+                println!(
+                    "  语音留言：先转成文字再交给模型（{}）",
+                    transcriber.describe()
+                );
+                Some(Arc::new(transcriber))
+            }
+            Err(e) => {
+                println!("  语音留言：转写端点没启用（{e}）");
+                None
+            }
+        },
+        None => {
+            println!("  语音留言：还不会转成字（配 YQ_STT_URL 可开，见 docs/first-usable.md）");
+            None
+        }
+    };
+
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .with_context(|| format!("监听 {addr} 失败（端口被占用？）"))?;
+    let local = listener.local_addr().unwrap_or(addr);
+
+    println!("═══════════════════════════════════════════");
+    println!("  yunqiagent 飞书入口");
+    println!("  应用: {app_id}");
+    println!("  回调地址: http://{local}/feishu/event（飞书要求 HTTPS，对外请套反向代理）");
+    println!("  允许的会话: {} 个 chat_id，其余一律不回应", gate.len());
+    println!(
+        "  回调加密: {}",
+        if encrypted {
+            "已配 Encrypt Key（解密后再校验令牌）"
+        } else {
+            "未配（后台若开了加密回调，需要 --encrypt-key）"
+        }
+    );
+    println!("  文字、图片、语音都能进模型；文件 / 卡片回一句「看不了」");
+    println!("  到点提醒回推到设它的会话（失败降级本机收件箱 yq notices）");
+    println!("  Ctrl-C 退出并写会话归档");
+    println!("═══════════════════════════════════════════");
+
+    let outcome = feishu::serve(
+        listener,
+        api,
+        handler.clone(),
+        gate,
+        feishu::ServerOptions::new(verification_token)
+            .with_transcriber(stt)
+            .with_encrypt_key(encrypt_key),
+        async {
+            let _ = tokio::signal::ctrl_c().await;
+        },
+    )
+    .await;
+
+    // 无论正常退出还是异常退出，聊过的内容都要归档：`feishu:` 前缀与这次
+    // `serve-feishu` 一一对应，`repl --continue` 与「上次会话」都读得到。
+    for (id, history, unfinished, total) in handler.archives().await {
+        archive_session_summary(&memories, "feishu", id, &history, &unfinished, total).await;
+    }
+    outcome
+}
+
+/// 一条进程里最多同时记着多少段会话历史（超了按最久没用淘汰，历史仍在库里）。
+const API_SESSION_CAP: usize = 16;
+
+/// 客户端标签 → 会话 ID：同一标签每次启动都落回同一行历史（UUIDv5）。
+///
+/// `default` 不从这里派生（它接着最近一次会话），只有显式给了标签才走这条。
+fn api_session_id(name: &str) -> Uuid {
+    Uuid::new_v5(
+        &Uuid::NAMESPACE_URL,
+        format!("yunqiagent-serve-api:{name}").as_bytes(),
+    )
+}
+
+/// 一个客户端标签对应的会话。
+struct ApiSession {
+    id: Uuid,
+    history: Vec<Message>,
+    /// 这条会话自己的 todo 清单：每轮换进注册表、跑完换回来。
+    todos: Vec<yq_core::tools::todo::TodoItem>,
+}
+
+/// 标签 → 会话，按最久没用淘汰（只丢内存副本，行还在库里，下次用到再读）。
+struct ApiSessions {
+    slots: std::collections::HashMap<String, ApiSession>,
+    /// 最近用过的标签，最久没用的在前。
+    recent: VecDeque<String>,
+    cap: usize,
+}
+
+impl ApiSessions {
+    fn new(cap: usize) -> Self {
+        Self {
+            slots: std::collections::HashMap::new(),
+            recent: VecDeque::new(),
+            cap: cap.max(1),
+        }
+    }
+
+    /// 记下「刚用过这个标签」。
+    fn touch(&mut self, name: &str) {
+        self.recent.retain(|n| n != name);
+        self.recent.push_back(name.to_string());
+    }
+
+    /// 放进一段会话；超容量时淘汰最久没用的（刚放进去的不会被自己挤掉）。
+    fn insert(&mut self, name: String, slot: ApiSession) {
+        self.touch(&name);
+        self.slots.insert(name, slot);
+        while self.slots.len() > self.cap {
+            let Some(victim) = self.recent.front().cloned() else {
+                break;
+            };
+            self.recent.pop_front();
+            self.slots.remove(&victim);
+        }
+    }
+
+    /// 取一段会话；没有就按标签派生的 ID 从库里读回历史。
+    ///
+    /// 读库失败只当空历史 —— 与 `load_session_history` 的既有语义一致。
+    async fn slot_or_load<'a>(&'a mut self, pool: &sqlx::PgPool, name: &str) -> &'a mut ApiSession {
+        if !self.slots.contains_key(name) {
+            let id = api_session_id(name);
+            let history = load_session_history(pool, id).await;
+            self.insert(
+                name.to_string(),
+                ApiSession {
+                    id,
+                    history,
+                    todos: Vec::new(),
+                },
+            );
+        } else {
+            self.touch(name);
+        }
+        self.slots.get_mut(name).expect("上面刚确认存在")
+    }
+
+    /// 退出时的归档顺序：按「最久没用 → 最近用过」。
+    ///
+    /// 归档逐条写入，`created_at` 依次变新；开场的「上次会话」取的是最新一条
+    /// （`ORDER BY created_at DESC, id DESC`）。以前直接遍历 `slots`
+    /// （`HashMap`，顺序随机），最后写下的可能是任意一个标签，下一次开场就会
+    /// 把较早的那段当成「上次会话」。按 `recent` 顺序写，最后一条就是最近
+    /// 用过的标签。
+    fn archives_in_recent_order(&self) -> Vec<(Uuid, Vec<Message>, Vec<String>, usize)> {
+        self.recent
+            .iter()
+            .filter_map(|name| self.slots.get(name))
+            .map(|slot| {
+                (
+                    slot.id,
+                    slot.history.clone(),
+                    yq_core::tools::todo::unfinished_items(&slot.todos),
+                    yq_core::tools::todo::unfinished_count(&slot.todos),
+                )
+            })
+            .collect()
+    }
+}
+
+/// HTTP 接口背后的一次对话：一个 Agent + 每个客户端标签一段滚动历史。
+///
+/// 只用一把锁：两条请求同时进来就排队，绝不交叉写历史。换清单（`swap_todos`）
+/// 因此在同一把锁里做，不会出现「A 的清单被 B 的请求看到」。
+struct HttpChat {
+    agent: Agent,
+    memories: Memories,
+    pool: sqlx::PgPool,
+    sessions: tokio::sync::Mutex<ApiSessions>,
+    /// 进程级关停信号：serve-api 收到 Ctrl-C 时触发，在途轮次随之收手
+    /// （流式调用与工具执行都与它竞争），排队请求进 `respond` 后立即
+    /// 以「已被中断」返回，不再把关停拖到全部跑完（#175）。
+    /// serve-telegram / serve-feishu 不触发它，行为不变。
+    shutdown: crate::stop::StopSignal,
+}
+
+impl HttpChat {
+    /// 退出时要把「聊了什么 + 还剩什么没做完」逐条交给归档。
+    async fn archives(&self) -> Vec<(Uuid, Vec<Message>, Vec<String>, usize)> {
+        let sessions = self.sessions.lock().await;
+        sessions.archives_in_recent_order()
+    }
+}
+
+impl api::ChatHandler for HttpChat {
+    fn chat<'a>(&'a self, name: &'a str, message: &'a str) -> api::ChatFuture<'a> {
+        self.chat_with_images(name, message, &[])
+    }
+
+    fn chat_with_images<'a>(
+        &'a self,
+        name: &'a str,
+        message: &'a str,
+        images: &'a [String],
+    ) -> api::ChatFuture<'a> {
+        let images = images.to_vec();
+        Box::pin(async move {
+            let mut sessions = self.sessions.lock().await;
+            // 提醒要知道「这条会话是谁」：`tg:123` / HTTP 客户端标签原样记下，
+            // 到点回推到这条对话，而不是最近活跃的那条。会话互斥持锁，
+            // 所以这个值在本轮内不会被另一条请求改掉。
+            self.agent.set_reminder_session_key(name);
+            // 先换进这条会话的清单：`todo` 工具看到的一直是「当前会话」那一份。
+            let slot = sessions.slot_or_load(&self.pool, name).await;
+            let saved_todos = self.agent.swap_todos(std::mem::take(&mut slot.todos));
+
+            let injected: Vec<String> = match self
+                .memories
+                .retrieve(message, AgentConfig::default().memory_limit as usize)
+                .await
+            {
+                Ok(rows) => {
+                    let items: Vec<(String, String)> = rows
+                        .into_iter()
+                        .map(|m| (m.prompt_kind(), m.content))
+                        .collect();
+                    let (block, _) = yq_core::tools::memory::build_memory_block(
+                        &items,
+                        yq_core::tools::memory::INJECTION_CHAR_BUDGET,
+                    );
+                    if block.trim().is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![block]
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("serve-api 记忆检索失败（已跳过注入）: {e}");
+                    Vec::new()
+                }
+            };
+
+            let reply = match self
+                .agent
+                .respond_with_images(
+                    &slot.history,
+                    &injected,
+                    message,
+                    images.clone(),
+                    |_| {},
+                    |progress| {
+                        if let Some(text) = progress.render(false) {
+                            tracing::info!(
+                                "进度: {}",
+                                yq_redact::redact_secrets(&text.replace('\n', " | "))
+                            );
+                        }
+                    },
+                    self.shutdown.clone(),
+                )
+                .await
+            {
+                Ok(reply) => reply,
+                Err(e) => {
+                    // 失败也要把清单换回去，否则这条会话的清单会丢。
+                    slot.todos = self.agent.swap_todos(saved_todos);
+                    return Err(e);
+                }
+            };
+
+            if let Some(base) = reply.compacted_history.clone() {
+                slot.history.clear();
+                slot.history.extend(base);
+            }
+            // 图也进这条会话的历史：下一句「那这张呢」还指得到刚才那张。
+            // 只有内存里的这一段带图；落库的 `sessions` 仍只存文字。
+            if images.is_empty() {
+                slot.history.push(Message::user(message.to_string()));
+            } else {
+                slot.history
+                    .push(Message::user_with_images(message.to_string(), images));
+            }
+            slot.history
+                .push(Message::assistant(desktop::history_with_tool_trace(
+                    reply.text.clone(),
+                    Some(&serde_json::json!({ "tool_trace": reply.tool_trace })),
+                )));
+            // 图片以完整 base64 留在会话历史里，而 slot.history 不会按滚动窗口裁剪，
+            // token 估算也不计图片，压缩不一定触发。长驻的 Telegram 会话反复收图时
+            // 内存会一直涨。只保留最近若干张、限定总量，并丢掉已滑出滚动窗口的图。
+            bound_stored_images(&mut slot.history, AgentConfig::default().history_window);
+            // 跑完把清单收回这条会话（下一次换进别的标签时互不影响）。
+            slot.todos = self.agent.swap_todos(saved_todos);
+
+            // 与桌面桥同一张表：`repl --continue` 与「上次会话」都能读到这一段。
+            // 落库失败只告警 —— 答复已经生成，不该因为审计写不进去就变成 500。
+            let evidence = serde_json::json!({ "tool_trace": reply.tool_trace });
+            let rows = [
+                ("user", message.to_string(), None),
+                ("assistant", reply.text.clone(), Some(evidence)),
+            ];
+            let session_id = slot.id;
+            let write = async {
+                let mut tx = self.pool.begin().await?;
+                for (role, text, evidence) in rows {
+                    sqlx::query(
+                        "INSERT INTO sessions (session_id, role, content, tool_calls) \
+                         VALUES ($1,$2,$3,$4)",
+                    )
+                    .bind(session_id)
+                    .bind(role)
+                    .bind(text)
+                    .bind(evidence)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+                tx.commit().await
+            };
+            if let Err(e) = write.await {
+                tracing::warn!("serve-api 写入会话记录失败（已忽略）: {e}");
+            }
+
+            Ok(reply.text)
+        })
     }
 }
 
@@ -3780,6 +5224,7 @@ async fn cmd_repl(
 
     // 记忆仓储先建好再构造 Agent —— memory 工具需要它
     // pool 已有（供 Memories 用），顺带交给 Agent 做审计落库
+    // `mut`：`/new` 是会话边界，要在那里把新读到的人格换进固定区；终端交互同时挂载 `ask_user`。
     let mut agent = build_agent(prefix.clone(), memories.clone(), Some(pool.clone()))?;
     if io::stdin().is_terminal() {
         agent.set_asker(partner_runtime::build_repl_asker());
@@ -3824,6 +5269,9 @@ async fn cmd_repl(
         println!("{banner}");
     }
 
+    // 你不在时攒下的通知：终端用户没有 QQ 推送，这里是唯一的可见入口
+    show_unseen_notices(10);
+
     let stdin = io::stdin();
     let mut input_src = ReplInput::new(stdin.lock().lines(), mode);
     // 本会话的历史（滚动窗口由 Agent 内部管理）。
@@ -3832,7 +5280,8 @@ async fn cmd_repl(
     // （`crates/yq-cli/src/desktop.rs`）同一张表、同一查询、同一映射，
     // 这样「关掉终端再打开还能接着聊」两条入口才一致。随机 UUID 的新会话
     // 查不到行，行为与从前完全相同。
-    let persona = load_persona();
+    // `/new` 是会话边界：固定区重载后，这份快照也要跟着换（出错兜底与退出语从它取值）。
+    let mut persona = load_persona();
     let repl_scope = format!("repl:{session_id}");
     let mut consecutive_errors: usize = 0;
 
@@ -3841,7 +5290,25 @@ async fn cmd_repl(
         println!("  已接续会话 {session_id} 的最近 {} 条历史", history.len());
     }
 
+    // 「上次聊到哪儿」：只有全新会话（历史为空）才有这一行。
+    // 刚关掉又打开（<30 分钟）或归档太旧（>30 天）时函数自己返回 None，
+    // 提示就不会出现 —— 判据在 `yq_core::prompt::recall`，这里不做二次判断。
+    let mut welcome = if history.is_empty() {
+        match last_session_summary(&pool, session_id).await {
+            Some((archived_at, summary)) => {
+                yq_core::prompt::welcome_back_hint(chrono::Utc::now(), archived_at, &summary)
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
+
     loop {
+        // 到点提醒：先投递成通知，再念出来。心迹没开时这是唯一的响铃路径，
+        // 所以放在每轮开头 —— 正在聊天就一定看得见，空转时也至少落了收件箱。
+        reminder_tick::flush_due(&pool, &yq_life::reminders::default_notices_dir()).await;
+        show_unseen_notices(10);
         print!("> ");
         io::stdout().flush().ok();
 
@@ -3849,7 +5316,15 @@ async fn cmd_repl(
         let input = match input_src.next_message() {
             Ok(NextInput::Message(m)) => m,
             Ok(NextInput::Quit) => {
-                archive_session_summary(&memories, session_id, &history).await;
+                archive_session_summary(
+                    &memories,
+                    "repl",
+                    session_id,
+                    &history,
+                    &agent.unfinished_todos(),
+                    agent.unfinished_todo_count(),
+                )
+                .await;
                 println!(
                     "👋 {} {}先告退啦，{}～",
                     persona.greeting, persona.self_claim, persona.address
@@ -3857,7 +5332,15 @@ async fn cmd_repl(
                 break;
             }
             Ok(NextInput::Eof) => {
-                archive_session_summary(&memories, session_id, &history).await;
+                archive_session_summary(
+                    &memories,
+                    "repl",
+                    session_id,
+                    &history,
+                    &agent.unfinished_todos(),
+                    agent.unfinished_todo_count(),
+                )
+                .await;
                 println!("\n（输入结束，退出）");
                 break;
             }
@@ -3880,9 +5363,28 @@ async fn cmd_repl(
                 continue;
             }
             ReplCommand::ResetHistory(text) => {
-                archive_session_summary(&memories, session_id, &history).await;
+                archive_session_summary(
+                    &memories,
+                    "repl",
+                    session_id,
+                    &history,
+                    &agent.unfinished_todos(),
+                    agent.unfinished_todo_count(),
+                )
+                .await;
                 history.clear();
+                // `/new` 开的是新会话：上一场的清单已随上面的归档留下线索，
+                // 这里清空，新会话的归档只描述它自己（否则旧的未收尾条目会
+                // 在新会话退出时再写一条归档，顶掉真正的上次会话摘要）。
+                agent.clear_todos();
                 println!("{}", text);
+                // 新会话 = 新前缀：把此刻的 persona.toml 读进来（可能刚被
+                // `yq persona set` 或 `persona` 工具改过）。人格没变时字节
+                // 相同、什么都不打印，`/new` 的输出与从前逐字一致。
+                if agent.reload_prefix(build_static_prefix()) {
+                    persona = load_persona();
+                    println!("  （人格文件有更新，这次新会话已按新设定重载）");
+                }
                 continue;
             }
             ReplCommand::Compress => {
@@ -3928,6 +5430,16 @@ async fn cmd_repl(
             vec![prep.memory_block.clone()]
         };
 
+        // 「上次聊到哪儿」只给第一轮：说过一次就够，之后靠对话历史自然承接。
+        // 与伙伴动态上下文同处动态区尾部，固定区字节不变。
+        let extra_context = match welcome.take() {
+            Some(hint) if !prep.dynamic_context.trim().is_empty() => {
+                format!("{hint}\n\n{}", prep.dynamic_context)
+            }
+            Some(hint) => hint,
+            None => prep.dynamic_context.clone(),
+        };
+
         // 3) 调用 Agent（流式回调直接打印；动态区尾部带完整伙伴上下文，绝不污染固定区）
         let turn_cid = yq_core::CorrelationId::generate();
         let turn_span = tracing::info_span!(
@@ -3945,7 +5457,7 @@ async fn cmd_repl(
                 agent.respond_with_context(
                     &history,
                     &injected,
-                    Some(prep.dynamic_context.as_str()),
+                    Some(extra_context.as_str()),
                     input,
                     |delta| {
                         print!("{}", delta);
@@ -4276,6 +5788,17 @@ async fn cmd_serve(
         &app_cfg,
         &pool,
         Some(life_cli::LifeNotifier::Onebot(actions.clone())),
+    );
+
+    // ── 到点提醒的常驻投递 ──
+    //
+    // 心迹默认不开（`[life].enabled=false`），那时提醒只在 REPL / TUI /
+    // `yq notices --watch` 有人的时候才会响。serve 是长进程，正好补上这段空窗：
+    // 每 60 秒投一次，`qq` 渠道经 OneBot 出站队列真推回去。
+    // 并发安全由「先抢占、再投递」保证（迁移 028），与 REPL / TUI 同时跑也不重发。
+    let _reminder_loop = reminder_tick::spawn_resident_loop(
+        pool.clone(),
+        life_cli::LifeNotifier::Onebot(actions.clone()),
     );
 
     let policy = TriggerPolicy::default();
@@ -5165,15 +6688,22 @@ async fn cmd_serve_official(probe: bool) -> Result<()> {
     //
     // 关闭态返回 None：零 DB IO、零 task，与 spawn_hub_boot 同一纪律。
     let life_recipient = configured_openid("YQ_LIFE_OFFICIAL_C2C_OPENID");
-    let life_notifier =
-        life_recipient
-            .clone()
-            .map(|user_openid| life_cli::LifeNotifier::Official {
-                api: api.clone(),
-                user_openid,
-                markdown: markdown_enabled,
-            });
-    let life_loop = life_cli::wire_life_on_serve(&app_cfg, &pool, life_notifier);
+    let life_notifier = match life_recipient.clone() {
+        Some(user_openid) => life_cli::LifeNotifier::Official {
+            api: api.clone(),
+            user_openid,
+            markdown: markdown_enabled,
+        },
+        // 没配私聊收件人：分享改投本地收件箱（`yq notices` 看得到），
+        // 不让「它想说的话」因为少配一个 openid 就彻底消失。
+        None => life_cli::LifeNotifier::Local {
+            dir: yq_life::reminders::default_notices_dir(),
+        },
+    };
+    let life_loop = life_cli::wire_life_on_serve(&app_cfg, &pool, Some(life_notifier.clone()));
+
+    // ── 到点提醒的常驻投递（同 serve：远程入口缺省回推该通道）──
+    let _reminder_loop = reminder_tick::spawn_resident_loop(pool.clone(), life_notifier);
 
     // ── 补发上次进程遗留的未投递回复 ──
     //
@@ -6488,6 +8018,41 @@ fn parse_interval(s: &str) -> Option<std::time::Duration> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn stored_images_are_bounded_by_count_bytes_and_window() {
+        let img = |n: usize| Message::user_with_images("图", vec!["x".repeat(n)]);
+        // 张数上限：6 张只留最近 4 张。
+        let mut h: Vec<Message> = (0..6)
+            .flat_map(|_| vec![img(10), Message::assistant("好")])
+            .collect();
+        bound_stored_images(&mut h, 80);
+        let with: Vec<usize> = h
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| !m.images.is_empty())
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(with, vec![4, 6, 8, 10], "{with:?}");
+        assert_eq!(h[0].content, "图", "只清图片，不动文字");
+
+        // 字节上限：每张 5 MiB，最多留最近 2 张（合计不超过 12 MiB）。
+        let five = 5 * 1024 * 1024;
+        let mut h: Vec<Message> = (0..4).map(|_| img(five)).collect();
+        bound_stored_images(&mut h, 80);
+        let with: Vec<usize> = h
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| !m.images.is_empty())
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(with, vec![2, 3], "{with:?}");
+
+        // 滚动窗口之外的图片丢掉，即使窗口内一张都没有。
+        let mut h: Vec<Message> = vec![img(10)];
+        h.extend((0..10).map(|_| Message::assistant("旧")));
+        bound_stored_images(&mut h, 4);
+        assert!(h[0].images.is_empty());
+    }
     use super::*;
 
     #[test]
@@ -6871,6 +8436,68 @@ mod tests {
         assert!(!summary.contains("[TOOL_TRACE]"));
         assert!(!summary.contains("secret internal trace"));
         assert!(summary.chars().count() <= 160);
+    }
+
+    #[test]
+    fn session_summary_samples_middle_turns_not_just_edges() {
+        // 长会话：开场与结尾都记得之外，中间轮次的关键结论也要有机会留下，
+        // 而不是只保留「首、次末、末」三条。
+        let mut history = Vec::new();
+        for i in 0..20 {
+            history.push(Message::user(format!("第 {i} 轮用户发言")));
+            history.push(Message::assistant(format!("第 {i} 轮助手结论")));
+        }
+        let summary = build_session_summary(&history, 420).expect("长历史应产出摘要");
+        assert!(summary.contains("会话归档（共 40 条消息）"));
+        assert!(summary.contains("第 0 轮用户发言"), "开场要点应保留");
+        assert!(summary.contains("第 19 轮助手结论"), "结尾要点应保留");
+        // 中间采样点必须落在会话中段，而不是紧贴首尾。
+        let middle = ["第 3 轮", "第 7 轮", "第 11 轮", "第 15 轮"];
+        assert!(
+            middle.iter().any(|m| summary.contains(m)),
+            "中段轮次应被采样到，实际：{summary}"
+        );
+        assert!(summary.chars().count() <= 420);
+    }
+
+    #[test]
+    fn session_summary_keeps_every_turn_when_short() {
+        let history = vec![
+            Message::user("一"),
+            Message::assistant("二"),
+            Message::user("三"),
+        ];
+        let summary = build_session_summary(&history, 200).expect("短历史应产出摘要");
+        assert!(summary.contains("一起") || summary.contains("起：用户: 一"));
+        for text in ["一", "二", "三"] {
+            assert!(summary.contains(text), "三条以内应逐条保留：{summary}");
+        }
+    }
+
+    #[test]
+    fn session_summary_leads_with_unfinished_todos() {
+        // 清单里没做完的条目要排在归档**最前面**：开场线索只截前 400 字符。
+        let pending = vec!["重跑真库用例".to_string(), "写发布说明".to_string()];
+        let prefix = unfinished_todos_prefix(&pending, 4, 160).expect("有未收尾就该有前缀");
+        assert!(prefix.starts_with("未收尾：重跑真库用例；写发布说明"));
+        assert!(prefix.contains("另有 2 条"), "超出预览的要报总数：{prefix}");
+        assert!(prefix.chars().count() <= 160);
+
+        // 空清单不加任何字样：归档正文与旧行为逐字相同。
+        assert!(unfinished_todos_prefix(&[], 0, 160).is_none());
+
+        // 预算不够时不硬塞：宁可不提，也不生成一条被截成半句的线索。
+        assert!(unfinished_todos_prefix(&pending, 2, 8).is_none());
+
+        // 前缀与摘要合起来仍要落在开场线索的 400 字符预算内：
+        // 有前缀时摘要预算降到 240（与 `archive_session_summary` 同一口径）。
+        let long = "字".repeat(120);
+        let history = vec![Message::user(long.clone()), Message::assistant(long)];
+        let prefix = unfinished_todos_prefix(&pending, 2, 160).unwrap();
+        let summary = build_session_summary(&history, 240).expect("非空历史应产出摘要");
+        let merged = format!("{prefix} {summary}");
+        assert!(merged.chars().count() <= 400, "归档总长应留在 400 以内");
+        assert!(merged.starts_with("未收尾："), "未收尾必须在前：{merged}");
     }
 
     // ══════════════════════════════════════════════════════════
@@ -8286,5 +9913,122 @@ mod optional_reply_send_tests {
                 sent[0]
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod api_session_tests {
+    use super::*;
+
+    fn slot(name: &str) -> ApiSession {
+        ApiSession {
+            id: api_session_id(name),
+            history: Vec::new(),
+            todos: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn api_session_ids_are_stable_per_label_and_distinct_between_labels() {
+        // 同一标签每次启动都要落回同一行历史，否则「手机」这个标签一重启
+        // 就换一段记忆，等于没有多会话。
+        assert_eq!(api_session_id("phone"), api_session_id("phone"));
+        assert_ne!(api_session_id("phone"), api_session_id("script"));
+        assert_ne!(api_session_id("phone"), api_session_id("default"));
+        assert_ne!(api_session_id("phone"), api_session_id("Phone"));
+    }
+
+    #[test]
+    fn api_sessions_evict_the_least_recently_used_label() {
+        let mut hub = ApiSessions::new(2);
+        hub.insert("a".to_string(), slot("a"));
+        hub.insert("b".to_string(), slot("b"));
+        // 再用一次 a：最久没用的变成 b。
+        hub.touch("a");
+        hub.insert("c".to_string(), slot("c"));
+
+        assert!(hub.slots.contains_key("a"), "刚用过的不该被淘汰");
+        assert!(hub.slots.contains_key("c"), "刚放进去的不能被自己挤掉");
+        assert!(!hub.slots.contains_key("b"), "最久没用的标签应被淘汰");
+        assert_eq!(hub.cap, 2);
+    }
+
+    fn spoken(name: &str) -> ApiSession {
+        let mut s = slot(name);
+        s.history
+            .push(yq_core::message::Message::user(format!("{name} 说过的话")));
+        s
+    }
+
+    #[test]
+    fn api_archives_end_with_the_most_recently_used_label() {
+        // 退出时最后写下的归档会成为下一次开场的「上次会话」，
+        // 所以归档顺序必须是「最久没用 → 最近用过」，不能跟着 HashMap 的随机顺序走。
+        let mut hub = ApiSessions::new(16);
+        for name in [
+            "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf",
+        ] {
+            hub.insert(name.to_string(), spoken(name));
+        }
+        // 回头又用了一次 bravo：它才是最近用过的。
+        hub.touch("bravo");
+        let order: Vec<Uuid> = hub
+            .archives_in_recent_order()
+            .into_iter()
+            .map(|(id, _, _, _)| id)
+            .collect();
+        let expected: Vec<Uuid> = [
+            "alpha", "charlie", "delta", "echo", "foxtrot", "golf", "bravo",
+        ]
+        .iter()
+        .map(|n| api_session_id(n))
+        .collect();
+        assert_eq!(
+            order, expected,
+            "归档应按最近使用顺序排列，最后一条是最近用过的标签"
+        );
+
+        // 淘汰掉的标签不再出现在归档里，顺序仍按最近使用。
+        let mut small = ApiSessions::new(2);
+        small.insert("a".to_string(), spoken("a"));
+        small.insert("b".to_string(), spoken("b"));
+        small.insert("c".to_string(), spoken("c"));
+        let order: Vec<Uuid> = small
+            .archives_in_recent_order()
+            .into_iter()
+            .map(|(id, _, _, _)| id)
+            .collect();
+        assert_eq!(order, vec![api_session_id("b"), api_session_id("c")]);
+    }
+
+    #[test]
+    fn api_sessions_keep_histories_apart() {
+        let mut hub = ApiSessions::new(4);
+        hub.insert("phone".to_string(), slot("phone"));
+        hub.insert("script".to_string(), slot("script"));
+
+        hub.slots
+            .get_mut("phone")
+            .expect("phone")
+            .history
+            .push(yq_core::message::Message::user(
+                "手机上说的一句".to_string(),
+            ));
+
+        assert_eq!(hub.slots["phone"].history.len(), 1);
+        assert!(
+            hub.slots["script"].history.is_empty(),
+            "两个标签的历史不能串"
+        );
+    }
+
+    #[test]
+    fn api_sessions_cap_is_at_least_one() {
+        let mut hub = ApiSessions::new(0);
+        hub.insert("a".to_string(), slot("a"));
+        assert_eq!(hub.slots.len(), 1, "容量 0 也要能放进当前会话");
+        hub.insert("b".to_string(), slot("b"));
+        assert_eq!(hub.slots.len(), 1);
+        assert!(hub.slots.contains_key("b"));
     }
 }

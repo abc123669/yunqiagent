@@ -177,7 +177,9 @@ impl Router {
         } else {
             extract_text_from_segments(event, kind, self_id)
         };
-        let text = strip_delivery_artifacts(base_text.trim()).trim().to_string();
+        let text = strip_delivery_artifacts(base_text.trim())
+            .trim()
+            .to_string();
 
         Some(IncomingMessage {
             kind,

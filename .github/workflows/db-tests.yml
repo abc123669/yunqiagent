@@ -80,12 +80,15 @@ jobs:
       # 每条用例一个新库：CREATE DATABASE 不能在事务里，所以单独一步
       - name: 建立一次性数据库
         run: |
-          for db in yq_upgrade_011 yq_provider_failover yq_hub_terminal yq_master_steer yq_hub_capacity \
+          for db in yq_upgrade_011 yq_provider_failover yq_hub_terminal yq_master_steer yq_core_steer_tool yq_hub_capacity \
                     yq_hub_store yq_hub_boot yq_hub_routing yq_hub_wait_cli \
-                    yq_life_share_claim yq_life_notify_retry \
+                    yq_life_share_claim yq_life_notify_retry yq_life_reminders \
+                    yq_life_reminder_claim yq_life_reminder_stale yq_life_reminder_route \
+                    yq_life_reminder_repeat yq_life_reminder_both yq_life_reminder_reschedule \
                     yq_mig_024_029 yq_compaction_029 yq_partner_lifecycle \
                     yq_life_024_025 yq_life_026_028 \
-                    yq_cli_presence yq_cli_bg_note yq_cli_compaction; do
+                    yq_cli_presence yq_cli_bg_note yq_cli_compaction \
+                    yq_memory_scoped yq_cli_doctor; do
             psql -h 127.0.0.1 -U postgres -d postgres -c "CREATE DATABASE $db;"
           done
 
@@ -112,6 +115,13 @@ jobs:
         env:
           YQ_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/yq_master_steer
         run: cargo test --locked -p yq-master --test steer_commands_db -- --ignored --nocapture --test-threads=1
+
+      # 工具层的 steer 接线：支持 steer 的运行中任务真的落一条命令，
+      # 执行器没声明能力或任务不在运行中则诚实拒绝且不落库
+      - name: steer_tool_db（distributed_task steer 接线）
+        env:
+          YQ_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/yq_core_steer_tool
+        run: cargo test --locked -p yq-core --test steer_tool_db -- --ignored --nocapture --test-threads=1
 
       # Hub 容量闸门：并发领取不能突破执行器并发上限（advisory 锁 + 同一事务）
       - name: capacity_claim_db（并发领取不超并发位）
@@ -159,12 +169,61 @@ jobs:
           YQ_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/yq_life_notify_retry
         run: cargo test --locked -p yq-life --lib -- --ignored --exact tests::notification_failure_retry_and_restart_claim_against_real_db --nocapture --test-threads=1
 
+      # 定时提醒到点投递：真库上 pending → 本地收件箱落一行 + 标 delivered，
+      # 且再 flush 一次不重复投递（前台入口与 `life remind flush` 共用这条路径）
+      - name: due_reminders_deliver_once_against_real_db（到点提醒只投一次）
+        env:
+          YQ_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/yq_life_reminders
+        run: cargo test --locked -p yq-life --lib -- --ignored --exact tests::due_reminders_deliver_once_against_real_db --nocapture --test-threads=1
+
+      # 改期：pending 的提醒只挪 due_at（内容 / 渠道 / 重复规则 / 会话键不动），
+      # 已送达与已撤销的一律拒绝 —— 改期不是「复活」。
+      # 守的是模型侧「晚十分钟」「改成十点半」这个入口（取消再新建会换 id、丢重复规则）。
+      - name: reschedule_moves_pending_reminder_and_refuses_settled_ones_against_real_db（改期只动时间）
+        env:
+          YQ_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/yq_life_reminder_reschedule
+        run: cargo test --locked -p yq-life --lib -- --ignored --exact tests::reschedule_moves_pending_reminder_and_refuses_settled_ones_against_real_db --nocapture --test-threads=1
+
+      # 并发投递：两个入口同时 flush 时每条提醒只能被投一次（先抢占、再投递），
+      # 否则用户在 REPL / TUI / --watch / 心迹同时跑时会收到重复通知
+      - name: concurrent_flushes_deliver_each_reminder_once_against_real_db（并发只投一次）
+        env:
+          YQ_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/yq_life_reminder_claim
+        run: cargo test --locked -p yq-life --lib -- --ignored --exact tests::concurrent_flushes_deliver_each_reminder_once_against_real_db --nocapture --test-threads=1
+
+      # 抢占后失联（崩溃 / 断电）：卡在 delivering 的提醒要被放回队列并真的投出去，
+      # 不能因为一次崩溃就永远不响
+      - name: stale_claim_is_requeued_and_delivered_against_real_db（崩溃后不丢提醒）
+        env:
+          YQ_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/yq_life_reminder_stale
+        run: cargo test --locked -p yq-life --lib -- --ignored --exact tests::stale_claim_is_requeued_and_delivered_against_real_db --nocapture --test-threads=1
+
+      # 提醒要回到「当初设它的那个会话」：session_key 必须一路传给出站口，
+      # 否则群里设的提醒会响在配置的缺省群里
+      - name: reminder_delivery_carries_the_session_key_against_real_db（按会话回推）
+        env:
+          YQ_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/yq_life_reminder_route
+        run: cargo test --locked -p yq-life --lib -- --ignored --exact tests::reminder_delivery_carries_the_session_key_against_real_db --nocapture --test-threads=1
+
+      # 重复提醒：投递成功后同一行推向下一次并退回 pending，同一个 now 不重发、
+      # 收件箱只落一行（每天 / 每个工作日都靠这条路径）
+      - name: repeating_reminder_rearms_after_delivery_against_real_db（重复提醒推下一次）
+        env:
+          YQ_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/yq_life_reminder_repeat
+        run: cargo test --locked -p yq-life --lib -- --ignored --exact tests::repeating_reminder_rearms_after_delivery_against_real_db --nocapture --test-threads=1
+
+      # both 渠道：没有外部出口、或外部推送失败降级落盘时，本地收件箱只能有一行；
+      # 外部推送成功时仍要本地留一份，qq 不落本地
+      - name: reminder_both_local_once（both 渠道本地只写一次）
+        env:
+          YQ_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/yq_life_reminder_both
+        run: cargo test --locked -p yq-life --test reminder_both_local_once -- --ignored --nocapture --test-threads=1
+
       # 路由决策读的是 hub_executors / hub_executions / hub_tasks 的真库快照
       - name: decide_executor_reads_real_store_snapshots（路由读真库快照）
         env:
           YQ_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/yq_hub_routing
         run: cargo test --locked -p yq-hub --lib -- --ignored --exact routing::tests::decide_executor_reads_real_store_snapshots --nocapture --test-threads=1
-
       # ── 3.0 迁移 024–029 真库集成覆盖 ──────────────────────────────
       - name: migrations_024_029_apply_idempotently（024–029 升级幂等、约束与分区外键级联）
         env:
@@ -205,3 +264,19 @@ jobs:
         env:
           YQ_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/yq_cli_compaction
         run: cargo test --locked -p yq-cli --bin yunqiagent -- --ignored --exact partner_runtime::tests::persist_and_resume_compaction_checkpoint_round_trip_in_real_db --nocapture --test-threads=1
+
+      # 会话记忆的三条真库用例（crates/yq-memory/tests/scoped_memory_db.rs）此前
+      # 一直没接进 CI，等于永远不会被执行：会话隔离与并发去重、提案确认与操作员
+      # 更正保留历史、提案解析的版本校验与幂等。三条用例各自用时间戳拼出唯一的
+      # scope 键，互不干扰，所以共用一个一次性库即可。
+      - name: scoped_memory_db（会话记忆隔离 / 提案确认 / 解析幂等）
+        env:
+          YQ_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/yq_memory_scoped
+        run: cargo test --locked -p yq-memory --test scoped_memory_db -- --ignored --nocapture --test-threads=1
+
+      # `yq doctor` 的库内三项（连接 / pgvector / 迁移版本）：空库先迁移，再断言三项
+      # 全绿。自检自称「没问题」这件事要由真库背书，不然查询写错也会一直显示通过。
+      - name: doctor_reports_green_on_a_real_migrated_database（自检三项全绿）
+        env:
+          YQ_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/yq_cli_doctor
+        run: cargo test --locked -p yq-cli --bin yunqiagent -- --ignored --exact doctor::tests::doctor_reports_green_on_a_real_migrated_database --nocapture --test-threads=1

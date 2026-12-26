@@ -185,6 +185,7 @@ mod tests {
     /// 闸门满时，等待版必须等到许可释放后拿到——这是「本人消息绝不丢弃」
     /// 的机制保障（快速版才是拿来拒新的轻量任务的）。
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn acquire_waits_then_succeeds_when_permit_released() {
         let _guard = lock();
         let cap = max_concurrent_messages();

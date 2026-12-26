@@ -14,8 +14,8 @@ use yq_master::MasterStore;
 use super::{Tool, ToolDefinition};
 use crate::error::ToolError;
 
-pub const DISTRIBUTED_TASK_SCHEMA: &str = r#"{"type":"object","properties":{"action":{"type":"string","enum":["workers","providers","tasks","status","create","cancel","steer"],"description":"workers=列出在线执行机器和能力；providers=列出可用模型提供商及已验证执行器；tasks=列出近期任务；status=查询 task_id；create=持久化并派发任务；cancel=请求取消；steer=追加指令（尚未实现：当前 CLI adapter 未验证，调用会返回明确错误，系统不会把指令伪装成已送达）"},"task_id":{"type":"string"},"goal":{"type":"string","description":"用户要求执行的原始目标，不要改写丢失验收条件"},"workspace_id":{"type":"string","description":"从 workers 返回的可用 workspace_id 中选择"},"workdir":{"type":"string","description":"workspace 内相对目录，默认仓库根目录；不接受绝对路径"},"depends_on":{"type":"array","items":{"type":"string"},"description":"此任务依赖的先行 task_id；依赖未成功时不会派发"},"executor_id":{"type":"string","description":"codex-cli / claude-code / hermes；留空由调度器根据能力选择"},"provider_id":{"type":"string","description":"仅选 providers 中与执行器协议已验证的 Provider；留空使用执行器本机认证"},"model_id":{"type":"string"},"idempotency_key":{"type":"string","description":"为本次逻辑任务生成 UUID，并在重试时复用，防止重复派发"},"verification":{"type":"object","description":"独立验收要求。required_files 为相对路径；commands 每项包含 program 和 args 数组，不经过 shell。省略时仍执行 git diff --check"},"instruction":{"type":"string","description":"steer 的追加指令（steer 尚未实现）"},"limit":{"type":"integer","minimum":1,"maximum":100}},"required":["action"]}"#;
-pub const DISTRIBUTED_TASK_DESCRIPTION: &str = "管理分布式 Worker 上的 Agent 任务。先查询在线 Worker 和已验证 Provider；创建任务只会幂等入队。报告成功前必须查询 Master 终态和独立验证结果。追加指令（steer）尚未实现，调用会返回明确错误，系统不会把指令伪装成已送达。";
+pub const DISTRIBUTED_TASK_SCHEMA: &str = r#"{"type":"object","properties":{"action":{"type":"string","enum":["workers","providers","tasks","status","create","cancel","steer"],"description":"workers=列出在线执行机器和能力；providers=列出可用模型提供商及已验证执行器；tasks=列出近期任务；status=查询 task_id（含最近指令的回执状态）；create=持久化并派发任务；cancel=请求取消；steer=向运行中的任务追加一条指令（只在该任务的执行器声明支持 steer_running_session 时接受；入队后以 Worker 回执为准，未回执不算送达）"},"task_id":{"type":"string"},"goal":{"type":"string","description":"用户要求执行的原始目标，不要改写丢失验收条件"},"workspace_id":{"type":"string","description":"从 workers 返回的可用 workspace_id 中选择"},"workdir":{"type":"string","description":"workspace 内相对目录，默认仓库根目录；不接受绝对路径"},"depends_on":{"type":"array","items":{"type":"string"},"description":"此任务依赖的先行 task_id；依赖未成功时不会派发"},"executor_id":{"type":"string","description":"codex-cli / claude-code / hermes；留空由调度器根据能力选择"},"provider_id":{"type":"string","description":"仅选 providers 中与执行器协议已验证的 Provider；留空使用执行器本机认证"},"model_id":{"type":"string"},"idempotency_key":{"type":"string","description":"为本次逻辑任务生成 UUID，并在重试时复用，防止重复派发"},"verification":{"type":"object","description":"独立验收要求。required_files 为相对路径；commands 每项包含 program 和 args 数组，不经过 shell。省略时仍执行 git diff --check"},"instruction":{"type":"string","description":"steer 的追加指令；会原样落进 distributed_task_commands，Worker 在运行中的会话里执行"},"limit":{"type":"integer","minimum":1,"maximum":100}},"required":["action"]}"#;
+pub const DISTRIBUTED_TASK_DESCRIPTION: &str = "管理分布式 Worker 上的 Agent 任务。先查询在线 Worker 和已验证 Provider；创建任务只会幂等入队。报告成功前必须查询 Master 终态和独立验证结果。追加指令（steer）只对运行中、且执行器声明支持 steer_running_session 的任务可用；入队不等于送达，回执与超时记在命令表。";
 
 pub struct DistributedTaskTool {
     store: Option<MasterStore>,
@@ -68,7 +68,32 @@ impl DistributedTaskTool {
                 let task_id = parse_task_id(&args)?;
                 let task = store.get_task(task_id).await.map_err(other)?;
                 match task {
-                    Some(task) => Ok(serde_json::to_string(&task_json(task)).unwrap_or_default()),
+                    Some(task) => {
+                        // 「入队不等于送达」：把最近指令的回执状态一起带出来，
+                        // 否则模型只知道 command_id，永远查不到到底送到没有。
+                        let commands = store.recent_commands(task_id, 5).await.map_err(other)?;
+                        let mut value = task_json(task);
+                        if let Some(object) = value.as_object_mut() {
+                            object.insert(
+                                "commands".into(),
+                                commands
+                                    .into_iter()
+                                    .map(|command| {
+                                        json!({
+                                            "command_id": command.command_id,
+                                            "type": command.command_type,
+                                            "status": command.status,
+                                            "instruction": command.instruction,
+                                            "code": command.code,
+                                            "created_at": command.created_at,
+                                            "acknowledged_at": command.acknowledged_at,
+                                        })
+                                    })
+                                    .collect(),
+                            );
+                        }
+                        Ok(value.to_string())
+                    }
                     None => Ok(format!("未找到任务 {task_id}")),
                 }
             }
@@ -184,7 +209,21 @@ impl DistributedTaskTool {
                     Ok(format!("task_id={task_id} 不存在或已是终态。"))
                 }
             }
-            "steer" => Err(steer_unsupported()),
+            "steer" => {
+                let (task_id, instruction) = parse_steer(&args)?;
+                match store.request_steer(task_id, instruction).await {
+                    Ok(command_id) => Ok(format!(
+                        "追加指令已入队 command_id={command_id}，task_id={task_id}；Worker 回执 delivered 才算送达，未回执会在五分钟后以 steer_delivery_timeout 失败关闭。"
+                    )),
+                    Err(yq_master::MasterError::StaleLease) => Err(ToolError::Other(format!(
+                        "task_id={task_id} 不在运行中（或任务已换执行机器），无法追加指令"
+                    ))),
+                    Err(yq_master::MasterError::InvalidTask(reason)) => Err(
+                        ToolError::InvalidArguments(format!("追加指令被拒绝：{reason}")),
+                    ),
+                    Err(error) => Err(other(error)),
+                }
+            }
             other => Err(ToolError::InvalidArguments(format!(
                 "未知 action `{other}`"
             ))),
@@ -200,12 +239,21 @@ fn parse_task_id(args: &Value) -> Result<Uuid, ToolError> {
         .map_err(|_| ToolError::InvalidArguments("task_id 必须是 UUID".into()))
 }
 
-/// `steer` 尚未实现的统一错误。
+/// 解析 `steer` 的两个必填参数。
 ///
-/// 抽成函数是为了在不连接 Master 的前提下单测：该 action 恒返回明确错误，
-/// 绝不允许把「未验证」伪装成「已送达」。
-fn steer_unsupported() -> ToolError {
-    ToolError::Other("追加指令能力尚未由当前 CLI adapter 验证，系统不会把指令伪装成已送达。".into())
+/// 抽成函数是为了在不连接 Master 的前提下单测参数校验：`task_id` 必须是 UUID，
+/// `instruction` 去掉首尾空白后不能为空。真正的能力闸门在 Master 一侧
+/// （任务必须在运行中、执行器必须声明 `steer_running_session`），工具不重复判断，
+/// 也不会在没拿到 `command_id` 时报告「已送达」。
+fn parse_steer(args: &Value) -> Result<(Uuid, &str), ToolError> {
+    let task_id = parse_task_id(args)?;
+    let instruction = args
+        .get("instruction")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or(ToolError::MissingArgument("instruction"))?;
+    Ok((task_id, instruction))
 }
 
 fn task_json(task: yq_master::TaskSummary) -> Value {
@@ -236,46 +284,89 @@ impl Tool for DistributedTaskTool {
 mod tests {
     use super::*;
 
-    /// steer 在 schema 里仍是可选 action，但必须明确标注「尚未实现」，
-    /// 不得让模型误以为该能力可用。
+    /// schema 必须说明 steer 的真实前提（执行器能力 + 回执才算送达），
+    /// 不能再写「尚未实现」——那条会让模型直接放弃这个动作。
     #[test]
-    fn steer_is_labeled_not_implemented_in_schema_and_description() {
-        assert!(
-            DISTRIBUTED_TASK_SCHEMA.contains("尚未实现"),
-            "schema 必须明确标注 steer 尚未实现，实际: {DISTRIBUTED_TASK_SCHEMA}"
-        );
+    fn schema_documents_steer_precondition_and_receipt() {
         assert!(
             DISTRIBUTED_TASK_SCHEMA.contains("\"steer\""),
-            "steer 仍保留在 action 枚举中（供模型看到明确错误）"
+            "steer 仍在 action 枚举中"
         );
         assert!(
-            DISTRIBUTED_TASK_SCHEMA.contains("steer 尚未实现"),
-            "instruction 字段也必须标注 steer 尚未实现"
+            DISTRIBUTED_TASK_SCHEMA.contains("steer_running_session"),
+            "schema 必须写明执行器能力前提，实际: {DISTRIBUTED_TASK_SCHEMA}"
         );
         assert!(
-            DISTRIBUTED_TASK_DESCRIPTION.contains("尚未实现"),
-            "工具描述必须说明追加指令尚未实现"
+            DISTRIBUTED_TASK_SCHEMA.contains("回执"),
+            "schema 必须说明回执才算送达"
+        );
+        assert!(
+            !DISTRIBUTED_TASK_SCHEMA.contains("尚未实现"),
+            "steer 已接线，不能再标注尚未实现"
+        );
+        assert!(
+            DISTRIBUTED_TASK_DESCRIPTION.contains("steer_running_session")
+                && DISTRIBUTED_TASK_DESCRIPTION.contains("入队不等于送达"),
+            "工具描述必须说明能力前提与送达语义，实际: {DISTRIBUTED_TASK_DESCRIPTION}"
         );
     }
 
-    /// 工具定义（进固定区前缀）必须带同样的标注，不能只改常量忘了渲染路径。
+    /// 工具定义（进固定区前缀）必须带同样的说明，不能只改常量忘了渲染路径。
     #[test]
-    fn definition_advertises_steer_as_unavailable() {
+    fn definition_advertises_steer_preconditions() {
         let tool = DistributedTaskTool::new(None);
         let def = tool.definition();
         assert_eq!(def.name, "distributed_task");
-        assert!(def.description.contains("尚未实现"));
-        assert!(def.input_schema.contains("尚未实现"));
+        assert!(def.description.contains("steer_running_session"));
+        assert!(def.input_schema.contains("steer_running_session"));
+        assert!(!def.input_schema.contains("尚未实现"));
     }
 
-    /// steer 恒返回明确错误，绝不伪装成已送达。
+    /// 参数校验在碰数据库之前：缺 task_id、非 UUID、空指令都要当场拒绝。
     #[test]
-    fn steer_action_returns_explicit_unsupported_error() {
-        let err = steer_unsupported();
-        let msg = err.to_string();
-        assert!(
-            msg.contains("尚未") && msg.contains("验证"),
-            "steer 错误应说明尚未验证，实际: {msg}"
-        );
+    fn steer_arguments_are_validated_before_any_database_call() {
+        let missing_task = json!({"action":"steer","instruction":"继续"});
+        assert!(matches!(
+            parse_steer(&missing_task),
+            Err(ToolError::MissingArgument("task_id"))
+        ));
+
+        let bad_task = json!({"action":"steer","task_id":"not-a-uuid","instruction":"继续"});
+        assert!(matches!(
+            parse_steer(&bad_task),
+            Err(ToolError::InvalidArguments(_))
+        ));
+
+        let task_id = Uuid::new_v4();
+        let missing_instruction = json!({"action":"steer","task_id":task_id.to_string()});
+        assert!(matches!(
+            parse_steer(&missing_instruction),
+            Err(ToolError::MissingArgument("instruction"))
+        ));
+
+        let blank_instruction =
+            json!({"action":"steer","task_id":task_id.to_string(),"instruction":"   "});
+        assert!(matches!(
+            parse_steer(&blank_instruction),
+            Err(ToolError::MissingArgument("instruction"))
+        ));
+
+        let ok = json!({"action":"steer","task_id":task_id.to_string(),"instruction":"  顺便补一条回归用例 "});
+        let (parsed_id, instruction) = parse_steer(&ok).expect("合法参数必须通过");
+        assert_eq!(parsed_id, task_id);
+        assert_eq!(instruction, "顺便补一条回归用例", "首尾空白要裁掉");
+    }
+
+    /// 没配 Master 时诚实失败，不能假装指令已经发出去。
+    #[tokio::test]
+    async fn steer_without_master_reports_unconfigured() {
+        let tool = DistributedTaskTool::new(None);
+        let err = tool
+            .execute(
+                json!({"action":"steer","task_id":Uuid::new_v4().to_string(),"instruction":"继续"}),
+            )
+            .await
+            .expect_err("未配置 Master 时 steer 必须失败");
+        assert!(err.to_string().contains("未配置"), "实际: {err}");
     }
 }

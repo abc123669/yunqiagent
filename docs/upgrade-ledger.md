@@ -31,7 +31,7 @@
 | DIST-02 | P1 | 修复，需多机验收 | 事件缺口后的终态原先能越序生效，数据库应用失败仍可能推进 ACK。现仅对连续序列应用，SQL 错误随事务回滚，持久结果是执行终态的传输入口 |
 | ERR-01 | P1 | 已实现（B6 闭环） | 已于 2026-12-15 在 `yq-distributed::diagnostic`（并经 `yq-core::error` 重导出与任务局部作用域透传）定义 6 类统一错误分类（`Transient` / `Permanent` / `Auth` / `PolicyDenied` / `RateLimited` / `ContextOverflow`）、严重度（`ErrorSeverity`）、请求级 `CorrelationId` 生成/透传约定（`X-Correlation-Id` / `YQ_CORRELATION_ID`）与脱敏回执 `ErrorReceipt`；`yq-core`、`yq-db`、`yq-llm`、`yq-master`、`yq-hub` 与 `yq-cli`（REPL / Gateway HTTP+WS / QQ / Agent / Hub 委派与重试）已统一接入映射、同一 `correlation_id` 串联与 `yq-redact` 脱敏守门单测 |
 | CONC-01 | P1 | 修复 | 同会话并发重置 /stop、journal，覆盖工具状态和历史。第二条正在处理的会话消息收到忙反馈。总并发闸门保留，取消等待修复潜在丢唤醒 |
-| SEC-04 | P1 | 修复 | 官方 QQ 后台分享目标由最近会话改成显式收件人，仅该私聊自动读取心迹上下文。令牌片段和入站正文停止写控制台。Hub 适配器输出、执行事件、Worker 诊断与 LLM 诊断统一走共享 `yq-redact`（键值、引号多词值、方案词、URL 凭据，且保留多行原文排版）。检查点 JSONL 在 `CheckpointStore::save` 落盘前走同一份脱敏，不回写已有文件；`checkpoint` 命令打印 provider 和备注时再过一遍。工具证据 `[TOOL_TRACE]` 以及 `op_audit` 的 target、error_summary、backup_path 在写入前脱敏。控制台侧的进度行、工具调用解析失败片段、`YQ_DEBUG_RAW` 落盘、Agent/LLM 错误 Display、Hub 取消失败日志和 OneBot 连接 URL 同样走 `yq-redact`。同轮回灌给模型的工具结果原文和会话正文不在这条范围。没有线上或 soak 验收 |
+| SEC-04 | P1 | 修复，需线上验收 | 官方 QQ 后台分享目标由最近会话改成显式收件人，仅该私聊自动读取心迹上下文。令牌片段和入站正文停止写控制台。Hub 适配器输出、执行事件、Worker 诊断与 LLM 诊断统一走共享 `yq-redact`（键值、引号多词值、方案词、URL 凭据，且保留多行原文排版）。检查点 JSONL 在 `CheckpointStore::save` 落盘前走同一份脱敏，不回写已有文件；`checkpoint` 命令打印 provider 和备注时再过一遍。工具证据 `[TOOL_TRACE]` 以及 `op_audit` 的 target、error_summary、backup_path 在写入前脱敏。控制台侧的进度行、工具调用解析失败片段、`YQ_DEBUG_RAW` 落盘、Agent/LLM 错误 Display、Hub 取消失败日志和 OneBot 连接 URL 同样走 `yq-redact`。同轮回灌给模型的工具结果原文和会话正文不在这条范围。没有线上或 soak 验收 |
 | MEM-01 | P1 | 修复，需真库验收 | 工具从有限范围寻找唯一条目、先查后写导致并发重复和覆盖修改。按作用域和 kind 串行精确去重，唯一匹配在数据库查找，更新和删除携带快照条件 |
 | MEM-02 | P1 | 部分修复（B10 补齐评测口径） | 无相关性条目依然进入 Prompt，且模型写入无来源。召回需要全文、词元或向量命中。模型写入标记 agent_tool 与待核实。**2026-12-15（B10 / GAP-16）**：已在隔离 PostgreSQL 16 + pgvector 0.8.7 + `pg_trgm` 1.6 上完成 `zhparser`/`pg_trgm`/Rust bigram+HNSW 取舍评估与 40 记忆×20 查询真实中文数据集对照评测（`docs/chinese-retrieval-eval.md`、`crates/yq-memory/src/eval.rs`、`scripts/zh_retrieval_eval.py`）：3.0.0 保留零定制 `pgvector` 镜像并将 `zhparser` 定位为可选优化项，清理 `search.rs` 误导性 `TODO(阶段四)`；热窗口下真实本地 `nomic-embed-text` 混合 RRF `Recall@5=0.850`（优于关键词 `0.700` 与向量单路 `0.600`），冷窗口（+600 行挤出 500 行窗口）下无向量关键词跌至 `0.050` 而 HNSW 混合 RRF 保持 `1.000`。自动语义冲突合并已在 028 生命周期落盘，中文原生多语嵌入模型线上实测仍按需接入 |
 | DIST-03 | P1 | 部分修复 | Worker 执行错误有时占住并行槽，验证 timeout 只包等待进程且可能卡在输出管道。增加退出通知并限制整个验证调用。跨平台杀进程树、续租确认、验证取消仍未验收 |
@@ -363,24 +363,51 @@ API 变化与影响面（逐条）：
 
 这不改变以下结论：DIST-04 仍无跨物理机与真实断电 soak；SEC-04 仍无线上入口验收；
 LIFE-01 仍没有平台侧送达回执（网关连上只说明「能发」）；Windows 包仍只有静态检查。
+---
+
+## 2026-12-14 serve-api 的可选 TLS（能力清单「日常入口」）
+
+`serve-api` 之前只有回环明文一条路：远程要用就得自己套 SSH 隧道，否则只能拒绝
+非回环地址。这一轮补上可选的 TLS，边界保持不变：
+
+- 新增 `--tls-cert <PEM>` / `--tls-key <PEM>`。**两个一起给才启用**，只给一个启动
+  即拒绝（静默退回明文是最容易配错的形态）。证书链与私钥在装载时解析并校验匹配，
+  文件缺失、格式不对、两者不匹配都在端口起来之前失败。
+- **配了 TLS 才允许监听非回环地址**。没配时 `ensure_loopback` 的行为逐字不变。
+  对外时令牌仍然必填——TLS 只解决「线上被看」和「手机浏览器拒绝明文」，不是
+  免认证。
+- 接受循环只多一层握手：握手 10 秒超时（慢连接与扫描器不占任务），并发位满时的
+  503 也在握手之后回，客户端不会收到一段明文。处理完连接显式 `shutdown`，TLS 会话
+  正常发 `close_notify`。
+- 密码学实现显式钉死 `ring`：依赖图里 `aws-lc-rs` 与 `ring` 同时存在（sqlx 与
+  hyper 各拉一个），rustls 不会替我们挑默认实现。
+- 验证：`cargo test -p yq-cli --bin yunqiagent` = 364 通过 / 4 忽略；新增 5 条用例
+  （真实 TLS 握手的 `/healthz` 与 `/v1/chat` 往返、TLS 下仍要令牌、证书文件缺失
+  启动失败、坏 PEM 启动失败、非回环地址必须显式允许）；`cargo fmt --all -- --check`
+  与 `cargo clippy -p yq-cli --all-targets -- -D warnings` 干净。真库用例与 5 个
+  打包目标由 PR 的 CI 实跑。
+
+这仍不改变 DIST-04 / SEC-04 / LIFE-01 的验收结论：TLS 是传输层，不是线上入口
+验收，也不是真实渠道送达。
 
 ---
 
 ## YunqiAgent 3.0.0 发布冲刺升级记录（2026-12-15，`feat/v3.0`）
 
-本节登记 `feat/partner-evolution` → `feat/v3.0` 的全部增量迁移、核心入口、安全加固与实证结果。历史 2.0 台账记录保留原样以供溯源；所有未在真实硬件/线上平台跑通的验收项均保持原状态不变。
+本节登记 `feat/partner-evolution` → `feat/v3.0` 的全部增量迁移、核心入口、安全加固与实证结果（并在 `3.1.0` 合并上游 `main` 的 `serve-api` / `serve-telegram` / `serve-feishu` / `doctor` 与迁移 `030_life_reminder_claim_and_repeat.sql`）。历史 2.0 台账记录保留原样以供溯源；所有未在真实硬件/线上平台跑通的验收项均保持原状态不变。
 
-### 1. 版本、工具链与迁移（`024`–`029`）
+### 1. 版本、工具链与迁移（`024`–`029`；`3.1.0` 扩至 `030`）
 
-- **版本号与工作区**：根 `Cargo.toml` 的 `[workspace.package].version` 与全部 19 个工作区 crate（含 `Cargo.lock`）已升级为 **`3.0.0`**；`yunqiagent --version`、`yunqiagent-worker --version`、`desktop-stdio` 与 `gateway /health` 均返回 `3.0.0`。发布工作流 `.github/workflows/release-packs.yml` 已支持 `v3.*` 标签并按是否含 `-` 自动判定正式 Release / `--prerelease`。
+- **版本号与工作区**：根 `Cargo.toml` 的 `[workspace.package].version` 在 3.0.0 升级为 `3.0.0` 并于双线合并升级为 **`3.1.0`**；`yunqiagent --version`、`yunqiagent-worker --version`、`desktop-stdio` 与 `gateway /health` 均随工作区版本一致。发布工作流 `.github/workflows/release-packs.yml` 已支持 `v3.*` 标签并按是否含 `-` 自动判定正式 Release / `--prerelease`。
 - **工具链锁定**：仓库根目录 `rust-toolchain.toml` 锁定 **`rustc 1.90.0`**（附 `rustfmt`、`clippy` 组件），解决新版 LLVM 在 aarch64（树莓派）上的段错误。`yq-plugin --features wasm`（默认关闭）因 `wasmtime 51` 要求 `rustc >= 1.97`，仅在 CI 独立一步临时用 `1.97.0`。
-- **纯追加 SQL 迁移（共 29 个，`001`–`029`）**：
+- **纯追加 SQL 迁移（`001`–`029`，`3.1.0` 新增 `030` 共 30 个）**：
   - `024_constrained_delegation.sql`：目标级受约束自主委托策略与审批；
   - `025_experience_quality.sql`：经核验经验的贝叶斯质量分与行为评测运行记录；
   - `026_life_reminders.sql`：定时提醒调度与投递状态；
   - `027_actor_runtime.sql`：双轨扮演人格与表达样本持久化；
   - `028_partner_evolution.sql`：伙伴级全量演进（记忆召回统计分区表外键、冲突自动 `superseded` 与软遗忘冷归档、审计日志、三层伙伴记忆 `memory_anchors`、关系状态、24h 作息直方图 `partner_presence`、主动性决策日志与多端 `partner_outbox`）；
-  - `029_compaction_checkpoints.sql`：长上下文压缩检查点持久化与五端跨重启无损重建。
+  - `029_compaction_checkpoints.sql`：长上下文压缩检查点持久化与五端跨重启无损重建；
+  - `030_life_reminder_claim_and_repeat.sql`（3.1.0 合并上游）：定时提醒 `delivering` 抢占栅栏 + `daily` / `weekdays` / `weekly:1..7` 重复规则。
 
 ### 2. 3.0.0 核心新入口与安全加固
 

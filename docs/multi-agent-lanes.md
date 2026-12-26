@@ -58,12 +58,35 @@ CI 全绿，并且和仍在认领中的路径没有冲突，就可以合。云�
 
 ## 当前占用
 
+- 2026-12-14 02:25 起的 Lane A 占用（`patrol/reminder-dst`）：重复提醒的下一次按**目标那一天的真实本地偏移**解析——跨夏令时仍落在本地同一钟点（不再沿用设提醒那一刻的旧偏移），春季缺口日顺延到缺口之后的第一分钟（通常 03:00）而不是让整条系列静默断掉，秋季重叠取较早的一次；生产传 `chrono::Local`，测试用 `chrono_tz` 具名时区。只碰 `crates/yq-life/src/reminders.rs`、`crates/yq-life/Cargo.toml`、`Cargo.lock`、`crates/yq-cli/src/main.rs`、`crates/yq-cli/src/life_cli.rs`、`docs/capability-gaps.md`、`docs/upgrade-ledger.md` 与本文件。随本 PR 合入后释放。
+
+- 2026-12-13 09:40 起的 Lane A 占用（`patrol/tui-notice`）：主动性「即时推送」的另一半——TUI 宿主每 30 秒轮询通知收件箱，新通知以「通知」署名直接落进对话（`TuiEvent::Notice`，TUI 不碰文件系统，退出时随 worker 一起 abort，不打断正在进行的回答）。只碰 `crates/yq-tui/src/lib.rs`、`crates/yq-tui/src/app.rs`、`crates/yq-cli/src/main.rs`、本文件与 `docs/capability-gaps.md`。随本 PR 合入后释放。
+
+- 2026-12-13 08:55 起的 Lane A 占用（`patrol/desktop-notify`）：主动性「即时推送」——把通知收件箱接到系统通知中心：`yq notices --desktop` 弹一次，`--watch <秒>` 常驻轮询、新通知一到就弹；Linux 走 `notify-send`、macOS 走 `osascript`，不经过 shell、2 秒超时即收场、没有可用后端时如实说不支持（Windows 未做）。只碰 `crates/yq-cli/src/desktop_notify.rs`、`crates/yq-cli/src/main.rs`、本文件与 `docs/capability-gaps.md`。随本 PR 合入后释放。
+
+- 2026-12-13 06:55 起的 Lane A 占用（`patrol/remote-chat-tools`）：工具面「远程聊天的受信工具面」——QQ / 官方通道从 `memory` / `todo` 扩到 `memory` / `todo` / `time` / `ask`，固定区前缀与运行时 retain 改为同一张表（`REMOTE_CHAT_DEFS` / `REMOTE_CHAT_TOOLS`），前两个工具字节不变。只碰 `crates/yq-core/src/tools/mod.rs`、`crates/yq-cli/src/agent.rs`、本文件与 `docs/capability-gaps.md`。已随 [#138](https://github.com/abc123669/yunqiagent/pull/138) 合入 `main`（`3d71fa5`），占用已释放。
+- 2026-12-13 07:20 起的 Lane A 占用（`patrol/scene-hint`）：人格与语气「读空气」的场合这一半——用户本地时间落在深夜 `[23:00, 06:00)` 时，在动态区尾部追加一行收敛提示（`scene_hint` / `current_scene_hint`），不判情绪、不猜用户在做什么。只碰 `crates/yq-core/src/prompt/scene.rs`、`crates/yq-core/src/prompt/mod.rs`、`crates/yq-core/src/lib.rs`、`crates/yq-cli/src/agent.rs`、本文件与 `docs/capability-gaps.md`。随本 PR 合入后释放。
+
 快照时间：2026-12-09 06:22 +08。[#45](https://github.com/abc123669/yunqiagent/pull/45)（`dist-04/hub-lib-db-tests`，把 yq-hub 三条库内真库用例接进 CI）已合入 `main`（`ee56364`）。这只是回归覆盖，不是 soak，DIST-04 仍是部分修复。[#46](https://github.com/abc123669/yunqiagent/pull/46)（`patrol/hub-wait-retry-capacity`，满载等待区分「别处已领走」，`hub submit --wait` 满载后继续重试领取）已合入 `main`（`f2cc3f14`），下面 Lane A 这一行占用已释放。[#31](https://github.com/abc123669/yunqiagent/pull/31) 已合入 `main`（`73c05a12`），二进制包路径的占用已释放。
 
 | 代理 | 车道 | 分支 | 触及路径 | PR | 开始（Asia/Shanghai） |
 | --- | --- | --- | --- | --- | --- |
-| （空，待认领） | A | — | — | — | — |
+| 小云 | A | patrol/reminder-dst | `yq-life/src/reminders.rs`、`yq-life/Cargo.toml`、`yq-cli/src/{main,life_cli}.rs`、`docs/{capability-gaps,upgrade-ledger}.md` | [#161](https://github.com/abc123669/yunqiagent/pull/161) | 2026-12-14 02:25 |
 | （空，待云栖点名） | B | — | — | — | — |
+
+- 2026-12-13 05:45 起的 Lane A 占用（`patrol/probe-retry`）：构建可靠性——`registry::probe_path` 探测失败（启动错误 / 超时 / 非零退出）重试一次并把最后一次原因写进 debug 日志；起因是 PR #136 的 `fmt + clippy + test` 里 `adapters::agy::tests::agy_detect_and_recover_contract` 偶发失败（重跑即过）。只碰 `crates/yq-hub/src/registry.rs` 与本文件。随本 PR 合入后释放。
+
+- 2026-12-13 05:05 起的 Lane A 占用（`patrol/search-regex`）：工具面「检索正则」——`search` 增加 `regex` 开关（`RegexBuilder`，大小写不敏感、编译程序上限 1 MiB、非法模式如实报错），默认子串语义逐字不变。只碰 `crates/yq-core/src/tools/search.rs`、`Cargo.toml`、`crates/yq-core/Cargo.toml`、`Cargo.lock`、本文件与 `docs/capability-gaps.md`。随本 PR 合入后释放。
+
+- 2026-12-13 04:25 起的 Lane A 占用（`patrol/ask-tool`）：工具面「向用户提问的通道」——新增 `ask` 工具（校验并渲染问题，`options` 最多 6 条），**暂停语义放在 Agent 循环**（执行成功即结束本轮、问题原样作为答复返回；失败与被 `/stop` 打断照常回灌），追加在工具索引 12，前十二个工具字节不变。只碰 `crates/yq-core/src/tools/ask.rs`、`crates/yq-core/src/tools/mod.rs`、`crates/yq-cli/src/agent.rs`、本文件与 `docs/capability-gaps.md`。随本 PR 合入后释放。
+
+- 2026-12-13 03:55 起的 Lane A 占用（`patrol/docs-persona-card-sync`）：纯文档修正——`docs/capability-gaps.md` 人格一节仍写着「系统提示里写死胡桃角色卡」，但 2026-12-12 的双轨改造后固定区已改由 `Persona` 渲染、`SYSTEM_PROMPT` 只剩测试在用；把现状与那一行缺口改回与代码一致。只碰本文件与 `docs/capability-gaps.md`。随本 PR 合入后释放。
+
+- 2026-12-13 03:20 起的 Lane A 占用（`patrol/tone-adaptive`）：人格与语气「没读空气」的确定性一半——用户最近几条都很短时，在动态区尾部追加一行压短提示（`brevity_hint`）。只碰 `crates/yq-core/src/prompt/style.rs`、`crates/yq-core/src/prompt/mod.rs`、`crates/yq-core/src/lib.rs`、`crates/yq-cli/src/agent.rs`、本文件与 `docs/capability-gaps.md`。随本 PR 合入后释放。
+
+- 2026-12-13 02:55 起的 Lane A 占用（`patrol/notices-inbox`）：把 Life 循环与定时提醒落盘的通知接到前台——新增 `crates/yq-cli/src/notices.rs` 收件箱（已读偏移落盘、只消费完整行）与 `yq notices` 子命令，REPL 启动播报未读。只碰 `crates/yq-cli/src/notices.rs`、`crates/yq-cli/src/main.rs`、本文件与 `docs/capability-gaps.md`。随本 PR 合入后释放。
+
+- 2026-12-13 02:35 起的 Lane A 占用（`patrol/time-tool`）：工具面「独立时间工具」——新增 `time` 工具（`now / convert / add / diff`，IANA 时区 + 夏令时空档与重复段处理），追加在工具索引 11，前十个工具字节不变。只碰 `crates/yq-core/src/tools/time.rs`、`crates/yq-core/src/tools/mod.rs`、`Cargo.toml`、`crates/yq-core/Cargo.toml`、本文件与 `docs/capability-gaps.md`。随本 PR 合入后释放。
 
 - 2026-12-12 20:55 起的 Lane A 占用（`patrol/ci-toolchain-components`）修复 #119 锁定 1.90.0 minimal 后 CI 的连环失败：补 rustfmt/clippy 组件、整理 #118 未格式化代码、clippy 1.90 兼容、WASM 轨单独用 1.97.0。该片随 [#120](https://github.com/abc123669/yunqiagent/pull/120) 合入，占用行已在本 PR 内释放。
 

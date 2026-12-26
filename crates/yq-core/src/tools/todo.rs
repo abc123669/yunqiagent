@@ -23,11 +23,12 @@
 //! ## 与 memory 工具的分工
 //!
 //!   · memory：跨会话的长期知识（用户偏好、环境事实、踩坑经验）
-//!   · todo  ：本会话内的执行计划与进度（会话结束即失效，刻意不落盘）
+//!   · todo  ：本会话内的执行计划与进度（不落独立表；收尾时没做完的那几条随会话归档带一句，
+//!     见 [`unfinished_items`]，下一场开场能被提一句）
 
 use async_trait::async_trait;
 use serde_json::Value;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::tools::{Tool, ToolDefinition, ToolError};
 
@@ -69,6 +70,26 @@ impl TodoStatus {
     }
 }
 
+/// 未收尾的条目正文（`pending` / `in_progress`），按清单顺序，最多 [`UNFINISHED_MAX`] 条。
+///
+/// 只读快照：给会话归档用，不改状态、不触发任何模型调用。
+pub fn unfinished_items(items: &[TodoItem]) -> Vec<String> {
+    items
+        .iter()
+        .filter(|item| item.status != TodoStatus::Done)
+        .take(UNFINISHED_MAX)
+        .map(|item| item.text.clone())
+        .collect()
+}
+
+/// 未收尾的条目条数（不受 [`UNFINISHED_MAX`] 截断，供「另有 N 条」用）。
+pub fn unfinished_count(items: &[TodoItem]) -> usize {
+    items
+        .iter()
+        .filter(|item| item.status != TodoStatus::Done)
+        .count()
+}
+
 /// 单条任务。
 #[derive(Debug, Clone)]
 pub struct TodoItem {
@@ -84,18 +105,29 @@ pub const TODO_SCHEMA: &str = r#"{"type":"object","properties":{"action":{"type"
 
 /// todo 工具。
 ///
-/// 清单状态存在实例内的 `Mutex` 里 —— 实例由 `ToolRegistry` 持有，
-/// agent 循环每轮复用同一个注册表，因此状态跨轮持久。
+/// 清单状态存在 `Arc<Mutex<…>>` 里 —— 实例由 `ToolRegistry` 持有，
+/// agent 循环每轮复用同一个注册表，因此状态跨轮持久；注册表同时留一份
+/// 同锁句柄，会话收尾时只读地取一次「未收尾」快照（见 [`todo::unfinished_items`]）。
 pub struct TodoTool {
-    items: Mutex<Vec<TodoItem>>,
+    items: Arc<Mutex<Vec<TodoItem>>>,
 }
+
+/// 未收尾的条目上限：归档摘要是给「上一场」留的线索，不是完整回放。
+pub const UNFINISHED_MAX: usize = 3;
 
 impl TodoTool {
     /// 构造（清单初始为空）。
     pub fn new() -> Self {
-        Self {
-            items: Mutex::new(Vec::new()),
-        }
+        Self::with_items(Arc::new(Mutex::new(Vec::new())))
+    }
+
+    /// 用外部持有的清单句柄构造。
+    ///
+    /// 会话收尾时要把「没做完的那几条」写进归档，而归档发生在**工具之外**
+    /// （`yq-cli` 退出 / `/new` 时）。注册表因此留一份同一把锁的句柄：
+    /// 工具照常读写，收尾方只读地取一次快照，两边看到的是同一份清单。
+    pub fn with_items(items: Arc<Mutex<Vec<TodoItem>>>) -> Self {
+        Self { items }
     }
 
     /// 整体覆盖写清单。
@@ -288,6 +320,60 @@ mod tests {
         assert!(out.contains("2. [进行中] 清洗数据"));
         assert!(out.contains("3. [已完成] 写报告"));
         assert!(out.contains("进度：1/3 已完成"));
+    }
+
+    #[tokio::test]
+    async fn shared_handle_sees_what_the_tool_wrote() {
+        // 注册表留同一把锁的句柄，会话收尾时只读地取一次快照。
+        let items = Arc::new(Mutex::new(Vec::new()));
+        let tool = TodoTool::with_items(Arc::clone(&items));
+        tool.execute(write_args(json!([
+            {"text": "重跑真库用例", "status": "in_progress"},
+            {"text": "写发布说明"},
+            {"text": "合并 PR", "status": "done"}
+        ])))
+        .await
+        .expect("write 应成功");
+
+        let guard = items.lock().expect("清单锁不应中毒");
+        assert_eq!(guard.len(), 3);
+        assert_eq!(
+            unfinished_items(&guard),
+            vec!["重跑真库用例".to_string(), "写发布说明".to_string()]
+        );
+        assert_eq!(unfinished_count(&guard), 2);
+    }
+
+    #[test]
+    fn unfinished_items_caps_at_three_and_ignores_done() {
+        let items: Vec<TodoItem> = vec![
+            TodoItem {
+                text: "一".into(),
+                status: TodoStatus::Done,
+            },
+            TodoItem {
+                text: "二".into(),
+                status: TodoStatus::Pending,
+            },
+            TodoItem {
+                text: "三".into(),
+                status: TodoStatus::InProgress,
+            },
+            TodoItem {
+                text: "四".into(),
+                status: TodoStatus::Pending,
+            },
+            TodoItem {
+                text: "五".into(),
+                status: TodoStatus::Pending,
+            },
+        ];
+        assert_eq!(
+            unfinished_items(&items),
+            vec!["二".to_string(), "三".to_string(), "四".to_string()]
+        );
+        assert_eq!(unfinished_count(&items), 4);
+        assert!(unfinished_items(&[]).is_empty());
     }
 
     #[tokio::test]

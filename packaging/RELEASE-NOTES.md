@@ -5,6 +5,8 @@ YunqiAgent `3.0.0` 是从单机助手跃升为**长期伙伴级自主运行时**
 本文档按「**新装怎么装 → 已有用户怎么升 → 出问题怎么回滚 → 边界与反馈**」给出可直接执行的上线路径。
 
 > 📄 **许可证定案（BUSL-1.1）**：本项目采用 **Business Source License 1.1（`BUSL-1.1`）**，落实「商用需授权，其余自由」——所有**非商用场景**（个人使用、学习研究、测试开发、非营利使用）默认自由使用；**Change License = `Apache-2.0`**，**Change Date = 各版本发布日 + 4 年**；商业部署/托管/再分发请联系 **云栖 · 见仓库 README 联系方式**（完整条款见包内 `LICENSE`、`LICENSE-NOTICE` 与 `LICENSE-APACHE`）。
+>
+> 🆕 **3.1.0 合并亮点**：在完整保留 3.0.0 伙伴级演进、流式分块（`StreamChunker`）与投递清洗（`strip_delivery_artifacts`）基础上，合入 `serve-feishu`（含加密回调/图片/语音/提醒回推）、`serve-telegram`（图片/语音/提醒回推）、`serve-api`（多会话/限速/可选 TLS/收件箱）、`yq doctor` 只读自检、以及支持 `daily` / `weekdays` / `weekly` 重复与 `reschedule` 改期的定时提醒闭环（迁移 `030_life_reminder_claim_and_repeat.sql`）。
 
 ---
 

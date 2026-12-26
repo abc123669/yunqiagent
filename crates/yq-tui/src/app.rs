@@ -5,6 +5,8 @@ use crate::TuiEvent;
 
 pub const DEFAULT_ASSISTANT_NAME: &str = "云栖";
 
+/// 收件箱通知在对话里的署名 —— 与「你」「云栖」区分开。
+pub const NOTICE_ROLE: &str = "通知";
 pub struct AppState {
     pub assistant_name: String,
     pub messages: Vec<(String, String)>,
@@ -71,6 +73,12 @@ impl AppState {
                 self.stream_buffer.clear();
                 self.notice = Some(error);
             }
+            // 收件箱通知直接落进对话：用户不必再跑 `yq notices` 才看得到它想说的话。
+            TuiEvent::Notice(text) => {
+                if !text.trim().is_empty() {
+                    self.messages.push((NOTICE_ROLE.into(), text));
+                }
+            }
         }
     }
     pub fn short_prefix_hash(&self) -> String {
@@ -97,6 +105,21 @@ mod tests {
         assert_eq!(app.messages, vec![("云栖".into(), "hello world".into())]);
         assert_eq!(app.tool_status.last().unwrap(), "完成 · 1 次工具调用");
         assert!(app.stream_buffer.is_empty());
+    }
+
+    #[test]
+    fn inbox_notice_lands_in_transcript_without_touching_stream_state() {
+        let mut app = AppState::new(String::new());
+        app.begin_response();
+        app.handle_event(TuiEvent::Notice("- [提醒] 喝水".into()));
+        app.handle_event(TuiEvent::Notice("   ".into()));
+        assert!(app.streaming, "通知不该打断正在进行的回答");
+        assert_eq!(
+            app.messages,
+            vec![(NOTICE_ROLE.to_string(), "- [提醒] 喝水".to_string())],
+            "空白通知不入对话，非空通知原样保留"
+        );
+        assert!(app.notice.is_none(), "通知不是错误，不占用错误脚注");
     }
 
     #[test]
