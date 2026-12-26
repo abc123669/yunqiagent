@@ -58,11 +58,11 @@ class Handler(Local):
             answer=s.q.pop(0) if s.q else '已核对本次工具返回。'
             if isinstance(answer,tuple):
                 name,args=answer
-                if req.get('stream'):
+                if req.get('stream') and not s.name.startswith('envelope'):
                     msg['content']='<tool_call>'+json.dumps(dict(tool=name,arguments=args),ensure_ascii=False)+'</tool_call>'
                 else:
                     reason='tool_calls'
-                    msg['tool_calls']=[dict(id='call_'+str(len(s.requests)),type='function',function=dict(name=name,arguments=json.dumps(args)))]
+                    msg['tool_calls']=[dict(index=0,id='call_'+str(len(s.requests)),type='function',function=dict(name=name,arguments=json.dumps(args)))]
             elif answer=='@cut':
                 self.send_response(200);self.send_header('Content-Type','text/event-stream');self.end_headers()
                 self.wfile.write(b'data: {"choices":[{"index":0,"delta":{"content":"partial-draft"}}]}\n\n')
@@ -84,6 +84,7 @@ def log(user,answer,extra=None):
     save(dest,report)
 def desktop(key,text,limit=32768):
     e=dict(env,YQ_MODEL_LIMITS=json.dumps({MODEL:dict(context_length=limit,max_output_tokens=min(8192,2048 if limit<20000 else 8192))}))
+    if s.name.startswith('envelope'):e['YQ_TOOL_PROTOCOL']='native'
     if s.name.startswith('files'):
         e.pop('HOME',None)
         if REAL:e['YQ_TOOL_PROTOCOL']='native'
@@ -184,6 +185,17 @@ def independent():
     case('repeated_disconnect','@cut','@cut')
     answer=desktop(key,'这些记录需要归档吗？')
     check('bounded_disconnect',len(s.requests)==2 and bool(answer.strip()) and 'partial-draft' not in answer)
+    case('filter_after_tool',tool('time'),'[TOOL_TRACE] private-placeholder','已核过当前时间。')
+    answer=desktop(key,'核对一下几点了')
+    check('retry_without_trace',answer=='已核过当前时间。' and len(s.requests)==3 and 'private-placeholder' not in str(s.requests[-1]))
+    src=work/'box.txt'
+    src.write_bytes('缩进\n\tleft\n'.encode())
+    case('envelope',tool('edit',tool='edit',arguments=dict(path='box.txt',old_string='\tleft\n',new_string='\tright\n')))
+    desktop(key,'请把 box.txt 里的 left 改成 right，缩进保持原样。')
+    check('same_name_envelope',src.read_bytes()=='缩进\n\tright\n'.encode())
+    case('envelope_conflict',tool('write',tool='read',arguments=dict(path='box.txt',content='not admitted')))
+    desktop(key,'再核对一遍文件内容。')
+    check('ambiguous_envelope_rejected',src.read_bytes()=='缩进\n\tright\n'.encode())
     case('partial_tool',tool('write',path='never.txt',content='incomplete'))
     desktop(key,'测试不完整的工具回复')
     check('length_blocks_tool',not (work/'never.txt').exists())
