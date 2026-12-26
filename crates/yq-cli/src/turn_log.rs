@@ -1,4 +1,4 @@
-//! Feishu's commit points. No draft bytes are persisted. A single mutation
+//! Acknowledging transports share commit points. No draft bytes are persisted. A single mutation
 //! may begin per inbound turn, even if a model repeats a call after a timeout.
 use crate::{continuity, followup_metrics};
 use anyhow::{Result, ensure};
@@ -12,13 +12,16 @@ pub struct Turn {
     pool: PgPool,
     session: Uuid,
     row: i64,
+    channel: &'static str,
     pub source: i64,
     pub last_receipt: Option<String>,
     version: AtomicI64,
 }
 impl Turn {
+    #[allow(clippy::too_many_arguments)]
     pub async fn begin(
         pool: &PgPool,
+        channel: &'static str,
         id: Uuid,
         version: i64,
         todos: &[TodoItem],
@@ -27,7 +30,7 @@ impl Turn {
         refs: Value,
     ) -> Result<(Self, Option<String>)> {
         let mut tx = pool.begin().await?;
-        let revision = continuity::persist(&mut tx, id, "feishu", version, todos).await?;
+        let revision = continuity::persist(&mut tx, id, channel, version, todos).await?;
         let previous = sqlx::query_as::<_, (String, Option<Value>)>(
             "SELECT role,tool_calls FROM sessions WHERE session_id=$1
             AND role IN ('assistant','pending','delivery') ORDER BY id DESC LIMIT 1",
@@ -36,13 +39,13 @@ impl Turn {
         .fetch_optional(&mut *tx)
         .await?;
         let source = sqlx::query_scalar(
-            "INSERT INTO sessions(session_id,role,content) VALUES ($1,'user',$2) RETURNING id",
+            "INSERT INTO sessions(session_id,role,content,source_epoch) VALUES ($1,'user',$2,coalesce((SELECT epoch FROM conversation_epochs WHERE scope='conversation:'||$3::text||':'||$1::uuid::text),0)) RETURNING id",
         )
         .bind(id)
-        .bind(message)
+        .bind(message).bind(channel)
         .fetch_one(&mut *tx)
         .await?;
-        if private {
+        if private && channel == "feishu" {
             followup_metrics::open(&mut tx, id, source, message).await?;
         }
         let row=sqlx::query_scalar("INSERT INTO sessions(session_id,role,tool_calls)
@@ -54,6 +57,7 @@ impl Turn {
             Self {
                 pool: pool.clone(),
                 session: id,
+                channel,
                 row,
                 source,
                 last_receipt: previous
@@ -108,21 +112,26 @@ impl Turn {
                 return Ok(None);
             }
         }
-        let Some(seq) = e["inbox"].as_i64() else {
-            return Ok(None);
-        };
-        let intervening: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM feishu_inbox WHERE session_id=$1 AND seq>$2 AND
+        if self.channel == "feishu" {
+            let Some(seq) = e["inbox"].as_i64() else {
+                return Ok(None);
+            };
+            let intervening: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM feishu_inbox WHERE session_id=$1 AND seq>$2 AND
              seq<(SELECT max(seq) FROM feishu_inbox WHERE session_id=$1 AND outcome='processing')",
-        )
-        .bind(self.session)
-        .bind(seq)
-        .fetch_one(&self.pool)
-        .await?;
+            )
+            .bind(self.session)
+            .bind(seq)
+            .fetch_one(&self.pool)
+            .await?;
+            if intervening != pos as i64 / 2 {
+                return Ok(None);
+            }
+        } else if pos != 0 {
+            return Ok(None);
+        }
         let offer = &e["offer"];
-        if intervening != pos as i64 / 2
-            || offer["revision"].as_i64() != Some(self.version() - 1 - pos as i64)
-        {
+        if offer["revision"].as_i64() != Some(self.version() - 1 - pos as i64) {
             return Ok(None);
         }
         Ok(offer["index"]
@@ -134,8 +143,8 @@ impl Turn {
         use crate::presence::contains;
         match args["action"].as_str() {
             Some("reschedule" | "cancel") => {
-                let candidates=sqlx::query_as::<_,(Uuid,String)>("SELECT r.id,r.content FROM life_reminders r JOIN companion_peers p
-                    ON r.session_key='feishu:'||p.chat_id WHERE p.session_id=$1 AND r.status='pending' ORDER BY r.due_at LIMIT 51")
+                let candidates=sqlx::query_as::<_,(Uuid,String)>("SELECT r.id,r.content FROM life_reminders r JOIN conversation_state p
+                    ON r.session_key=p.reminder_key WHERE p.session_id=$1 AND r.status='pending' ORDER BY r.due_at LIMIT 51")
                     .bind(self.session).fetch_all(&self.pool).await?;
                 let mut matches = candidates.iter().filter(|(key, body)| {
                     user.contains(key.to_string().as_str())
@@ -167,7 +176,7 @@ impl Turn {
             }
             Some("add") => Ok(args["content"]
                 .as_str()
-                .is_some_and(|s| !s.trim().is_empty() && user.contains(s.trim()))),
+                .is_some_and(|s| crate::confirm::reminder_supported(user, s))),
             _ => Ok(true),
         }
     }
@@ -216,7 +225,7 @@ impl Turn {
     pub async fn effect(&self, success: bool, interrupted: bool, todos: &[TodoItem]) -> Result<()> {
         let mut tx = self.pool.begin().await?;
         let revision =
-            continuity::persist(&mut tx, self.session, "feishu", self.version(), todos).await?;
+            continuity::persist(&mut tx, self.session, self.channel, self.version(), todos).await?;
         let state = if interrupted {
             "review"
         } else if success {

@@ -34,24 +34,23 @@ pub struct MemorySnapshot {
 impl MemorySnapshot {
     /// 采集当前进程的内存占用。
     ///
-    /// 优先读 `/proc/self/statm`（Linux，无依赖）；失败则返回默认值
+    /// 优先读 `/proc/self/status`（Linux，无依赖）；失败则返回默认值
     /// （**绝不因为采集失败而影响主服务**）。
     pub fn capture() -> Self {
         #[cfg(target_os = "linux")]
         {
-            if let Ok(text) = std::fs::read_to_string("/proc/self/statm") {
-                let nums: Vec<u64> = text
-                    .split_whitespace()
-                    .filter_map(|t| t.parse::<u64>().ok())
-                    .collect();
-                // statm 前两项：size（虚拟）、resident（常驻），单位是页
-                if nums.len() >= 2 {
-                    let page_kb = 4.0; // aarch64/x86 常见 4KB 页
-                    return Self {
-                        vsz_mb: (nums[0] as f64 * page_kb) / 1024.0,
-                        rss_mb: (nums[1] as f64 * page_kb) / 1024.0,
-                    };
-                }
+            if let Ok(text) = std::fs::read_to_string("/proc/self/status") {
+                let mib = |name: &str| {
+                    text.lines()
+                        .find_map(|line| line.strip_prefix(name))
+                        .and_then(|v| v.split_whitespace().next()?.parse::<f64>().ok())
+                        .unwrap_or_default()
+                        / 1024.
+                };
+                return Self {
+                    rss_mb: mib("VmRSS:"),
+                    vsz_mb: mib("VmSize:"),
+                };
             }
         }
         Self::default()

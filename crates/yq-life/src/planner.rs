@@ -59,7 +59,7 @@ impl Default for PlannerContext {
 
 /// planner 固定 system 前缀（KV-cache 友好：字节级稳定，动态数据全进 user 消息）。
 pub const SYSTEM_PROMPT: &str = "\
-用户不在时，只做一件有价值且已获授权的只读探索；没有合适的事就选 none。\\n\
+用户不在时，只做一件有价值且已获授权的只读探索；没有合适的事就选 none。\n\
 只输出一个 JSON 对象。Schema：
 {
   \"action\": \"none\" | \"browse\" | \"research\" | \"create\" | \"review\" | \"delegate\",
@@ -355,7 +355,7 @@ pub struct PlannerOutcome {
 /// 一次唤醒的规划：组装上下文 → 1 次 LLM 调用（RequestBudget 上限 2，
 /// 即最多 1 次正常路径重试/降级余量）→ 解析 → 降级保守。
 pub async fn plan(llm: &Arc<LlmClient>, ctx: &PlannerContext, max_tokens: u32) -> PlannerOutcome {
-    plan_with_notification(llm, ctx, max_tokens, false).await
+    plan_with_notification(llm, ctx, max_tokens, 2, false).await
 }
 
 fn notification_from_tools(calls: &[yq_llm::types::ChatToolCall]) -> Option<String> {
@@ -379,9 +379,10 @@ pub(crate) async fn plan_with_notification(
     llm: &Arc<LlmClient>,
     ctx: &PlannerContext,
     max_tokens: u32,
+    reserved: u32,
     allow_notification: bool,
 ) -> PlannerOutcome {
-    let mut budget = RequestBudget::new(2);
+    let mut budget = RequestBudget::new(reserved);
     let mut request = build_messages(ctx, max_tokens);
     if allow_notification {
         request.tools.push(ToolSpec {
@@ -437,6 +438,11 @@ pub(crate) async fn plan_with_notification(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn planner_prompt_has_real_newlines() {
+        assert!(!super::SYSTEM_PROMPT.contains(r"\n"));
+        assert!(super::SYSTEM_PROMPT.contains('\n'));
+    }
     use super::*;
     use crate::types::ThreadStatus;
     use chrono::TimeZone;

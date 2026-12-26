@@ -232,6 +232,24 @@ impl Track {
         }
         Ok(notes)
     }
+    async fn lock_source(&self, tx: &mut sqlx::Transaction<'_, sqlx::Postgres>) -> Result<()> {
+        // Acquire the same state lock as erasure first. The second query
+        // deliberately takes a fresh READ COMMITTED snapshot after waiting.
+        sqlx::query(
+            "SELECT 1 FROM conversation_state WHERE session_id=$1 AND channel=$2 FOR UPDATE",
+        )
+        .bind(self.session)
+        .bind(&self.channel)
+        .fetch_one(&mut **tx)
+        .await?;
+        let ok=sqlx::query_scalar::<_,bool>("SELECT EXISTS (
+            SELECT FROM sessions s WHERE s.id=$1 AND s.session_id=$2 AND s.role='user'
+            AND s.source_epoch=coalesce((SELECT epoch FROM conversation_epochs WHERE scope=$3),0)
+            AND NOT EXISTS (SELECT FROM sessions newer WHERE newer.session_id=$2 AND newer.role='user' AND newer.id>$1))")
+            .bind(self.source).bind(self.session).bind(format!("conversation:{}:{}",self.channel,self.session)).fetch_one(&mut **tx).await?;
+        ensure!(ok, "会话或来源已经更改，旧操作需要核对");
+        Ok(())
+    }
     pub async fn reserve(&self, tool: &str, args: &serde_json::Value, user: &str) -> Result<i64> {
         let op = args["action"].as_str().unwrap_or_default();
         let write = !matches!(
@@ -253,11 +271,7 @@ impl Track {
         );
         let fp = Sha256::digest(serde_json::to_vec(&(tool, args))?).to_vec();
         let mut tx = self.pool.begin().await?;
-        let ok:Option<i64>=sqlx::query_scalar("SELECT c.revision FROM conversation_state c JOIN sessions s USING(session_id)
-            WHERE s.id=$1 AND s.role='user' AND c.session_id=$2 AND c.channel=$3
-            AND NOT EXISTS(SELECT FROM sessions x WHERE x.session_id=c.session_id AND x.role='user' AND x.id>s.id)
-            FOR UPDATE OF c").bind(self.source).bind(self.session).bind(&self.channel).fetch_optional(&mut *tx).await?;
-        ensure!(ok.is_some(), "会话已变化，停止执行旧请求");
+        self.lock_source(&mut tx).await?;
         if write {
             ensure!(!assent(user), "简短确认不能授权未绑定的操作");
             let conflict:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM action_receipts WHERE session_id=$1 AND mutating AND fingerprint=$2
@@ -283,8 +297,11 @@ impl Track {
             .filter(|c| *c != '\0')
             .take(380)
             .collect::<String>();
+        let mut tx = self.pool.begin().await?;
+        self.lock_source(&mut tx).await?;
         let n=sqlx::query("UPDATE action_receipts SET state=$1,evidence=$2 WHERE id=$3 AND session_id=$4 AND source_id=$5")
-            .bind(state).bind(evidence).bind(row).bind(self.session).bind(self.source).execute(&self.pool).await?.rows_affected();
+            .bind(state).bind(evidence).bind(row).bind(self.session).bind(self.source).execute(&mut *tx).await?.rows_affected();
+        tx.commit().await?;
         ensure!(n == 1, "原始请求已撤回，停止旧任务");
         Ok(())
     }

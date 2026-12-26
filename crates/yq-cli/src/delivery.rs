@@ -119,6 +119,8 @@ pub enum LedgerError {
     /// 数据库错误
     #[error("台账数据库错误: {0}")]
     Db(#[from] sqlx::Error),
+    #[error("投递归属已经变更或状态不允许")]
+    LostClaim,
 }
 
 /// 投递台账。
@@ -219,40 +221,51 @@ impl DeliveryLedger {
 
     /// 标记为「正在尝试发送」（即将 await）。
     pub async fn mark_attempting(&self, id: i64) -> Result<(), LedgerError> {
-        sqlx::query(
+        let result=sqlx::query(
             "UPDATE delivery_ledger
                 SET state = 'attempting', attempts = attempts + 1, updated_at = now()
-              WHERE id = $1",
+              WHERE id = $1 AND owner_boot=$2 AND state IN ('pending','attempting','failed') AND attempts < 3",
         )
-        .bind(id)
+        .bind(id).bind(self.owner_boot)
         .execute(&self.pool)
         .await?;
+        if result.rows_affected() != 1 {
+            return Err(LedgerError::LostClaim);
+        }
         Ok(())
     }
 
     /// 标记为「已送达」（只在平台确认成功时调用）。
     pub async fn mark_delivered(&self, id: i64) -> Result<(), LedgerError> {
-        sqlx::query(
+        let result = sqlx::query(
             "UPDATE delivery_ledger
                 SET state = 'delivered', updated_at = now()
-              WHERE id = $1",
+              WHERE id = $1 AND owner_boot=$2 AND state='attempting'",
         )
         .bind(id)
+        .bind(self.owner_boot)
         .execute(&self.pool)
         .await?;
+        if result.rows_affected() != 1 {
+            return Err(LedgerError::LostClaim);
+        }
         Ok(())
     }
 
     /// 标记为「被拒绝」。
     pub async fn mark_failed(&self, id: i64) -> Result<(), LedgerError> {
-        sqlx::query(
+        let result = sqlx::query(
             "UPDATE delivery_ledger
                 SET state = 'failed', updated_at = now()
-              WHERE id = $1",
+              WHERE id = $1 AND owner_boot=$2 AND state='attempting'",
         )
         .bind(id)
+        .bind(self.owner_boot)
         .execute(&self.pool)
         .await?;
+        if result.rows_affected() != 1 {
+            return Err(LedgerError::LostClaim);
+        }
         Ok(())
     }
 
@@ -261,12 +274,16 @@ impl DeliveryLedger {
     /// 这些是上一个进程没走完的记录，需要在新进程里补救。
     pub async fn sweep_orphans(&self) -> Result<Vec<DeliveryRecord>, LedgerError> {
         let rows = sqlx::query_as::<_, (i64, String, String, String, Option<String>, String, String, i32, i64)>(
-            "SELECT id, chat_key, scene, target, reply_to_msg_id, content, state, attempts, owner_boot
-               FROM delivery_ledger
-              WHERE owner_boot <> $1
-                AND state IN ('pending', 'attempting', 'failed')
-              ORDER BY id ASC
-              LIMIT 50",
+            "WITH candidates AS (
+                SELECT id FROM delivery_ledger
+                WHERE owner_boot <> $1 AND updated_at < now() - interval '120 seconds'
+                AND state IN ('pending','attempting','failed')
+                ORDER BY id LIMIT 50 FOR UPDATE SKIP LOCKED
+             ), claimed AS (
+                UPDATE delivery_ledger d SET owner_boot=$1, updated_at=now()
+                FROM candidates c WHERE d.id=c.id
+                RETURNING d.id,d.chat_key,d.scene,d.target,d.reply_to_msg_id,d.content,d.state,d.attempts,d.owner_boot
+             ) SELECT * FROM claimed ORDER BY id",
         )
         .bind(self.owner_boot)
         .fetch_all(&self.pool)
@@ -290,14 +307,18 @@ impl DeliveryLedger {
 
     /// 放弃一条（重试耗尽）。
     pub async fn mark_abandoned(&self, id: i64) -> Result<(), LedgerError> {
-        sqlx::query(
+        let result = sqlx::query(
             "UPDATE delivery_ledger
                 SET state = 'abandoned', updated_at = now()
-              WHERE id = $1",
+              WHERE id = $1 AND owner_boot=$2 AND state IN ('pending','attempting','failed')",
         )
         .bind(id)
+        .bind(self.owner_boot)
         .execute(&self.pool)
         .await?;
+        if result.rows_affected() != 1 {
+            return Err(LedgerError::LostClaim);
+        }
         Ok(())
     }
 
@@ -334,6 +355,47 @@ impl DeliveryLedger {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires fresh YQ_TEST_DATABASE_URL"]
+    async fn qq_recovery_claim_is_atomic_and_stale_owner_is_fenced()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pool = yq_db::connect(&std::env::var("YQ_TEST_DATABASE_URL")?).await?;
+        yq_db::run_migrations(&pool).await?;
+        let original = DeliveryLedger::new(pool.clone());
+        let a = DeliveryLedger {
+            pool: pool.clone(),
+            owner_boot: original.owner_boot + 1,
+        };
+        let b = DeliveryLedger {
+            pool: pool.clone(),
+            owner_boot: original.owner_boot + 2,
+        };
+        let id = original
+            .record_pending("qqc2c:demo", "c2c", "demo", None, "合成回执")
+            .await?;
+        assert!(a.sweep_orphans().await?.iter().all(|r| r.id != id));
+        sqlx::query("UPDATE delivery_ledger SET updated_at=now()-interval '3 minutes' WHERE id=$1")
+            .bind(id)
+            .execute(&pool)
+            .await?;
+        let (first, second) = tokio::join!(a.sweep_orphans(), b.sweep_orphans());
+        let owned_a = first?.iter().any(|r| r.id == id);
+        let owned_b = second?.iter().any(|r| r.id == id);
+        assert_ne!(owned_a, owned_b);
+        assert!(matches!(
+            original.mark_attempting(id).await,
+            Err(LedgerError::LostClaim)
+        ));
+        let winner = if owned_a { a } else { b };
+        winner.mark_attempting(id).await?;
+        winner.mark_delivered(id).await?;
+        assert!(matches!(
+            winner.mark_failed(id).await,
+            Err(LedgerError::LostClaim)
+        ));
+        Ok(())
+    }
 
     #[test]
     fn state_roundtrip() {

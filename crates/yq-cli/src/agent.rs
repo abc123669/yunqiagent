@@ -397,6 +397,30 @@ pub struct TurnUsageAccumulator {
 }
 
 impl TurnUsageAccumulator {
+    fn charged_output(&self) -> u64 {
+        self.output_real
+            .unwrap_or_default()
+            .saturating_add(self.output_est)
+            .max(0) as u64
+    }
+
+    fn record_response(&mut self, response: &yq_llm::types::ChatResponse) {
+        if let Some(usage) = &response.usage {
+            self.add_real_usage(
+                usage.prompt_tokens as i64,
+                usage.completion_tokens as i64,
+                usage
+                    .prompt_tokens_details
+                    .as_ref()
+                    .map(|d| d.cached_tokens as i64),
+            );
+            if usage.completion_tokens > 0 {
+                return;
+            }
+        }
+        self.add_estimated_output(estimate_completion_tokens(response) as i64);
+    }
+
     /// 从一次 LLM 响应并入用量（真实口径）。
     pub fn add_real_usage(
         &mut self,
@@ -899,6 +923,7 @@ impl Agent {
         prefix_tokens: usize,
         memories_tokens: usize,
         provider_budget: &mut yq_llm::client::RequestBudget,
+        turn_usage: &mut TurnUsageAccumulator,
     ) -> yq_core::compaction::CompactedHistory {
         let max_chars = self.config.compaction.max_summary_chars;
         let (sys_prompt, user_prompt) =
@@ -907,7 +932,12 @@ impl Agent {
         let mut used_llm = false;
         let mut llm_summary: Option<String> = None;
 
-        if provider_budget.remaining() > 0
+        let remaining = self
+            .config
+            .max_output_tokens_per_turn
+            .saturating_sub(turn_usage.charged_output());
+        if remaining >= 256
+            && provider_budget.remaining() > 1
             && let Ok(cfg) = self.llm.snapshot()
         {
             let window = self
@@ -915,28 +945,43 @@ impl Agent {
                 .resolve(&self.llm, &cfg, &self.config.compaction)
                 .await;
             let req = yq_llm::types::ChatRequest {
-                model: cfg.model,
+                model: cfg.model.clone(),
                 messages: vec![
                     yq_llm::types::ChatMessage::system(sys_prompt),
                     yq_llm::types::ChatMessage::user(user_prompt),
                 ],
                 temperature: Some(0.2),
-                max_tokens: Some(window.output.min(900)),
+                max_tokens: Some(clamp_output_token_cap(
+                    window.output.min(900),
+                    remaining / 4,
+                )),
                 stream: None,
                 stream_options: None,
                 tools: Vec::new(),
                 tool_choice: None,
             };
-            if crate::budget::Window::estimate(&req) <= window.input
-                && provider_budget.remaining() > 1
+            let estimate = crate::budget::Window::estimate(&req);
+            if let Ok(client) = window.client_for(
+                &self.llm,
+                &cfg,
+                estimate,
+                req.max_tokens.unwrap_or(window.output),
+            ) && let Some(mut auxiliary) = provider_budget.auxiliary_attempt()
             {
                 match tokio::time::timeout(
                     std::time::Duration::from_secs(25),
-                    self.llm.complete_with_budget(req, provider_budget),
+                    client.complete_with_budget(req, &mut auxiliary),
                 )
                 .await
                 {
                     Ok(Ok(resp)) => {
+                        turn_usage.record_response(&resp);
+                        if let Some(usage) = &resp.usage {
+                            window.observe(estimate, usage.prompt_tokens);
+                            if let Ok(mut stats) = self.usage.lock() {
+                                stats.record(usage.prompt_tokens, usage.completion_tokens);
+                            }
+                        }
                         if let Some(text) = resp.first_text().map(|t| t.trim().to_string())
                             && !text.is_empty()
                         {
@@ -1105,6 +1150,9 @@ impl Agent {
             yq_llm::client::RequestBudget::new(self.config.max_provider_attempts);
         let mut active_memories = memories.to_vec();
         let mut compacted_base = None;
+        // Emergency omission is temporary. If a later tool round compacts
+        // the remaining suffix, put the omitted history back on write-back.
+        let mut omitted = Vec::new();
         let mut compaction_note = None;
         let mut working_history = history.to_vec();
         let mut task_anchor = working_history.len();
@@ -1147,8 +1195,6 @@ impl Agent {
         // 连续停滞轮数：本轮所有工具都失败 + 正文与上轮高度重复
         let mut stagnant_rounds = 0usize;
         let mut emergency_compacted = false;
-        let mut output_tokens_used = 0u64;
-        let mut output_budget_estimated = false;
         // P4 采集：本回合（一次 respond 全程）的用量累积器，
         // 循环收尾处结算进 usage_recorder（fire-and-forget）。
         let mut turn_usage = TurnUsageAccumulator::default();
@@ -1245,8 +1291,8 @@ impl Agent {
                 break;
             }
 
-            if output_tokens_used >= self.config.max_output_tokens_per_turn {
-                let estimate_note = if output_budget_estimated {
+            if turn_usage.charged_output() >= self.config.max_output_tokens_per_turn {
+                let estimate_note = if turn_usage.output_est > 0 {
                     "（部分模型未提供 usage，本轮预算含字符估算）"
                 } else {
                     ""
@@ -1272,319 +1318,242 @@ impl Agent {
                 String::new()
             };
 
-            // 每轮都取最新配置快照 —— 这样 `/model` 切换能立即生效
-            let mut llm_cfg = self.llm.snapshot()?;
-            let remaining_output_tokens = self
-                .config
-                .max_output_tokens_per_turn
-                .saturating_sub(output_tokens_used);
-            llm_cfg.max_tokens =
-                clamp_output_token_cap(llm_cfg.max_tokens, remaining_output_tokens);
+            // Retry a rejected request inside the same tool step. Both
+            // protocol changes and emergency recovery re-enter admission.
+            let response = loop {
+                // 每轮都取最新配置快照 —— 这样 `/model` 切换能立即生效
+                let mut llm_cfg = self.llm.snapshot()?;
+                let remaining_output_tokens = self
+                    .config
+                    .max_output_tokens_per_turn
+                    .saturating_sub(turn_usage.charged_output());
+                anyhow::ensure!(remaining_output_tokens > 0, "本轮输出预算已用尽");
+                llm_cfg.max_tokens =
+                    clamp_output_token_cap(llm_cfg.max_tokens, remaining_output_tokens);
 
-            // 协议选择：Text 恒走文本协议；Native/Auto 携带缓存的 tools 数组。
-            // Auto 模式下若原生请求失败（网关不支持 tools 字段等），降级文本重试一次。
-            let want_native = self.config.tool_protocol != ToolProtocol::Text && !native_downgraded;
-            let tools_arg: Vec<ToolSpec> = if want_native {
-                conversation
-                    .map(|p| p.tools(&self.native_tools, user))
-                    .unwrap_or_else(|| self.native_tools.clone())
-            } else {
-                Vec::new()
-            };
+                // 协议选择：Text 恒走文本协议；Native/Auto 携带缓存的 tools 数组。
+                // Auto 模式下若原生请求失败（网关不支持 tools 字段等），降级文本重试一次。
+                let want_native =
+                    self.config.tool_protocol != ToolProtocol::Text && !native_downgraded;
+                let tools_arg: Vec<ToolSpec> = if want_native {
+                    conversation
+                        .map(|p| p.tools(&self.native_tools, user))
+                        .unwrap_or_else(|| self.native_tools.clone())
+                } else {
+                    Vec::new()
+                };
 
-            let window = self
-                .discovery
-                .resolve(&self.llm, &llm_cfg, &self.config.compaction)
-                .await;
-            llm_cfg.max_tokens = llm_cfg.max_tokens.min(window.output);
-            let policy = window.compaction(&self.config.compaction);
-            let prefix = if want_native {
-                self.native_prefix.as_ref().unwrap_or(&self.prefix)
-            } else {
-                &self.prefix
-            };
-            let build = |h: &[Message], at: usize, mem: &[String]| {
-                build_turn_request(
-                    prefix,
-                    mem,
-                    Some(&merged_context),
-                    h,
-                    at,
-                    &user_prompt,
-                    &llm_cfg,
-                    false,
-                    tools_arg.clone(),
-                )
-            };
-            let mut assembled = build(&working_history, task_anchor, &active_memories);
-            let before = Window::estimate(&assembled.request);
-            // Count the complete envelope once; the remainder includes schema, live
-            // task, images, results, clock and recall. Avoid serializing images again.
-            let prefix_tokens = before.saturating_sub(
-                yq_core::compaction::estimate_messages_tokens(&working_history[..task_anchor]),
-            );
-            let mem_tokens_now = 0;
-            let emergency = before > window.input;
-            if (compacted_base.is_none() || emergency)
-                && let Some(plan) = yq_core::compaction::plan_compaction(
-                    &working_history[..task_anchor],
-                    prefix_tokens,
-                    0,
-                    &policy,
-                    emergency,
-                )
-            {
-                let compacted = self
-                    .compact_with_fallback(plan, prefix_tokens, 0, &mut provider_budget)
+                let window = self
+                    .discovery
+                    .resolve(&self.llm, &llm_cfg, &self.config.compaction)
                     .await;
-                let task = working_history.split_off(task_anchor);
-                compacted_base = Some(compacted.messages.clone());
-                working_history = compacted.messages;
-                task_anchor = working_history.len();
-                working_history.extend(task);
-                assembled = build(&working_history, task_anchor, &active_memories);
-                compaction_note = Some(format!(
-                    "Epoch {}，{} 压缩 {} 条，估计 {} → {} tokens，目标 {}，{}",
-                    compacted.epoch,
-                    if emergency { "硬上限" } else { "高水位" },
-                    compacted.evicted_count,
-                    before,
-                    compacted.after_tokens,
-                    window.low,
-                    if compacted.used_llm {
-                        "语义摘要"
-                    } else {
-                        "原文摘录"
-                    }
-                ));
-            }
-            let mut estimate = Window::estimate(&assembled.request);
-            // Tool outputs can grow between consecutive provider calls. Keep the
-            // complete protocol skeleton, even if only the ends of a result fit.
-            for cap in [4096, 1024, 256, 96] {
-                if estimate <= window.input {
-                    break;
+                llm_cfg.max_tokens = llm_cfg.max_tokens.min(window.output);
+                let policy = window.compaction(&self.config.compaction);
+                let prefix = if want_native {
+                    self.native_prefix.as_ref().unwrap_or(&self.prefix)
+                } else {
+                    &self.prefix
+                };
+                let build = |h: &[Message], at: usize, mem: &[String]| {
+                    build_turn_request(
+                        prefix,
+                        mem,
+                        Some(&merged_context),
+                        h,
+                        at,
+                        &user_prompt,
+                        &llm_cfg,
+                        false,
+                        tools_arg.clone(),
+                    )
+                };
+                let mut assembled = build(&working_history, task_anchor, &active_memories);
+                let before = Window::estimate(&assembled.request);
+                // Count the complete envelope once; the remainder includes schema, live
+                // task, images, results, clock and recall. Avoid serializing images again.
+                let prefix_tokens = before.saturating_sub(
+                    yq_core::compaction::estimate_messages_tokens(&working_history[..task_anchor]),
+                );
+                let mem_tokens_now = 0;
+                let emergency = before > window.input;
+                if (compacted_base.is_none() || emergency)
+                    && let Some(plan) = yq_core::compaction::plan_compaction(
+                        &working_history[..task_anchor],
+                        prefix_tokens,
+                        0,
+                        &policy,
+                        emergency,
+                    )
+                {
+                    let compacted = self
+                        .compact_with_fallback(
+                            plan,
+                            prefix_tokens,
+                            0,
+                            &mut provider_budget,
+                            &mut turn_usage,
+                        )
+                        .await;
+                    let task = working_history.split_off(task_anchor);
+                    compacted_base =
+                        Some(omitted.iter().chain(&compacted.messages).cloned().collect());
+                    working_history = compacted.messages;
+                    task_anchor = working_history.len();
+                    working_history.extend(task);
+                    assembled = build(&working_history, task_anchor, &active_memories);
+                    compaction_note = Some(format!(
+                        "Epoch {}，{} 压缩 {} 条，估计 {} → {} tokens，目标 {}，{}",
+                        compacted.epoch,
+                        if emergency { "硬上限" } else { "高水位" },
+                        compacted.evicted_count,
+                        before,
+                        compacted.after_tokens,
+                        window.low,
+                        if compacted.used_llm {
+                            "语义摘要"
+                        } else {
+                            "原文摘录"
+                        }
+                    ));
                 }
-                if crate::budget::shrink_results(&mut working_history, task_anchor, cap) {
+                let mut estimate = Window::estimate(&assembled.request);
+                // Tool outputs can grow between consecutive provider calls. Keep the
+                // complete protocol skeleton, even if only the ends of a result fit.
+                for cap in [4096, 1024, 256, 96] {
+                    if estimate <= window.input {
+                        break;
+                    }
+                    if crate::budget::shrink_results(&mut working_history, task_anchor, cap) {
+                        assembled = build(&working_history, task_anchor, &active_memories);
+                        estimate = Window::estimate(&assembled.request);
+                    }
+                }
+                while estimate > window.input && !active_memories.is_empty() {
+                    active_memories.pop();
                     assembled = build(&working_history, task_anchor, &active_memories);
                     estimate = Window::estimate(&assembled.request);
                 }
-            }
-            while estimate > window.input && !active_memories.is_empty() {
-                active_memories.pop();
-                assembled = build(&working_history, task_anchor, &active_memories);
-                estimate = Window::estimate(&assembled.request);
-            }
-            if estimate > window.input && task_anchor > 0 {
-                let mut cut = 0;
-                let mut excess = estimate - window.input;
-                for msg in &working_history[..task_anchor] {
-                    if excess == 0 {
-                        break;
+                if estimate > window.input && task_anchor > 0 {
+                    let mut cut = 0;
+                    let mut excess = estimate - window.input;
+                    for msg in &working_history[..task_anchor] {
+                        if excess == 0 {
+                            break;
+                        }
+                        excess = excess
+                            .saturating_sub(yq_core::compaction::estimate_message_tokens(msg));
+                        cut += 1;
                     }
-                    excess =
-                        excess.saturating_sub(yq_core::compaction::estimate_message_tokens(msg));
-                    cut += 1;
+                    cut = repair_group_boundary(&working_history, cut).min(task_anchor);
+                    omitted.extend(working_history.drain(..cut));
+                    task_anchor -= cut;
+                    assembled = build(&working_history, task_anchor, &active_memories);
+                    estimate = Window::estimate(&assembled.request);
+                    compaction_note = Some(format!(
+                        "达到输入限制，本轮未附最早 {cut} 条，保留原任务及工具配对。"
+                    ));
                 }
-                cut = repair_group_boundary(&working_history, cut).min(task_anchor);
-                working_history.drain(..cut);
-                task_anchor -= cut;
-                assembled = build(&working_history, task_anchor, &active_memories);
-                estimate = Window::estimate(&assembled.request);
-                compaction_note = Some(format!(
-                    "达到输入限制，本轮未附最早 {cut} 条，保留原任务及工具配对。"
-                ));
-            }
-            tracing::info!(model=%llm_cfg.model,source=%window.source,total=?window.total,input_cap=?window.input_cap,
+                tracing::info!(model=%llm_cfg.model,source=%window.source,total=?window.total,input_cap=?window.input_cap,
                 input=window.input,reserved=window.output,margin=window.margin,high=window.high,low=window.low,
                 before,after=estimate,reason=?compaction_note,"context budget");
-            anyhow::ensure!(
-                estimate <= window.input,
-                "输入估计 {estimate} tokens 超出有效窗口 {}（{}）。请拆分当前任务或减少图片，原始任务未被截断。",
-                window.input,
-                window.source
-            );
+                anyhow::ensure!(
+                    estimate <= window.input,
+                    "输入估计 {estimate} tokens 超出有效窗口 {}（{}）。请拆分当前任务或减少图片，原始任务未被截断。",
+                    window.input,
+                    window.source
+                );
 
-            // Current input lives in working_history. A trailing system message
-            // after it made several chat templates answer the previous turn.
-            let order_context = |req: &mut yq_llm::assemble::AssembledRequest| {
-                let m = &mut req.request.messages;
-                if conversation.is_some()
-                    && m.len() > 2
-                    && m.last().is_some_and(|v| v.role == "system")
-                {
-                    let notice = m.pop().unwrap();
-                    // Keep supporting material next to the current human turn,
-                    // without splitting the native assistant-call / tool-result pair.
-                    let mut dynamic = Vec::new();
-                    while m.get(1).is_some_and(|v| v.role == "system") {
-                        dynamic.push(m.remove(1));
+                // Current input lives in working_history. A trailing system message
+                // after it made several chat templates answer the previous turn.
+                let order_context = |req: &mut yq_llm::assemble::AssembledRequest| {
+                    let m = &mut req.request.messages;
+                    if conversation.is_some()
+                        && m.len() > 2
+                        && m.last().is_some_and(|v| v.role == "system")
+                    {
+                        let notice = m.pop().unwrap();
+                        // Keep supporting material next to the current human turn,
+                        // without splitting the native assistant-call / tool-result pair.
+                        let mut dynamic = Vec::new();
+                        while m.get(1).is_some_and(|v| v.role == "system") {
+                            dynamic.push(m.remove(1));
+                        }
+                        dynamic.push(notice);
+                        let at = m.iter().rposition(|v| v.role == "user").unwrap_or(1);
+                        m.splice(at..at, dynamic);
                     }
-                    dynamic.push(notice);
-                    let at = m.iter().rposition(|v| v.role == "user").unwrap_or(1);
-                    m.splice(at..at, dynamic);
-                }
-            };
-            order_context(&mut assembled);
-            let response = if self.config.streaming {
-                match self
-                    .desktop_stream(assembled.request, &stop, &mut |_| {}, &mut provider_budget)
+                };
+                order_context(&mut assembled);
+                let remaining = self
+                    .config
+                    .max_output_tokens_per_turn
+                    .saturating_sub(turn_usage.charged_output());
+                let cap = clamp_output_token_cap(llm_cfg.max_tokens, remaining);
+                anyhow::ensure!(cap > 0, "本轮输出预算已用尽");
+                assembled.request.max_tokens = Some(cap);
+                let client = window.client_for(&self.llm, &llm_cfg, estimate, cap)?;
+                let result = if self.config.streaming {
+                    self.desktop_stream(
+                        &client,
+                        assembled.request,
+                        &stop,
+                        &mut |_| {},
+                        &mut provider_budget,
+                    )
                     .await
-                {
-                    Ok(r) => r,
-                    Err(err) => {
-                        // 流式路径同样支持 Auto 降级：只有握手期的工具协议兼容
-                        // 错误（400/422 工具 schema 拒绝）才降级，一旦流已开始
-                        // 产出 token 的错误（StreamInterrupted 等）绝不重放。
+                } else {
+                    client
+                        .complete_with_budget(assembled.request, &mut provider_budget)
+                        .await
+                        .map_err(anyhow::Error::from)
+                };
+                match result {
+                    Ok(response) => {
+                        if provider_budget.answered_by_primary()
+                            && let Some(usage) = &response.usage
+                        {
+                            window.observe(estimate, usage.prompt_tokens);
+                        }
+                        break response;
+                    }
+                    Err(err)
                         if want_native
                             && self.config.tool_protocol == ToolProtocol::Auto
-                            && is_downgradeable_stream_error(&err)
-                        {
-                            tracing::warn!(
-                                "流式原生协议请求失败（{}），降级为文本协议重试",
-                                yq_redact::redact_secrets(&err.to_string())
-                            );
-                            native_downgraded = true;
-                            let mut assembled = build_turn_request(
-                                &self.prefix,
-                                &active_memories,
-                                Some(&merged_context),
-                                &working_history,
-                                task_anchor,
-                                &user_prompt,
-                                &llm_cfg,
-                                false,
-                                Vec::new(),
-                            );
-                            order_context(&mut assembled);
-                            self.desktop_stream(
-                                assembled.request,
-                                &stop,
-                                &mut |_| {},
+                            && is_downgradeable_stream_error(&err) =>
+                    {
+                        tracing::warn!("原生工具握手被拒绝，重新核算文本协议窗口");
+                        native_downgraded = true;
+                    }
+                    Err(err) if !emergency_compacted && is_context_length_anyhow(&err) => {
+                        emergency_compacted = true;
+                        if !self
+                            .try_emergency_compact(
+                                &mut working_history,
+                                &mut task_anchor,
+                                &mut active_memories,
+                                prefix_tokens,
+                                mem_tokens_now,
+                                &policy,
+                                &mut omitted,
+                                &mut compacted_base,
+                                &mut compaction_note,
                                 &mut provider_budget,
+                                &mut turn_usage,
                             )
-                            .await?
-                        } else if !emergency_compacted && is_context_length_anyhow(&err) {
-                            // ── 阶段 B：ContextLength 透明紧急压缩救援重试 ──
-                            emergency_compacted = true;
-                            if self
-                                .try_emergency_compact(
-                                    &mut working_history,
-                                    &mut task_anchor,
-                                    &mut active_memories,
-                                    prefix_tokens,
-                                    mem_tokens_now,
-                                    &mut compacted_base,
-                                    &mut compaction_note,
-                                    &mut provider_budget,
-                                )
-                                .await
-                            {
-                                continue;
-                            }
-                            return Err(err);
-                        } else {
+                            .await
+                        {
                             return Err(err);
                         }
                     }
-                }
-            } else {
-                match self
-                    .llm
-                    .complete_with_budget(assembled.request, &mut provider_budget)
-                    .await
-                {
-                    Ok(r) => r,
-                    Err(e) => {
-                        if want_native
-                            && self.config.tool_protocol == ToolProtocol::Auto
-                            && e.is_tool_protocol_compatibility_error()
-                        {
-                            tracing::warn!(
-                                "原生协议请求失败（{}），降级为文本协议重试",
-                                yq_redact::redact_secrets(&e.to_string())
-                            );
-                            native_downgraded = true;
-                            let mut assembled = build_turn_request(
-                                &self.prefix,
-                                &active_memories,
-                                Some(&merged_context),
-                                &working_history,
-                                task_anchor,
-                                &user_prompt,
-                                &llm_cfg,
-                                false,
-                                Vec::new(),
-                            );
-                            order_context(&mut assembled);
-                            self.llm
-                                .complete_with_budget(assembled.request, &mut provider_budget)
-                                .await?
-                        } else if !emergency_compacted
-                            && yq_llm::client::FailureSignal::of(&e)
-                                == yq_llm::client::FailureSignal::Provider(
-                                    yq_llm::types::ProviderFailureClass::ContextLength,
-                                )
-                        {
-                            // ── 阶段 B：ContextLength 透明紧急压缩救援重试 ──
-                            emergency_compacted = true;
-                            if self
-                                .try_emergency_compact(
-                                    &mut working_history,
-                                    &mut task_anchor,
-                                    &mut active_memories,
-                                    prefix_tokens,
-                                    mem_tokens_now,
-                                    &mut compacted_base,
-                                    &mut compaction_note,
-                                    &mut provider_budget,
-                                )
-                                .await
-                            {
-                                continue;
-                            }
-                            return Err(e.into());
-                        } else {
-                            return Err(e.into());
-                        }
-                    }
+                    Err(err) => return Err(err),
                 }
             };
-
-            // 记录用量（供 /usage 查询）
-            if let Some(usage) = &response.usage {
-                if let Ok(mut u) = self.usage.lock() {
-                    u.record(usage.prompt_tokens, usage.completion_tokens);
-                }
+            if let Some(usage) = &response.usage
+                && let Ok(mut stats) = self.usage.lock()
+            {
+                stats.record(usage.prompt_tokens, usage.completion_tokens);
             }
-
-            let output_actual = response
-                .usage
-                .as_ref()
-                .map(|usage| usage.completion_tokens as u64)
-                .filter(|tokens| *tokens > 0);
-            let output_charge = output_actual.unwrap_or_else(|| {
-                output_budget_estimated = true;
-                estimate_completion_tokens(&response)
-            });
-            output_tokens_used = output_tokens_used.saturating_add(output_charge);
-
-            // ── P4 采集：本回合用量累积（纯内存加法，零 IO，不碰消息路径时序）──
-            //
-            // 有 usage 回执的轮走真实口径；没有的轮只把预算估算计入
-            // 输出分量并打 estimated 标记。cache 明细只有 provider
-            // 给了才算（缺字段不"凑 0"，与 yq-usage 的 unknown 纪律一致）。
-            match &response.usage {
-                Some(usage) => turn_usage.add_real_usage(
-                    usage.prompt_tokens as i64,
-                    usage.completion_tokens as i64,
-                    usage
-                        .prompt_tokens_details
-                        .as_ref()
-                        .map(|d| d.cached_tokens as i64),
-                ),
-                None => turn_usage.add_estimated_output(output_charge as i64),
-            }
+            turn_usage.record_response(&response);
 
             let text = response.first_text().unwrap_or_default();
 
@@ -1694,7 +1663,7 @@ impl Agent {
                     break;
                 }
             }
-            if let Some(turn) = &self.turn {
+            if conversation.is_some() {
                 let mut refusal = None;
                 for item in &mut items {
                     if item.call.tool == "todo"
@@ -1709,9 +1678,23 @@ impl Agent {
                         );
                     }
                     if item.call.tool == "remind"
-                        && !turn
-                            .complete_reminder_id(&mut item.call.arguments, user)
-                            .await?
+                        && !(if let Some(turn) = &self.turn {
+                            turn.complete_reminder_id(&mut item.call.arguments, user)
+                                .await?
+                        } else {
+                            match item.call.arguments["action"].as_str() {
+                                Some("add") => {
+                                    item.call.arguments["content"].as_str().is_some_and(|body| {
+                                        crate::confirm::reminder_supported(user, body)
+                                    })
+                                }
+                                Some("cancel" | "reschedule") => item.call.arguments["id"]
+                                    .as_str()
+                                    .is_some_and(|v| !v.is_empty() && user.contains(v)),
+                                Some("list") => true,
+                                _ => false,
+                            }
+                        })
                     {
                         refusal = Some("我还没改提醒。请说一下具体是哪条、要改成什么时间。");
                     }
@@ -1914,6 +1897,23 @@ impl Agent {
                         }
                     }
                 }
+                if !run_is_readonly
+                    && let Ok(guard) = self.checkpoint.lock()
+                    && let Some(store) = guard.as_ref()
+                {
+                    let mut rec = crate::checkpoint::record(
+                        store.task_id(),
+                        "dispatching",
+                        self.unfinished_todos(),
+                    );
+                    rec.pending_tool = Some(crate::checkpoint::ToolCallSummary::new(
+                        &run[0].call.tool,
+                        run[0].call.arguments.to_string(),
+                        "unknown",
+                    ));
+                    rec.completed_tools = truncate_checkpoint_tools(&checkpoint_tools).0;
+                    store.save(&rec)?;
+                }
                 let outcomes: Vec<ExecOutcome> = if run.len() == 1 {
                     // 单条（含全部写类工具）：串行路径
                     let it = &run[0];
@@ -1929,9 +1929,18 @@ impl Agent {
                     if let Some(turn) = ledger {
                         turn.reserve(&it.call.tool, op).await?;
                     }
-                    let out = self
-                        .prepare_and_execute(&it.call, it.preset.clone(), &stop)
-                        .await;
+                    let work = self.prepare_and_execute(&it.call, it.preset.clone(), &stop);
+                    let out = if it.call.tool == "memory"
+                        && let Some(t) = track
+                    {
+                        let source = yq_memory::source::Source::from_input(
+                            &t.pool, t.session, &t.channel, t.source,
+                        )
+                        .await?;
+                        source.during(work).await
+                    } else {
+                        work.await
+                    };
                     if let Some(turn) = ledger {
                         turn.effect(
                             !out.result.is_error
@@ -2078,13 +2087,16 @@ impl Agent {
                 // 已完成的外部副作用不会被自动重放（`pending_tool` 需人工对账）。
                 if let Ok(mut guard) = self.checkpoint.lock() {
                     if let Some(store) = guard.as_mut() {
-                        let mut rec =
-                            crate::checkpoint::record(store.task_id(), "executing", Vec::new());
+                        let mut rec = crate::checkpoint::record(
+                            store.task_id(),
+                            "executing",
+                            self.unfinished_todos(),
+                        );
                         // R22a：只保留最近 MAX_CHECKPOINT_TOOLS_RETAINED 条，
                         // 单条记录有界 → 每轮克隆有界（否则整段循环 O(n²)）。
                         let (retained, total_tools) = truncate_checkpoint_tools(&checkpoint_tools);
                         rec.completed_tools = retained;
-                        rec.output_tokens_used = output_tokens_used;
+                        rec.output_tokens_used = turn_usage.charged_output();
                         if let Ok(cfg) = self.llm.snapshot() {
                             rec.provider = format!("{}:{}", cfg.base_url, cfg.model);
                         }
@@ -2209,6 +2221,7 @@ impl Agent {
         }
 
         // 流式重放给调用方（保证 UI 呈现一致：真实流式与非流式共用同一回调路径）
+        final_text = yq_qq::sanitize::for_user(&final_text, user);
         // Only a terminal answer is publishable. An SSE draft may still
         // turn into a tool call, a provider retry or a failed fallback.
         {
@@ -2246,9 +2259,12 @@ impl Agent {
         active_memories: &mut Vec<String>,
         prefix_tokens: usize,
         memories_tokens: usize,
+        policy: &yq_core::compaction::CompactionConfig,
+        omitted: &mut Vec<Message>,
         compacted_base: &mut Option<Vec<Message>>,
         compaction_note: &mut Option<String>,
         provider_budget: &mut yq_llm::client::RequestBudget,
+        turn_usage: &mut TurnUsageAccumulator,
     ) -> bool {
         // 优先压缩进入本轮前的历史（task_anchor 之前），保证调用方写回历史干净可复现；
         // 若前置历史太短，只收窄工具正文和动态注入，不把原始任务压成摘要。
@@ -2257,12 +2273,18 @@ impl Agent {
                 &working_history[..*task_anchor],
                 prefix_tokens,
                 memories_tokens,
-                &self.config.compaction,
+                policy,
                 true,
             )
         {
             let compacted = self
-                .compact_with_fallback(plan, prefix_tokens, memories_tokens, provider_budget)
+                .compact_with_fallback(
+                    plan,
+                    prefix_tokens,
+                    memories_tokens,
+                    provider_budget,
+                    turn_usage,
+                )
                 .await;
             let suffix = working_history[*task_anchor..].to_vec();
             *compaction_note = Some(format!(
@@ -2272,7 +2294,7 @@ impl Agent {
                 compacted.before_tokens,
                 compacted.after_tokens
             ));
-            *compacted_base = Some(compacted.messages.clone());
+            *compacted_base = Some(omitted.iter().chain(&compacted.messages).cloned().collect());
             *working_history = compacted.messages;
             *task_anchor = working_history.len();
             working_history.extend(suffix);
@@ -2286,7 +2308,7 @@ impl Agent {
         }
         // Do not summarize the user's original task into an untrusted assistant turn.
         if *task_anchor > 0 {
-            working_history.drain(..*task_anchor);
+            omitted.extend(working_history.drain(..*task_anchor));
             *task_anchor = 0;
             changed = true;
         }
@@ -2300,6 +2322,7 @@ impl Agent {
     /// Consume SSE while keeping cancellation responsive during both headers and token reads.
     async fn desktop_stream<F: FnMut(&str)>(
         &self,
+        client: &LlmClient,
         request: yq_llm::types::ChatRequest,
         stop: &crate::stop::StopSignal,
         on_delta: &mut F,
@@ -2312,7 +2335,7 @@ impl Agent {
         let mut tool_calls: Vec<yq_llm::types::ChatToolCall> = Vec::new();
         let mut filter = crate::desktop::ToolTextFilter::default();
         let mut rx = tokio::select! {
-            result = self.llm.complete_stream_with_budget(request, budget) => result?,
+            result = client.complete_stream_with_budget(request, budget) => result?,
             _ = stop.wait() => return Ok(serde_json::from_value(serde_json::json!({
                 "choices":[{"message":{"role":"assistant","content":"（已停止生成）"},"finish_reason":"stop"}]
             }))?),
@@ -3154,13 +3177,10 @@ fn render_tool_result(
     out
 }
 /// Conservative completion-token estimate for providers that omit `usage`.
-/// ASCII text is approximated at 4 chars/token; non-ASCII characters count as
-/// one token each. This is a budget safeguard, never reported as a billable fact.
+/// Use the same text estimator as admission, without charging input framing.
 fn estimate_completion_tokens(response: &yq_llm::types::ChatResponse) -> u64 {
     fn estimate(text: &str) -> u64 {
-        let ascii = text.chars().filter(|ch| ch.is_ascii()).count() as u64;
-        let other = text.chars().filter(|ch| !ch.is_ascii()).count() as u64;
-        ascii.saturating_add(3) / 4 + other
+        yq_core::compaction::estimate_text_tokens(text) as u64
     }
     response
         .choices
@@ -5544,6 +5564,27 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(estimate_completion_tokens(&response), 4);
+    }
+
+    #[test]
+    fn summary_and_answer_share_provider_and_output_accounting() {
+        let mut attempts = yq_llm::client::RequestBudget::new(2);
+        assert_eq!(attempts.auxiliary_attempt().unwrap().remaining(), 1);
+        assert!(attempts.auxiliary_attempt().is_none());
+        assert_eq!(attempts.remaining(), 1);
+        let mut acc = TurnUsageAccumulator::default();
+        for output in [32, 133] {
+            let response = serde_json::from_value(serde_json::json!({
+                "choices":[],"usage":{"prompt_tokens":500,"completion_tokens":output,
+                "prompt_tokens_details":{"cached_tokens":100}}
+            }))
+            .unwrap();
+            acc.record_response(&response);
+        }
+        assert_eq!(acc.charged_output(), 165);
+        assert_eq!(acc.input_real, Some(1000));
+        assert_eq!(acc.cache_read, Some(200));
+        assert_eq!(acc.output_est, 0);
     }
 
     #[test]

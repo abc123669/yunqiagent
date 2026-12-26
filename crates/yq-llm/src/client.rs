@@ -1016,11 +1016,16 @@ impl LlmError {
 pub struct RequestBudget {
     limit: u32,
     used: u32,
+    route_index: usize,
 }
 
 impl RequestBudget {
     pub fn new(limit: u32) -> Self {
-        Self { limit, used: 0 }
+        Self {
+            limit,
+            used: 0,
+            route_index: 0,
+        }
     }
 
     pub fn limit(&self) -> u32 {
@@ -1033,6 +1038,22 @@ impl RequestBudget {
 
     pub fn remaining(&self) -> u32 {
         self.limit.saturating_sub(self.used)
+    }
+
+    /// Only after a successful response. The route index is local to that
+    /// request, including any eligibility filtering done by the caller.
+    pub fn answered_by_primary(&self) -> bool {
+        self.route_index == 0
+    }
+
+    /// Reserve at most one network attempt for optional summarization.
+    /// A retry chain or timeout must never consume the final answer's attempt.
+    pub fn auxiliary_attempt(&mut self) -> Option<Self> {
+        if self.remaining() <= 1 {
+            return None;
+        }
+        self.used += 1;
+        Some(Self::new(1))
     }
 
     fn reserve_attempt(&mut self) -> Result<(), LlmError> {
@@ -1077,6 +1098,7 @@ impl SharedHttpClient {
 pub struct LlmClient {
     http: reqwest::Client,
     config: Arc<RwLock<LlmConfig>>,
+    fallback_output: Vec<u32>,
 }
 
 /// 按配置构造底层 HTTP 客户端（连接池 + 超时 + CA bundle）。
@@ -1116,6 +1138,7 @@ impl LlmClient {
         Ok(Self {
             http,
             config: Arc::new(RwLock::new(config)),
+            fallback_output: Vec::new(),
         })
     }
 
@@ -1132,7 +1155,32 @@ impl LlmClient {
         Ok(Self {
             http: http.inner().clone(),
             config: Arc::new(RwLock::new(config)),
+            fallback_output: Vec::new(),
         })
+    }
+
+    /// Output caps for a request-local snapshot of the eligible fallbacks.
+    /// A small backup must not limit generation on a healthy primary.
+    pub fn with_fallback_output(mut self, caps: Vec<u32>) -> Self {
+        self.fallback_output = caps;
+        self
+    }
+
+    fn request_for_route(
+        &self,
+        request: &ChatRequest,
+        cfg: &LlmConfig,
+        index: usize,
+    ) -> ChatRequest {
+        let mut req = request.clone();
+        req.model = cfg.model.clone();
+        if let Some(cap) = index
+            .checked_sub(1)
+            .and_then(|n| self.fallback_output.get(n))
+        {
+            req.max_tokens = Some(req.max_tokens.unwrap_or(*cap).min(*cap));
+        }
+        req
     }
 
     /// 取出可共享的 HTTP 客户端（连接池）。
@@ -1339,8 +1387,8 @@ impl LlmClient {
         let mut idx = 0;
         while idx < total {
             let cfg = &candidates[idx];
-            let mut req = request.clone();
-            req.model = cfg.model.clone();
+            budget.route_index = idx;
+            let req = self.request_for_route(&request, cfg, idx);
 
             let result = match self.send_with_retry(cfg, &req, false, budget).await {
                 Ok(resp) => parse_chat_response(resp, cfg.timeout()).await,
@@ -1413,8 +1461,8 @@ impl LlmClient {
         let mut idx = 0;
         while idx < total {
             let cfg = &candidates[idx];
-            let mut req = request.clone();
-            req.model = cfg.model.clone();
+            budget.route_index = idx;
+            let req = self.request_for_route(&request, cfg, idx);
 
             // 只重试「建立流之前」的失败：连接 / 超时 / 非 2xx（带 Retry-After）
             let resp = match self.send_with_retry(cfg, &req, true, budget).await {
@@ -3140,6 +3188,32 @@ mod fallback_tests {
             "quota error must not be retried"
         );
         assert_eq!(backup.request_count(), 1);
+    }
+
+    #[test]
+    fn fallback_caps_neither_clamp_the_primary_nor_raise_a_smaller_request() {
+        let cfg = LlmConfig {
+            api_key: "fixture".into(),
+            fallback: vec![FallbackEntry::model_only("small")],
+            ..LlmConfig::default()
+        };
+        let routes = cfg.candidates();
+        let client = LlmClient::new(cfg).unwrap().with_fallback_output(vec![512]);
+        let mut req = test_request();
+        req.max_tokens = Some(4096);
+        assert_eq!(
+            client.request_for_route(&req, &routes[0], 0).max_tokens,
+            Some(4096)
+        );
+        assert_eq!(
+            client.request_for_route(&req, &routes[1], 1).max_tokens,
+            Some(512)
+        );
+        req.max_tokens = Some(128);
+        assert_eq!(
+            client.request_for_route(&req, &routes[1], 1).max_tokens,
+            Some(128)
+        );
     }
 
     #[tokio::test]

@@ -134,6 +134,7 @@ pub fn asks_for_record(q: &str) -> bool {
         )
 }
 
+#[cfg(test)]
 pub fn unknown(text: &str) -> bool {
     let t = text.trim();
     !t.is_empty()
@@ -233,6 +234,7 @@ pub fn unknown(text: &str) -> bool {
 /// An answer with a supported admission of uncertainty can also make
 /// unsupported assertions about the user's past. Preserve the model's own
 /// uncertainty clause instead of publishing the assertion as shared history.
+#[cfg(test)]
 pub fn abstention_excerpt(text: &str) -> Option<String> {
     let parts = text
         .split(['，', ',', '。', '；', ';', '！', '!', '\n'])
@@ -294,30 +296,6 @@ pub fn nearby(query: &str, statement: &str) -> bool {
     chars
         .windows(3)
         .any(|w| w[1].is_alphanumeric() && pairs.contains(&(w[0], w[2])))
-}
-
-/// If a matched first-person source already states a concrete detail in the
-/// recent window, do not suppress it just because the retrieval route missed.
-pub fn recent_support(answer: &str, query: &str, history: &[yq_core::message::Message]) -> bool {
-    let extra: Vec<_> = yq_memory::search::bigrams(answer)
-        .into_iter()
-        .filter(|k| k.chars().count() >= 2 && !query.contains(k.as_str()))
-        .take(64)
-        .collect();
-    history
-        .iter()
-        .rev()
-        .filter(|m| m.role == yq_core::message::Role::User)
-        .take(8)
-        .filter(|m| !m.content.contains(['?', '？']) && !m.content.ends_with('吗'))
-        .any(|m| {
-            extra
-                .iter()
-                .filter(|k| m.content.contains(k.as_str()))
-                .take(2)
-                .count()
-                == 2
-        })
 }
 
 pub fn split_candidates(source: &str) -> Option<[String; 2]> {

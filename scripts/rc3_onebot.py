@@ -134,6 +134,11 @@ async def suite(binary, env, tmp):
                         print("QQ", answer, flush=True)
                     continue
                 if not phase:
+                    for user, group in [(99, None),(99,555),(11,556)]:
+                        await ws.send(json.dumps(dict(post_type="message",message_id=43,
+                            message_type="group" if group else "private",self_id=7,user_id=user,
+                            group_id=group,raw_message="/help")))
+                    await asyncio.sleep(.15)
                     body, _ = await exchange(ws, 1, "记录试验参数")
                     assert "test-Q734" in body, body
                     continue
@@ -164,6 +169,10 @@ async def suite(binary, env, tmp):
                 await asyncio.sleep(.10)
                 await exchange(ws, 10, "昨天的测试。")
                 assert "我想问的是" in REQUESTS[-1] and "昨天的测试。" in REQUESTS[-1]
+                await ws.close()
+                ws=await asyncio.wait_for(received.get(),10)
+                body,_=await exchange(ws,11,"/help")
+                assert "/usage" in body and "/stop" in body
             finally:
                 proc.terminate()
                 proc.wait(timeout=10)
@@ -178,6 +187,7 @@ def main():
     with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as model:
         env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("YQ_", "YUNQI_", "OPENAI_"))}
         env.update(HOME=tmp, YQ_LLM_API_KEY="offline", YQ_LLM_MODEL="wire",
+                   YQ_ONEBOT_ALLOW_USERS="11,12",YQ_ONEBOT_ALLOW_GROUPS="555",
                    YQ_LLM_BASE_URL=f"http://127.0.0.1:{model.server_port}/v1",
                    NO_PROXY="127.0.0.1,localhost", PGCLIENTENCODING="UTF8")
         subprocess.run(["createdb", "-h", host, "-p", env["PGPORT"], name], check=True, env=env)
@@ -198,7 +208,7 @@ def main():
                 "select count(*) from sessions where role='qq_pending'"], env=env).strip()
             assert result == b"1", result
             print("PASS: indexed reply after restart, remote reply, forwarded nodes, image boundary, "
-                  "null transport, private/group isolation, negative receipt, erasure, fragments")
+                  "null transport, private/group isolation, negative receipt, erasure, fragments, allowlist and reconnect")
         finally:
             model.shutdown()
 

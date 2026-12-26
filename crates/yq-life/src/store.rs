@@ -1000,6 +1000,64 @@ impl LifeStore {
         Ok(())
     }
 
+    /// Reserve before network I/O. Both planner and cognitive dispatch consume
+    /// the same UTC request envelope, with the planner's local-day cap on top.
+    pub(crate) async fn reserve_planner(
+        &self,
+        day: NaiveDate,
+        local_limit: i32,
+        global_limit: i32,
+    ) -> Result<Option<(NaiveDate, u32)>> {
+        let mut tx = self.pool.begin().await?;
+        let remaining=sqlx::query_scalar::<_,i32>("SELECT COALESCE(cap_model_calls,$2)-model_calls FROM life_budget_day WHERE day=$1 FOR UPDATE")
+            .bind(day).bind(local_limit).fetch_one(&mut *tx).await?;
+        for n in (1..=remaining.min(2)).rev() {
+            let date = sqlx::query_scalar::<_, NaiveDate>(
+                "INSERT INTO cognitive_daily_request_budget(day,reserved)
+                 SELECT (now() AT TIME ZONE 'UTC')::date,$1 WHERE $1<=$2
+                 ON CONFLICT(day) DO UPDATE SET reserved=cognitive_daily_request_budget.reserved+$1
+                 WHERE cognitive_daily_request_budget.reserved<=$2-$1 RETURNING day",
+            )
+            .bind(n)
+            .bind(global_limit)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some(utc_day) = date {
+                sqlx::query("UPDATE life_budget_day SET model_calls=model_calls+$2 WHERE day=$1")
+                    .bind(day)
+                    .bind(n)
+                    .execute(&mut *tx)
+                    .await?;
+                tx.commit().await?;
+                return Ok(Some((utc_day, n as u32)));
+            }
+        }
+        Ok(None)
+    }
+
+    pub(crate) async fn settle_planner(
+        &self,
+        day: NaiveDate,
+        utc_day: NaiveDate,
+        unused: u32,
+        tokens: i64,
+    ) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("UPDATE life_budget_day SET model_calls=model_calls-$2,tokens_spent=tokens_spent+$3 WHERE day=$1")
+            .bind(day).bind(unused as i32).bind(tokens.max(0)).execute(&mut *tx).await?;
+        if unused > 0 {
+            sqlx::query(
+                "UPDATE cognitive_daily_request_budget SET reserved=reserved-$2 WHERE day=$1",
+            )
+            .bind(utc_day)
+            .bind(unused as i32)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// 记账一次模型调用与 token 消耗。
     pub async fn record_model_usage(
         &self,

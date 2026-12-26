@@ -20,25 +20,59 @@ pub struct SessionMap {
 }
 
 impl SessionMap {
-    /// 打开（不存在则创建空表）。
-    pub fn open(path: impl AsRef<Path>) -> Self {
+    /// Strict open for services: a corrupt identity mapping must not be
+    /// interpreted as "first start" and overwritten on the next message.
+    pub fn try_open(path: impl AsRef<Path>) -> std::io::Result<Self> {
         let path = path.as_ref().to_path_buf();
-        let map = match std::fs::read_to_string(&path) {
-            Ok(text) => serde_json::from_str::<BTreeMap<String, Uuid>>(&text).unwrap_or_default(),
-            Err(_) => BTreeMap::new(),
+        let map = match std::fs::read(&path) {
+            Ok(data) => serde_json::from_slice::<BTreeMap<String, Uuid>>(&data)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+            Err(e) => return Err(e),
         };
-        Self { map, path }
+        if map
+            .values()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+            != map.len()
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "QQ 会话映射有重复身份，请检查备份",
+            ));
+        }
+        Ok(Self { map, path })
     }
 
-    /// 取（或新建）某个会话键对应的会话 UUID。
-    pub fn get_or_create(&mut self, key: &str) -> Uuid {
-        if let Some(id) = self.map.get(key) {
-            return *id;
+    /// Compatibility for callers that cannot propagate I/O errors. Never
+    /// overwrite a damaged map. Production callers use try_open directly.
+    pub fn open(path: impl AsRef<Path>) -> Self {
+        Self::try_open(path).unwrap_or_else(|_| {
+            tracing::error!("QQ 会话映射不可读，拒绝写回");
+            Self {
+                map: BTreeMap::new(),
+                path: PathBuf::new(),
+            }
+        })
+    }
+
+    pub fn try_get_or_create(&mut self, key: &str) -> std::io::Result<Uuid> {
+        if let Some(id) = self.get(key) {
+            return Ok(id);
         }
         let id = Uuid::new_v4();
         self.map.insert(key.to_string(), id);
-        self.save();
-        id
+        if let Err(e) = self.save() {
+            self.map.remove(key);
+            return Err(e);
+        }
+        Ok(id)
+    }
+
+    pub fn get_or_create(&mut self, key: &str) -> Uuid {
+        self.try_get_or_create(key).unwrap_or_else(|_| {
+            tracing::error!("QQ 会话映射未保存");
+            *self.map.entry(key.to_owned()).or_insert_with(Uuid::new_v4)
+        })
     }
 
     /// 仅查询，不新建。
@@ -48,8 +82,19 @@ impl SessionMap {
 
     /// 重置某个会话（下次说话开新会话）。
     pub fn reset(&mut self, key: &str) {
-        self.map.remove(key);
-        self.save();
+        if self.try_reset(key).is_err() {
+            tracing::error!("QQ 会话重置未保存");
+        }
+    }
+
+    pub fn try_reset(&mut self, key: &str) -> std::io::Result<()> {
+        if let Some(old) = self.map.remove(key)
+            && let Err(e) = self.save()
+        {
+            self.map.insert(key.to_string(), old);
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// 当前会话数量。
@@ -63,17 +108,24 @@ impl SessionMap {
     }
 
     /// 落盘（原子写：先写临时文件再 rename）。
-    fn save(&self) {
+    fn save(&self) -> std::io::Result<()> {
+        use std::io::Write;
+        if self.path.as_os_str().is_empty() {
+            return Err(std::io::Error::other("没有可写会话映射"));
+        }
         if let Some(parent) = self.path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+            std::fs::create_dir_all(parent)?;
         }
-        let Ok(text) = serde_json::to_string_pretty(&self.map) else {
-            return;
-        };
-        let tmp = self.path.with_extension("json.tmp");
-        if std::fs::write(&tmp, text).is_ok() {
-            let _ = std::fs::rename(&tmp, &self.path);
+        let bytes = serde_json::to_vec_pretty(&self.map)?;
+        let tmp = self.path.with_extension(format!("{}.tmp", Uuid::new_v4()));
+        let mut file = std::fs::File::create_new(&tmp)?;
+        let result = file.write_all(&bytes).and_then(|_| file.sync_all());
+        drop(file);
+        let result = result.and_then(|_| std::fs::rename(&tmp, &self.path));
+        if result.is_err() {
+            let _ = std::fs::remove_file(tmp);
         }
+        result
     }
 }
 
@@ -90,6 +142,17 @@ mod tests {
         ));
         let _ = std::fs::remove_file(&p);
         p
+    }
+
+    #[test]
+    fn damaged_map_is_not_replaced_on_next_message() {
+        let path = tmp_path("damaged");
+        std::fs::write(&path, "truncated").unwrap();
+        assert!(SessionMap::try_open(&path).is_err());
+        let mut map = SessionMap::open(&path);
+        map.get_or_create("private:7");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "truncated");
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

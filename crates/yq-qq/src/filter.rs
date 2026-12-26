@@ -196,6 +196,17 @@ mod tests {
     }
 
     #[test]
+    fn mention_must_use_the_complete_qq_number() {
+        assert!(!is_mentioned("[CQ:at,qq=123456]", 123));
+        assert!(is_mentioned("[CQ:at,qq=123,name=abc]", 123));
+        let ev = group_event("[CQ:at,qq=123456] 你好");
+        assert!(matches!(
+            TriggerPolicy::default().decide(&ev, 123),
+            TriggerDecision::Ignore { .. }
+        ));
+    }
+
+    #[test]
     fn group_message_with_command_prefix_triggers() {
         let policy = TriggerPolicy::default();
         let d = policy.decide(&group_event("/help"), 1905278430);

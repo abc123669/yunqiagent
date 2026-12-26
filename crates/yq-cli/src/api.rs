@@ -218,8 +218,9 @@ struct Bucket {
 struct RateLimiter {
     rate: RateLimit,
     buckets: Mutex<HashMap<String, Bucket>>,
-    /// 最多记住多少个会话的桶。超了丢最久没动的那个（LRU），
-    /// 免得标签数量和内存一起无上限增长。
+    /// Keep a bounded second tier for displaced, still depleted buckets.
+    cooling: Mutex<HashMap<String, Bucket>>,
+    /// Bound each tier independently. Reject excess new labels until refill.
     max_tracked: usize,
 }
 
@@ -228,6 +229,7 @@ impl RateLimiter {
         Self {
             rate,
             buckets: Mutex::new(HashMap::new()),
+            cooling: Mutex::new(HashMap::new()),
             max_tracked: 64,
         }
     }
@@ -238,14 +240,35 @@ impl RateLimiter {
         let per_second = self.rate.per_second.max(0.0);
         let mut buckets = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
         if buckets.len() >= self.max_tracked && !buckets.contains_key(session) {
-            // 桶只增不减会跟会话标签一样没有上限：丢掉最久没动的那一个。
-            // 被丢掉的标签下次进来就是一个满桶，等于重新开始限流。
-            if let Some(oldest) = buckets
-                .iter()
-                .min_by_key(|(_, bucket)| bucket.last)
-                .map(|(name, _)| name.clone())
-            {
-                buckets.remove(&oldest);
+            let mut cooling = self.cooling.lock().unwrap_or_else(|e| e.into_inner());
+            let full = |bucket: &Bucket| {
+                bucket.tokens
+                    + now.saturating_duration_since(bucket.last).as_secs_f64() * per_second
+                    >= burst
+            };
+            cooling.retain(|_, v| !full(v));
+            buckets.retain(|_, v| !full(v));
+            let prior = cooling.remove(session);
+            if buckets.len() >= self.max_tracked {
+                if cooling.len() >= self.max_tracked {
+                    return Some(Duration::from_secs(1));
+                }
+                if let Some(oldest) = buckets
+                    .iter()
+                    .min_by_key(|(_, b)| b.last)
+                    .map(|(s, _)| s.clone())
+                    && let Some(old) = buckets.remove(&oldest)
+                {
+                    cooling.insert(oldest, old);
+                }
+            }
+            if let Some(prior) = prior {
+                buckets.insert(session.to_owned(), prior);
+            }
+        } else if !buckets.contains_key(session) {
+            let mut cooling = self.cooling.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(prior) = cooling.remove(session) {
+                buckets.insert(session.to_owned(), prior);
             }
         }
         let bucket = buckets.entry(session.to_string()).or_insert(Bucket {
@@ -462,7 +485,11 @@ async fn accept_loop(
             Err(e) => {
                 // 套接字或文件句柄耗尽时，accept 可能连续立即报错。
                 delay = next_accept_delay(delay);
-                tracing::debug!(?delay, "serve-api 接受连接失败（稍后继续监听）: {e}");
+                tracing::debug!(
+                    ?delay,
+                    "serve-api 接受连接失败（稍后继续监听）: {}",
+                    yq_redact::redact_secrets(&e.to_string())
+                );
                 tokio::time::sleep(delay).await;
                 continue;
             }
@@ -496,7 +523,10 @@ async fn accept_loop(
                 None => {
                     let mut stream = stream;
                     if let Err(e) = handle_connection(&mut stream, server).await {
-                        tracing::debug!("serve-api 处理 {peer} 的连接失败: {e}");
+                        tracing::debug!(
+                            "serve-api 处理 {peer} 的连接失败: {}",
+                            yq_redact::redact_secrets(&e.to_string())
+                        );
                     }
                     // 关得干净：TLS 会话要发 close_notify，明文也无害。
                     let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, stream.shutdown()).await;
@@ -504,7 +534,10 @@ async fn accept_loop(
                 Some(acceptor) => {
                     if let Some(mut stream) = tls_accept(acceptor, stream, peer).await {
                         if let Err(e) = handle_connection(&mut stream, server).await {
-                            tracing::debug!("serve-api 处理 {peer} 的 TLS 连接失败: {e}");
+                            tracing::debug!(
+                                "serve-api 处理 {peer} 的 TLS 连接失败: {}",
+                                yq_redact::redact_secrets(&e.to_string())
+                            );
                         }
                         let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, stream.shutdown()).await;
                     }
@@ -553,7 +586,10 @@ async fn tls_accept(
     match tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await {
         Ok(Ok(stream)) => Some(stream),
         Ok(Err(e)) => {
-            tracing::debug!("serve-api TLS 握手失败 {peer}: {e}");
+            tracing::debug!(
+                "serve-api TLS 握手失败 {peer}: {}",
+                yq_redact::redact_secrets(&e.to_string())
+            );
             None
         }
         Err(_) => {
@@ -644,7 +680,10 @@ where
                 }
                 Err(error) => {
                     // 目录路径不出去：只记日志。
-                    tracing::warn!("serve-api 读收件箱失败: {error}");
+                    tracing::warn!(
+                        "serve-api 读收件箱失败: {}",
+                        yq_redact::redact_secrets(&error.to_string())
+                    );
                     write_response(
                         stream,
                         500,
@@ -727,12 +766,16 @@ where
                 .await
             {
                 Ok(reply) => {
+                    let reply = yq_qq::sanitize::for_user(&reply, &payload.message);
                     let body = json!({"reply": reply, "session": payload.session }).to_string();
                     write_response(stream, 200, Vec::new(), body.as_bytes()).await?;
                 }
                 Err(e) => {
                     // 失败原因只进日志：里面可能带 provider 原文与内部路径。
-                    tracing::warn!("serve-api 处理消息失败: {e}");
+                    tracing::warn!(
+                        "serve-api 处理消息失败: {}",
+                        yq_redact::redact_secrets(&e.to_string())
+                    );
                     write_response(stream, 500, Vec::new(), b"{\"error\":\"agent failed\"}\n")
                         .await?;
                 }
@@ -901,16 +944,31 @@ pub fn parse_head(text: &str) -> Result<Head, u16> {
 
     let mut authorization: Option<String> = None;
     let mut content_length: usize = 0;
+    let mut seen = std::collections::HashSet::new();
     for line in lines {
         if line.is_empty() {
             continue;
         }
         let (name, value) = line.split_once(':').ok_or(400u16)?;
-        let name = name.trim().to_ascii_lowercase();
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+            || value.bytes().any(|b| (b < 32 && b != 9) || b == 127)
+        {
+            return Err(400);
+        }
+        let name = name.to_ascii_lowercase();
+        if !seen.insert(name.clone()) {
+            return Err(400);
+        }
         let value = value.trim();
         match name.as_str() {
             "authorization" => authorization = Some(value.to_string()),
             "content-length" => {
+                if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(400);
+                }
                 content_length = value.parse::<usize>().map_err(|_| 400u16)?;
             }
             "transfer-encoding" => {
@@ -1569,6 +1627,23 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_or_ambiguous_headers_fail_closed() {
+        for headers in [
+            "Authorization: A\r\nauthorization: B",
+            "Content-Length: 1\r\ncOnTeNt-LeNgTh: 1",
+            "Host: a\r\nHost: b",
+            "Content-Length : 5",
+            "Content-Length: +3",
+            "X-Lark-Signature: a\r\nX-Lark-Signature: b",
+        ] {
+            assert_eq!(
+                parse_head(&format!("POST / HTTP/1.1\r\n{headers}\r\n\r\n")).unwrap_err(),
+                400
+            );
+        }
+    }
+
+    #[test]
     fn rate_limiter_refills_over_time_and_caps_at_burst() {
         let limiter = RateLimiter::new(RateLimit {
             burst: 2.0,
@@ -1592,6 +1667,23 @@ mod tests {
         assert!(limiter.acquire("phone", later).is_none());
         assert!(limiter.acquire("phone", later).is_none());
         assert!(limiter.acquire("phone", later).is_some());
+    }
+
+    #[test]
+    fn label_churn_does_not_reset_depleted_buckets() {
+        let l = RateLimiter::new(RateLimit {
+            burst: 1.0,
+            per_second: 1.0,
+        });
+        let start = Instant::now();
+        for i in 0..128 {
+            assert!(l.acquire(&format!("s{i}"), start).is_none());
+        }
+        assert!(l.acquire("new", start).is_some());
+        for i in 0..128 {
+            assert!(l.acquire(&format!("s{i}"), start).is_some());
+        }
+        assert!(l.acquire("new", start + Duration::from_secs(1)).is_none());
     }
 
     #[test]

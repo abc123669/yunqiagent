@@ -114,38 +114,35 @@ impl Inbox {
                 break;
             }
             let path = self.dir.join(&name);
-            let content = match fs::read(&path) {
-                Ok(bytes) => bytes,
-                // 刚被清理掉的文件：跳过，不失败
-                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-                Err(err) => return Err(err),
+            use std::io::{BufRead, BufReader, Seek, SeekFrom};
+            let mut file = match fs::File::open(&path) {
+                Ok(file) => file,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
             };
             let offset = state
                 .files
                 .get(&name)
                 .copied()
                 .unwrap_or(0)
-                .min(content.len() as u64) as usize;
-            let tail = &content[offset..];
-            // 只消费到最后一个换行：末尾的半行可能正在写入
-            let complete_end = match tail.iter().rposition(|b| *b == b'\n') {
-                Some(pos) => pos + 1,
-                None => continue,
-            };
-            let text = String::from_utf8_lossy(&tail[..complete_end]);
-            let mut cursor = offset as u64;
-            for line in text.split_inclusive('\n') {
-                if out.len() >= limit {
+                .min(file.metadata()?.len());
+            file.seek(SeekFrom::Start(offset))?;
+            let mut reader = BufReader::new(file);
+            let mut cursor = offset;
+            let mut line = Vec::new();
+            while out.len() < limit {
+                line.clear();
+                let n = reader.read_until(b'\n', &mut line)?;
+                if n == 0 || !line.ends_with(b"\n") {
                     break;
                 }
-                cursor += line.len() as u64;
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
+                cursor += n as u64;
+                let value = String::from_utf8_lossy(&line);
+                if !value.trim().is_empty() {
+                    out.push(value.trim().to_owned());
                 }
-                out.push(trimmed.to_string());
             }
-            if cursor > offset as u64 {
+            if cursor > offset {
                 state.files.insert(name, cursor);
                 changed = true;
             }

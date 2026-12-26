@@ -102,6 +102,15 @@ impl SharedResources {
             .and_then(|url| {
                 match sqlx::postgres::PgPoolOptions::new()
                     .max_connections(DISTRIBUTED_MAX_CONNECTIONS)
+                    .acquire_timeout(std::time::Duration::from_secs(8))
+                    .after_connect(|conn, _| {
+                        Box::pin(async move {
+                            sqlx::query("SET statement_timeout='15s'")
+                                .execute(conn)
+                                .await?;
+                            Ok(())
+                        })
+                    })
                     .connect_lazy(url.trim())
                 {
                     Ok(pool) => Some(pool),

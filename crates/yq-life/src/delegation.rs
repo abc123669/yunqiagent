@@ -270,6 +270,68 @@ pub struct PersistDelegationOutcome {
     pub distributed_task_id: Option<Uuid>,
 }
 
+/// Never infer a worker ID from the basename of an operator path. A legacy
+/// absolute path must map to a single registered root and that ID must not
+/// designate a different root on another worker. Explicit IDs are portable.
+fn resolve_inventory(requested: &str, rows: &[(String, String)]) -> Option<(String, String)> {
+    let req = normalize_scope_path(requested)?;
+    let absolute = req.starts_with('/') || req.as_bytes().get(1) == Some(&b':');
+    let mut result = None;
+    for (id, path) in rows {
+        if id.trim().is_empty()
+            || id.contains(['/', '\\', ':'])
+            || matches!(id.as_str(), "." | "..")
+        {
+            continue;
+        }
+        let root = if absolute {
+            let Some(root) = normalize_scope_path(path.trim_start_matches(r"\\?\")) else {
+                continue;
+            };
+            root
+        } else {
+            id.clone()
+        };
+        let relative = if req == root {
+            "."
+        } else if let Some(suffix) = req.strip_prefix(&root).and_then(|s| s.strip_prefix('/')) {
+            suffix
+        } else {
+            continue;
+        };
+        if relative.contains(':')
+            || relative.starts_with('/')
+            || relative.split('/').any(|s| s.is_empty() || s == "..")
+        {
+            return None;
+        }
+        if absolute && rows.iter().any(|(other, p)| other == id && p != path) {
+            return None;
+        }
+        let next = (id.clone(), relative.to_owned());
+        if result.as_ref().is_some_and(|old| old != &next) {
+            return None;
+        }
+        result = Some(next);
+    }
+    result
+}
+
+async fn registered_workspace(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    requested: &str,
+) -> Result<Option<(String, String)>, sqlx::Error> {
+    let rows = sqlx::query_as::<_, (String, String)>(
+        "SELECT DISTINCT item->>'workspace_id', item->>'local_path' FROM distributed_workers
+         CROSS JOIN LATERAL jsonb_array_elements(workspaces) AS item
+         WHERE status <> 'revoked' AND item->>'available'='true'
+         AND item->>'workspace_id' IS NOT NULL AND item->>'local_path' IS NOT NULL",
+    )
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(resolve_inventory(requested, &rows))
+}
+
 /// 在事务内复核策略、配额与事件租约，保存委托草案；当 `auto_submit = true` 时原子入队到 `distributed_tasks`。
 pub async fn persist_delegation(
     pool: &PgPool,
@@ -291,10 +353,12 @@ pub async fn persist_delegation(
 
     let active_event = sqlx::query_scalar::<_, Uuid>(
         "SELECT id FROM cognitive_events
-         WHERE id = $1 AND attempt = $2 AND status = 'running' AND lease_until > now() FOR UPDATE",
+         WHERE id = $1 AND attempt = $2 AND status = 'running' AND lease_until > now() AND goal_id=$3 AND fact_revision=$4 FOR UPDATE",
     )
     .bind(event_id)
     .bind(attempt)
+    .bind(goal_id)
+    .bind(fact_revision)
     .fetch_optional(&mut *tx)
     .await?;
     if active_event.is_none() {
@@ -325,6 +389,9 @@ pub async fn persist_delegation(
     .fetch_one(&mut *tx)
     .await?;
 
+    sqlx::query("SELECT pg_advisory_xact_lock(7142312363)")
+        .execute(&mut *tx)
+        .await?;
     let daily_delegations: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM cognitive_task_delegations
          WHERE created_at >= date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'
@@ -351,6 +418,18 @@ pub async fn persist_delegation(
         });
     }
 
+    let Some((workspace_id, workdir)) = registered_workspace(&mut tx, &draft.workspace).await?
+    else {
+        let code = "DELEGATION_WORKSPACE_UNRESOLVED";
+        finish_event(&mut tx, event_id, "quiet", code).await?;
+        tx.commit().await?;
+        return Ok(PersistDelegationOutcome {
+            status: "quiet",
+            result_code: code,
+            delegation_id: None,
+            distributed_task_id: None,
+        });
+    };
     let delegation_id = Uuid::new_v4();
     let mut distributed_task_id: Option<Uuid> = None;
     let delegation_status = if policy.auto_submit {
@@ -358,15 +437,16 @@ pub async fn persist_delegation(
         let idem_key = format!("cog-del-{delegation_id}");
         sqlx::query(
             "INSERT INTO distributed_tasks
-                (task_id, idempotency_key, created_by, goal, requested_workdir, preferred_executor, timeout_seconds, status)
-             VALUES ($1, $2, 'cognitive_autonomy', $3, $4, $5, $6, 'queued')",
+                (task_id, idempotency_key, created_by, goal, requested_workdir, preferred_executor, timeout_seconds, workspace_id, status)
+             VALUES ($1, $2, 'cognitive_autonomy', $3, $4, $5, $6, $7, 'queued')",
         )
         .bind(task_id)
         .bind(&idem_key)
         .bind(&draft.task_goal)
-        .bind(&draft.workspace)
+        .bind(workdir)
         .bind(&draft.executor_id)
         .bind(draft.timeout_seconds)
+        .bind(workspace_id)
         .execute(&mut *tx)
         .await?;
         distributed_task_id = Some(task_id);
@@ -467,19 +547,33 @@ pub async fn approve_delegation(
         return Ok(None);
     };
 
+    let allowed=sqlx::query_scalar::<_,Vec<String>>(
+        "SELECT p.allowed_workspaces FROM agent_goal_delegation_policies p
+         JOIN cognitive_task_delegations d ON d.source_goal_id=p.goal_id
+         JOIN agent_goals g ON g.id=p.goal_id
+         WHERE d.id=$1 AND g.status='active' AND p.enabled AND d.executor_id=ANY(p.allowed_executors)
+         AND d.timeout_seconds<=p.max_timeout_seconds FOR SHARE OF p,g")
+         .bind(delegation_id).fetch_optional(&mut *tx).await?;
+    if !allowed.is_some_and(|paths| workspace_allowed(&workspace, &paths)) {
+        return Ok(None);
+    }
+    let Some((workspace_id, workdir)) = registered_workspace(&mut tx, &workspace).await? else {
+        return Ok(None);
+    };
     let task_id = Uuid::new_v4();
     let idem_key = format!("cog-del-{delegation_id}");
     sqlx::query(
         "INSERT INTO distributed_tasks
-            (task_id, idempotency_key, created_by, goal, requested_workdir, preferred_executor, timeout_seconds, status)
-         VALUES ($1, $2, 'operator_approved_delegation', $3, $4, $5, $6, 'queued')",
+            (task_id, idempotency_key, created_by, goal, requested_workdir, preferred_executor, timeout_seconds, workspace_id, status)
+         VALUES ($1, $2, 'operator_approved_delegation', $3, $4, $5, $6, $7, 'queued')",
     )
     .bind(task_id)
     .bind(&idem_key)
     .bind(&task_goal)
-    .bind(&workspace)
+    .bind(workdir)
     .bind(&executor_id)
     .bind(timeout_seconds)
+    .bind(workspace_id)
     .execute(&mut *tx)
     .await?;
 
@@ -584,6 +678,65 @@ pub async fn reject_goal_proposal(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn worker_inventory_rejects_ambiguous_paths_and_understands_workspace_ids() {
+        let mut rows = vec![("repo".into(), r"\\?\E:\dev\repo".into())];
+        assert_eq!(
+            resolve_inventory("E:/dev/repo/docs", &rows),
+            Some(("repo".into(), "docs".into()))
+        );
+        assert_eq!(
+            resolve_inventory("repo", &rows),
+            Some(("repo".into(), ".".into()))
+        );
+        assert!(resolve_inventory("repo/../bad", &rows).is_none());
+        assert!(resolve_inventory("repo/C:/bad", &rows).is_none());
+        assert!(resolve_inventory("repo-other", &rows).is_none());
+        rows.push(("repo".into(), "/opt/other".into()));
+        assert!(resolve_inventory("E:/dev/repo", &rows).is_none());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires fresh YQ_TEST_DATABASE_URL"]
+    async fn delegated_tasks_bind_registered_id_for_approval_and_auto_submit() {
+        let pool = yq_db::connect(&std::env::var("YQ_TEST_DATABASE_URL").unwrap())
+            .await
+            .unwrap();
+        yq_db::run_migrations(&pool).await.unwrap();
+        sqlx::query(r#"INSERT INTO distributed_workers(worker_id,display_name,operating_system,architecture,hostname,protocol_version,workspaces)
+            VALUES($1,'fixture','linux','x64','fixture',1,'[{"workspace_id":"repo","local_path":"/srv/yunqiagent","available":true}]')"#)
+            .bind(Uuid::new_v4()).execute(&pool).await.unwrap();
+        for auto in [false, true] {
+            let mut policy = sample_policy();
+            policy.auto_submit = auto;
+            let goal = policy.goal_id;
+            sqlx::query("INSERT INTO agent_goals(id,title,completion_condition,priority,status) VALUES($1,'fixture','done',1,'active')")
+                .bind(goal).execute(&pool).await.unwrap();
+            sqlx::query("INSERT INTO agent_goal_checks(goal_id,subject,predicate,expected) VALUES($1,'s','p','true')")
+                .bind(goal).execute(&pool).await.unwrap();
+            allow_delegation(&pool, &policy).await.unwrap();
+            let event = Uuid::new_v4();
+            sqlx::query("INSERT INTO cognitive_events(id,source,goal_id,priority,status,attempt,lease_until)
+                         VALUES($1,'authorization',$2,1,'running',1,now()+interval '5 minutes')")
+                .bind(event).bind(goal).execute(&pool).await.unwrap();
+            let out = persist_delegation(&pool, event, 1, goal, 0, sample_draft())
+                .await
+                .unwrap();
+            let id = if auto {
+                out.distributed_task_id.unwrap()
+            } else {
+                approve_delegation(&pool, out.delegation_id.unwrap())
+                    .await
+                    .unwrap()
+                    .unwrap()
+            };
+            let workdir=sqlx::query_scalar::<_,String>("SELECT requested_workdir FROM distributed_tasks WHERE task_id=$1 AND status='queued' AND workspace_id=ANY($2)")
+                .bind(id).bind(vec!["repo"]).fetch_one(&pool).await.unwrap();
+            assert_eq!(workdir, "crates/yq-life");
+        }
+        pool.close().await;
+    }
+
     use super::*;
     use serde_json::json;
 

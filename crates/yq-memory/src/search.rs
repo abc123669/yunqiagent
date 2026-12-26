@@ -564,17 +564,21 @@ impl Searcher {
                 LIMIT $3
             ),
             subwin AS (
-                -- 子串路窗口：id 倒序（分区表上 id 全局递增，等价于插入序）。
-                -- 不在 SQL 里按 bigram 过滤：参数个数不定，LIKE 拼接不可扩展，
-                -- 且无 pg_trgm 索引可用；拉窗口进 Rust 打分（见模块头上限说明）。
-                SELECT id, kind, content, COALESCE(importance, 0.5) AS importance, created_at,
-                       COALESCE(meta->>'verification' = 'unverified', FALSE) AS unverified, 3 AS route,
-                       row_number() OVER (ORDER BY id DESC) AS route_rank
-                FROM memories
-                WHERE (expires_at IS NULL OR expires_at > now())
-                  AND ($5::text IS NULL OR scope = $5)
-                ORDER BY id DESC
-                LIMIT $4
+                -- Include the bounded hot tail and up to 64 matching older
+                -- rows. Both routes obey the same scope and expiry predicates.
+                SELECT id,kind,content,coalesce(importance,0.5) AS importance,created_at,
+                    coalesce(meta->>'verification'='unverified',false) AS unverified, 3 AS route,
+                    row_number() OVER(ORDER BY id DESC) AS route_rank FROM (
+                    (SELECT id,kind,content,importance,created_at,meta FROM memories
+                      WHERE (expires_at IS NULL OR expires_at>now()) AND ($5::text IS NULL OR scope=$5)
+                      ORDER BY id DESC LIMIT $4)
+                    UNION
+                    (SELECT id,kind,content,importance,created_at,meta FROM memories
+                      WHERE (expires_at IS NULL OR expires_at>now()) AND ($5::text IS NULL OR scope=$5)
+                      AND yq_context_terms(content) && yq_context_terms($1)
+                      ORDER BY (strpos(lower(content),lower($1))>0) DESC,
+                      cardinality(ARRAY(SELECT unnest(yq_context_terms(content)) INTERSECT SELECT unnest(yq_context_terms($1)))) DESC,id DESC LIMIT 64)
+                ) AS matches
             )
             SELECT id, kind, content, importance, created_at, route, route_rank, unverified
             FROM (

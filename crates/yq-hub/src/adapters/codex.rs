@@ -105,7 +105,13 @@ pub fn map_codex_line(line: &str, state: &mut CodexStreamState) -> CodexLineOutc
                 let text = extract_agent_message(&value);
                 if !text.is_empty() {
                     let safe = redact_secrets(&text);
-                    state.final_text.push_str(&safe);
+                    let mut take = safe
+                        .len()
+                        .min(super::OUTPUT_LIMIT.saturating_sub(state.final_text.len()));
+                    while !safe.is_char_boundary(take) {
+                        take -= 1;
+                    }
+                    state.final_text.push_str(&safe[..take]);
                     outcome.text_delta = Some(safe.clone());
                     outcome.events.push(ExecutorEvent::TextDelta { text: safe });
                 }
@@ -218,6 +224,7 @@ fn extract_agent_message(value: &Value) -> String {
 /// 一次运行的内部记录：泵协程与查询路径共享。
 #[derive(Debug)]
 struct RunRecord {
+    event_bytes: usize,
     state: ExecutionState,
     session_id: Option<String>,
     exit_code: Option<i32>,
@@ -236,6 +243,7 @@ impl Default for RunRecord {
             session_id: None,
             exit_code: None,
             last_output_at: None,
+            event_bytes: 0,
             events: Vec::new(),
             final_text: String::new(),
             stream_failure: None,
@@ -423,6 +431,23 @@ impl CodexAdapter {
     }
 }
 
+async fn bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+) -> std::io::Result<Option<String>> {
+    use tokio::io::AsyncReadExt;
+    let mut bytes = Vec::new();
+    let n = reader
+        .take((super::FRAME_LIMIT + 1) as u64)
+        .read_until(b'\n', &mut bytes)
+        .await?;
+    if n == 0 {
+        return Ok(None);
+    }
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
 /// stdout 泵：逐行映射 → local seq 缓冲；超时 kill（对齐 runner.rs deadline）。
 async fn pump(
     execution_id: ExecutionId,
@@ -433,7 +458,7 @@ async fn pump(
     deadline_seconds: u64,
 ) {
     let stderr_task = tokio::spawn(read_capped(stderr, 64 * 1024));
-    let mut lines = BufReader::new(stdout).lines();
+    let mut lines = BufReader::new(stdout);
     let deadline = tokio::time::sleep(std::time::Duration::from_secs(deadline_seconds));
     tokio::pin!(deadline);
     let mut timed_out = false;
@@ -445,7 +470,7 @@ async fn pump(
                 kill(&children, execution_id).await;
                 break;
             }
-            line = lines.next_line() => match line {
+            line = bounded_line(&mut lines) => match line {
                 Ok(Some(line)) => {
                     // 超长行视为协议异常（对齐 runner.rs 1MB 上限），保守杀。
                     if line.len() > 1024 * 1024 {
@@ -457,7 +482,7 @@ async fn pump(
                         break;
                     }
                     let mut guard = runs.lock().await;
-                    let record = guard.entry(execution_id).or_default();
+                    let Some(record) = guard.get_mut(&execution_id) else {break;};
                     let mut st = CodexStreamState {
                         session_id: record.session_id.clone(),
                         final_text: std::mem::take(&mut record.final_text),
@@ -469,9 +494,14 @@ async fn pump(
                     record.stream_failure = st.stream_failure;
                     drop(guard);
                     let now = Utc::now();
+                    let mut overflow=false;
                     for event in outcome.events {
-                        push_event(&runs, execution_id, event, Some(now)).await;
+                        if !push_event(&runs, execution_id, event, Some(now)).await {
+                            overflow=true;
+                            break;
+                        }
                     }
+                    if overflow {kill(&children,execution_id).await;break;}
                 }
                 Ok(None) => break,
                 Err(_) => {
@@ -544,7 +574,15 @@ async fn pump(
             }
         }
     };
-    let stderr_bytes = stderr_task.await.unwrap_or_default();
+    let mut stderr_task = stderr_task;
+    let stderr_bytes =
+        match tokio::time::timeout(std::time::Duration::from_secs(2), &mut stderr_task).await {
+            Ok(result) => result.unwrap_or_default(),
+            Err(_) => {
+                stderr_task.abort();
+                Vec::new()
+            }
+        };
     let stderr_tail = String::from_utf8_lossy(&stderr_bytes).to_string();
 
     let mut guard = runs.lock().await;
@@ -606,9 +644,15 @@ async fn push_event(
     execution_id: ExecutionId,
     event: ExecutorEvent,
     at: Option<DateTime<Utc>>,
-) {
+) -> bool {
     let mut guard = runs.lock().await;
-    let record = guard.entry(execution_id).or_default();
+    let Some(record) = guard.get_mut(&execution_id) else {
+        return false;
+    };
+    if !super::within_budget(record.events.len(), &mut record.event_bytes, &event) {
+        record.stream_failure = Some("event/output limit exceeded".into());
+        return false;
+    }
     record.last_output_at = at.or(record.last_output_at);
     if let ExecutorEvent::SessionIdentified { session_id } = &event {
         record.session_id = Some(session_id.clone());
@@ -618,6 +662,7 @@ async fn push_event(
     }
     let seq = record.events.len() as u64 + 1;
     record.events.push((seq, event));
+    true
 }
 
 async fn kill(children: &Arc<Mutex<HashMap<ExecutionId, Child>>>, execution_id: ExecutionId) {
@@ -764,6 +809,10 @@ impl AgentExecutor for CodexAdapter {
 
 #[async_trait]
 impl crate::manager::HubExecutor for CodexAdapter {
+    async fn release(&self, id: ExecutionId) {
+        self.runs.lock().await.remove(&id);
+        self.pids.lock().await.remove(&id);
+    }
     /// 重启接管核验用 pid：spawn 时记录，进程回收后仍可查（历史值，
     /// 由 SystemLiveness 现场判活兜底）。
     async fn pid_of(&self, execution_id: ExecutionId) -> Option<u32> {
@@ -773,6 +822,36 @@ impl crate::manager::HubExecutor for CodexAdapter {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn release_drops_records_and_late_events_cannot_recreate_them() {
+        use crate::manager::HubExecutor;
+        let adapter = CodexAdapter::default();
+        let id = Uuid::new_v4();
+        adapter.runs.lock().await.insert(id, RunRecord::default());
+        adapter.pids.lock().await.insert(id, 42);
+        adapter.release(id).await;
+        assert!(
+            !push_event(
+                &adapter.runs,
+                id,
+                ExecutorEvent::Progress {
+                    summary: "late".into()
+                },
+                None
+            )
+            .await
+        );
+        assert!(adapter.runs.lock().await.is_empty() && adapter.pids.lock().await.is_empty());
+        let data = vec![b'x'; 2 * super::super::FRAME_LIMIT];
+        assert_eq!(
+            bounded_line(&mut data.as_slice())
+                .await
+                .unwrap()
+                .unwrap()
+                .len(),
+            super::super::FRAME_LIMIT + 1
+        );
+    }
     use super::*;
 
     fn state() -> CodexStreamState {

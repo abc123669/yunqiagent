@@ -53,6 +53,9 @@ pub const DEFAULT_FETCH_MAX_BYTES: usize = 128 * 1024;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LifeConfig {
+    /// A damaged configuration must stay closed across a second environment pass.
+    #[serde(skip)]
+    pub safety_hold: bool,
     /// 总开关。**默认 false**（不默认开启）。
     pub enabled: bool,
     /// 唤醒间隔（分钟）。
@@ -131,6 +134,7 @@ impl Default for LifeCaps {
 impl Default for LifeConfig {
     fn default() -> Self {
         Self {
+            safety_hold: false,
             enabled: false,
             interval_minutes: DEFAULT_INTERVAL_MIN,
             jitter_ratio: DEFAULT_JITTER_RATIO,
@@ -149,6 +153,15 @@ impl Default for LifeConfig {
 }
 
 impl LifeConfig {
+    pub fn paused_on_error() -> Self {
+        Self {
+            enabled: false,
+            safety_hold: true,
+            mode: "paused".into(),
+            ..Self::default()
+        }
+    }
+
     /// 从配置文件加载 `[life]` 段（读不到文件 → 默认值 + env 覆盖）。
     ///
     /// 整份 TOML 用 `toml::Value` 承载：本 crate 不拥有全量 AppConfig
@@ -156,27 +169,22 @@ impl LifeConfig {
     pub fn load_from(path: &Path) -> Self {
         match std::fs::read_to_string(path) {
             Ok(text) => Self::parse_toml_str(&text),
-            Err(_) => {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 tracing::debug!("未找到 {}，life 配置使用默认值", path.display());
                 let mut cfg = Self::default();
                 cfg.apply_env_overrides();
+                cfg.normalize();
                 cfg
             }
+            Err(_) => Self::paused_on_error(),
         }
     }
 
     /// 从 TOML 全文解析 `[life]` 段。
     pub fn parse_toml_str(text: &str) -> Self {
-        let fallback = || {
-            let mut cfg = Self::default();
-            cfg.normalize();
-            cfg.apply_env_overrides();
-            cfg.normalize();
-            cfg
-        };
         let Ok(parsed) = toml::from_str::<toml::Value>(text) else {
             tracing::warn!("[life] TOML 解析失败，回退默认值（enabled=false）");
-            return fallback();
+            return Self::paused_on_error();
         };
         let life_val = parsed
             .get("life")
@@ -189,9 +197,9 @@ impl LifeConfig {
                 cfg.normalize();
                 cfg
             }
-            Err(e) => {
-                tracing::warn!("[life] 段结构不合法（{e}），回退默认值（enabled=false）");
-                fallback()
+            Err(_) => {
+                tracing::warn!("[life] 段结构不合法，暂停自主活动");
+                Self::paused_on_error()
             }
         }
     }
@@ -208,9 +216,19 @@ impl LifeConfig {
         self.caps.model_calls = self.caps.model_calls.max(0);
         self.caps.tokens = self.caps.tokens.max(0);
         self.caps.shares = self.caps.shares.max(0);
-        if crate::types::LifeMode::parse(&self.mode).is_none() {
-            tracing::warn!("life.mode='{}' 非法，回退 full", self.mode);
-            self.mode = "full".to_string();
+        if self.safety_hold
+            || crate::types::LifeMode::parse(&self.mode).is_none()
+            || self
+                .quiet_hours
+                .as_ref()
+                .is_some_and(|w| w.to_minutes().is_none())
+        {
+            if !self.safety_hold {
+                tracing::warn!("Life 模式或勿扰设置损坏，暂停自主活动");
+            }
+            self.safety_hold = true;
+            self.enabled = false;
+            self.mode = "paused".into();
         }
         self.share_ttl_hours = self.share_ttl_hours.max(1);
         if !(0.0..=1.0).contains(&self.dedup_threshold) || self.dedup_threshold < 0.5 {
@@ -224,6 +242,9 @@ impl LifeConfig {
 
     /// 环境变量覆盖（临时调试用，不落盘）。风格照 yq-cli：`YQ_LIFE_*`。
     pub fn apply_env_overrides(&mut self) {
+        if self.safety_hold {
+            return;
+        }
         if let Ok(v) = std::env::var("YQ_LIFE_ENABLED") {
             match v.trim().to_ascii_lowercase().as_str() {
                 "1" | "true" | "yes" | "on" => self.enabled = true,
@@ -239,6 +260,10 @@ impl LifeConfig {
         if let Ok(v) = std::env::var("YQ_LIFE_MODE") {
             if crate::types::LifeMode::parse(v.trim()).is_some() {
                 self.mode = v.trim().to_string();
+            } else {
+                self.enabled = false;
+                self.safety_hold = true;
+                self.mode = "paused".into();
             }
         }
         if let Ok(v) = std::env::var("YQ_LIFE_CAP_SHARES") {
@@ -261,9 +286,15 @@ impl LifeConfig {
         cfg
     }
 
-    /// 生效的勿扰窗（分钟区间）。HH:MM 解析失败视为未配置。
+    /// 生效的勿扰窗（分钟区间）。HH:MM 解析失败时整天勿扰。
     pub fn quiet_minutes(&self) -> Option<crate::types::QuietHours> {
-        let (start_min, end_min) = self.quiet_hours.as_ref().and_then(|w| w.to_minutes())?;
+        if self.safety_hold {
+            return Some(crate::types::QuietHours {
+                start_min: 0,
+                end_min: 1440,
+            });
+        }
+        let (start_min, end_min) = self.quiet_hours.as_ref()?.to_minutes().unwrap_or((0, 1440));
         Some(crate::types::QuietHours { start_min, end_min })
     }
 }
@@ -328,11 +359,23 @@ end = "07:30"
     }
 
     #[test]
-    fn broken_mode_falls_back_to_full() {
+    fn broken_mode_pauses_even_after_an_environment_pass() {
         let mut cfg = LifeConfig::default();
         cfg.mode = "yolo".into();
+        cfg.enabled = true;
         cfg.normalize();
-        assert_eq!(cfg.mode, "full");
+        cfg.apply_env_overrides();
+        assert!(!cfg.enabled);
+        assert_eq!(cfg.mode, "paused");
+        for text in [
+            "[life]\nenabled=true\nquiet_hours=2",
+            "[life]\nenabled=true\nquiet_hours={start='25:00',end='07:00'}",
+            "broken +",
+        ] {
+            let broken = LifeConfig::parse_toml_str(text);
+            assert!(!broken.enabled && broken.safety_hold);
+            assert!(broken.quiet_minutes().unwrap().contains(800));
+        }
     }
 
     #[test]

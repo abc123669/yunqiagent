@@ -17,19 +17,19 @@ impl Memories {
         };
         let rows:Vec<(String,i64,i64,String,i64,String)>=sqlx::query_as(
             "WITH buckets AS (
-              SELECT to_char(created_at AT TIME ZONE 'UTC',$2) AS bucket, count(*) AS n,min(id) AS first_id,max(id) AS last_id
+              SELECT to_char((created_at AT TIME ZONE 'UTC') + make_interval(secs=>$5::float8),$2) AS bucket, count(*) AS n,min(id) AS first_id,max(id) AS last_id
               FROM sessions WHERE session_id=$1 AND role='user'
-                AND ($3='' OR starts_with(to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD'),$3))
+                AND ($3='' OR starts_with(to_char((created_at AT TIME ZONE 'UTC') + make_interval(secs=>$5::float8),'YYYY-MM-DD'),$3))
                 AND ($4='' OR strpos(content,$4)>0)
               GROUP BY 1 ORDER BY bucket DESC LIMIT 12
             )
             SELECT bucket,n,first_id,left(a.content,65),last_id,left(b.content,65)
             FROM buckets JOIN sessions a ON a.id=first_id JOIN sessions b ON b.id=last_id
             ORDER BY bucket DESC")
-            .bind(id).bind(fmt).bind(period).bind(topic).fetch_all(&self.pool).await?;
+            .bind(id).bind(fmt).bind(period).bind(topic).bind(chrono::Local::now().offset().local_minus_utc() as f64).fetch_all(&self.pool).await?;
         let mut out = String::new();
         for (time, n, first, a, last, b) in rows {
-            out.push_str(&format!("{time} UTC · {n} 条 · #{first} {a}"));
+            out.push_str(&format!("{time} 本地 · {n} 条 · #{first} {a}"));
             if last != first {
                 out.push_str(&format!(" … #{last} {b}"));
             }
@@ -60,14 +60,18 @@ impl Memories {
         let mut out = String::new();
         for (subject, relation, object, state, source, time, end) in rows.into_iter().rev() {
             let period = match end {
-                Some(t) => format!("到 {} 已失效", t.format("%Y-%m-%d")),
+                Some(t) => format!(
+                    "到 {} 已失效",
+                    t.with_timezone(&chrono::Local).format("%Y-%m-%d")
+                ),
                 None if state == "计划" => "仅计划，无完成证据".into(),
                 None if state == "取消" => "已取消".into(),
                 None => "最近一次本人确认".into(),
             };
             out.push_str(&format!(
-                "[#{source} {} UTC · {state} · {period}] {subject} / {relation} / {object}\n",
-                time.format("%Y-%m-%d %H:%M")
+                "[#{source} {} · {state} · {period}] {subject} / {relation} / {object}\n",
+                time.with_timezone(&chrono::Local)
+                    .format("%Y-%m-%d %H:%M %:z")
             ));
         }
         Ok(out)

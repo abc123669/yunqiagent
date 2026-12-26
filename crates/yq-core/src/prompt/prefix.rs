@@ -18,6 +18,8 @@ pub struct StaticPrefix {
     text: String,
     /// 固定区 SHA256（十六进制小写）
     sha256: String,
+    registry: Option<std::ops::Range<usize>>,
+    protocol_end: usize,
 }
 
 impl StaticPrefix {
@@ -41,6 +43,33 @@ impl StaticPrefix {
         persona: &Persona,
         static_rules: &str,
     ) -> Self {
+        Self::compose(system_prompt, tools_prefix, persona, static_rules, "")
+    }
+
+    /// Chat uses a distinct protocol paragraph. Persona and policy text are
+    /// opaque, including literal formatting examples supplied by the user.
+    pub fn build_for_chat(
+        system_prompt: &str,
+        tools_prefix: &str,
+        persona: &Persona,
+        static_rules: &str,
+    ) -> Self {
+        Self::compose(
+            system_prompt,
+            tools_prefix,
+            persona,
+            static_rules,
+            r#"文本工具格式 <tool_call>{"tool":"工具名","arguments":{}}</tool_call>。"#,
+        )
+    }
+
+    fn compose(
+        system_prompt: &str,
+        tools_prefix: &str,
+        persona: &Persona,
+        static_rules: &str,
+        protocol: &str,
+    ) -> Self {
         let mut text = String::new();
 
         // 1. 系统提示
@@ -52,10 +81,18 @@ impl StaticPrefix {
 
         // 2. 工具定义（顺序由调用方保证固定）
         text.push_str("[TOOLS]\n");
+        let start = text.len();
         text.push_str(tools_prefix);
+        let registry = Some(start..text.len());
         if !text.ends_with('\n') {
             text.push('\n');
         }
+
+        if !protocol.is_empty() {
+            text.push_str(protocol);
+            text.push('\n');
+        }
+        let protocol_end = text.len();
 
         // 3. persona
         text.push_str("[PERSONA]\n");
@@ -73,28 +110,31 @@ impl StaticPrefix {
         }
 
         let sha256 = Self::hash(&text);
-        Self { text, sha256 }
+        Self {
+            text,
+            sha256,
+            registry,
+            protocol_end,
+        }
     }
 
     /// In native protocol the exact schemas already travel in top-level tools.
     /// Replace only the supplied registry block, never re-read live persona files.
     pub fn native_variant(&self, registry: &str) -> Option<Self> {
-        let duplicate = format!("[TOOLS]\n{}", registry.trim_end_matches('\n'));
-        if !self.text.contains(&duplicate) {
+        let span = self.registry.clone()?;
+        if self.text[span.clone()].trim_end_matches('\n') != registry.trim_end_matches('\n') {
             return None;
         }
-        let text = self.text.replacen(
-            &duplicate,
-            "[TOOLS]\n可使用随本请求提供的原生工具，参数遵循其声明。",
-            1,
-        );
-        let text = text.replace(
-            "文本工具格式 <tool_call>{\"tool\":\"工具名\",\"arguments\":{}}</tool_call>。",
-            "不要在答复中输出工具调用代码。",
+        let mut text = self.text.clone();
+        text.replace_range(
+            span.start..self.protocol_end,
+            "使用随请求提供的原生工具及其声明，不在答复中输出工具调用代码。\n",
         );
         Some(Self {
             sha256: Self::hash(&text),
             text,
+            registry: None,
+            protocol_end: 0,
         })
     }
 
@@ -131,6 +171,18 @@ impl StaticPrefix {
 #[cfg(test)]
 mod native_tests {
     use super::*;
+    #[test]
+    fn native_protocol_does_not_parse_persona_or_static_rules() {
+        let system = "示例 [TOOLS]\nschema";
+        let p = StaticPrefix::build_for_chat(system, "schema", &Persona::default(), "自定义规则");
+        let n = p.native_variant("schema").unwrap();
+        assert!(n.text().contains(system));
+        assert!(n.text().contains("自定义规则"));
+        assert!(p.text().contains("<tool_call>"));
+        assert!(!n.text().contains("<tool_call>"));
+        assert!(p.native_variant("sche").is_none());
+    }
+
     #[test]
     fn context_native_removes_the_duplicate_schema_only() {
         let persona = Persona::default();

@@ -634,10 +634,7 @@ impl BotApi {
         }
         // 路径是 Telegram 给的，但仍只接受「一段段文件名」的形状：
         // 别让一个带 `..` 的路径被拼进 URL 去够别的东西。
-        if path
-            .split('/')
-            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
-        {
+        if !safe_file_path(&path) {
             return Err(BotError::Rejected(format!(
                 "getFile 返回的路径不像文件路径（{} 段），拒绝下载",
                 path.split('/').count()
@@ -712,6 +709,16 @@ impl BotApi {
 ///
 /// 认不出的一律当 jpeg：Telegram 的 `photo` 档就是压过的 jpeg，别的形态
 /// （文件、贴纸）不走这条路。
+fn safe_file_path(path: &str) -> bool {
+    path.len() <= 1024
+        && path.split('/').all(|part| {
+            !matches!(part, "" | "." | "..")
+                && part
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-'))
+        })
+}
+
 fn photo_mime(path: &str) -> &'static str {
     let ext = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
     match ext.as_str() {
@@ -848,15 +855,35 @@ where
     // 会被当成新消息逐条处理（包括触发工具）。所以失败就退避重试，直到成功
     // 或收到退出信号；令牌被拒仍然立刻停。
     let mut drain_backoff = options.backoff_start;
+    let mut drain_offset = None;
     let mut offset = loop {
-        match api.get_updates(None, 0).await {
+        let drained = tokio::select! {
+            biased;
+            ()=&mut shutdown=>return Ok(()),
+            result=api.get_updates(drain_offset,0)=>result,
+        };
+        match drained {
             Ok(backlog) => {
-                let next = backlog.iter().map(|u| u.update_id + 1).max();
+                let next = backlog
+                    .iter()
+                    .map(|u| u.update_id.saturating_add(1))
+                    .max()
+                    .or(drain_offset);
                 if !backlog.is_empty() {
                     println!(
                         "  启动前积压 {} 条更新已丢弃（不重放停机期间的消息）",
                         backlog.len()
                     );
+                }
+                // A full getUpdates page can be followed by older messages.
+                // Do not let a second page of stale actions enter the live loop.
+                if backlog.len() >= 100 {
+                    anyhow::ensure!(
+                        next > drain_offset,
+                        "Telegram 积压游标没有前进，已停止自动处理"
+                    );
+                    drain_offset = next;
+                    continue;
                 }
                 break next;
             }
@@ -898,7 +925,7 @@ where
             Ok(updates) => {
                 backoff = options.backoff_start;
                 for update in updates {
-                    offset = Some(update.update_id + 1);
+                    offset = Some(update.update_id.saturating_add(1));
                     if let Some(message) = update.message {
                         handle(
                             &api,
@@ -1049,7 +1076,10 @@ async fn handle(
         }
     } else if message.chat_kind == "private" {
         match handler.draft(&label, text, true).await {
-            Ok(crate::presence::Draft::Quiet(_)) => return,
+            Ok(crate::presence::Draft::Quiet(reason)) => {
+                let _ = handler.finish_delivery(&label, "", reason).await;
+                return;
+            }
             Ok(crate::presence::Draft::Say(body)) => Ok(body),
             Err(e) => Err(e),
         }
@@ -1065,7 +1095,12 @@ async fn handle(
     let reply = match result {
         Ok(reply) => reply,
         Err(e) => {
-            tracing::warn!("serve-telegram 处理失败（chat {}）: {e}", message.chat_id);
+            let _ = handler.finish_delivery(&label, "", "error").await;
+            tracing::warn!(
+                "serve-telegram 处理失败（chat {}）: {}",
+                message.chat_id,
+                yq_redact::redact_secrets(&e.to_string())
+            );
             send_chunks(
                 api,
                 message.chat_id,
@@ -1077,6 +1112,7 @@ async fn handle(
         }
     };
     if reply.trim().is_empty() {
+        let _ = handler.finish_delivery(&label, "", "empty").await;
         // 空回复也不能让对面干等：说清是「没说出内容」，不是「没收到」。
         send_chunks(
             api,
@@ -1087,7 +1123,15 @@ async fn handle(
         .await;
         return;
     }
-    send_chunks(api, message.chat_id, &reply, options).await;
+    send_draft(
+        handler,
+        &label,
+        api,
+        message.chat_id,
+        &yq_qq::sanitize::for_user(&reply, text),
+        options,
+    )
+    .await;
 }
 
 /// 处理一条带图的消息：限额 → 取图 → 交给模型 → 切好发回。
@@ -1116,7 +1160,11 @@ async fn handle_photo(
     let (bytes, mime) = match api.download_photo(&photo.file_id).await {
         Ok(v) => v,
         Err(e) => {
-            tracing::warn!("serve-telegram 取图失败（chat {}）: {e}", message.chat_id);
+            tracing::warn!(
+                "serve-telegram 取图失败（chat {}）: {}",
+                message.chat_id,
+                yq_redact::redact_secrets(&e.to_string())
+            );
             send_chunks(
                 api,
                 message.chat_id,
@@ -1143,7 +1191,12 @@ async fn handle_photo(
     {
         Ok(reply) => reply,
         Err(e) => {
-            tracing::warn!("serve-telegram 看图失败（chat {}）: {e}", message.chat_id);
+            let _ = handler.finish_delivery(&label, "", "error").await;
+            tracing::warn!(
+                "serve-telegram 看图失败（chat {}）: {}",
+                message.chat_id,
+                yq_redact::redact_secrets(&e.to_string())
+            );
             send_chunks(
                 api,
                 message.chat_id,
@@ -1155,6 +1208,7 @@ async fn handle_photo(
         }
     };
     if reply.trim().is_empty() {
+        let _ = handler.finish_delivery(&label, "", "empty").await;
         send_chunks(
             api,
             message.chat_id,
@@ -1164,7 +1218,15 @@ async fn handle_photo(
         .await;
         return;
     }
-    send_chunks(api, message.chat_id, &reply, options).await;
+    send_draft(
+        handler,
+        &label,
+        api,
+        message.chat_id,
+        &yq_qq::sanitize::for_user(&reply, &prompt),
+        options,
+    )
+    .await;
 }
 
 /// 处理一段语音留言：限额 → 取音频 → 转成文字 → 交给模型 → 切好发回。
@@ -1197,7 +1259,11 @@ async fn handle_voice(
     {
         Ok(v) => v,
         Err(e) => {
-            tracing::warn!("serve-telegram 取语音失败（chat {}）: {e}", message.chat_id);
+            tracing::warn!(
+                "serve-telegram 取语音失败（chat {}）: {}",
+                message.chat_id,
+                yq_redact::redact_secrets(&e.to_string())
+            );
             send_chunks(
                 api,
                 message.chat_id,
@@ -1213,7 +1279,11 @@ async fn handle_voice(
     let transcript = match transcriber.transcribe(&bytes, &filename, &voice.mime).await {
         Ok(text) => text,
         Err(e) => {
-            tracing::warn!("serve-telegram 转写失败（chat {}）: {e}", message.chat_id);
+            tracing::warn!(
+                "serve-telegram 转写失败（chat {}）: {}",
+                message.chat_id,
+                yq_redact::redact_secrets(&e.to_string())
+            );
             let line = match e {
                 crate::stt::SttError::Rejected(_) => {
                     "这段语音没转成（可能太短、太吵或者格式不认）。打字告诉我，我照样能帮上忙。"
@@ -1233,6 +1303,7 @@ async fn handle_voice(
     let reply = match handler.chat(&label, &prompt).await {
         Ok(reply) => reply,
         Err(e) => {
+            let _ = handler.finish_delivery(&label, "", "error").await;
             tracing::warn!(
                 "serve-telegram 处理语音失败（chat {}）: {e}",
                 message.chat_id
@@ -1248,6 +1319,7 @@ async fn handle_voice(
         }
     };
     if reply.trim().is_empty() {
+        let _ = handler.finish_delivery(&label, "", "empty").await;
         send_chunks(
             api,
             message.chat_id,
@@ -1257,7 +1329,15 @@ async fn handle_voice(
         .await;
         return;
     }
-    send_chunks(api, message.chat_id, &reply, options).await;
+    send_draft(
+        handler,
+        &label,
+        api,
+        message.chat_id,
+        &yq_qq::sanitize::for_user(&reply, &prompt),
+        options,
+    )
+    .await;
 }
 
 /// 语音文件名：`getFile` 给的路径里最后一段（`voice/file_1.oga` → `file_1.oga`）。
@@ -1275,7 +1355,41 @@ fn voice_filename(path: &str) -> String {
 
 /// 切片发送；限流与 5xx 退避重试，4xx 只记一次告警。
 async fn send_chunks(api: &BotApi, chat_id: i64, text: &str, options: &LoopOptions) {
-    for chunk in split_reply(text) {
+    let _ = send_parts(api, chat_id, text, options, None).await;
+}
+async fn send_draft(
+    handler: &dyn ChatHandler,
+    label: &str,
+    api: &BotApi,
+    chat: i64,
+    text: &str,
+    options: &LoopOptions,
+) {
+    let (accepted, ok) = send_parts(api, chat, text, options, Some((handler, label))).await;
+    if let Err(e) = handler
+        .finish_delivery(
+            label,
+            &accepted,
+            if ok { "accepted" } else { "unconfirmed" },
+        )
+        .await
+    {
+        tracing::warn!(
+            "Telegram 回执未确认：{}",
+            yq_redact::redact_secrets(&e.to_string())
+        );
+    }
+}
+async fn send_parts(
+    api: &BotApi,
+    chat_id: i64,
+    text: &str,
+    options: &LoopOptions,
+    receipt: Option<(&dyn ChatHandler, &str)>,
+) -> (String, bool) {
+    let mut accepted = String::new();
+    let mut parts = split_reply(text).into_iter().peekable();
+    while let Some(chunk) = parts.next() {
         let mut attempt = 0u32;
         loop {
             match api.send_message(chat_id, &chunk).await {
@@ -1295,12 +1409,26 @@ async fn send_chunks(api: &BotApi, chat_id: i64, text: &str, options: &LoopOptio
                     tokio::time::sleep(wait).await;
                 }
                 Err(e) => {
-                    tracing::warn!("serve-telegram 发送失败（放弃这一片）: {e}");
-                    break;
+                    tracing::warn!(
+                        "serve-telegram 发送失败（放弃这一片）: {}",
+                        yq_redact::redact_secrets(&e.to_string())
+                    );
+                    return (accepted, false);
                 }
             }
         }
+        accepted.push_str(&chunk);
+        if parts.peek().is_some()
+            && let Some((handler, label)) = receipt
+            && handler
+                .finish_delivery(label, &accepted, "checkpoint")
+                .await
+                .is_err()
+        {
+            return (accepted, false);
+        }
     }
+    (accepted, true)
 }
 
 #[cfg(test)]
@@ -1613,6 +1741,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stale_commands_on_a_second_page_are_not_replayed() {
+        let page = |range: std::ops::Range<i64>| {
+            json!({"ok":true,"result":range.map(|id|
+            json!({"update_id":id,"message":{"message_id":id,"text":"旧指令","chat":{"id":42,"type":"private"},"from":{"id":42}}})
+        ).collect::<Vec<_>>()}).to_string()
+        };
+        let mock = spawn_mock(vec![(200, page(0..100)), (200, page(100..101))]).await;
+        let api = BotApi::with_base(&mock.base, "123:abc").unwrap();
+        let handler = Recorder::new("不应执行");
+        serve(
+            api,
+            handler.clone(),
+            ChatGate::new([42]),
+            fast_options(),
+            tokio::time::sleep(Duration::from_millis(700)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(handler.calls.load(Ordering::SeqCst), 0);
+        assert!(
+            mock.bodies_ending_with("getUpdates")
+                .iter()
+                .any(|body| body.contains("\"offset\":101"))
+        );
+    }
+
+    #[tokio::test]
     async fn backlog_is_drained_before_polling_begins() {
         // 第一次（timeout=0）拿到一条停机期间的旧消息：只推进 offset，不处理。
         let backlog = r#"{"ok":true,"result":[{"update_id":99,"message":{"message_id":1,"text":"三天前的在吗","chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false}}}]}"#;
@@ -1731,6 +1886,26 @@ mod tests {
         }});
         let incoming = Update::parse(&update).unwrap().message.unwrap();
         assert!(incoming.photo.is_none(), "空 file_id 不该拿去问 Telegram");
+    }
+
+    #[test]
+    fn telegram_file_is_an_opaque_relative_path() {
+        for bad in [
+            r"a\b",
+            "a?query",
+            "b#frag",
+            "x/%2f",
+            "x/%2e%2e",
+            "/external",
+            "abc/../x",
+            "a//b",
+            "a/",
+            "a:123",
+            "a\nb",
+        ] {
+            assert!(!safe_file_path(bad));
+        }
+        assert!(safe_file_path("voice/file_2.oga"));
     }
 
     #[test]

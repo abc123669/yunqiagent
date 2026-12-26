@@ -158,6 +158,9 @@ pub enum LifeError {
 /// 生效值合成（纯函数）：**用户硬设置（rhythm origin=user_set）优先于
 /// learned，learned 优先于静态 config**（任务书 §7 + 设计稿原则）。
 pub fn effective_mode(rhythm: &[types::RhythmRow], cfg: &LifeConfig) -> LifeMode {
+    if cfg.safety_hold {
+        return LifeMode::Paused;
+    }
     for want_user_set in [true, false] {
         for row in rhythm {
             if row.key != "mode" {
@@ -167,18 +170,25 @@ pub fn effective_mode(rhythm: &[types::RhythmRow], cfg: &LifeConfig) -> LifeMode
             if is_user != want_user_set {
                 continue;
             }
-            if let Some(s) = row.value.as_str() {
-                if let Some(m) = LifeMode::parse(s) {
-                    return m;
-                }
-            }
+            return row
+                .value
+                .as_str()
+                .and_then(LifeMode::parse)
+                .unwrap_or(LifeMode::Paused);
         }
     }
-    LifeMode::parse(&cfg.mode).unwrap_or_default()
+    LifeMode::parse(&cfg.mode).unwrap_or(LifeMode::Paused)
 }
 
 /// 生效勿扰窗合成（同优先级；rhythm value 形如 {"start":"22:00","end":"07:00"}）。
 pub fn effective_quiet(rhythm: &[types::RhythmRow], cfg: &LifeConfig) -> Option<QuietHours> {
+    let closed = Some(QuietHours {
+        start_min: 0,
+        end_min: 1440,
+    });
+    if cfg.safety_hold {
+        return closed;
+    }
     for want_user_set in [true, false] {
         for row in rhythm {
             if row.key != "quiet_hours" {
@@ -191,10 +201,10 @@ pub fn effective_quiet(rhythm: &[types::RhythmRow], cfg: &LifeConfig) -> Option<
                 row.value.get("start").and_then(|v| v.as_str()),
                 row.value.get("end").and_then(|v| v.as_str()),
             ) else {
-                continue;
+                return closed;
             };
             let (Ok(s), Ok(e)) = (parse_hhmm_pub(start), parse_hhmm_pub(end)) else {
-                continue;
+                return closed;
             };
             return Some(QuietHours {
                 start_min: s,
@@ -721,6 +731,8 @@ impl LifeLoop {
                         biased;
                         () = &mut wake => break,
                         _ = poll.tick() => {
+                            // Idle checks do not need a five-second database round trip.
+                            poll.reset_after(std::time::Duration::from_secs(30));
                             let notices_dir = reminders::default_notices_dir();
                             if let Err(error) = reminders::flush_due_reminders(
                                 inner.store.pool(),
@@ -735,10 +747,12 @@ impl LifeLoop {
                                 Ok(rhythm) => {
                                     let quiet = effective_quiet(&rhythm, &inner.cfg)
                                         .is_some_and(|q| q.contains(scheduler::local_minute_of_day(Utc::now())));
-                                    if !quiet && effective_mode(&rhythm, &inner.cfg) == LifeMode::Full
-                                        && let Err(error) = cognition::run_one_with_foreground(inner.store.pool(), &inner.llm, inner.foreground_busy.as_deref()).await
-                                    {
-                                        tracing::warn!(%error, "background cognition poll failed");
+                                    if !quiet && effective_mode(&rhythm, &inner.cfg) == LifeMode::Full {
+                                        match cognition::run_one_with_foreground(inner.store.pool(), &inner.llm, inner.foreground_busy.as_deref()).await {
+                                            Ok(Some(_))=>poll.reset_after(std::time::Duration::from_secs(5)),
+                                            Ok(None)=>{},
+                                            Err(error)=>tracing::warn!(%error,"background cognition poll failed"),
+                                        }
                                     }
                                 }
                                 Err(error) => tracing::warn!(%error, "could not read Life rhythm"),
@@ -1024,16 +1038,34 @@ async fn run_once_core(
         persona: crate::persona::load_default(),
         relationship,
     };
+    let Some((utc_day, reserved)) = store
+        .reserve_planner(day, input.cap_model_calls, cognition::daily_cap())
+        .await?
+    else {
+        let skipped = NewActivity::skipped(wake_id, planned_at, ActivityOutcome::SkippedBudget);
+        store.insert_activity(&skipped).await?;
+        return Ok(WakeReport::short_circuit(
+            wake_id,
+            planned_at,
+            ActivityOutcome::SkippedBudget,
+        ));
+    };
     let outcome_plan = planner::plan_with_notification(
         llm,
         &ctx,
         cfg.planner_max_tokens,
+        reserved,
         notify_sink.is_some() && matches!(mode, LifeMode::Full | LifeMode::AlertsOnly),
     )
     .await;
     let tokens = outcome_plan.tokens_spent;
     store
-        .record_model_usage(day, tokens, outcome_plan.estimated)
+        .settle_planner(
+            day,
+            utc_day,
+            reserved.saturating_sub(outcome_plan.model_calls),
+            tokens,
+        )
         .await?;
     if let Some(err) = &outcome_plan.llm_error {
         // LLM 调用失败：记 error 活动并进入退避计数（连续失败退避门禁的依据）
@@ -1473,9 +1505,9 @@ mod tests {
         let rows2 = vec![rhythm_row("mode", json!("alerts_only"), "learned")];
         assert_eq!(effective_mode(&rows2, &cfg), LifeMode::AlertsOnly);
         assert_eq!(effective_mode(&[], &cfg), LifeMode::Full);
-        // DB 脏值忽略，回落 config
+        // DB 脏值不能扩大主动权限
         let rows3 = vec![rhythm_row("mode", json!("weird"), "user_set")];
-        assert_eq!(effective_mode(&rows3, &cfg), LifeMode::Full);
+        assert_eq!(effective_mode(&rows3, &cfg), LifeMode::Paused);
     }
 
     #[test]
@@ -1495,9 +1527,9 @@ mod tests {
         // 无 DB 行 → config 值
         let q2 = effective_quiet(&[], &cfg).unwrap();
         assert_eq!((q2.start_min, q2.end_min), (540, 600));
-        // 非法 DB 值回落 config
+        // 非法 DB 值保持全天静默
         let rows3 = vec![rhythm_row("quiet_hours", json!("garbage"), "user_set")];
-        assert_eq!(effective_quiet(&rows3, &cfg).unwrap(), q2);
+        assert!((0..1440).all(|m| effective_quiet(&rows3, &cfg).unwrap().contains(m)));
     }
 
     #[test]

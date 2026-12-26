@@ -13,6 +13,7 @@ mod cache;
 pub mod embedding;
 pub mod quotes;
 pub mod search;
+pub mod source;
 pub mod temporal;
 
 use chrono::{DateTime, Utc};
@@ -189,6 +190,8 @@ impl Memories {
         content: &str,
         importance: f32,
     ) -> Result<i64, MemoryError> {
+        let mut tx = self.pool.begin().await?;
+        source::fence(&mut tx, self.scope.as_deref().or(scope), true).await?;
         let row: (i64,) = sqlx::query_as(
             "INSERT INTO memories (kind, scope, content, importance, meta) \
              VALUES ($1, $2, $3, $4, jsonb_build_object('source','operator','verification','confirmed')) RETURNING id",
@@ -197,8 +200,9 @@ impl Memories {
         .bind(self.scope.as_deref().or(scope))
         .bind(content)
         .bind(importance)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await?;
+        tx.commit().await?;
 
         tracing::debug!("写入记忆 kind={} id={}", kind, row.0);
         Ok(row.0)
@@ -212,6 +216,7 @@ impl Memories {
         importance: f32,
     ) -> Result<(i64, bool), MemoryError> {
         let mut tx = self.pool.begin().await?;
+        source::fence(&mut tx, self.scope.as_deref(), false).await?;
         let scope = self.scope.as_deref().unwrap_or_default();
         let lock_key = format!(
             "yunqi-memory:{}:{scope}:{}:{content}",
@@ -236,13 +241,13 @@ impl Memories {
         } else {
             let id = sqlx::query_scalar(
                 "INSERT INTO memories (scope, kind, content, importance, meta) \
-                 VALUES ($1, $2, $3, $4, jsonb_build_object('source', 'agent_tool', 'verification', 'unverified')) \
+                 VALUES ($1, $2, $3, $4, jsonb_build_object('source', 'agent_tool', 'verification', 'unverified','source_ids',$5::bigint[])) \
                  RETURNING id",
             )
             .bind(self.scope.as_deref())
             .bind(kind.as_str())
             .bind(content)
-            .bind(importance)
+            .bind(importance).bind(source::ids())
             .fetch_one(&mut *tx)
             .await?;
             (id, true)
@@ -263,6 +268,7 @@ impl Memories {
         content: &str,
     ) -> Result<ModelEdit, MemoryError> {
         let mut tx = self.pool.begin().await?;
+        source::fence(&mut tx, self.scope.as_deref(), false).await?;
         let verification = sqlx::query_scalar::<_, bool>(
             "SELECT COALESCE(meta->>'verification' = 'unverified', false) FROM memories
              WHERE id=$1 AND created_at=$2 AND content=$3 AND COALESCE(updated_at, created_at)=$4
@@ -273,12 +279,13 @@ impl Memories {
             None => ModelEdit::Stale,
             Some(true) => {
                 sqlx::query(
-                    "UPDATE memories SET content=$1, embedding=NULL, updated_at=now()
+                    "UPDATE memories SET content=$1, embedding=NULL, updated_at=now(),
+                     meta=jsonb_set(coalesce(meta,'{}'),'{source_ids}',coalesce(meta->'source_ids','[]') || to_jsonb($4::bigint[]))
                      WHERE id=$2 AND created_at=$3",
                 )
                 .bind(content)
                 .bind(target.id)
-                .bind(target.created_at)
+                .bind(target.created_at).bind(source::ids())
                 .execute(&mut *tx)
                 .await?;
                 ModelEdit::Updated
@@ -310,12 +317,23 @@ impl Memories {
         expected: &str,
         content: &str,
     ) -> Result<bool, MemoryError> {
+        let mut tx = self.pool.begin().await?;
+        let owner = sqlx::query_scalar::<_, Option<String>>(
+            "SELECT scope FROM memories WHERE id=$1 AND ($2::text IS NULL OR scope=$2)",
+        )
+        .bind(id)
+        .bind(&self.scope)
+        .fetch_optional(&mut *tx)
+        .await?
+        .flatten();
+        source::fence(&mut tx, owner.as_deref(), true).await?;
         let changed = sqlx::query(
             "UPDATE memories SET content=$3, embedding=NULL, updated_at=now(),
                  meta=COALESCE(meta,'{}'::jsonb)||jsonb_build_object('source','operator','verification','confirmed')
              WHERE id=$1 AND content=$2 AND ($4::text IS NULL OR scope=$4)
                AND (expires_at IS NULL OR expires_at>now())",
-        ).bind(id).bind(expected).bind(content).bind(&self.scope).execute(&self.pool).await?;
+        ).bind(id).bind(expected).bind(content).bind(&self.scope).execute(&mut *tx).await?;
+        tx.commit().await?;
         Ok(changed.rows_affected() == 1)
     }
 
@@ -337,6 +355,8 @@ impl Memories {
         resolution: ProposalResolution,
     ) -> Result<bool, MemoryError> {
         let mut tx = self.pool.begin().await?;
+        let owner=sqlx::query_scalar::<_,Option<String>>("SELECT m.scope FROM memories m JOIN memory_change_proposals p ON (p.memory_id,p.memory_created_at)=(m.id,m.created_at) WHERE p.proposal_id=$1 AND ($2::text IS NULL OR m.scope=$2)").bind(proposal).bind(&self.scope).fetch_optional(&mut *tx).await?.flatten();
+        source::fence(&mut tx, owner.as_deref(), true).await?;
         let candidate = sqlx::query_as::<_, (i64, DateTime<Utc>, DateTime<Utc>, String)>(
             "SELECT m.id,m.created_at,p.base_updated_at,p.proposed_content
              FROM memory_change_proposals p JOIN memories m
@@ -393,6 +413,8 @@ impl Memories {
     }
 
     pub async fn delete(&self, target: &Memory) -> Result<u64, MemoryError> {
+        let mut tx = self.pool.begin().await?;
+        source::fence(&mut tx, self.scope.as_deref(), false).await?;
         let result = sqlx::query(
             "DELETE FROM memories WHERE id = $1 AND created_at = $2 AND content = $3 AND COALESCE(updated_at, created_at) = $4 \
              AND ($5::text IS NULL OR scope = $5) AND (expires_at IS NULL OR expires_at > now()) AND meta->>'verification'='unverified'",
@@ -402,8 +424,9 @@ impl Memories {
         .bind(&target.content)
         .bind(target.updated_at)
         .bind(self.scope.as_deref())
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(result.rows_affected())
     }
 

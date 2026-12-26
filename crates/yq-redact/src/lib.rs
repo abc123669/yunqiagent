@@ -17,30 +17,7 @@
 
 /// 键名是否属于敏感字段（调用方负责先剥掉引号/括号等包裹字符）。
 pub fn sensitive_key(key: &str) -> bool {
-    let key = key.to_ascii_lowercase().replace('-', "_");
-    matches!(
-        key.as_str(),
-        "key"
-            | "api_key"
-            | "apikey"
-            | "authorization"
-            | "auth"
-            | "access_token"
-            | "refresh_token"
-            | "auth_token"
-            | "token"
-            | "password"
-            | "passwd"
-            | "secret"
-            | "client_secret"
-            | "credential"
-            | "credentials"
-            | "x_api_key"
-    ) || key.ends_with("_api_key")
-        || key.ends_with("_token")
-        || key.ends_with("_secret")
-        || key.ends_with("_password")
-        || key.ends_with("_passwd")
+    sensitive_key_bytes(key.as_bytes())
 }
 
 /// 认证方案词：凭据在它后面那个词里。
@@ -49,7 +26,7 @@ fn is_scheme_word(word: &str) -> bool {
         word.trim_matches(|ch: char| !ch.is_ascii_alphanumeric())
             .to_ascii_lowercase()
             .as_str(),
-        "bearer" | "basic" | "digest" | "token"
+        "bearer" | "basic" | "digest" | "token" | "qqbot" | "apikey"
     )
 }
 
@@ -91,6 +68,42 @@ fn word_spans(input: &str) -> (Vec<&str>, Vec<(usize, usize)>) {
     (words, spans)
 }
 
+/// Telegram bot credentials can be part of a path, including in file URLs
+/// and proxy logs that contain no scheme or hostname. Preserve the method.
+fn mask_bot_paths(input: &str) -> std::borrow::Cow<'_, str> {
+    let mut out = String::new();
+    let mut copied = 0;
+    for (start, _) in input.match_indices("/bot") {
+        let rest = &input[start + 4..];
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        let after = &rest[digits..];
+        if digits == 0
+            || !(after.starts_with(':')
+                || after
+                    .get(..3)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("%3a")))
+        {
+            continue;
+        }
+        let end = after
+            .find(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '"' | '\'' | '\\'))
+            .unwrap_or(after.len());
+        out.push_str(&input[copied..start + 4]);
+        out.push_str("[REDACTED]");
+        copied = start + 4 + digits + end;
+    }
+    if copied == 0 {
+        return std::borrow::Cow::Borrowed(input);
+    }
+    out.push_str(&input[copied..]);
+    std::borrow::Cow::Owned(out)
+}
+
+fn is_cookie(name: &str) -> bool {
+    bytes_eq_normalized(name.as_bytes(), "cookie")
+        || bytes_eq_normalized(name.as_bytes(), "set_cookie")
+}
+
 /// 脱敏文本：按空白切词，逐词判定。
 ///
 /// 判定按词元走，**输出时保留原文空白**：事件表和诊断里存的是 agent 的
@@ -98,6 +111,8 @@ fn word_spans(input: &str) -> (Vec<&str>, Vec<(usize, usize)>) {
 /// 空格，多行日志、分步输出和堆栈帧在排查时糊成一行，看不出结构。
 /// 这里只替换命中的词元区间，其余字节原样搬运。
 pub fn redact_secrets(input: &str) -> String {
+    let masked = mask_bot_paths(input);
+    let input = masked.as_ref();
     let (words, spans) = word_spans(input);
     let mut output = String::with_capacity(input.len());
     // 已经原样搬运到 output 的原文前缀长度。
@@ -108,6 +123,7 @@ pub fn redact_secrets(input: &str) -> String {
         // 命中时替换成什么；None 表示这个词原样保留。
         let mut replacement: Option<String> = None;
         let mut next = index + 1;
+        let mut cookie = false;
         if let Some(redacted) = redact_url_credentials(word) {
             // URL 里的凭据不是空格分隔的键值（`https://user:pass@host`、
             // `https://host/v1?api_key=…`），必须在键值分支之前处理。
@@ -121,10 +137,11 @@ pub fn redact_secrets(input: &str) -> String {
             // 键可能带引号或包裹字符：`{"api_key": "…"}` 的键是 `"api_key"`。
             if !key.is_empty() && sensitive_key(trim_token_punct(key)) {
                 replacement = Some("[REDACTED]".to_string());
+                cookie = is_cookie(key);
                 next = if value.is_empty() {
                     // 值在下一个词里。方案词（Bearer/Basic/Digest/Token）后面还有令牌。
                     consume_secret_value(&words, index + 1)
-                } else if is_scheme_word(value) {
+                } else if is_scheme_word(value) && leading_quote(value).is_none() {
                     // Authorization:Basic <base64>：方案词粘在键后面。
                     consume_secret_value(&words, index + 1)
                 } else if let Some(quote) = leading_quote(value) {
@@ -139,7 +156,7 @@ pub fn redact_secrets(input: &str) -> String {
             } else {
                 let normalized = trim_token_punct(word).to_ascii_lowercase();
                 // 没有分隔符的 password hunter2：键本身是敏感词。
-                // 独立方案词只认 bearer，避免 Basic setup 这类普通英文被吞。
+                // Basic setup 等普通短语应保留。
                 // password : hunter2 这种分隔符单独成词时，跳过分隔符再吞值。
                 let separated = words
                     .get(index + 1)
@@ -149,8 +166,9 @@ pub fn redact_secrets(input: &str) -> String {
                 // JSON 字段名 key 仍由 sensitive_key 在结构化脱敏里整字段替换。
                 let standalone_sensitive = (sensitive_key(&normalized)
                     && (normalized != "key" || separated))
-                    || normalized == "bearer";
+                    || matches!(normalized.as_str(), "bearer" | "qqbot");
                 if standalone_sensitive {
+                    cookie = is_cookie(&normalized);
                     replacement = Some("[REDACTED]".to_string());
                     let mut value_at = index + 1;
                     if separated {
@@ -163,6 +181,22 @@ pub fn redact_secrets(input: &str) -> String {
             }
         }
         next = next.min(words.len()).max(index + 1);
+        // A Cookie header can hold multiple unrelated names separated by
+        // semicolons. Never carry this rule into another log line.
+        if cookie {
+            // Cookie header values may themselves contain spaces and quotes.
+            // Only a literal header consumes the line, never a JSON key.
+            let header = word.split_once(':').is_some_and(|(k, _)| is_cookie(k));
+            if header {
+                next = index + 1;
+            }
+            while next < words.len()
+                && (header || words[next - 1].ends_with(';') || words[next].starts_with(';'))
+                && !input[spans[next - 1].1..spans[next].0].contains(['\n', '\r'])
+            {
+                next += 1;
+            }
+        }
 
         match replacement {
             Some(text) => {
@@ -235,9 +269,15 @@ fn sensitive_key_bytes(candidate: &[u8]) -> bool {
         "credential",
         "credentials",
         "x_api_key",
+        "cookie",
+        "set_cookie",
+        "privatekey",
+        "passphrase",
     ];
     EXACT.iter().any(|key| bytes_eq_normalized(candidate, key))
-        || bytes_ends_with_normalized(candidate, "_api_key")
+        || bytes_ends_with_normalized(candidate, "_key")
+        || bytes_ends_with_normalized(candidate, "_cookie")
+        || bytes_ends_with_normalized(candidate, "_passphrase")
         || bytes_ends_with_normalized(candidate, "_token")
         || bytes_ends_with_normalized(candidate, "_secret")
         || bytes_ends_with_normalized(candidate, "_password")
@@ -378,46 +418,42 @@ fn is_separator_token(word: &str) -> bool {
     matches!(word.trim(), ":" | "=" | ":=")
 }
 
-fn leading_quote(fragment: &str) -> Option<char> {
+#[derive(Clone, Copy)]
+struct Quote {
+    delimiter: char,
+    escapes: usize,
+}
+
+fn leading_quote(fragment: &str) -> Option<Quote> {
     let trimmed = fragment.trim_start_matches([':', '=', ',', ' ']);
-    match trimmed.chars().next() {
-        Some(quote @ ('"' | '\'')) => Some(quote),
+    let escapes = trimmed.bytes().take_while(|b| *b == b'\\').count();
+    match trimmed[escapes..].chars().next() {
+        Some(delimiter @ ('"' | '\'')) => Some(Quote { delimiter, escapes }),
         _ => None,
     }
 }
 
-fn quoted_fragment_closed(fragment: &str, quote: char, skip_open: bool) -> bool {
-    let mut chars = fragment.chars();
-    if skip_open {
-        let mut seen_open = false;
-        for ch in chars.by_ref() {
-            if ch == quote {
-                seen_open = true;
-                break;
-            }
-        }
-        if !seen_open {
-            return false;
-        }
-    }
-    let mut escaped = false;
-    for ch in chars {
-        if escaped {
-            escaped = false;
-            continue;
-        }
+fn quoted_fragment_closed(fragment: &str, quote: Quote, mut skip_open: bool) -> bool {
+    // In a JSON string containing another serialized object, the delimiter
+    // itself is escaped. An embedded quote is escaped one level deeper.
+    let mut escapes = 0;
+    for ch in fragment.chars() {
         if ch == '\\' {
-            escaped = true;
+            escapes += 1;
             continue;
         }
-        if ch == quote {
-            return true;
+        if ch == quote.delimiter && escapes % (2 * (quote.escapes + 1)) == quote.escapes {
+            if !skip_open {
+                return true;
+            }
+            skip_open = false;
         }
+        escapes = 0;
     }
     false
 }
 
-fn consume_quoted_tail(words: &[&str], start: usize, quote: char) -> usize {
+fn consume_quoted_tail(words: &[&str], start: usize, quote: Quote) -> usize {
     let mut index = start;
     while index < words.len() {
         let closed = quoted_fragment_closed(words[index], quote, false);
@@ -434,7 +470,7 @@ fn consume_secret_value(words: &[&str], start: usize) -> usize {
         return words.len();
     }
     let mut index = start;
-    if is_scheme_word(words[index]) {
+    if is_scheme_word(words[index]) && leading_quote(words[index]).is_none() {
         index += 1;
         if index >= words.len() {
             return index;
@@ -511,6 +547,52 @@ fn redact_value(value: &mut serde_json::Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn masks_transport_secrets_without_consuming_the_next_log_line() {
+        for sample in [
+            "Authorization: QQBot FIXTURE_A",
+            "Authorization:ApiKey FIXTURE_B",
+            "QQBot FIXTURE_C",
+            "Cookie: session=FIXTURE_D; csrf=FIXTURE_E; mode=FIXTURE_F",
+            "Set-Cookie: id=FIXTURE_G; Expires=Wed",
+            r#"Cookie: id="value FIXTURE_O"; another=FIXTURE_P"#,
+            "private_key=FIXTURE_H",
+            "passphrase: 'two FIXTURE_I words'",
+            "MY_SIGNING_KEY=FIXTURE_J",
+            r#"debug={\"passphrase\":\"first FIXTURE_K last\"}"#,
+            r#"debug={\"passphrase\":\"first\\\" second FIXTURE_L last\"}"#,
+            r#"private_key="a\" b FIXTURE_M""#,
+            r#"{"Authorization":"QQBot FIXTURE_N"}"#,
+        ] {
+            let safe = redact_secrets(&format!("{sample}\n  status=503"));
+            assert!(!safe.contains("FIXTURE_"), "{safe}");
+            assert!(safe.ends_with("\n  status=503"), "{safe}");
+            assert!(safe.contains("[REDACTED]"));
+        }
+        let safe = redact_json_body(
+            r#"{"cookie":"FIXTURE_1","privateKey":"FIXTURE_2","signing-key":"FIXTURE_3","passphrase":"FIXTURE_4","status":403}"#,
+        );
+        assert!(!safe.contains("FIXTURE_") && safe.contains("403"));
+    }
+
+    #[test]
+    fn bot_path_redaction_preserves_method_and_unrelated_text() {
+        let line = "https://transport.invalid/bot123:FIXTURE_A/sendMessage?page=2 /file/bot456%3AFIXTURE_B/photo";
+        let safe = redact_secrets(line);
+        assert!(!safe.contains("FIXTURE_"));
+        assert_eq!(
+            safe,
+            "https://transport.invalid/bot[REDACTED]/sendMessage?page=2 /file/bot[REDACTED]/photo"
+        );
+        for text in [
+            "path=/botanical",
+            "https://transport.invalid/bot123/status",
+            "ABC null JSON",
+        ] {
+            assert_eq!(redact_secrets(text), text);
+        }
+    }
 
     #[test]
     fn redacts_url_embedded_credentials() {

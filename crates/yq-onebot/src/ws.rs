@@ -149,12 +149,8 @@ pub async fn connect_with_token(
     match mode {
         Mode::Forward => {
             let url = endpoint.to_string();
-            let token = token.clone();
-            tokio::spawn(async move {
-                if let Err(e) = forward_loop(&url, token, event_tx, action_rx, pending).await {
-                    tracing::error!("正向 WS 连接结束: {}", console_text(&format!("{e:#}")));
-                }
-            });
+            let request = forward_request(&url, token.as_deref())?;
+            tokio::spawn(supervise_forward(request, event_tx, action_rx, pending));
         }
         Mode::Reverse => {
             let addr: SocketAddr = endpoint
@@ -193,20 +189,14 @@ pub async fn connect_with_token(
 /// Kenkin Chat 的反向 WS 端点要求 `Authorization: Bearer <token>` 鉴权；
 /// 而 NapCat 之类的本地 OneBot 实现通常不需要。因此把 token 做成可选参数，
 /// 两种场景共用同一条正向连接路径。
-async fn forward_loop(
-    url: &str,
-    bearer_token: Option<String>,
-    event_tx: mpsc::Sender<Event>,
-    mut action_rx: ActionStream,
-    pending: Pending,
-) -> Result<()> {
+fn forward_request(url: &str, bearer_token: Option<&str>) -> Result<Request> {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
     let mut request = url
         .into_client_request()
         .with_context(|| format!("构造 WS 请求失败: {}", console_text(url)))?;
 
-    if let Some(token) = bearer_token.as_deref() {
+    if let Some(token) = bearer_token {
         if !token.trim().is_empty() {
             let value = format!("Bearer {}", token.trim());
             request.headers_mut().insert(
@@ -219,17 +209,87 @@ async fn forward_loop(
         }
     }
 
-    let (ws_stream, _) = tokio_tungstenite::connect_async(request)
-        .await
-        .with_context(|| format!("无法连接正向 WS: {}", console_text(url)))?;
-    tracing::info!("正向 WS 已连接: {}", console_text(url));
+    Ok(request)
+}
 
+// Outstanding RPCs belong to the old socket. Never resend a frame on a new
+// connection when we have no evidence of the previous send's outcome.
+fn invalidate(rx: &mut ActionStream, pending: &Pending) {
+    pending.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    while rx.try_recv().is_ok() {}
+}
+fn expired(action: &Action, pending: &Pending) -> bool {
+    action.echo.as_deref().is_some_and(|echo| {
+        echo.starts_with("yq-")
+            && !pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(echo)
+    })
+}
+
+async fn supervise_forward(
+    request: Request,
+    events: mpsc::Sender<Event>,
+    mut rx: ActionStream,
+    pending: Pending,
+) {
+    let mut retry = Duration::from_secs(1);
+    loop {
+        let started = tokio::time::Instant::now();
+        let result = tokio::select! {
+            _=events.closed()=>return,
+            result=forward_loop(request.clone(),&events,&mut rx,&pending)=>result,
+        };
+        invalidate(&mut rx, &pending);
+        if events.is_closed() || rx.is_closed() {
+            return;
+        }
+        if started.elapsed() >= Duration::from_secs(60) {
+            retry = Duration::from_secs(1);
+        }
+        tracing::warn!(
+            ?retry,
+            failed = result.is_err(),
+            "OneBot 正向连接断开，稍后重连"
+        );
+        tokio::select! {
+            _=events.closed()=>return,
+            _=tokio::time::sleep(retry)=>{}
+        }
+        invalidate(&mut rx, &pending);
+        retry = (retry * 2).min(Duration::from_secs(60));
+    }
+}
+
+async fn forward_loop(
+    mut request: Request,
+    event_tx: &mpsc::Sender<Event>,
+    action_rx: &mut ActionStream,
+    pending: &Pending,
+) -> Result<()> {
+    // A fresh handshake key for each attempt; keep authorization only on this request.
+    request.headers_mut().insert(
+        header::SEC_WEBSOCKET_KEY,
+        tokio_tungstenite::tungstenite::handshake::client::generate_key().parse()?,
+    );
+    let limits = WebSocketConfig {
+        max_message_size: Some(2 * 1024 * 1024),
+        max_frame_size: Some(2 * 1024 * 1024),
+        ..Default::default()
+    };
+    let (ws_stream, _) = tokio::time::timeout(
+        Duration::from_secs(15),
+        tokio_tungstenite::connect_async_with_config(request, Some(limits), false),
+    )
+    .await??;
+    tracing::info!("OneBot 正向连接已建立");
     let mut socket = ws_stream;
     loop {
         tokio::select! {
             frame = socket.next() => match frame {
                 Some(Ok(WsMessage::Text(text))) => {
-                    if !ingest(&text, &event_tx, &pending).await { break; }
+                    if !ingest(&text, event_tx, pending).await { break; }
                 }
                 Some(Ok(WsMessage::Ping(payload))) => socket.send(WsMessage::Pong(payload)).await?,
                 Some(Ok(WsMessage::Close(_)) | Err(_)) | None => break,
@@ -237,7 +297,8 @@ async fn forward_loop(
             },
             action = action_rx.recv() => {
                 let Some(action) = action else { break; };
-                socket.send(WsMessage::Text(serde_json::to_string(&action)?)).await?;
+                if expired(&action,pending){ continue; }
+                tokio::time::timeout(Duration::from_secs(5),socket.send(WsMessage::Text(serde_json::to_string(&action)?))).await??;
             },
             _ = event_tx.closed() => break,
         }
@@ -268,7 +329,10 @@ async fn reverse_loop(
 ) -> Result<()> {
     tracing::info!(address = %listener.local_addr()?, "反向 WS 服务已监听");
     loop {
-        let (stream, peer) = listener.accept().await?;
+        let (stream, peer) = tokio::select! {
+            _=event_tx.closed()=>return Ok(()),
+            result=listener.accept()=>result?,
+        };
         // Tungstenite fixes the callback error type.
         #[allow(clippy::result_large_err)]
         let validate = |request: &Request, response: Response| {
@@ -311,6 +375,7 @@ async fn reverse_loop(
                 },
                 action = action_rx.recv() => {
                     let Some(action) = action else { return Ok(()); };
+                    if expired(&action,&pending){continue;}
                     let text = serde_json::to_string(&action)?;
                     if socket.send(WsMessage::Text(text)).await.is_err() {
                         break;
@@ -318,6 +383,7 @@ async fn reverse_loop(
                 }
             }
         }
+        invalidate(&mut action_rx, &pending);
     }
 }
 
@@ -430,6 +496,47 @@ mod tests {
         assert_eq!(b.unwrap().data["message"], "今天");
         assert_eq!(conn.events.recv().await.unwrap().user_id, Some(7));
         assert!(conn.rpc.pending.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn forward_reconnects_without_resending_unconfirmed_message() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let mut conn = connect(Mode::Forward, &url).await.unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let rpc = conn.rpc.clone();
+        let job =
+            tokio::spawn(async move { rpc.call(Action::send_private_msg(32, "这条不重发")).await });
+        assert!(
+            socket
+                .next()
+                .await
+                .unwrap()
+                .unwrap()
+                .to_text()
+                .unwrap()
+                .contains("这条不重发")
+        );
+        socket.close(None).await.unwrap();
+        assert!(job.await.unwrap().is_none());
+        let (stream, _) = tokio::time::timeout(Duration::from_secs(6), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut second = tokio_tungstenite::accept_async(stream).await.unwrap();
+        second
+            .send(WsMessage::Text(
+                r#"{"post_type":"message","user_id":32}"#.into(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(conn.events.recv().await.unwrap().user_id, Some(32));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), second.next())
+                .await
+                .is_err()
+        );
     }
 
     #[test]

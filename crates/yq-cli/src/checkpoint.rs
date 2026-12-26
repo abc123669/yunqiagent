@@ -127,7 +127,26 @@ impl CheckpointStore {
         let dir = dir.as_ref().to_path_buf();
         std::fs::create_dir_all(&dir)?;
         let task_id = task_id.into();
+        if task_id.trim().is_empty()
+            || task_id.len() > 192
+            || task_id.contains(['/', '\\', ':', '\0'])
+            || matches!(task_id.as_str(), "." | "..")
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid checkpoint id",
+            ));
+        }
         let path = dir.join(format!("{task_id}.jsonl"));
+        if path
+            .symlink_metadata()
+            .is_ok_and(|m| m.file_type().is_symlink())
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "checkpoint link refused",
+            ));
+        }
         let file = OpenOptions::new().create(true).append(true).open(&path)?;
         Ok(Self {
             dir,

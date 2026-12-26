@@ -963,10 +963,9 @@ where
              「拒绝未授权对话 <chat_id>」"
         );
     }
-    if options.verification_token.is_empty() {
+    if options.verification_token.len() < 16 {
         anyhow::bail!(
-            "serve-feishu 需要 --verification-token 或 YQ_FEISHU_VERIFICATION_TOKEN：\
-             飞书回调不带签名，缺了这个无法核验回调来源"
+            "serve-feishu 的 --verification-token / YQ_FEISHU_VERIFICATION_TOKEN 至少需要 16 字节。请使用飞书后台为当前应用配置的完整 Verification Token。"
         );
     }
 
@@ -1010,13 +1009,19 @@ where
                 tokio::spawn(async move {
                     let _permit = permit;
                     if let Err(error) = respond(&state, stream).await {
-                        tracing::debug!("serve-feishu 连接 {peer} 结束: {error}");
+                        tracing::debug!(
+                            "serve-feishu 连接 {peer} 结束: {}",
+                            yq_redact::redact_secrets(&error.to_string())
+                        );
                     }
                 });
             }
             Err(error) => {
                 // 单个连接失败不该让服务停下（EMFILE 之类的抖动会自己过去）。
-                tracing::warn!("serve-feishu 接连接失败: {error}");
+                tracing::warn!(
+                    "serve-feishu 接连接失败: {}",
+                    yq_redact::redact_secrets(&error.to_string())
+                );
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         }
@@ -1111,7 +1116,7 @@ async fn respond(state: &State, mut stream: tokio::net::TcpStream) -> Result<()>
                         return Ok(());
                     }
                 };
-                dispatch(state, &body).await
+                dispatch(state, &head_text, &body).await
             }
         };
 
@@ -1123,8 +1128,46 @@ async fn respond(state: &State, mut stream: tokio::net::TcpStream) -> Result<()>
     Ok(())
 }
 
+/// Header names have already been validated for uniqueness by parse_head.
+/// Keep the exact callback bytes, including whitespace and escaped JSON.
+fn signature_valid(headers: &str, body: &[u8], key: &str, now: i64) -> bool {
+    let get = |name: &str| {
+        headers
+            .split("\r\n")
+            .skip(1)
+            .filter_map(|s| s.split_once(':'))
+            .find(|(h, _)| h.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.trim())
+    };
+    let (Some(ts), Some(nonce), Some(signature)) = (
+        get("x-lark-request-timestamp"),
+        get("x-lark-request-nonce"),
+        get("x-lark-signature"),
+    ) else {
+        return false;
+    };
+    if nonce.is_empty()
+        || nonce.len() > 256
+        || signature.len() != 64
+        || !ts.parse::<i64>().is_ok_and(|t| t.abs_diff(now) <= 300)
+    {
+        return false;
+    }
+    let digest = Sha256::new()
+        .chain_update(ts)
+        .chain_update(nonce)
+        .chain_update(key)
+        .chain_update(body)
+        .finalize();
+    api::token_matches(&format!("{digest:x}"), signature)
+}
+
 /// 一条回调 → 一个 (状态码, 回包)。**先回包再干活**：飞书只等 3 秒。
-async fn dispatch(state: &State, body: &[u8]) -> (u16, Vec<u8>, Option<&'static str>) {
+async fn dispatch(
+    state: &State,
+    headers: &str,
+    body: &[u8],
+) -> (u16, Vec<u8>, Option<&'static str>) {
     let value: Value = match serde_json::from_slice(body) {
         Ok(value) => value,
         Err(_) => return (400, api::error_body(400), None),
@@ -1134,14 +1177,21 @@ async fn dispatch(state: &State, body: &[u8]) -> (u16, Vec<u8>, Option<&'static 
         Some(key) => match decrypt_envelope(&value, key) {
             Ok(decrypted) => decrypted,
             Err(error) => {
-                tracing::warn!("serve-feishu 打不开一条加密回调：{error}");
+                tracing::warn!(
+                    "serve-feishu 打不开一条加密回调：{}",
+                    yq_redact::redact_secrets(&error.to_string())
+                );
                 return (400, api::error_body(400), None);
             }
         },
         None => value,
     };
-    if let Some(id) = value.pointer("/header/app_id").and_then(Value::as_str)
-        && id != state.api.app_id
+    if value["type"].as_str() != Some("url_verification")
+        && (value.pointer("/header/app_id").and_then(Value::as_str)
+            != Some(state.api.app_id.as_str())
+            || state.options.encrypt_key.as_deref().is_some_and(|key| {
+                !signature_valid(headers, body, key, chrono::Utc::now().timestamp())
+            }))
     {
         return (403, api::error_body(403), None);
     }
@@ -1397,7 +1447,11 @@ async fn handle_image(
     {
         Ok(reply) => reply,
         Err(error) => {
-            tracing::warn!("serve-feishu 看图失败（chat {}）: {error}", message.chat_id);
+            tracing::warn!(
+                "serve-feishu 看图失败（chat {}）: {}",
+                message.chat_id,
+                yq_redact::redact_secrets(&error.to_string())
+            );
             send_text_chunks(
                 api,
                 &message.chat_id,
@@ -1416,7 +1470,14 @@ async fn handle_image(
         .await;
         return;
     }
-    dialogue::deliver_attachment(api, handler, &message.chat_id, &label, &reply).await;
+    dialogue::deliver_attachment(
+        api,
+        handler,
+        &message.chat_id,
+        &label,
+        &yq_qq::sanitize::for_user(&reply, prompt),
+    )
+    .await;
 }
 
 /// 处理一段语音留言：取音频 → 转成文字 → 交给模型 → 切好发回。
@@ -1463,7 +1524,11 @@ async fn handle_audio(
     {
         Ok(text) => text,
         Err(error) => {
-            tracing::warn!("serve-feishu 转写失败（chat {}）: {error}", message.chat_id);
+            tracing::warn!(
+                "serve-feishu 转写失败（chat {}）: {}",
+                message.chat_id,
+                yq_redact::redact_secrets(&error.to_string())
+            );
             let line = match error {
                 crate::stt::SttError::Rejected(_) => {
                     "这段语音没转成（可能太短、太吵或者格式不认）。打字告诉我，我照样能帮上忙。"
@@ -1505,7 +1570,14 @@ async fn handle_audio(
         .await;
         return;
     }
-    dialogue::deliver_attachment(api, handler, &message.chat_id, &label, &reply).await;
+    dialogue::deliver_attachment(
+        api,
+        handler,
+        &message.chat_id,
+        &label,
+        &yq_qq::sanitize::for_user(&reply, &prompt),
+    )
+    .await;
 }
 
 /// 按飞书的长度上限把一段回复切成多条（复用 Telegram 的 4000 单元切法：
@@ -1513,7 +1585,10 @@ async fn handle_audio(
 pub async fn send_text_chunks(api: &FeishuApi, chat_id: &str, text: &str) {
     for part in crate::telegram::split_reply(text) {
         if let Err(error) = send_text_with_retry(api, chat_id, &part).await {
-            tracing::warn!("serve-feishu 发送失败（chat {chat_id}）: {error}");
+            tracing::warn!(
+                "serve-feishu 发送失败（chat {chat_id}）: {}",
+                yq_redact::redact_secrets(&error.to_string())
+            );
             return;
         }
     }
@@ -1560,7 +1635,7 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
 
-    const TOKEN: &str = "verify-token-1";
+    const TOKEN: &str = "verify-token-1-synthetic";
     const CHAT: &str = "oc_allowed_1";
 
     // ── 一台假的飞书开放平台：记下收到的请求，按脚本回包 ──
@@ -1973,6 +2048,7 @@ mod tests {
             "schema": "2.0",
             "header": {
                 "event_id": "ev_1",
+                "app_id":"cli_test",
                 "token": TOKEN,
                 "event_type": "im.message.receive_v1",
                 "create_time": "1700000000000",
@@ -2135,8 +2211,17 @@ mod tests {
 
     async fn post(addr: SocketAddr, path: &str, body: &str) -> (u16, String) {
         let mut stream = TcpStream::connect(addr).await.unwrap();
+        let signature = if body.starts_with(r#"{"encrypt":"#) {
+            let now = chrono::Utc::now().timestamp();
+            let hash = Sha256::digest(format!("{now}test-nonce{ENC_KEY}{body}").as_bytes());
+            format!(
+                "X-Lark-Request-Timestamp: {now}\r\nX-Lark-Request-Nonce: test-nonce\r\nX-Lark-Signature: {hash:x}\r\n"
+            )
+        } else {
+            String::new()
+        };
         let request = format!(
-            "POST {path} HTTP/1.1\r\nhost: test\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            "POST {path} HTTP/1.1\r\n{signature}host: test\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
             body.len()
         );
         stream.write_all(request.as_bytes()).await.unwrap();
@@ -2533,6 +2618,29 @@ mod tests {
         assert_eq!(status, 200);
         let value: Value = serde_json::from_str(&payload).unwrap();
         assert_eq!(value["challenge"], "ch-42");
+    }
+
+    #[test]
+    fn signed_callback_covers_exact_bytes_and_expiry() {
+        let hash = Sha256::digest(b"1700000000noncekey{}");
+        let headers = format!(
+            "POST / HTTP/1.1\r\nx-lark-request-timestamp: 1700000000\r\nX-LARK-REQUEST-NONCE: nonce\r\nx-lark-signature: {hash:x}\r\n"
+        );
+        assert!(signature_valid(&headers, b"{}", "key", 1700000001));
+        assert!(!signature_valid(&headers, b"{ }", "key", 1700000001));
+        assert!(!signature_valid(&headers, b"{}", "key", 1700000301));
+        assert!(!signature_valid("", b"{}", "key", 1700000001));
+    }
+
+    #[tokio::test]
+    async fn messages_require_a_matching_app_id() {
+        let h = harness("ok", vec![CHAT]).await;
+        let mut payload: Value = serde_json::from_str(&text_event(CHAT, "m1", "test")).unwrap();
+        payload["header"].as_object_mut().unwrap().remove("app_id");
+        assert_eq!(post(h.addr, "/", &payload.to_string()).await.0, 403);
+        payload["header"]["app_id"] = json!("different");
+        assert_eq!(post(h.addr, "/", &payload.to_string()).await.0, 403);
+        assert!(h.handler.prompts.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -3010,7 +3118,8 @@ mod tests {
         let Ok(mut stream) = TcpStream::connect(addr).await else {
             return 0;
         };
-        let body = r#"{"type":"url_verification","token":"verify-token-1","challenge":"c"}"#;
+        let body =
+            r#"{"type":"url_verification","token":"verify-token-1-synthetic","challenge":"c"}"#;
         let request = format!(
             "POST /feishu/event HTTP/1.1\r\nhost: test\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
             body.len()
@@ -3161,7 +3270,7 @@ mod tests {
                 llm: cfg,
                 pool: pool.clone(),
                 memories: yq_memory::Memories::new(pool.clone()),
-                sessions: std::array::from_fn(|_| Mutex::new(crate::ApiSessions::new(1))),
+                sessions: Default::default(),
             }
         };
         let mobile = make("feishu");
@@ -3268,9 +3377,9 @@ mod tests {
                 llm: cfg,
                 pool: pool.clone(),
                 memories: repo.clone(),
-                sessions: std::array::from_fn(|_| Mutex::new(crate::ApiSessions::new(1))),
+                sessions: Default::default(),
             });
-            let api = FeishuApi::with_base(&lark.base, "fixture", "stub")
+            let api = FeishuApi::with_base(&lark.base, "cli_test", "stub")
                 .unwrap()
                 .with_inbox(pool.clone());
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3325,9 +3434,9 @@ mod tests {
         assert_eq!(rows[0].2, "accepted");
         assert_eq!(rows[1], ("delivery".into(), None, "unconfirmed".into()));
         assert_eq!(rows[2].2, "accepted");
-        let states:Vec<String>=sqlx::query_scalar("SELECT outcome FROM feishu_inbox WHERE app_id='fixture' AND payload IS NULL ORDER BY seq").fetch_all(&pool).await.unwrap();
+        let states:Vec<String>=sqlx::query_scalar("SELECT outcome FROM feishu_inbox WHERE app_id='cli_test' AND payload IS NULL ORDER BY seq").fetch_all(&pool).await.unwrap();
         assert_eq!(states, vec!["accepted", "unconfirmed", "accepted"]);
-        let api = FeishuApi::with_base(&lark.base, "fixture", "stub")
+        let api = FeishuApi::with_base(&lark.base, "cli_test", "stub")
             .unwrap()
             .with_inbox(pool.clone());
         for (chat, key) in [(CHAT, "q1"), ("oc_revoked", "q2")] {

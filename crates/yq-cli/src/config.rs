@@ -315,20 +315,18 @@ impl AppConfig {
                     cfg.apply_env_overrides();
                     cfg
                 }
-                Err(e) => {
-                    tracing::warn!(
-                        "配置解析失败（{}），回退环境变量。请检查 {} 的 TOML 语法",
-                        e,
-                        path.display()
-                    );
-                    Self::from_env()
-                }
+                Err(_) => Self::after_config_error(),
             },
-            Err(_) => {
-                tracing::debug!("未找到 {}，使用环境变量配置", path.display());
-                Self::from_env()
-            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::from_env(),
+            Err(_) => Self::after_config_error(),
         }
+    }
+
+    fn after_config_error() -> Self {
+        tracing::warn!("配置无法读取或解析，暂停自主活动。请检查配置文件。");
+        let mut cfg = Self::from_env();
+        cfg.life = Some(yq_life::LifeConfig::paused_on_error());
+        cfg
     }
 
     /// 全部来自环境变量。
@@ -403,6 +401,15 @@ impl AppConfig {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn damaged_toml_blocks_life_after_reload() {
+        let path = std::env::temp_dir().join(format!("test-config-{}.toml", uuid::Uuid::new_v4()));
+        std::fs::write(&path, "[life]\nenabled=true\nquiet_hours=[").unwrap();
+        let cfg = super::AppConfig::load_from(&path);
+        std::fs::remove_file(&path).unwrap();
+        assert!(!cfg.life_enabled());
+        assert!(cfg.life_cfg().safety_hold);
+    }
     use super::*;
 
     #[test]

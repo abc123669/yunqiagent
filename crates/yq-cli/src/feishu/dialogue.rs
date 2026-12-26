@@ -95,7 +95,8 @@ fn unfinished(s: &str) -> bool {
                 && !s.contains(['。', '！']))))
 }
 fn correction(s: &str) -> bool {
-    crate::continuity::natural_forget(s).is_some()
+    matches!(s.trim(), "停" | "停！" | "停。")
+        || crate::continuity::natural_forget(s).is_some()
         || quiet(s)
         || [
             "等等",
@@ -105,7 +106,8 @@ fn correction(s: &str) -> bool {
             "先别",
             "不用了",
             "打住",
-            "停",
+            "停下",
+            "停一停",
             "重来",
             "更正",
             "换成",
@@ -380,6 +382,7 @@ pub(super) async fn respond(
         }
     }
     let mut accepted = String::new();
+    reply = yq_qq::sanitize::for_user(&reply, text);
     let mut parts = split_for_delivery(text, &reply).into_iter().peekable();
     let mut ordinal = 0;
     while let Some(part) = parts.next() {

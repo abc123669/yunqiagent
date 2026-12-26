@@ -604,6 +604,10 @@ impl AgentExecutor for DshHeadlessAdapter {
 
 #[async_trait]
 impl HubExecutor for DshHeadlessAdapter {
+    async fn release(&self, id: ExecutionId) {
+        self.runs.lock().await.remove(&id);
+        self.pids.lock().await.remove(&id);
+    }
     async fn pid_of(&self, execution_id: ExecutionId) -> Option<u32> {
         self.pids.lock().await.get(&execution_id).copied()
     }

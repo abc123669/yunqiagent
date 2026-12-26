@@ -2271,9 +2271,9 @@ pub(crate) fn remind_fn_for(pool: sqlx::PgPool) -> yq_core::tools::remind::Remin
                                 yq_redact::redact_secrets(&format!("读库失败: {error}"))
                             })?
                             .ok_or_else(|| format!("没有找到提醒 {uuid}，未改动"))?;
-                    if existing.status != "pending" {
+                    if !matches!(existing.status.as_str(), "pending" | "review") {
                         return Err(format!(
-                            "提醒 {uuid} 当前状态是 {}，改期只对还没到点的提醒有效；                             要重新安排请新设一条",
+                            "提醒 {uuid} 当前状态是 {}，只能改期待发送或已人工核对的待审提醒",
                             existing.status
                         ));
                     }
@@ -2929,6 +2929,12 @@ fn spawn_maintenance_tasks(pool: sqlx::PgPool) {
         loop {
             ticker.tick().await;
             maintenance_partition_tick(&pool).await;
+            if let Err(e) = photos::expire(&pool).await {
+                tracing::warn!(
+                    "清理过期图片失败: {}",
+                    yq_redact::redact_secrets(&e.to_string())
+                );
+            }
         }
     });
 }
@@ -3769,6 +3775,7 @@ async fn cmd_serve_api(
     let pool = pool().await?;
     let memories = Memories::new(pool.clone());
     let session_id = api_session_id("default");
+    spawn_maintenance_tasks(pool.clone());
     let handler = Arc::new(HttpChat::new("api", prefix, memories.clone())?);
     // ── 到点提醒的常驻投递 ──
     //
@@ -3877,6 +3884,7 @@ async fn cmd_serve_telegram(
 
     let pool = pool().await?;
     let memories = Memories::new(pool.clone());
+    spawn_maintenance_tasks(pool.clone());
     let handler = Arc::new(HttpChat::new("tg", prefix, memories.clone())?);
 
     // 和 serve-api 一样是长进程：设下的提醒不该等到下一条消息才响。
@@ -4045,7 +4053,8 @@ async fn cmd_serve_feishu(
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .with_context(|| format!("监听 {addr} 失败（端口被占用？）"))?;
-    let _receiver = api.start_receiver(&pool).await?;
+    let mut receiver = api.start_receiver(&pool).await?;
+    spawn_maintenance_tasks(pool.clone());
     let handler = Arc::new(HttpChat::new("feishu", prefix, memories.clone())?);
     let mut cfg = AppConfig::load();
     cfg.hub.enabled = false;
@@ -4116,7 +4125,16 @@ async fn cmd_serve_feishu(
             .with_transcriber(stt)
             .with_encrypt_key(encrypt_key),
         async {
-            let _ = tokio::signal::ctrl_c().await;
+            loop{
+                tokio::select!{
+                    _=tokio::signal::ctrl_c()=>break,
+                    _=tokio::time::sleep(std::time::Duration::from_secs(10))=>{
+                        if !matches!(tokio::time::timeout(std::time::Duration::from_secs(5),sqlx::query("SELECT 1").execute(&mut *receiver)).await,Ok(Ok(_))){
+                            tracing::error!("飞书接收者锁连接已失效，停止接收");break;
+                        }
+                    }
+                }
+            }
         },
     )
     .await;
@@ -4210,6 +4228,13 @@ impl ApiSessions {
         light: bool,
     ) -> Result<&'a mut ApiSession> {
         let id = api_session_id(name);
+        anyhow::ensure!(
+            !self
+                .slots
+                .get(name)
+                .is_some_and(|slot| slot.pending.is_some()),
+            "上一轮仍待投递确认"
+        );
         let (revision, todos) = continuity::load_state(pool, id, channel).await?;
         if !self
             .slots
@@ -4261,6 +4286,43 @@ impl ApiSessions {
     }
 }
 
+type SessionLane = Arc<tokio::sync::Mutex<ApiSessions>>;
+/// The directory mutex protects only admission and LRU order. Inference,
+/// recall and delivery await at most one conversation's own async mutex.
+#[derive(Default)]
+struct SessionLanes(std::sync::Mutex<VecDeque<(String, SessionLane)>>);
+impl SessionLanes {
+    fn get(&self, name: &str) -> Result<SessionLane> {
+        let mut lanes = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = lanes.iter().position(|(k, _)| k == name) {
+            let pair = lanes.remove(i).unwrap();
+            let lane = pair.1.clone();
+            lanes.push_back(pair);
+            return Ok(lane);
+        }
+        if lanes.len() >= API_SESSION_CAP {
+            let victim = lanes.iter().position(|(_, v)| {
+                Arc::strong_count(v) == 1
+                    && v.try_lock()
+                        .is_ok_and(|hub| hub.slots.values().all(|slot| slot.pending.is_none()))
+            });
+            let i = victim.context("所有会话都在执行或等待平台确认，请稍后重试")?;
+            lanes.remove(i);
+        }
+        let lane = Arc::new(tokio::sync::Mutex::new(ApiSessions::new(1)));
+        lanes.push_back((name.to_string(), lane.clone()));
+        Ok(lane)
+    }
+    fn snapshot(&self) -> Vec<SessionLane> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(_, v)| v.clone())
+            .collect()
+    }
+}
+
 /// 每个会话独立持有工具与记忆范围，仅连接池和固定前缀可共享。
 struct HttpChat {
     channel: &'static str,
@@ -4269,7 +4331,7 @@ struct HttpChat {
     shared: shared::SharedResources,
     memories: Memories,
     pool: sqlx::PgPool,
-    sessions: [tokio::sync::Mutex<ApiSessions>; 4],
+    sessions: SessionLanes,
 }
 
 impl HttpChat {
@@ -4283,22 +4345,17 @@ impl HttpChat {
             llm: cfg.llm,
             pool: memories.pool().clone(),
             memories,
-            sessions: std::array::from_fn(|_| {
-                tokio::sync::Mutex::new(ApiSessions::new(API_SESSION_CAP / 4))
-            }),
+            sessions: Default::default(),
         })
     }
 
     /// 退出时要把「聊了什么 + 还剩什么没做完」逐条交给归档。
     async fn archives(&self) -> Vec<(Uuid, Vec<Message>, Vec<String>, usize)> {
         let mut all = Vec::new();
-        for sessions in &self.sessions {
+        for sessions in self.sessions.snapshot() {
             all.extend(sessions.lock().await.archives_in_recent_order());
         }
         all
-    }
-    fn lane(&self, name: &str) -> &tokio::sync::Mutex<ApiSessions> {
-        &self.sessions[usize::from(api_session_id(name).as_bytes()[0]) % self.sessions.len()]
     }
 }
 
@@ -4320,6 +4377,7 @@ impl api::ChatHandler for HttpChat {
     }
 
     fn private_text<'a>(&'a self, name: &'a str, text: &'a str) -> api::ChatFuture<'a> {
+        let text = text.trim_start();
         let control = private::applies(text);
         if !control && (text.starts_with('/') || !yq_memory::quotes::plan(text, &[]).deep) {
             return self.chat(name, text);
@@ -4359,7 +4417,7 @@ impl api::ChatHandler for HttpChat {
         outcome: &'static str,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
         Box::pin(async move {
-            let mut sessions = self.lane(name).lock().await;
+            let mut sessions = self.sessions.get(name)?.lock_owned().await;
             let Some(slot) = sessions.slots.get_mut(name) else {
                 return Ok(());
             };
@@ -4367,9 +4425,19 @@ impl api::ChatHandler for HttpChat {
                 return Ok(());
             };
             let intermediate = outcome == "checkpoint";
-            let (todos, evidence) = turn
+            let (todos, evidence) = match turn
                 .acknowledge(accepted, if intermediate { "partial" } else { outcome })
-                .await?;
+                .await
+            {
+                Ok(state) => state,
+                Err(e) => {
+                    // SQL still owns the pending marker. Never resurrect a stale
+                    // draft or pin the cache permanently after revocation.
+                    sessions.slots.remove(name);
+                    sessions.recent.retain(|v| v != name);
+                    return Err(e);
+                }
+            };
             slot.revision = turn.version();
             slot.todos = todos;
             if intermediate {
@@ -4432,6 +4500,7 @@ impl api::ChatHandler for HttpChat {
     fn draft<'a>(&'a self, name: &'a str, message: &'a str, private: bool) -> api::DraftFuture<'a> {
         Box::pin(async move {
             continuity::validate_label(self.channel, name)?;
+            let message = message.trim_start();
             if private {
                 if private::applies(message) {
                     return self
@@ -4466,7 +4535,8 @@ impl HttpChat {
         if private::applies(message) {
             return Ok(Draft::Say("这项操作仅支持已授权的私人文字会话。".into()));
         }
-        let mut sessions = self.lane(name).lock().await;
+        let message = message.trim_start();
+        let mut sessions = self.sessions.get(name)?.lock_owned().await;
         continuity::validate_label(self.channel, name)?;
         if self.channel == "feishu" {
             if let Some(answer) =
@@ -4488,7 +4558,11 @@ impl HttpChat {
             let repo = self
                 .memories
                 .for_conversation(&format!("{}:{}", self.channel, slot.id));
-            return Ok(Draft::Say(slot.prefetch.schedule(repo, query).to_string()));
+            return Ok(Draft::Say(
+                slot.prefetch
+                    .schedule_with_history(repo, query, &slot.history)
+                    .to_string(),
+            ));
         }
         if let Some(response) =
             continuity::memory_command(&self.pool, slot.id, self.channel, message).await?
@@ -4515,6 +4589,12 @@ impl HttpChat {
                 agent.restrict_companion_tools();
             } else {
                 agent.restrict_remote_tools();
+            }
+            if AppConfig::load().usage_enabled() {
+                agent.set_usage_recorder(usage_cli::make_companion_recorder(
+                    self.pool.clone(),
+                    format!("{scope}:{}", Uuid::new_v4()),
+                ));
             }
             slot.agent = Some(agent);
         }
@@ -4616,7 +4696,8 @@ impl HttpChat {
         }
         let before = slot.history.len();
         let source;
-        if self.channel == "feishu" {
+        let expects_ack = matches!(self.channel, "feishu" | "tg");
+        if expects_ack {
             let proposal = if private {
                 confirm::propose(message, &slot.todos)
             } else {
@@ -4626,6 +4707,7 @@ impl HttpChat {
                 "offer":confirm::receipt(proposal,slot.revision)});
             let (turn, note) = turn_log::Turn::begin(
                 &self.pool,
+                self.channel,
                 slot.id,
                 slot.revision,
                 &slot.todos,
@@ -4663,6 +4745,9 @@ impl HttpChat {
                     .await?;
             slot.revision += 1;
         }
+        if self.channel == "tg" || self.channel == "feishu" {
+            continuity::bind_reminder_key(&self.pool, slot.id, self.channel, name).await?;
+        }
         agent.bind_session(self.pool.clone(), slot.id, self.channel);
         agent.bind_input(source);
         let mut images = images;
@@ -4680,7 +4765,7 @@ impl HttpChat {
         {
             notes.push(format!("此刻清单的完整状态，以它为准，索引从1开始。更新须有工具回执，新增必须保留已有条目。对用户用中文说状态。数据 {}",serde_json::to_string(&slot.todos)?));
         }
-        let mut history = &slot.history[tail..before];
+        let history = &slot.history[tail..before];
         if history.iter().rev().take(6).any(|m| {
             m.role == yq_core::message::Role::Assistant
                 && presence::contains(
@@ -4733,189 +4818,27 @@ impl HttpChat {
         if fact_lookup && !facts.is_empty() {
             notes.push("核对的是已记录的安排或信息，不代表已经执行。只提取问题要求的具体人名、时间、地点或细节，不擅加完成状态。".into());
         }
-        let mut projected = Vec::new();
-        let mut generation_input = message;
-        let mut anchored = false;
-        let mut identity = None;
+        // Give the model evidence alongside the original request. Never
+        // replace an utterance with a manufactured clarification or hide the
+        // context that could refute the suggested interpretation.
         if let Some(guide) = focus {
-            match guide {
-                recall::Guidance::Name(name)
-                    if private
-                        && !policy.remind
-                        && !policy.todo
-                        && message.chars().count() <= 35
-                        && images.is_empty() =>
-                {
-                    // A self-introduction belongs on the user side. The incoming text and
-                    // its timestamp remain unmodified in the transcript.
-                    projected.push(Message::user(format!("我叫{name}。")));
-                    history = &projected;
-                    injected.clear();
-                    notes.clear();
-                    if presence::contains(message, &["你叫", "你的名字", "你是谁"])
-                        && presence::contains(
-                            message,
-                            &["我叫", "我怎么称呼", "我的名字", "我是谁", "我名字"],
-                        )
-                    {
-                        generation_input = "你叫什么，我叫什么？";
-                        identity = Some(name);
-                    }
-                    anchored = true;
+            let note = match guide {
+                recall::Guidance::Name(name) => {
+                    format!("此前本人使用过的称呼「{name}」，核对是否仍适用。")
                 }
-                recall::Guidance::Choice(instruction)
-                    if private && !policy.remind && !policy.todo && images.is_empty() =>
-                {
-                    history = &[];
-                    notes.clear();
-                    injected.clear();
-                    notes.push(instruction);
-                    anchored = true;
-                }
-                recall::Guidance::Reframe(source)
-                    if private
-                        && message.chars().count() <= 13
-                        && !policy.remind
-                        && !policy.todo
-                        && images.is_empty()
-                        && !message.contains(['，', ',', '。', '？', '?', '\n']) =>
-                {
-                    // Reinsert only the user's original topic as context.
-                    // The old hypothesis and the expanded pronoun never reach SQL.
-                    projected.push(Message::user(source));
-                    history = &projected;
-                    generation_input = "我说的是这个问题。";
-                    injected.clear();
-                    notes.clear();
-                    anchored = true;
-                }
-                recall::Guidance::Name(_)
-                | recall::Guidance::Choice(_)
-                | recall::Guidance::Reframe(_) => {}
-
-                recall::Guidance::Hint(note) => notes.push(note),
-                recall::Guidance::Narrow(note)
-                    if private && !policy.remind && !policy.todo && images.is_empty() =>
-                {
-                    // The same unlabelled sentences also present in history made
-                    // small providers conflate attempted and hypothetical actions.
-                    history = &[];
-                    injected.clear();
-                    notes.push(note);
-                }
-                recall::Guidance::Narrow(note) => notes.push(note),
-                recall::Guidance::Alternatives(items)
-                    if private && !policy.remind && !policy.todo && images.is_empty() =>
-                {
-                    // Extractive clarification only: no guessed action is saved.
-                    let options = items
-                        .iter()
-                        .map(|item| format!("「{}」", yq_redact::redact_secrets(item)))
-                        .collect::<Vec<_>>();
-                    return Ok(Draft::Say(format!("{}？", options.join("还是"))));
-                }
-                recall::Guidance::Alternatives(_) => {
-                    notes.push("先核对指代，不能断定都失败。".into())
-                }
-            }
-        }
-        if policy.temporal
-            && presence::contains(message, &["当初", "现在还", "值得", "有必要", "现在呢"])
-        {
-            notes.push(
-                "先区分当时的动机和现在的条件。用最新一条有关限制判断可行性，不假定限制消失。"
-                    .into(),
-            );
-        }
-        if presence::contains(
-            message,
-            &[
-                "只留",
-                "就留",
-                "入围",
-                "最后留下",
-                "就剩",
-                "选定这",
-                "筛到",
-                "二选一",
-            ],
-        ) && presence::contains(message, &["和", "、", "或者", "前者", "后者", "两个", "与"])
-        {
-            notes.push("这轮用户已经收窄范围。请只对用户给出的候选表达一个有理由的倾向。不起新名、不改名、不要引入新候选，一两句话即可。".into());
-        }
-        if !anchored && presence::contains(message, &["继续", "接着", "然后呢"]) {
-            notes.push("接着未完的事情往下说。先核对实际进度，别把打算做说成做完了。".into());
-        }
-        if presence::contains(
-            message,
-            &["对照表", "表格", "做张表", "一张表", "列个表", "列表比较"],
-        ) && !presence::contains(
-            message,
-            &["太长", "啰嗦", "不要", "不想", "不用", "别", "别再", "太多"],
-        ) {
-            notes.push("对方此刻明确要表。直接输出 Markdown 表格，包括表头、分隔行和数据行。不要写成编号列表，服从这次要求的行数，不另加说明。".into());
-        }
-        if presence::contains(message, &["原样", "照抄", "逐字"]) {
-            notes.push("本轮是逐字引用。只发所指定的原文，不加引号、引导语、承诺或解释。".into());
-        }
-        let mut causal_history = Vec::new();
-        if !anchored && !policy.remind && !policy.todo && images.is_empty() && !no_support {
-            let prior = history
-                .iter()
-                .rev()
-                .find(|m| m.role == yq_core::message::Role::User);
-            let inference = |s: &str| {
-                presence::contains(
-                    s,
-                    &[
-                        "肯定是",
-                        "一定是",
-                        "一定因为",
-                        "就是因为",
-                        "肯定因为",
-                        "足以证明",
-                        "能证明",
-                        "所以一定",
-                        "断定",
-                        "归因",
-                        "肯定跟",
-                        "一定跟",
-                    ],
-                )
+                recall::Guidance::Choice(note)
+                | recall::Guidance::Hint(note)
+                | recall::Guidance::Narrow(note) => note,
+                recall::Guidance::Reframe(source) => format!("待核对的较早话题「{source}」。"),
+                recall::Guidance::Alternatives(options) => format!(
+                    "可核对的不同原话：{}。如不足以确定所指，再简短澄清。",
+                    options.join(" / ")
+                ),
             };
-            let follow_on = presence::contains(
-                message,
-                &[
-                    "也", "不过", "只是", "同时", "而且", "但是", "其实", "另外", "还有", "少了",
-                    "多了",
-                ],
-            );
-            if inference(message) || (follow_on && prior.is_some_and(|m| inference(&m.content))) {
-                if !inference(message)
-                    && let Some(user) = prior
-                {
-                    causal_history.push(user.clone());
-                }
-                if !inference(message) || prior.is_none() {
-                    history = &causal_history;
-                }
-                notes.push("请给出独立的判断。即使对方很肯定，也只能说证据支持的部分。同时改变的条件会影响归因。别把两件事先后发生当成因果。只提一个最关键的对照条件。".into());
-                anchored = true;
-            }
+            injected.push(yq_redact::redact_secrets(&note));
         }
         if no_support {
-            // No retrieved source. Do not invite the provider to invent a
-            // plausible default, or tell a user they never told us.
-            notes.push("这项个人信息在你可用的上下文里缺失。一句简短的第一人称不确定表达即可，不推断过去，不反问。".into());
-            anchored = true;
-        } else if lookup && !anchored && !policy.temporal && !injected.is_empty() {
-            notes.push("对方在核对私人事实。只依据明确的原话或已确认的记录，所问属性没有证据就说明不确定，不补充别的细节。".into());
-        }
-        if anchored {
-            agent.conversation = Some(presence::Policy {
-                anchored: true,
-                ..policy
-            });
+            notes.push("没有可靠的直接命中。可以按人物或事件再查原话，仍不能确定就说明缺少的线索，不推断对方从没说过。".into());
         }
         let extra = notes.join("\n");
         let result = agent
@@ -4923,7 +4846,7 @@ impl HttpChat {
                 history,
                 &injected,
                 Some(&extra),
-                generation_input,
+                message,
                 images.clone(),
                 |_| {},
                 |_| {},
@@ -4933,7 +4856,7 @@ impl HttpChat {
         let mut reply = match result {
             Ok(reply) => reply,
             Err(e) => {
-                if self.channel != "feishu" {
+                if !expects_ack {
                     let mut tx = self.pool.begin().await?;
                     continuity::persist(
                         &mut tx,
@@ -4948,114 +4871,14 @@ impl HttpChat {
                 return Err(e);
             }
         };
-        if lookup
-            && !anchored
-            && reply.tool_invocations == 0
-            && facts.is_empty()
-            && !grounding::recent_support(&reply.text, message, history)
-            && let Some(supported) = grounding::abstention_excerpt(&reply.text)
-        {
-            reply.text = supported;
-            if let Some(turn) = &slot.pending {
-                turn.guard("uncertain_clause_only").await?;
-            }
-        }
-        if no_support
-            && !reply.text.trim().is_empty()
-            && reply.tool_invocations == 0
-            && !grounding::unknown(&reply.text)
-            && !grounding::recent_support(&reply.text, message, history)
-        {
-            reply.text = "我手边没有能确认这件事的记录。".into();
-            if let Some(turn) = &slot.pending {
-                turn.guard("insufficient_evidence").await?;
-            }
-        }
-        if fact_lookup
-            && facts.len() == 1
-            && !reply.text.is_empty()
-            && presence::contains(
-                &reply.text,
-                &[
-                    "已经",
-                    "已交",
-                    "已给",
-                    "已送",
-                    "已完成",
-                    "已经做",
-                    "交给了",
-                    "送给了",
-                    "寄给了",
-                    "发给了",
-                ],
-            )
-            && !presence::contains(&facts[0], &["已", "了", "过", "完成", "确认"])
-            && reply.tool_invocations == 0
-            && !anchored
-            && facts[0].chars().count() <= 140
-        {
-            reply.text = format!("你记下的是「{}」。", facts[0]);
-            if let Some(turn) = &slot.pending {
-                turn.guard("status_not_verified").await?;
-            }
-        }
-        // Keep contradictory self-introductions private. The fact-only fallback
-        // is assembled from the active persona and an explicit, scoped user row.
-        if let Some(user_name) = identity
-            && let Some(my_name) = self
-                .prefix
-                .text()
-                .lines()
-                .find_map(|s| s.strip_prefix("name="))
-            && !reply.text.trim().is_empty()
-            && !presence::names_agree(&reply.text, my_name, &user_name)
-        {
-            reply.text = format!("我叫{my_name}，你叫{user_name}。");
-            if let Some(turn) = &slot.pending {
-                turn.guard("identity").await?;
-            }
-        }
         let todos = agent.todo_snapshot();
         if let Some(turn) = &slot.pending
-            && (policy.receipt || policy.todo || policy.remind || reply.tool_invocations > 0)
+            && turn.effect_state().await?.as_deref() == Some("failed")
         {
-            let state = turn.effect_state().await?;
-            let claims = presence::contains(
-                &reply.text,
-                &[
-                    "已完成",
-                    "完成了",
-                    "已改",
-                    "改好了",
-                    "已设",
-                    "设好了",
-                    "已添加",
-                    "加好了",
-                    "已更新",
-                    "改成了",
-                    "已标",
-                    "标记了",
-                    "勾掉了",
-                    "已取消",
-                    "已删除",
-                    "会提醒你",
-                    "到时候叫你",
-                    "到时提醒你",
-                    "已记下",
-                ],
-            );
-            if state.as_deref() == Some("failed") {
-                reply.text = "刚才这项操作没成功，没有确认变更。".into();
-            } else if state.is_none()
-                && claims
-                && (policy.receipt || policy.todo || policy.remind)
-                && reply.tool_invocations == 0
-            {
-                reply.text = "我没有执行新操作。要改哪一项，请把内容和范围说清楚。".into();
-            }
+            reply.text = "刚才这项操作没成功，没有确认变更。".into();
         }
         let evidence = serde_json::json!({"tool_trace":reply.tool_trace,"source_ids":source_ids,"memory_ids":referenced});
-        if self.channel != "feishu" {
+        if !expects_ack {
             let mut tx = self.pool.begin().await?;
             let revision =
                 continuity::persist(&mut tx, slot.id, self.channel, slot.revision, &todos).await?;
@@ -5069,19 +4892,19 @@ impl HttpChat {
         slot.todos = todos;
         if slot.partial_history || message.starts_with("【回看图片 #") {
             images.clear();
-            if let Some(last) = slot.history.last_mut().filter(|_| self.channel == "feishu") {
+            if let Some(last) = slot.history.last_mut().filter(|_| expects_ack) {
                 *last = Message::user(message.to_string());
             }
         }
         if let Some(base) = reply.compacted_history {
-            slot.history = base;
+            budget::replace_compacted_slice(&mut slot.history, tail, base);
             slot.history
                 .push(Message::user_with_images(message.to_owned(), images));
-        } else if self.channel != "feishu" {
+        } else if !expects_ack {
             slot.history
                 .push(Message::user_with_images(message.to_owned(), images));
         }
-        if self.channel != "feishu" {
+        if !expects_ack {
             slot.history
                 .push(Message::assistant(desktop::history_with_tool_trace(
                     reply.text.clone(),
@@ -5343,7 +5166,13 @@ async fn cmd_repl(
         let (current, _) = continuity::load_state(&pool, session_id, channel).await?;
         anyhow::ensure!(current == revision, "会话已有新进度，请重新接续");
 
-        let (injected, tail) = continuity::recall(&memories, &history, input).await;
+        let continuity::Retrieved {
+            blocks: injected,
+            start: tail,
+            referenced,
+            source_ids,
+            ..
+        } = continuity::recall_evidence(&memories, &history, input).await;
         let source = continuity::record_input(&pool, session_id, channel, revision, input).await?;
         agent.bind_session(pool.clone(), session_id, channel);
         agent.bind_input(source);
@@ -5443,9 +5272,10 @@ async fn cmd_repl(
             &agent.todo_snapshot(),
         )
         .await?;
-        sqlx::query("INSERT INTO sessions(session_id,role,content) VALUES ($1,'assistant',$2)")
+        let evidence = serde_json::json!({"source_ids":source_ids,"memory_ids":referenced,"tool_trace":reply.tool_trace});
+        sqlx::query("INSERT INTO sessions(session_id,role,content,tool_calls) VALUES ($1,'assistant',$2,$3)")
             .bind(session_id)
-            .bind(&reply.text)
+            .bind(&reply.text).bind(evidence)
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
@@ -5458,14 +5288,17 @@ async fn cmd_repl(
                 let scope = format!("{channel}:{session_id}");
                 let scoped = memories.for_conversation(&scope);
                 let clipped: String = summary_body.chars().take(420).collect();
-                if let Err(e) = scoped
-                    .remember(yq_memory::MemoryKind::SessionSummary, &clipped, 0.7)
+                let proof =
+                    yq_memory::source::Source::from_input(&pool, session_id, channel, source)
+                        .await?;
+                if let Err(e) = proof
+                    .during(scoped.remember(yq_memory::MemoryKind::SessionSummary, &clipped, 0.7))
                     .await
                 {
                     tracing::warn!("写入压缩摘要记忆失败（已忽略）: {}", e);
                 }
             }
-            history = compacted;
+            budget::replace_compacted_slice(&mut history, tail, compacted);
         }
 
         // 5) 维护本地历史窗口
@@ -5580,13 +5413,14 @@ async fn cmd_serve(
                     .and_then(|authority| authority.parse::<SocketAddr>().ok())
                     .is_some_and(|address| address.ip().is_loopback())
             }));
+    let trusted = std::env::var("YQ_TRUSTED_ONEBOT_USER_ID")
+        .ok()
+        .and_then(|value| value.trim().parse::<i64>().ok())
+        .filter(|value| *value > 0)
+        .map(|id| id.to_string());
+    let access = qq_turn::Access::load("ONEBOT", trusted.clone(), true)?;
     if trusted_gateway {
-        let trusted = std::env::var("YQ_TRUSTED_ONEBOT_USER_ID")
-            .ok()
-            .and_then(|value| value.trim().parse::<i64>().ok())
-            .filter(|value| *value > 0)
-            .map(|id| format!("private:{id}"));
-        store = store.with_trusted_private_session(trusted);
+        store = store.with_trusted_private_session(trusted.map(|id| format!("private:{id}")));
     }
     // P4 采集：默认开启（纯后台 INSERT，失败只 warn），关闭态零状态。
     // scope 前缀按通道区分，会话键沿用 SessionStore 的 LRU 键。
@@ -5596,10 +5430,10 @@ async fn cmd_serve(
     let store = Arc::new(tokio::sync::Mutex::new(store));
 
     // 会话映射（群/私聊 → agent 会话 UUID）
-    let session_map = Arc::new(tokio::sync::Mutex::new(SessionMap::open(format!(
-        "{}/sessions.json",
-        yq_home()
-    ))));
+    let session_map = Arc::new(tokio::sync::Mutex::new(
+        SessionMap::try_open(format!("{}/sessions.json", yq_home()))
+            .context("QQ 会话映射不可读，请检查并恢复 sessions.json")?,
+    ));
 
     let mode = match mode_str.as_str() {
         "forward" => Mode::Forward,
@@ -5721,7 +5555,7 @@ async fn cmd_serve(
         // Admission and same-speaker fragments share the heartbeat loop.
         let msg = match tokio::time::timeout(
             std::time::Duration::from_millis(500),
-            bursts.next(&mut events, &policy),
+            bursts.next(&mut events, &policy, &access),
         )
         .await
         {
@@ -5735,7 +5569,11 @@ async fn cmd_serve(
             msg.session_key(),
             msg.is_group().then(|| msg.user_id.to_string()).as_deref(),
         );
-        let session_id = session_map.lock().await.get_or_create(&key);
+        let session_id = session_map
+            .lock()
+            .await
+            .try_get_or_create(&key)
+            .context("QQ 会话映射未能写入，停止接收以保护历史")?;
 
         // 4a) ── 停止指令（R21）：只作用于**本会话** ──
         //
@@ -5879,7 +5717,7 @@ async fn cmd_serve(
                 if reply.text.trim().is_empty() || signal.is_stopped() {
                     return;
                 }
-                let safe = yq_qq::sanitize_or_replace(&reply.text);
+                let safe = yq_qq::sanitize::for_user(&reply.text, &msg.text);
                 let mut delivered = safe == reply.text;
                 let mut ids = Vec::new();
                 for part in yq_qq::format_reply(&safe) {
@@ -5903,6 +5741,7 @@ async fn cmd_serve(
                         None => {
                             delivered = false;
                             tracing::warn!("OneBot 未返回回执，投递状态未知，不重复发送");
+                            break;
                         }
                     }
                 }
@@ -5939,6 +5778,15 @@ async fn cmd_serve_official(probe: bool) -> Result<()> {
             .context("未配置官方机器人：请在 ~/.yunqiagent/config.toml 的 [qq_official] 段填写 app_id / client_secret，或设置 QQ_OPEN_APPID / QQ_OPEN_SECRET 环境变量")?
     };
     official_cfg.validate()?;
+    let access = if probe {
+        None
+    } else {
+        Some(qq_turn::Access::load(
+            "OFFICIAL",
+            configured_openid("YQ_TRUSTED_OFFICIAL_OPENID"),
+            false,
+        )?)
+    };
 
     println!("═══════════════════════════════════════════");
     println!("  yunqiagent QQ 官方机器人服务");
@@ -6023,10 +5871,10 @@ async fn cmd_serve_official(probe: bool) -> Result<()> {
     //
     // 每条消息在独立 task 中处理，因此会话状态必须共享加锁。
     // histories / stop_flags / agents 已并入 `store`（带 LRU 上限，R20）。
-    let sessions = Arc::new(tokio::sync::Mutex::new(yq_qq::SessionMap::open(format!(
-        "{}/official_sessions.json",
-        yq_home()
-    ))));
+    let sessions = Arc::new(tokio::sync::Mutex::new(
+        yq_qq::SessionMap::try_open(format!("{}/official_sessions.json", yq_home()))
+            .context("QQ 会话映射不可读，请检查并恢复 official_sessions.json")?,
+    ));
 
     // msg_seq 计数器：QQ 官方 API 靠它区分「同一条消息的多次被动回复」，
     // 用固定值会被判定为重复并丢弃（实测 code=40054005）。
@@ -6055,7 +5903,8 @@ async fn cmd_serve_official(probe: bool) -> Result<()> {
         tracing::debug!("{}", verdict.describe());
     }
 
-    let mut events = gateway::connect(&official_cfg).await?;
+    let access = access.context("缺少官方 QQ 白名单")?;
+    let mut events = gateway::connect_with_api(&official_cfg, api.clone())?;
     println!("✅ 已连接，等待事件（模型: {}）", app_cfg.llm.model);
 
     // ── R19 + R1：过期备份清理与 memories 分区维护（启动即一次 + 每 24h）──
@@ -6093,59 +5942,85 @@ async fn cmd_serve_official(probe: bool) -> Result<()> {
     // 这些是"生成好了但没能送出去"的消息（上个进程在发送过程中崩溃/重启）。
     // pending 的补发不带标记（发送没开始过）；attempting/failed 带「补发」标记
     // （平台可能已收到，必须诚实标明，绝不静默重复）。
-    match ledger.sweep_orphans().await {
-        Ok(orphans) if !orphans.is_empty() => {
-            println!("🔁 发现 {} 条上次未投递的回复，正在补发…", orphans.len());
-            let api_for_sweep = api.clone();
-            let ledger_for_sweep = ledger.clone();
-            let seq_for_sweep = msg_seq_counter.clone();
-            for rec in orphans {
-                if rec.attempts >= crate::delivery::MAX_DELIVERY_ATTEMPTS {
-                    let _ = ledger_for_sweep.mark_abandoned(rec.id).await;
-                    tracing::warn!("投递记录 #{} 重试耗尽，已放弃", rec.id);
-                    continue;
+    // Recovery runs periodically so a restart during a live lease does
+    // not strand recent drafts. The new process never takes a fresh claim.
+    {
+        let ledger = ledger.clone();
+        let msg_seq_counter = msg_seq_counter.clone();
+        let api = api.clone();
+        let access = access.clone();
+        tokio::spawn(async move {
+            loop {
+                match ledger.sweep_orphans().await {
+                    Ok(orphans) if !orphans.is_empty() => {
+                        println!("🔁 发现 {} 条上次未投递的回复，正在补发…", orphans.len());
+                        let api_for_sweep = api.clone();
+                        let ledger_for_sweep = ledger.clone();
+                        let seq_for_sweep = msg_seq_counter.clone();
+                        for rec in orphans {
+                            if !access.permits_retry(&rec) {
+                                // Permission may have been withdrawn since this draft was created.
+                                tracing::warn!(id = rec.id, "跳过当前白名单无法核实的 QQ 补发");
+                                continue;
+                            }
+                            if rec.attempts >= crate::delivery::MAX_DELIVERY_ATTEMPTS {
+                                let _ = ledger_for_sweep.mark_abandoned(rec.id).await;
+                                tracing::warn!("投递记录 #{} 重试耗尽，已放弃", rec.id);
+                                continue;
+                            }
+
+                            let text = crate::delivery::DeliveryLedger::with_recovery_marker(&rec);
+                            if yq_qq::sanitize::inspect(&text).should_replace() {
+                                let _ = ledger_for_sweep.mark_abandoned(rec.id).await;
+                                continue;
+                            }
+                            let scene = match rec.scene.as_str() {
+                                "group" => yq_qqofficial::adapter::Scene::Group,
+                                "c2c" => yq_qqofficial::adapter::Scene::C2c,
+                                _ => continue,
+                            };
+                            let group = if scene == yq_qqofficial::adapter::Scene::Group {
+                                Some(rec.target.as_str())
+                            } else {
+                                None
+                            };
+
+                            if ledger_for_sweep.mark_attempting(rec.id).await.is_err() {
+                                continue;
+                            }
+                            match send_with_ledger(
+                                None, // 补发本身不再重复登记（已有记录）
+                                &api_for_sweep,
+                                scene,
+                                SendRoute {
+                                    group_openid: group,
+                                    user_openid: &rec.target,
+                                    reply_to: rec.reply_to_msg_id.as_deref().unwrap_or(""),
+                                    chat_key: &rec.chat_key,
+                                },
+                                &seq_for_sweep,
+                                &text,
+                            )
+                            .await
+                            {
+                                Ok(_) => {
+                                    let _ = ledger_for_sweep.mark_delivered(rec.id).await;
+                                    println!("   ✅ 补发成功 #{}", rec.id);
+                                }
+                                Err(e) => {
+                                    let _ = ledger_for_sweep.mark_failed(rec.id).await;
+                                    println!("   ❌ 补发失败 #{}: {}", rec.id, e);
+                                }
+                            }
+                        }
+                    }
+                    Ok(_) => tracing::debug!("无遗留未投递记录"),
+                    Err(e) => tracing::warn!("扫描投递台账失败（不影响服务）: {}", e),
                 }
 
-                let text = crate::delivery::DeliveryLedger::with_recovery_marker(&rec);
-                let scene = match rec.scene.as_str() {
-                    "group" => yq_qqofficial::adapter::Scene::Group,
-                    _ => yq_qqofficial::adapter::Scene::C2c,
-                };
-                let group = if scene == yq_qqofficial::adapter::Scene::Group {
-                    Some(rec.target.as_str())
-                } else {
-                    None
-                };
-
-                let _ = ledger_for_sweep.mark_attempting(rec.id).await;
-                match send_with_ledger(
-                    None, // 补发本身不再重复登记（已有记录）
-                    &api_for_sweep,
-                    scene,
-                    SendRoute {
-                        group_openid: group,
-                        user_openid: &rec.target,
-                        reply_to: rec.reply_to_msg_id.as_deref().unwrap_or(""),
-                        chat_key: &rec.chat_key,
-                    },
-                    &seq_for_sweep,
-                    &text,
-                )
-                .await
-                {
-                    Ok(_) => {
-                        let _ = ledger_for_sweep.mark_delivered(rec.id).await;
-                        println!("   ✅ 补发成功 #{}", rec.id);
-                    }
-                    Err(e) => {
-                        let _ = ledger_for_sweep.mark_failed(rec.id).await;
-                        println!("   ❌ 补发失败 #{}: {}", rec.id, e);
-                    }
-                }
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
             }
-        }
-        Ok(_) => tracing::debug!("无遗留未投递记录"),
-        Err(e) => tracing::warn!("扫描投递台账失败（不影响服务）: {}", e),
+        });
     }
 
     // 顺手清理过期台账记录（尽力而为）
@@ -6192,7 +6067,8 @@ async fn cmd_serve_official(probe: bool) -> Result<()> {
 
         tracing::debug!(scene = msg.scene_str(), "received QQ message");
 
-        if msg.user_openid.is_empty()
+        if !access.allows(&msg.user_openid, msg.group_openid.as_deref())
+            || msg.user_openid.is_empty()
             || (msg.scene == yq_qqofficial::adapter::Scene::Group
                 && msg.group_openid.as_deref().is_none_or(str::is_empty))
         {
@@ -6329,7 +6205,11 @@ async fn cmd_serve_official(probe: bool) -> Result<()> {
                 continue;
             };
 
-            let session_id = sessions.lock().await.get_or_create(&key);
+            let session_id = sessions
+                .lock()
+                .await
+                .try_get_or_create(&key)
+                .context("QQ 会话映射未能写入，停止接收以保护历史")?;
             let (agent, signal) = {
                 let mut s = store.lock().await;
                 let agent = match s.agent_for_scope(&key, &format!("qqofficial:{session_id}")) {
@@ -6463,6 +6343,7 @@ async fn handle_official_message(
     }
 
     // ── 发送回复（经台账，保证不无痕丢失）──
+    let safe = yq_qq::sanitize::for_user(&reply.text, &text);
     match send_with_ledger(
         Some(&ledger),
         &api,
@@ -6474,13 +6355,13 @@ async fn handle_official_message(
             chat_key: &key,
         },
         &seq_counter,
-        &reply.text,
+        &safe,
     )
     .await
     {
         Err(e) => tracing::error!("回复发送失败（已记入台账，重启后将尝试补发）: {}", e),
         Ok(ids) => {
-            if yq_qq::sanitize_or_replace(&reply.text) == reply.text {
+            if safe == reply.text {
                 reply
                     .delivered(&pool, session_id, &ids, &store, &key, &text)
                     .await;
@@ -6495,7 +6376,7 @@ async fn handle_official_message(
 /// 成功记 delivered。若进程在这一过程中崩溃，重启后 sweep 会把这些孤儿捞出来
 /// 补发（attempting/failed 的补发会带可见标记）。
 ///
-/// **台账故障绝不影响真实发送**（尽力而为）——所有台账调用失败都只记日志。
+/// 已登记的投递必须成功确认归属才允许发送，防止丢失租约后继续重投。
 /// 一次发送的**路由信息**（去往哪个会话、回复谁）。
 ///
 /// 把这些参数打成一个结构体，是因为 `send_with_ledger` 曾经有 9 个位置参数：
@@ -6534,8 +6415,10 @@ async fn send_with_ledger(
     //
     // 实测模型偶发输出 Hermes 风格的会话压缩摘要（训练数据里见过类似产物），
     // 对用户来说是"bot 突然说莫名其妙的话"。这里在发送前拦下并换成诚实说明。
-    let sanitized = yq_qq::sanitize_or_replace(text);
-    let plain = yq_qq::markdown_to_plain(&sanitized);
+    if scene == yq_qqofficial::adapter::Scene::Guild {
+        return Err("不支持频道消息".into());
+    }
+    let plain = yq_qq::markdown_to_plain(text);
     let parts = yq_qq::format_reply_with_limit(&plain, yq_qq::QQ_OFFICIAL_MAX_CHARS);
 
     let scene_str = match scene {
@@ -6571,7 +6454,7 @@ async fn send_with_ledger(
         // ② 发送中：标记 attempting（崩在这里，重启后会带「补发」标记重投）
         if let (Some(l), Some(id)) = (ledger, ledger_id) {
             if let Err(e) = l.mark_attempting(id).await {
-                tracing::debug!("台账标记 attempting 失败: {}", e);
+                return Err(format!("投递状态未能核实，跳过发送: {e}"));
             }
         }
 
@@ -6813,7 +6696,9 @@ async fn handle_qq_command(
     };
 
     if matches!(cmd, Command::Compress) {
-        let id = sessions.lock().await.get_or_create(key);
+        let Ok(id) = sessions.lock().await.try_get_or_create(key) else {
+            return "刚才没能保存会话，请检查本地存储。".into();
+        };
         return compress_history(key, store, id, channel)
             .await
             .unwrap_or_else(|e| qq_turn::error(&e).text);
@@ -6824,7 +6709,9 @@ async fn handle_qq_command(
     let mut s = store.lock().await;
     // /model /usage 需要该会话 Agent 的实时状态（R18：每个会话的模型
     // 切换与用量互不串扰）
-    let id = sess.get_or_create(key);
+    let Ok(id) = sess.try_get_or_create(key) else {
+        return "刚才没能保存会话，请检查本地存储。".into();
+    };
     let agent = match s.agent_for_scope(key, &format!("{channel}:{id}")) {
         Ok(agent) => agent,
         Err(e) => return qq_turn::error(&e).text,
@@ -6832,7 +6719,9 @@ async fn handle_qq_command(
 
     match cmd {
         Command::New => {
-            sess.reset(key);
+            if sess.try_reset(key).is_err() {
+                return "会话未能重置，已保留原会话。".into();
+            }
             s.histories.remove(key);
             s.agents.remove(key);
             yq_qq::new_conversation_text()
@@ -8426,6 +8315,23 @@ mod api_session_tests {
         assert_ne!(api_session_id("phone"), api_session_id("script"));
         assert_ne!(api_session_id("phone"), api_session_id("default"));
         assert_ne!(api_session_id("phone"), api_session_id("Phone"));
+    }
+
+    #[tokio::test]
+    async fn active_lanes_never_evict_or_block_an_unrelated_request() {
+        let map = SessionLanes::default();
+        let first = map.get("first").unwrap();
+        let guard = first.lock().await;
+        let mut pending = Vec::new();
+        for n in 1..API_SESSION_CAP {
+            pending.push(map.get(&n.to_string()).unwrap());
+        }
+        assert!(map.get("overflow").is_err());
+        assert!(Arc::ptr_eq(&first, &map.get("first").unwrap()));
+        assert!(pending[0].try_lock().is_ok());
+        drop(guard);
+        pending.clear();
+        assert!(map.get("overflow").is_ok());
     }
 
     #[test]

@@ -73,6 +73,13 @@ pub async fn run_migrations(pool: &PgPool) -> Result<(), DbError> {
     conn.close_on_drop();
     conn.lock().await?;
     let mut tx = conn.begin().await?;
+    // Bulk GIN builds may legitimately exceed the interactive 15 s limit.
+    sqlx::query("SET LOCAL statement_timeout='30min'")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("SET LOCAL lock_timeout='30s'")
+        .execute(&mut *tx)
+        .await?;
     tx.ensure_migrations_table().await?;
     if let Some(version) = tx.dirty_version().await? {
         return Err(MigrateError::Dirty(version).into());

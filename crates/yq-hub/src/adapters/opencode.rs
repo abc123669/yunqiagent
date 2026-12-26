@@ -40,6 +40,7 @@ pub const DEFAULT_BASE_URL: &str = "http://127.0.0.1:4096";
 /// run 的内部状态。
 #[derive(Debug)]
 struct RunRecord {
+    event_bytes: usize,
     state: ExecutionState,
     session_id: Option<String>,
     exit_code: Option<i32>,
@@ -55,6 +56,7 @@ impl Default for RunRecord {
             session_id: None,
             exit_code: None,
             last_output_at: None,
+            event_bytes: 0,
             events: Vec::new(),
             cancel_requested: false,
         }
@@ -307,6 +309,10 @@ impl OpenCodeAdapter {
                                     break;
                                 }
                             };
+                            if bytes.len()>super::FRAME_LIMIT.saturating_sub(buffer.len()) {
+                                fail(&runs,execution_id,"sse_frame_limit","SSE frame exceeds 1 MiB").await;
+                                break 'pump;
+                            }
                             buffer.push_str(&String::from_utf8_lossy(&bytes));
                             for line in take_complete_lines(&mut buffer) {
                                 let Some(payload) = line.strip_prefix("data:") else { continue };
@@ -321,9 +327,15 @@ impl OpenCodeAdapter {
                                 let mut terminal = false;
                                 {
                                     let mut guard = runs.lock().await;
-                                    let record = guard.entry(execution_id).or_default();
+                                    let Some(record)=guard.get_mut(&execution_id) else {break 'pump;};
                                     record.last_output_at = Some(Utc::now());
                                     for event in events {
+                                        if !super::within_budget(record.events.len(),&mut record.event_bytes,&event){
+                                            record.state=ExecutionState::Failed;
+                                            record.events.push((record.events.len() as u64+1,ExecutorEvent::Failed{class:"output_limit".into(),message:"event/output limit exceeded".into()}));
+                                            terminal=true;
+                                            break;
+                                        }
                                         let is_terminal = matches!(
                                             event,
                                             ExecutorEvent::Completed { .. }
@@ -370,7 +382,9 @@ async fn fail(
     message: &str,
 ) {
     let mut guard = runs.lock().await;
-    let record = guard.entry(execution_id).or_default();
+    let Some(record) = guard.get_mut(&execution_id) else {
+        return;
+    };
     record.state = ExecutionState::Failed;
     let seq = record.events.len() as u64 + 1;
     record.events.push((
@@ -499,7 +513,10 @@ impl AgentExecutor for OpenCodeAdapter {
                 },
             );
         }
-        self.prompt_async(&session_id, &request.task.goal).await?;
+        if let Err(error) = self.prompt_async(&session_id, &request.task.goal).await {
+            self.runs.lock().await.remove(&execution_id);
+            return Err(error);
+        }
         self.spawn_event_pump(execution_id, session_id.clone())
             .await;
         Ok(ExecutionHandle {
@@ -597,7 +614,10 @@ impl AgentExecutor for OpenCodeAdapter {
                 },
             );
         }
-        self.prompt_async(&session_id, &request.task.goal).await?;
+        if let Err(error) = self.prompt_async(&session_id, &request.task.goal).await {
+            self.runs.lock().await.remove(&execution_id);
+            return Err(error);
+        }
         self.spawn_event_pump(execution_id, session_id.clone())
             .await;
         Ok(ExecutionHandle {
@@ -611,6 +631,10 @@ impl AgentExecutor for OpenCodeAdapter {
 
 #[async_trait]
 impl crate::manager::HubExecutor for OpenCodeAdapter {
+    async fn release(&self, id: ExecutionId) {
+        self.runs.lock().await.remove(&id);
+        self.streams.lock().await.remove(&id);
+    }
     // HTTP 型 adapter 无本地子进程：pid_of 走 trait 默认 None（接管时
     // 必然判 orphaned —— 对 serve 侧会话，Hub 本来就无法核验其进程）。
 }

@@ -59,7 +59,14 @@ impl Memories {
             let rows = self.retrieve(query, limit).await?;
             let (now_version, now_expiry, _) = self.stamp(scope).await?;
             if now_version != version || expiry != now_expiry {
-                return Ok((Vec::new(), false));
+                let retry = self.retrieve(query, limit).await?;
+                let (v2, e2, _) = self.stamp(scope).await?;
+                if v2 != now_version || e2 != now_expiry {
+                    return Err(MemoryError::Db(sqlx::Error::Protocol(
+                        "concurrent memory change, retry lookup".into(),
+                    )));
+                }
+                return Ok((retry, false));
             }
             rows
         } else {

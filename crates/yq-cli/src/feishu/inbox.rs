@@ -9,13 +9,17 @@ impl FeishuApi {
 
     /// Use a dedicated (never returned to the pool) connection. Multiple
     /// launchers must not both recover the same app's interrupted work.
-    pub(crate) async fn start_receiver(&self, pool: &sqlx::PgPool) -> Result<sqlx::PgConnection> {
-        let mut owner = pool.acquire().await?.detach();
+    pub(crate) async fn start_receiver(
+        &self,
+        pool: &sqlx::PgPool,
+    ) -> Result<sqlx::pool::PoolConnection<sqlx::Postgres>> {
+        let mut owner = pool.acquire().await?;
+        owner.close_on_drop();
         let held: bool = sqlx::query_scalar(
             "SELECT pg_try_advisory_lock(hashtextextended('feishu.receiver.'||$1,0))",
         )
         .bind(&self.app_id)
-        .fetch_one(&mut owner)
+        .fetch_one(&mut *owner)
         .await?;
         anyhow::ensure!(held, "同一飞书应用已在此数据库中运行");
         sqlx::query("WITH interrupted AS (
@@ -23,7 +27,7 @@ impl FeishuApi {
             WHERE app_id=$1 AND outcome='processing' RETURNING session_id)
             UPDATE companion_threads t SET status='withdrawn' FROM companion_watches w
             WHERE t.watch_id=w.id AND w.session_id IN (SELECT session_id FROM interrupted) AND t.status='ready'")
-            .bind(&self.app_id).execute(&mut owner).await?;
+            .bind(&self.app_id).execute(&mut *owner).await?;
         Ok(owner)
     }
 

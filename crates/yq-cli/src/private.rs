@@ -15,13 +15,14 @@ pub async fn link(pool: &PgPool, id: Uuid, channel: &str, text: &str) -> Result<
     anyhow::ensure!(matches!(channel, "tg" | "feishu"), "仅限受信私聊");
     let words = text.split_whitespace().collect::<Vec<_>>();
     let mut tx = pool.begin().await?;
-    // Rare human actions only. Do not lock during retrieval or network I/O.
-    sqlx::query("LOCK TABLE context_links IN SHARE ROW EXCLUSIVE MODE")
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query("DELETE FROM context_links WHERE expires_at<=now()")
-        .execute(&mut *tx)
-        .await?;
+    if words.as_slice() != ["/关联"] {
+        sqlx::query("LOCK TABLE context_links IN SHARE ROW EXCLUSIVE MODE")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM context_links WHERE expires_at<=now()")
+            .execute(&mut *tx)
+            .await?;
+    }
     let busy: bool =
         sqlx::query_scalar("SELECT exists(SELECT FROM context_links WHERE owner=$1 OR peer=$1)")
             .bind(id)
@@ -80,7 +81,7 @@ pub async fn link(pool: &PgPool, id: Uuid, channel: &str, text: &str) -> Result<
         }
         ["/关联"] => {
             let state: Option<(bool, String)> =
-                sqlx::query_as("SELECT accepted,kind FROM context_links WHERE owner=$1 OR peer=$1")
+                sqlx::query_as("SELECT accepted,kind FROM context_links WHERE (owner=$1 OR peer=$1) AND expires_at>now()")
                     .bind(id)
                     .fetch_optional(&mut *tx)
                     .await?;

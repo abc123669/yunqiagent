@@ -819,12 +819,19 @@ pub async fn read(
         if contains(q, &["称呼", "你叫", "我叫", "我是谁", "我的名字"]) {
             keys.extend(["我叫".into(), "叫我".into(), "名字".into()]);
         }
+        let day = now - chrono::Duration::days(day_hint(q).unwrap_or_default() as i64);
+        let midnight = |date: chrono::NaiveDate| {
+            date.and_hms_opt(0, 0, 0)?
+                .and_local_timezone(Local)
+                .earliest()
+                .map(|d| d.with_timezone(&Utc))
+        };
         let mut old:Vec<Line>=sqlx::query_as("SELECT id,created_at,role,left(content,900) FROM sessions
             WHERE session_id=$1 AND id<$2 AND role='user' AND content IS NOT NULL AND created_at IS NOT NULL
             AND (EXISTS(SELECT 1 FROM unnest($3::text[]) AS term WHERE strpos(lower(content),term)>0)
-                OR ($4::int IS NOT NULL AND created_at::date=current_date-$4::int))
+                OR ($4::int IS NOT NULL AND created_at>=$5::timestamptz AND created_at<$6::timestamptz))
             ORDER BY id DESC LIMIT 48")
-            .bind(id).bind(rows[0].0).bind(keys).bind(day_hint(q).map(|d|d as i32)).fetch_all(pool).await?;
+            .bind(id).bind(rows[0].0).bind(keys).bind(day_hint(q).map(|d|d as i32)).bind(midnight(day)).bind(midnight(day+chrono::Duration::days(1))).fetch_all(pool).await?;
         old.reverse();
         old.append(&mut rows);
         rows = old;

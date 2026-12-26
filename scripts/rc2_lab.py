@@ -188,7 +188,7 @@ class Lab:
             self.resources.callback(self.srv.shutdown)
             self.env={k:v for k,v in os.environ.items() if k.upper() in {"PATH","SYSTEMROOT","WINDIR","SYSTEMDRIVE","COMSPEC","PATHEXT","TEMP","TMP"}}
             self.env.update(HOME=str(self.tmp),USERPROFILE=str(self.tmp),DATABASE_URL=url,NO_PROXY="*",YQ_FEISHU_APP_ID="cli_fixture",
-                YQ_FEISHU_APP_SECRET="fixture",YQ_FEISHU_VERIFICATION_TOKEN="lab_tok",YQ_LLM_API_KEY="fixture",
+                YQ_FEISHU_APP_SECRET="fixture",YQ_FEISHU_VERIFICATION_TOKEN="lab_tok_local_synthetic_2026",YQ_LLM_API_KEY="fixture",
                 YQ_LLM_BASE_URL=f"http://127.0.0.1:{self.srv.server_port}/v1",RC2_LAB_PORT=str(self.srv.server_port),
                 YQ_LLM_MODEL=self.model,YQ_USAGE_ENABLED="false",YQ_LIFE_ENABLED=str(self.life).lower(),RUST_LOG="warn")
             self.config=self.tmp/".yunqiagent/config.toml"
@@ -224,7 +224,7 @@ class Lab:
         for _ in range(150):
             if self.proc.poll() is not None:break
             try:
-                if post(self.url,dict(type="url_verification",challenge="ok",token="lab_tok"),.5)["challenge"]=="ok":return
+                if post(self.url,dict(type="url_verification",challenge="ok",token="lab_tok_local_synthetic_2026"),.5)["challenge"]=="ok":return
             except OSError:time.sleep(.08)
         log=(self.tmp/"log").read_text(encoding="utf8",errors="replace")
         raise RuntimeError(re.sub("postgres[^ ]+","[db]",log[-650:]))
@@ -236,7 +236,7 @@ class Lab:
     def emit(self,chat,text,mid=None,sender=None):
         self.count+=1
         mid=mid or "om_"+str(self.count)
-        data=dict(schema="2.0",header=dict(event_type="im.message.receive_v1",token="lab_tok",app_id="cli_fixture"),
+        data=dict(schema="2.0",header=dict(event_type="im.message.receive_v1",token="lab_tok_local_synthetic_2026",app_id="cli_fixture"),
             event=dict(sender=dict(sender_type="user",sender_id=dict(open_id=sender or "ou_"+chat[3:])),
                 message=dict(chat_type="p2p",chat_id=chat,message_type="text",message_id=mid,content=json.dumps({"text":text}))))
         post(self.url,data,timeout=5)

@@ -271,6 +271,9 @@ pub async fn rewrite_archive_row(
     job: &DigestJob,
     transcript: &str,
 ) -> Result<(), String> {
+    let source = yq_memory::source::Source::capture(pool, &job.scope)
+        .await
+        .map_err(|e| e.to_string())?;
     let current: Option<String> = sqlx::query_scalar(
         "SELECT content FROM memories \
          WHERE id = $1 AND scope = $2 AND kind = 'session_summary' \
@@ -323,6 +326,11 @@ pub async fn rewrite_archive_row(
     let raw = response.first_text().unwrap_or_default();
     let semantic = clean_digest(&raw).ok_or_else(|| "模型输出为空".to_string())?;
     let archive = compose_archive(job.unfinished.as_deref(), &semantic);
+    let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
+    source
+        .bind(&mut tx)
+        .await
+        .map_err(|_| "归档来源已变化，已放弃迟到改写".to_string())?;
     let updated = sqlx::query(
         "UPDATE memories SET content = $1, embedding = NULL, updated_at = now() \
          WHERE id = $2 AND scope = $3 AND kind = 'session_summary' AND content = $4 \
@@ -332,10 +340,11 @@ pub async fn rewrite_archive_row(
     .bind(job.row)
     .bind(&job.scope)
     .bind(&current)
-    .execute(pool)
+    .execute(&mut *tx)
     .await
     .map_err(|e| format!("改写归档行失败: {e}"))?
     .rows_affected();
+    tx.commit().await.map_err(|e| e.to_string())?;
     if updated == 0 {
         return Err("归档行在改写期间被改过，放弃覆盖".to_string());
     }
@@ -374,18 +383,21 @@ pub async fn record_archive_source(
     db_scope: &str,
     archive: &str,
 ) -> Result<(), sqlx::Error> {
+    let source = yq_memory::source::Source::capture(pool, db_scope).await?;
+    let mut tx = pool.begin().await?;
+    source.bind(&mut tx).await?;
     sqlx::query(
         "UPDATE memories SET meta = COALESCE(meta, '{}'::jsonb) \
              || jsonb_build_object('archive_source', $3::text) \
          WHERE id = $1 AND scope = $2 AND kind = 'session_summary' \
-           AND meta->>'archive_source' IS NULL",
+           AND content=$3 AND meta->>'archive_source' IS NULL",
     )
     .bind(row)
     .bind(db_scope)
     .bind(archive)
-    .execute(pool)
-    .await
-    .map(|_| ())
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await
 }
 
 /// 从 stdin 读对话稿（子进程只有这一种输入方式）。

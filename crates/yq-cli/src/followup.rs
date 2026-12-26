@@ -2,7 +2,6 @@
 //! Unscoped planner drafts must never enter this path.
 use crate::feishu::{FeishuApi, session_label};
 use crate::followup_metrics as metrics;
-use crate::presence::contains;
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use sqlx::PgPool;
@@ -49,77 +48,31 @@ pub async fn control(pool: &PgPool, id: Uuid, text: &str) -> Result<Option<Strin
             None => "当前没有可查的主动联系依据。".into(),
         }));
     }
-    let busy = contains(
+    // A status report about an arbitrary event is not consent to
+    // invalidate every open watch. Only explicit, standalone requests
+    // can stop follow-up. A pause is temporary and leaves consent intact.
+    if matches!(
         text,
-        &[
-            "我在忙",
-            "我正忙",
-            "正忙着",
-            "现在忙",
-            "忙着呢",
-            "在开会",
-            "先别打扰",
-            "勿扰",
-            "晚点再说",
-            "别打扰",
-            "先不聊",
-            "先去忙",
-            "忙一会",
-            "忙呢",
-        ],
-    );
-    let resolved = !text.contains(['?', '？'])
-        && !contains(
-            text,
-            &[
-                "没解决",
-                "未解决",
-                "还没",
-                "不是",
-                "怎么",
-                "如果",
-                "假设",
-                "他说",
-                "听说",
-                "不知道",
-                "会不会",
-            ],
-        )
-        && contains(
-            text,
-            &[
-                "已解决",
-                "解决了",
-                "搞定了",
-                "修好了",
-                "不用跟进",
-                "不再需要",
-                "不用管",
-                "先搁置",
-                "别再提",
-                "已经好了",
-                "先放下",
-                "已经知道",
-                "我知道结果了",
-                "看过结果",
-                "已经看到了",
-            ],
-        );
+        "先别打扰" | "勿扰" | "别打扰" | "我正忙" | "我在忙" | "我在开会" | "先不聊" | "晚点再说"
+    ) {
+        sqlx::query("UPDATE companion_consent SET paused_until=now()+interval '2 hours' WHERE session_id=$1")
+            .bind(id).execute(pool).await?;
+        return Ok(None);
+    }
     let enabled = match text {
         "/主动 开" => Some(true),
         "/主动 关" | "关闭主动联系" | "别再主动联系我" | "撤回主动联系授权" => {
             Some(false)
         }
-        "解决了" | "不用管了" | "解决了，不用管了" | "这件事不用跟进了" | "/主动 撤销" => {
+        "不用管了" | "解决了，不用管了" | "这件事不用跟进了" | "/主动 撤销" => {
             None
         }
-        _ if busy || resolved => None,
         _ => return Ok(None),
     };
     if let Some(enabled) = enabled {
         sqlx::query(
             "INSERT INTO companion_consent(session_id,enabled) VALUES ($1,$2)
-            ON CONFLICT(session_id) DO UPDATE SET enabled=$2,since=now()",
+            ON CONFLICT(session_id) DO UPDATE SET enabled=$2,since=now(),paused_until=NULL",
         )
         .bind(id)
         .bind(enabled)
@@ -197,7 +150,7 @@ async fn candidate(
         JOIN verified_experiences v ON v.event_id=e.id AND v.goal_id=g.id AND v.expires_at>now()
         JOIN world_facts w ON (w.subject,w.predicate)=(c.subject,c.predicate)
             AND w.revision=v.observed_revision AND w.revision=e.fact_revision AND w.value=c.expected AND w.evidence='observed'
-        WHERE p.enabled AND p.session_id=ANY($1) AND e.finished_at>=p.since
+        WHERE p.enabled AND (p.paused_until IS NULL OR p.paused_until<=now()) AND p.session_id=ANY($1) AND e.finished_at>=p.since
           AND e.finished_at>=now()-make_interval(hours=>$2)
           AND NOT EXISTS(SELECT FROM companion_contacts a WHERE a.event_id=e.id AND a.event_id IS DISTINCT FROM $3)
         ORDER BY e.finished_at DESC,e.id LIMIT 1")

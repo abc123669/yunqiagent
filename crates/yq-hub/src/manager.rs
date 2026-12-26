@@ -77,6 +77,8 @@ pub mod states {
 /// （重启接管核验用；HTTP 型 adapter 默认 None）。
 #[async_trait]
 pub trait HubExecutor: AgentExecutor {
+    /// The manager has drained the final events and will never poll this handle again.
+    async fn release(&self, _execution_id: ExecutionId) {}
     async fn pid_of(&self, _execution_id: ExecutionId) -> Option<u32> {
         None
     }
@@ -602,11 +604,17 @@ impl Manager {
             tracing::info!(
                 "hub queued consumer started; claiming only queued tasks with no execution row"
             );
+            let mut delay = QUEUED_CONSUMER_POLL;
             loop {
-                if let Err(error) = runtime.poll_unstarted_queued().await {
-                    tracing::warn!("hub queued consumer poll failed: {error}");
-                }
-                tokio::time::sleep(QUEUED_CONSUMER_POLL).await;
+                let busy = match runtime.poll_unstarted_queued().await {
+                    Ok(tasks) => !tasks.is_empty(),
+                    Err(error) => {
+                        tracing::warn!("hub queued consumer poll failed: {error}");
+                        false
+                    }
+                };
+                delay = next_queue_delay(delay, busy);
+                tokio::time::sleep(delay).await;
             }
         });
     }
@@ -872,6 +880,23 @@ pub fn pg_manager(pool: sqlx::PgPool) -> Manager {
 /// 常驻消费者的轮询间隔。只影响「入队之后多久被 serve 领取」，
 /// 不参与 `--wait` 或 `spawn_task` 的立即领取。
 const QUEUED_CONSUMER_POLL: Duration = Duration::from_millis(200);
+fn next_queue_delay(delay: Duration, busy: bool) -> Duration {
+    if busy {
+        QUEUED_CONSUMER_POLL
+    } else {
+        (delay * 2).min(Duration::from_secs(5))
+    }
+}
+
+#[test]
+fn idle_poll_backoff_resets_on_work() {
+    let mut delay = QUEUED_CONSUMER_POLL;
+    for _ in 0..10 {
+        delay = next_queue_delay(delay, false);
+    }
+    assert_eq!(delay, Duration::from_secs(5));
+    assert_eq!(next_queue_delay(delay, true), QUEUED_CONSUMER_POLL);
+}
 
 /// 监督执行所需的进程内句柄。消费者和 `spawn_task` 共用这一份，
 /// 避免两套启动路径。
@@ -1556,225 +1581,227 @@ async fn run_task(
         }
     };
     let execution_id = handle.execution_id;
-    active.lock().await.insert(
-        task_id,
-        ActiveRun {
-            execution_id,
-            execution_row_id,
-            executor: executor.clone(),
-        },
-    );
-
-    // queued → running（被 cancel_task 抢先则优雅退出，不留幽灵监督）。
-    if let Err(error) = store
-        .set_task_status(task_id, TaskStatus::Running, None, None)
-        .await
-    {
-        tracing::debug!("hub task {task_id} 未进入 running（{error}）");
-        let _ = adapter.cancel(execution_id).await;
-        active.lock().await.remove(&task_id);
-        return Ok(());
-    }
-
-    // 领取时已经写下 starting 行。这里只回填 pid / session，不另插一行。
-    let pid = adapter.pid_of(execution_id).await.map(|pid| pid as i32);
-    store
-        .update_execution(
-            execution_row_id,
-            states::RUNNING,
-            pid,
-            handle.external_session_id.clone(),
-            None,
-            None,
-            true,
-        )
-        .await
-        .ok();
-    let seq = store.last_event_seq(task_id).await? + 1;
-    store
-        .append_event(
+    let supervised = async {
+        active.lock().await.insert(
             task_id,
-            seq,
-            "started",
-            json!({"execution_id": execution_id.to_string(),
-                   "external_session_id": handle.external_session_id,
-                   "pid": pid}),
-        )
-        .await?;
+            ActiveRun {
+                execution_id,
+                execution_row_id,
+                executor: executor.clone(),
+            },
+        );
 
-    // 事件循环：drain adapter-local 缓冲 → hub_task_events（seq 单调递增）。
-    let mut cursor: u64 = 0;
-    let mut durable_seq = store.last_event_seq(task_id).await?;
-    let poll = Duration::from_millis(50);
-    let started = Instant::now();
-    // 看门狗上限：adapter 泵自带 deadline kill；这里多给 60s 宽限防泵丢失。
-    let mut exit_code: Option<i32> = None;
-    // 写库失败的事件先留在队列里重试，不再只 warn 一句就丢：hub_task_events
-    // 的 seq 是下游判断「有没有漏事件」的唯一依据，少写一条就是永久缺口。
-    let mut pending: std::collections::VecDeque<(i64, String, Value)> =
-        std::collections::VecDeque::new();
-    loop {
-        // 上一轮没落库的先补写；还失败就本轮不吞新事件（背压），下一轮再试。
-        flush_pending_events(&store, task_id, &mut pending).await;
-        let drained = if pending.is_empty() {
-            adapter
-                .collect_events(execution_id, cursor, 256)
-                .await
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        let terminal_event_seen = absorb_adapter_events(
+        // queued → running（被 cancel_task 抢先则优雅退出，不留幽灵监督）。
+        if let Err(error) = store
+            .set_task_status(task_id, TaskStatus::Running, None, None)
+            .await
+        {
+            tracing::debug!("hub task {task_id} 未进入 running（{error}）");
+            let _ = adapter.cancel(execution_id).await;
+            return Ok(());
+        }
+
+        // 领取时已经写下 starting 行。这里只回填 pid / session，不另插一行。
+        let pid = adapter.pid_of(execution_id).await.map(|pid| pid as i32);
+        store
+            .update_execution(
+                execution_row_id,
+                states::RUNNING,
+                pid,
+                handle.external_session_id.clone(),
+                None,
+                None,
+                true,
+            )
+            .await
+            .ok();
+        let seq = store.last_event_seq(task_id).await? + 1;
+        persist_event_until_durable(&store,task_id,seq,"started", json!({"execution_id":execution_id.to_string(),"external_session_id":handle.external_session_id,"pid":pid})).await;
+
+        // 事件循环：drain adapter-local 缓冲 → hub_task_events（seq 单调递增）。
+        let mut cursor: u64 = 0;
+        let mut durable_seq = store.last_event_seq(task_id).await?;
+        let poll = Duration::from_millis(50);
+        let started = Instant::now();
+        // 看门狗上限：adapter 泵自带 deadline kill；这里多给 60s 宽限防泵丢失。
+        let mut exit_code: Option<i32> = None;
+        // 写库失败的事件先留在队列里重试，不再只 warn 一句就丢：hub_task_events
+        // 的 seq 是下游判断「有没有漏事件」的唯一依据，少写一条就是永久缺口。
+        let mut pending: std::collections::VecDeque<(i64, String, Value)> =
+            std::collections::VecDeque::new();
+        loop {
+            // 上一轮没落库的先补写；还失败就本轮不吞新事件（背压），下一轮再试。
+            flush_pending_events(&store, task_id, &mut pending).await;
+            let drained = if pending.is_empty() {
+                adapter
+                    .collect_events(execution_id, cursor, 256)
+                    .await
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let terminal_event_seen = absorb_adapter_events(
+                &store,
+                task_id,
+                &mut cursor,
+                &mut durable_seq,
+                &mut pending,
+                drained,
+                &mut exit_code,
+            )
+            .await;
+            if terminal_event_seen {
+                break;
+            }
+            // 快速感知启动即败/终态但无事件（fake adapter 或 HTTP 静默）。
+            // 背压时本轮不 collect，但状态仍要看：adapter 已经终态就退出循环，
+            // 循环后的 drain_remaining_adapter_events 会把 cursor 之后的事件收进
+            // 同一条有序队列。若等到看门狗，完成的运行会被 cancel 改写成取消。
+            if let Ok(status) = adapter.get_status(execution_id).await {
+                if matches!(
+                    status.state,
+                    ExecutionState::Completed | ExecutionState::Failed | ExecutionState::Cancelled
+                ) {
+                    exit_code = status.exit_code;
+                    break;
+                }
+            }
+            if started.elapsed() > ceiling {
+                // The watchdog owns the timeout boundary.  Ask the adapter to
+                // stop the underlying work before publishing the failure; this
+                // kills local children and lets adapters with only local cancel
+                // semantics make that limitation explicit.
+                // 再确认一次：上面的状态检查和这里之间，运行可能刚好结束。
+                let adapter_finished = matches!(
+                    adapter
+                        .get_status(execution_id)
+                        .await
+                        .ok()
+                        .map(|status| status.state),
+                    Some(
+                        ExecutionState::Completed
+                            | ExecutionState::Failed
+                            | ExecutionState::Cancelled
+                    )
+                );
+                if !adapter_finished {
+                    if let Err(error) = adapter.cancel(execution_id).await {
+                        tracing::warn!(
+                            "hub watchdog cancel {task_id}: {}",
+                            crate::adapters::redact_secrets(&error.to_string())
+                        );
+                    }
+                    durable_seq += 1;
+                    stage_event(
+                        &store,
+                        task_id,
+                        &mut pending,
+                        durable_seq,
+                        "watchdog_timeout".to_string(),
+                        json!({"ceiling_seconds": ceiling.as_secs()}),
+                    )
+                    .await;
+                }
+                break;
+            }
+            tokio::time::sleep(poll).await;
+        }
+
+        // 循环可能在待写队列未清空、或本轮因背压没 collect 时退出。
+        // 退出前把 adapter 本地缓冲里 cursor 之后的事件收进同一条有序队列。
+        drain_remaining_adapter_events(
             &store,
+            adapter.as_ref(),
             task_id,
+            execution_id,
             &mut cursor,
             &mut durable_seq,
             &mut pending,
-            drained,
             &mut exit_code,
         )
         .await;
-        if terminal_event_seen {
-            break;
-        }
-        // 快速感知启动即败/终态但无事件（fake adapter 或 HTTP 静默）。
-        // 背压时本轮不 collect，但状态仍要看：adapter 已经终态就退出循环，
-        // 循环后的 drain_remaining_adapter_events 会把 cursor 之后的事件收进
-        // 同一条有序队列。若等到看门狗，完成的运行会被 cancel 改写成取消。
-        if let Ok(status) = adapter.get_status(execution_id).await {
-            if matches!(
-                status.state,
-                ExecutionState::Completed | ExecutionState::Failed | ExecutionState::Cancelled
-            ) {
-                exit_code = status.exit_code;
-                break;
-            }
-        }
-        if started.elapsed() > ceiling {
-            // The watchdog owns the timeout boundary.  Ask the adapter to
-            // stop the underlying work before publishing the failure; this
-            // kills local children and lets adapters with only local cancel
-            // semantics make that limitation explicit.
-            // 再确认一次：上面的状态检查和这里之间，运行可能刚好结束。
-            let adapter_finished = matches!(
-                adapter
-                    .get_status(execution_id)
-                    .await
-                    .ok()
-                    .map(|status| status.state),
-                Some(
-                    ExecutionState::Completed | ExecutionState::Failed | ExecutionState::Cancelled
-                )
-            );
-            if !adapter_finished {
-                if let Err(error) = adapter.cancel(execution_id).await {
-                    tracing::warn!(
-                        "hub watchdog cancel {task_id}: {}",
-                        crate::adapters::redact_secrets(&error.to_string())
-                    );
-                }
-                durable_seq += 1;
-                stage_event(
-                    &store,
-                    task_id,
-                    &mut pending,
-                    durable_seq,
-                    "watchdog_timeout".to_string(),
-                    json!({"ceiling_seconds": ceiling.as_secs()}),
-                )
-                .await;
-            }
-            break;
-        }
-        tokio::time::sleep(poll).await;
-    }
 
-    // 循环可能在待写队列未清空、或本轮因背压没 collect 时退出。
-    // 退出前把 adapter 本地缓冲里 cursor 之后的事件收进同一条有序队列。
-    drain_remaining_adapter_events(
-        &store,
-        adapter.as_ref(),
-        task_id,
-        execution_id,
-        &mut cursor,
-        &mut durable_seq,
-        &mut pending,
-        &mut exit_code,
-    )
-    .await;
+        // 终态判定：以 adapter 状态为准，绝不臆测成功。
+        let status = adapter.get_status(execution_id).await.ok();
+        let final_state = status
+            .as_ref()
+            .map(|status| status.state)
+            .unwrap_or(ExecutionState::Unknown);
+        let exit_code = exit_code.or(status.as_ref().and_then(|status| status.exit_code));
 
-    // 终态判定：以 adapter 状态为准，绝不臆测成功。
-    let status = adapter.get_status(execution_id).await.ok();
-    let final_state = status
-        .as_ref()
-        .map(|status| status.state)
-        .unwrap_or(ExecutionState::Unknown);
-    let exit_code = exit_code.or(status.as_ref().and_then(|status| status.exit_code));
-
-    let (state_name, task_status) = match final_state {
-        ExecutionState::Completed => (states::SUCCEEDED, TaskStatus::Succeeded),
-        ExecutionState::Cancelled => (states::CANCELLED, TaskStatus::Cancelled),
-        ExecutionState::Failed => (states::FAILED, TaskStatus::Failed),
-        // 泵丢失/看门狗到点且 adapter 无终态：诚实判失败。
-        _ => (states::UNKNOWN, TaskStatus::Failed),
-    };
-    let result = json!({
-        "exit_code": exit_code,
-        "execution_id": execution_id.to_string(),
-        "state": state_name,
-    });
-    let error_text = matches!(task_status, TaskStatus::Failed | TaskStatus::Cancelled)
-        .then(|| format!("executor {executor} ended in state {state_name} (exit {exit_code:?})"));
-    durable_seq += 1;
-    stage_event(
-        &store,
-        task_id,
-        &mut pending,
-        durable_seq,
-        "final".to_string(),
-        json!({"state": state_name, "exit_code": exit_code}),
-    )
-    .await;
-    // 进程还活着就不要丢掉待写队列。库恢复之前一直按序重试；
-    // 任务终态也等事件落库之后再发布，避免 --wait 看到终态就退出、
-    // 把还在内存里的 final / 输出事件一起带走。
-    let mut retry_delay = Duration::from_millis(50);
-    let mut flush_attempts = 0u32;
-    while !flush_pending_events(&store, task_id, &mut pending).await {
-        flush_attempts += 1;
-        if flush_attempts == 3 || flush_attempts % 20 == 0 {
-            tracing::error!(
-                "hub task {task_id} 仍有 {} 条事件未落库，继续按序重试",
-                pending.len()
-            );
-        }
-        tokio::time::sleep(retry_delay).await;
-        retry_delay = (retry_delay * 2).min(Duration::from_secs(1));
-    }
-    store
-        .update_execution(
-            execution_row_id,
-            state_name,
-            None,
-            status
-                .as_ref()
-                .and_then(|status| status.external_session_id.clone()),
-            exit_code,
-            None,
-            false,
+        let (state_name, task_status) = match final_state {
+            ExecutionState::Completed => (states::SUCCEEDED, TaskStatus::Succeeded),
+            ExecutionState::Cancelled => (states::CANCELLED, TaskStatus::Cancelled),
+            ExecutionState::Failed => (states::FAILED, TaskStatus::Failed),
+            // 泵丢失/看门狗到点且 adapter 无终态：诚实判失败。
+            _ => (states::UNKNOWN, TaskStatus::Failed),
+        };
+        let result = json!({
+            "exit_code": exit_code,
+            "execution_id": execution_id.to_string(),
+            "state": state_name,
+        });
+        let error_text =
+            matches!(task_status, TaskStatus::Failed | TaskStatus::Cancelled).then(|| {
+                format!("executor {executor} ended in state {state_name} (exit {exit_code:?})")
+            });
+        durable_seq += 1;
+        stage_event(
+            &store,
+            task_id,
+            &mut pending,
+            durable_seq,
+            "final".to_string(),
+            json!({"state": state_name, "exit_code": exit_code}),
         )
-        .await
-        .ok();
-    if store
-        .set_task_status(task_id, task_status, Some(result), error_text)
-        .await
-        .is_err()
-    {
-        // cancel_task 抢先落终态是合法竞争；其它非法转移记日志即可。
-        tracing::debug!("hub task {task_id} 终态竞争（可能已 cancel）: {task_status:?}");
+        .await;
+        // 进程还活着就不要丢掉待写队列。库恢复之前一直按序重试；
+        // 任务终态也等事件落库之后再发布，避免 --wait 看到终态就退出、
+        // 把还在内存里的 final / 输出事件一起带走。
+        let mut retry_delay = Duration::from_millis(50);
+        let mut flush_attempts = 0u32;
+        while !flush_pending_events(&store, task_id, &mut pending).await {
+            flush_attempts += 1;
+            if flush_attempts == 3 || flush_attempts % 20 == 0 {
+                tracing::error!(
+                    "hub task {task_id} 仍有 {} 条事件未落库，继续按序重试",
+                    pending.len()
+                );
+            }
+            tokio::time::sleep(retry_delay).await;
+            retry_delay = (retry_delay * 2).min(Duration::from_secs(1));
+        }
+        store
+            .update_execution(
+                execution_row_id,
+                state_name,
+                None,
+                status
+                    .as_ref()
+                    .and_then(|status| status.external_session_id.clone()),
+                exit_code,
+                None,
+                false,
+            )
+            .await
+            .ok();
+        if store
+            .set_task_status(task_id, task_status, Some(result), error_text)
+            .await
+            .is_err()
+        {
+            // cancel_task 抢先落终态是合法竞争；其它非法转移记日志即可。
+            tracing::debug!("hub task {task_id} 终态竞争（可能已 cancel）: {task_status:?}");
+        }
+        Ok(())
+    }
+    .await;
+    if supervised.is_err() {
+        let _ = adapter.cancel(execution_id).await;
     }
     active.lock().await.remove(&task_id);
-    Ok(())
+    adapter.release(execution_id).await;
+    supervised
 }
 
 /// adapter 是否已经成功或失败。Cancelled 不算：那是取消本身的结果，

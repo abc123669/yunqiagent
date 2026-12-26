@@ -168,6 +168,49 @@ async fn build_registration(config: &WorkerConfig) -> Result<WorkerRegistration>
     })
 }
 
+fn queue_steer(
+    task: &mut ActiveTask,
+    attempt: AttemptId,
+    epoch: u64,
+    id: Uuid,
+    instruction: String,
+) -> Option<bool> {
+    if task.attempt_id != attempt || task.lease_epoch != epoch || task.executor_id != "claude-code"
+    {
+        return Some(false);
+    }
+    if let Some(previous) = task.steers.get(&id) {
+        return *previous;
+    }
+    // Never evict an executed command while this lease can still be redelivered.
+    if task.steers.len() >= 256
+        || task.lease_expires_at <= Utc::now()
+        || instruction.trim().is_empty()
+        || instruction.len() > 65536
+        || task
+            .control
+            .send(TaskControl::Steer(id, instruction))
+            .is_err()
+    {
+        return Some(false);
+    }
+    task.steers.insert(id, None);
+    None
+}
+
+fn steer_result(command_id: Uuid, written: bool) -> WorkerMessage {
+    WorkerMessage::TaskCommandResult {
+        command_id,
+        accepted: written,
+        code: if written {
+            "stdin_written"
+        } else {
+            "unsupported_stale_or_unconfirmed"
+        }
+        .into(),
+    }
+}
+
 async fn connect_session(
     config: &WorkerConfig,
     registration: &WorkerRegistration,
@@ -260,6 +303,14 @@ async fn connect_session(
             }
             Some(signal) = notify_rx.recv() => {
                 match signal {
+                    RunnerSignal::SteerWritten{task_id,attempt_id,lease_epoch,command_id,written}=>{
+                        if let Some(task)=active.get_mut(&task_id)
+                            && task.attempt_id==attempt_id && task.lease_epoch==lease_epoch
+                            && let Some(state)=task.steers.get_mut(&command_id) {
+                                *state=Some(written);
+                        }
+                        send_frame(&mut socket,WsMessage::Text(serde_json::to_string(&steer_result(command_id,written))?.into()),active,verifying,true).await?;
+                    }
                     RunnerSignal::Outbox => {
                         flush_outbox(&mut socket, &spool, &mut sent_through, active, verifying, true).await?;
                     }
@@ -399,14 +450,13 @@ async fn connect_session(
                                 );
                             }
                             MasterMessage::SteerTask { command_id, task_id, attempt_id, lease_epoch, instruction } => {
-                                let accepted = active.get(&task_id).is_some_and(|running| {
-                                    running.attempt_id == attempt_id && running.lease_epoch == lease_epoch
-                                        && running.executor_id == "claude-code"
-                                        && running.control.send(TaskControl::Steer(instruction)).is_ok()
-                                });
-                                send_frame(&mut socket, WsMessage::Text(serde_json::to_string(&WorkerMessage::TaskCommandResult {
-                                    command_id, accepted, code: if accepted { "delivered" } else { "unsupported_or_stale" }.into()
-                                })?.into()), active, verifying, true).await?;
+                                let result=match active.get_mut(&task_id) {
+                                    Some(task)=>queue_steer(task,attempt_id,lease_epoch,command_id,instruction),
+                                    None=>Some(false),
+                                };
+                                if let Some(written)=result {
+                                    send_frame(&mut socket, WsMessage::Text(serde_json::to_string(&steer_result(command_id,written))?.into()), active, verifying, true).await?;
+                                }
                             }
                             MasterMessage::TaskFinalized { task_id, lease_epoch, .. } => {
                                 if active.get(&task_id).is_some_and(|task| task.lease_epoch == lease_epoch) {
@@ -903,6 +953,7 @@ mod tests {
     fn active_task(task_id: TaskId, attempt_id: AttemptId, lease_epoch: u64) -> ActiveTask {
         let (control, _rx) = mpsc::unbounded_channel::<TaskControl>();
         ActiveTask {
+            steers: Default::default(),
             task_id,
             attempt_id,
             lease_epoch,
@@ -913,6 +964,33 @@ mod tests {
             contact_lost_at: None,
             renewal_sent_at: None,
         }
+    }
+
+    #[test]
+    fn lost_steer_ack_never_enqueues_a_second_write() {
+        let id = Uuid::new_v4();
+        let attempt = Uuid::new_v4();
+        let mut task = active_task(Uuid::new_v4(), attempt, 3);
+        task.executor_id = "claude-code".into();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        task.control = tx;
+        assert_eq!(
+            queue_steer(&mut task, attempt, 2, id, "test".into()),
+            Some(false)
+        );
+        for _ in 0..20 {
+            assert_eq!(queue_steer(&mut task, attempt, 3, id, "test".into()), None);
+        }
+        assert!(matches!(rx.try_recv(),Ok(TaskControl::Steer(key,_)) if key==id));
+        task.steers.insert(id, Some(true));
+        assert_eq!(
+            queue_steer(&mut task, attempt, 3, id, "test".into()),
+            Some(true)
+        );
+        assert!(rx.try_recv().is_err());
+        assert!(
+            matches!(steer_result(id,true),WorkerMessage::TaskCommandResult{accepted:true,code,..} if code=="stdin_written")
+        );
     }
 
     #[test]

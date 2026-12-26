@@ -75,6 +75,30 @@ pub fn propose(t: &str, todos: &[TodoItem]) -> Option<usize> {
     let i = index_for(t, todos)?;
     (todos[i].status != TodoStatus::Done).then_some(i)
 }
+/// A reminder may omit separators and a polite prefix, but may not
+/// introduce a recipient or reconstruct an unrelated action from fragments.
+pub fn reminder_supported(user: &str, content: &str) -> bool {
+    let clean = |s: &str| {
+        s.chars()
+            .filter(|ch| {
+                !ch.is_whitespace() && !matches!(ch, '，' | ',' | '：' | ':' | '。' | '、')
+            })
+            .collect::<String>()
+    };
+    let body = clean(content);
+    let original = clean(user);
+    if body.is_empty() {
+        return false;
+    }
+    if original.contains(&body) {
+        return true;
+    }
+    // Dative alternation: 给 + recipient + verb ↔ verb + 给 + recipient.
+    let Some((verb, person)) = body.split_once('给') else {
+        return false;
+    };
+    !person.is_empty() && !verb.is_empty() && original.contains(&format!("给{person}{verb}"))
+}
 pub fn exact_update(t: &str, args: &Value, items: &[TodoItem]) -> bool {
     if contains(
         t,
@@ -120,7 +144,10 @@ pub fn exact_update(t: &str, args: &Value, items: &[TodoItem]) -> bool {
                 v["text"]
                     .as_str()
                     .is_some_and(|s| !s.trim().is_empty() && t.contains(s.trim()))
-                    && v.get("status").is_none_or(|s| s == "pending")
+                    && v.get("status").is_none_or(|s| {
+                        s == "pending"
+                            || (s == "done" && values.len() == items.len() + 1 && explicit_done(t))
+                    })
             })
         }
         Some("update") => {
@@ -133,6 +160,12 @@ pub fn exact_update(t: &str, args: &Value, items: &[TodoItem]) -> bool {
     }
 }
 
+pub fn approval(input: &str) -> bool {
+    matches!(
+        plain(input),
+        "行" | "好" | "可以" | "好的" | "确认" | "对" | "同意" | "就这样" | "是的"
+    )
+}
 pub async fn transition(
     turn: &Turn,
     input: &str,
@@ -146,10 +179,7 @@ pub async fn transition(
             todos[i].text
         )));
     }
-    if !matches!(
-        plain(input),
-        "行" | "好" | "可以" | "好的" | "确认" | "对" | "同意" | "就这样" | "是的"
-    ) {
+    if !approval(input) {
         return Ok(None);
     }
     let Some(i) = turn.confirmed_index().await? else {
@@ -182,6 +212,15 @@ mod tests {
             })
             .collect()
     }
+    #[test]
+    fn reminder_can_reorder_a_recipient_but_never_restore_removed_words() {
+        assert!(reminder_supported("明晚提醒我给林姐寄发票", "寄发票给林姐"));
+        assert!(!reminder_supported(
+            "明晚提醒我给林姐寄发票",
+            "寄发票给小胡"
+        ));
+    }
+
     #[test]
     fn no_implicit_replacement_or_scope_expansion() {
         let items = sample();

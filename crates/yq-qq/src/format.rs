@@ -175,6 +175,22 @@ mod tests {
     }
 
     #[test]
+    fn continuation_prefix_is_inside_both_qq_limits() {
+        for limit in [QQ_MAX_MESSAGE_CHARS, QQ_OFFICIAL_MAX_CHARS] {
+            let text = "蓝".repeat(limit * 3 + 1);
+            let parts = format_reply_with_limit(&text, limit);
+            assert!(parts.iter().all(|p| p.chars().count() <= limit));
+            assert_eq!(
+                parts
+                    .iter()
+                    .map(|p| p.trim_start_matches(CONTINUATION_MARK))
+                    .collect::<String>(),
+                text
+            );
+        }
+    }
+
+    #[test]
     fn continuation_mark_added_on_extra_parts() {
         let text = "甲".repeat(500);
         let parts = format_reply(&text);

@@ -2,6 +2,7 @@
 use serde_json::Value;
 use std::collections::{VecDeque, hash_map::RandomState};
 use std::hash::BuildHasher;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use yq_core::compaction::{CompactionConfig, estimate_text_tokens};
@@ -81,36 +82,55 @@ impl Limits {
 struct Probe {
     key: u64,
     started: Instant,
-    limits: Arc<tokio::sync::OnceCell<Limits>>,
+    limits: tokio::sync::OnceCell<Limits>,
+    calibration: Arc<AtomicUsize>,
+}
+
+impl Probe {
+    fn fresh(&self) -> bool {
+        let failed = self
+            .limits
+            .get()
+            .is_some_and(|v| v.total.is_none() && v.input.is_none());
+        self.started.elapsed() < Duration::from_secs(if failed { 30 } else { 900 })
+    }
 }
 
 #[derive(Default)]
 pub struct Discovery {
     seed: RandomState,
-    probes: Mutex<VecDeque<Probe>>,
+    probes: Mutex<VecDeque<Arc<Probe>>>,
 }
 impl Discovery {
-    fn probe(&self, cfg: &LlmConfig) -> Arc<tokio::sync::OnceCell<Limits>> {
-        // A credential change may change advertised limits. Keep only this
-        // ephemeral, per-cache tag. Never retain or log the credential here.
+    fn probe(&self, cfg: &LlmConfig) -> Arc<Probe> {
+        // Store only a per-process credential tag. Never log or retain a key.
         let key = self
             .seed
             .hash_one((&cfg.base_url, &cfg.model, &cfg.provider_id, &cfg.api_key));
         let mut probes = self.probes.lock().unwrap_or_else(|e| e.into_inner());
-        probes.retain(|entry| entry.started.elapsed() < Duration::from_secs(900));
-        if let Some(entry) = probes.iter().find(|entry| entry.key == key) {
-            return entry.limits.clone();
+        if let Some(entry) = probes
+            .iter()
+            .find(|entry| entry.key == key && entry.fresh())
+        {
+            return entry.clone();
         }
+        let calibration = probes
+            .iter()
+            .find(|entry| entry.key == key)
+            .map(|p| p.calibration.clone())
+            .unwrap_or_else(|| Arc::new(AtomicUsize::new(100)));
+        probes.retain(|entry| entry.fresh());
         if probes.len() >= 8 {
             probes.pop_front();
         }
-        let limits = Arc::new(tokio::sync::OnceCell::new());
-        probes.push_back(Probe {
+        let probe = Arc::new(Probe {
             key,
             started: Instant::now(),
-            limits: limits.clone(),
+            limits: tokio::sync::OnceCell::new(),
+            calibration,
         });
-        limits
+        probes.push_back(probe.clone());
+        probe
     }
 
     async fn fetch(llm: &LlmClient, cfg: &LlmConfig) -> Option<Limits> {
@@ -120,7 +140,7 @@ impl Discovery {
             .inner()
             .get(url)
             .bearer_auth(&cfg.api_key)
-            .timeout(Duration::from_millis(950))
+            .timeout(Duration::from_secs(3))
             .send()
             .await
             .ok()?
@@ -128,7 +148,7 @@ impl Discovery {
             .ok()?;
         let mut buf = Vec::new();
         while let Some(part) = response.chunk().await.ok()? {
-            if buf.len() + part.len() > 524288 {
+            if buf.len() + part.len() > 4 * 1024 * 1024 {
                 return None;
             }
             buf.extend_from_slice(&part);
@@ -145,14 +165,29 @@ impl Discovery {
         cfg: &LlmConfig,
         legacy: &CompactionConfig,
     ) -> Window {
-        let discovered = if std::env::var("YQ_CONTEXT_DISCOVERY").as_deref() == Ok("off") {
-            Limits::default()
-        } else {
-            *self
-                .probe(cfg)
-                .get_or_init(|| async { Self::fetch(llm, cfg).await.unwrap_or_default() })
-                .await
-        };
+        let enabled = std::env::var("YQ_CONTEXT_DISCOVERY").as_deref() != Ok("off");
+        let routes = cfg.candidates();
+        // Probe only configured endpoints, using the same credentials as the
+        // provider client. Concurrent lookups share a single bounded wait.
+        let routes = futures_util::future::join_all(routes.into_iter().map(|route| async move {
+            let probe = self.probe(&route);
+            // Never send an inherited credential to a different endpoint merely
+            // to probe an unused route. Such backups can use an explicit limit.
+            let own_auth = route.base_url.trim_end_matches('/')
+                == cfg.base_url.trim_end_matches('/')
+                || route.api_key != cfg.api_key;
+            let limits = if enabled && own_auth {
+                *probe
+                    .limits
+                    .get_or_init(|| async { Self::fetch(llm, &route).await.unwrap_or_default() })
+                    .await
+            } else {
+                Limits::default()
+            };
+            (limits, probe.calibration.clone())
+        }))
+        .await;
+        let discovered = routes[0].0;
         let table: Value = std::env::var("YQ_MODEL_LIMITS")
             .ok()
             .and_then(|v| serde_json::from_str(&v).ok())
@@ -175,24 +210,26 @@ impl Discovery {
             (false, true) => "config",
             _ => "fallback-32768",
         };
-        let mut caps = combined.with_fallback();
-        // A fallback can be selected inside a single provider call. Budget against
-        // every possible target instead of assuming the primary window applies.
-        for fallback in &cfg.fallback {
-            caps = caps.merge(
-                configured(
-                    fallback.base_url.as_deref().unwrap_or(&cfg.base_url),
-                    &fallback.model,
-                )
-                .with_fallback(),
-            );
-        }
         let mut window = Window::new(
-            caps,
+            combined,
             cfg.max_tokens as usize,
             number("YQ_CONTEXT_HIGH_PERCENT").unwrap_or(88),
             number("YQ_CONTEXT_LOW_PERCENT").unwrap_or(65),
         );
+        window.apply_calibration(routes[0].1.clone());
+        // A fallback does not limit the primary. Pin a request to routes
+        // that can actually fit it, including their generation reservation.
+        for (route, (remote, correction)) in cfg
+            .candidates()
+            .into_iter()
+            .skip(1)
+            .zip(routes.into_iter().skip(1))
+        {
+            let caps = remote.merge(configured(&route.base_url, &route.model));
+            let mut backup = Window::new(caps, window.output as usize, 88, 65);
+            backup.apply_calibration(correction);
+            window.fallbacks.push((backup.input, backup.output));
+        }
         window.source = format!(
             "{source}{}{}",
             if combined.total.is_none() && combined.input.is_none() && source != "fallback-32768" {
@@ -203,7 +240,7 @@ impl Discovery {
             if cfg.fallback.is_empty() {
                 ""
             } else {
-                "+fallback-chain-min"
+                "+per-route"
             }
         );
         // An opt-in working-set cap moves both thresholds together. Keep
@@ -214,7 +251,7 @@ impl Discovery {
             window.low = window.low.saturating_mul(cap) / window.high;
             window.high = cap;
         }
-        if number("YQ_AUTO_COMPACT_TRIGGER_TOKENS").is_some()
+        if number("YQ_AUTO_COMPACT_TRIGGER_TOKENS").is_some_and(|n| (2_000..=500_000).contains(&n))
             || legacy.trigger_tokens != CompactionConfig::default().trigger_tokens
         {
             window.high = window.high.min(legacy.trigger_tokens);
@@ -222,7 +259,9 @@ impl Discovery {
                 .low
                 .min(legacy.target_tokens)
                 .min(window.high.saturating_sub(1));
-        } else if number("YQ_AUTO_COMPACT_TARGET_TOKENS").is_some() {
+        } else if number("YQ_AUTO_COMPACT_TARGET_TOKENS")
+            .is_some_and(|n| (1_000..legacy.trigger_tokens).contains(&n))
+        {
             window.low = window.low.min(legacy.target_tokens);
         }
         window
@@ -239,6 +278,8 @@ pub struct Window {
     pub margin: usize,
     pub total: Option<usize>,
     pub input_cap: Option<usize>,
+    fallbacks: Vec<(usize, u32)>,
+    calibration: Arc<AtomicUsize>,
 }
 impl Window {
     fn new(limits: Limits, requested: usize, high: usize, low: usize) -> Self {
@@ -253,7 +294,7 @@ impl Window {
             .map(|n| n.saturating_sub(output))
             .unwrap_or(usize::MAX)
             .min(caps.input.unwrap_or(usize::MAX));
-        let margin = (ceiling / 20).clamp(128, 4096);
+        let margin = ceiling.div_ceil(8).max(128).min(ceiling);
         let input = ceiling.saturating_sub(margin);
         let (high, low) = if (1..=99).contains(&low) && low < high && high <= 100 {
             (high, low)
@@ -269,8 +310,68 @@ impl Window {
             margin,
             total: caps.total,
             input_cap: caps.input,
+            fallbacks: Vec::new(),
+            calibration: Arc::new(AtomicUsize::new(100)),
         }
     }
+    fn apply_calibration(&mut self, correction: Arc<AtomicUsize>) {
+        let percent = correction.load(Ordering::Relaxed).max(100);
+        let calibrated = self.input.saturating_mul(100) / percent;
+        self.margin += self.input - calibrated;
+        self.input = calibrated;
+        self.high = self.high.saturating_mul(100) / percent;
+        self.low = self.low.saturating_mul(100) / percent;
+        self.calibration = correction;
+    }
+
+    /// Correct only upward and only on an attributable primary response.
+    /// Unattributed fallback responses and missing usage do not adjust limits.
+    pub fn observe(&self, estimate: usize, actual: u32) {
+        if estimate > 0 && actual as usize > estimate {
+            let percent = (actual as usize)
+                .saturating_mul(100)
+                .div_ceil(estimate)
+                .min(200);
+            self.calibration.fetch_max(percent, Ordering::Relaxed);
+        }
+    }
+
+    pub fn client_for(
+        &self,
+        llm: &LlmClient,
+        cfg: &LlmConfig,
+        estimate: usize,
+        output: u32,
+    ) -> anyhow::Result<LlmClient> {
+        anyhow::ensure!(
+            estimate <= self.input && output <= self.output,
+            "本次输入或输出超过部署窗口"
+        );
+        let mut pinned = cfg.clone();
+        let mut caps = self.fallbacks.iter();
+        let mut generation = Vec::new();
+        pinned.fallback.retain(|_| {
+            if let Some(&(input, max)) = caps.next()
+                && estimate <= input
+            {
+                generation.push(max);
+                true
+            } else {
+                false
+            }
+        });
+        if pinned.fallback.len() != cfg.fallback.len() {
+            tracing::info!(
+                excluded = cfg.fallback.len() - pinned.fallback.len(),
+                "已跳过窗口不足的备用模型"
+            );
+        }
+        Ok(
+            LlmClient::with_shared_http(llm.shared_http(), pinned)?
+                .with_fallback_output(generation),
+        )
+    }
+
     pub fn compaction(&self, old: &CompactionConfig) -> CompactionConfig {
         CompactionConfig {
             trigger_tokens: self.high,
@@ -281,7 +382,7 @@ impl Window {
     pub fn estimate(req: &ChatRequest) -> usize {
         // Tool arguments, ids, JSON escaping and envelope count too. Do not
         // charge encoded image bytes as text: use a conservative image allowance.
-        let mut cost = 26 + estimate_text_tokens(&req.model);
+        let mut cost = 512 + estimate_text_tokens(&req.model);
         if !req.tools.is_empty() {
             cost += estimate_text_tokens(&serde_json::to_string(&req.tools).unwrap_or_default()) + 8
         }
@@ -299,6 +400,19 @@ impl Window {
             }
         }
         cost
+    }
+}
+
+/// A model may see only the active suffix. Never discard the older, unseen
+/// part of the hot history when writing its compaction back to the slot.
+pub fn replace_compacted_slice(
+    history: &mut Vec<yq_core::message::Message>,
+    start: usize,
+    base: Vec<yq_core::message::Message>,
+) {
+    if start <= history.len() {
+        history.truncate(start);
+        history.extend(base);
     }
 }
 
@@ -339,6 +453,130 @@ pub fn shrink_results(
 mod tests {
     use super::*;
     #[test]
+    fn slice_compaction_never_replaces_unseen_messages() {
+        use yq_core::message::Message;
+        let mut history: Vec<_> = (0..80).map(|n| Message::user(n.to_string())).collect();
+        replace_compacted_slice(&mut history, 62, vec![Message::assistant("summary")]);
+        assert_eq!(history.len(), 63);
+        for (i, m) in history[..62].iter().enumerate() {
+            assert_eq!(m.content, i.to_string());
+        }
+        assert_eq!(history[62].content, "summary");
+        replace_compacted_slice(&mut history, 80, vec![]);
+        assert_eq!(history.len(), 63);
+    }
+
+    #[test]
+    fn failed_discovery_expires_early_and_real_receipts_increase_margin() {
+        let mut probe = Probe {
+            key: 1,
+            started: Instant::now() - Duration::from_secs(45),
+            limits: tokio::sync::OnceCell::new(),
+            calibration: Arc::new(AtomicUsize::new(100)),
+        };
+        probe.limits.set(Limits::default()).unwrap();
+        assert!(!probe.fresh());
+        let caps = Limits {
+            total: Some(131072),
+            ..Limits::default()
+        };
+        probe.limits = tokio::sync::OnceCell::new_with(Some(caps));
+        assert!(probe.fresh());
+        let mut window = Window::new(caps, 1024, 88, 65);
+        window.apply_calibration(probe.calibration.clone());
+        window.observe(1000, 1250);
+        window.observe(1000, 0);
+        let mut next = Window::new(caps, 1024, 88, 65);
+        next.apply_calibration(probe.calibration);
+        assert_eq!(next.input, window.input * 100 / 125);
+        assert!(next.high < window.high && next.low < window.low);
+    }
+
+    #[test]
+    fn downgrade_estimate_includes_template_context_tools_and_images() {
+        let mut req: ChatRequest = serde_json::from_value(serde_json::json!({
+            "model":"fixture","messages":[{"role":"user","content":"核对动作"}],"tools":[]
+        }))
+        .unwrap();
+        let base = Window::estimate(&req);
+        assert!(base >= 512);
+        req.messages
+            .push(yq_llm::types::ChatMessage::system("夜间计划"));
+        req.messages[0].images.push("synthetic".into());
+        let with_image = Window::estimate(&req);
+        assert!(with_image > base + 1536);
+        req.tools = serde_json::from_value(serde_json::json!([{"type":"function","function":{
+            "name":"read","description":"查看动作","parameters":{"type":"object"}
+        }}]))
+        .unwrap();
+        assert!(Window::estimate(&req) > with_image);
+        req.tools.clear();
+        req.messages[1].content = "text-protocol-schema ".repeat(300);
+        assert!(Window::estimate(&req) > with_image + 1000);
+    }
+
+    #[tokio::test]
+    async fn unknown_or_small_fallback_does_not_shrink_a_large_primary() {
+        use yq_llm::config::FallbackEntry;
+        let cfg = LlmConfig {
+            api_key: "fixture".into(),
+            model: "primary".into(),
+            max_tokens: 1024,
+            fallback: vec![
+                FallbackEntry::model_only("unknown"),
+                FallbackEntry::model_only("small"),
+                FallbackEntry::model_only("large"),
+            ],
+            ..Default::default()
+        };
+        let client = LlmClient::new(cfg.clone()).unwrap();
+        for total in [131072, 262144, 1048576] {
+            let service = Discovery::default();
+            for (route, cap) in
+                cfg.candidates()
+                    .iter()
+                    .zip([Some(total), None, Some(8192), Some(total)])
+            {
+                service
+                    .probe(route)
+                    .limits
+                    .set(Limits {
+                        total: cap,
+                        ..Limits::default()
+                    })
+                    .unwrap();
+            }
+            let window = service
+                .resolve(&client, &cfg, &CompactionConfig::default())
+                .await;
+            assert_eq!(window.total, Some(total));
+            assert!(window.input > 100000);
+            assert!(
+                window
+                    .client_for(&client, &cfg, window.input + 1, 1024)
+                    .is_err()
+            );
+            let selected = window
+                .client_for(&client, &cfg, 65000, 1024)
+                .unwrap()
+                .snapshot()
+                .unwrap();
+            assert_eq!(selected.fallback.len(), 1);
+            assert_eq!(selected.fallback[0].model, "large");
+            let short = window
+                .client_for(&client, &cfg, 2048, 1024)
+                .unwrap()
+                .snapshot()
+                .unwrap();
+            assert_eq!(short.fallback.len(), 3);
+            assert_eq!(client.snapshot().unwrap().fallback.len(), 3);
+            let policy = window.compaction(&CompactionConfig::default());
+            assert_eq!(policy.target_tokens, window.low);
+            assert_eq!(policy.trigger_tokens, window.high);
+        }
+    }
+
+    #[test]
     fn context_caps_respect_deployment_input_and_output() {
         let list = serde_json::json!({"data":[{"id":"a","context_length":65536,"max_output_tokens":2048},{"id":"b","max_model_len":8192}]});
         let smaller =
@@ -346,10 +584,10 @@ mod tests {
         let a = Window::new(Limits::entry(&list, "a").merge(smaller), 8192, 80, 50);
         assert_eq!(
             (a.total, a.input, a.output, a.high, a.low),
-            (Some(32000), 9500, 2048, 7600, 4750)
+            (Some(32000), 8750, 2048, 7000, 4375)
         );
         let b = Window::new(Limits::entry(&list, "b"), 16384, 30, 50);
-        assert_eq!(b.input, 6144 - 307);
+        assert_eq!(b.input, 6144 - 768);
         assert!(b.low < b.high);
         assert_eq!(
             Window::new(Limits::default(), 16384, 88, 65).total,
@@ -361,7 +599,7 @@ mod tests {
             88,
             65,
         );
-        assert_eq!(only_input.input, 5700);
+        assert_eq!(only_input.input, 5250);
     }
 
     #[test]
@@ -424,6 +662,8 @@ mod tests {
                 let n = conn.read(&mut data).await.unwrap();
                 assert!(data[..n].starts_with(b"GET /v1/models "));
                 let payload = r#"{"data":[{"id":"p1","max_model_len":24000},{"id":"p2","context_length":16000,"max_input_tokens":8000,"max_output_tokens":900}]}"#;
+                // A valid large catalog used to be discarded past 512 KiB.
+                let payload = format!("{}{payload}", " ".repeat(600 * 1024));
                 let body = format!(
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
                     payload.len()
@@ -450,7 +690,7 @@ mod tests {
             .await;
         assert_eq!(
             (second.total, second.input, second.output),
-            (Some(16000), 7600, 900)
+            (Some(16000), 7000, 900)
         );
         worker.await.unwrap();
     }

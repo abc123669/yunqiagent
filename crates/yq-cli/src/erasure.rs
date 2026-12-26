@@ -1,6 +1,7 @@
 //! Source-scoped erasure. Matching is deliberately explainable and uses no
 //! external classifier. A generation, never the forgotten string, survives.
 use anyhow::Result;
+use futures_util::TryStreamExt;
 use serde_json::Value;
 use sqlx::{Postgres, Transaction};
 use std::collections::BTreeSet;
@@ -72,6 +73,14 @@ impl Targets {
         )
     }
     fn hits(&self, text: &str) -> bool {
+        // Fast rejection only for characters invariant under normalized().
+        if self.0.iter().all(|s| {
+            s.chars()
+                .find(|c| ('一'..='龥').contains(c))
+                .is_some_and(|ch| !text.contains(ch))
+        }) {
+            return false;
+        }
         let t = normalized(text);
         self.0.iter().any(|v| t.contains(v))
     }
@@ -181,80 +190,139 @@ pub async fn scrub(
         .execute(&mut **tx)
         .await?;
     let mut count = Count::default();
-    let lines = sqlx::query_as::<_, Entry>(
-        "SELECT id,role,COALESCE(content,''),COALESCE(tool_calls,'{}') FROM sessions
-        WHERE session_id=$1 ORDER BY id FOR UPDATE",
-    )
-    .bind(id)
-    .fetch_all(&mut **tx)
-    .await?;
-    let memories=sqlx::query_as::<_,Entry>("SELECT id,kind,content,COALESCE(meta,'{}') FROM memories WHERE scope=$1 ORDER BY id FOR UPDATE")
-        .bind(scope).fetch_all(&mut **tx).await?;
-    let revisions = sqlx::query_as::<_, (i64, i64, String)>(
-        "SELECT r.revision_id,r.memory_id,r.content FROM memory_revisions r
-        JOIN memories m ON (m.id,m.created_at)=(r.memory_id,r.memory_created_at) WHERE m.scope=$1",
-    )
-    .bind(scope)
-    .fetch_all(&mut **tx)
-    .await?;
+    // conversation_state and conversation_epochs are already locked, in that
+    // order. Writers of new source rows use that same state row. Stream text
+    // without acquiring a lock on every unrelated line. Only matched content
+    // and dependency IDs survive the scan.
     for _ in 0..3 {
         let before = targets.0.len();
-        for (_, role, content, _) in &lines {
-            if role == "user" {
-                targets.aliases(content);
-            }
+        let mut candidates=sqlx::query_scalar::<_,String>("SELECT content FROM sessions WHERE session_id=$1 AND role='user'
+            AND content ~ '(也叫|又叫|别名|也称|外号|简称|代号|英文名|又名|昵称|曾用名|绰号|小名)'
+            UNION ALL SELECT content FROM memories WHERE scope=$2 AND meta->>'source'='user'
+            UNION ALL SELECT r.content FROM memory_revisions r JOIN memories m
+              ON (m.id,m.created_at)=(r.memory_id,r.memory_created_at) WHERE m.scope=$2 AND r.meta->>'source'='user' AND r.meta->>'verification'='confirmed'")
+            .bind(id).bind(scope).fetch(&mut **tx);
+        while let Some(text) = candidates.try_next().await? {
+            targets.aliases(&text);
         }
-        for (_, _, text, meta) in &memories {
-            if meta["source"] == "user" {
-                targets.aliases(text);
-            }
-        }
-        for (_, _, text) in &revisions {
-            targets.aliases(text);
-        }
-        if before == targets.0.len() {
+        if targets.0.len() == before {
             break;
         }
     }
     let mut affected_mem = BTreeSet::new();
     let mut affected_lines = BTreeSet::new();
-    for (row, role, text, meta) in &lines {
-        if targets.hits(text) || targets.hits(&meta.to_string()) {
-            affected_lines.insert(*row);
-        }
-        if role == "user" && targets.hits(text) {
-            let keep = targets.residual(text).unwrap_or_default();
-            sqlx::query("DELETE FROM companion_threads t USING companion_watches w
-                WHERE t.source_id=$1 AND w.id=t.watch_id AND w.session_id=$2 AND strpos(lower($3),lower(w.topic))=0")
-                .bind(row).bind(id).bind(keep).execute(&mut **tx).await?;
+    let mut lines = Vec::new();
+    let mut links = Vec::new();
+    let mut memories = Vec::new();
+    if let Some(note) = sqlx::query_scalar::<_, String>(
+        "SELECT note FROM image_consents WHERE session_id=$1 FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_optional(&mut **tx)
+    .await?
+        && targets.hits(&note)
+    {
+        sqlx::query("DELETE FROM image_consents WHERE session_id=$1")
+            .bind(id)
+            .execute(&mut **tx)
+            .await?;
+    }
+    let mut image_sources = BTreeSet::new();
+    for (key, note, source) in sqlx::query_as::<_, (i64, String, Option<i64>)>(
+        "SELECT id,note,source_id FROM context_images WHERE session_id=$1",
+    )
+    .bind(id)
+    .fetch_all(&mut **tx)
+    .await?
+    {
+        if targets.hits(&note) {
+            if let Some(source) = source {
+                image_sources.insert(source);
+            }
+            sqlx::query("DELETE FROM context_images WHERE id=$1 AND session_id=$2")
+                .bind(key)
+                .bind(id)
+                .execute(&mut **tx)
+                .await?;
         }
     }
-    for (row, kind, text, meta) in &memories {
-        if targets.hits(text)
-            || targets.hits(&meta.to_string())
-            || kind == "session_summary"
-            || linked(meta, "source_ids", &affected_lines)
-        {
-            affected_mem.insert(*row);
+    {
+        let mut stream = sqlx::query_as::<_, Entry>(
+            "SELECT id,role,coalesce(content,''),coalesce(tool_calls,'{}') FROM sessions
+            WHERE session_id=$1 ORDER BY id",
+        )
+        .bind(id)
+        .fetch(&mut **tx);
+        let mut paired = false;
+        while let Some((row, role, text, meta)) = stream.try_next().await? {
+            let direct = image_sources.contains(&row)
+                || targets.hits(&text)
+                || (meta.as_object().is_none_or(|m| !m.is_empty())
+                    && targets.hits(&meta.to_string()));
+            if role == "user" {
+                paired = direct;
+            }
+            if direct || paired {
+                affected_lines.insert(row);
+                if role == "user" && !image_sources.contains(&row) {
+                    lines.push((row, text));
+                }
+            } else if role != "user"
+                && (meta["source_ids"].as_array().is_some_and(|a| !a.is_empty())
+                    || meta["memory_ids"].as_array().is_some_and(|a| !a.is_empty()))
+            {
+                links.push((row, meta));
+            }
         }
     }
-    for (_, memory, text) in &revisions {
-        if targets.hits(text) {
-            affected_mem.insert(*memory);
+    {
+        let mut stream = sqlx::query_as::<_, Entry>(
+            "SELECT id,kind,content,COALESCE(meta,'{}') FROM memories WHERE scope=$1 ORDER BY id",
+        )
+        .bind(scope)
+        .fetch(&mut **tx);
+        while let Some((row, kind, text, meta)) = stream.try_next().await? {
+            let hit = kind == "session_summary"
+                || targets.hits(&text)
+                || targets.hits(&meta.to_string())
+                || linked(&meta, "source_ids", &affected_lines);
+            if hit {
+                affected_mem.insert(row);
+            }
+            if hit || meta["source_ids"].is_array() || meta["memory_ids"].is_array() {
+                memories.push((row, kind, text, meta));
+            }
         }
+    }
+    {
+        let mut stream=sqlx::query_as::<_,(i64,String)>("SELECT r.memory_id,r.content FROM memory_revisions r
+           JOIN memories m ON (m.id,m.created_at)=(r.memory_id,r.memory_created_at) WHERE m.scope=$1")
+            .bind(scope).fetch(&mut **tx);
+        while let Some((memory, text)) = stream.try_next().await? {
+            if targets.hits(&text) {
+                affected_mem.insert(memory);
+            }
+        }
+    }
+    // A queued callback may still be held by a receiver. Claim uses a
+    // conditional update, so a revoked entry cannot later be admitted.
+    for (seq,payload) in sqlx::query_as::<_,(i64,Value)>("SELECT seq,payload FROM feishu_inbox WHERE session_id=$1 AND outcome='queued' AND payload IS NOT NULL FOR UPDATE")
+        .bind(id).fetch_all(&mut **tx).await?{
+        if targets.hits(&payload.to_string()){
+            sqlx::query("UPDATE feishu_inbox SET payload=NULL,outcome='revoked',changed_at=now() WHERE seq=$1 AND session_id=$2 AND outcome='queued'")
+                .bind(seq).bind(id).execute(&mut **tx).await?;
+        }
+    }
+    for (key,body) in sqlx::query_as::<_,(i64,String)>("SELECT c.id,concat_ws(' ',c.new_content,c.reason) FROM memory_conflicts c JOIN memories m ON m.id=c.old_memory_id WHERE m.scope=$1")
+        .bind(scope).fetch_all(&mut **tx).await?{
+        if targets.hits(&body){sqlx::query("DELETE FROM memory_conflicts WHERE id=$1").bind(key).execute(&mut **tx).await?;}
     }
     // Walk recorded dependencies transitively. User statements are never
     // discarded merely because the assistant used a now-forgotten source.
     loop {
         let start = affected_lines.len() + affected_mem.len();
-        let mut paired = false;
-        for (row, role, _, meta) in &lines {
-            if role == "user" {
-                paired = affected_lines.contains(row);
-                continue;
-            }
-            if paired
-                || linked(meta, "source_ids", &affected_lines)
+        for (row, meta) in &links {
+            if linked(meta, "source_ids", &affected_lines)
                 || linked(meta, "memory_ids", &affected_mem)
             {
                 affected_lines.insert(*row);
@@ -271,33 +339,34 @@ pub async fn scrub(
             break;
         }
     }
-    for (row, role, text, _) in &lines {
-        if !affected_lines.contains(row) {
-            continue;
-        }
-        if role == "user"
-            && let Some(kept) = targets.residual(text)
-            // A correction can restate all remaining clauses. Retire the
-            // old citation in that case, but keep independent material.
+    let mut remove = affected_lines.clone();
+    for (row, text) in &lines {
+        if let Some(kept) = targets.residual(text)
             && !replacement.is_some_and(|new| new.contains(&kept))
         {
-            sqlx::query(
-                "UPDATE sessions SET content=$3,tool_calls=NULL WHERE session_id=$1 AND id=$2",
-            )
+            sqlx::query("DELETE FROM companion_threads t USING companion_watches w
+                WHERE t.source_id=$1 AND w.id=t.watch_id AND w.session_id=$2 AND strpos(lower($3),lower(w.topic))=0")
+                .bind(row).bind(id).bind(&kept).execute(&mut **tx).await?;
+            sqlx::query("UPDATE sessions SET content=$3,tool_calls=NULL,source_epoch=NULL WHERE session_id=$1 AND id=$2")
+                .bind(id).bind(row).bind(kept).execute(&mut **tx).await?;
+            remove.remove(row);
+        }
+    }
+    count.lines = affected_lines.len();
+    for page in remove.into_iter().collect::<Vec<_>>().chunks(512) {
+        sqlx::query("DELETE FROM sessions WHERE session_id=$1 AND id=ANY($2)")
             .bind(id)
-            .bind(row)
-            .bind(kept)
+            .bind(page)
             .execute(&mut **tx)
             .await?;
-        } else {
-            sqlx::query("DELETE FROM sessions WHERE session_id=$1 AND id=$2")
-                .bind(id)
-                .bind(row)
-                .execute(&mut **tx)
-                .await?;
-        }
-        count.lines += 1;
     }
+    // Recompute end dates after a source was removed; a plan cannot close a fact.
+    sqlx::query("WITH bounds AS (SELECT source_id,subject,predicate,
+        min(observed) FILTER(WHERE state<>'计划') OVER(PARTITION BY subject,predicate ORDER BY observed,source_id ROWS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING) finish
+        FROM context_edges WHERE session_id=$1)
+        UPDATE context_edges e SET ended=b.finish FROM bounds b WHERE e.session_id=$1 AND
+        (e.source_id,e.subject,e.predicate)=(b.source_id,b.subject,b.predicate) AND e.ended IS DISTINCT FROM b.finish")
+        .bind(id).execute(&mut **tx).await?;
     let changed: Vec<_> = affected_mem.iter().copied().collect();
     sqlx::query("DELETE FROM memory_conflicts WHERE old_memory_id=ANY($1)")
         .bind(&changed)
@@ -368,7 +437,9 @@ pub async fn scrub(
         }
     }
     let original = todos.len();
-    todos.retain(|t| !targets.hits(&t.text));
+    if replacement.is_none() {
+        todos.retain(|t| !targets.hits(&t.text));
+    }
     count.tasks = original - todos.len();
     sqlx::query("UPDATE conversation_state SET todos=$2 WHERE session_id=$1")
         .bind(id)
@@ -394,20 +465,26 @@ pub async fn scrub(
     for (goal,key) in sqlx::query_as::<_,(Uuid,String)>("SELECT c.goal_id,concat_ws(' ',c.subject,c.predicate,g.title,g.completion_condition)
         FROM agent_goal_checks c JOIN agent_goals g ON c.goal_id=g.id
         WHERE c.memory_session=$1 AND c.enabled AND $2=concat('conversation:',c.memory_session) FOR UPDATE OF c")
-        .bind(format!("feishu:{id}")).bind(scope).fetch_all(&mut **tx).await?{
+        .bind(scope.trim_start_matches("conversation:")).bind(scope).fetch_all(&mut **tx).await?{
         if targets.hits(&key){
             sqlx::query("UPDATE agent_goal_checks SET enabled=false WHERE goal_id=$1")
                 .bind(goal).execute(&mut **tx).await?;
         }
     }
-    if corrected.is_none() {
-        let reminders=sqlx::query_as::<_,(Uuid,String)>("SELECT r.id,r.content FROM life_reminders r JOIN companion_peers p
-            ON r.session_key='feishu:'||p.chat_id WHERE p.session_id=$1 AND p.private FOR UPDATE OF r")
+    {
+        let reminders=sqlx::query_as::<_,(Uuid,String)>("SELECT r.id,r.content FROM life_reminders r WHERE r.session_key IN
+            (SELECT 'feishu:'||chat_id FROM companion_peers WHERE session_id=$1 AND private
+             UNION SELECT reminder_key FROM conversation_state WHERE session_id=$1
+             UNION SELECT channel||':'||session_id::text FROM conversation_state WHERE session_id=$1) FOR UPDATE OF r")
             .bind(id).fetch_all(&mut **tx).await?;
         for (key, text) in reminders {
             if targets.hits(&text) {
-                sqlx::query("UPDATE life_reminders SET content='[已按本人要求清除]',status=CASE WHEN status='pending' THEN 'cancelled' ELSE status END WHERE id=$1")
-                    .bind(key).execute(&mut **tx).await?;
+                if replacement.is_some() {
+                    sqlx::query("UPDATE life_reminders SET status='review' WHERE id=$1 AND status='pending'").bind(key).execute(&mut **tx).await?;
+                } else {
+                    sqlx::query("UPDATE life_reminders SET content='[已按本人要求清除]',status=CASE WHEN status='pending' THEN 'cancelled' ELSE status END WHERE id=$1")
+                        .bind(key).execute(&mut **tx).await?;
+                }
                 count.reminders += 1;
             }
         }

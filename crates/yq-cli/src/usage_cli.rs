@@ -237,7 +237,13 @@ pub fn make_companion_recorder(pool: sqlx::PgPool, scope: String) -> UsageRecord
         let scope = scope.clone();
         let n = seq.fetch_add(1, Ordering::SeqCst) + 1;
         let rec = build_companion_record(&scope, n, &turn);
+        static WRITES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
+        let Ok(permit) = WRITES.try_acquire() else {
+            tracing::warn!("usage writer saturated, dropping metric");
+            return;
+        };
         tokio::spawn(async move {
+            let _permit = permit;
             let store = UsageStore::new(pool);
             match store.insert_usage(&rec).await {
                 Ok(Some(_id)) => {}

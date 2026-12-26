@@ -1678,12 +1678,18 @@ fn path_candidates(code: &str) -> Vec<String> {
         let ch = chars[index];
         let at_boundary = index == 0
             || !chars[index - 1].is_alphanumeric() && !matches!(chars[index - 1], '_' | '.' | '/');
-        let starts = match ch {
-            '/' => at_boundary,
-            '~' => at_boundary,
-            '.' => at_boundary && chars.get(index + 1) == Some(&'.'),
-            _ => false,
-        };
+        let drive = at_boundary
+            && ch.is_ascii_alphabetic()
+            && chars.get(index + 1) == Some(&':')
+            && matches!(chars.get(index + 2), Some('/' | '\\'));
+        let starts = drive
+            || match ch {
+                '/' => at_boundary,
+                '\\' => at_boundary && chars.get(index + 1) == Some(&'\\'),
+                '~' => at_boundary,
+                '.' => at_boundary && chars.get(index + 1) == Some(&'.'),
+                _ => false,
+            };
         if !starts {
             index += 1;
             continue;
@@ -1692,7 +1698,7 @@ fn path_candidates(code: &str) -> Vec<String> {
             index += 1;
             continue;
         }
-        let mut end = index;
+        let mut end = if drive { index + 2 } else { index };
         while end < chars.len() && !STOP.contains(&chars[end]) {
             end += 1;
         }
@@ -4659,9 +4665,27 @@ fn check_word(root: &Path, word: &Word, depth: usize) -> Result<(), ShellPathEsc
     if text.is_empty() {
         return Ok(());
     }
-    // URL 不是文件系统路径；`file://` 例外，按路径检查。
-    if let Some(rest) = text.strip_prefix("file://") {
-        return check_literal(root, rest, word.dynamic);
+    if drive_prefix(text) {
+        return check_literal(root, text, word.dynamic);
+    }
+    // Check file URLs even behind an assignment. Other URL schemes
+    // are data, not local filesystem paths.
+    let value = text
+        .split_once('=')
+        .filter(|(head, _)| head.starts_with('-') || assignment_pair(text).is_some())
+        .map_or(text, |(_, v)| v);
+    if let Some(rest) = value.strip_prefix("file://") {
+        let raw = rest
+            .strip_prefix('/')
+            .filter(|s| drive_prefix(s))
+            .unwrap_or(rest);
+        if !raw.starts_with('/') && !drive_prefix(raw) {
+            return Err(ShellPathEscape {
+                token: value.into(),
+                reason: "无法确认文件地址位于工作区内".into(),
+            });
+        }
+        return check_literal(root, raw, word.dynamic);
     }
     if text.contains("://") {
         return Ok(());
@@ -4697,7 +4721,14 @@ fn check_word(root: &Path, word: &Word, depth: usize) -> Result<(), ShellPathEsc
 fn check_short_option_values(root: &Path, word: &Word) -> Result<(), ShellPathEscape> {
     for fragment in word.text.split(',') {
         let value = match fragment.strip_prefix('-') {
-            Some(rest) => rest.trim_start_matches(|c: char| c.is_ascii_alphanumeric()),
+            Some(rest) => {
+                let tail = rest.trim_start_matches(|c: char| c.is_ascii_alphanumeric());
+                if tail.starts_with(':') && tail.len() < rest.len() {
+                    &rest[rest.len() - tail.len() - 1..]
+                } else {
+                    tail
+                }
+            }
             None => fragment,
         };
         if value.is_empty() || value == "/" {
@@ -4729,17 +4760,53 @@ fn check_literal(root: &Path, raw: &str, dynamic: bool) -> Result<(), ShellPathE
     })
 }
 
+fn drive_prefix(raw: &str) -> bool {
+    let b = raw.as_bytes();
+    b.first().is_some_and(u8::is_ascii_alphabetic) && b.get(1) == Some(&b':')
+}
+
 fn path_like(raw: &str) -> bool {
-    raw == "." || raw == ".." || raw.contains('/') || raw.starts_with('~')
+    raw == "."
+        || raw == ".."
+        || raw.contains(['/', '\\'])
+        || raw.starts_with('~')
+        || drive_prefix(raw)
 }
 
 fn is_allowed_device(raw: &str) -> bool {
     ALLOWED_DEVICE_PATHS.contains(&raw)
-        || raw.starts_with("/dev/fd/")
-        || raw.starts_with("/proc/self/fd/")
+        || ["/dev/fd/", "/proc/self/fd/"].iter().any(|prefix| {
+            raw.strip_prefix(prefix)
+                .is_some_and(|fd| !fd.is_empty() && fd.bytes().all(|b| b.is_ascii_digit()))
+        })
 }
 
 fn resolve(root: &Path, raw: &str) -> Result<PathBuf, ShellPathEscape> {
+    // Refuse network/device paths before any filesystem lookup. A
+    // drive-relative name depends on an ambient per-drive working directory.
+    // Never reinterpret such names as safe POSIX relative paths.
+    if raw.starts_with('\\')
+        || raw.starts_with("//")
+        || (drive_prefix(raw)
+            && (!cfg!(windows)
+                || !root
+                    .to_string_lossy()
+                    .get(..2)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(&raw[..2]))
+                || !matches!(raw.as_bytes().get(2), Some(b'/' | b'\\'))))
+    {
+        return Err(ShellPathEscape {
+            token: raw.into(),
+            reason: "无法在本地工作区内确认驱动器、根相对路径或网络路径".into(),
+        });
+    }
+    let normalized;
+    let raw = if raw.contains('\\') {
+        normalized = raw.replace('\\', "/");
+        normalized.as_str()
+    } else {
+        raw
+    };
     let expanded: PathBuf = if raw == "~" || raw.starts_with("~/") {
         let home = std::env::var_os("HOME").filter(|value| !value.is_empty());
         match home {
@@ -4922,6 +4989,15 @@ fn tokenize(command: &str, bodies: &mut Vec<ProgramBody>) -> Result<Vec<Token>, 
             }
             '\\' => {
                 in_word = true;
+                // The shell lexer consumes unquoted escapes. Preserve visible
+                // Windows path separators in our inspection copy only. Keep
+                // normal shell escapes for spaces, quotes and operators.
+                if chars
+                    .get(i + 1)
+                    .is_some_and(|next| next.is_alphanumeric() || matches!(next, '.' | '_' | '\\'))
+                {
+                    word.push('\\');
+                }
                 i += 1;
                 match chars.get(i).copied() {
                     Some(c) => {
@@ -5307,6 +5383,36 @@ mod tests {
             .replace('\\', "/");
         allowed(&root, &format!("cat '{path}/src/lib.rs'"));
         allowed(&root, &format!("cd '{path}' && ls"));
+    }
+
+    #[test]
+    fn bounded_windows_literals_use_the_workspace_and_never_contact_network_paths() {
+        let (_dir, root) = root();
+        assert!(path_like(r"Q:\fixture"));
+        assert!(path_like(r"..\fixture"));
+        for input in [
+            r"inspect Q:\fixture-outside\sample.txt",
+            r"inspect 'Q:\fixture-outside\sample.txt'",
+            r"inspect 'Q:fixture-relative'",
+            r"inspect --out=file:///Q:/fixture-outside/sample.txt",
+            r"inspect -IQ:\fixture-outside\sample.txt",
+            r"inspect ..\fixture-outside\sample.txt",
+            r"inspect 'sub\..\..\fixture-outside'",
+            r"inspect --out=..\fixture-outside",
+            r"inspect '\\fixture.invalid\share\record'",
+            r"inspect '\fixture-root\record'",
+            r#"python -c 'print("Q:\\fixture-outside\\sample.txt")'"#,
+        ] {
+            denied(&root, input);
+        }
+        allowed(&root, r"inspect 'sub\..\sample.txt'");
+        allowed(&root, r"inspect sub\fixture\sample.txt");
+        allowed(&root, r"inspect 'https://fixture.invalid/project'");
+        #[cfg(windows)]
+        allowed(
+            &root,
+            &format!("inspect '{}'", root.join("sample.txt").display()),
+        );
     }
 
     #[test]

@@ -10,6 +10,46 @@ pub mod opencode;
 
 mod process;
 
+const EVENT_LIMIT: usize = 512;
+const OUTPUT_LIMIT: usize = 512 * 1024;
+const FRAME_LIMIT: usize = 1024 * 1024;
+
+/// Keep a slot for the terminal receipt. Crossing the limit fails the run
+/// explicitly instead of silently dropping approval or side-effect evidence.
+fn within_budget(
+    events: usize,
+    bytes: &mut usize,
+    event: &yq_distributed::executor::ExecutorEvent,
+) -> bool {
+    if events >= EVENT_LIMIT - 1 {
+        return false;
+    }
+    let size = serde_json::to_vec(event).map_or(OUTPUT_LIMIT + 1, |v| v.len());
+    if size > OUTPUT_LIMIT.saturating_sub(*bytes) {
+        return false;
+    }
+    *bytes += size;
+    true
+}
+
+#[test]
+fn event_bound_preserves_a_terminal_slot() {
+    use yq_distributed::executor::ExecutorEvent;
+    let event = ExecutorEvent::Progress {
+        summary: "text".into(),
+    };
+    let mut bytes = 0;
+    assert!(within_budget(EVENT_LIMIT - 2, &mut bytes, &event));
+    assert!(!within_budget(EVENT_LIMIT - 1, &mut bytes, &event));
+    assert!(!within_budget(
+        0,
+        &mut bytes,
+        &ExecutorEvent::TextDelta {
+            text: "x".repeat(OUTPUT_LIMIT)
+        }
+    ));
+}
+
 pub use agy::AntigravityAdapter;
 pub use codex::CodexAdapter;
 pub use dsh::DshHeadlessAdapter;

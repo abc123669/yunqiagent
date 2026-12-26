@@ -91,7 +91,11 @@ impl Default for ReconnectPolicy {
 }
 
 impl ReconnectPolicy {
-    /// 第 `attempt` 次重试的退避时长（指数退避，带上限）。
+    fn exhausted(&self, retries: u32) -> bool {
+        self.max_retries != 0 && retries >= self.max_retries
+    }
+
+    /// 下一次重试的退避时长（指数退避，带上限）。
     pub fn backoff(&self, attempt: u32) -> Duration {
         let factor = 2u64.saturating_pow(attempt.min(6));
         let d = self.initial_backoff.saturating_mul(factor as u32);
@@ -106,92 +110,66 @@ impl ReconnectPolicy {
 pub async fn connect(
     config: &OfficialConfig,
 ) -> Result<mpsc::Receiver<OfficialEvent>, GatewayError> {
+    let api = OfficialApi::new(config).map_err(|e| GatewayError::Protocol(e.to_string()))?;
+    connect_with_api(config, api)
+}
+
+/// Reuse the sending client's access-token cache and connection pool.
+pub fn connect_with_api(
+    config: &OfficialConfig,
+    api: OfficialApi,
+) -> Result<mpsc::Receiver<OfficialEvent>, GatewayError> {
     config
         .validate()
         .map_err(|e| GatewayError::Protocol(e.to_string()))?;
-
-    let (tx, rx) = mpsc::channel::<OfficialEvent>(256);
-    let config = config.clone();
-
-    tokio::spawn(async move {
-        run_supervisor(config, tx).await;
-    });
-
+    let (tx, rx) = mpsc::channel(256);
+    tokio::spawn(run_supervisor(config.clone(), api, tx));
     Ok(rx)
 }
 
-/// 监督循环：负责连接并在断线后按策略重连。
-async fn run_supervisor(config: OfficialConfig, tx: mpsc::Sender<OfficialEvent>) {
+async fn run_supervisor(config: OfficialConfig, api: OfficialApi, tx: mpsc::Sender<OfficialEvent>) {
     let policy = ReconnectPolicy::default();
-    let mut attempt: u32 = 0;
-    // 会话状态（用于 Resume）
-    let mut session_id: Option<String> = None;
-    let mut last_seq: Option<i64> = None;
-
+    let mut retries = 0;
+    let mut state = SessionState {
+        session_id: None,
+        last_seq: None,
+    };
     loop {
-        if !policy.max_retries == 0 && attempt >= policy.max_retries {
-            tracing::error!("已达最大重连次数 {}，停止", policy.max_retries);
+        let mut connected = false;
+        let result = tokio::select! {
+            _=tx.closed()=>return,
+            result=run_once(&config,&api,&tx,&mut state,&mut connected)=>result,
+        };
+        if tx.is_closed() {
             return;
         }
-
-        // 「本轮是否连通过」要跨 Err 分支回传，故用共享 AtomicBool 而非返回值。
-        // 必须是 Sync 类型：run_once 里的 await 点要求整个 future 可 Send。
-        let connected = std::sync::atomic::AtomicBool::new(false);
-
-        match run_once(&config, &tx, session_id.clone(), last_seq, &connected).await {
-            Ok(state) => {
-                // 正常结束（接收端关闭）
-                if tx.is_closed() {
-                    tracing::info!("事件接收端已关闭，网关退出");
-                    return;
-                }
-                session_id = state.session_id;
-                last_seq = state.last_seq;
-                attempt = 0; // 成功连过一轮，重置退避
+        if let Err(GatewayError::Closed {
+            code: Some(code), ..
+        }) = &result
+        {
+            let reason = CloseCode::from_u16(*code);
+            if reason.is_fatal() {
+                tracing::error!(code, "QQ 网关永久关闭");
+                return;
             }
-            Err(GatewayError::Closed { code, reason }) => {
-                let cc = code.map(CloseCode::from_u16);
-                if let Some(c) = cc {
-                    if c.is_fatal() {
-                        tracing::error!("致命关闭码 {:?}（{}），不再重连", c, reason);
-                        return;
-                    }
-                    if c.must_reidentify() {
-                        tracing::warn!(
-                            "关闭码 {:?}（{}）：会话失效，清除 session 并重新 Identify",
-                            c,
-                            reason
-                        );
-                        session_id = None;
-                        last_seq = None;
-                    }
-                }
-                attempt = next_attempt(
-                    attempt,
-                    connected.load(std::sync::atomic::Ordering::Relaxed),
-                );
-                let backoff = policy.backoff(attempt);
-                tracing::warn!(
-                    "连接断开（{:?} {}），{} 秒后重连",
-                    code,
-                    reason,
-                    backoff.as_secs()
-                );
-                tokio::time::sleep(backoff).await;
-            }
-            Err(e) => {
-                if tx.is_closed() {
-                    return;
-                }
-                attempt = next_attempt(
-                    attempt,
-                    connected.load(std::sync::atomic::Ordering::Relaxed),
-                );
-                let backoff = policy.backoff(attempt);
-                tracing::warn!("网关错误: {}；{} 秒后重连", e, backoff.as_secs());
-                tokio::time::sleep(backoff).await;
+            if reason.must_reidentify() {
+                state = SessionState {
+                    session_id: None,
+                    last_seq: None,
+                };
             }
         }
+        if connected {
+            retries = 0;
+        }
+        if policy.exhausted(retries) {
+            tracing::error!("QQ 已达最大重连次数");
+            return;
+        }
+        let backoff = policy.backoff(retries);
+        retries = next_attempt(retries, false);
+        tracing::warn!(?backoff, "QQ 网关连接断开，稍后重连");
+        tokio::select! {_=tx.closed()=>return,_=tokio::time::sleep(backoff)=>{}}
     }
 }
 
@@ -220,196 +198,126 @@ fn next_attempt(attempt: u32, connected: bool) -> u32 {
     }
 }
 
-/// 单次连接生命周期。
-///
-/// `connected` 是给监督循环回传「本轮是否真的连通过」的出口：连接一旦
-/// 收到 READY 就置位，之后即使以 `Err` 结束（服务端 op=7 主动重连、
-/// 会话失效 4009……），监督循环也能据此把退避计数归零。
+/// Keep the resume cursor even when the gateway requests a reconnect.
 async fn run_once(
     config: &OfficialConfig,
+    api: &OfficialApi,
     tx: &mpsc::Sender<OfficialEvent>,
-    resume_session: Option<String>,
-    resume_seq: Option<i64>,
-    connected: &std::sync::atomic::AtomicBool,
-) -> Result<SessionState, GatewayError> {
-    let api = OfficialApi::new(config).map_err(|e| GatewayError::Protocol(e.to_string()))?;
-
-    // ── 1. 取网关地址 ──
+    state: &mut SessionState,
+    connected: &mut bool,
+) -> Result<(), GatewayError> {
     let gateway_url = api.gateway_url().await?;
-    tracing::info!("QQ 官方网关地址: {}", gateway_url);
-
-    // ── 2. 建立 WebSocket ──
-    let (ws, _) = tokio_tungstenite::connect_async(&gateway_url)
-        .await
-        .map_err(|e| GatewayError::Ws(format!("连接失败: {}", e)))?;
+    let (ws, _) = tokio::time::timeout(
+        config.timeout,
+        tokio_tungstenite::connect_async(&gateway_url),
+    )
+    .await
+    .map_err(|_| GatewayError::Ws("连接超时".into()))??;
     let (mut write, mut read) = ws.split();
-
-    // ── 3. 等 Hello，拿心跳间隔 ──
-    let heartbeat_interval = wait_hello(&mut read).await?;
-    tracing::info!("收到 Hello，心跳间隔: {:?}", heartbeat_interval);
-
-    // ── 4. Identify 或 Resume ──
-    let access_token = api
-        .auth_header()
-        .await?
-        .trim_start_matches("QQBot ")
-        .to_string();
-
-    let payload = match (&resume_session, resume_seq) {
-        (Some(sid), Some(seq)) => {
-            tracing::info!("尝试 Resume（session={} seq={}）", sid, seq);
-            Payload::resume(&access_token, sid, seq)
-        }
-        _ => {
-            tracing::info!("发送 Identify（intents={}）", config.intents);
-            Payload::identify(&access_token, config.intents, (0, 1))
-        }
+    let interval = wait_hello(&mut read).await?;
+    let auth = api.auth_header().await?;
+    let token = auth.trim_start_matches("QQBot ");
+    let payload = match (&state.session_id, state.last_seq) {
+        (Some(sid), Some(seq)) => Payload::resume(token, sid, seq),
+        _ => Payload::identify(token, config.intents, (0, 1)),
     };
     send_payload(&mut write, &payload).await?;
+    pump(&mut write, &mut read, interval, tx, state, connected).await
+}
 
-    // ── 5. 心跳 task（与读循环解耦）──
-    //
-    // 清理语义：本函数返回时 hb_tx 的所有克隆被 drop → hb_rx.recv() 返回 None
-    // → task 自然结束；hb_timer 则在各返回路径上显式 abort()。
-    let (hb_tx, mut hb_rx) = mpsc::channel::<Option<i64>>(4);
-    let hb_write = write;
-    let _hb_handle = tokio::spawn(async move {
-        let mut w = hb_write;
-        while let Some(seq) = hb_rx.recv().await {
-            let p = Payload::heartbeat(seq);
-            if let Err(e) = send_payload(&mut w, &p).await {
-                tracing::warn!("心跳发送失败: {}", e);
-                break;
-            }
-            tracing::debug!("心跳已发送（seq={:?}）", seq);
+/// The heartbeat and event reader are polled concurrently. A full event
+/// queue does not stop heartbeats. Dropping either half cancels the other.
+async fn pump<W, R>(
+    writer: &mut W,
+    reader: &mut R,
+    interval: Duration,
+    tx: &mpsc::Sender<OfficialEvent>,
+    state: &mut SessionState,
+    connected: &mut bool,
+) -> Result<(), GatewayError>
+where
+    W: SinkExt<WsMessage> + Unpin,
+    W::Error: std::fmt::Display,
+    R: StreamExt<Item = Result<WsMessage, tokio_tungstenite::tungstenite::Error>> + Unpin,
+{
+    if interval.is_zero() {
+        return Err(GatewayError::Protocol("无效心跳间隔".into()));
+    }
+    let (cursor, latest) = tokio::sync::watch::channel(state.last_seq);
+    let heartbeats = async {
+        let mut ticks = tokio::time::interval(interval);
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            ticks.tick().await;
+            let seq = *latest.borrow();
+            tokio::time::timeout(interval, send_payload(writer, &Payload::heartbeat(seq)))
+                .await
+                .map_err(|_| GatewayError::Ws("心跳发送超时".into()))??;
         }
-        w
-    });
-
-    // 立刻发一次心跳（官方要求 Identify 后尽快开始心跳）
-    let _ = hb_tx.send(resume_seq).await;
-
-    // 独立定时器任务驱动心跳节奏
-    let hb_timer = tokio::spawn({
-        let interval = heartbeat_interval;
-        let hb_tx = hb_tx.clone();
-        async move {
-            loop {
-                tokio::time::sleep(interval).await;
-                if hb_tx.send(None).await.is_err() {
-                    break;
-                }
-            }
-        }
-    });
-
-    // ── 6. 读循环 ──
-    let mut session_id: Option<String> = resume_session;
-    let mut last_seq: Option<i64> = resume_seq;
-
-    loop {
-        let msg = match read.next().await {
-            Some(Ok(m)) => m,
-            Some(Err(e)) => {
-                hb_timer.abort();
-                return Err(GatewayError::Ws(e.to_string()));
-            }
-            None => {
-                hb_timer.abort();
-                return Ok(SessionState {
-                    session_id,
-                    last_seq,
-                });
-            }
-        };
-
-        let text = match msg {
-            WsMessage::Text(t) => t.to_string(),
-            WsMessage::Close(frame) => {
-                hb_timer.abort();
-                let (code, reason) = match frame {
-                    Some(f) => (Some(u16::from(f.code)), f.reason.to_string()),
-                    None => (None, String::new()),
-                };
-                return Err(GatewayError::Closed { code, reason });
-            }
-            _ => continue,
-        };
-
-        let payload: Payload = match serde_json::from_str(&text) {
-            Ok(p) => p,
-            Err(e) => {
-                tracing::debug!(
-                    "无法解析的下行消息（已忽略）: {} | {}",
-                    yq_core::truncate(&text, 200),
-                    e
-                );
-                continue;
-            }
-        };
-
-        match payload.opcode() {
-            Some(OpCode::Dispatch) => {
-                if let Some(s) = payload.s {
-                    last_seq = Some(s);
-                    // 同步最新序号给心跳任务
-                    let _ = hb_tx.send(last_seq).await;
-                }
-
-                let raw_type = payload.t.clone().unwrap_or_default();
-                let event_type = EventType::from_event_name(&raw_type);
-
-                // READY 事件携带 session_id
-                if raw_type == "READY" {
-                    // 链路已确认可用 —— 退避计数可以归零
-                    connected.store(true, std::sync::atomic::Ordering::Relaxed);
-                    if let Some(d) = &payload.d {
-                        session_id = d
-                            .get("session_id")
-                            .and_then(|v| v.as_str())
-                            .map(|s| s.to_string());
-                        tracing::info!("已就绪（session={:?}）", session_id);
-                    }
-                }
-
-                let ev = OfficialEvent {
-                    event_type,
-                    raw_type: raw_type.clone(),
-                    data: payload.d.unwrap_or(serde_json::Value::Null),
-                    seq: payload.s,
-                };
-
-                tracing::debug!("收到事件: {}", raw_type);
-
-                if tx.send(ev).await.is_err() {
-                    hb_timer.abort();
-                    return Ok(SessionState {
-                        session_id,
-                        last_seq,
+    };
+    let events = async {
+        loop {
+            let frame = tokio::time::timeout(interval.saturating_mul(3), reader.next())
+                .await
+                .map_err(|_| GatewayError::Ws("网关长时间没有响应".into()))?;
+            let text = match frame {
+                Some(Ok(WsMessage::Text(t))) => t,
+                Some(Ok(WsMessage::Close(f))) => {
+                    return Err(GatewayError::Closed {
+                        code: f.map(|v| u16::from(v.code)),
+                        reason: "gateway closed".into(),
                     });
                 }
-            }
-            Some(OpCode::HeartbeatAck) => {
-                tracing::trace!("心跳已确认");
-            }
-            Some(OpCode::Reconnect) => {
-                hb_timer.abort();
-                tracing::warn!("服务端要求重连");
-                return Err(GatewayError::Ws("服务端要求重连".to_string()));
-            }
-            Some(OpCode::InvalidSession) => {
-                hb_timer.abort();
-                tracing::warn!("会话无效，需重新 Identify");
-                return Err(GatewayError::Closed {
-                    code: Some(4009),
-                    reason: "InvalidSession".to_string(),
-                });
-            }
-            other => {
-                tracing::trace!("未处理的 opcode: {:?}", other);
+                Some(Err(e)) => return Err(e.into()),
+                None => return Ok(()),
+                _ => continue,
+            };
+            let Ok(payload) = serde_json::from_str::<Payload>(&text) else {
+                continue;
+            };
+            match payload.opcode() {
+                Some(OpCode::Dispatch) => {
+                    let raw_type = payload.t.unwrap_or_default();
+                    let data = payload.d.unwrap_or_default();
+                    let seq = payload.s;
+                    let event_type = EventType::from_event_name(&raw_type);
+                    if matches!(raw_type.as_str(), "READY" | "RESUMED") {
+                        *connected = true;
+                    }
+                    if raw_type == "READY" {
+                        state.session_id = data["session_id"].as_str().map(str::to_owned);
+                        state.last_seq = None;
+                    }
+                    // Commit the cursor only after the event was accepted by our queue.
+                    if tx
+                        .send(OfficialEvent {
+                            event_type,
+                            raw_type,
+                            data,
+                            seq,
+                        })
+                        .await
+                        .is_err()
+                    {
+                        return Ok(());
+                    }
+                    if let Some(seq) = seq {
+                        state.last_seq = Some(seq);
+                        cursor.send_replace(Some(seq));
+                    }
+                }
+                Some(OpCode::Reconnect) => return Err(GatewayError::Ws("服务端要求重连".into())),
+                Some(OpCode::InvalidSession) => {
+                    return Err(GatewayError::Closed {
+                        code: Some(4009),
+                        reason: "InvalidSession".into(),
+                    });
+                }
+                _ => {}
             }
         }
-    }
+    };
+    tokio::select! {r=heartbeats=>r,r=events=>r}
 }
 
 /// 等待并解析 Hello。
@@ -478,6 +386,70 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_budget_counts_retries_not_initial_connection() {
+        let mut p = ReconnectPolicy::default();
+        assert!(!p.exhausted(u32::MAX));
+        p.max_retries = 2;
+        assert!(!p.exhausted(1));
+        assert!(p.exhausted(2));
+    }
+
+    #[tokio::test]
+    async fn timer_reuses_latest_dispatch_cursor() {
+        let (wire, mut remote) = tokio::io::duplex(8192);
+        use tokio_tungstenite::{WebSocketStream, tungstenite::protocol::Role};
+        let client = WebSocketStream::from_raw_socket(wire, Role::Client, None).await;
+        let mut server = WebSocketStream::from_raw_socket(&mut remote, Role::Server, None).await;
+        let (mut w, mut r) = client.split();
+        let (tx, mut rx) = mpsc::channel::<OfficialEvent>(2);
+        let mut state = SessionState {
+            session_id: None,
+            last_seq: None,
+        };
+        let mut connected = false;
+        let peer = async {
+            let initial = server.next().await.unwrap().unwrap();
+            let frame: Payload = serde_json::from_str(initial.to_text().unwrap()).unwrap();
+            assert_eq!(frame.opcode(), Some(OpCode::Heartbeat));
+            server
+                .send(WsMessage::Text(
+                    r#"{"op":0,"s":72,"t":"READY","d":{"session_id":"demo"}}"#.into(),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(rx.recv().await.unwrap().seq, Some(72));
+            for _ in 0..2 {
+                let item = server.next().await.unwrap().unwrap();
+                let frame: Payload = serde_json::from_str(item.to_text().unwrap()).unwrap();
+                assert_eq!(frame.d, Some(serde_json::json!(72)));
+            }
+            server
+                .send(WsMessage::Text(r#"{"op":7}"#.into()))
+                .await
+                .unwrap();
+        };
+        let (result, _) = tokio::time::timeout(Duration::from_secs(4), async {
+            tokio::join!(
+                pump(
+                    &mut w,
+                    &mut r,
+                    Duration::from_millis(100),
+                    &tx,
+                    &mut state,
+                    &mut connected
+                ),
+                peer
+            )
+        })
+        .await
+        .unwrap();
+        assert!(result.is_err());
+        assert!(connected);
+        assert_eq!(state.last_seq, Some(72));
+        assert_eq!(state.session_id.as_deref(), Some("demo"));
+    }
 
     #[test]
     fn backoff_grows_exponentially_with_cap() {

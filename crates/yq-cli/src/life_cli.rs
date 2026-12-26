@@ -308,8 +308,8 @@ async fn cmd_life_remind(action: RemindAction) -> Result<()> {
                 .await?
                 .ok_or_else(|| anyhow::anyhow!("没有找到提醒 {id}"))?;
             anyhow::ensure!(
-                existing.status == "pending",
-                "提醒 {id} 当前状态是 {}，只有还没到点的提醒能改期",
+                matches!(existing.status.as_str(), "pending" | "review"),
+                "提醒 {id} 当前状态是 {}，只有待触发或送达待核对的提醒能改期",
                 existing.status
             );
             let now = chrono::Utc::now();
@@ -1239,9 +1239,9 @@ mod tests {
             "越界抖动应被收敛，实得 {}",
             eff.jitter_ratio
         );
-        assert_eq!(eff.mode, "full", "非法 mode 应回退 full");
-        // enabled 不在 normalize 的收敛范围内：用户写的 true 必须保留
-        assert!(eff.enabled);
+        assert_eq!(eff.mode, "paused", "损坏设置不得扩大主动权限");
+        assert!(!eff.enabled);
+        assert!(eff.safety_hold);
     }
 
     #[test]

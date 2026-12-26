@@ -184,6 +184,9 @@ fn in_active_hours(now: &DateTime<Local>, hours: &(String, String)) -> bool {
         let mut parts = s.split(':');
         let h: u32 = parts.next()?.trim().parse().ok()?;
         let m: u32 = parts.next()?.trim().parse().ok()?;
+        if h >= 24 || m >= 60 || parts.next().is_some() {
+            return None;
+        }
         Some(h * 60 + m)
     };
     match (parse(&hours.0), parse(&hours.1)) {
@@ -196,7 +199,17 @@ fn in_active_hours(now: &DateTime<Local>, hours: &(String, String)) -> bool {
                 cur >= start || cur <= end
             }
         }
-        _ => true,
+        _ => false,
+    }
+}
+
+#[test]
+fn malformed_active_window_never_opens() {
+    for bad in ["foo", "24:00", "08:60", "08:00:12", "4294967295:30"] {
+        assert!(!in_active_hours(
+            &Local::now(),
+            &(bad.into(), "23:59".into())
+        ));
     }
 }
 

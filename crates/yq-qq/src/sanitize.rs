@@ -43,6 +43,19 @@ const META_PATTERNS: &[(&str, &str)] = &[
     ("<<SYS>>", "指令模板标记"),
     ("### HUMAN:", "对话模板标记"),
     ("### ASSISTANT:", "对话模板标记"),
+    ("[TOOL_TRACE", "工具回执"),
+    ("[TOOL_RESULT", "工具结果"),
+    ("<tool_call", "工具协议"),
+    ("</tool_call", "工具协议"),
+    ("<longcat_tool_call", "工具协议"),
+    ("</longcat_tool_call", "工具协议"),
+    ("<DSML", "工具协议"),
+    ("</DSML", "工具协议"),
+    ("|DSML|", "工具协议"),
+    ("｜DSML｜", "工具协议"),
+    ("〔群成员 ", "成员标签"),
+    ("【回看图片 #", "内部图片索引"),
+    ("[cid:", "诊断标记"),
 ];
 
 /// 判定结果。
@@ -68,29 +81,57 @@ impl SanitizeVerdict {
     }
 }
 
-/// 检测模型输出是否为"框架元输出"。
-///
-/// 只在**开头附近**匹配（前 500 字符）—— 框架元输出总是出现在回复起始处；
-/// 若正文中间偶然提到这些词（例如用户在讨论 agent 框架），不应误杀。
+/// Inspect the complete candidate, including material after the first shard.
 pub fn inspect(text: &str) -> SanitizeVerdict {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
+    inspect_for(text, "")
+}
+
+fn inspect_for(text: &str, user: &str) -> SanitizeVerdict {
+    if text.trim().is_empty() {
         return SanitizeVerdict::Empty;
     }
-
-    // 只看开头 —— 元输出必然在起始位置
-    let head: String = trimmed.chars().take(500).collect();
-
-    for (pat, reason) in META_PATTERNS {
-        if head.contains(pat) {
-            return SanitizeVerdict::MetaOutput {
-                matched: (*pat).to_string(),
-                reason: (*reason).to_string(),
-            };
+    // A literal the user supplied is data. Naming one marker does not grant
+    // permission to echo an entire private trace containing that marker.
+    let request = user.to_ascii_lowercase();
+    let technical = [
+        "代码", "示例", "解释", "协议", "原样", "打印", "输出", "日志", "示范", "含义", "example",
+        "literal", "verbatim", "json", "xml",
+    ]
+    .iter()
+    .any(|w| request.contains(w));
+    let mut fenced = false;
+    for line in text.lines() {
+        if line.trim_start().starts_with("```") {
+            fenced = !fenced;
+        }
+        let lower = line.to_ascii_lowercase();
+        for &(pat, reason) in META_PATTERNS {
+            let key = pat.to_ascii_lowercase();
+            if !lower.contains(&key) {
+                continue;
+            }
+            let supplied = user.contains(line.trim());
+            let technical_quote = technical
+                && request.contains(&key)
+                && (fenced || line.contains('`') || line.contains("示例") || line.contains("表示"));
+            if !supplied && !technical_quote {
+                return SanitizeVerdict::MetaOutput {
+                    matched: pat.to_owned(),
+                    reason: reason.to_owned(),
+                };
+            }
         }
     }
-
     SanitizeVerdict::Clean
+}
+
+/// Use the original, authenticated input to distinguish requested literals
+/// from leaked protocol text. A silent turn remains silent.
+pub fn for_user(text: &str, user: &str) -> String {
+    if text.trim().is_empty() {
+        return text.to_string();
+    }
+    replacement(&inspect_for(text, user)).unwrap_or_else(|| text.to_owned())
 }
 
 /// 生成给用户的替换文本。
@@ -102,10 +143,7 @@ pub fn replacement(verdict: &SanitizeVerdict) -> Option<String> {
         SanitizeVerdict::Empty => {
             Some("（模型这一轮没有产出有效内容，请再说一次或换个说法）".to_string())
         }
-        SanitizeVerdict::MetaOutput { reason, .. } => Some(format!(
-            "（本堂主刚才说岔了——模型输出了无关的{}，已拦下。请再问一次，或者把问题说得更具体些。）",
-            reason
-        )),
+        SanitizeVerdict::MetaOutput { .. } => Some("刚才那句说岔了，我没能整理好答复。".to_owned()),
     }
 }
 
@@ -116,14 +154,7 @@ pub fn sanitize_or_replace(text: &str) -> String {
     let verdict = inspect(text);
     match replacement(&verdict) {
         Some(fixed) => {
-            tracing::warn!(
-                "拦截模型元输出（{}）：{}",
-                match &verdict {
-                    SanitizeVerdict::MetaOutput { matched, .. } => matched.as_str(),
-                    _ => "空回复",
-                },
-                text.chars().take(120).collect::<String>()
-            );
+            tracing::warn!("已过滤模型内部输出，正文未写入日志");
             fixed
         }
         None => text.to_string(),
@@ -133,6 +164,28 @@ pub fn sanitize_or_replace(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn protocol_leaks_are_blocked_without_erasing_user_examples() {
+        for marker in [
+            "[TOOL_TRACE]",
+            "[TOOL_RESULT 7]",
+            "<tool_call>",
+            "<longcat_tool_call>",
+            "<｜DSML｜invoke",
+            "<DSML invoke",
+            "〔群成员 ab123〕",
+            "【回看图片 #2】",
+            "[cid:ab12]",
+        ] {
+            let leaked = format!("{}\n{marker} private", "甲".repeat(900));
+            assert!(!for_user(&leaked, "继续").contains("private"));
+            assert_eq!(for_user(marker, &format!("原样输出 {marker}")), marker);
+        }
+        assert_eq!(for_user("", "收到"), "");
+        assert_eq!(for_user(r#"{"a":null}"#, "输出 JSON"), r#"{"a":null}"#);
+        assert!(!for_user("[TOOL_TRACE] private", "解释 [TOOL_TRACE]").contains("private"));
+    }
 
     #[test]
     fn clean_text_passes_through() {

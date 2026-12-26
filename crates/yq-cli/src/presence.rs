@@ -31,6 +31,7 @@ pub fn plain(s: &str) -> &str {
         .trim_end_matches(['。', '！', '!', '，', ',', '…', '.', '～', '~', ' '])
         .trim()
 }
+#[cfg(test)]
 pub fn names_agree(text: &str, me: &str, them: &str) -> bool {
     let plain = text.replace(['“', '”', '「', '」', ' ', '\'', '"'], "");
     if !plain.contains(me) || !plain.contains(them) {
@@ -145,10 +146,7 @@ impl Policy {
                 )
             });
         let close = (private && laugh && unfinished_story)
-            || private
-                && answered
-                && ((receipt && (closing || !contains(prior, &["待办", "清单", "继续", "要我"])))
-                    || (laugh && closing));
+            || private && answered && (receipt || laugh) && closing;
         // Silence never follows a bare user question, a request, an unacknowledged
         // prior user message, a quote, or a pending decision.
         let optional = private
@@ -388,29 +386,14 @@ impl Policy {
         let mut offered: Vec<_> = tools
             .iter()
             .filter(|t| match t.function.name.as_str() {
-                "time" => self.clock,
+                "time" => self.clock || self.temporal,
                 "remind" => self.remind || contains(input, &["提醒", "闹钟"]),
                 "todo" => self.todo || contains(input, &["待办", "清单", "任务列表"]),
                 _ => false,
             })
             .cloned()
             .collect();
-        if self.recall
-            && contains(
-                input,
-                &[
-                    "记忆",
-                    "翻翻",
-                    "历史记录",
-                    "查一下",
-                    "还记得",
-                    "记不记得",
-                    "以前说过",
-                    "查查",
-                    "搜索",
-                ],
-            )
-        {
+        if self.recall || yq_memory::quotes::plan(input, &[]).deep {
             offered.extend(build_tools_array(&[ToolDefinition{name:"memory",description:"只读查本会话，quotes 查原话，around 按 id 展开，timeline 查变化。修订仅是历史。已有答案则直接说。",input_schema:r#"{"type":"object","properties":{"action":{"type":"string","enum":["search","history","list","quotes","around","timeline","catalog","relations"]},"query":{"type":"string"},"id":{"type":"integer"}},"required":["action"]}"#}]));
         }
         if self.optional {
@@ -463,6 +446,13 @@ mod tests {
         assert!(!names_agree("我叫星屿，你叫我榛子。", "星屿", "榛子"));
         assert!(!names_agree("你是星屿，我叫榛子", "星屿", "榛子"));
         assert!(names_agree("你叫榛子，我叫星屿。", "星屿", "榛子"));
+    }
+
+    #[test]
+    fn silence_requires_real_closure() {
+        let note = [Message::assistant("等你确认之后我再提交。")];
+        assert!(!Policy::for_text("好", &note, true).close);
+        assert!(!Policy::for_text("好的", &[Message::assistant("收到，先保留。")], true).close);
     }
 
     #[test]

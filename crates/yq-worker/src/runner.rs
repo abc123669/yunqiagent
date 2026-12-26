@@ -36,6 +36,9 @@ use crate::{
 
 #[derive(Debug, Clone)]
 pub struct ActiveTask {
+    /// One entry per command for this attempt, retained over WebSocket reconnects.
+    /// None is in flight; Some reflects the observed stdin write, not task completion.
+    pub(crate) steers: HashMap<Uuid, Option<bool>>,
     pub task_id: Uuid,
     pub attempt_id: AttemptId,
     pub lease_epoch: u64,
@@ -58,7 +61,7 @@ pub enum TaskControl {
     /// Stop the child because the lease was revoked or the offline budget
     /// ended. The receipt must not be an operator cancellation.
     Fence,
-    Steer(String),
+    Steer(Uuid, String),
 }
 
 /// Why a running executor is being stopped.
@@ -86,6 +89,13 @@ pub(crate) fn stop_reason(kind: StopKind) -> &'static str {
 /// frees the local process slot once the runner exits, including startup errors.
 #[derive(Debug, Clone)]
 pub enum RunnerSignal {
+    SteerWritten {
+        task_id: Uuid,
+        attempt_id: AttemptId,
+        lease_epoch: u64,
+        command_id: Uuid,
+        written: bool,
+    },
     Outbox,
     Finished {
         task_id: yq_distributed::TaskId,
@@ -194,6 +204,7 @@ pub async fn start_task(
         .and_then(Result::ok)
         .flatten();
     ActiveTask {
+        steers: Default::default(),
         task_id,
         attempt_id,
         lease_epoch: epoch,
@@ -684,7 +695,7 @@ pub(super) async fn run_codex(
                     let _ = child.kill().await;
                     break;
                 }
-                Some(TaskControl::Steer(_instruction)) => {
+                Some(TaskControl::Steer(_, _instruction)) => {
                     emit_simple_event(&spool,&notify,worker_id,task_id,&executor.executor_id,attempt_id,epoch,
                         TaskEventKind::AgentError,json!({"class":"steer_unsupported"})).await?;
                 }
@@ -960,7 +971,7 @@ pub(super) async fn run_hermes(
             control_event=control.recv()=>match control_event{
                 Some(TaskControl::Cancel)|None=>{stop=Some(StopKind::Cancel);let _=child.kill().await;break;}
                 Some(TaskControl::Fence)=>{stop=Some(StopKind::Fence);let _=child.kill().await;break;}
-                Some(TaskControl::Steer(_))=>{emit_simple_event(&spool,&notify,worker_id,task_id,"hermes",attempt_id,epoch,TaskEventKind::AgentError,json!({"class":"steer_unsupported"})).await?;}
+                Some(TaskControl::Steer(_, _))=>{emit_simple_event(&spool,&notify,worker_id,task_id,"hermes",attempt_id,epoch,TaskEventKind::AgentError,json!({"class":"steer_unsupported"})).await?;}
             },
             line=lines.next_line()=>match line?{
                 Some(line) if !line.trim().is_empty()=>{
@@ -1258,8 +1269,18 @@ pub(super) async fn run_claude(
             control_event=control.recv()=>match control_event{
                 Some(TaskControl::Cancel)|None=>{stop=Some(StopKind::Cancel);let _=child.kill().await;break;}
                 Some(TaskControl::Fence)=>{stop=Some(StopKind::Fence);let _=child.kill().await;break;}
-                Some(TaskControl::Steer(instruction))=>{if let Some(stdin)=stdin.as_mut(){write_claude_user_message(stdin,&instruction).await?;}
-                    emit_simple_event(&spool,&notify,worker_id,task_id,"claude-code",attempt_id,epoch,TaskEventKind::AgentProgress,json!({"phase":"steer_delivered"})).await?;}
+                Some(TaskControl::Steer(command_id,instruction))=>{
+                    let written=match stdin.as_mut() {
+                        Some(input) => matches!(timeout(Duration::from_secs(2),write_claude_user_message(input,&instruction)).await,Ok(Ok(()))),
+                        None=>false,
+                    };
+                    let _=notify.send(RunnerSignal::SteerWritten{task_id,attempt_id,lease_epoch:epoch,command_id,written});
+                    if !written {
+                        // A short write may have left a partial JSON frame. Do not append or replay.
+                        stdin.take();
+                    }
+                    emit_simple_event(&spool,&notify,worker_id,task_id,"claude-code",attempt_id,epoch,TaskEventKind::AgentProgress,json!({"phase":if written {"steer_stdin_written"} else {"steer_write_unconfirmed"},"command_id":command_id})).await?;
+                }
             },
             line=lines.next_line()=>match line?{
                 Some(line) if !line.trim().is_empty()=>{
@@ -1613,7 +1634,7 @@ pub(super) async fn run_agy(
                     let _ = child.kill().await;
                     break;
                 }
-                Some(TaskControl::Steer(_)) => {
+                Some(TaskControl::Steer(_, _)) => {
                     emit_simple_event(
                         &spool,
                         &notify,

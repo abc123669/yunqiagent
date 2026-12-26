@@ -377,9 +377,11 @@ async fn decide(
     context: &Context,
     busy: Option<&Foreground>,
 ) -> Result<(), CognitiveError> {
-    if !reserve_model_requests(pool, event, daily_cap(), MAX_HTTP_ATTEMPTS).await? {
+    let Some(reservation_day) =
+        reserve_model_requests(pool, event, daily_cap(), MAX_HTTP_ATTEMPTS).await?
+    else {
         return Ok(());
-    }
+    };
     let memories = if let Some(session) = context.memory_session.as_deref() {
         Memories::new(pool.clone()).for_conversation(session)
             .retrieve(&context.title, 3).await?.into_iter()
@@ -452,6 +454,7 @@ async fn decide(
         () = wait_foreground(busy) => Err(CognitiveError::Foreground),
         response = request_result => response.map_err(|_| CognitiveError::Timeout).and_then(|r| r.map_err(CognitiveError::Model)),
     };
+    return_unused(pool, reservation_day, budget.remaining()).await?;
     sqlx::query("UPDATE cognitive_events SET http_attempts=http_attempts+$3,model_latency_ms=$4 WHERE id=$1 AND attempt=$2 AND status='running'")
         .bind(event.id).bind(event.attempt).bind(budget.used() as i32)
         .bind(i64::try_from(start.elapsed().as_millis()).unwrap_or(i64::MAX)).execute(pool).await?;
@@ -492,7 +495,7 @@ async fn decide(
     Ok(())
 }
 
-fn daily_cap() -> i32 {
+pub(crate) fn daily_cap() -> i32 {
     std::env::var("YQ_COGNITIVE_REQUESTS_PER_UTC_DAY")
         .ok()
         .and_then(|v| v.parse::<i32>().ok())
@@ -566,9 +569,11 @@ async fn decide_multi(
     ctx: &Context,
     busy: Option<&Foreground>,
 ) -> Result<(), CognitiveError> {
-    if !reserve_model_requests(pool, event, daily_cap(), MULTI_HTTP_ATTEMPTS).await? {
+    let Some(reservation_day) =
+        reserve_model_requests(pool, event, daily_cap(), MULTI_HTTP_ATTEMPTS).await?
+    else {
         return Ok(());
-    }
+    };
     let started = Instant::now();
     let mut budget = RequestBudget::new(MULTI_HTTP_ATTEMPTS);
     let mut metrics = RoundMetrics::default();
@@ -589,6 +594,7 @@ async fn decide_multi(
         () = wait_foreground(busy) => Err(CognitiveError::Foreground),
         result = future => result.map_err(|_|CognitiveError::Timeout).and_then(|result|result),
     };
+    return_unused(pool, reservation_day, budget.remaining()).await?;
     sqlx::query("UPDATE cognitive_events SET phase=CASE WHEN $3::text IS NULL THEN 'decide' ELSE 'verify' END,
          decision=$3,http_attempts=http_attempts+$4,model_calls=model_calls+$5,
          prompt_tokens=CASE WHEN $6::bigint IS NULL THEN prompt_tokens ELSE COALESCE(prompt_tokens,0)+$6 END,
@@ -844,8 +850,9 @@ async fn tool_session(
                 .any(|spec| spec.function.name == "propose_delegation")
         {
             let desc = format!(
-                "Propose a bounded external task delegation. Allowed executors: [{}]. Max timeout: {}s.",
+                "Propose a bounded external task delegation. Allowed executors: [{}]. Use a registered workspace from these allowed roots: {:?}. Max timeout: {}s.",
                 policy.allowed_executors.join(", "),
+                policy.allowed_workspaces,
                 policy.max_timeout_seconds
             );
             req.tools.push(tool(
@@ -916,12 +923,27 @@ async fn persist_goal_proposal(
     Ok(())
 }
 
+async fn return_unused(
+    pool: &PgPool,
+    day: chrono::NaiveDate,
+    unused: u32,
+) -> Result<(), sqlx::Error> {
+    if unused > 0 {
+        sqlx::query("UPDATE cognitive_daily_request_budget SET reserved=reserved-$2 WHERE day=$1")
+            .bind(day)
+            .bind(unused as i32)
+            .execute(pool)
+            .await?;
+    }
+    Ok(())
+}
+
 async fn reserve_model_requests(
     pool: &PgPool,
     event: &Event,
     cap: i32,
     units: u32,
-) -> Result<bool, sqlx::Error> {
+) -> Result<Option<chrono::NaiveDate>, sqlx::Error> {
     let mut tx = pool.begin().await?;
     let current = sqlx::query_scalar::<_, Uuid>(
         "SELECT id FROM cognitive_events
@@ -932,13 +954,13 @@ async fn reserve_model_requests(
     .fetch_optional(&mut *tx)
     .await?;
     if current.is_none() {
-        return Ok(false);
+        return Ok(None);
     }
-    let reserved = sqlx::query_scalar::<_, i32>(
+    let reserved = sqlx::query_scalar::<_, chrono::NaiveDate>(
         "INSERT INTO cognitive_daily_request_budget(day,reserved)
          SELECT (now() AT TIME ZONE 'UTC')::date,$1 WHERE $1<=$2
          ON CONFLICT(day) DO UPDATE SET reserved=cognitive_daily_request_budget.reserved+$1
-         WHERE cognitive_daily_request_budget.reserved<=$2-$1 RETURNING reserved",
+         WHERE cognitive_daily_request_budget.reserved<=$2-$1 RETURNING day",
     )
     .bind(units as i32)
     .bind(cap)
@@ -956,7 +978,7 @@ async fn reserve_model_requests(
         .await?;
     }
     tx.commit().await?;
-    Ok(reserved.is_some())
+    Ok(reserved)
 }
 
 async fn wait_foreground(busy: Option<&Foreground>) {
@@ -1053,6 +1075,20 @@ async fn save_failure(
     error: &CognitiveError,
 ) -> Result<(), sqlx::Error> {
     let (code, category, retryable) = error.disposition();
+    if matches!(error, CognitiveError::Foreground) {
+        // A foreground user message does not spend a retry. Already issued
+        // HTTP requests remain charged, including cancelled in-flight I/O.
+        sqlx::query(
+            "UPDATE cognitive_events SET status='queued',attempt=attempt-1,lease_until=NULL,
+                     available_at=now()+interval '5 seconds', result_code='COG_FOREGROUND'
+                     WHERE id=$1 AND attempt=$2 AND status='running' AND lease_until>now()",
+        )
+        .bind(event.id)
+        .bind(event.attempt)
+        .execute(pool)
+        .await?;
+        return Ok(());
+    }
     let retry = retryable && event.attempt < 3;
     // No raw provider body or tool arguments cross the persistence boundary.
     let root_cause = match error {
@@ -1390,6 +1426,46 @@ mod tests {
     }
     #[tokio::test]
     #[ignore = "requires YQ_TEST_DATABASE_URL pointing at a fresh disposable PostgreSQL database"]
+    async fn planner_and_verifier_share_budget_and_foreground_preserves_retry() {
+        let pool = yq_db::connect(&std::env::var("YQ_TEST_DATABASE_URL").unwrap())
+            .await
+            .unwrap();
+        yq_db::run_migrations(&pool).await.unwrap();
+        let store = crate::store::LifeStore::new(pool.clone());
+        let day = chrono::NaiveDate::from_ymd_opt(2087, 3, 17).unwrap();
+        store.bump_wakes(day).await.unwrap();
+        let (utc_day, n) = store.reserve_planner(day, 2, 3).await.unwrap().unwrap();
+        assert_eq!(n, 2);
+        assert!(store.reserve_planner(day, 2, 3).await.unwrap().is_none());
+        store.settle_planner(day, utc_day, 1, 45).await.unwrap();
+        let b = store.budget_for_day(day).await.unwrap();
+        assert_eq!((b.model_calls, b.tokens_spent), (1, 45));
+        let id = goal(&pool, "foreground", 73, "service:foreground", None).await;
+        let event=sqlx::query_as::<_,Event>(
+            "UPDATE cognitive_events SET status='running',attempt=3,lease_until=now()+interval '1 minute',trace_id=gen_random_uuid()
+             WHERE goal_id=$1 RETURNING id,goal_id,fact_revision,attempt,decision,trace_id,id AS correlation_id")
+            .bind(id).fetch_one(&pool).await.unwrap();
+        let date = reserve_model_requests(&pool, &event, 3, 2)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(store.reserve_planner(day, 2, 3).await.unwrap().is_none());
+        return_unused(&pool, date, 2).await.unwrap();
+        save_failure(&pool, &event, &CognitiveError::Foreground)
+            .await
+            .unwrap();
+        let rows = checkpoint_status(&pool, id).await.unwrap();
+        assert_eq!(rows[0]["status"], "queued");
+        assert_eq!(rows[0]["attempt"], 2);
+        assert_eq!(
+            store.reserve_planner(day, 2, 3).await.unwrap().unwrap().1,
+            1
+        );
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires YQ_TEST_DATABASE_URL pointing at a fresh disposable PostgreSQL database"]
     async fn cognitive_budget_defers_without_spending_event_retry() {
         let pool = yq_db::connect(&std::env::var("YQ_TEST_DATABASE_URL").unwrap())
             .await
@@ -1405,11 +1481,13 @@ mod tests {
             reserve_model_requests(&pool, &event, 2, MAX_HTTP_ATTEMPTS)
                 .await
                 .unwrap()
+                .is_some()
         );
         assert!(
-            !reserve_model_requests(&pool, &event, 2, MAX_HTTP_ATTEMPTS)
+            reserve_model_requests(&pool, &event, 2, MAX_HTTP_ATTEMPTS)
                 .await
                 .unwrap()
+                .is_none()
         );
         let rows = checkpoint_status(&pool, goal_id).await.unwrap();
         assert_eq!(rows[0]["status"], "queued");

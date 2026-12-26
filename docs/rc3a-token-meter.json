@@ -1,0 +1,62 @@
+{
+  "model": "rafw007/qwen35-claude-coder:4b",
+  "cases": "055f6b1d12ae0212ac57711895f346d05c536c616b5cd3140ce9cf520a59858a",
+  "samples": {
+    "template": {
+      "chars": 0,
+      "prompt": 435,
+      "legacy": 0,
+      "content": 0,
+      "estimate": 0
+    },
+    "everyday": {
+      "chars": 658,
+      "prompt": 813,
+      "legacy": 461,
+      "content": 378,
+      "estimate": 508
+    },
+    "names": {
+      "chars": 306,
+      "prompt": 840,
+      "legacy": 215,
+      "content": 405,
+      "estimate": 428
+    },
+    "rust": {
+      "chars": 1036,
+      "prompt": 854,
+      "legacy": 374,
+      "content": 419,
+      "estimate": 500
+    },
+    "tool": {
+      "chars": 1129,
+      "prompt": 965,
+      "legacy": 317,
+      "content": 530,
+      "estimate": 664
+    },
+    "digest": {
+      "chars": 1440,
+      "prompt": 1742,
+      "legacy": 404,
+      "content": 1307,
+      "estimate": 1310
+    },
+    "english": {
+      "chars": 1188,
+      "prompt": 651,
+      "legacy": 333,
+      "content": 216,
+      "estimate": 314
+    },
+    "symbols": {
+      "chars": 588,
+      "prompt": 890,
+      "legacy": 201,
+      "content": 455,
+      "estimate": 496
+    }
+  }
+}

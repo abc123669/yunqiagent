@@ -260,7 +260,9 @@ impl Quote {
         format!(
             "[#{} {} {} {}] {}{}",
             self.id,
-            self.created_at.format("%Y-%m-%d %H:%M UTC"),
+            self.created_at
+                .with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M %:z"),
             self.role,
             self.status(),
             text,
@@ -364,12 +366,42 @@ impl Memories {
             return Ok(vec![]);
         }
         let mut rows=sqlx::query_as::<_,Quote>(
-            "SELECT id,role,left(content,8192) AS content,created_at,left(tool_calls->>'tool_trace',320) AS trace
-             FROM sessions WHERE session_id=$1 AND role IN ('user','assistant','tool')
-               AND yq_context_terms(content) && $2::text[] AND content IS DISTINCT FROM NULLIF($3,'')
-             ORDER BY (yq_context_terms(content) && $4::text[]) DESC,cardinality(ARRAY(SELECT unnest(yq_context_terms(content)) INTERSECT SELECT unnest($2::text[]))) DESC,
+            "WITH hits AS MATERIALIZED (
+               SELECT id,role,left(content,8192) AS content,created_at,left(tool_calls->>'tool_trace',320) AS trace,yq_context_terms(content) AS terms
+               FROM sessions WHERE session_id=$1 AND role IN ('user','assistant','tool')
+                 AND yq_context_terms(content) && $2::text[] AND content IS DISTINCT FROM NULLIF($3,'')
+             )
+             SELECT id,role,content,created_at,trace FROM hits
+             ORDER BY (terms && $4::text[]) DESC,cardinality(ARRAY(SELECT unnest(terms) INTERSECT SELECT unnest($2::text[]))) DESC,
                created_at DESC,id DESC LIMIT 64")
-            .bind(id).bind(terms).bind(hint).bind(primary).fetch_all(&self.pool).await?;
+            .bind(id).bind(&terms).bind(hint).bind(&primary).fetch_all(&self.pool).await?;
+        // Cover the character pair at the index boundary, keeping only a
+        // bounded excerpt around the first match. Never bring the entire
+        // long source into the prompt or a different principal's query.
+        let distant = sqlx::query_as::<_, Quote>(
+            "SELECT s.id,s.role,
+            substring(s.content FROM greatest(1,8191+hit.pos-100) FOR 640) content,
+            s.created_at,left(s.tool_calls->>'tool_trace',320) AS trace
+            FROM sessions s CROSS JOIN LATERAL (
+                SELECT min(nullif(strpos(lower(substr(s.content,8192)),k),0)) AS pos
+                FROM unnest($2::text[]) k
+            ) hit WHERE s.session_id=$1 AND s.role IN ('user','assistant','tool')
+              AND char_length(s.content)>8192 AND hit.pos IS NOT NULL
+            ORDER BY s.id DESC LIMIT 12",
+        )
+        .bind(id)
+        .bind(&terms)
+        .fetch_all(&self.pool)
+        .await?;
+        for row in distant {
+            if let Some(prev) = rows.iter_mut().find(|m| m.id == row.id) {
+                if score(&row, &primary, &terms) >= score(prev, &primary, &terms) {
+                    *prev = row;
+                }
+            } else {
+                rows.push(row);
+            }
+        }
         // The rewrite seed is already in the live tail. Returning it as its
         // own best source can hide the original event and its neighbouring use.
         if !hint.is_empty() {
@@ -456,7 +488,11 @@ pub fn timeline(rows: &[Quote]) -> String {
     // Recompute the hierarchy from source IDs, never summarize an earlier summary.
     let mut months = BTreeMap::new();
     for row in rows {
-        let month = row.created_at.format("%Y-%m").to_string();
+        let month = row
+            .created_at
+            .with_timezone(&chrono::Local)
+            .format("%Y-%m")
+            .to_string();
         months.entry(month).or_insert_with(Vec::new).push(row);
     }
     let mut text = String::new();

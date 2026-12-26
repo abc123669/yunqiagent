@@ -329,9 +329,40 @@ pub fn default_notices_dir() -> PathBuf {
     }
 }
 
-/// 将提醒追加落盘到本地通知文件（CLI / 桌面用户离线可查）。
+/// One immutable inbox file per occurrence. A crash after publishing it and
+/// before committing the delivery receipt cannot append a second line.
 pub fn write_local_notice(dir: &Path, reminder: &Reminder) -> std::io::Result<PathBuf> {
-    append_notice_line(dir, &format_reminder_notice(reminder))
+    use std::io::Write;
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join(format!(
+        "reminders-{}-{}-{}.md",
+        reminder.due_at.format("%Y-%m-%d"),
+        reminder.due_at.timestamp_micros(),
+        reminder.id
+    ));
+    let tmp = dir.join(format!(".notice-{}.tmp", Uuid::new_v4()));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)?;
+    let result = (|| {
+        let line = format_reminder_notice(reminder).replace(['\n', '\r'], " ");
+        writeln!(file, "- {}", line.trim_end())?;
+        file.sync_all()?;
+        drop(file);
+        match std::fs::hard_link(&tmp, &path) {
+            Ok(()) => Ok(path),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::AlreadyExists
+                    && std::fs::symlink_metadata(&path)?.is_file() =>
+            {
+                Ok(path)
+            }
+            Err(e) => Err(e),
+        }
+    })();
+    let _ = std::fs::remove_file(&tmp);
+    result
 }
 
 /// 把**任意一行**通知追加到本地收件箱（`yq notices` 读的同一个文件）。
@@ -415,8 +446,8 @@ pub async fn cancel_reminder_for(
 ) -> Result<bool, sqlx::Error> {
     let affected = sqlx::query(
         "UPDATE life_reminders
-         SET status = 'cancelled'
-         WHERE id = $1 AND ($2::text IS NULL OR session_key=$2) AND status = 'pending'",
+         SET status = 'cancelled',claimed_at=NULL
+         WHERE id = $1 AND ($2::text IS NULL OR session_key=$2) AND status IN ('pending','review')",
     )
     .bind(id)
     .bind(owner)
@@ -455,7 +486,7 @@ pub async fn get_reminder_for(
 ///
 /// 为什么不让模型「先取消再新建」：那样会换掉 id、丢掉重复规则，用户说
 /// 「晚十分钟」时看到的是一条新提醒，而不是同一条被挪后；列表里也会多出一条
-/// 已取消的残行。这里用条件 UPDATE 只认 `pending`——`delivered` / `cancelled`
+/// 已取消的残行。条件 UPDATE 还接受手动更改时间的 review，普通提醒只认 `pending`——`delivered` / `cancelled`
 /// 的改期等于让一条已经响过 / 已经撤掉的提醒复活，语义不清楚，直接返回 `false`。
 pub async fn reschedule_reminder(
     pool: &PgPool,
@@ -473,8 +504,8 @@ pub async fn reschedule_reminder_for(
 ) -> Result<bool, sqlx::Error> {
     let affected = sqlx::query(
         "UPDATE life_reminders
-         SET due_at = $2
-         WHERE id = $1 AND ($3::text IS NULL OR session_key=$3) AND status = 'pending'",
+         SET due_at = $2,status='pending',claimed_at=NULL
+         WHERE id = $1 AND ($3::text IS NULL OR session_key=$3) AND (status='pending' OR (status='review' AND $2>now() AND due_at<>$2))",
     )
     .bind(id)
     .bind(due_at)
@@ -689,10 +720,10 @@ pub async fn flush_due_reminders_scoped(
                     sqlx::query(
                         "UPDATE life_reminders
                          SET status = 'pending', due_at = $2, delivered_at = now(), claimed_at = NULL
-                         WHERE id = $1 AND status = $3",
+                         WHERE id = $1 AND status = $3 AND due_at=$4 AND claimed_at=$5",
                     )
                     .bind(reminder.id)
-                    .bind(next_due).bind(state)
+                    .bind(next_due).bind(state).bind(reminder.due_at).bind(now)
                     .execute(pool)
                     .await?
                     .rows_affected()
@@ -701,9 +732,9 @@ pub async fn flush_due_reminders_scoped(
                     sqlx::query(
                         "UPDATE life_reminders
                          SET status = 'delivered', delivered_at = now(), claimed_at = NULL
-                         WHERE id = $1 AND status = $2",
+                         WHERE id = $1 AND status = $2 AND due_at=$3 AND claimed_at=$4",
                     )
-                    .bind(reminder.id).bind(state)
+                    .bind(reminder.id).bind(state).bind(reminder.due_at).bind(now)
                     .execute(pool)
                     .await?
                     .rows_affected()
@@ -1012,6 +1043,56 @@ mod tests {
         assert_eq!(align_repeat_due(today_nine, None, now, &tz), today_nine);
     }
 
+    #[tokio::test]
+    #[ignore = "requires fresh YQ_TEST_DATABASE_URL"]
+    async fn review_can_be_cancelled_or_rearmed_only_by_the_owner() {
+        let pool = yq_db::connect(&std::env::var("YQ_TEST_DATABASE_URL").unwrap())
+            .await
+            .unwrap();
+        yq_db::run_migrations(&pool).await.unwrap();
+        let owner = Some("feishu:owner");
+        let other = Some("feishu:other");
+        let r = create_reminder(&pool, owner, "qq", "fixture", Utc::now(), Some("daily"))
+            .await
+            .unwrap();
+        let id = r.id;
+        let mark = || {
+            sqlx::query("UPDATE life_reminders SET status='review', claimed_at=now() WHERE id=$1")
+                .bind(id)
+                .execute(&pool)
+        };
+        mark().await.unwrap();
+        let new_due = Utc::now() + chrono::Duration::days(1);
+        assert!(!cancel_reminder_for(&pool, id, other).await.unwrap());
+        assert!(
+            !reschedule_reminder_for(&pool, id, new_due, other)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !reschedule_reminder_for(&pool, id, r.due_at, owner)
+                .await
+                .unwrap()
+        );
+        assert!(
+            reschedule_reminder_for(&pool, id, new_due, owner)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            get_reminder(&pool, id).await.unwrap().unwrap().status,
+            "pending"
+        );
+        mark().await.unwrap();
+        assert!(cancel_reminder_for(&pool, id, owner).await.unwrap());
+        assert!(
+            !reschedule_reminder_for(&pool, id, new_due, owner)
+                .await
+                .unwrap()
+        );
+        pool.close().await;
+    }
+
     #[test]
     fn write_local_notice_appends_formatted_line() {
         let dir = std::env::temp_dir().join(format!("yq-remind-test-{}", Uuid::new_v4()));
@@ -1029,6 +1110,11 @@ mod tests {
         let path = write_local_notice(&dir, &reminder).expect("应能写入本地提醒文件");
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("[提醒] 检查 2.0 soak 报告"));
+        assert_eq!(write_local_notice(&dir, &reminder).unwrap(), path);
+        assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 1);
+        let mut next = reminder.clone();
+        next.due_at += chrono::Duration::days(1);
+        assert_ne!(write_local_notice(&dir, &next).unwrap(), path);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
