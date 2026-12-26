@@ -1,3 +1,9 @@
+# YunqiAgent Homecoming III RC3a
+
+审计修订版的入口是 [启动与运行](docs/rc3a-start.md)、[对话实测](docs/rc3a-results.md)、[47 项复核](docs/rc3a-audit.md)、[数据库 048 升级与回退](docs/rc3a-migration.md)、[通道授权](docs/rc3a-channels.md) 和 [接续簿](docs/rc3a-ledger.md)。后面的 RC3 与更早版本均为历史记录。
+
+---
+
 # YunqiAgent Homecoming III RC3
 
 本分支的入口为 [本机试聊与构建](docs/rc3-start.md)、[真实回答和失败记录](docs/rc3-results.md)、[升级和回滚](docs/rc3-migration.md)、[聊天通道](docs/rc3-channels.md)、[驻留调查](docs/rc3-soak.md) 和 [接续簿](docs/rc3-ledger.md)。数据库运行时已合轨至 046，勿用下面早期版本的升级脚本代替 RC3 手册。旧版说明保留供追溯。

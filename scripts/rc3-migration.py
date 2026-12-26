@@ -1,6 +1,6 @@
 """Exercise RC1, RC2 and context releases with real PostgreSQL, pg_dump and pg_restore.
 
-Arguments: RC1_BINARY RC2_BINARY CONTEXT_BINARY CANDIDATE_BINARY RESULT_JSON.
+Arguments: RC1_BINARY RC2_BINARY CONTEXT_BINARY CANDIDATE_BINARY RESULT_JSON [RC3_046_BINARY].
 Requires HC_DISPOSABLE=yes and loopback PGHOST, PGPORT, PGUSER, PGPASSWORD.
 Only databases created by fresh_database() are touched.
 """
@@ -45,7 +45,7 @@ def seed(db, version):
         "INSERT INTO feishu_inbox(app_id,message_id,outcome) VALUES ('fixture','m1','processing')"
     )
     db.execute("INSERT INTO companion_consent(session_id,enabled) VALUES(%s,false)", (who,))
-    if version == 36:
+    if version == 36 or version>=42:
         db.execute("INSERT INTO companion_peers VALUES(%s,'app','sender',true,'chat')", (who,))
         watch = db.execute(
             "INSERT INTO companion_watches(session_id,subject,predicate,topic,unit,min_change) "
@@ -57,7 +57,7 @@ def seed(db, version):
             (watch, source),
         )
         db.execute("UPDATE conversation_epochs SET epoch=3 WHERE scope=%s", (scope,))
-    if version == 39:
+    if version == 39 or version>=42:
         db.execute(
             "INSERT INTO context_links(code,owner,owner_channel,peer,peer_channel,kind,accepted) "
             "VALUES(gen_random_uuid(),%s,'feishu',gen_random_uuid(),'tg','原话',true)",
@@ -98,6 +98,11 @@ def snapshot(db, version):
         expr = "to_jsonb(t)"
         if table == "feishu_inbox" and version in (34, 39):
             expr += "-'session_id'"
+        # New fields have no predecessor. Project away only their NULLs;
+        # any non-NULL backfill will still fail the intact-row comparison.
+        added={"sessions":"source_epoch","companion_consent":"paused_until","conversation_state":"reminder_key"}.get(table)
+        if added and version<47:
+            expr=f"CASE WHEN to_jsonb(t)->>'{added}' IS NULL THEN to_jsonb(t)-'{added}' ELSE to_jsonb(t) END"
         stmt = sql.SQL(f"SELECT ({expr})::text FROM {{}} t ORDER BY 1").format(
             sql.Identifier(table)
         )
@@ -105,10 +110,10 @@ def snapshot(db, version):
     return result
 
 
-def run(rc1, rc2, context, candidate, dst):
+def run(rc1, rc2, context, candidate, dst, rc3=None):
     if any(os.environ.get(k) for k in ("PGHOSTADDR", "PGSERVICE", "PGSERVICEFILE")):
         raise RuntimeError("disable alternate PostgreSQL routes in this isolated test")
-    binaries = [Path(x).resolve(strict=True) for x in (rc1, rc2, context, candidate)]
+    binaries = [Path(x).resolve(strict=True) for x in (rc1, rc2, context, rc3, candidate) if x]
     candidate = binaries[-1]
     report = dict(binary_sha256=[sha256(x.read_bytes()).hexdigest() for x in binaries], checks={})
 
@@ -209,7 +214,7 @@ def run(rc1, rc2, context, candidate, dst):
             len(files) == top
             and all(row[4] == sha384(f.read_bytes()).digest() for row, f in zip(canonical, files)),
         )
-        for old, version in zip(binaries, (34, 36, 39)):
+        for old, version in zip(binaries[:-1], (34, 36, 39, 46)):
             tag = f"v{version}_"
             db, url = fresh()
             command(url, old, "migrate")
