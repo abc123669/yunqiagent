@@ -87,7 +87,7 @@ fn default_name() -> String {
 }
 
 fn default_title() -> String {
-    "个人智能伙伴与系统管家".to_string()
+    "长期相处的个人伙伴".to_string()
 }
 
 fn default_self_claim() -> String {

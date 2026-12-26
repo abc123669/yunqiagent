@@ -6077,7 +6077,7 @@ async fn cmd_serve_official(probe: bool) -> Result<()> {
         Ok(n) if n > 0 => tracing::info!("已清理 {} 条过期投递记录", n),
         _ => {}
     }
-    println!("   可用命令：/new /model /usage /compress /verbose /stop /help");
+    println!("   可用命令：/new /model /usage /compress /stop /help");
 
     while let Some(ev) = events.recv().await {
         let Some(msg) = adapter::official_to_incoming(ev.event_type, &ev.data) else {

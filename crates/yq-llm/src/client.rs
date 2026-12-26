@@ -2763,9 +2763,6 @@ mod fallback_tests {
                             // as an abandoned request under CPU contention.
                             stream.set_nonblocking(false).unwrap();
                             thread_connections.fetch_add(1, Ordering::Relaxed);
-                            // Winsock can inherit nonblocking mode from the polling
-                            // listener. A gap before the body is not a TCP abort.
-                            stream.set_nonblocking(false).unwrap();
                             stream.set_read_timeout(Some(Duration::from_secs(1))).ok();
                             stream.set_write_timeout(Some(Duration::from_secs(1))).ok();
                             stream.set_nodelay(true).ok();

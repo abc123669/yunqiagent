@@ -309,7 +309,7 @@ pub fn build_compaction_prompt(
         body.push_str("\n\n");
     }
     body.push_str("【本次待归档对话片段】\n");
-    for (idx, msg) in plan.evicted_messages.iter().enumerate() {
+    for msg in &plan.evicted_messages {
         let role_label = match msg.role {
             Role::User => "用户",
             Role::Assistant => "助手",
@@ -317,7 +317,7 @@ pub fn build_compaction_prompt(
             Role::System => "系统",
         };
         let content = clip_chars(msg.content.trim(), MAX_ENTRY_CHARS_FOR_PROMPT);
-        body.push_str(&format!("[{}] {}: {}\n", idx + 1, role_label, content));
+        body.push_str(&format!("- {role_label}: {content}\n"));
         for tc in &msg.tool_calls {
             body.push_str(&format!("  -> 调用工具: {}\n", tc.tool_name));
         }
@@ -573,7 +573,66 @@ pub fn audit_summary(plan: &CompactionPlan, summary: &str) -> SummaryAudit {
         "已验证",
         "已经装好",
         "已办完",
+        "已还清",
+        "还清了",
+        "已结清",
+        "已启用",
+        "已开启",
+        "已部署",
+        "已更换",
+        "已重启",
+        "已删除",
+        "已修复",
+        "已解决",
+        "已付款",
+        "已归还",
+        "已取消",
+        "已关闭",
+        "已提交",
+        "已发送",
     ];
+    let has_affirmative_marker = |hay: &str, m: &str| -> bool {
+        hay.match_indices(m).any(|(pos, _)| {
+            let prefix: String = hay[..pos]
+                .chars()
+                .rev()
+                .take(4)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            !["未", "没", "尚", "无", "不", "别", "否"]
+                .iter()
+                .any(|neg| prefix.contains(neg))
+        })
+    };
+    let strip_transcript_citations = |s: &str, max_idx: usize| -> String {
+        let mut out = String::with_capacity(s.len());
+        let bytes = s.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'[' {
+                let mut j = i + 1;
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if j > i + 1
+                    && j < bytes.len()
+                    && bytes[j] == b']'
+                    && let Ok(n) = s[i + 1..j].parse::<usize>()
+                    && (1..=max_idx).contains(&n)
+                {
+                    i = j + 1;
+                    continue;
+                }
+            }
+            let ch = s[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        out
+    };
+    let evicted_len = plan.evicted_messages.len();
     SummaryAudit {
         missing: lines
             .iter()
@@ -581,12 +640,15 @@ pub fn audit_summary(plan: &CompactionPlan, summary: &str) -> SummaryAudit {
             .count(),
         novel_numbers: summary
             .lines()
-            .flat_map(|line| numbers(factual_body(line, plan.next_epoch)))
-            .filter(|n| !known.contains(n))
+            .map(|line| {
+                strip_transcript_citations(factual_body(line, plan.next_epoch), evicted_len)
+            })
+            .flat_map(|cleaned| numbers(&cleaned).map(str::to_string).collect::<Vec<_>>())
+            .filter(|n| !known.contains(n.as_str()))
             .count(),
         unsupported_completion: markers
             .iter()
-            .any(|m| summary.contains(m) && !source.contains(m)),
+            .any(|m| has_affirmative_marker(summary, m) && !has_affirmative_marker(&source, m)),
     }
 }
 
@@ -917,6 +979,43 @@ mod tests {
                 .contains("原文·用户 更正，21 点打烊，周六除外。")
         );
         assert!(out.summary_text.contains("原文·旧档·用户 23 点打烊"));
+    }
+
+    #[test]
+    fn audit_catches_state_flip_completions_without_false_positive_on_negation() {
+        let plan = CompactionPlan {
+            next_epoch: 1,
+            previous_summary: None,
+            evicted_messages: vec![
+                Message::user("去年借了 800 元买耳机，还没归还。"),
+                Message::tool(ToolResult {
+                    tool_call_id: "c1".into(),
+                    tool_name: "check_backup".into(),
+                    content: "增量脚本尚未启用。".into(),
+                    is_error: false,
+                }),
+            ],
+            retained_tail: vec![],
+            before_tokens: 400,
+            target_tokens: 200,
+            emergency: false,
+        };
+        let faithful = "800 元借款未还清；增量脚本尚未启用[1]。";
+        let a_ok = audit_summary(&plan, faithful);
+        assert_eq!(a_ok.novel_numbers, 0);
+        assert!(!a_ok.unsupported_completion);
+
+        let flipped_repaid = "800 元借款已还清。";
+        assert!(audit_summary(&plan, flipped_repaid).unsupported_completion);
+
+        let flipped_enabled = "增量脚本已启用。";
+        assert!(audit_summary(&plan, flipped_enabled).unsupported_completion);
+
+        // Out-of-range bracketed number is still flagged as novel!
+        assert_eq!(
+            audit_summary(&plan, "记录[99]提到 800 元。").novel_numbers,
+            1
+        );
     }
 
     #[test]

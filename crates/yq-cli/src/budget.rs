@@ -208,7 +208,14 @@ impl Discovery {
             (true, true) => "models+config",
             (true, false) => "models",
             (false, true) => "config",
-            _ => "fallback-32768",
+            _ => {
+                tracing::warn!(
+                    model = %cfg.model,
+                    base_url = %cfg.base_url,
+                    "未从 /models 或环境变量获取到窗口上限，保守回退至 32768 tokens；若使用长上下文模型请配置 YQ_MODEL_LIMITS"
+                );
+                "fallback-32768"
+            }
         };
         let mut window = Window::new(
             combined,

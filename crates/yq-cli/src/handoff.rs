@@ -106,6 +106,10 @@ fn conditional_action(body: &str) -> bool {
     )
 }
 
+pub fn is_conditional_proposal(body: &str) -> bool {
+    conditional_action(body)
+}
+
 pub fn proposal_status(offers: &[String]) -> Option<String> {
     if !offers.iter().any(|s| conditional_action(s)) {
         return None;
@@ -273,7 +277,16 @@ impl Track {
         let mut tx = self.pool.begin().await?;
         self.lock_source(&mut tx).await?;
         if write {
-            ensure!(!assent(user), "简短确认不能授权未绑定的操作");
+            if assent(user) {
+                let local_surface = matches!(self.channel.as_str(), "repl" | "tui" | "desktop");
+                let allowed_single = if local_surface {
+                    let offers = offers_before(&self.pool, self.session, self.source).await?;
+                    offers.len() == 1 && conditional_action(&offers[0])
+                } else {
+                    false
+                };
+                ensure!(allowed_single, "简短确认不能授权未绑定的操作");
+            }
             let conflict:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM action_receipts WHERE session_id=$1 AND mutating AND fingerprint=$2
                 AND (source_id=$3 OR state='unknown' OR ($4 AND created_at>now()-interval '30 days')))")
                 .bind(self.session).bind(&fp).bind(self.source).bind(resuming(user)).fetch_one(&mut *tx).await?;
@@ -324,6 +337,49 @@ pub fn literal(input: &str) -> Option<&str> {
 }
 
 pub fn ungrounded(text: &str) -> bool {
+    // Comprehension acknowledgments ("我已经明白了") and clarifying questions
+    // ("已经改好了吗？") are not claims that an action was executed.
+    let trimmed = text.trim();
+    if trimmed.ends_with(['？', '?'])
+        && !contains(
+            trimmed,
+            &["已完成", "已修改", "已调整", "已更新", "已执行", "操作成功"],
+        )
+    {
+        return false;
+    }
+    let epistemic_only = [
+        "我已经明白",
+        "我已经知道",
+        "我已经了解",
+        "我已经听明白",
+        "我已经记下你的意思",
+    ]
+    .iter()
+    .any(|p| trimmed.contains(p))
+        && !contains(
+            trimmed,
+            &[
+                "正在执行",
+                "已执行",
+                "执行完",
+                "我会执行",
+                "我来执行",
+                "我先按",
+                "我这就",
+                "已跑通",
+                "马上改",
+                "我会帮你改",
+                "已经改",
+                "已调整",
+                "已修改",
+                "已更新",
+                "操作成功",
+            ],
+        );
+    if epistemic_only {
+        return false;
+    }
     contains(
         text,
         &[
@@ -374,6 +430,10 @@ mod tests {
         assert_eq!(literal("只原样输出 {\"n\":null}"), Some("{\"n\":null}"));
         assert!(ungrounded("稍等，正在执行调整。"));
         assert!(!ungrounded("我没有执行修改。"));
+        assert!(!ungrounded("我已经明白了，谢谢。"));
+        assert!(!ungrounded("我已经知道这个限制了。"));
+        assert!(!ungrounded("你问的是我已经改好了吗？"));
+        assert!(ungrounded("我已经改好了，并发调成了 3。"));
     }
     #[test]
     fn proposed_actions_do_not_become_effects_by_generated_wording() {

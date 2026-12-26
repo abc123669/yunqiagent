@@ -743,6 +743,13 @@ pub async fn flush_due_reminders_scoped(
             if updated == 1 {
                 delivered += 1;
             }
+        } else if state == "review" {
+            // 远端提醒可能已发出（状态已置于 review），绝不能退回 pending 重发；
+            // 如实记录本地收件箱写入失败，保留 review 等待人工核实。
+            tracing::warn!(
+                id = %reminder.id,
+                "定时提醒远端状态未明且本地写入失败，保留 review 等待人工核实"
+            );
         } else {
             // 投不出去就放回队列：宁可下一轮重试，也不把它悄悄埋成 delivered。
             if let Err(error) = release_claim(pool, reminder.id).await {

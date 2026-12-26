@@ -952,8 +952,10 @@ impl Agent {
                 ],
                 temperature: Some(0.2),
                 max_tokens: Some(clamp_output_token_cap(
-                    window.output.min(900),
-                    remaining / 4,
+                    // Reasoning models (e.g., LongCat with thinking enabled) bill
+                    // thought tokens inside max_tokens; 900 can starve final text.
+                    window.output.min(2048),
+                    remaining / 3,
                 )),
                 stream: None,
                 stream_options: None,
@@ -969,7 +971,7 @@ impl Agent {
             ) && let Some(mut auxiliary) = provider_budget.auxiliary_attempt()
             {
                 match tokio::time::timeout(
-                    std::time::Duration::from_secs(25),
+                    std::time::Duration::from_secs(35),
                     client.complete_with_budget(req, &mut auxiliary),
                 )
                 .await
@@ -1258,17 +1260,29 @@ impl Agent {
         // supplied text to an external model or parse it as a tool call.
         let literal = conversation.and_then(|_| crate::handoff::literal(user));
         // Typed confirmations (such as a unique, delivered todo transition)
-        // have already been handled before entering the model loop. A chat
-        // model cannot turn an unbound suggestion into an execution receipt.
-        let proposal_status = if crate::handoff::assent(user)
+        // have already been handled before entering the model loop. On remote
+        // chat surfaces without bound config tools, prevent short explicit
+        // approvals from fabricating execution receipts; on local operator
+        // surfaces (desktop/tui/repl) with live tools, give the model the
+        // delivered proposal as structured context instead of bypassing it.
+        let mut proposal_status = None;
+        if crate::handoff::assent(user)
             && let Some(track) = track
         {
             let offers =
                 crate::handoff::offers_before(&track.pool, track.session, track.source).await?;
-            crate::handoff::proposal_status(&offers)
-        } else {
-            None
-        };
+            let casual_backchannel = matches!(crate::presence::plain(user), "嗯" | "对" | "是的");
+            if conversation.is_some() {
+                if !casual_backchannel {
+                    proposal_status = crate::handoff::proposal_status(&offers);
+                }
+            } else if offers.len() == 1 && crate::handoff::is_conditional_proposal(&offers[0]) {
+                merged_context.push_str(&format!(
+                    "\n【上一条已送达且尚未执行的唯一提议】「{}」\n若用户本句确实同意执行该提议且当前有对应授权工具，请核对目标与风险后实际执行并基于工具回执汇报；若只是日常附和、信息不足或缺少工具，请如实回应且不要宣称已变更。",
+                    offers[0]
+                ));
+            }
+        }
         let mut checked_claim = false;
         let mut retried_empty = false;
         for iteration in 0..self.config.max_iterations {
@@ -1897,22 +1911,33 @@ impl Agent {
                         }
                     }
                 }
-                if !run_is_readonly
-                    && let Ok(guard) = self.checkpoint.lock()
-                    && let Some(store) = guard.as_ref()
-                {
-                    let mut rec = crate::checkpoint::record(
-                        store.task_id(),
-                        "dispatching",
-                        self.unfinished_todos(),
-                    );
-                    rec.pending_tool = Some(crate::checkpoint::ToolCallSummary::new(
-                        &run[0].call.tool,
-                        run[0].call.arguments.to_string(),
-                        "unknown",
-                    ));
-                    rec.completed_tools = truncate_checkpoint_tools(&checkpoint_tools).0;
-                    store.save(&rec)?;
+                if !run_is_readonly {
+                    let save_res = match self.checkpoint.lock() {
+                        Ok(guard) => guard.as_ref().map(|store| {
+                            let mut rec = crate::checkpoint::record(
+                                store.task_id(),
+                                "dispatching",
+                                self.unfinished_todos(),
+                            );
+                            rec.pending_tool = Some(crate::checkpoint::ToolCallSummary::new(
+                                &run[0].call.tool,
+                                run[0].call.arguments.to_string(),
+                                "unknown",
+                            ));
+                            rec.completed_tools = truncate_checkpoint_tools(&checkpoint_tools).0;
+                            store.save(&rec)
+                        }),
+                        Err(_) => None,
+                    };
+                    if let Some(Err(err)) = save_res {
+                        if let Some(track) = track {
+                            let msg = format!("检查点写入失败，未执行工具: {err}");
+                            for row in receipts.into_iter().flatten() {
+                                let _ = track.finish(row, &msg, true, false).await;
+                            }
+                        }
+                        return Err(err.into());
+                    }
                 }
                 let outcomes: Vec<ExecOutcome> = if run.len() == 1 {
                     // 单条（含全部写类工具）：串行路径
@@ -1926,30 +1951,64 @@ impl Agent {
                         .turn
                         .as_ref()
                         .filter(|_| mutating && it.preset.is_none());
-                    if let Some(turn) = ledger {
-                        turn.reserve(&it.call.tool, op).await?;
+                    if let Some(turn) = ledger
+                        && let Err(err) = turn.reserve(&it.call.tool, op).await
+                    {
+                        if let Some(track) = track {
+                            let msg = format!("回合账本预留失败，未执行工具: {err}");
+                            for row in receipts.into_iter().flatten() {
+                                let _ = track.finish(row, &msg, true, false).await;
+                            }
+                        }
+                        return Err(err);
                     }
                     let work = self.prepare_and_execute(&it.call, it.preset.clone(), &stop);
                     let out = if it.call.tool == "memory"
                         && let Some(t) = track
                     {
-                        let source = yq_memory::source::Source::from_input(
+                        match yq_memory::source::Source::from_input(
                             &t.pool, t.session, &t.channel, t.source,
                         )
-                        .await?;
-                        source.during(work).await
+                        .await
+                        {
+                            Ok(source) => source.during(work).await,
+                            Err(err) => {
+                                let msg = format!("记忆来源绑定失败，未执行工具: {err}");
+                                for row in receipts.into_iter().flatten() {
+                                    let _ = t.finish(row, &msg, true, false).await;
+                                }
+                                return Err(err.into());
+                            }
+                        }
                     } else {
                         work.await
                     };
-                    if let Some(turn) = ledger {
-                        turn.effect(
-                            !out.result.is_error
-                                && !(it.call.tool == "remind"
-                                    && out.result.content.contains("未改动")),
-                            out.interrupted,
-                            &self.todo_snapshot(),
-                        )
-                        .await?;
+                    if let Some(turn) = ledger
+                        && let Err(err) = turn
+                            .effect(
+                                !out.result.is_error
+                                    && !(it.call.tool == "remind"
+                                        && out.result.content.contains("未改动")),
+                                out.interrupted,
+                                &self.todo_snapshot(),
+                            )
+                            .await
+                    {
+                        // 工具已经执行过：必须先落账 action_receipts 真实结果再向上报错，
+                        // 防止留下永久 unknown 毒行误导后续重试判断。
+                        if let Some(track) = track {
+                            for row in receipts.into_iter().flatten() {
+                                let _ = track
+                                    .finish(
+                                        row,
+                                        &out.result.content,
+                                        out.result.is_error,
+                                        out.interrupted,
+                                    )
+                                    .await;
+                            }
+                        }
+                        return Err(err);
                     }
                     vec![out]
                 } else {

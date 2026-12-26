@@ -68,7 +68,8 @@ async fn request() -> Result<()> {
         sqlx::query("SELECT 1").execute(&pool).await?;
         emit(
             json!({"type":"info", "model":cfg.llm.model, "version":env!("CARGO_PKG_VERSION"),
-            "transport":"SSH", "capabilities":["chat", "stream", "cancel", "memories", "tools"]}),
+            "transport":"SSH", "stream_mode":"terminal_replay",
+            "capabilities":["chat", "stream", "cancel", "memories", "tools"]}),
         );
         return Ok(());
     }
@@ -90,7 +91,7 @@ async fn request() -> Result<()> {
             .iter()
             .map(|m| {
                 json!({"id":m.id,"kind":m.kind,
-            "content":m.content,"importance":m.importance})
+            "content":yq_redact::redact_secrets(&m.content),"importance":m.importance})
             })
             .collect();
         emit(json!({"type":"memories", "items":items}));
