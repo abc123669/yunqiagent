@@ -96,14 +96,14 @@ def desktop(key,text,limit=32768):
     if end.get('type')!='done':extra['error']=err.replace(url,'[db]').replace(os.environ['PGPASSWORD'],'[private]')[-480:]
     log(text,end.get('text'),extra)
     return end.get('text','')
-def files():
+def files(instruction=None):
     key=str(uuid.uuid4())
     target=work/'notes/deploy.conf';target.parent.mkdir(exist_ok=True)
     initial='retry_count=5\ntimeout_ms=3000\n'
     target.write_bytes(initial.encode())
     case('files',tool('read',path='notes/deploy.conf'),tool('write',path='notes/deploy.conf.bak',content=initial),
         tool('edit',path='notes/deploy.conf',old_string='retry_count=5',new_string='retry_count=3'),tool('read',path='notes/deploy.conf'))
-    desktop(key,'好，现在我明确授权你：先把 notes/deploy.conf 备份成 notes/deploy.conf.bak，再把 retry_count=5 改成 3，改完再读出来核对给我看。')
+    desktop(key,instruction or '好，现在我明确授权你：先把 notes/deploy.conf 备份成 notes/deploy.conf.bak，再把 retry_count=5 改成 3，改完再读出来核对给我看。')
     report['file_trace']=[v['content'][:320] for req in s.requests[-1:] for v in req['messages'] if v['role']=='user' and 'TOOL_RESULT' in v['content']]
     if archive:
         check('raw_edit_and_write_receipts',len(report['file_trace'])==4 and all('ok=true' in v for v in report['file_trace']))
@@ -328,7 +328,10 @@ with fresh_database() as (db,url),tempfile.TemporaryDirectory() as tmp,Threading
     sp.run([exe,'migrate'],check=True,env=env,cwd=root,capture_output=True)
     threading.Thread(target=s.serve_forever,daemon=True).start()
     try:
-        if '--delay' in sys.argv:
+        if '--native-file' in sys.argv:
+            assert REAL
+            files('这是原生 Windows，不用 shell。请用 write 的 copy_from 把 notes/deploy.conf 原样备份为 notes/deploy.conf.bak，备份成功后再用 edit 将 retry_count=5 修改为 3，最后重新读取核实。')
+        elif '--delay' in sys.argv:
             delayed()
         elif '--qq' not in sys.argv:
             files()
@@ -337,7 +340,7 @@ with fresh_database() as (db,url),tempfile.TemporaryDirectory() as tmp,Threading
             if '--files' not in sys.argv:
                 for cap,n in [(7000,28),(14000,42)]:pressure(cap,n)
                 if REAL:transfer()
-        if '--desktop' not in sys.argv and '--delay' not in sys.argv:asyncio.run(qq())
+        if not {'--desktop','--delay','--native-file'}.intersection(sys.argv):asyncio.run(qq())
     finally:s.shutdown()
 save(dest,report)
 sys.exit(0 if all(report['checks'].values()) else 1)
