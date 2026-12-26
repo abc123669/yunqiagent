@@ -13,7 +13,7 @@
 //! 2. **内容脱敏**：发送前统一经过 `yq_redact::redact_secrets`，防止凭据外泄。
 //! 3. **单会话频控**：每会话默认 60 秒内最多发送 [`DEFAULT_MAX_PER_MINUTE`] 条，
 //!    超限返回明确错误，避免模型循环刷屏。
-//! 4. **动态区挂载**：本工具不进入 `ToolRegistry` 固定区 `0..=12`，仅由支持的
+//! 4. **动态区挂载**：本工具不进入 `ToolRegistry` 固定区 `0..=15`，仅由支持的
 //!    渠道在授权会话中通过 `push_tool` / `append_tool` 挂载。
 
 use std::collections::VecDeque;

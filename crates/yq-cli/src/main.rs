@@ -9062,9 +9062,13 @@ mod hub_cli_tests {
             .agent_for("qqc2c:stranger_openid")
             .expect("guest agent");
         assert!(!guest.has_tool("notify"), "Guest 会话绝不得注册 notify");
+        // 合并口径：本地 4 工具（memory/todo/ask_user/timezone）
+        // ∪ 上游远程安全集（time/ask/remind）= 7 个；Guest 仍不得触碰 bash/文件工具。
         assert_eq!(
             guest.tool_names(),
-            vec!["memory", "todo", "ask_user", "timezone"]
+            vec![
+                "memory", "todo", "ask_user", "timezone", "time", "ask", "remind"
+            ]
         );
 
         // 群聊会话：默认不得注册 notify
@@ -9090,9 +9094,10 @@ mod hub_cli_tests {
             .expect("owner agent");
         assert!(owner.has_tool("notify"), "TrustedOwner 私聊应注册 notify");
         let owner_names = owner.tool_names();
-        assert_eq!(owner_names.len(), 14);
+        // 合并后固定区扩到 0..=15（16 个工具），notify 追加在索引 16
+        assert_eq!(owner_names.len(), 17);
         assert_eq!(owner_names[12], "timezone");
-        assert_eq!(owner_names[13], "notify");
+        assert_eq!(owner_names[16], "notify");
 
         // 2) 非官方渠道路径（OneBot / Kenkin 未装配 official_notify）：任何会话均不注册 notify
         let mut non_official_store = offline_session_store()
@@ -9902,9 +9907,10 @@ mod optional_reply_send_tests {
             let (archived, sent) = run_turn(Err(anyhow::anyhow!("{err_msg}")));
             assert!(!archived);
             assert_eq!(sent.len(), 1, "错误回执（err={err_msg:?}）必须照发");
+            // 2026-12-26 起关联 ID 只进日志，不再外显给用户（用户投诉 [cid:] 噪声）
             assert!(
-                sent[0].contains("[cid:"),
-                "错误回执必须包含 correlation_id 追踪码，实际={:?}",
+                !sent[0].contains("[cid:"),
+                "错误回执不得外显 correlation_id，实际={:?}",
                 sent[0]
             );
             assert!(

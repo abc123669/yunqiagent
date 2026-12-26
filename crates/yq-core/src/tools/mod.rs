@@ -500,7 +500,7 @@ impl ToolRegistry {
 
     /// 在当前实例末尾追加一个渠道专属工具（如 OneBot 管理员私聊 `recall_message`）。
     ///
-    /// 仅作用于当前会话的 `ToolRegistry` 实例，不改变全局固定区 `0..=12` 核心工具顺序；
+    /// 仅作用于当前会话的 `ToolRegistry` 实例，不改变全局固定区 `0..=15` 核心工具顺序；
     /// 同名工具不重复追加。
     pub fn push_tool(&mut self, tool: Box<dyn Tool>) {
         let name = tool.definition().name;

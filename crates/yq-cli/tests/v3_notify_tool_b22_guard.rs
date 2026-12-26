@@ -59,15 +59,15 @@ fn b22_guard_core_notify_tool_exists_with_redaction_and_rate_limit() {
         );
     }
 
-    // 固定区（0..=12）绝不被 notify 打乱或追加 `[tool 13]`
+    // 固定区（0..=15，3.1 合并后扩到 16 个工具）绝不被 notify 打乱或追加 `[tool 16]`
     let prefix = yq_core::tools::ToolRegistry::render_for_prefix_with_memory();
     assert!(
         !prefix.contains("name=notify"),
-        "notify 工具必须位于动态区，不得修改固定区 0..=12"
+        "notify 工具必须位于动态区，不得修改固定区 0..=15"
     );
     assert!(
-        !prefix.contains("[tool 13]"),
-        "固定区工具索引不得越过 [tool 12]"
+        !prefix.contains("[tool 16]"),
+        "固定区工具索引不得越过 [tool 15]"
     );
 }
 
