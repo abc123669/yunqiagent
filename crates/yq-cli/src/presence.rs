@@ -59,27 +59,31 @@ fn laughing(t: &str) -> bool {
         && t.chars().count() >= 2
 }
 
+pub(crate) fn acknowledgement(t: &str) -> bool {
+    matches!(
+        t,
+        "行" | "好"
+            | "好的"
+            | "可以"
+            | "好吧"
+            | "嗯"
+            | "嗯嗯"
+            | "收到"
+            | "行吧"
+            | "好嘞"
+            | "好呀"
+            | "OK"
+            | "ok"
+            | "👌"
+            | "对"
+            | "是的"
+    )
+}
+
 impl Policy {
     pub fn for_text(raw: &str, history: &[Message], private: bool) -> Self {
         let t = plain(raw);
-        let receipt = matches!(
-            t,
-            "行" | "好"
-                | "好的"
-                | "可以"
-                | "好吧"
-                | "嗯"
-                | "嗯嗯"
-                | "收到"
-                | "行吧"
-                | "好嘞"
-                | "好呀"
-                | "OK"
-                | "ok"
-                | "👌"
-                | "对"
-                | "是的"
-        );
+        let receipt = acknowledgement(t);
         let laugh = laughing(t);
         let prior = history
             .last()

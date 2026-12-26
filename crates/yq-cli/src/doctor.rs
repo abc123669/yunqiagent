@@ -397,7 +397,7 @@ pub async fn run(config_path: &Path, persona_path: &Path, home_dir: Option<&Path
             .hint("yunqiagent config --init 会建目录并写出模板"),
         None => Check::warn(
             "配置目录",
-            "没有 HOME（Windows 上 CLI 会写到当前目录的 .yunqiagent，Worker 看 USERPROFILE，两边可能不一致）",
+            "HOME 和 USERPROFILE 均为空，当前使用工作目录的 .yunqiagent",
         )
         .hint("先设 HOME，CLI 与 Worker 才会看同一份配置"),
     });

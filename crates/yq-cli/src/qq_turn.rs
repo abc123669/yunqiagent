@@ -128,6 +128,10 @@ impl Bursts {
                 }
                 v.msg.merged_ids.push(id);
             }
+            if v.msg.fragments.is_empty() {
+                v.msg.fragments.push((v.msg.message_id, v.msg.text.clone()));
+            }
+            v.msg.fragments.push((msg.message_id, msg.text.clone()));
             v.msg.text.push('\n');
             v.msg.text.push_str(&msg.text);
             v.count += 1;
@@ -220,7 +224,7 @@ pub enum Ingress<'a> {
 pub struct Outcome {
     pub text: String,
     pub source: Option<i64>,
-    cache: Option<(Vec<Message>, Message)>,
+    cache: Option<(Vec<Message>, Message, String)>,
 }
 
 impl Outcome {
@@ -316,6 +320,68 @@ pub fn error(e: &anyhow::Error) -> Outcome {
     Outcome::notice("刚才这一步中断了，结果还没确认。接着做之前我会先核对进度。")
 }
 
+/// The local UUID file is a routing cache. Check the database owner *before*
+/// reading history, invoking memory commands, or inserting user text. A map
+/// restored from a different snapshot must not relabel an existing identity.
+pub async fn ensure_binding(pool: &PgPool, id: Uuid, channel: &str, key: &str) -> Result<()> {
+    let private = match channel {
+        "onebot" if key.starts_with("private:") => true,
+        "qqofficial" if key.starts_with("qqc2c:") => true,
+        "onebot" if key.starts_with("group:") && key.contains(":member:") => false,
+        "qqofficial" if key.starts_with("qqgroup:") && key.contains(":member:") => false,
+        _ => anyhow::bail!("QQ 会话标识与入口不符"),
+    };
+    let owner = sqlx::query_as::<_, (String, Option<String>)>(
+        "SELECT channel,reminder_key FROM conversation_state WHERE session_id=$1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
+    if let Some((bound, Some(route))) = &owner {
+        anyhow::ensure!(
+            bound == channel && route == key,
+            "QQ 会话映射与已绑定身份不符，请核对数据库与会话映射备份"
+        );
+        return Ok(());
+    }
+    let mut tx = pool.begin().await?;
+    let claimed = sqlx::query(
+        "INSERT INTO conversation_state(session_id,channel,reminder_key)
+        VALUES($1,$2,$3) ON CONFLICT(session_id) DO UPDATE SET reminder_key=EXCLUDED.reminder_key
+        WHERE conversation_state.channel=$2 AND conversation_state.reminder_key IS NULL",
+    )
+    .bind(id)
+    .bind(channel)
+    .bind(key)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if claimed == 0 {
+        anyhow::ensure!(
+            sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT FROM conversation_state
+            WHERE session_id=$1 AND channel=$2 AND reminder_key=$3)"
+            )
+            .bind(id)
+            .bind(channel)
+            .bind(key)
+            .fetch_one(&mut *tx)
+            .await?,
+            "QQ 会话绑定冲突，请核对数据库与会话映射备份"
+        );
+    } else if private && owner.is_none() {
+        // Only an original private key is eligible. Never claim old shared
+        // group data. The source and its new binding commit together.
+        sqlx::query("UPDATE memories SET scope=$1 WHERE scope=$2")
+            .bind(format!("conversation:{channel}:{id}"))
+            .bind(format!("conversation:{key}"))
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
     pool: &PgPool,
@@ -336,23 +402,47 @@ pub async fn run(
             m.group_openid.is_none(),
         ),
     };
+    ensure_binding(pool, id, channel, key).await?;
     let scope = format!("{channel}:{id}");
     let repo = yq_memory::Memories::new(pool.clone()).for_conversation(&scope);
     let (revision, mut todos) = continuity::load_state(pool, id, channel).await?;
-    if revision == 0 && private {
-        // Older QQ builds used stable transport keys for memories and a
-        // SessionMap UUID for sessions. The old shared group is never imported.
-        sqlx::query("UPDATE memories SET scope=$1 WHERE scope=$2")
-            .bind(format!("conversation:{scope}"))
-            .bind(format!("conversation:{key}"))
-            .execute(pool)
-            .await?;
+    // A reconnect can redeliver only the first or last item of a burst.
+    // Suppress those IDs individually. Never drop the entire fresh tail.
+    let mut messages: Vec<String> = message_id.into_iter().filter(|s| !s.is_empty()).collect();
+    if let Ingress::OneBot(msg, _) = &ingress {
+        messages.extend(msg.merged_ids.iter().map(i64::to_string));
     }
-    if let Some(message) = message_id.as_deref()
-        && local(pool, id, message).await?.is_some()
-    {
-        return Ok(Outcome::notice(""));
-    }
+    let seen: Vec<String> = if messages.is_empty() {
+        Vec::new()
+    } else {
+        sqlx::query_scalar(
+            "SELECT message_id FROM qq_message_sources WHERE session_id=$1 AND message_id=ANY($2)",
+        )
+        .bind(id)
+        .bind(&messages)
+        .fetch_all(pool)
+        .await?
+    };
+    let fresh;
+    let text = if seen.is_empty() {
+        text
+    } else {
+        let Ingress::OneBot(msg, _) = &ingress else {
+            return Ok(Outcome::notice(""));
+        };
+        fresh = msg
+            .fragments
+            .iter()
+            .filter(|(mid, _)| mid.is_none_or(|k| !seen.contains(&k.to_string())))
+            .map(|(_, v)| v.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        if fresh.trim().is_empty() {
+            return Ok(Outcome::notice(""));
+        }
+        messages.retain(|m| !seen.contains(m));
+        fresh.as_str()
+    };
     if let Some(reply) = continuity::memory_command(pool, id, channel, text).await? {
         let mut guard = store.lock().await;
         guard.histories.remove(key);
@@ -402,14 +492,8 @@ pub async fn run(
         }
     }
     let source = continuity::record_input(pool, id, channel, revision, text).await?;
-    continuity::bind_reminder_key(pool, id, channel, key).await?;
-    if let Some(message) = message_id.as_deref() {
-        index(pool, id, source, message).await;
-    }
-    if let Ingress::OneBot(msg, _) = &ingress {
-        for fragment in &msg.merged_ids {
-            index(pool, id, source, &fragment.to_string()).await;
-        }
+    for message in messages {
+        index(pool, id, source, &message).await;
     }
     if quiet || signal.is_stopped() {
         return Ok(Outcome::notice(""));
@@ -461,7 +545,7 @@ pub async fn run(
             return Ok(Outcome {
                 text: body.clone(),
                 source: Some(row),
-                cache: Some((history, Message::assistant(body))),
+                cache: Some((history, Message::assistant(body), text.to_owned())),
             });
         }
     }
@@ -535,7 +619,7 @@ pub async fn run(
     Ok(Outcome {
         text: reply.text,
         source: Some(assistant),
-        cache: Some((base, assistant_msg)),
+        cache: Some((base, assistant_msg, text.to_owned())),
     })
 }
 
@@ -547,14 +631,14 @@ impl Outcome {
         messages: &[String],
         store: &Arc<Mutex<SessionStore>>,
         key: &str,
-        text: &str,
+        _text: &str,
     ) {
-        if let (Some(source), Some((base, assistant))) = (self.source, self.cache)
+        if let (Some(source), Some((base, assistant, admitted))) = (self.source, self.cache)
             && accepted(pool, id, source, messages).await
         {
             let mut s = store.lock().await;
             s.apply_compacted_history(key, base);
-            s.push_history(key, text, assistant);
+            s.push_history(key, &admitted, assistant);
         }
     }
 }
@@ -633,6 +717,33 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    #[ignore = "requires fresh YQ_TEST_DATABASE_URL"]
+    async fn qq_rejects_stale_maps_and_racing_bindings_before_read() -> Result<()> {
+        let pool = yq_db::connect(&std::env::var("YQ_TEST_DATABASE_URL")?).await?;
+        yq_db::run_migrations(&pool).await?;
+        for (channel, first, second) in [
+            ("onebot", "private:113", "private:114"),
+            ("qqofficial", "qqc2c:member_a", "qqc2c:member_b"),
+        ] {
+            let id = Uuid::new_v4();
+            let (a, b) = tokio::join!(
+                ensure_binding(&pool, id, channel, first),
+                ensure_binding(&pool, id, channel, second)
+            );
+            assert_ne!(a.is_ok(), b.is_ok());
+            let (winner, loser) = if a.is_ok() {
+                (first, second)
+            } else {
+                (second, first)
+            };
+            ensure_binding(&pool, id, channel, winner).await?;
+            assert!(ensure_binding(&pool, id, channel, loser).await.is_err());
+            assert!(continuity::history(&pool, id).await?.is_empty());
+        }
+        Ok(())
+    }
+
     #[test]
     fn fragments_are_scoped_bounded_and_stoppable() {
         let mut pending = Bursts::default();
@@ -643,6 +754,7 @@ mod tests {
             self_id: 7,
             message_id: Some(id),
             merged_ids: Vec::new(),
+            fragments: Vec::new(),
             text: text.into(),
             references: Vec::new(),
         };
@@ -653,6 +765,13 @@ mod tests {
         assert!(pending.push(msg(1, 13, "重复事件"), t).is_none());
         assert_eq!(pending.0[0].msg.text, "我想\n聊聊昨天");
         assert_eq!(pending.0[0].msg.merged_ids, vec![13]);
+        assert_eq!(
+            pending.0[0].msg.fragments,
+            vec![
+                (Some(11), "我想".to_owned()),
+                (Some(13), "聊聊昨天".to_owned())
+            ]
+        );
         assert!(pending.push(msg(1, 14, "/stop"), t).is_some());
         assert_eq!(pending.0.len(), 1);
         assert_eq!(pending.0[0].msg.user_id, 2);

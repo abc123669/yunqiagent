@@ -168,6 +168,38 @@ impl OfficialApi {
         Ok(self.tokens.auth_header().await?)
     }
 
+    /// Confirm both HTTP and application-level status. A proxy can return
+    /// an error object without QQ's numeric code, or a blank success body.
+    async fn send_message(
+        &self,
+        url: &str,
+        body: &SendMessageBody,
+    ) -> Result<Option<String>, ApiError> {
+        let response = self
+            .http
+            .post(url)
+            .header("Authorization", self.auth_header().await?)
+            .json(body)
+            .send()
+            .await?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(ApiError::Api {
+                code: Some(i64::from(status.as_u16())),
+                message: "平台未确认发送成功".into(),
+            });
+        }
+        let ack = response.json::<ApiResponse>().await?.check()?;
+        let id = ack.message_id().filter(|s| !s.trim().is_empty());
+        if id.is_none() && ack.code != Some(0) {
+            return Err(ApiError::Api {
+                code: None,
+                message: "消息缺少有效投递回执".into(),
+            });
+        }
+        Ok(id)
+    }
+
     /// 发送群消息。
     ///
     /// `group_openid` 必须是**事件里带回来的**那个编码串，不是 QQ 群号。
@@ -186,17 +218,7 @@ impl OfficialApi {
             group_openid
         );
 
-        let resp = self
-            .http
-            .post(&url)
-            .header("Authorization", self.auth_header().await?)
-            .json(body)
-            .send()
-            .await?
-            .json::<ApiResponse>()
-            .await?;
-
-        Ok(resp.check()?.message_id())
+        self.send_message(&url, body).await
     }
 
     /// 发送 C2C 私聊消息。
@@ -211,17 +233,7 @@ impl OfficialApi {
             user_openid
         );
 
-        let resp = self
-            .http
-            .post(&url)
-            .header("Authorization", self.auth_header().await?)
-            .json(body)
-            .send()
-            .await?
-            .json::<ApiResponse>()
-            .await?;
-
-        Ok(resp.check()?.message_id())
+        self.send_message(&url, body).await
     }
 
     /// 查询机器人自身信息（`GET /users/@me`）。
@@ -341,6 +353,47 @@ mod tests {
             timestamp: None,
         };
         assert!(none.check().is_ok());
+    }
+
+    #[tokio::test]
+    async fn delivery_requires_transport_and_application_acknowledgement() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for (status, payload, expected) in [
+            ("503 Service Unavailable", r#"{"message":"busy"}"#, false),
+            ("429 Too Many Requests", r#"{"id":"not-accepted"}"#, false),
+            ("200 OK", r#"{}"#, false),
+            ("200 OK", r#"{"code":4,"message":"refused"}"#, false),
+            ("200 OK", r#"{"code":0}"#, true),
+            ("200 OK", r#"{"id":"m9"}"#, true),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let peer = tokio::spawn(async move {
+                for _ in 0..2 {
+                    let (mut connection, _) = listener.accept().await.unwrap();
+                    let mut buffer = [0; 4096];
+                    let _ = connection.read(&mut buffer).await.unwrap();
+                    let wire = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                        payload.len()
+                    );
+                    connection.write_all(wire.as_bytes()).await.unwrap();
+                }
+            });
+            let tokens = crate::auth::manager_with_token("1", "demo", "tk", 3600);
+            let mut api = OfficialApi::with_parts(url, tokens);
+            api.http = reqwest::Client::builder().no_proxy().build().unwrap();
+            let body = SendMessageBody::text("回执测试");
+            assert_eq!(
+                api.send_group_message("group", &body).await.is_ok(),
+                expected
+            );
+            assert_eq!(
+                api.send_c2c_message("person", &body).await.is_ok(),
+                expected
+            );
+            peer.await.unwrap();
+        }
     }
 
     #[tokio::test]

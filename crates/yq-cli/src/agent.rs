@@ -396,6 +396,26 @@ pub struct TurnUsageAccumulator {
     cache_read: Option<i64>,
 }
 
+// Summary and intermediate model calls are chargeable even if a later
+// provider request, checkpoint or tool fails. Settle once on every exit.
+struct TurnAccounting {
+    usage: TurnUsageAccumulator,
+    recorder: Option<crate::usage_cli::UsageRecordFn>,
+    model: String,
+    provider: Option<String>,
+}
+impl Drop for TurnAccounting {
+    fn drop(&mut self) {
+        if let Some(recorder) = &self.recorder
+            && let Some(turn) = self
+                .usage
+                .to_companion_turn_with_provider(&self.model, self.provider.take())
+        {
+            recorder(turn);
+        }
+    }
+}
+
 impl TurnUsageAccumulator {
     fn charged_output(&self) -> u64 {
         self.output_real
@@ -1199,7 +1219,12 @@ impl Agent {
         let mut emergency_compacted = false;
         // P4 采集：本回合（一次 respond 全程）的用量累积器，
         // 循环收尾处结算进 usage_recorder（fire-and-forget）。
-        let mut turn_usage = TurnUsageAccumulator::default();
+        let mut accounting = TurnAccounting {
+            usage: Default::default(),
+            recorder: self.usage_recorder.lock().ok().and_then(|v| v.clone()),
+            model: self.llm.model(),
+            provider: self.llm.provider_id(),
+        };
 
         // 时间感知：同一轮工具交互共用一次「现在（含星期与时区）」，并可选合并双轨动态舞台上下文。
         // 它只进**动态区尾部**（用户消息之前），固定区字节不变，前缀缓存照旧命中。
@@ -1259,30 +1284,18 @@ impl Agent {
         // Verbatim text is a local data operation. Do not expose the
         // supplied text to an external model or parse it as a tool call.
         let literal = conversation.and_then(|_| crate::handoff::literal(user));
-        // Typed confirmations (such as a unique, delivered todo transition)
-        // have already been handled before entering the model loop. On remote
-        // chat surfaces without bound config tools, prevent short explicit
-        // approvals from fabricating execution receipts; on local operator
-        // surfaces (desktop/tui/repl) with live tools, give the model the
-        // delivered proposal as structured context instead of bypassing it.
-        let mut proposal_status = None;
-        if crate::handoff::assent(user)
-            && let Some(track) = track
+        // Preserve the original context for conversation and inspection.
+        // Only a typed, still-valid approval can change state on a short reply.
+        let proposal_status = if crate::handoff::assent(user)
+            && conversation.is_some()
+            && !matches!(crate::presence::plain(user), "嗯" | "对" | "是的")
+            && let Some(t) = track
         {
-            let offers =
-                crate::handoff::offers_before(&track.pool, track.session, track.source).await?;
-            let casual_backchannel = matches!(crate::presence::plain(user), "嗯" | "对" | "是的");
-            if conversation.is_some() {
-                if !casual_backchannel {
-                    proposal_status = crate::handoff::proposal_status(&offers);
-                }
-            } else if offers.len() == 1 && crate::handoff::is_conditional_proposal(&offers[0]) {
-                merged_context.push_str(&format!(
-                    "\n【上一条已送达且尚未执行的唯一提议】「{}」\n若用户本句确实同意执行该提议且当前有对应授权工具，请核对目标与风险后实际执行并基于工具回执汇报；若只是日常附和、信息不足或缺少工具，请如实回应且不要宣称已变更。",
-                    offers[0]
-                ));
-            }
-        }
+            let offers = crate::handoff::offers_before(&t.pool, t.session, t.source).await?;
+            crate::handoff::proposal_status(&offers)
+        } else {
+            None
+        };
         let mut checked_claim = false;
         let mut retried_empty = false;
         for iteration in 0..self.config.max_iterations {
@@ -1305,8 +1318,8 @@ impl Agent {
                 break;
             }
 
-            if turn_usage.charged_output() >= self.config.max_output_tokens_per_turn {
-                let estimate_note = if turn_usage.output_est > 0 {
+            if accounting.usage.charged_output() >= self.config.max_output_tokens_per_turn {
+                let estimate_note = if accounting.usage.output_est > 0 {
                     "（部分模型未提供 usage，本轮预算含字符估算）"
                 } else {
                     ""
@@ -1340,7 +1353,7 @@ impl Agent {
                 let remaining_output_tokens = self
                     .config
                     .max_output_tokens_per_turn
-                    .saturating_sub(turn_usage.charged_output());
+                    .saturating_sub(accounting.usage.charged_output());
                 anyhow::ensure!(remaining_output_tokens > 0, "本轮输出预算已用尽");
                 llm_cfg.max_tokens =
                     clamp_output_token_cap(llm_cfg.max_tokens, remaining_output_tokens);
@@ -1405,7 +1418,7 @@ impl Agent {
                             prefix_tokens,
                             0,
                             &mut provider_budget,
-                            &mut turn_usage,
+                            &mut accounting.usage,
                         )
                         .await;
                     let task = working_history.split_off(task_anchor);
@@ -1501,7 +1514,7 @@ impl Agent {
                 let remaining = self
                     .config
                     .max_output_tokens_per_turn
-                    .saturating_sub(turn_usage.charged_output());
+                    .saturating_sub(accounting.usage.charged_output());
                 let cap = clamp_output_token_cap(llm_cfg.max_tokens, remaining);
                 anyhow::ensure!(cap > 0, "本轮输出预算已用尽");
                 assembled.request.max_tokens = Some(cap);
@@ -1552,7 +1565,7 @@ impl Agent {
                                 &mut compacted_base,
                                 &mut compaction_note,
                                 &mut provider_budget,
-                                &mut turn_usage,
+                                &mut accounting.usage,
                             )
                             .await
                         {
@@ -1567,7 +1580,7 @@ impl Agent {
             {
                 stats.record(usage.prompt_tokens, usage.completion_tokens);
             }
-            turn_usage.record_response(&response);
+            accounting.usage.record_response(&response);
 
             let text = response.first_text().unwrap_or_default();
 
@@ -1647,6 +1660,15 @@ impl Agent {
                     .collect()
             };
 
+            if track.is_some()
+                && crate::handoff::assent(user)
+                && items
+                    .iter()
+                    .any(|it| crate::handoff::changes_state(&it.call.tool, &it.call.arguments))
+            {
+                final_text = "还没有执行变更。请说明要改的对象和具体操作。".into();
+                break;
+            }
             if let Some(policy) = conversation {
                 if policy.optional
                     && tool_invocations == 0
@@ -1795,7 +1817,7 @@ impl Agent {
                 }
                 // Give the model one chance to reconcile a claimed mutation
                 // with an empty dispatch ledger. No draft has been published.
-                if conversation.is_some()
+                if (conversation.is_some() || track.is_some() && crate::handoff::assent(user))
                     && tool_invocations == 0
                     && (crate::handoff::assent(user) || crate::handoff::resuming(user))
                     && crate::handoff::ungrounded(&text)
@@ -1901,11 +1923,13 @@ impl Agent {
                 if let Some(track) = track {
                     for it in &run {
                         if it.preset.is_none() && self.tools.get(&it.call.tool).is_some() {
-                            receipts.push(Some(
-                                track
-                                    .reserve(&it.call.tool, &it.call.arguments, user)
-                                    .await?,
-                            ));
+                            match track.reserve(&it.call.tool, &it.call.arguments, user).await {
+                                Ok(row) => receipts.push(Some(row)),
+                                Err(err) => {
+                                    track.not_dispatched(&receipts).await?;
+                                    return Err(err);
+                                }
+                            }
                         } else {
                             receipts.push(None);
                         }
@@ -1927,14 +1951,11 @@ impl Agent {
                             rec.completed_tools = truncate_checkpoint_tools(&checkpoint_tools).0;
                             store.save(&rec)
                         }),
-                        Err(_) => None,
+                        Err(_) => Some(Err(std::io::Error::other("checkpoint unavailable"))),
                     };
                     if let Some(Err(err)) = save_res {
                         if let Some(track) = track {
-                            let msg = format!("检查点写入失败，未执行工具: {err}");
-                            for row in receipts.into_iter().flatten() {
-                                let _ = track.finish(row, &msg, true, false).await;
-                            }
+                            track.not_dispatched(&receipts).await?;
                         }
                         return Err(err.into());
                     }
@@ -1955,10 +1976,7 @@ impl Agent {
                         && let Err(err) = turn.reserve(&it.call.tool, op).await
                     {
                         if let Some(track) = track {
-                            let msg = format!("回合账本预留失败，未执行工具: {err}");
-                            for row in receipts.into_iter().flatten() {
-                                let _ = track.finish(row, &msg, true, false).await;
-                            }
+                            track.not_dispatched(&receipts).await?;
                         }
                         return Err(err);
                     }
@@ -1973,10 +1991,7 @@ impl Agent {
                         {
                             Ok(source) => source.during(work).await,
                             Err(err) => {
-                                let msg = format!("记忆来源绑定失败，未执行工具: {err}");
-                                for row in receipts.into_iter().flatten() {
-                                    let _ = t.finish(row, &msg, true, false).await;
-                                }
+                                t.not_dispatched(&receipts).await?;
                                 return Err(err.into());
                             }
                         }
@@ -1994,18 +2009,25 @@ impl Agent {
                             )
                             .await
                     {
-                        // 工具已经执行过：必须先落账 action_receipts 真实结果再向上报错，
-                        // 防止留下永久 unknown 毒行误导后续重试判断。
+                        // The tool ran, but the transaction committing its
+                        // effect did not return a reliable acknowledgement.
+                        // Never call it a completed write or automatically replay.
                         if let Some(track) = track {
                             for row in receipts.into_iter().flatten() {
-                                let _ = track
+                                if let Err(problem) = track
                                     .finish(
                                         row,
-                                        &out.result.content,
-                                        out.result.is_error,
-                                        out.interrupted,
+                                        "工具调用已返回，状态提交未确认，请核对。",
+                                        false,
+                                        true,
                                     )
-                                    .await;
+                                    .await
+                                {
+                                    tracing::warn!(
+                                        "回执仍为待核对: {}",
+                                        yq_redact::redact_secrets(&problem.to_string())
+                                    );
+                                }
                             }
                         }
                         return Err(err);
@@ -2155,9 +2177,10 @@ impl Agent {
                         // 单条记录有界 → 每轮克隆有界（否则整段循环 O(n²)）。
                         let (retained, total_tools) = truncate_checkpoint_tools(&checkpoint_tools);
                         rec.completed_tools = retained;
-                        rec.output_tokens_used = turn_usage.charged_output();
+                        rec.output_tokens_used = accounting.usage.charged_output();
                         if let Ok(cfg) = self.llm.snapshot() {
-                            rec.provider = format!("{}:{}", cfg.base_url, cfg.model);
+                            rec.provider =
+                                format!("{}:{}", crate::budget::origin(&cfg.base_url), cfg.model);
                         }
                         rec.note = Some(checkpoint_note(tool_invocations, total_tools));
                         let _ = store.save(&rec);
@@ -2259,24 +2282,6 @@ impl Agent {
 
         if final_text.is_empty() && conversation.is_none() {
             final_text = "（模型未产生有效答复）".to_string();
-        }
-
-        // ── P4 采集：本回合结算（fire-and-forget，绝不 await、绝不影响回复）──
-        //
-        // 收敛点选择说明：上面所有 break/正常路径都汇到这里（AgentReply
-        // 构造前一处），是唯一能同时覆盖"正常收尾 / 预算截断 / /stop 中断"
-        // 的结算点；LLM 彻底失败的早退 return 不结算（那轮没有可采回执，
-        // 造一行 None 记录只是噪音）。try_lock 拿不到锁就跳过本回合
-        // 采集——宁可少记一行，不可阻塞消息路径。
-        if let Some(turn) =
-            turn_usage.to_companion_turn_with_provider(&self.llm.model(), self.llm.provider_id())
-        {
-            if let Ok(guard) = self.usage_recorder.lock() {
-                if let Some(recorder) = guard.as_ref() {
-                    // recorder 实现内部 spawn 落库，这里只提交即返回
-                    recorder(turn);
-                }
-            }
         }
 
         // 流式重放给调用方（保证 UI 呈现一致：真实流式与非流式共用同一回调路径）
@@ -5656,6 +5661,32 @@ mod tests {
 
     // ── P4 采集：回合用量累积器（TurnUsageAccumulator）──
 
+    #[test]
+    fn failed_final_call_still_charges_prior_provider_usage_once() {
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let copy = calls.clone();
+        let fail = move || -> anyhow::Result<()> {
+            let mut bill = TurnAccounting {
+                model: "mock".into(),
+                provider: None,
+                usage: Default::default(),
+                recorder: Some(Arc::new(move |usage| copy.lock().unwrap().push(usage))),
+            };
+            bill.usage.add_real_usage(152, 41, Some(60));
+            anyhow::bail!("injected final call failure")
+        };
+        assert!(fail().is_err());
+        let saved = calls.lock().unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(
+            (
+                saved[0].input_tokens,
+                saved[0].output_tokens,
+                saved[0].cache_read_tokens
+            ),
+            (Some(152), Some(41), Some(60))
+        );
+    }
     #[test]
     fn turn_accumulator_empty_turn_produces_no_record() {
         // 全程无任何回执（LLM 失败早退到不了这里，但预算为 0 的怪轮防御）：

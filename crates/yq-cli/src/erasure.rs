@@ -184,6 +184,18 @@ pub async fn scrub(
 ) -> Result<Count> {
     let mut targets = Targets::new(needle);
     anyhow::ensure!(!targets.0.is_empty(), "片段太短，请提供至少两个有效字符");
+    // Official QQ stores short-lived rendered shards separately from source
+    // rows. A split or paraphrase is not safely searchable by a forgotten
+    // substring. Expire that principal's cache in this same transaction.
+    // Never use the group target alone: the member tag is part of ownership.
+    if scope == format!("conversation:qqofficial:{id}") {
+        sqlx::query("DELETE FROM delivery_ledger d USING conversation_state c
+            WHERE c.session_id=$1 AND c.channel='qqofficial' AND c.reminder_key=d.chat_key
+            AND ((d.scene='c2c' AND d.chat_key='qqc2c:'||d.target)
+              OR (d.scene='group' AND d.chat_key='qqgroup:'||d.target||':member:'||right(d.chat_key,12)
+                  AND right(d.chat_key,12) ~ '^[0-9a-f]{12}$'))")
+            .bind(id).execute(&mut **tx).await?;
+    }
     // Receipts can quote another source. Invalidate all derived excerpts in this scope.
     sqlx::query("UPDATE action_receipts SET evidence='' WHERE session_id=$1 AND evidence<>''")
         .bind(id)

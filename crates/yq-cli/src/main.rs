@@ -809,7 +809,7 @@ fn cmd_config(init: bool) -> Result<()> {
             }
         );
         println!("数据库: {}", mask_url(&cfg.database.url));
-        println!("LLM base_url: {}", cfg.llm.base_url);
+        println!("LLM endpoint: {}", budget::origin(&cfg.llm.base_url));
         println!("LLM model: {}", cfg.llm.model);
         println!("LLM api_key: {}", mask_secret(&cfg.llm.api_key));
         println!("QQ mode: {}  端点: {}", cfg.qq.mode, cfg.qq.endpoint);
@@ -864,19 +864,7 @@ fn cmd_checkpoint(
                 .filter(|v| !v.trim().is_empty())
                 .map(std::path::PathBuf::from)
         })
-        .unwrap_or_else(|| {
-            std::env::var("HOME")
-                .or_else(|_| std::env::var("USERPROFILE"))
-                .map(|h| {
-                    std::path::PathBuf::from(h)
-                        .join(".yunqiagent")
-                        .join(crate::checkpoint::DEFAULT_CHECKPOINT_DIR)
-                })
-                .unwrap_or_else(|_| {
-                    std::path::PathBuf::from(".yunqiagent")
-                        .join(crate::checkpoint::DEFAULT_CHECKPOINT_DIR)
-                })
-        });
+        .unwrap_or_else(|| AppConfig::home_dir().join(crate::checkpoint::DEFAULT_CHECKPOINT_DIR));
 
     if !dir.exists() {
         println!("检查点目录不存在: {}", dir.display());
@@ -1021,14 +1009,15 @@ fn load_persona() -> Persona {
 
 /// persona 文件路径：`~/.yunqiagent/persona.toml`。
 fn dirs_persona_path() -> String {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    format!("{}/.yunqiagent/persona.toml", home)
+    AppConfig::home_dir()
+        .join("persona.toml")
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// `~/.yunqiagent` 目录路径。
 fn yq_home() -> String {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    format!("{}/.yunqiagent", home)
+    AppConfig::home_dir().to_string_lossy().into_owned()
 }
 
 /// 若开启 --debug-cache-prefix，打印前缀诊断信息。
@@ -1079,11 +1068,8 @@ async fn cmd_provision_worker(display_name: &str) -> Result<()> {
     let mut token = yq_master::MasterStore::new(pool)
         .provision_worker(worker_id, display_name.trim())
         .await?;
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .context("无法解析当前用户 home 目录")?;
-    let directory = std::path::PathBuf::from(home)
-        .join(".yunqiagent")
+    let directory = AppConfig::configured_home()
+        .context("无法解析当前用户 home 目录")?
         .join("worker-tokens");
     std::fs::create_dir_all(&directory)?;
     #[cfg(unix)]
@@ -3010,7 +2996,7 @@ async fn cmd_migrate() -> Result<()> {
 async fn cmd_doctor() -> Result<()> {
     // 路径口径与 CLI 其它子命令一致：只看 HOME（Windows 上没有 HOME 时 CLI 会写到
     // 当前目录的 .yunqiagent，这一条由 doctor 自己提醒，不替程序改行为）。
-    let home_dir = std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".yunqiagent"));
+    let home_dir = AppConfig::configured_home();
     let config_path = home_dir
         .clone()
         .map_or_else(AppConfig::default_path, |dir| dir.join("config.toml"));
@@ -5041,7 +5027,11 @@ async fn cmd_repl(
     println!("═══════════════════════════════════════════");
     println!("  yunqiagent REPL");
     println!("  会话 ID: {}", session_id);
-    println!("  模型: {} @ {}", llm_cfg.model, llm_cfg.base_url);
+    println!(
+        "  模型: {} @ {}",
+        llm_cfg.model,
+        budget::origin(&llm_cfg.base_url)
+    );
     println!("  输入内容开始对话；输入 exit / quit 或 Ctrl-D 退出");
     // 让用户知道 REPL 也认这些命令（此前打了会被当普通消息喂给模型）
     println!("  可用命令：/new /model /usage /compress /help");
@@ -5487,7 +5477,11 @@ async fn cmd_serve(
     println!("═══════════════════════════════════════════");
     println!("  yunqiagent QQ 服务");
     println!("  模式: {:?}  端点: {}", mode, endpoint);
-    println!("  模型: {} @ {}", llm_cfg.model, llm_cfg.base_url);
+    println!(
+        "  模型: {} @ {}",
+        llm_cfg.model,
+        budget::origin(&llm_cfg.base_url)
+    );
     println!("  心跳间隔: {}", heartbeat);
     println!("═══════════════════════════════════════════");
 
@@ -6031,6 +6025,7 @@ async fn cmd_serve_official(probe: bool) -> Result<()> {
                                 &api_for_sweep,
                                 scene,
                                 SendRoute {
+                                    source: None,
                                     group_openid: group,
                                     user_openid: &rec.target,
                                     reply_to: rec.reply_to_msg_id.as_deref().unwrap_or(""),
@@ -6387,6 +6382,7 @@ async fn handle_official_message(
         &api,
         msg.scene,
         SendRoute {
+            source: reply.source.map(|row| (session_id, row)),
             group_openid: msg.group_openid.as_deref(),
             user_openid: &msg.user_openid,
             reply_to: &msg.message_id,
@@ -6397,7 +6393,7 @@ async fn handle_official_message(
     )
     .await
     {
-        Err(e) => tracing::error!("回复发送失败（已记入台账，重启后将尝试补发）: {}", e),
+        Err(e) => tracing::error!("回复发送失败（请核对投递记录）: {}", e),
         Ok(ids) => {
             if safe == reply.text {
                 reply
@@ -6423,6 +6419,7 @@ async fn handle_official_message(
 /// 会话（生产事故）。命名字段把这类错误变成编译错误。
 #[derive(Clone, Copy)]
 struct SendRoute<'a> {
+    source: Option<(Uuid, i64)>,
     /// 群聊 openid（私聊时为 None）
     group_openid: Option<&'a str>,
     /// 用户 openid（群聊时是发送者，私聊时是接收者）
@@ -6443,6 +6440,7 @@ async fn send_with_ledger(
 ) -> Result<Vec<String>, String> {
     let mut receipts = Vec::new();
     let SendRoute {
+        source,
         group_openid,
         user_openid,
         reply_to,
@@ -6469,9 +6467,9 @@ async fn send_with_ledger(
     for (idx, part) in parts.iter().enumerate() {
         // ① 发送前：登记待投递（即使这之后立刻崩溃，也能被找回）
         let mut ledger_id = None;
-        if let Some(l) = ledger {
+        if let (Some(l), Some(source)) = (ledger, source) {
             match l
-                .record_pending(
+                .record_draft(
                     chat_key,
                     scene_str,
                     target,
@@ -6481,11 +6479,12 @@ async fn send_with_ledger(
                         Some(reply_to)
                     },
                     part,
+                    source,
                 )
                 .await
             {
                 Ok(id) => ledger_id = Some(id),
-                Err(e) => tracing::debug!("台账登记失败（不影响发送）: {}", e),
+                Err(e) => return Err(format!("投递来源未能核实，跳过发送: {e}")),
             }
         }
 
@@ -6802,6 +6801,7 @@ async fn compress_history(
     channel: &str,
 ) -> Result<String> {
     let pool = store.lock().await.pool.clone();
+    qq_turn::ensure_binding(&pool, id, channel, key).await?;
     let original = continuity::history_slice(&pool, id, 64).await?;
     let Some(summary) = build_session_summary(&original, 500) else {
         return Ok(yq_qq::compress_empty_text());

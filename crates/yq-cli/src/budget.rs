@@ -14,6 +14,12 @@ struct Limits {
     input: Option<usize>,
     output: Option<usize>,
 }
+/// Diagnostic labels must not include URL credentials, path keys or query parameters.
+pub(crate) fn origin(url: &str) -> String {
+    reqwest::Url::parse(url)
+        .map(|v| v.origin().ascii_serialization())
+        .unwrap_or_else(|_| "unknown".to_owned())
+}
 fn smaller(a: Option<usize>, b: Option<usize>) -> Option<usize> {
     a.into_iter().chain(b).min()
 }
@@ -211,7 +217,7 @@ impl Discovery {
             _ => {
                 tracing::warn!(
                     model = %cfg.model,
-                    base_url = %cfg.base_url,
+                    origin = %origin(&cfg.base_url),
                     "未从 /models 或环境变量获取到窗口上限，保守回退至 32768 tokens；若使用长上下文模型请配置 YQ_MODEL_LIMITS"
                 );
                 "fallback-32768"
@@ -459,6 +465,14 @@ pub fn shrink_results(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn diagnostic_endpoint_omits_private_url_parts() {
+        assert_eq!(
+            origin("https://fixture:fixture@provider.invalid:9443/v1/path-key?k=x"),
+            "https://provider.invalid:9443"
+        );
+        assert_eq!(origin("invalid fixture token"), "unknown");
+    }
     #[test]
     fn slice_compaction_never_replaces_unseen_messages() {
         use yq_core::message::Message;

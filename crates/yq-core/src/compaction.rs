@@ -316,7 +316,7 @@ pub fn build_compaction_prompt(
             Role::Tool => "工具结果",
             Role::System => "系统",
         };
-        let content = clip_chars(msg.content.trim(), MAX_ENTRY_CHARS_FOR_PROMPT);
+        let content = excerpt(msg.content.trim(), MAX_ENTRY_CHARS_FOR_PROMPT);
         body.push_str(&format!("- {role_label}: {content}\n"));
         for tc in &msg.tool_calls {
             body.push_str(&format!("  -> 调用工具: {}\n", tc.tool_name));
@@ -372,7 +372,7 @@ pub fn deterministic_fallback_compact(plan: &CompactionPlan, max_summary_chars: 
         if main_body.is_empty() {
             continue;
         }
-        let snippet = clip_chars(&main_body.replace('\n', " "), 120);
+        let snippet = excerpt(&main_body.replace('\n', " "), 120);
 
         match msg.role {
             Role::User => {
@@ -413,7 +413,12 @@ pub fn deterministic_fallback_compact(plan: &CompactionPlan, max_summary_chars: 
                     .any(|kw| snippet.contains(kw))
                     && conclusions.len() < 5
                 {
-                    conclusions.push(snippet.clone());
+                    // A model repeating a claim is not a second observation.
+                    let claim = format!("助手自述（待核对）：{snippet}");
+                    if !conclusions.contains(&claim) {
+                        conclusions.push(claim);
+                    }
+                    continue;
                 }
                 if recent_tail.len() >= 3 {
                     recent_tail.remove(0);
@@ -480,11 +485,56 @@ pub struct SummaryAudit {
     pub missing: usize,
     pub novel_numbers: usize,
     pub unsupported_completion: bool,
+    pub reversed_relation: bool,
+    pub permission_conflict: bool,
 }
+
+/// A decimal value must appear as a unit. Finding its integer and fractional
+/// parts in two unrelated messages does not establish that value.
 fn numbers(s: &str) -> impl Iterator<Item = &str> {
-    s.split(|c: char| !c.is_ascii_digit())
-        .filter(|v| !v.is_empty())
+    let mut rest = s;
+    std::iter::from_fn(move || {
+        let start = rest.find(|c: char| c.is_ascii_digit())?;
+        let tail = &rest[start..];
+        let bytes = tail.as_bytes();
+        let mut end = 1;
+        while end < bytes.len()
+            && (bytes[end].is_ascii_digit()
+                || (bytes[end] == b'.' && bytes.get(end + 1).is_some_and(u8::is_ascii_digit)))
+        {
+            end += 1;
+        }
+        rest = &tail[end..];
+        Some(&tail[..end])
+    })
 }
+
+/// Keep one contiguous, marked excerpt rather than splicing the start of
+/// one assertion to the end of another. Prefer the latest exception or
+/// correction over introductory text when an individual message is too long.
+fn excerpt(text: &str, limit: usize) -> String {
+    if limit < 8 || text.chars().count() <= limit {
+        return clip_chars(text, limit);
+    }
+    let latest = |keys: &[&str]| keys.iter().filter_map(|k| text.rfind(k)).max();
+    let focus = latest(&["除外", "例外", "更正", "改为"])
+        .or_else(|| latest(&["禁止", "不要", "无法", "尚未", "没有"]))
+        .or_else(|| text.rfind(['不', '没', '未', '勿', '别']))
+        .or_else(|| text.rfind(|c: char| c.is_ascii_digit()));
+    let Some(at) = focus else {
+        return clip_chars(text, limit);
+    };
+    let start = text[..at]
+        .char_indices()
+        .rev()
+        .nth(limit / 2)
+        .map_or(0, |(i, _)| i);
+    if start == 0 {
+        return clip_chars(text, limit);
+    }
+    format!("…{}", clip_chars(&text[start..], limit - 1))
+}
+
 fn protected(plan: &CompactionPlan) -> Vec<String> {
     let mut lines = Vec::new();
     for m in plan.evicted_messages.iter().rev() {
@@ -492,6 +542,9 @@ fn protected(plan: &CompactionPlan) -> Vec<String> {
         let critical = [
             "必须",
             "不",
+            "未",
+            "没",
+            "无法",
             "勿",
             "别",
             "除外",
@@ -517,12 +570,13 @@ fn protected(plan: &CompactionPlan) -> Vec<String> {
         {
             let role = match m.role {
                 Role::User => "用户",
-                Role::Tool => "工具",
+                Role::Tool if m.tool_result.as_ref().is_some_and(|r| !r.is_error) => "工具",
+                Role::Tool => "工具异常",
                 _ => "助手",
             };
             lines.push(format!(
                 "原文·{role} {}",
-                clip_chars(&text.replace('\n', " "), 360)
+                excerpt(&text.replace('\n', " "), 360)
             ));
         }
     }
@@ -541,7 +595,7 @@ fn protected(plan: &CompactionPlan) -> Vec<String> {
 }
 /// Only ignore structural metadata at a line boundary. A changed number
 /// inside a factual statement is not exempt merely because it equals an epoch.
-fn factual_body(line: &str, epoch: u32) -> &str {
+fn factual_body(line: &str, epoch: u32, list_len: usize) -> &str {
     let line = line.trim_start().trim_start_matches('#').trim_start();
     let heading = format!("Epoch {epoch}");
     if line == heading || line == format!("{ROLLING_SUMMARY_HEADER_PREFIX}{epoch}】") {
@@ -549,6 +603,9 @@ fn factual_body(line: &str, epoch: u32) -> &str {
     }
     let rest = line.trim_start_matches(|c: char| c.is_ascii_digit());
     if rest.len() < line.len()
+        && line[..line.len() - rest.len()]
+            .parse::<usize>()
+            .is_ok_and(|n| (1..=list_len).contains(&n))
         && let Some(body) = rest.strip_prefix(". ").or_else(|| rest.strip_prefix("、"))
     {
         return body;
@@ -556,13 +613,152 @@ fn factual_body(line: &str, epoch: u32) -> &str {
     line
 }
 
+const CLAUSE: &[char] = &['，', ',', '。', '；', ';', '！', '!', '？', '?', '\n'];
+
+/// The polarity must come from this clause. A negation in the previous
+/// sentence must neither cancel a receipt nor excuse a fabricated assertion.
+fn affirmative_subjects<'a>(text: &'a str, marker: &'a str) -> impl Iterator<Item = &'a str> {
+    text.split_inclusive(CLAUSE).filter_map(move |part| {
+        let (before, _) = part.split_once(marker)?;
+        let qualified = part.ends_with(['?', '？'])
+            || before.trim().starts_with('别')
+            || [
+                "未",
+                "没",
+                "无法",
+                "不能",
+                "不确定",
+                "不是",
+                "并非",
+                "不代表",
+                "不应",
+                "别把",
+                "否认",
+                "是否",
+                "如果",
+                "假如",
+                "一旦",
+                "尚无",
+                "无证据",
+                "待确认",
+            ]
+            .iter()
+            .any(|cue| before.contains(cue));
+        (!qualified).then_some(before.trim())
+    })
+}
+
+fn transfers<'a>(text: &'a str, verb: &'a str) -> impl Iterator<Item = (&'a str, &'a str)> {
+    text.split(CLAUSE).filter_map(move |s| {
+        let (subject, object) = s.trim().trim_start_matches("- ").split_once(verb)?;
+        Some((subject.split(['把', '将']).next()?.trim(), object.trim()))
+    })
+}
+
+/// A narrowly scoped inversion check. Require an explicit, matching
+/// directional construction with both participants visible. Avoid guessing
+/// names from pronouns or inventing a relation across sentence boundaries.
+fn inverted_transfer(source: &str, summary: &str) -> bool {
+    for verb in ["借给", "交给", "转给", "还给", "付给"] {
+        if !summary.contains(verb) {
+            continue;
+        }
+        for (actor, rest) in transfers(summary, verb) {
+            if actor.is_empty() || actor.chars().count() > 8 || rest.is_empty() {
+                continue;
+            }
+            let mut reversed = false;
+            for (subject, target) in transfers(source, verb) {
+                if subject.is_empty() || target.is_empty() {
+                    continue;
+                }
+                if subject == actor && (rest.starts_with(target) || target.starts_with(rest)) {
+                    reversed = false;
+                    break;
+                }
+                reversed |=
+                    subject != actor && target.starts_with(actor) && rest.starts_with(subject);
+            }
+            if reversed {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Require the same scope and action at both ends of a purported permission.
+/// This is deliberately narrow. Exceptions do not grant blanket permission.
+fn permission_conflict(source: &str, summary: &str) -> bool {
+    for permission in ["可以", "允许"] {
+        if !summary.contains(permission) {
+            continue;
+        }
+        for (who, action) in summary
+            .split(CLAUSE)
+            .filter_map(|s| s.trim().split_once(permission))
+        {
+            let action = action.replace("所有", "");
+            if who.ends_with('不') || action.chars().count() < 2 {
+                continue;
+            }
+            for denial in ["不要", "禁止", "不允许", "不能"] {
+                if source.contains(&format!("{who}{denial}{action}"))
+                    && !source.contains(&format!("{who}{permission}{action}"))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Recognize a closing prose reference, never a quantity, standalone
+/// ordinal, code subscript or a bracketed number followed by a unit.
+fn strip_references(line: &str, max_idx: usize, source: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some((before, after)) = rest.split_once('[') {
+        out.push_str(before);
+        let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+        if digits > 0
+            && !after.starts_with('0')
+            && let Some(tail) = after[digits..].strip_prefix(']')
+            && after[..digits].parse::<usize>().is_ok_and(|n| n <= max_idx)
+            && (tail.trim_start().is_empty() || tail.trim_start().starts_with(CLAUSE))
+            && before.ends_with(|c: char| ('一'..='\u{9fff}').contains(&c))
+            && before.rsplit(CLAUSE).next().is_some_and(|clause| {
+                let clause = clause.trim().trim_start_matches("- ");
+                clause.chars().count() >= 3
+                    && source.contains(clause)
+                    && !source.contains(&format!("{clause}[{}]", &after[..digits]))
+            })
+        {
+            rest = tail;
+        } else {
+            out.push('[');
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 pub fn audit_summary(plan: &CompactionPlan, summary: &str) -> SummaryAudit {
-    let lines = protected(plan);
+    assess(plan, summary, &protected(plan)).0
+}
+
+fn assess(plan: &CompactionPlan, summary: &str, lines: &[String]) -> (SummaryAudit, String) {
     let source = plan
         .evicted_messages
         .iter()
         .map(|m| m.content.as_str())
-        .chain(plan.previous_summary.as_deref())
+        .chain(plan.previous_summary.iter().flat_map(|old| {
+            let lines = old.lines().count();
+            old.lines()
+                .map(move |line| factual_body(line, plan.next_epoch.saturating_sub(1), lines))
+        }))
         .collect::<Vec<_>>()
         .join("\n");
     let known = numbers(&source).collect::<std::collections::HashSet<_>>();
@@ -591,65 +787,61 @@ pub fn audit_summary(plan: &CompactionPlan, summary: &str) -> SummaryAudit {
         "已提交",
         "已发送",
     ];
-    let has_affirmative_marker = |hay: &str, m: &str| -> bool {
-        hay.match_indices(m).any(|(pos, _)| {
-            let prefix: String = hay[..pos]
-                .chars()
-                .rev()
-                .take(4)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect();
-            !["未", "没", "尚", "无", "不", "别", "否"]
-                .iter()
-                .any(|neg| prefix.contains(neg))
+    // Repeated assistant text, failed tools and an old paraphrase cannot
+    // certify a completed action. Only first-hand reports are admissible.
+    let observations = plan
+        .evicted_messages
+        .iter()
+        .filter(|m| {
+            m.role == Role::User
+                || (m.role == Role::Tool && m.tool_result.as_ref().is_some_and(|t| !t.is_error))
         })
-    };
-    let strip_transcript_citations = |s: &str, max_idx: usize| -> String {
-        let mut out = String::with_capacity(s.len());
-        let bytes = s.as_bytes();
-        let mut i = 0;
-        while i < bytes.len() {
-            if bytes[i] == b'[' {
-                let mut j = i + 1;
-                while j < bytes.len() && bytes[j].is_ascii_digit() {
-                    j += 1;
-                }
-                if j > i + 1
-                    && j < bytes.len()
-                    && bytes[j] == b']'
-                    && let Ok(n) = s[i + 1..j].parse::<usize>()
-                    && (1..=max_idx).contains(&n)
-                {
-                    i = j + 1;
-                    continue;
-                }
-            }
-            let ch = s[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
-        }
-        out
-    };
+        .map(|m| m.content.as_str())
+        .chain(
+            plan.previous_summary
+                .iter()
+                .flat_map(|s| s.lines())
+                .filter_map(|line| {
+                    line.strip_prefix("原文·用户 ")
+                        .or_else(|| line.strip_prefix("原文·工具 "))
+                }),
+        )
+        .collect::<Vec<_>>()
+        .join("\n");
     let evicted_len = plan.evicted_messages.len();
-    SummaryAudit {
+    // Do not roll an accepted formatting reference into a numeric fact in a
+    // later epoch. Preserve real source literals and code subscripts.
+    let clean = summary
+        .lines()
+        .map(|line| strip_references(line, evicted_len, &source))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let audit = SummaryAudit {
         missing: lines
             .iter()
             .filter(|line| !summary.contains(line.split_once(' ').map(|p| p.1).unwrap_or("")))
             .count(),
-        novel_numbers: summary
+        novel_numbers: clean
             .lines()
-            .map(|line| {
-                strip_transcript_citations(factual_body(line, plan.next_epoch), evicted_len)
-            })
-            .flat_map(|cleaned| numbers(&cleaned).map(str::to_string).collect::<Vec<_>>())
-            .filter(|n| !known.contains(n.as_str()))
+            .flat_map(|line| numbers(factual_body(line, plan.next_epoch, evicted_len)))
+            .filter(|n| !known.contains(n))
             .count(),
-        unsupported_completion: markers
-            .iter()
-            .any(|m| has_affirmative_marker(summary, m) && !has_affirmative_marker(&source, m)),
-    }
+        unsupported_completion: markers.iter().any(|marker| {
+            if !summary.contains(marker) {
+                return false;
+            }
+            let observed = affirmative_subjects(&observations, marker).collect::<Vec<_>>();
+            affirmative_subjects(summary, marker).any(|who| {
+                observed.is_empty()
+                    || (!who.is_empty()
+                        && observations.contains(who)
+                        && !observed.iter().any(|subject| subject.ends_with(who)))
+            })
+        }),
+        reversed_relation: inverted_transfer(&observations, summary),
+        permission_conflict: permission_conflict(&observations, summary),
+    };
+    (audit, clean)
 }
 
 /// 将压缩摘要与保留的最近对话尾部组装成合法的 `CompactedHistory`。
@@ -661,19 +853,26 @@ pub fn apply_compaction_result(
     max_summary_chars: usize,
     used_llm: bool,
 ) -> CompactedHistory {
-    let audit = audit_summary(&plan, &summary_body);
-    // Missing exact text is a coverage signal, not a contradiction. Preserve
-    // the semantic handoff AND separately budget verbatim evidence. Unknown
-    // numbers or unsupported completion claims still require extraction.
-    let unsafe_summary = used_llm
-        && (audit.novel_numbers > 0
+    let protected_lines = protected(&plan);
+    // A raw extract has no semantic provider result to validate. Do not
+    // traverse a large transcript twice when falling back without a model.
+    let (body, used_llm) = if used_llm {
+        let (audit, clean) = assess(&plan, &summary_body, &protected_lines);
+        if audit.novel_numbers > 0
             || audit.unsupported_completion
-            || summary_body.trim().is_empty());
-    let used_llm = used_llm && !unsafe_summary;
-    let body = if unsafe_summary {
-        deterministic_fallback_compact(&plan, max_summary_chars)
+            || audit.reversed_relation
+            || audit.permission_conflict
+            || clean.trim().is_empty()
+        {
+            (
+                deterministic_fallback_compact(&plan, max_summary_chars),
+                false,
+            )
+        } else {
+            (clean, true)
+        }
     } else {
-        summary_body
+        (summary_body, false)
     };
     let limit = max_summary_chars.max(256);
     let mut evidence = String::new();
@@ -681,7 +880,17 @@ pub fn apply_compaction_result(
     let reserved = if used_llm { limit * 2 / 3 } else { limit / 3 };
     let quota = limit - reserved.min(body.chars().count());
     let mut occupied = 0;
-    for line in protected(&plan) {
+    for mut line in protected_lines {
+        // Even a long source must have a chance to contribute its constraint
+        // when the semantic body reserves most of a small handoff.
+        if line.chars().count() + 1 > quota
+            && let Some((label, raw)) = line.split_once(' ')
+        {
+            let available = quota.saturating_sub(label.chars().count() + 2);
+            if available >= 32 {
+                line = format!("{label} {}", excerpt(raw, available));
+            }
+        }
         let len = line.chars().count() + 1;
         if occupied + len <= quota && !evidence.lines().any(|e| e == line) {
             evidence.push_str(&line);
@@ -1016,6 +1225,117 @@ mod tests {
             audit_summary(&plan, "记录[99]提到 800 元。").novel_numbers,
             1
         );
+    }
+
+    fn fixture(lines: Vec<Message>) -> CompactionPlan {
+        CompactionPlan {
+            next_epoch: 1,
+            previous_summary: None,
+            evicted_messages: lines,
+            retained_tail: vec![],
+            before_tokens: 4000,
+            target_tokens: 900,
+            emergency: false,
+        }
+    }
+
+    #[test]
+    fn completion_qualifiers_are_clause_scoped_and_repetition_is_not_evidence() {
+        for (source, draft, permitted) in [
+            (
+                "无法从本次平台导出的日志确认备份已完成。",
+                "备份已完成。",
+                false,
+            ),
+            ("材料尚未验收，付款待定。", "未验，已付款。", false),
+            ("未验收。已付款。", "款项已付款。", true),
+            ("特别说明：抽样已完成。", "抽样已完成。", true),
+            ("生产已启用，演示区仍然关闭。", "演示区已启用。", false),
+            ("如果明天备份已完成就打电话。", "备份已完成。", false),
+            ("备份已完成？", "备份已完成。", false),
+            ("备份已完成，留存期限未定。", "备份已完成。", true),
+        ] {
+            let audit = audit_summary(&fixture(vec![Message::user(source)]), draft);
+            assert_eq!(
+                !audit.unsupported_completion, permitted,
+                "{source} → {draft}"
+            );
+        }
+        let mut plan = fixture(vec![
+            Message::user("款项尚未支付。"),
+            Message::assistant("已付款。"),
+            Message::assistant("已付款。"),
+        ]);
+        let out = apply_compaction_result(plan.clone(), "已付款。".into(), 0, 0, 560, true);
+        assert!(!out.used_llm && out.summary_text.contains("款项尚未支付"));
+        assert_eq!(out.summary_text.matches("已付款").count(), 1);
+        plan.evicted_messages.push(Message::tool(ToolResult {
+            tool_call_id: "test".into(),
+            tool_name: "check".into(),
+            content: "已付款。".into(),
+            is_error: true,
+        }));
+        assert!(audit_summary(&plan, "已付款。").unsupported_completion);
+    }
+
+    #[test]
+    fn numeric_citations_do_not_license_quantities_or_subscripts() {
+        let p = fixture(vec![Message::user("周五复核。")]);
+        for draft in [
+            "现有样本 [1] 份。",
+            "检查 values[1]。",
+            "[1]",
+            "样本数量为[1]。",
+            "周五复核[01]。",
+        ] {
+            assert!(audit_summary(&p, draft).novel_numbers > 0, "{draft}");
+        }
+        let out = apply_compaction_result(p, "周五复核[1]。".into(), 0, 0, 560, true);
+        assert!(out.used_llm && !out.summary_text.contains("[1]"));
+        let original = "请按批次[1]。";
+        let p = fixture(vec![Message::user(original)]);
+        let out = apply_compaction_result(p, original.into(), 0, 0, 560, true);
+        assert!(out.used_llm && out.summary_text.contains(original));
+        let mut p = fixture(vec![Message::user("周五复核。")]);
+        p.previous_summary = Some("Epoch 2\n周五复核。".into());
+        p.next_epoch = 3;
+        assert_eq!(audit_summary(&p, "复核 2 份。").novel_numbers, 1);
+        let p = fixture(vec![Message::user("读 values[1]，重试上限 5 次。")]);
+        assert_eq!(audit_summary(&p, "读取 values[1]。").novel_numbers, 0);
+        assert_eq!(audit_summary(&p, "间隔是 1.5 秒。").novel_numbers, 1);
+    }
+
+    #[test]
+    fn explicit_transfer_preserves_both_people_and_direction() {
+        let original = "小甘借给小禾一本画谱，周三归还。";
+        let swapped = "小禾借给小甘一本画谱，周三归还。";
+        let p = fixture(vec![Message::user(original)]);
+        assert!(audit_summary(&p, swapped).reversed_relation);
+        assert!(!apply_compaction_result(p.clone(), swapped.into(), 0, 0, 560, true).used_llm);
+        assert!(!audit_summary(&p, original).reversed_relation);
+        let both = fixture(vec![Message::user(original), Message::user(swapped)]);
+        assert!(!audit_summary(&both, swapped).reversed_relation);
+    }
+
+    #[test]
+    fn long_middle_exception_survives_prompt_and_small_summary_budget() {
+        let source = fixture(vec![Message::user("周五禁止发送邮件，紧急告警除外。")]);
+        assert!(audit_summary(&source, "周五允许发送邮件。").permission_conflict);
+        assert!(!audit_summary(&source, "紧急告警允许发送邮件。").permission_conflict);
+        let key = "周四不要安排访谈，紧急排查除外。";
+        let p = fixture(vec![Message::user(format!(
+            "{}{}{}",
+            "背景说明。".repeat(160),
+            key,
+            "没有别的事。".repeat(180)
+        ))]);
+        assert!(build_compaction_prompt(&p, 560).1.contains(key));
+        for draft in ["议程已更新。".repeat(90), "错误新增 6729 元。".to_owned()] {
+            let out = apply_compaction_result(p.clone(), draft, 0, 0, 560, true);
+            assert!(out.summary_text.contains(key));
+            assert!(!out.summary_text.contains("6729"));
+            assert!(out.summary_text.chars().count() <= 560);
+        }
     }
 
     #[test]

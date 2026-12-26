@@ -33,21 +33,26 @@ pub fn resuming(user: &str) -> bool {
         )
 }
 pub fn assent(user: &str) -> bool {
-    matches!(
-        plain(user),
-        "可以"
-            | "好"
-            | "好的"
-            | "行"
-            | "确认"
-            | "同意"
-            | "对"
-            | "是的"
-            | "就这样"
-            | "好啊"
-            | "嗯"
-            | "你自己处理吧"
-    )
+    crate::presence::acknowledgement(plain(user))
+        || matches!(
+            plain(user),
+            "可以"
+                | "好"
+                | "好的"
+                | "行"
+                | "确认"
+                | "同意"
+                | "对"
+                | "是的"
+                | "就这样"
+                | "好啊"
+                | "嗯"
+                | "你自己处理吧"
+                | "就按这个"
+                | "按你说的办"
+                | "就这么办"
+                | "可以的"
+        )
 }
 pub fn neutral_question(q: &str, answer: &str) -> bool {
     let q = q.trim();
@@ -104,10 +109,6 @@ fn conditional_action(body: &str) -> bool {
             "清空",
         ],
     )
-}
-
-pub fn is_conditional_proposal(body: &str) -> bool {
-    conditional_action(body)
 }
 
 pub fn proposal_status(offers: &[String]) -> Option<String> {
@@ -186,7 +187,40 @@ pub async fn offers_before(pool: &PgPool, id: Uuid, before: i64) -> Result<Vec<S
     }
     Ok(pending)
 }
+pub fn changes_state(tool: &str, args: &serde_json::Value) -> bool {
+    let op = args["action"].as_str().unwrap_or_default();
+    !matches!(
+        (tool, op),
+        ("read" | "time" | "ask" | "search", _)
+            | (
+                "memory",
+                "search"
+                    | "history"
+                    | "list"
+                    | "quotes"
+                    | "around"
+                    | "timeline"
+                    | "catalog"
+                    | "relations"
+            )
+            | ("todo", "read")
+            | ("remind", "list")
+    )
+}
+
 impl Track {
+    /// Before dispatch there cannot have been an effect. A newer user message
+    /// must not strand this reservation. Never reinsert deleted evidence.
+    pub async fn not_dispatched(&self, rows: &[Option<i64>]) -> Result<()> {
+        let ids = rows.iter().flatten().copied().collect::<Vec<_>>();
+        if ids.is_empty() {
+            return Ok(());
+        }
+        sqlx::query("UPDATE action_receipts SET state='error', evidence='', mutating=false WHERE session_id=$1 AND source_id=$2 AND id=ANY($3) AND state='unknown'")
+            .bind(self.session).bind(self.source).bind(&ids).execute(&self.pool).await?;
+        Ok(())
+    }
+
     pub async fn context(&self, user: &str) -> Result<String> {
         if !resuming(user) && !assent(user) {
             return Ok(String::new());
@@ -255,38 +289,14 @@ impl Track {
         Ok(())
     }
     pub async fn reserve(&self, tool: &str, args: &serde_json::Value, user: &str) -> Result<i64> {
-        let op = args["action"].as_str().unwrap_or_default();
-        let write = !matches!(
-            (tool, op),
-            ("read" | "time" | "ask" | "search", _)
-                | (
-                    "memory",
-                    "search"
-                        | "history"
-                        | "list"
-                        | "quotes"
-                        | "around"
-                        | "timeline"
-                        | "catalog"
-                        | "relations"
-                )
-                | ("todo", "read")
-                | ("remind", "list")
-        );
+        let write = changes_state(tool, args);
         let fp = Sha256::digest(serde_json::to_vec(&(tool, args))?).to_vec();
         let mut tx = self.pool.begin().await?;
         self.lock_source(&mut tx).await?;
         if write {
-            if assent(user) {
-                let local_surface = matches!(self.channel.as_str(), "repl" | "tui" | "desktop");
-                let allowed_single = if local_surface {
-                    let offers = offers_before(&self.pool, self.session, self.source).await?;
-                    offers.len() == 1 && conditional_action(&offers[0])
-                } else {
-                    false
-                };
-                ensure!(allowed_single, "简短确认不能授权未绑定的操作");
-            }
+            // A quote of an earlier suggestion is not a capability. Typed
+            // approvals are consumed before entering the free-form tool loop.
+            ensure!(!assent(user), "简短回应没有绑定到这项变更，未执行");
             let conflict:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM action_receipts WHERE session_id=$1 AND mutating AND fingerprint=$2
                 AND (source_id=$3 OR state='unknown' OR ($4 AND created_at>now()-interval '30 days')))")
                 .bind(self.session).bind(&fp).bind(self.source).bind(resuming(user)).fetch_one(&mut *tx).await?;
@@ -312,7 +322,7 @@ impl Track {
             .collect::<String>();
         let mut tx = self.pool.begin().await?;
         self.lock_source(&mut tx).await?;
-        let n=sqlx::query("UPDATE action_receipts SET state=$1,evidence=$2 WHERE id=$3 AND session_id=$4 AND source_id=$5")
+        let n=sqlx::query("UPDATE action_receipts SET state=$1,evidence=$2 WHERE id=$3 AND session_id=$4 AND source_id=$5 AND state='unknown'")
             .bind(state).bind(evidence).bind(row).bind(self.session).bind(self.source).execute(&mut *tx).await?.rows_affected();
         tx.commit().await?;
         ensure!(n == 1, "原始请求已撤回，停止旧任务");
@@ -436,6 +446,21 @@ mod tests {
         assert!(ungrounded("我已经改好了，并发调成了 3。"));
     }
     #[test]
+    fn short_acknowledgements_cannot_authorize_an_unbound_tool() {
+        for msg in ["好的！", "嗯", "收到", "可以。", "OK", "👌", "就这么办"] {
+            assert!(assent(msg));
+        }
+        assert!(changes_state(
+            "memory",
+            &serde_json::json!({"action":"add"})
+        ));
+        assert!(!changes_state(
+            "memory",
+            &serde_json::json!({"action":"quotes"})
+        ));
+        assert!(changes_state("new_tool", &serde_json::json!({})));
+    }
+    #[test]
     fn proposed_actions_do_not_become_effects_by_generated_wording() {
         assert!(proposal_status(&["等你回来聊。".into()]).is_none());
         let a = "等你点头再提交这份表格。".to_string();
@@ -475,6 +500,11 @@ mod tests {
             source,
         };
         let args = serde_json::json!({"path":"a"});
+        let never = t
+            .reserve("edit", &serde_json::json!({"path":"never"}), "明确修改")
+            .await
+            .unwrap();
+        assert!(t.reserve("edit", &args, "可以").await.is_err());
         let write = t.reserve("write", &args, "保存").await.unwrap();
         assert!(t.reserve("write", &args, "保存").await.is_err());
         t.finish(write, "returned 419", false, false).await.unwrap();
@@ -490,6 +520,28 @@ mod tests {
                 .await
                 .unwrap(),
         };
+        let prior = Track {
+            pool: pool.clone(),
+            session,
+            source,
+            channel: "repl".into(),
+        };
+        prior
+            .not_dispatched(&[Some(never), Some(write)])
+            .await
+            .unwrap();
+        let states: Vec<String> =
+            sqlx::query_scalar("SELECT state FROM action_receipts WHERE session_id=$1 ORDER BY id")
+                .bind(session)
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(states, ["error", "returned", "unknown"]);
+        let retried = next
+            .reserve("edit", &serde_json::json!({"path":"never"}), "继续")
+            .await
+            .unwrap();
+        next.not_dispatched(&[Some(retried)]).await.unwrap();
         let note = next.context("继续").await.unwrap();
         assert!(note.contains("419") && note.contains("松林") && note.contains("unknown"));
         assert!(next.reserve("edit", &args, "编辑").await.is_err());

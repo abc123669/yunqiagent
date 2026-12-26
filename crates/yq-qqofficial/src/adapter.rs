@@ -54,6 +54,9 @@ pub struct OfficialMessage {
     pub timestamp: Option<DateTime<FixedOffset>>,
     /// @提及列表
     pub mentions: Vec<Mention>,
+    /// A directed group dispatch can omit the redundant mentions array.
+    #[serde(default)]
+    pub directed_group: bool,
     /// An opaque reference is useful only within this exact conversation.
     #[serde(default)]
     pub reference: Option<String>,
@@ -120,6 +123,12 @@ impl OfficialMessage {
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
 
+        // A group-bearing envelope must never be downgraded to private
+        // routing. In particular, never mix a group target with a C2C key.
+        if scene == Scene::C2c && group_openid.is_some() {
+            return None;
+        }
+
         // 发送者：群/C2C 在 author.member_openid；频道在 author.id
         let user_openid = data
             .get("author")
@@ -152,6 +161,7 @@ impl OfficialMessage {
             user_openid,
             timestamp,
             mentions,
+            directed_group: matches!(event_type, EventType::GroupAtMessageCreate),
             reference,
         })
     }
@@ -244,12 +254,12 @@ pub fn strip_mentions(text: &str) -> String {
 /// 判断一条官方消息是否应当触发 Agent。
 ///
 /// 规则：
-///   · 群聊：仅当 `mentions` 里包含机器人时响应
+///   · 群聊：定向事件，或公开事件里明确提及机器人时响应
 ///     （公域群机器人会推送**所有**群消息，必须过滤）
 ///   · 私聊：直接响应
 pub fn should_respond(msg: &OfficialMessage) -> bool {
     match msg.scene {
-        Scene::Group => msg.mentions_bot(),
+        Scene::Group => msg.directed_group || msg.mentions_bot(),
         Scene::C2c => true,
         Scene::Guild => msg.mentions_bot(),
     }
@@ -328,6 +338,18 @@ mod tests {
         assert_eq!(strip_mentions("<abc> 保留"), "<abc> 保留");
         assert_eq!(strip_mentions("<@!1> 去掉"), " 去掉");
         assert_eq!(strip_mentions("a <@2> b"), "a  b");
+    }
+
+    #[test]
+    fn directed_group_event_does_not_require_duplicate_mention_metadata() {
+        let mut event = group_payload();
+        event.as_object_mut().unwrap().remove("mentions");
+        event["content"] = json!("继续");
+        let group = OfficialMessage::from_event(EventType::GroupAtMessageCreate, &event).unwrap();
+        assert!(should_respond(&group));
+        let public = OfficialMessage::from_event(EventType::GroupMessageCreate, &event).unwrap();
+        assert!(!should_respond(&public));
+        assert!(OfficialMessage::from_event(EventType::C2cMessageCreate, &event).is_none());
     }
 
     #[test]

@@ -47,6 +47,9 @@ pub struct IncomingMessage {
     pub message_id: Option<i64>,
     /// IDs of same-speaker follow-up fragments admitted into this turn.
     pub merged_ids: Vec<i64>,
+    /// Exact text partitions, populated only when combining multiple events.
+    /// A message may already contain newlines, so a join cannot be reversed.
+    pub fragments: Vec<(Option<i64>, String)>,
 }
 
 impl IncomingMessage {
@@ -88,6 +91,7 @@ impl Router {
             references: elements.references,
             message_id: event.message_id,
             merged_ids: Vec::new(),
+            fragments: Vec::new(),
         })
     }
 

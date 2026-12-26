@@ -287,8 +287,15 @@ impl KenkinConfig {
 impl AppConfig {
     /// yunqiagent 配置目录：`~/.yunqiagent`。
     pub fn home_dir() -> PathBuf {
-        let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-        PathBuf::from(home).join(".yunqiagent")
+        Self::configured_home().unwrap_or_else(|| PathBuf::from(".yunqiagent"))
+    }
+
+    pub fn configured_home() -> Option<PathBuf> {
+        ["HOME", "USERPROFILE"].into_iter().find_map(|key| {
+            std::env::var_os(key)
+                .filter(|value| !value.to_string_lossy().trim().is_empty())
+                .map(|value| PathBuf::from(value).join(".yunqiagent"))
+        })
     }
 
     /// 配置文件路径：`~/.yunqiagent/config.toml`。

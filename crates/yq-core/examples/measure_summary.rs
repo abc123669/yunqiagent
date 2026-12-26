@@ -29,7 +29,7 @@ fn main() {
         println!(
             "{}",
             json!({"system":system,"user":user,"applied":result.summary_text,"semantic":result.used_llm,
-            "missing":audit.missing,"new_numbers":audit.novel_numbers,"unsupported":audit.unsupported_completion})
+            "missing":audit.missing,"new_numbers":audit.novel_numbers,"unsupported":audit.unsupported_completion,"reversed":audit.reversed_relation,"permission_conflict":audit.permission_conflict})
         );
     }
 }

@@ -192,7 +192,52 @@ impl DeliveryLedger {
         self.owner_boot
     }
 
-    /// 登记一条「待发送」的回复。返回行 ID。
+    /// Only a still-live draft in this authenticated session can create a
+    /// durable retry. The state lock serializes registration with erasure.
+    pub async fn record_draft(
+        &self,
+        chat_key: &str,
+        scene: &str,
+        target: &str,
+        reply_to: Option<&str>,
+        content: &str,
+        source: (uuid::Uuid, i64),
+    ) -> Result<i64, LedgerError> {
+        let mut tx = self.pool.begin().await?;
+        let valid = sqlx::query_scalar::<_, i64>(
+            "SELECT revision FROM conversation_state
+            WHERE session_id=$1 AND reminder_key=$2 AND channel='qqofficial' FOR SHARE",
+        )
+        .bind(source.0)
+        .bind(chat_key)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if valid.is_none() {
+            return Err(LedgerError::LostClaim);
+        }
+        let row = sqlx::query_scalar(
+            "INSERT INTO delivery_ledger
+            (chat_key,scene,target,reply_to_msg_id,content,state,owner_boot)
+            SELECT $1,$2,$3,$4,$5,'pending',$6 FROM sessions
+            WHERE session_id=$7 AND id=$8 AND role='qq_pending' RETURNING id",
+        )
+        .bind(chat_key)
+        .bind(scene)
+        .bind(target)
+        .bind(reply_to)
+        .bind(content)
+        .bind(self.owner_boot)
+        .bind(source.0)
+        .bind(source.1)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(LedgerError::LostClaim)?;
+        tx.commit().await?;
+        Ok(row)
+    }
+
+    /// Prepare a legacy unlinked row to exercise upgrade and recovery.
+    #[cfg(test)]
     pub async fn record_pending(
         &self,
         chat_key: &str,
@@ -224,7 +269,11 @@ impl DeliveryLedger {
         let result=sqlx::query(
             "UPDATE delivery_ledger
                 SET state = 'attempting', attempts = attempts + 1, updated_at = now()
-              WHERE id = $1 AND owner_boot=$2 AND state IN ('pending','attempting','failed') AND attempts < 3",
+              WHERE id = $1 AND owner_boot=$2 AND state IN ('pending','attempting','failed') AND attempts < 3
+              AND NOT EXISTS(SELECT FROM conversation_state c JOIN conversation_epochs e
+                ON e.scope='conversation:qqofficial:'||c.session_id::text
+                WHERE c.channel='qqofficial' AND c.reminder_key=delivery_ledger.chat_key
+                AND e.epoch>0 AND e.changed>=delivery_ledger.created_at)",
         )
         .bind(id).bind(self.owner_boot)
         .execute(&self.pool)
@@ -278,6 +327,10 @@ impl DeliveryLedger {
                 SELECT id FROM delivery_ledger
                 WHERE owner_boot <> $1 AND updated_at < now() - interval '120 seconds'
                 AND state IN ('pending','attempting','failed')
+                AND NOT EXISTS(SELECT FROM conversation_state c JOIN conversation_epochs e
+                  ON e.scope='conversation:qqofficial:'||c.session_id::text
+                  WHERE c.channel='qqofficial' AND c.reminder_key=delivery_ledger.chat_key
+                  AND e.epoch>0 AND e.changed>=delivery_ledger.created_at)
                 ORDER BY id LIMIT 50 FOR UPDATE SKIP LOCKED
              ), claimed AS (
                 UPDATE delivery_ledger d SET owner_boot=$1, updated_at=now()
@@ -394,6 +447,56 @@ mod tests {
             winner.mark_failed(id).await,
             Err(LedgerError::LostClaim)
         ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires fresh YQ_TEST_DATABASE_URL"]
+    async fn qq_forgetting_retires_only_the_bound_speakers_delivery() -> anyhow::Result<()> {
+        let pool = yq_db::connect(&std::env::var("YQ_TEST_DATABASE_URL")?).await?;
+        yq_db::run_migrations(&pool).await?;
+        let ledger = DeliveryLedger::new(pool.clone());
+        let mut sample = Vec::new();
+        for who in ["member_a", "member_b"] {
+            let key = crate::qq_turn::principal("qqgroup:room".into(), Some(who));
+            let id = uuid::Uuid::new_v4();
+            crate::qq_turn::ensure_binding(&pool, id, "qqofficial", &key).await?;
+            let draft = sqlx::query_scalar(
+                "INSERT INTO sessions(session_id,role,content)
+                VALUES($1,'qq_pending','白桦纹样') RETURNING id",
+            )
+            .bind(id)
+            .fetch_one(&pool)
+            .await?;
+            let row = ledger
+                .record_draft(
+                    &key,
+                    "group",
+                    "room",
+                    Some("incoming"),
+                    "白桦纹样",
+                    (id, draft),
+                )
+                .await?;
+            sample.push((id, key, draft, row));
+        }
+        let (id, key, draft, row) = &sample[0];
+        crate::continuity::memory_command(&pool, *id, "qqofficial", "/忘记 白桦纹样").await?;
+        assert!(ledger.mark_attempting(*row).await.is_err());
+        assert!(
+            ledger
+                .record_draft(key, "group", "room", None, "白桦纹样", (*id, *draft))
+                .await
+                .is_err()
+        );
+        let remaining =
+            sqlx::query_scalar::<_, i64>("SELECT id FROM delivery_ledger WHERE id=ANY($1)")
+                .bind(vec![*row, sample[1].3])
+                .fetch_all(&pool)
+                .await?;
+        assert_eq!(remaining, vec![sample[1].3]);
+        ledger.mark_attempting(sample[1].3).await?;
+        ledger.mark_delivered(sample[1].3).await?;
         Ok(())
     }
 
