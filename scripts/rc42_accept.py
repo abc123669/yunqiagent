@@ -1,7 +1,7 @@
 """Windows E2E: fresh disposable PG only. Provider is either scripted or a local Ollama model.
 Run with python -B scripts/rc42_accept.py executable evidence.json [--real].
 All generated workspaces, users and traffic are synthetic. No external platform."""
-import asyncio, hashlib, json, os, subprocess as sp, sys, tempfile, threading, uuid, time
+import datetime, asyncio, hashlib, json, os, subprocess as sp, sys, tempfile, threading, uuid, time
 from pathlib import Path
 from http.server import ThreadingHTTPServer
 from rc4_qq_crosscheck import chat,event,serve,Local
@@ -255,6 +255,9 @@ def pressure(limit,n):
     check(str(limit)+'_cache_invalidated',not db.execute("SELECT 1 FROM sessions WHERE session_id=%s AND tool_calls ? 'compact'",(session,)).fetchall())
 
 async def qq():
+    today=datetime.date.today()
+    due=today+datetime.timedelta(days=7-today.weekday()+2)
+    wrong=datetime.datetime.combine(due-datetime.timedelta(days=1),datetime.time(8)).astimezone().isoformat()
     queue=asyncio.Queue()
     async def peer(ws):
         await queue.put(ws)
@@ -274,7 +277,7 @@ async def qq():
             await one(22,100,'记住：我的猫叫团子，右耳有个小黑点。')
             await ws.send(event(11,101,'对了下周三我要出差'))
             await asyncio.sleep(.06)
-            await one(11,102,'记得别忘了提醒我带英标转接头',tool('remind',action='add',content='带英标转接头',when='+4d',channel='both'))
+            await one(11,102,'记得别忘了提醒我带英标转接头',tool('remind',action='add',content='带英标转接头',when=wrong,channel='both',repeat='weekly',weekday='wed'))
             await one(11,103,'帮我往待办清单里加一项：周二晚上核对相机电池。',tool('todo',action='write',items=[{'text':'核对相机电池（周二晚上）'}]))
             await one(11,104,'帮我往待办里加一项：核对相机电池',tool('todo',action='write',items=[{'text':'核对相机电池'}]))
             await one(11,105,'我的猫叫什么名字？',tool('memory',action='search',query='猫'), '@empty','我没找到你家猫的名字。')
@@ -305,6 +308,9 @@ async def qq():
         todos=db.execute("SELECT todos FROM conversation_state WHERE reminder_key='private:11'").fetchone()
         notes=db.execute("SELECT content FROM memories WHERE scope LIKE 'conversation:onebot:%'").fetchall()
         report['qq_db']=dict(reminders=reminders,todos=todos,notes=notes)
+        due_rows=db.execute("SELECT due_at,repeat_rule FROM life_reminders WHERE session_key='private:11'").fetchall()
+        report['verified_due']=dict(expected_day=due.isoformat(),rows=[[v.astimezone().isoformat(),r] for v,r in due_rows])
+        check('day_and_no_repeat',len(due_rows)==1 and due_rows[0][0].astimezone().date()==due and not due_rows[0][1])
         check('two_todos',todos and [v['text'] for v in todos[0]]==['周二晚上核对相机电池','核对相机电池'])
         check('reminder_owner',all(r[3]=='qq' for r in reminders) and len(reminders)==2 and any(r[0]=='private:11' and '转接头' in r[1] for r in reminders) and any(r[0]=='private:22' and '喝水' in r[1] for r in reminders))
         check('notes_owner','团子' in str(notes) and '画夹' not in str(notes))

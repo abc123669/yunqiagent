@@ -1789,6 +1789,13 @@ impl Agent {
                     break;
                 }
                 for item in &mut items {
+                    if policy.remind && item.call.tool == "remind" {
+                        crate::confirm::bind_calendar_day(
+                            user,
+                            &mut item.call.arguments,
+                            chrono::Local::now(),
+                        );
+                    }
                     if item.call.tool == "remind"
                         && item.call.arguments["action"] == "add"
                         && item.call.arguments["channel"] == "both"

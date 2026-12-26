@@ -75,6 +75,91 @@ pub fn propose(t: &str, todos: &[TodoItem]) -> Option<usize> {
     let i = index_for(t, todos)?;
     (todos[i].status != TodoStatus::Done).then_some(i)
 }
+/// Resolve one explicit calendar weekday using the same local clock as
+/// the prompt. Do not reinterpret an offset, a recurring schedule or two dates.
+pub fn bind_calendar_day(user: &str, args: &mut Value, now: chrono::DateTime<chrono::Local>) {
+    use chrono::{Datelike, Days, Local, TimeZone};
+    if args["action"] != "add"
+        || contains(
+            user,
+            &[
+                "每",
+                "提前",
+                "之前",
+                "前一",
+                "前晚",
+                "天前",
+                "日后",
+                "天后",
+                "分钟",
+                "小时",
+                "明天",
+                "今晚",
+                "今天",
+                "后天",
+                "下下",
+                "上周",
+                "上星期",
+                "上礼拜",
+                "改到",
+                "改为",
+                "不是",
+                "时区",
+                "月",
+                "UTC",
+                "GMT",
+            ],
+        )
+    {
+        return;
+    }
+    let mut days = ["周", "星期", "礼拜"].into_iter().flat_map(|marker| {
+        user.match_indices(marker).filter_map(move |(pos, _)| {
+            let d = match user[pos + marker.len()..].chars().next()? {
+                '一' | '1' => 0,
+                '二' | '2' => 1,
+                '三' | '3' => 2,
+                '四' | '4' => 3,
+                '五' | '5' => 4,
+                '六' | '6' => 5,
+                '日' | '天' | '7' => 6,
+                _ => return None,
+            };
+            Some((user[..pos].ends_with('下'), d))
+        })
+    });
+    let Some((true, weekday)) = days.next() else {
+        return;
+    };
+    if days.next().is_some() {
+        return;
+    }
+    let Some(parsed) = args["when"]
+        .as_str()
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+    else {
+        return;
+    };
+    let date = now.date_naive().checked_add_days(Days::new(
+        7 + weekday - u64::from(now.weekday().num_days_from_monday()),
+    ));
+    let Some(at) = date.and_then(|day| {
+        Local
+            .from_local_datetime(&day.and_time(parsed.with_timezone(&Local).time()))
+            .single()
+    }) else {
+        return;
+    };
+    args["when"] = json!(at.to_rfc3339());
+    // A single next-week date does not authorize any recurring delivery.
+    if args["repeat"] == "weekly" {
+        args["repeat"] = json!("none");
+        if let Some(o) = args.as_object_mut() {
+            o.remove("weekday");
+        }
+    }
+}
+
 /// A reminder may omit separators and a polite prefix, but may not
 /// introduce a recipient or reconstruct an unrelated action from fragments.
 pub fn reminder_supported(user: &str, content: &str) -> bool {
@@ -256,6 +341,48 @@ mod tests {
             })
             .collect()
     }
+    #[test]
+    fn local_calendar_rollover_does_not_create_a_recurring_job() {
+        use chrono::{Local, TimeZone};
+        let now = Local
+            .with_ymd_and_hms(2025, 12, 28, 12, 0, 0)
+            .single()
+            .unwrap();
+        let wrong = Local
+            .with_ymd_and_hms(2025, 12, 30, 9, 30, 0)
+            .single()
+            .unwrap();
+        let raw =
+            json!({"action":"add","repeat":"weekly","weekday":"fri","when":wrong.to_rfc3339()});
+        for text in [
+            "下周五提醒我还书",
+            "请在下星期五提醒我还书",
+            "下礼拜五记得提醒我还书",
+        ] {
+            let mut args = raw.clone();
+            bind_calendar_day(text, &mut args, now);
+            assert!(
+                args["when"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("2026-01-02T09:30:00")
+            );
+            assert_eq!(args["repeat"], "none");
+            assert!(args.get("weekday").is_none());
+        }
+        for text in [
+            "下周五有会，周二提醒我",
+            "下周五之前提醒我",
+            "每周五提醒我",
+            "下周五要去，提前两天提醒我",
+            "明天提醒我下周五有会",
+        ] {
+            let mut args = raw.clone();
+            bind_calendar_day(text, &mut args, now);
+            assert_eq!(args, raw);
+        }
+    }
+
     #[test]
     fn append_is_bound_to_the_user_and_preserves_status() {
         let mut old = sample();
