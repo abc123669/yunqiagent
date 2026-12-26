@@ -347,8 +347,7 @@ pub async fn ensure_binding(pool: &PgPool, id: Uuid, channel: &str, key: &str) -
     let mut tx = pool.begin().await?;
     let claimed = sqlx::query(
         "INSERT INTO conversation_state(session_id,channel,reminder_key)
-        VALUES($1,$2,$3) ON CONFLICT(session_id) DO UPDATE SET reminder_key=EXCLUDED.reminder_key
-        WHERE conversation_state.channel=$2 AND conversation_state.reminder_key IS NULL",
+        VALUES($1,$2,$3) ON CONFLICT(session_id) DO NOTHING",
     )
     .bind(id)
     .bind(channel)
@@ -369,14 +368,20 @@ pub async fn ensure_binding(pool: &PgPool, id: Uuid, channel: &str, key: &str) -
             .await?,
             "QQ 会话绑定冲突，请核对数据库与会话映射备份"
         );
-    } else if private && owner.is_none() {
-        // Only an original private key is eligible. Never claim old shared
-        // group data. The source and its new binding commit together.
-        sqlx::query("UPDATE memories SET scope=$1 WHERE scope=$2")
-            .bind(format!("conversation:{channel}:{id}"))
-            .bind(format!("conversation:{key}"))
-            .execute(&mut *tx)
-            .await?;
+    } else {
+        // New empty UUIDs may be initialized. Never infer ownership of
+        // pre-existing history or private legacy data from a JSON file alone.
+        let occupied: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM sessions WHERE session_id=$1)
+            OR EXISTS(SELECT FROM memories WHERE scope=$2 OR ($3 AND scope=$4))",
+        )
+        .bind(id)
+        .bind(format!("conversation:{channel}:{id}"))
+        .bind(private)
+        .bind(format!("conversation:{key}"))
+        .fetch_one(&mut *tx)
+        .await?;
+        anyhow::ensure!(!occupied, "旧会话尚未验证归属，请从隔离副本核对后显式迁移");
     }
     tx.commit().await?;
     Ok(())
@@ -726,6 +731,17 @@ mod tests {
             ("onebot", "private:113", "private:114"),
             ("qqofficial", "qqc2c:member_a", "qqc2c:member_b"),
         ] {
+            let orphan = Uuid::new_v4();
+            sqlx::query("INSERT INTO sessions(session_id,role,content) VALUES ($1,'user','old unmapped history')").bind(orphan).execute(&pool).await?;
+            assert!(ensure_binding(&pool, orphan, channel, first).await.is_err());
+            assert!(
+                !sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(SELECT FROM conversation_state WHERE session_id=$1)"
+                )
+                .bind(orphan)
+                .fetch_one(&pool)
+                .await?
+            );
             let id = Uuid::new_v4();
             let (a, b) = tokio::join!(
                 ensure_binding(&pool, id, channel, first),

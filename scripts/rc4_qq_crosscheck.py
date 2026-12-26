@@ -80,6 +80,8 @@ async def run(binary, env, root, db, provider):
     insert = "INSERT INTO sessions(session_id,role,content) VALUES (%s,'user',%s)"
     db.execute(insert, (mappings["private:11"], "ORIGINAL-11"))
     db.execute("INSERT INTO memories(scope,kind,content) VALUES ('conversation:private:11','user','CARD-11')")
+    # A local file alone cannot prove that an unbound historical UUID
+    # belongs to this caller. Only an independently verified mapping can.
     # Simulate a stale sessions.json restored from a different backup.
     wrong = mappings["private:22"]
     db.execute(insert, (wrong, "OWNER-99"))
@@ -129,6 +131,12 @@ async def run(binary, env, root, db, provider):
                     "quote_injected":"引用或转发" in provider.seen[-1],
                     "accepted":db.execute("SELECT count(*) FROM sessions WHERE role='assistant' AND tool_calls->>'delivery'='accepted'").fetchone()[0]==2}
         async with boot() as ws:
+            orphan=await chat(ws, 11, 901, "/compress")
+            results["unbound_history_blocked"]=bool(orphan) and "ORIGINAL-11" not in orphan
+            # Stage the explicit mapping and the scoped memory exactly as the
+            # verified two-database import does. Do not modify an existing binding.
+            db.execute("INSERT INTO conversation_state(session_id,channel,reminder_key) VALUES (%s,'onebot','private:11') ON CONFLICT DO NOTHING",(mappings["private:11"],))
+            db.execute("UPDATE memories SET scope=%s WHERE scope='conversation:private:11'",("conversation:onebot:"+mappings["private:11"],))
             results["legacy_private_memory"] = "CARD-11" in (await chat(ws, 11, 1, "/记忆") or "")
             results["legacy_uuid"] = "ORIGINAL-11" in (await chat(ws, 11, 2, "/compress") or "")
             a = await chat(ws, 22, 3, "/记忆")
