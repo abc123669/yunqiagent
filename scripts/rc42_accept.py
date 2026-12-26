@@ -198,7 +198,7 @@ def independent():
     check('ambiguous_envelope_rejected',src.read_bytes()=='缩进\n\tright\n'.encode())
     case('copy_failure','<tool_call>{"tool":"write","arguments":{"copy_from":"box.txt","path":"missing/out.dat","content":"conflict"}}</tool_call><tool_call>{"tool":"write","arguments":{"path":"box.txt","content":"wrong"}}</tool_call>')
     desktop(key,'先原样备份再覆盖，不要跳过备份')
-    check('stop_after_failed_copy',src.read_bytes()=='缩进\\n\\tright\\n'.encode() and len(s.requests)==1)
+    check('stop_after_failed_copy',src.read_bytes()=='缩进\n\tright\n'.encode() and len(s.requests)==1)
     case('partial_tool',tool('write',path='never.txt',content='incomplete'))
     desktop(key,'测试不完整的工具回复')
     check('length_blocks_tool',not (work/'never.txt').exists())
