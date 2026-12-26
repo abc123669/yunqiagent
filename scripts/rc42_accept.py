@@ -111,7 +111,7 @@ def files():
     bak=target.with_suffix('.conf.bak')
     check('explicit_copy',bak.is_file() and bak.read_bytes()==initial.encode())
     if REAL:return
-    case('files_binary',tool('write',path='notes/raw.bak',copy_from='notes/raw.dat'))
+    case('files_binary',tool('write',path='notes/raw.bak',copy_from='notes/raw.dat',content=''))
     raw=work/'notes/raw.dat';raw.write_bytes(bytes(range(256))*128)
     desktop(key,'把 notes/raw.dat 原样备份到 notes/raw.bak')
     check('binary_copy',raw.with_suffix('.bak').is_file() and raw.with_suffix('.bak').read_bytes()==raw.read_bytes())
@@ -196,6 +196,9 @@ def independent():
     case('envelope_conflict',tool('write',tool='read',arguments=dict(path='box.txt',content='not admitted')))
     desktop(key,'再核对一遍文件内容。')
     check('ambiguous_envelope_rejected',src.read_bytes()=='缩进\n\tright\n'.encode())
+    case('copy_failure','<tool_call>{"tool":"write","arguments":{"copy_from":"box.txt","path":"missing/out.dat","content":"conflict"}}</tool_call><tool_call>{"tool":"write","arguments":{"path":"box.txt","content":"wrong"}}</tool_call>')
+    desktop(key,'先原样备份再覆盖，不要跳过备份')
+    check('stop_after_failed_copy',src.read_bytes()=='缩进\\n\\tright\\n'.encode() and len(s.requests)==1)
     case('partial_tool',tool('write',path='never.txt',content='incomplete'))
     desktop(key,'测试不完整的工具回复')
     check('length_blocks_tool',not (work/'never.txt').exists())

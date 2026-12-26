@@ -134,10 +134,13 @@ pub fn bind_calendar_day(user: &str, args: &mut Value, now: chrono::DateTime<chr
     if days.next().is_some() {
         return;
     }
-    let Some(parsed) = args["when"]
-        .as_str()
-        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-    else {
+    let Some(parsed) = args["when"].as_str().and_then(|s| {
+        let last = s.trim().chars().last()?;
+        if !last.is_ascii() {
+            return None;
+        }
+        yq_life::reminders::parse_due_time(s, now.with_timezone(&chrono::Utc)).ok()
+    }) else {
         return;
     };
     let date = now.date_naive().checked_add_days(Days::new(
@@ -370,6 +373,15 @@ mod tests {
             assert_eq!(args["repeat"], "none");
             assert!(args.get("weekday").is_none());
         }
+        let mut relative = json!({"action":"add","repeat":"weekly","when":"in 3d"});
+        bind_calendar_day("下周五提醒我还书", &mut relative, now);
+        assert!(
+            relative["when"]
+                .as_str()
+                .unwrap()
+                .starts_with("2026-01-02T12:00:00")
+        );
+        assert_eq!(relative["repeat"], "none");
         for text in [
             "下周五有会，周二提醒我",
             "下周五之前提醒我",

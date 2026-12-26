@@ -1291,6 +1291,11 @@ impl Agent {
             merged_context
         };
         let mut merged_context = merged_context;
+        if conversation.is_some_and(|policy| policy.recall) {
+            merged_context.push_str(
+                "\n个人事实以本人原话或已确认记忆为准，缺少依据时先查本会话，未找到就直说，不猜。",
+            );
+        }
         if let Some(track) = track {
             let evidence = track.context(user).await?;
             if !evidence.is_empty() {
@@ -1318,7 +1323,7 @@ impl Agent {
         let mut resumed_stream = false;
         let mut prefix_hash = None;
         let mut final_only = false;
-        for iteration in 0..self.config.max_iterations {
+        'generation: for iteration in 0..self.config.max_iterations {
             if let Some(status) = proposal_status.as_ref() {
                 final_text = status.clone();
                 break;
@@ -1753,6 +1758,21 @@ impl Agent {
                     .collect()
             };
 
+            // Native schemas sometimes fill optional string fields with empty
+            // defaults. For a named copy source, never interpret an empty
+            // placeholder as a competing instruction to truncate the file.
+            for item in &mut items {
+                let args = &mut item.call.arguments;
+                if item.call.tool == "write"
+                    && args["copy_from"]
+                        .as_str()
+                        .is_some_and(|v| !v.trim().is_empty())
+                    && (args["content"].is_null() || args["content"] == "")
+                    && let Some(obj) = args.as_object_mut()
+                {
+                    obj.remove("content");
+                }
+            }
             if response.finish_reason().as_deref() == Some("length") && !items.is_empty() {
                 final_text = "工具请求被输出上限截断，未执行这批操作。".into();
                 break;
@@ -2264,6 +2284,16 @@ impl Agent {
                         result.is_error,
                         was_interrupted,
                     ));
+
+                    // A failed prerequisite cannot be followed by the rest of
+                    // a batch, even if each later edit has its own rollback copy.
+                    if it.call.tool == "write"
+                        && it.call.arguments.get("copy_from").is_some()
+                        && (result.is_error || was_interrupted)
+                    {
+                        final_text="没有成功创建指定的备份，已经停止后续操作。请核对原文件和备份路径，已有副本不会被覆盖。".into();
+                        break 'generation;
+                    }
 
                     // 简短通知（不含完整参数/结果）
                     let args_summary = summarize_args(&it.call.arguments);
