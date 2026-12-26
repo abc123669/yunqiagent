@@ -41,8 +41,13 @@ pub struct Event {
     pub raw_message: Option<String>,
 
     /// 消息 ID
-    #[serde(default)]
+    #[serde(default, deserialize_with = "optional_id")]
     pub message_id: Option<i64>,
+}
+
+fn optional_id<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<i64>, D::Error> {
+    let id = serde_json::Value::deserialize(de)?;
+    Ok(id.as_i64().or_else(|| id.as_str()?.parse().ok()))
 }
 
 impl Event {
@@ -69,7 +74,7 @@ pub struct SendGroupMsg {
     pub group_id: i64,
     /// 消息内容（纯字符串）
     pub message: String,
-    /// 是否忽略机器人自身
+    /// 作为纯文本发送，不执行 CQ 码
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_escape: Option<bool>,
 }
@@ -81,7 +86,7 @@ pub struct SendPrivateMsg {
     pub user_id: i64,
     /// 消息内容
     pub message: String,
-    /// 是否忽略机器人自身
+    /// 作为纯文本发送，不执行 CQ 码
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_escape: Option<bool>,
 }
@@ -104,7 +109,7 @@ impl Action {
         let p = SendGroupMsg {
             group_id,
             message: message.into(),
-            auto_escape: Some(false),
+            auto_escape: Some(true),
         };
         Self {
             action: "send_group_msg".to_string(),
@@ -118,7 +123,7 @@ impl Action {
         let p = SendPrivateMsg {
             user_id,
             message: message.into(),
-            auto_escape: Some(false),
+            auto_escape: Some(true),
         };
         Self {
             action: "send_private_msg".to_string(),

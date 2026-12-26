@@ -1,0 +1,23 @@
+CREATE OR REPLACE FUNCTION yq_forget_source() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    -- An acknowledgement updates a delivery field only. A longer prefix,
+    -- changed role, reassignment or any other evidence still invalidates.
+    IF TG_OP='UPDATE' AND OLD.role=NEW.role AND OLD.session_id=NEW.session_id
+       AND OLD.id=NEW.id AND OLD.content IS NOT DISTINCT FROM NEW.content
+       AND (CASE WHEN jsonb_typeof(OLD.tool_calls)='object' AND jsonb_typeof(NEW.tool_calls)='object'
+                THEN (OLD.tool_calls-'delivery') = (NEW.tool_calls-'delivery')
+                ELSE false END) THEN
+        RETURN NULL;
+    END IF;
+    IF OLD.role IN ('user','assistant','tool') THEN
+        DELETE FROM memories WHERE kind='session_summary'
+        AND scope IN ('conversation:api:'||OLD.session_id,'conversation:tg:'||OLD.session_id,
+                      'conversation:feishu:'||OLD.session_id,'conversation:repl:'||OLD.session_id,
+                      'conversation:onebot:'||OLD.session_id,'conversation:qqofficial:'||OLD.session_id);
+        UPDATE conversation_state SET revision=revision+1 WHERE session_id=OLD.session_id;
+        IF TG_OP='UPDATE' THEN
+            DELETE FROM qq_message_sources WHERE source_id=OLD.id;
+        END IF;
+    END IF;
+    RETURN NULL;
+END $$;

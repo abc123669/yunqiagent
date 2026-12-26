@@ -6,7 +6,16 @@
 //!
 //! 解耦要点：本模块**只做协议收发**，不含任何 QQ 业务逻辑（路由/权限/格式在 yq-qq）。
 
-use std::{net::SocketAddr, time::Duration};
+use std::{
+    collections::BTreeMap,
+    net::SocketAddr,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+use tokio::sync::oneshot;
 
 use anyhow::{Context, Result, ensure};
 use futures_util::{SinkExt, StreamExt};
@@ -37,6 +46,66 @@ pub type EventStream = mpsc::Receiver<Event>;
 /// 动作流（待发送到 OneBot 的动作）。
 pub type ActionStream = mpsc::Receiver<Action>;
 
+type Pending = Arc<Mutex<BTreeMap<String, oneshot::Sender<ApiResponse>>>>;
+
+/// Per-connection only. Dropping a cancelled/expired request removes its listener.
+#[derive(Clone)]
+pub struct Rpc {
+    actions: mpsc::Sender<Action>,
+    pending: Pending,
+}
+
+struct Registration(Pending, String);
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.1);
+    }
+}
+
+impl Rpc {
+    /// Wait for the matching action receipt. Never replay a timed-out send.
+    pub async fn call(&self, action: Action) -> Option<ApiResponse> {
+        static SERIAL: AtomicU64 = AtomicU64::new(0);
+        let echo = format!("yq-{}", SERIAL.fetch_add(1, Ordering::Relaxed));
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            if pending.len() >= 128 {
+                return None;
+            }
+            pending.insert(echo.clone(), tx);
+        }
+        let _registration = Registration(self.pending.clone(), echo.clone());
+        tokio::time::timeout(Duration::from_secs(3), async {
+            self.actions.send(action.with_echo(echo)).await.ok()?;
+            rx.await.ok()
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+}
+
+async fn ingest(text: &str, events: &mpsc::Sender<Event>, pending: &Pending) -> bool {
+    if let Ok(event) = serde_json::from_str::<Event>(text) {
+        return events.send(event).await.is_ok();
+    }
+    if let Some(response) = parse_response(text)
+        && let Some(echo) = response.echo.as_deref()
+        && let Some(tx) = pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(echo)
+    {
+        let _ = tx.send(response);
+    }
+    true
+}
+
 /// OneBot 连接句柄。
 pub struct OneBotConnection {
     /// 收到的事件流
@@ -45,6 +114,8 @@ pub struct OneBotConnection {
     pub actions: mpsc::Sender<Action>,
     /// 模式
     pub mode: Mode,
+    /// Request/reply path independent of unsolicited message events.
+    pub rpc: Rpc,
 }
 
 /// 启动 OneBot 连接（无鉴权，兼容 NapCat 等本地实现）。
@@ -65,12 +136,17 @@ pub async fn connect_with_token(
     let (event_tx, event_rx) = mpsc::channel::<Event>(64);
     let (action_tx, action_rx) = mpsc::channel::<Action>(64);
 
+    let pending = Pending::default();
+    let rpc = Rpc {
+        actions: action_tx.clone(),
+        pending: pending.clone(),
+    };
     match mode {
         Mode::Forward => {
             let url = endpoint.to_string();
             let token = token.clone();
             tokio::spawn(async move {
-                if let Err(e) = forward_loop(&url, token, event_tx, action_rx).await {
+                if let Err(e) = forward_loop(&url, token, event_tx, action_rx, pending).await {
                     tracing::error!("正向 WS 连接结束: {}", console_text(&format!("{e:#}")));
                 }
             });
@@ -88,7 +164,7 @@ pub async fn connect_with_token(
                 .await
                 .with_context(|| format!("无法监听反向 WS 地址: {addr}"))?;
             tokio::spawn(async move {
-                if let Err(e) = reverse_loop(listener, token, event_tx, action_rx).await {
+                if let Err(e) = reverse_loop(listener, token, event_tx, action_rx, pending).await {
                     tracing::error!("反向 WS 服务结束: {}", console_text(&format!("{e:#}")));
                 }
             });
@@ -98,6 +174,7 @@ pub async fn connect_with_token(
     Ok(OneBotConnection {
         events: event_rx,
         actions: action_tx,
+        rpc,
         mode,
     })
 }
@@ -116,6 +193,7 @@ async fn forward_loop(
     bearer_token: Option<String>,
     event_tx: mpsc::Sender<Event>,
     mut action_rx: ActionStream,
+    pending: Pending,
 ) -> Result<()> {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
@@ -141,34 +219,24 @@ async fn forward_loop(
         .with_context(|| format!("无法连接正向 WS: {}", console_text(url)))?;
     tracing::info!("正向 WS 已连接: {}", console_text(url));
 
-    let (mut write, mut read) = ws_stream.split();
-
-    // 读循环
-    let read_task = tokio::spawn(async move {
-        while let Some(msg) = read.next().await {
-            match msg {
-                Ok(WsMessage::Text(text)) => {
-                    if let Ok(ev) = serde_json::from_str::<Event>(&text) {
-                        if event_tx.send(ev).await.is_err() {
-                            break;
-                        }
-                    }
+    let mut socket = ws_stream;
+    loop {
+        tokio::select! {
+            frame = socket.next() => match frame {
+                Some(Ok(WsMessage::Text(text))) => {
+                    if !ingest(&text, &event_tx, &pending).await { break; }
                 }
-                Ok(WsMessage::Close(_)) | Err(_) => break,
+                Some(Ok(WsMessage::Ping(payload))) => socket.send(WsMessage::Pong(payload)).await?,
+                Some(Ok(WsMessage::Close(_)) | Err(_)) | None => break,
                 _ => {}
-            }
-        }
-    });
-
-    // 写循环
-    while let Some(action) = action_rx.recv().await {
-        let text = serde_json::to_string(&action)?;
-        if write.send(WsMessage::Text(text)).await.is_err() {
-            break;
+            },
+            action = action_rx.recv() => {
+                let Some(action) = action else { break; };
+                socket.send(WsMessage::Text(serde_json::to_string(&action)?)).await?;
+            },
+            _ = event_tx.closed() => break,
         }
     }
-
-    read_task.abort();
     Ok(())
 }
 
@@ -191,6 +259,7 @@ async fn reverse_loop(
     token: Option<String>,
     event_tx: mpsc::Sender<Event>,
     mut action_rx: ActionStream,
+    pending: Pending,
 ) -> Result<()> {
     tracing::info!(address = %listener.local_addr()?, "反向 WS 服务已监听");
     loop {
@@ -222,13 +291,10 @@ async fn reverse_loop(
 
         loop {
             tokio::select! {
+                _ = event_tx.closed() => return Ok(()),
                 frame = socket.next() => match frame {
                     Some(Ok(WsMessage::Text(text))) => {
-                        if let Ok(event) = serde_json::from_str::<Event>(&text) {
-                            if event_tx.send(event).await.is_err() {
-                                return Ok(());
-                            }
-                        }
+                        if !ingest(&text, &event_tx, &pending).await { return Ok(()); }
                     }
                     Some(Ok(WsMessage::Ping(payload))) => {
                         if socket.send(WsMessage::Pong(payload)).await.is_err() {
@@ -272,7 +338,13 @@ mod tests {
         let (events, mut receiver) = mpsc::channel(4);
         let (_sender, actions) = mpsc::channel(4);
         let token = "ephemeral-test-token";
-        let server = tokio::spawn(reverse_loop(listener, Some(token.into()), events, actions));
+        let server = tokio::spawn(reverse_loop(
+            listener,
+            Some(token.into()),
+            events,
+            actions,
+            Pending::default(),
+        ));
 
         let attempt = tokio_tungstenite::connect_async(url.as_str()).await;
         assert!(
@@ -307,6 +379,52 @@ mod tests {
             client.close(None).await.unwrap();
         }
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn receipts_are_correlated_even_when_reordered_across_messages() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let mut conn = connect(Mode::Forward, &url).await.unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let rpc = conn.rpc.clone();
+        let job = tokio::spawn(async move {
+            tokio::join!(
+                rpc.call(Action::send_private_msg(
+                    7,
+                    "null 是 JSON 值 [CQ:at,qq=123]"
+                )),
+                rpc.call(Action::send_group_msg(8, "今天"))
+            )
+        });
+        let mut requests = Vec::new();
+        for _ in 0..2 {
+            let frame = socket.next().await.unwrap().unwrap();
+            let action: Action = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+            assert_eq!(action.params["auto_escape"], true);
+            assert!(!action.params["message"].is_null());
+            requests.push(action);
+        }
+        socket
+            .send(WsMessage::Text(
+                r#"{"post_type":"message","user_id":7}"#.into(),
+            ))
+            .await
+            .unwrap();
+        for action in requests.into_iter().rev() {
+            let receipt =
+                serde_json::json!({"status":"ok","echo":action.echo,"data":action.params});
+            socket
+                .send(WsMessage::Text(receipt.to_string()))
+                .await
+                .unwrap();
+        }
+        let (a, b) = job.await.unwrap();
+        assert_eq!(a.unwrap().data["message"], "null 是 JSON 值 [CQ:at,qq=123]");
+        assert_eq!(b.unwrap().data["message"], "今天");
+        assert_eq!(conn.events.recv().await.unwrap().user_id, Some(7));
+        assert!(conn.rpc.pending.lock().unwrap().is_empty());
     }
 
     #[test]

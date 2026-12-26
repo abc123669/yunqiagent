@@ -72,6 +72,16 @@ pub const MIN_TOKEN_CHARS: usize = 16;
 /// TLS 握手的时限：连上不握手和慢连接是同一种攻击，不能占住任务。
 pub const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
+// 只计写回阶段，不限制工具和模型的运行时长。字节写出后不重试请求。
+const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn next_accept_delay(previous: Duration) -> Duration {
+    previous
+        .saturating_mul(2)
+        .clamp(Duration::from_millis(50), Duration::from_secs(2))
+}
+
 /// 一次对话的处理函数。返回给调用方的那句话会原样写进响应正文。
 pub type DraftFuture<'a> =
     Pin<Box<dyn Future<Output = Result<crate::presence::Draft>> + Send + 'a>>;
@@ -83,6 +93,22 @@ pub trait ChatHandler: Send + Sync {
                 .map(crate::presence::Draft::Say)
         })
     }
+    /// Private commands are reachable only after the transport's whitelist
+    /// and chat-type checks, never by choosing a client session label.
+    fn private_text<'a>(&'a self, session: &'a str, text: &'a str) -> ChatFuture<'a> {
+        self.chat(session, text)
+    }
+
+    /// A speaker hint is for attribution only. It never grants access.
+    fn group_text<'a>(
+        &'a self,
+        session: &'a str,
+        _sender: String,
+        text: &'a str,
+    ) -> ChatFuture<'a> {
+        self.chat(session, text)
+    }
+
     /// Persist only the shards actually acknowledged by the transport.
     fn finish_delivery<'a>(
         &'a self,
@@ -413,11 +439,18 @@ async fn accept_loop(
     server: Arc<ApiServer>,
     tls: Option<TlsAcceptor>,
 ) -> Result<()> {
+    let mut delay = Duration::ZERO;
     loop {
         let (stream, peer) = match listener.accept().await {
-            Ok(pair) => pair,
+            Ok(pair) => {
+                delay = Duration::ZERO;
+                pair
+            }
             Err(e) => {
-                tracing::debug!("serve-api 接受连接失败（继续监听）: {e}");
+                // 套接字或文件句柄耗尽时，accept 可能连续立即报错。
+                delay = next_accept_delay(delay);
+                tracing::debug!(?delay, "serve-api 接受连接失败（稍后继续监听）: {e}");
+                tokio::time::sleep(delay).await;
                 continue;
             }
         };
@@ -453,14 +486,14 @@ async fn accept_loop(
                         tracing::debug!("serve-api 处理 {peer} 的连接失败: {e}");
                     }
                     // 关得干净：TLS 会话要发 close_notify，明文也无害。
-                    let _ = stream.shutdown().await;
+                    let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, stream.shutdown()).await;
                 }
                 Some(acceptor) => {
                     if let Some(mut stream) = tls_accept(acceptor, stream, peer).await {
                         if let Err(e) = handle_connection(&mut stream, server).await {
                             tracing::debug!("serve-api 处理 {peer} 的 TLS 连接失败: {e}");
                         }
-                        let _ = stream.shutdown().await;
+                        let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, stream.shutdown()).await;
                     }
                 }
             }
@@ -495,7 +528,7 @@ where
         &error_body(503),
     )
     .await;
-    let _ = stream.shutdown().await;
+    let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, stream.shutdown()).await;
 }
 
 /// 一次带超时的握手。失败只记调试日志——扫描器天天有，不值得刷屏。
@@ -694,8 +727,7 @@ where
         }
     }
 
-    // 回完就关：没有 keep-alive，也就没有连接状态要维护。
-    let _ = stream.shutdown().await;
+    // 统一由 accept_loop 关闭连接，包含提前返回与写回失败的路径。
     Ok(())
 }
 
@@ -951,15 +983,46 @@ where
         head.push_str(&format!("{name}: {value}\r\n"));
     }
     head.push_str("\r\n");
-    stream.write_all(head.as_bytes()).await?;
-    stream.write_all(body).await?;
-    stream.flush().await?;
+    write_with_deadline(stream, head.as_bytes(), body, WRITE_TIMEOUT).await
+}
+
+async fn write_with_deadline<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    head: &[u8],
+    body: &[u8],
+    limit: Duration,
+) -> Result<()> {
+    tokio::time::timeout(limit, async {
+        stream.write_all(head).await?;
+        stream.write_all(body).await?;
+        stream.flush().await
+    })
+    .await
+    .context("HTTP 响应写回超时")??;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn accept_error_delay_starts_small_and_is_bounded() {
+        let mut delay = Duration::ZERO;
+        for millis in [50, 100, 200, 400, 800, 1600, 2000, 2000] {
+            delay = next_accept_delay(delay);
+            assert_eq!(delay, Duration::from_millis(millis));
+        }
+    }
+
+    #[tokio::test]
+    async fn stalled_reader_cannot_pin_response_writer() {
+        let (mut server, _unread) = tokio::io::duplex(8);
+        let err = write_with_deadline(&mut server, b"head", b"reply", Duration::from_millis(20))
+            .await
+            .unwrap_err();
+        assert!(err.is::<tokio::time::error::Elapsed>());
+    }
 
     struct Echo;
 

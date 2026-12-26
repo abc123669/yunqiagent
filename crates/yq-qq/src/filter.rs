@@ -69,8 +69,6 @@ impl TriggerPolicy {
             };
         }
 
-        let raw = event.raw_message.as_deref().unwrap_or("");
-
         if event.is_private() {
             if !self.respond_private {
                 return TriggerDecision::Ignore {
@@ -84,12 +82,13 @@ impl TriggerPolicy {
 
         if event.is_group() {
             if self.require_mention_in_group {
-                if is_mentioned(raw, self_id) {
+                let elements = crate::elements::Elements::from_event(event, self_id);
+                if elements.mentioned {
                     return TriggerDecision::Respond {
                         kind: TriggerKind::Group,
                     };
                 }
-                if self.respond_prefix_in_group && self.has_command_prefix(raw) {
+                if self.respond_prefix_in_group && self.has_command_prefix(&elements.text) {
                     return TriggerDecision::Respond {
                         kind: TriggerKind::Group,
                     };
@@ -122,7 +121,8 @@ impl TriggerPolicy {
 /// OneBot11 中 @ 表现为 `[CQ:at,qq=123456]`。
 pub fn is_mentioned(raw: &str, self_id: i64) -> bool {
     let needle = format!("[CQ:at,qq={}", self_id);
-    raw.contains(&needle)
+    raw.match_indices(&needle)
+        .any(|(i, _)| raw[i + needle.len()..].starts_with([',', ']']))
 }
 
 /// 从原始消息（CQ 码形式）中剥离 @ 机器人的片段与首尾空白。

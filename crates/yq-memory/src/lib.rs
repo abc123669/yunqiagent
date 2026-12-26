@@ -9,8 +9,11 @@
 //!
 //! 阶段一提供：写入、按 kind/scope 过滤查询。检索（RRF 融合）见 `search` 模块。
 
+mod cache;
 pub mod embedding;
+pub mod quotes;
 pub mod search;
+pub mod temporal;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -118,6 +121,7 @@ pub enum MemoryError {
 /// 分层记忆仓储。持有从 yq-db 取得的连接池。
 #[derive(Clone)]
 pub struct Memories {
+    cache: cache::Cache,
     pool: PgPool,
     scope: Option<String>,
 }
@@ -125,7 +129,11 @@ pub struct Memories {
 impl Memories {
     /// 使用给定连接池创建仓储。
     pub fn new(pool: PgPool) -> Self {
-        Self { pool, scope: None }
+        Self {
+            pool,
+            scope: None,
+            cache: Default::default(),
+        }
     }
 
     /// Bind all runtime operations to one trusted conversation identifier.
@@ -134,6 +142,7 @@ impl Memories {
         Self {
             pool: self.pool.clone(),
             scope: Some(format!("conversation:{session_key}")),
+            cache: self.cache.clone(),
         }
     }
 

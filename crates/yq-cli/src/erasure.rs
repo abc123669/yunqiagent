@@ -174,6 +174,11 @@ pub async fn scrub(
 ) -> Result<Count> {
     let mut targets = Targets::new(needle);
     anyhow::ensure!(!targets.0.is_empty(), "片段太短，请提供至少两个有效字符");
+    // Receipts can quote another source. Invalidate all derived excerpts in this scope.
+    sqlx::query("UPDATE action_receipts SET evidence='' WHERE session_id=$1 AND evidence<>''")
+        .bind(id)
+        .execute(&mut **tx)
+        .await?;
     let mut count = Count::default();
     let lines = sqlx::query_as::<_, Entry>(
         "SELECT id,role,COALESCE(content,''),COALESCE(tool_calls,'{}') FROM sessions

@@ -12,6 +12,7 @@ pub struct Turn {
     pool: PgPool,
     session: Uuid,
     row: i64,
+    pub source: i64,
     pub last_receipt: Option<String>,
     version: AtomicI64,
 }
@@ -54,6 +55,7 @@ impl Turn {
                 pool: pool.clone(),
                 session: id,
                 row,
+                source,
                 last_receipt: previous
                     .as_ref()
                     .and_then(|(role, e)| receipt_question(message, role, e.as_ref()?)),
@@ -188,7 +190,7 @@ impl Turn {
 
     pub async fn acknowledge(&self, prefix: &str, state: &str) -> Result<(Vec<TodoItem>, Value)> {
         let mut tx = self.pool.begin().await?;
-        let (revision, todos) = sqlx::query_as::<_, (i64, Value)>(
+        let (_revision, todos) = sqlx::query_as::<_, (i64, Value)>(
             "UPDATE conversation_state SET revision=revision+1,updated_at=now()
             WHERE session_id=$1 AND revision=$2 RETURNING revision,todos",
         )
@@ -201,6 +203,12 @@ impl Turn {
             WHERE session_id=$1 AND id=$2 AND (role='pending' OR (role='assistant' AND tool_calls->>'delivery'='partial'
             AND left($3,char_length(content))=content)) RETURNING tool_calls")
             .bind(self.session).bind(self.row).bind(prefix).bind(state).fetch_one(&mut *tx).await?;
+        // A partial prefix extension also invalidates cached source views.
+        let revision =
+            sqlx::query_scalar("SELECT revision FROM conversation_state WHERE session_id=$1")
+                .bind(self.session)
+                .fetch_one(&mut *tx)
+                .await?;
         tx.commit().await?;
         self.version.store(revision, Ordering::Release);
         Ok((serde_json::from_value(todos)?, evidence))

@@ -31,7 +31,7 @@ impl FeishuApi {
         let Some(pool) = &self.inbox else {
             return Ok(vec![]);
         };
-        let id = crate::api_session_id(&session_label(&event.chat_id));
+        let id = crate::api_session_id(&event_label(event));
         Ok(sqlx::query_scalar(
             "SELECT payload->>'text' FROM feishu_inbox
             WHERE app_id=$1 AND session_id=$2 AND outcome='queued' AND payload->>'sender_open_id'=$3
@@ -49,7 +49,7 @@ impl FeishuApi {
             return Ok(true);
         };
         let mut tx = pool.begin().await?;
-        let id = crate::api_session_id(&session_label(&event.chat_id));
+        let id = crate::api_session_id(&event_label(event));
         let private = event.chat_type == "p2p";
         let sender = if private {
             event.sender_open_id.as_str()
@@ -116,7 +116,7 @@ impl FeishuApi {
             .bind(&self.app_id).fetch_all(&mut *tx).await?;
         for (key, payload) in rows {
             let message: MessageEvent = serde_json::from_value(payload)?;
-            let id = crate::api_session_id(&session_label(&message.chat_id));
+            let id = crate::api_session_id(&event_label(&message));
             let private = message.chat_type == "p2p";
             let sender = if private {
                 message.sender_open_id.as_str()

@@ -1,0 +1,400 @@
+//! Negotiated limits for the actual model and gateway. Estimates, not billing.
+use serde_json::Value;
+use std::time::{Duration, Instant};
+use yq_core::compaction::{CompactionConfig, estimate_text_tokens};
+use yq_llm::{LlmClient, LlmConfig, types::ChatRequest};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Limits {
+    total: Option<usize>,
+    input: Option<usize>,
+    output: Option<usize>,
+}
+fn smaller(a: Option<usize>, b: Option<usize>) -> Option<usize> {
+    a.into_iter().chain(b).min()
+}
+fn number(name: &str) -> Option<usize> {
+    std::env::var(name)
+        .ok()?
+        .parse::<usize>()
+        .ok()
+        .filter(|v| *v > 0)
+}
+impl Limits {
+    fn read(v: &Value) -> Self {
+        let min = |names: &[&str]| {
+            names
+                .iter()
+                .filter_map(|name| v.pointer(name)?.as_u64()?.try_into().ok())
+                .filter(|v| *v > 0)
+                .min()
+        };
+        Self {
+            total: min(&[
+                "/context_length",
+                "/context_window",
+                "/max_model_len",
+                "/top_provider/context_length",
+            ]),
+            input: min(&[
+                "/max_input_tokens",
+                "/input_token_limit",
+                "/max_input_length",
+            ]),
+            output: min(&[
+                "/max_output_tokens",
+                "/output_token_limit",
+                "/max_completion_tokens",
+                "/top_provider/max_completion_tokens",
+            ]),
+        }
+    }
+    fn merge(self, other: Self) -> Self {
+        Self {
+            total: smaller(self.total, other.total),
+            input: smaller(self.input, other.input),
+            output: smaller(self.output, other.output),
+        }
+    }
+    fn entry(v: &Value, model: &str) -> Self {
+        v["data"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|m| m["id"].as_str() == Some(model))
+            .map(Self::read)
+            .fold(Self::default(), Self::merge)
+    }
+    fn with_fallback(mut self) -> Self {
+        if self.total.is_none() && self.input.is_none() {
+            self.total = Some(32768)
+        }
+        self
+    }
+}
+
+#[derive(Default)]
+pub struct Discovery(tokio::sync::Mutex<Option<(String, Instant, Limits)>>);
+impl Discovery {
+    async fn fetch(llm: &LlmClient, cfg: &LlmConfig) -> Option<Limits> {
+        let url = format!("{}/models", cfg.base_url.trim_end_matches('/'));
+        let mut response = llm
+            .shared_http()
+            .inner()
+            .get(url)
+            .bearer_auth(&cfg.api_key)
+            .timeout(Duration::from_millis(950))
+            .send()
+            .await
+            .ok()?
+            .error_for_status()
+            .ok()?;
+        let mut buf = Vec::new();
+        while let Some(part) = response.chunk().await.ok()? {
+            if buf.len() + part.len() > 524288 {
+                return None;
+            }
+            buf.extend_from_slice(&part);
+        }
+        Some(Limits::entry(
+            &serde_json::from_slice(&buf).ok()?,
+            &cfg.model,
+        ))
+    }
+
+    pub async fn resolve(
+        &self,
+        llm: &LlmClient,
+        cfg: &LlmConfig,
+        legacy: &CompactionConfig,
+    ) -> Window {
+        let key = format!("{}\n{}\n{:?}", cfg.base_url, cfg.model, cfg.provider_id);
+        let discovered = {
+            let mut cached = self.0.lock().await;
+            if let Some((_, _, limits)) = cached
+                .as_ref()
+                .filter(|(name, when, _)| *name == key && when.elapsed() < Duration::from_secs(900))
+            {
+                *limits
+            } else {
+                let found = if std::env::var("YQ_CONTEXT_DISCOVERY").as_deref() == Ok("off") {
+                    Limits::default()
+                } else {
+                    Self::fetch(llm, cfg).await.unwrap_or_default()
+                };
+                *cached = Some((key, Instant::now(), found));
+                found
+            }
+        };
+        let table: Value = std::env::var("YQ_MODEL_LIMITS")
+            .ok()
+            .and_then(|v| serde_json::from_str(&v).ok())
+            .unwrap_or(Value::Null);
+        let global = Limits {
+            total: number("YQ_CONTEXT_WINDOW"),
+            input: number("YQ_MAX_INPUT_TOKENS"),
+            output: number("YQ_MAX_OUTPUT_TOKENS"),
+        };
+        let configured = |base: &str, model: &str| {
+            global
+                .merge(Limits::read(&table[model]))
+                .merge(Limits::read(&table[format!("{base}#{model}")]))
+        };
+        let local = configured(&cfg.base_url, &cfg.model);
+        let combined = discovered.merge(local);
+        let source = match (discovered != Limits::default(), local != Limits::default()) {
+            (true, true) => "models+config",
+            (true, false) => "models",
+            (false, true) => "config",
+            _ => "fallback-32768",
+        };
+        let mut caps = combined.with_fallback();
+        // A fallback can be selected inside a single provider call. Budget against
+        // every possible target instead of assuming the primary window applies.
+        for fallback in &cfg.fallback {
+            caps = caps.merge(
+                configured(
+                    fallback.base_url.as_deref().unwrap_or(&cfg.base_url),
+                    &fallback.model,
+                )
+                .with_fallback(),
+            );
+        }
+        let mut window = Window::new(
+            caps,
+            cfg.max_tokens as usize,
+            number("YQ_CONTEXT_HIGH_PERCENT").unwrap_or(88),
+            number("YQ_CONTEXT_LOW_PERCENT").unwrap_or(65),
+        );
+        window.source = format!(
+            "{source}{}{}",
+            if combined.total.is_none() && combined.input.is_none() && source != "fallback-32768" {
+                "+fallback-32768"
+            } else {
+                ""
+            },
+            if cfg.fallback.is_empty() {
+                ""
+            } else {
+                "+fallback-chain-min"
+            }
+        );
+        if number("YQ_AUTO_COMPACT_TRIGGER_TOKENS").is_some()
+            || legacy.trigger_tokens != CompactionConfig::default().trigger_tokens
+        {
+            window.high = window.high.min(legacy.trigger_tokens);
+            window.low = window
+                .low
+                .min(legacy.target_tokens)
+                .min(window.high.saturating_sub(1));
+        } else if number("YQ_AUTO_COMPACT_TARGET_TOKENS").is_some() {
+            window.low = window.low.min(legacy.target_tokens);
+        }
+        window
+    }
+}
+
+#[derive(Debug)]
+pub struct Window {
+    pub source: String,
+    pub input: usize,
+    pub high: usize,
+    pub low: usize,
+    pub output: u32,
+    pub margin: usize,
+    pub total: Option<usize>,
+    pub input_cap: Option<usize>,
+}
+impl Window {
+    fn new(limits: Limits, requested: usize, high: usize, low: usize) -> Self {
+        let caps = limits.with_fallback();
+        let output = requested
+            .min(caps.output.unwrap_or(usize::MAX))
+            .min(caps.total.map(|n| (n / 4).max(1)).unwrap_or(usize::MAX))
+            .max(1);
+        // An independent input-only ceiling already excludes generation.
+        let ceiling = caps
+            .total
+            .map(|n| n.saturating_sub(output))
+            .unwrap_or(usize::MAX)
+            .min(caps.input.unwrap_or(usize::MAX));
+        let margin = (ceiling / 20).clamp(128, 4096);
+        let input = ceiling.saturating_sub(margin);
+        let (high, low) = if (1..=99).contains(&low) && low < high && high <= 100 {
+            (high, low)
+        } else {
+            (88, 65)
+        };
+        Self {
+            source: String::new(),
+            input,
+            high: input.saturating_mul(high) / 100,
+            low: input.saturating_mul(low) / 100,
+            output: output as u32,
+            margin,
+            total: caps.total,
+            input_cap: caps.input,
+        }
+    }
+    pub fn compaction(&self, old: &CompactionConfig) -> CompactionConfig {
+        CompactionConfig {
+            trigger_tokens: self.high,
+            target_tokens: self.low,
+            ..old.clone()
+        }
+    }
+    pub fn estimate(req: &ChatRequest) -> usize {
+        // Tool arguments, ids, JSON escaping and envelope count too. Do not
+        // charge encoded image bytes as text: use a conservative image allowance.
+        let mut cost = 26 + estimate_text_tokens(&req.model);
+        if !req.tools.is_empty() {
+            cost += estimate_text_tokens(&serde_json::to_string(&req.tools).unwrap_or_default()) + 8
+        }
+        for m in &req.messages {
+            cost += 8 + estimate_text_tokens(&m.content) + m.images.len() * 1536;
+            if !m.tool_calls.is_empty() {
+                cost +=
+                    estimate_text_tokens(&serde_json::to_string(&m.tool_calls).unwrap_or_default())
+            }
+            if let Some(id) = &m.tool_call_id {
+                cost += estimate_text_tokens(id)
+            }
+            if let Some(reasoning) = &m.reasoning_content {
+                cost += estimate_text_tokens(reasoning)
+            }
+        }
+        cost
+    }
+}
+
+/// Shorten only result bodies. Preserve task text, call ids, arguments and ordering.
+pub fn shrink_results(
+    history: &mut [yq_core::message::Message],
+    anchor: usize,
+    cap: usize,
+) -> bool {
+    let mut changed = false;
+    for m in history.iter_mut().skip(anchor + 1) {
+        if (m.role == yq_core::message::Role::Tool
+            || (m.role == yq_core::message::Role::User && m.content.starts_with("[TOOL_RESULT")))
+            && m.content.chars().count() > cap
+        {
+            let half = (cap.saturating_sub(28)) / 2;
+            let head = m.content.chars().take(half).collect::<String>();
+            let tail = m
+                .content
+                .chars()
+                .rev()
+                .take(half)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect::<String>();
+            m.content = format!("{head}\n[…工具输出过长，已保留首尾…]\n{tail}");
+            if let Some(result) = &mut m.tool_result {
+                result.content.clone_from(&m.content);
+            }
+            changed = true;
+        }
+    }
+    changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn context_caps_respect_deployment_input_and_output() {
+        let list = serde_json::json!({"data":[{"id":"a","context_length":65536,"max_output_tokens":2048},{"id":"b","max_model_len":8192}]});
+        let smaller =
+            Limits::read(&serde_json::json!({"max_input_tokens":10000,"context_window":32000}));
+        let a = Window::new(Limits::entry(&list, "a").merge(smaller), 8192, 80, 50);
+        assert_eq!(
+            (a.total, a.input, a.output, a.high, a.low),
+            (Some(32000), 9500, 2048, 7600, 4750)
+        );
+        let b = Window::new(Limits::entry(&list, "b"), 16384, 30, 50);
+        assert_eq!(b.input, 6144 - 307);
+        assert!(b.low < b.high);
+        assert_eq!(
+            Window::new(Limits::default(), 16384, 88, 65).total,
+            Some(32768)
+        );
+        let only_input = Window::new(
+            Limits::read(&serde_json::json!({"max_input_tokens":6000})),
+            4000,
+            88,
+            65,
+        );
+        assert_eq!(only_input.input, 5700);
+    }
+
+    #[test]
+    fn context_caps_shrink_results_without_touching_task_or_ids() {
+        use yq_core::message::{Message, ToolResult};
+        let mut history = vec![
+            Message::user("核实故障原因"),
+            Message::assistant(""),
+            Message::tool(ToolResult {
+                tool_call_id: "pair".into(),
+                tool_name: "read".into(),
+                content: format!("BEGIN{}END", "输出".repeat(15000)),
+                is_error: false,
+            }),
+        ];
+        assert!(shrink_results(&mut history, 0, 300));
+        assert_eq!(history[0].content, "核实故障原因");
+        let result = history[2].tool_result.as_ref().unwrap();
+        assert_eq!(result.tool_call_id, "pair");
+        assert!(result.content.starts_with("BEGIN") && result.content.ends_with("END"));
+        assert!(result.content.chars().count() <= 300);
+    }
+
+    #[tokio::test]
+    async fn context_switch_reloads_deployment_and_honors_the_smaller_cap() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cfg = LlmConfig {
+            base_url: format!("http://{}/v1", listener.local_addr().unwrap()),
+            model: "p1".into(),
+            api_key: "fixture".into(),
+            ..Default::default()
+        };
+        let worker = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut conn, _) = listener.accept().await.unwrap();
+                let mut data = vec![0; 4096];
+                let n = conn.read(&mut data).await.unwrap();
+                assert!(data[..n].starts_with(b"GET /v1/models "));
+                let payload = r#"{"data":[{"id":"p1","max_model_len":24000},{"id":"p2","context_length":16000,"max_input_tokens":8000,"max_output_tokens":900}]}"#;
+                let body = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                );
+                conn.write_all(body.as_bytes()).await.unwrap();
+            }
+        });
+        let client = LlmClient::new(cfg.clone()).unwrap();
+        let discovery = Discovery::default();
+        for _ in 0..2 {
+            let first = discovery
+                .resolve(&client, &cfg, &CompactionConfig::default())
+                .await;
+            assert_eq!(first.total, Some(24000));
+            assert_eq!(first.source, "models");
+        }
+        client.set_model("p2").unwrap();
+        let second = discovery
+            .resolve(
+                &client,
+                &client.snapshot().unwrap(),
+                &CompactionConfig::default(),
+            )
+            .await;
+        assert_eq!(
+            (second.total, second.input, second.output),
+            (Some(16000), 7600, 900)
+        );
+        worker.await.unwrap();
+    }
+}

@@ -411,7 +411,7 @@ impl Policy {
                 ],
             )
         {
-            offered.extend(build_tools_array(&[ToolDefinition{name:"memory",description:"只读查询当前会话的记忆，修订仅是历史。已有答案则直接说。",input_schema:r#"{"type":"object","properties":{"action":{"type":"string","enum":["search","history","list"]},"query":{"type":"string"},"id":{"type":"integer"}},"required":["action"]}"#}]));
+            offered.extend(build_tools_array(&[ToolDefinition{name:"memory",description:"只读查本会话，quotes 查原话，around 按 id 展开，timeline 查变化。修订仅是历史。已有答案则直接说。",input_schema:r#"{"type":"object","properties":{"action":{"type":"string","enum":["search","history","list","quotes","around","timeline","catalog","relations"]},"query":{"type":"string"},"id":{"type":"integer"}},"required":["action"]}"#}]));
         }
         if self.optional {
             offered.extend(build_tools_array(&[ToolDefinition {
@@ -425,7 +425,17 @@ impl Policy {
     pub fn permits(&self, name: &str, args: &Value, user: &str) -> bool {
         let op = args["action"].as_str().unwrap_or_default();
         match name {
-            "memory" => matches!(op, "list" | "search" | "history"),
+            "memory" => matches!(
+                op,
+                "list"
+                    | "search"
+                    | "history"
+                    | "quotes"
+                    | "around"
+                    | "timeline"
+                    | "catalog"
+                    | "relations"
+            ),
             "todo" => op == "read" || (self.todo && matches!(op, "write" | "update")),
             "remind" => {
                 op == "list"

@@ -76,6 +76,28 @@ impl StaticPrefix {
         Self { text, sha256 }
     }
 
+    /// In native protocol the exact schemas already travel in top-level tools.
+    /// Replace only the supplied registry block, never re-read live persona files.
+    pub fn native_variant(&self, registry: &str) -> Option<Self> {
+        let duplicate = format!("[TOOLS]\n{}", registry.trim_end_matches('\n'));
+        if !self.text.contains(&duplicate) {
+            return None;
+        }
+        let text = self.text.replacen(
+            &duplicate,
+            "[TOOLS]\n可使用随本请求提供的原生工具，参数遵循其声明。",
+            1,
+        );
+        let text = text.replace(
+            "文本工具格式 <tool_call>{\"tool\":\"工具名\",\"arguments\":{}}</tool_call>。",
+            "不要在答复中输出工具调用代码。",
+        );
+        Some(Self {
+            sha256: Self::hash(&text),
+            text,
+        })
+    }
+
     /// 计算字符串的 SHA256（十六进制小写）。
     fn hash(input: &str) -> String {
         let mut hasher = Sha256::new();
@@ -103,5 +125,19 @@ impl StaticPrefix {
     /// 是否为空。
     pub fn is_empty(&self) -> bool {
         self.text.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod native_tests {
+    use super::*;
+    #[test]
+    fn context_native_removes_the_duplicate_schema_only() {
+        let persona = Persona::default();
+        let p = StaticPrefix::build("stable", "schema-123", &persona, "boundaries");
+        let n = p.native_variant("schema-123").unwrap();
+        assert!(p.text().contains("schema-123") && !n.text().contains("schema-123"));
+        assert!(n.text().contains(&persona.render()) && n.text().contains("boundaries"));
+        assert!(n.native_variant("schema-123").is_none());
     }
 }

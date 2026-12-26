@@ -62,6 +62,18 @@ pub fn session_label(chat_id: &str) -> String {
     format!("{SESSION_PREFIX}{chat_id}")
 }
 
+fn event_label(event: &MessageEvent) -> String {
+    let room = session_label(&event.chat_id);
+    if event.chat_type == "p2p" {
+        room
+    } else {
+        format!(
+            "{room}:member:{}",
+            crate::continuity::speaker_tag(&room, &event.sender_open_id)
+        )
+    }
+}
+
 // ───────────────────────────── 接口错误 ─────────────────────────────
 
 /// 飞书接口的错误分类。
@@ -1378,7 +1390,7 @@ async fn handle_image(
     // 图没有说明文字：给一句「看看这张图」，别让模型对着一串字节发呆。
     let prompt = "看看这张图，说说你看到了什么。";
     let data_url = crate::media::data_url(mime, &bytes);
-    let label = session_label(&message.chat_id);
+    let label = event_label(&message);
     let reply = match handler
         .chat_with_images(&label, prompt, std::slice::from_ref(&data_url))
         .await
@@ -1404,7 +1416,7 @@ async fn handle_image(
         .await;
         return;
     }
-    dialogue::deliver_attachment(api, handler, &message.chat_id, &reply).await;
+    dialogue::deliver_attachment(api, handler, &message.chat_id, &label, &reply).await;
 }
 
 /// 处理一段语音留言：取音频 → 转成文字 → 交给模型 → 切好发回。
@@ -1467,7 +1479,7 @@ async fn handle_audio(
 
     // 标一句「这是语音转写」：模型据此容忍识别误差，也知道刚才是「说」的不是「打」的。
     let prompt = format!("（语音留言转写）{transcript}");
-    let label = session_label(&message.chat_id);
+    let label = event_label(&message);
     let reply = match handler.chat(&label, &prompt).await {
         Ok(reply) => reply,
         Err(error) => {
@@ -1493,7 +1505,7 @@ async fn handle_audio(
         .await;
         return;
     }
-    dialogue::deliver_attachment(api, handler, &message.chat_id, &reply).await;
+    dialogue::deliver_attachment(api, handler, &message.chat_id, &label, &reply).await;
 }
 
 /// 按飞书的长度上限把一段回复切成多条（复用 Telegram 的 4000 单元切法：
@@ -1755,8 +1767,14 @@ mod tests {
                     };
                     recorder.lock().unwrap().push((path.clone(), body));
                     let (status, content_type, payload): (u16, &str, Vec<u8>) = if path
-                        .contains("tenant_access_token")
+                        .ends_with("/models")
                     {
+                        (
+                            200,
+                            "application/json",
+                            json!({"data":[]}).to_string().into_bytes(),
+                        )
+                    } else if path.contains("tenant_access_token") {
                         (
                             200,
                             "application/json",
@@ -3120,6 +3138,92 @@ mod tests {
             200,
             "释放连接后应恢复处理"
         );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires fresh YQ_TEST_DATABASE_URL"]
+    async fn context_private_continuation_does_not_persist_peer_evidence() {
+        let pool = yq_db::connect(&std::env::var("YQ_TEST_DATABASE_URL").unwrap())
+            .await
+            .unwrap();
+        yq_db::run_migrations(&pool).await.unwrap();
+        let model = spawn_lark().await;
+        let make = |channel| {
+            let cfg = yq_llm::LlmConfig {
+                base_url: format!("{}/v1", model.base),
+                api_key: "local".into(),
+                ..Default::default()
+            };
+            crate::HttpChat {
+                channel,
+                prefix: crate::continuity::companion_prefix(),
+                shared: crate::shared::SharedResources::new(cfg.clone()),
+                llm: cfg,
+                pool: pool.clone(),
+                memories: yq_memory::Memories::new(pool.clone()),
+                sessions: Mutex::new(crate::ApiSessions::new(1)),
+            }
+        };
+        let mobile = make("feishu");
+        let peer = make("tg");
+        let a = "feishu:oc_private_probe";
+        let b = "tg:11426";
+        let send = |answer: &str| {
+            model.sends.lock().unwrap().push_back((200,json!({"choices":[{"message":{"role":"assistant","content":answer},"finish_reason":"stop","index":0}]}).to_string()))
+        };
+        assert!(
+            mobile
+                .chat(a, "/关联 发起 接续")
+                .await
+                .unwrap()
+                .contains("仅支持")
+        );
+        let invitation = mobile.private_text(a, "/关联 发起 接续").await.unwrap();
+        let parse = |s: &str| {
+            s.lines()
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .last()
+                .unwrap()
+                .to_string()
+        };
+        let acceptance = peer
+            .private_text(b, &format!("/关联 接受 {}", parse(&invitation)))
+            .await
+            .unwrap();
+        let ok = mobile
+            .private_text(a, &format!("/关联 确认 {}", parse(&acceptance)))
+            .await
+            .unwrap();
+        assert!(ok.contains("已关联"), "{ok}");
+        crate::continuity::record_input(
+            &pool,
+            crate::api_session_id(b),
+            "tg",
+            0,
+            "姑妈托我把凉茶寄到紫藤路",
+        )
+        .await
+        .unwrap();
+        send("你说的是紫藤路。");
+        let q = "之前凉茶寄往哪里？";
+        assert!(mobile.private_text(a, q).await.unwrap().contains("紫藤路"));
+        let payload = model.requests().last().unwrap().1.clone();
+        assert!(payload.contains("紫藤路"));
+        let req: Value = serde_json::from_str(&payload).unwrap();
+        assert!(
+            req.get("tools")
+                .is_none_or(|v| v.as_array().is_some_and(Vec::is_empty))
+        );
+        let history = crate::continuity::history(&pool, crate::api_session_id(a))
+            .await
+            .unwrap();
+        assert!(history.iter().all(|m| !m.content.contains("紫藤路")));
+        peer.private_text(b, "/关联 撤销").await.unwrap();
+        send("没找到。");
+        mobile.private_text(a, q).await.unwrap();
+        assert!(!model.requests().last().unwrap().1.contains("紫藤路"));
     }
 
     #[tokio::test]

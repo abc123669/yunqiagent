@@ -116,66 +116,8 @@ pub async fn connect_from_env() -> Result<PgPool, DbError> {
     connect(&url).await
 }
 
-/// 运行内嵌的数据库迁移。
-///
-/// 迁移文件位于 `crates/yq-db/migrations/`，随二进制编译内嵌，
-/// 部署时无须携带 SQL 文件。
-pub async fn run_migrations(pool: &PgPool) -> Result<(), DbError> {
-    use sqlx::migrate::{Migration, Migrator};
-    use std::borrow::Cow;
-    // Early SQL files came from both LF and CRLF checkouts. Match
-    // only the exact alternate serialization of an already applied migration.
-    // Never rewrite the ledger or accept arbitrary changed SQL.
-    let mut conn = pool.acquire().await?;
-    let exists: bool = sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations') IS NOT NULL")
-        .fetch_one(&mut *conn)
-        .await?;
-    let applied = if exists {
-        sqlx::query_as::<_, (i64, Vec<u8>)>(
-            "SELECT version,checksum FROM _sqlx_migrations WHERE success AND version<=30",
-        )
-        .fetch_all(&mut *conn)
-        .await?
-    } else {
-        Vec::new()
-    };
-    let mut migrations: Cow<'_, [Migration]> = Cow::Borrowed(MIGRATOR.migrations.as_ref());
-    for (version, checksum) in applied {
-        let Some((index, m)) = migrations
-            .iter()
-            .enumerate()
-            .find(|(_, m)| m.version == version)
-        else {
-            continue;
-        };
-        if m.checksum.as_ref() == checksum {
-            continue;
-        }
-        let lf = m.sql.replace("\r\n", "\n");
-        let windows = lf.replace('\n', "\r\n");
-        for sql in [lf, windows] {
-            let alternate = Migration::new(
-                version,
-                m.description.clone(),
-                m.migration_type,
-                Cow::Owned(sql),
-                m.no_tx,
-            );
-            if alternate.checksum.as_ref() == checksum {
-                migrations.to_mut()[index] = alternate;
-                break;
-            }
-        }
-    }
-    Migrator {
-        migrations,
-        ..Migrator::DEFAULT
-    }
-    .run_direct(&mut *conn)
-    .await?;
-    tracing::info!("数据库迁移已执行完毕");
-    Ok(())
-}
+mod upgrade;
+pub use upgrade::run_migrations;
 
 // ═══════════════════════════════════════════════════════════════
 //  memories 分区维护（缺陷 R1 的修复）

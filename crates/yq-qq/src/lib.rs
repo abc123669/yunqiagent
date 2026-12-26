@@ -12,6 +12,7 @@
 //!   · `session`  会话映射（群/私聊 → agent 会话 ID）
 
 pub mod commands;
+pub mod elements;
 pub mod filter;
 pub mod format;
 pub mod markdown;

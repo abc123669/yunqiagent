@@ -5,7 +5,10 @@
 
 use yq_onebot::protocol::Event;
 
-use crate::filter::{TriggerKind, strip_mention};
+use crate::{
+    elements::{Elements, Reference},
+    filter::TriggerKind,
+};
 
 /// 消息来源类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,6 +41,8 @@ pub struct IncomingMessage {
     pub self_id: i64,
     /// 清洗后的用户文本（已剥离 @ 片段）
     pub text: String,
+    /// 仅作参考资料，不作为操作指令。
+    pub references: Vec<Reference>,
     /// 原始消息 ID（便于引用回复）
     pub message_id: Option<i64>,
 }
@@ -71,26 +76,21 @@ impl Router {
             MessageKind::Group => Some(event.group_id.filter(|id| *id > 0)?),
             MessageKind::Private => None,
         };
-        let raw = event.raw_message.as_deref().unwrap_or("");
-
-        let text = match kind {
-            MessageKind::Group => strip_mention(raw, self_id),
-            MessageKind::Private => raw.trim().to_string(),
-        };
-
+        let elements = Elements::from_event(event, self_id);
         Some(IncomingMessage {
             kind,
             group_id,
             user_id,
             self_id,
-            text,
+            text: elements.text,
+            references: elements.references,
             message_id: event.message_id,
         })
     }
 
     /// 是否需要忽略空文本（如只 @ 了机器人没说别的）。
     pub fn is_empty_text(msg: &IncomingMessage) -> bool {
-        msg.text.trim().is_empty()
+        msg.text.trim().is_empty() && msg.references.is_empty()
     }
 }
 

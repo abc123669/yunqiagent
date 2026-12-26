@@ -92,8 +92,7 @@ fn split_line_for_qq(line: &str, max_chars: usize) -> Vec<String> {
 
 /// 格式化一次普通回复（分片 + 续条标记）。
 pub fn format_reply(text: &str) -> Vec<String> {
-    let parts = split_for_qq(text, QQ_MAX_MESSAGE_CHARS);
-    mark_continuation(parts)
+    format_reply_with_limit(text, QQ_MAX_MESSAGE_CHARS)
 }
 
 /// 格式化回复（指定单条上限）。
@@ -101,16 +100,18 @@ pub fn format_reply(text: &str) -> Vec<String> {
 /// 官方开放平台路径应传 [`QQ_OFFICIAL_MAX_CHARS`]（900），
 /// 避免正常长度的回复被无谓切分。
 pub fn format_reply_with_limit(text: &str, max_chars: usize) -> Vec<String> {
-    let parts = split_for_qq(text, max_chars);
-    mark_continuation(parts)
+    let overhead = CONTINUATION_MARK.chars().count();
+    if max_chars <= overhead || text.chars().count() <= max_chars {
+        return split_for_qq(text, max_chars);
+    }
+    mark_continuation(split_for_qq(text, max_chars - overhead))
 }
 
 /// 格式化心跳消息：加 `[心跳]` 前缀后分片。
 pub fn format_heartbeat_message(text: &str) -> Vec<String> {
     let body = text.strip_prefix(HEARTBEAT_PREFIX).unwrap_or(text);
     let full = format!("{}{}", HEARTBEAT_PREFIX, body);
-    let parts = split_for_qq(&full, QQ_MAX_MESSAGE_CHARS);
-    mark_continuation(parts)
+    format_reply(&full)
 }
 
 /// 给多片消息加续条标记（仅当多于一片时）。
@@ -180,6 +181,11 @@ mod tests {
         assert!(parts.len() > 1);
         assert!(!parts[0].starts_with(CONTINUATION_MARK));
         assert!(parts[1].starts_with(CONTINUATION_MARK));
+        assert!(
+            parts
+                .iter()
+                .all(|s| s.chars().count() <= QQ_MAX_MESSAGE_CHARS)
+        );
     }
 
     #[test]

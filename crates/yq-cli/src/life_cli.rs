@@ -736,6 +736,27 @@ pub enum SessionTarget {
 pub fn parse_session_target(key: &str) -> Option<SessionTarget> {
     let (kind, rest) = key.trim().split_once(':')?;
     let rest = rest.trim();
+    // Member tags partition the dialogue. Only an original group target can
+    // receive a group reminder. A suffix on a private destination is invalid.
+    let rest = if let Some((room, tag)) = rest.split_once(":member:") {
+        let group = match kind {
+            "group" => room.parse::<i64>().is_ok_and(|n| n > 0),
+            "tg" => room.parse::<i64>().is_ok_and(|n| n < 0),
+            "feishu" => room.starts_with("oc_") && !room.contains(':'),
+            _ => false,
+        };
+        if !group
+            || tag.len() != 12
+            || !tag
+                .bytes()
+                .all(|v| v.is_ascii_hexdigit() && !v.is_ascii_uppercase())
+        {
+            return None;
+        }
+        room
+    } else {
+        rest
+    };
     if rest.is_empty() {
         return None;
     }
@@ -1513,6 +1534,17 @@ shares = 2
 
     #[test]
     fn session_target_parses_only_routable_keys() {
+        assert_eq!(
+            parse_session_target("group:7:member:abcdef123456"),
+            Some(SessionTarget::Group(7))
+        );
+        assert_eq!(
+            parse_session_target("tg:-8:member:abcdef123456"),
+            Some(SessionTarget::Telegram(-8))
+        );
+        assert_eq!(parse_session_target("tg:8:member:abcdef123456"), None);
+        assert_eq!(parse_session_target("private:7:member:abcdef123456"), None);
+        assert_eq!(parse_session_target("feishu:oc_a:member:xxx"), None);
         assert_eq!(
             parse_session_target("group:931409187"),
             Some(SessionTarget::Group(931409187))

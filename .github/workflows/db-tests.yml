@@ -80,7 +80,7 @@ jobs:
       # 每条用例一个新库：CREATE DATABASE 不能在事务里，所以单独一步
       - name: 建立一次性数据库
         run: |
-          for db in yq_homecoming_upgrade yq_homecoming_cli yq_homecoming_delivery yq_upgrade_011 yq_provider_failover yq_hub_terminal yq_master_steer yq_core_steer_tool yq_hub_capacity \
+          for db in yq_context_cli yq_context_memory yq_homecoming_upgrade yq_homecoming_cli yq_homecoming_delivery yq_upgrade_011 yq_provider_failover yq_hub_terminal yq_master_steer yq_core_steer_tool yq_hub_capacity \
                     yq_hub_store yq_hub_boot yq_hub_routing yq_hub_wait_cli \
                     yq_life_share_claim yq_life_notify_retry yq_life_reminders \
                     yq_life_reminder_claim yq_life_reminder_stale yq_life_reminder_route \
@@ -90,6 +90,16 @@ jobs:
           done
 
       # 011 → 022 升级，且旧协议遗留预约必须保持 replay_capable=false（不被当成可重放）
+      - name: Scoped context, consent, image expiry and interruption
+        env:
+          YQ_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/yq_context_cli
+        run: cargo test --locked -p yq-cli context_ -- --ignored --test-threads=1
+
+      - name: Original chat evidence, cache and time relations
+        env:
+          YQ_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/yq_context_memory
+        run: cargo test --locked -p yq-memory --lib context_ -- --ignored --test-threads=1
+
       - name: Homecoming upgrade
         env:
           YQ_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/yq_homecoming_upgrade

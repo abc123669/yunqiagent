@@ -54,6 +54,9 @@ pub struct OfficialMessage {
     pub timestamp: Option<DateTime<FixedOffset>>,
     /// @提及列表
     pub mentions: Vec<Mention>,
+    /// An opaque reference is useful only within this exact conversation.
+    #[serde(default)]
+    pub reference: Option<String>,
 }
 
 /// 会话场景。
@@ -92,7 +95,25 @@ impl OfficialMessage {
             .to_string();
 
         // 内容字段：消息事件用 `content`；频道事件可能用 `content` 或需要拼接
-        let content = extract_content(data);
+        let mut content = extract_content(data);
+        if let Some(items) = data["attachments"].as_array() {
+            for item in items.iter().take(8) {
+                content.push_str(
+                    if item["content_type"]
+                        .as_str()
+                        .is_some_and(|v| v.starts_with("image/"))
+                    {
+                        "【图片，未取得图像内容】"
+                    } else {
+                        "【未能读取此附件】"
+                    },
+                );
+            }
+        }
+        let reference = data
+            .get("message_reference")
+            .filter(|v| !v.is_null())
+            .map(|v| v["message_id"].as_str().unwrap_or_default().to_string());
 
         let group_openid = data
             .get("group_openid")
@@ -103,11 +124,13 @@ impl OfficialMessage {
         let user_openid = data
             .get("author")
             .and_then(|a| {
-                a.get("member_openid")
-                    .or_else(|| a.get("id"))
-                    .or_else(|| a.get("user_openid"))
+                let keys = match scene {
+                    Scene::C2c => ["user_openid", "id", "member_openid"],
+                    _ => ["member_openid", "id", "user_openid"],
+                };
+                keys.into_iter()
+                    .find_map(|k| a[k].as_str().filter(|s| !s.is_empty()))
             })
-            .and_then(|v| v.as_str())
             .unwrap_or_default()
             .to_string();
 
@@ -129,6 +152,7 @@ impl OfficialMessage {
             user_openid,
             timestamp,
             mentions,
+            reference,
         })
     }
 
@@ -253,6 +277,21 @@ mod tests {
             "timestamp": "2026-10-05T12:00:00+08:00",
             "mentions": [ { "id": "1234567890", "bot": true } ]
         })
+    }
+
+    #[test]
+    fn missing_content_is_not_a_literal_prefix() {
+        let mut data = group_payload();
+        data["content"] = serde_json::Value::Null;
+        data["message"] = serde_json::json!({"content":"null 的类型"});
+        data["attachments"] = serde_json::json!([{"content_type":"image/png","url":"private"}]);
+        data["message_reference"] = serde_json::json!({"message_id":"quoted"});
+        let msg = OfficialMessage::from_event(EventType::GroupAtMessageCreate, &data).unwrap();
+        assert_eq!(
+            msg.stripped_content(),
+            "null 的类型【图片，未取得图像内容】"
+        );
+        assert_eq!(msg.reference.as_deref(), Some("quoted"));
     }
 
     #[test]

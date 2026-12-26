@@ -170,7 +170,10 @@ pub(super) async fn gather(
         text.push('\n');
         text.push_str(&line);
         let was_fragment = fragment;
-        fragment = opening(&line);
+        fragment = opening(&line)
+            || ["这句话", "这段话", "下面的内容", "这段文字"]
+                .iter()
+                .any(|v| line.ends_with(v));
         if (was_fragment && !fragment)
             || line.ends_with(['?', '？', '。', '！', '!'])
             || quiet(&line)
@@ -215,16 +218,13 @@ fn superseded(message: &MessageEvent, pending: &VecDeque<MessageEvent>) -> bool 
     })
 }
 
-async fn finish(handler: &dyn ChatHandler, chat: &str, accepted: &str, state: &'static str) {
+async fn finish(handler: &dyn ChatHandler, label: &str, accepted: &str, state: &'static str) {
     tracing::info!(
         outcome = state,
         accepted_chars = accepted.chars().count(),
         "feishu text delivery"
     );
-    if let Err(error) = handler
-        .finish_delivery(&session_label(chat), accepted, state)
-        .await
-    {
+    if let Err(error) = handler.finish_delivery(label, accepted, state).await {
         tracing::warn!(%error,"飞书回执写库失败，保留 pending，禁止自动重发");
     }
 }
@@ -232,25 +232,26 @@ pub(super) async fn deliver_attachment(
     api: &FeishuApi,
     handler: &dyn ChatHandler,
     chat: &str,
+    label: &str,
     reply: &str,
 ) {
     let mut accepted = String::new();
     let mut parts = crate::telegram::split_reply(reply).into_iter().peekable();
     while let Some(part) = parts.next() {
         if send_text_with_retry(api, chat, &part).await.is_err() {
-            return finish(handler, chat, &accepted, "unconfirmed").await;
+            return finish(handler, label, &accepted, "unconfirmed").await;
         }
         accepted.push_str(&part);
         if parts.peek().is_some()
             && handler
-                .finish_delivery(&session_label(chat), &accepted, "checkpoint")
+                .finish_delivery(label, &accepted, "checkpoint")
                 .await
                 .is_err()
         {
             return;
         }
     }
-    finish(handler, chat, &accepted, "accepted").await;
+    finish(handler, label, &accepted, "accepted").await;
 }
 
 async fn send_reply_part(
@@ -311,10 +312,25 @@ pub(super) async fn respond(
         tracing::info!(outcome = "explicit_silence", "飞书用户要求停止回复");
         return "explicit_silence";
     }
-    let label = session_label(chat);
+    let label = event_label(&message);
+    let private = message.chat_type == "p2p";
+    let tagged;
+    let input = if private || text.trim_start().starts_with('/') {
+        text
+    } else {
+        if message.sender_open_id.is_empty() {
+            return "missing_sender";
+        }
+        tagged = format!(
+            "〔群成员 {}〕{}",
+            crate::continuity::speaker_tag(&label, &message.sender_open_id),
+            text
+        );
+        &tagged
+    };
     let generation = tokio::time::timeout(
         Duration::from_secs(120),
-        handler.draft(&label, text, message.chat_type == "p2p"),
+        handler.draft(&label, input, private),
     );
     tokio::pin!(generation);
     let mut listening = true;
@@ -329,7 +345,7 @@ pub(super) async fn respond(
     let mut state = "accepted";
     let mut reply = match result {
         Ok(Ok(crate::presence::Draft::Quiet(reason))) => {
-            finish(handler, chat, "", reason).await;
+            finish(handler, &label, "", reason).await;
             return reason;
         }
         Ok(Ok(crate::presence::Draft::Say(reply))) if !reply.trim().is_empty() => reply,
@@ -385,7 +401,7 @@ pub(super) async fn respond(
             match api.wakeup_controls(&message).await {
                 Ok(lines) => stale = lines.iter().any(|s| correction(s)),
                 Err(_) => {
-                    finish(handler, chat, &accepted, "receipt_error").await;
+                    finish(handler, &label, &accepted, "receipt_error").await;
                     return "receipt_error";
                 }
             }
@@ -396,7 +412,7 @@ pub(super) async fn respond(
             } else {
                 "partial"
             };
-            finish(handler, chat, &accepted, state).await;
+            finish(handler, &label, &accepted, state).await;
             return state;
         }
         let key = uuid::Uuid::new_v5(
@@ -414,11 +430,11 @@ pub(super) async fn respond(
                 } else {
                     "partial"
                 };
-                finish(handler, chat, &accepted, outcome).await;
+                finish(handler, &label, &accepted, outcome).await;
                 return outcome;
             }
             tracing::warn!(%error,"停止发送后续片段");
-            finish(handler, chat, &accepted, "unconfirmed").await;
+            finish(handler, &label, &accepted, "unconfirmed").await;
             return "unconfirmed";
         }
         accepted.push_str(&part);
@@ -432,7 +448,7 @@ pub(super) async fn respond(
             return "receipt_error";
         }
     }
-    finish(handler, chat, &accepted, state).await;
+    finish(handler, &label, &accepted, state).await;
     state
 }
 

@@ -2,11 +2,15 @@
 
 本文件是这一阶段的活台账。只记录已经在仓库里发生的事。没有跑过的验收保持未验收。
 
+## 2026-12-25 · 上下文与长期记忆
+
+当前独立分支 feat/homecoming-context-memory-codex，基于已确认的 RC1 f12d498a，未发现可核实的 RC2 源码。运行代码 6b33ad3，数据库迁移至 039。请先读 [任务与接续](context-tasks.md)、[实测](context-results.md)、[试用和回滚](context-run.md)。以下为历史记录。RC1 24 小时观察在约 21 小时 44 分中断，没有通过，不与其他版本合并。
+
 ## 归途计划 · 2026-12-24 夜间
 
 当前分支 `dev/homecoming-20261224`，从远端 main `b417c8d1f0af431896f9fd19c97967f3f4951077` 独立签出。下面旧阶段保留历史口径。最新接续见 [归途记录](upgrade-ledger.md#homecoming) 和 `git log -5 --oneline`。
 
-试用候选程序 **3031ffb**（迁移 034），见 [使用和回滚](homecoming.md)、[实测结论](homecoming-results.md)、[盲评和七天试用](homecoming-trial.md)。最终本地回归 1451 通过、53 忽略，另跑 51 条数据库用例均通过。未部署。长测从 2026-12-24 23:40 左右开始，三个输出目录 `../homecoming-evidence/{idle2h,fault2h,resident24h}`。先读各自 status.json 和同名 .exit。不得以已启动代替完成。
+试用候选程序 **712a0ac**（迁移 034），见 [使用和回滚](homecoming.md)、[实测结论](homecoming-results.md)、[盲评和七天试用](homecoming-trial.md)。最终本地回归 1451 通过、53 忽略，另跑 51 条数据库用例均通过。未部署。长测从 2026-12-24 23:51 起重新计时，三个输出目录 `../homecoming-evidence/{rc1-idle2h,rc1-fault2h,rc1-resident24h}`。先读各自 status.json 和同名 .exit。不得以已启动代替完成。
 
 ## 基线
 
