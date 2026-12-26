@@ -218,7 +218,11 @@ enum Command {
     },
 
     /// 启动全屏 TUI（ratatui 流式界面）
-    Tui,
+    Tui {
+        /// 同一 UUID 仅接续此 TUI 对话，不能打开其他入口。
+        #[arg(long)]
+        session: Option<Uuid>,
+    },
 
     /// 启动 QQ 服务（OneBot11 + 心跳）
     Serve {
@@ -645,7 +649,7 @@ async fn main() -> Result<()> {
             session,
             continue_last,
         } => cmd_repl(session, continue_last, cli.debug_cache_prefix).await,
-        Command::Tui => cmd_tui(cli.debug_cache_prefix).await,
+        Command::Tui { session } => cmd_tui(cli.debug_cache_prefix, session).await,
         Command::Serve {
             mode,
             endpoint,
@@ -3163,7 +3167,7 @@ async fn cmd_mem(action: MemAction) -> Result<()> {
 }
 
 /// `tui`：启动全屏 TUI（接真实 LLM 流式）。
-async fn cmd_tui(debug_cache_prefix: bool) -> Result<()> {
+async fn cmd_tui(debug_cache_prefix: bool, session: Option<Uuid>) -> Result<()> {
     let prefix = build_static_prefix();
     if debug_cache_prefix {
         print_cache_prefix(&prefix);
@@ -3176,11 +3180,13 @@ async fn cmd_tui(debug_cache_prefix: bool) -> Result<()> {
     // `[hub].interactive_workspace` 非空时，TUI 与 REPL 一样收进该目录。
     let boundary = interactive_boundary(&cfg)?;
     let pool = pool().await?;
-    let session_id = Uuid::new_v4();
+    let external = session.unwrap_or_else(Uuid::new_v4);
+    let session_id = continuity::local_id("tui", external);
+    eprintln!("TUI 接续参数 --session {external}");
     let memories = Memories::new(pool.clone()).for_conversation(&format!("tui:{session_id}"));
     // 抓取回调要在 `cfg.llm` 被部分移动之前构造。
     let fetcher = fetcher_for(&cfg);
-    let agent = Agent::new(
+    let mut agent = Agent::new(
         cfg.llm,
         prefix.clone(),
         memories.clone(),
@@ -3213,55 +3219,21 @@ async fn cmd_tui(debug_cache_prefix: bool) -> Result<()> {
     // 提醒投递要在 worker 拿走 `pool` 之前先留一份句柄：同一个连接池，
     // 只是多一个引用，TUI 轮询靠它把到点提醒投出来。
     let reminder_pool = pool.clone();
-    // 「上次聊到哪儿」：与 REPL 同一条判据、同一张表。TUI 也是每天打开的
-    // 入口，开场不该永远是「初次见面」；线索只进第一轮的动态区，
-    // 固定区字节不变。
-    let mut tui_welcome =
-        last_session_summary(&pool, session_id)
-            .await
-            .and_then(|(archived_at, summary)| {
-                yq_core::prompt::welcome_back_hint(chrono::Utc::now(), archived_at, &summary)
-            });
     let mut worker = tokio::spawn(async move {
-        let mut history = Vec::<Message>::new();
         while let Some(command) = command_rx.recv().await {
             let input = match command {
                 yq_tui::TuiCommand::Submit(input) => input,
                 yq_tui::TuiCommand::Exit => break,
                 yq_tui::TuiCommand::Cancel => continue,
             };
-            let injected = match memories_repo
-                .retrieve(&input, AgentConfig::default().memory_limit as usize)
-                .await
-            {
-                Ok(rows) => {
-                    let items = rows
-                        .iter()
-                        .map(|m| (m.prompt_kind(), m.content.clone()))
-                        .collect::<Vec<_>>();
-                    let (block, _) = yq_core::tools::memory::build_memory_block(
-                        &items,
-                        yq_core::tools::memory::INJECTION_CHAR_BUDGET,
-                    );
-                    if block.is_empty() {
-                        Vec::new()
-                    } else {
-                        vec![block]
-                    }
-                }
-                Err(error) => {
-                    tracing::warn!("TUI 记忆检索失败，跳过注入: {error}");
-                    Vec::new()
-                }
-            };
             let stop = crate::stop::StopSignal::new();
-            // 只给第一轮：说过一次就够，之后靠对话历史自然承接。
-            let welcome_hint = tui_welcome.take();
             let outcome = {
-                let response = agent.respond_with_context(
-                    &history,
-                    &injected,
-                    welcome_hint.as_deref(),
+                let response = continuity::local_turn(
+                    &pool,
+                    session_id,
+                    "tui",
+                    &mut agent,
+                    &memories_repo,
                     &input,
                     |delta| {
                         let _ = worker_tx.send(yq_tui::TuiEvent::Delta(delta.to_string()));
@@ -3285,41 +3257,23 @@ async fn cmd_tui(debug_cache_prefix: bool) -> Result<()> {
                 }
             };
             match outcome {
-                Ok(reply) => {
-                    let evidence = serde_json::json!({"tool_trace": reply.tool_trace.clone()});
-                    let _ = sqlx::query("INSERT INTO sessions (session_id, role, content, tool_calls) VALUES ($1, 'user', $2, NULL), ($1, 'assistant', $3, $4)")
-                        .bind(session_id).bind(&input).bind(&reply.text).bind(evidence).execute(&pool).await;
-                    let assistant_msg = Message::assistant(reply.history_text());
-                    if let Some(compacted) = reply.compacted_history {
-                        history = compacted;
-                    }
-                    history.push(Message::user(input));
-                    history.push(assistant_msg);
-                    let _ = worker_tx.send(yq_tui::TuiEvent::Done {
-                        text: reply.text,
-                        tools: reply.tool_invocations,
-                    });
+                Ok((text, tools, _)) => {
+                    let _ = worker_tx.send(yq_tui::TuiEvent::Done { text, tools });
                 }
                 Err(error) => {
-                    let _ = worker_tx.send(yq_tui::TuiEvent::Error(format!(
-                        "请求失败: {}",
-                        yq_redact::redact_secrets(&format!("{error:#}"))
-                    )));
+                    tracing::warn!(
+                        "TUI request failed: {}",
+                        yq_redact::redact_secrets(&error.to_string())
+                    );
+                    let _ = worker_tx.send(yq_tui::TuiEvent::Error(
+                        "请求中断，请核对进度后再继续。".into(),
+                    ));
                 }
             }
         }
-        // 退出前补一次会话归档：TUI 是常驻入口，聊完直接关窗口。不写这一笔，
-        // 下一场「上次聊到哪儿」就永远看不到这段对话（REPL 有、TUI 没有）。
-        // 写入失败只 warn，退出不等人。
-        archive_session_summary(
-            &memories_repo,
-            "tui",
-            session_id,
-            &history,
-            &agent.unfinished_todos(),
-            agent.unfinished_todo_count(),
-        )
-        .await;
+        if let Err(error) = continuity::archive(&pool, session_id, "tui").await {
+            tracing::warn!(%error,"TUI archive deferred");
+        }
     });
     // 收件箱轮到 TUI：它想说的话直接进对话，不必让人再跑一次 `yq notices`。
     // 30 秒一次 —— 与 Life 循环的小时级节奏比足够快，又不至于空转。

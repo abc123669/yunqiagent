@@ -421,6 +421,71 @@ pub async fn archive(pool: &PgPool, id: Uuid, channel: &str) -> Result<()> {
     Ok(())
 }
 
+/// Desktop client IDs come from outside Rust. Domain separation prevents a
+/// caller from choosing a UUID belonging to a chat transport or the REPL.
+pub fn local_id(channel: &str, external: Uuid) -> Uuid {
+    Uuid::new_v5(
+        &Uuid::NAMESPACE_URL,
+        format!("yunqiagent-local:{channel}:{external}").as_bytes(),
+    )
+}
+
+/// The two interactive clients use the same commit points. The database is
+/// authoritative on every submit, including after cancellation or a restart.
+#[allow(clippy::too_many_arguments)]
+pub async fn local_turn<F, H>(
+    pool: &PgPool,
+    id: Uuid,
+    channel: &'static str,
+    agent: &mut crate::Agent,
+    repo: &yq_memory::Memories,
+    input: &str,
+    delta: F,
+    progress: H,
+    stop: crate::stop::StopSignal,
+) -> Result<(String, usize, String)>
+where
+    F: FnMut(&str),
+    H: FnMut(&crate::agent::RoundProgress),
+{
+    ensure!(matches!(channel, "desktop" | "tui"), "非法本地入口");
+    if let Some(reply) = memory_command(pool, id, channel, input).await? {
+        return Ok((reply, 0, String::new()));
+    }
+    let (rev, todos) = load_state(pool, id, channel).await?;
+    let history = history(pool, id).await?;
+    let recalled = recall_evidence(repo, &history, input).await;
+    let source = record_input(pool, id, channel, rev, input).await?;
+    agent.bind_session(pool.clone(), id, channel);
+    agent.bind_input(source);
+    agent.swap_todos(todos);
+    let result = agent
+        .respond(
+            &history[recalled.start..],
+            &recalled.blocks,
+            input,
+            delta,
+            progress,
+            stop,
+        )
+        .await;
+    let mut tx = pool.begin().await?;
+    let next = persist(&mut tx, id, channel, rev + 1, &agent.todo_snapshot()).await?;
+    if let Ok(reply) = &result {
+        let evidence = serde_json::json!({"tool_trace":reply.tool_trace,"source_ids":recalled.source_ids,"memory_ids":recalled.referenced});
+        sqlx::query("INSERT INTO sessions(session_id,role,content,tool_calls) VALUES ($1,'assistant',$2,$3)")
+            .bind(id).bind(&reply.text).bind(evidence).execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
+    if next % 32 < 2
+        && let Err(e) = archive(pool, id, channel).await
+    {
+        tracing::warn!(%e,"local archive deferred");
+    }
+    let reply = result?;
+    Ok((reply.text, reply.tool_invocations, reply.prefix_sha256))
+}
+
 /// Durable storage is authoritative. Limit only the foreground working set; full
 /// source messages remain searchable after cache eviction or compaction.
 pub const HOT_ROWS: usize = 2048;

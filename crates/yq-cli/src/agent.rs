@@ -57,8 +57,6 @@ pub struct AgentConfig {
     /// 本项裁的是**本轮循环中**不断追加的助手回复与工具结果。
     /// 默认见 [`MAX_WORKING_HISTORY`]。
     pub max_working_history: usize,
-    /// 检索注入的记忆条数上限。
-    pub memory_limit: i64,
     /// 工具调用协议模式（Auto / Native / Text）。
     ///
     /// Auto：优先走 OpenAI 原生 `tools` / `tool_calls`，请求或响应失败时
@@ -108,7 +106,6 @@ impl Default for AgentConfig {
             max_output_tokens_per_turn,
             history_window: 80,
             max_working_history,
-            memory_limit: 20,
             tool_protocol,
             compaction: yq_core::compaction::CompactionConfig::from_env(),
         }

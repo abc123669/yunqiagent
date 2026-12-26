@@ -337,7 +337,7 @@ impl Memories {
         let (channel, rest) = key.split_once(':')?;
         if !matches!(
             channel,
-            "feishu" | "tg" | "api" | "repl" | "onebot" | "qqofficial"
+            "feishu" | "tg" | "api" | "repl" | "onebot" | "qqofficial" | "desktop" | "tui"
         ) {
             return None;
         }

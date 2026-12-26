@@ -4,7 +4,6 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::io::Write;
 use tokio::io::{AsyncBufReadExt, BufReader};
-use yq_core::message::Message;
 use yq_memory::Memories;
 
 #[derive(Deserialize)]
@@ -32,7 +31,11 @@ fn carries_cancel(read: std::io::Result<usize>, line: &str) -> bool {
 
 pub async fn run() -> Result<()> {
     if let Err(e) = request().await {
-        emit(json!({"type":"error", "message": yq_redact::redact_secrets(&format!("{e:#}"))}));
+        tracing::error!(
+            "desktop request failed: {}",
+            yq_redact::redact_secrets(&format!("{e:#}"))
+        );
+        emit(json!({"type":"error","message":"请求未完成，请核对当前进度后再继续。"}));
     }
     Ok(())
 }
@@ -70,9 +73,19 @@ async fn request() -> Result<()> {
         return Ok(());
     }
     let pool = crate::pool().await?;
-    let memories = Memories::new(pool.clone());
+    let external = req
+        .session
+        .as_deref()
+        .map(uuid::Uuid::parse_str)
+        .transpose()?;
+    let session = crate::continuity::local_id("desktop", external.unwrap_or_default());
+    let memories = Memories::new(pool.clone()).for_conversation(&format!("desktop:{session}"));
     if req.kind == "memories" {
-        let rows = memories.list_all(200).await?;
+        let rows = if external.is_some() {
+            memories.list_all(200).await?
+        } else {
+            Vec::new()
+        };
         let items: Vec<Value> = rows
             .iter()
             .map(|m| {
@@ -89,7 +102,7 @@ async fn request() -> Result<()> {
         !input.trim().is_empty() && input.len() <= 65536,
         "消息为空或超过 64 KiB"
     );
-    let session = uuid::Uuid::parse_str(&req.session.context("缺少 session")?)?;
+    external.context("缺少 session")?;
     cfg.validate()?;
     // Desktop is an explicit user surface: when Hub is enabled, expose real
     // asynchronous delegation instead of the legacy placeholder.
@@ -101,7 +114,7 @@ async fn request() -> Result<()> {
     let boundary = crate::interactive_boundary(&cfg)?;
     // 抓取回调要在 `cfg.llm` 被部分移动之前构造。
     let fetcher = crate::fetcher_for(&cfg);
-    let agent = crate::agent::Agent::new(
+    let mut agent = crate::agent::Agent::new(
         cfg.llm,
         crate::build_static_prefix_for(hub_enabled),
         memories.clone(),
@@ -126,54 +139,17 @@ async fn request() -> Result<()> {
             format!("desktop:{session}"),
         ));
     }
-    let (rows, memory_rows) = tokio::join!(
-        sqlx::query_as::<_, (String, String, Option<Value>)>(
-            "SELECT role, COALESCE(content, ''), tool_calls FROM (SELECT id, role, content, tool_calls FROM sessions WHERE session_id=$1 ORDER BY id DESC LIMIT 40) recent ORDER BY id"
-        )
-        .bind(session).fetch_all(&pool),
-        memories.retrieve(&input, 20),
-    );
-    let rows = rows?;
-    let history: Vec<Message> = rows
-        .into_iter()
-        .filter_map(|(role, content, evidence)| match role.as_str() {
-            "user" => Some(Message::user(content)),
-            "assistant" => Some(Message::assistant(history_with_tool_trace(
-                content,
-                evidence.as_ref(),
-            ))),
-            _ => None,
-        })
-        .collect();
-    let injected = match memory_rows {
-        Ok(rows) => {
-            let items: Vec<(String, String)> = rows
-                .into_iter()
-                .map(|m| (m.prompt_kind(), m.content))
-                .collect();
-            let (block, _) = yq_core::tools::memory::build_memory_block(
-                &items,
-                yq_core::tools::memory::INJECTION_CHAR_BUDGET,
-            );
-            if block.is_empty() {
-                vec![]
-            } else {
-                vec![block]
-            }
-        }
-        Err(e) => {
-            tracing::warn!("desktop memory retrieval: {e}");
-            vec![]
-        }
-    };
     let stop = crate::stop::StopSignal::new();
-    let response = agent.respond(
-        &history,
-        &injected,
+    let response = crate::continuity::local_turn(
+        &pool,
+        session,
+        "desktop",
+        &mut agent,
+        &memories,
         &input,
         |text| emit(json!({"type":"delta", "text":text})),
         |p| {
-            if let Some(text) = p.render(true) {
+            if let Some(text) = p.render(false) {
                 emit(json!({"type":"progress", "text":text}));
             }
         },
@@ -190,30 +166,9 @@ async fn request() -> Result<()> {
             response.await
         }
     }?;
-    // Store a completed turn together. Retrying a failed request does not duplicate its user message.
-    let mut tx = pool.begin().await?;
-    for (role, text, evidence) in [
-        ("user", input.as_str(), None),
-        (
-            "assistant",
-            reply.text.as_str(),
-            Some(json!({"tool_trace":reply.tool_trace})),
-        ),
-    ] {
-        sqlx::query(
-            "INSERT INTO sessions (session_id, role, content, tool_calls) VALUES ($1,$2,$3,$4)",
-        )
-        .bind(session)
-        .bind(role)
-        .bind(text)
-        .bind(evidence)
-        .execute(&mut *tx)
-        .await?;
-    }
-    tx.commit().await?;
+    let (text, tools, prefix) = reply;
     emit(
-        json!({"type":"done", "text":reply.text, "tools":reply.tool_invocations,
-        "prefix":reply.prefix_sha256, "stopped":stop.is_stopped()}),
+        json!({"type":"done","text":text,"tools":tools,"prefix":prefix,"stopped":stop.is_stopped()}),
     );
     Ok(())
 }
