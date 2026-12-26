@@ -8,7 +8,7 @@ def main(exe,out):
     for line in names:
         if not line.endswith(": test"):continue
         test=line[:-6]
-        if not test.startswith(("continuity::","feishu::","private::","followup::","photos::","doctor::","state::","handoff::","quotes::","qq_turn::")):continue
+        if not test.startswith(("continuity::","feishu::","private::","followup::","photos::","doctor::","state::","handoff::","cache::","embedding::","temporal::","quotes::","qq_turn::","rc2_upgrade_is_atomic_")):continue
         with fresh_database() as (_,url):
             env={k:v for k,v in os.environ.items() if not k.upper().startswith(("YQ_","YUNQI_","DATABASE_URL","OPENAI_"))}
             env.update(YQ_TEST_DATABASE_URL=url)

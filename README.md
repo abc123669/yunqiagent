@@ -1,3 +1,9 @@
+# YunqiAgent Homecoming III RC3
+
+本分支的入口为 [本机试聊与构建](docs/rc3-start.md)、[真实回答和失败记录](docs/rc3-results.md)、[升级和回滚](docs/rc3-migration.md)、[聊天通道](docs/rc3-channels.md)、[驻留调查](docs/rc3-soak.md) 和 [接续簿](docs/rc3-ledger.md)。数据库运行时已合轨至 046，勿用下面早期版本的升级脚本代替 RC3 手册。旧版说明保留供追溯。
+
+---
+
 **Homecoming II · RC2 试用版**　[Windows 启动、升级和回滚](docs/rc2-start.md)　[实测对话和失败样本](docs/rc2-results.md)　[设计与隐私边界](docs/rc2-design.md)　[复测](docs/rc2-retest.md)　[开发记录](docs/rc2-ledger.md)
 
 飞书陪伴使用独立私聊会话，默认关闭主机操作和主动联系。以 034 为升级起点，迁移到 036。请先用副本验证。独立的 Gemini 031 不能混装。

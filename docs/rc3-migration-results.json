@@ -3,10 +3,10 @@
     "1c71baeb7a15abf568c45d79cc763b74e1c03b4d7089f21295cccf2cfcbce908",
     "76fc8f72e371eea96af6c395827509db6e91c82ab9b00cef358951d282dda403",
     "04c8c35081f078c24756347ccccf810cccdaf284bd2b3eb47d35b0cef483acc0",
-    "bdbc7c802548c6d6a2d092b8d310c22376f96a4686a62e7409873bb668bd5f65"
+    "752fbbc10df44e3c286a38a14f084d0b9928f2518a82c173069b08079e8f331d"
   ],
   "checks": {
-    "v44_preflight": true,
+    "v46_preflight": true,
     "fresh": true,
     "source_bytes": true,
     "v34_preflight": true,
@@ -35,6 +35,6 @@
     "v39_new_db_intact": true
   },
   "postgres": 170012,
-  "latest": 44,
+  "latest": 46,
   "pgvector": "0.8.7"
 }
