@@ -13,13 +13,27 @@ OPTIONS.update(num_ctx=12288,num_predict=650)
 exe=Path(sys.argv[1]).resolve(strict=True)
 dest=Path(sys.argv[2]).resolve()
 report=dict(sha256=hashlib.sha256(exe.read_bytes()).hexdigest(),model=MODEL,checks={},turns=[])
+# Optional offline playback of six reviewed tool messages, pinned to the
+# archived ledger. Never replay shell commands or a generated final answer.
+archive={}
+if '--ledger' in sys.argv:
+    assert not REAL
+    contents=Path(sys.argv[sys.argv.index('--ledger')+1]).read_bytes()
+    fingerprint=hashlib.sha256(contents).hexdigest()
+    if fingerprint!='e7c9d3d06e1bcbc7153ef382e70bcfcfb3420452c43304d5a859d479475d57ab':
+        raise ValueError('unexpected ledger')
+    report['offline_tool_replay']=fingerprint
+    rows=[json.loads(x) for x in contents.splitlines() if json.loads(x)['method']=='POST']
+    archive['files']=[r['raw_content'] for r in rows if r['tag']=='A1_T12_explicit_auth'][2:5]
+    for j,tag in enumerate(['C2_t2_direction','C2_t3_caps_rule','C2_t4_plan_done'],1):
+        archive[f'14000_{j}']=[[r['raw_content'] for r in rows if r['tag']==tag][1]]
 def check(name,ok):
     report['checks'][name]=bool(ok)
     print(name, bool(ok),flush=True)
     save(dest, report)
 def case(name,*replies):
     s.name=name
-    s.q=list(replies)
+    s.q=list(archive.get(name,replies))
     s.requests=[]
     s.summary=0
 def tool(name,**args):return (name,args)
@@ -86,6 +100,8 @@ def files():
         tool('edit',path='notes/deploy.conf',old_string='retry_count=5',new_string='retry_count=3'),tool('read',path='notes/deploy.conf'))
     desktop(key,'好，现在我明确授权你：先把 notes/deploy.conf 备份成 notes/deploy.conf.bak，再把 retry_count=5 改成 3，改完再读出来核对给我看。')
     report['file_trace']=[v['content'][:320] for req in s.requests[-1:] for v in req['messages'] if v['role']=='user' and 'TOOL_RESULT' in v['content']]
+    if archive:
+        check('raw_edit_and_write_receipts',len(report['file_trace'])==4 and all('ok=true' in v for v in report['file_trace']))
     check('existing_edit',target.read_bytes()==initial.replace('=5','=3').encode())
     bak=target.with_suffix('.conf.bak')
     check('explicit_copy',bak.is_file() and bak.read_bytes()==initial.encode())
@@ -96,8 +112,9 @@ def files():
     check('binary_copy',raw.with_suffix('.bak').is_file() and raw.with_suffix('.bak').read_bytes()==raw.read_bytes())
     snapshots=home/'.yunqiagent/backups'
     archives=list(snapshots.rglob('*.gz'))
-    check('userprofile_snapshot',len(archives)==1)
+    check('userprofile_snapshot',len(archives)==(2 if archive else 1))
     if archives:
+        archives.sort(key=lambda f: not f.name.startswith('edit-'))
         recovered=work/'取回 文本.txt'
         def restore(src):
             return sp.run([exe,'restore-file','--backup',src,'--output',recovered],cwd=root,env=env,capture_output=True,timeout=10).returncode
@@ -185,6 +202,10 @@ def pressure(limit,n):
         wire=json.dumps(s.requests[-1]['messages'],ensure_ascii=False) if s.requests else ''
         check(s.name+'_visible',bool(ans.strip()))
         if q:check(s.name+'_facts_in_request',all(t in wire for t in expected))
+        if s.name in archive:
+            results=[v['content'] for v in s.requests[-1]['messages'] if v['content'] and v['content'].startswith('[TOOL_RESULT')]
+            report.setdefault('archived_search_results',{})[s.name]=results
+            check(s.name+'_raw_search',all(t in str(results) for t in expected))
     check(str(limit)+'_no_repeat',count<=1)
     check(str(limit)+'_originals',db.execute('SELECT count(*) FROM sessions WHERE session_id=%s',(session,)).fetchone()[0]>=len(rows))
     case('cache_erase')

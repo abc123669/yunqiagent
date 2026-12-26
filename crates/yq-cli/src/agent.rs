@@ -3579,10 +3579,33 @@ fn parse_longcat_calls(text: &str) -> Vec<RawToolCall> {
                     break;
                 };
                 let vend = vstart + vclose_rel;
-                let value = body[vstart..vend].trim().to_string();
-
+                let raw = &body[vstart..vend];
+                // Text inside a file argument is data, including indentation,
+                // CRLF and trailing whitespace. Only coerce declared field types.
+                let value = match (tool.as_str(), key.as_str()) {
+                    ("write", "content") | ("edit", "old_string" | "new_string") => {
+                        serde_json::Value::String(raw.to_owned())
+                    }
+                    ("todo", "items") => serde_json::from_str::<Vec<serde_json::Value>>(raw.trim())
+                        .map(serde_json::Value::Array)
+                        .unwrap_or(serde_json::Value::Null),
+                    ("todo", "index")
+                    | ("memory", "id")
+                    | ("read", "limit" | "offset")
+                    | ("remind", "limit") => raw
+                        .trim()
+                        .parse::<u64>()
+                        .map(serde_json::Value::from)
+                        .unwrap_or(serde_json::Value::Null),
+                    ("edit", "replace_all") | ("remind", "all") => raw
+                        .trim()
+                        .parse::<bool>()
+                        .map(serde_json::Value::from)
+                        .unwrap_or(serde_json::Value::Null),
+                    _ => serde_json::Value::String(raw.trim().to_owned()),
+                };
                 if !key.is_empty() {
-                    args.insert(key, serde_json::Value::String(value));
+                    args.insert(key, value);
                 }
 
                 pcursor = vend + VAL_CLOSE.len();
@@ -4650,6 +4673,31 @@ mod tests {
         assert_eq!(calls[1].arguments["path"], "/tmp/b");
     }
 
+    #[test]
+    fn longcat_file_bytes_and_structured_fields_survive_transport() {
+        let arg = |tool: &str, key: &str, raw: &str| {
+            let text = format!(
+                "<longcat_tool_call>{tool}\n<longcat_arg_key>{key}</longcat_arg_key>\n<longcat_arg_value>{raw}</longcat_arg_value>\n</longcat_tool_call>"
+            );
+            parse_tool_calls(&text)[0].arguments[key].clone()
+        };
+        for (tool, key) in [
+            ("write", "content"),
+            ("edit", "old_string"),
+            ("edit", "new_string"),
+        ] {
+            for body in ["  起始缩进\r\n\t\r\n", "\n", "", "  005  ", "false"] {
+                assert_eq!(arg(tool, key, body), body);
+            }
+        }
+        assert_eq!(
+            arg("todo", "items", r#"[{"text":"保留我的条目"}]"#)[0]["text"],
+            "保留我的条目"
+        );
+        assert_eq!(arg("todo", "index", "2"), 2);
+        assert_eq!(arg("memory", "id", "3"), 3);
+        assert_eq!(arg("remind", "id", "0001"), "0001");
+    }
     #[test]
     fn parses_longcat_multiple_params() {
         let text = "<longcat_tool_call>memory\n<longcat_arg_key>action</longcat_arg_key>\n<longcat_arg_value>add</longcat_arg_value>\n<longcat_arg_key>content</longcat_arg_key>\n<longcat_arg_value>用户喜欢 neovim</longcat_arg_value>\n</longcat_tool_call>";
