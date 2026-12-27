@@ -10,11 +10,14 @@
 use chrono::{DateTime, Duration as ChronoDuration, Local, Timelike, Utc};
 use sqlx::PgPool;
 use yq_actor::{
-    ActorState, ChannelKind, RelationshipState, RoomReading, advance_state,
-    assemble_partner_dynamic_context, classify_error_message, detect_agreement_or_pref,
-    extract_partner_anchors, load_active_anchors, load_relationship, load_state,
-    mark_anchor_mentioned, read_the_room, render_callback_cue, render_in_character, route_input,
-    select_callback_anchor, upsert_partner_anchor, upsert_relationship, upsert_state,
+    ActorState, ChannelKind, MentalStateTrajectory, RelationalDynamics, RelationshipState,
+    RoomReading, ToMInput, advance_state, assemble_partner_dynamic_context, classify_error_message,
+    detect_agreement_or_pref, distill_autobiography_candidate, extract_partner_anchors,
+    infer_mental_state, load_active_anchors, load_autobiography_entries, load_relational_dynamics,
+    load_relationship, load_state, mark_anchor_mentioned, mark_autobiography_surfaced,
+    read_the_room, render_callback_cue, render_in_character, render_natural_behavioral_compass,
+    route_input, save_autobiography_entry, select_callback_anchor, select_resonant_autobiography,
+    upsert_partner_anchor, upsert_relational_dynamics, upsert_relationship, upsert_state,
 };
 use yq_core::Persona;
 use yq_core::message::{Message, Role};
@@ -37,6 +40,12 @@ pub struct PartnerTurnPrep {
     pub actor_state: ActorState,
     /// 推进后的长期默契状态
     pub relationship: RelationshipState,
+    /// v4.0 计算心智理论（ToM）心理轨迹
+    #[allow(dead_code)]
+    pub tom: MentalStateTrajectory,
+    /// v4.0 社会渗透四维关系状态（Breadth/Depth/Trust/SharedHistory）
+    #[allow(dead_code)]
+    pub relational: RelationalDynamics,
 }
 
 /// 渠道名称标准化（与 028 `partner_presence.channel` CHECK 约束严格一致）。
@@ -243,34 +252,102 @@ pub async fn prepare_partner_turn(
         .and_then(|s| s.lines().nth(1))
         .map(|l| l.trim_start_matches("- "));
 
-    // 6) 推进状态机与默契并落库
+    // 6) 推进状态机、默契与 v4.0 心智理论 / 社会渗透四维关系并落库（fail-open）
     let actor_state = advance_state(&prev_actor, user_input, now, local_hour, life_brief);
     relationship.record_turn(now, local_day);
     relationship.last_event_cursor = Some(now);
     let _ = upsert_state(pool, &actor_state).await;
     let _ = upsert_relationship(pool, &relationship).await;
 
-    // 7) 检索记忆并做语境敏感二次精筛 + 记录召回统计
+    let mut relational = load_relational_dynamics(pool, scope)
+        .await
+        .unwrap_or_else(|_| RelationalDynamics::initial(scope));
+    let prior_user_slice: Vec<&str> = recent_users
+        .iter()
+        .take(recent_users.len().saturating_sub(1))
+        .copied()
+        .collect();
+    let tom = infer_mental_state(&ToMInput {
+        current_text: user_input,
+        recent_user_turns: &prior_user_slice,
+        local_hour,
+        consecutive_tool_errors: consecutive_errors,
+        prev_momentum: relational.emotional_momentum,
+        prev_stress: relational.stress_accumulator,
+    });
+    relational.advance(user_input, &tom, now, false);
+    let _ = upsert_relational_dynamics(pool, &relational).await;
+
+    // 自动沉淀自传里程碑/反思并挑选最多 1 条跨天共鸣印记
+    if let Some(candidate_bio) = distill_autobiography_candidate(scope, user_input, &tom, now) {
+        let _ = save_autobiography_entry(pool, &candidate_bio).await;
+    }
+    let bio_entries = load_autobiography_entries(pool, scope, 24)
+        .await
+        .unwrap_or_default();
+    let resonant_bio = select_resonant_autobiography(user_input, &bio_entries, now);
+    if let Some(bio) = resonant_bio {
+        let _ = mark_autobiography_surfaced(pool, bio.id).await;
+    }
+    let natural_compass = render_natural_behavioral_compass(&tom, &relational, resonant_bio, now);
+
+    // 7) 检索记忆：优先走 v4.0 Chronos-Hippocampus（双时态 + HippoRAG-2 PPR + MemR³ 校准拒答），
+    //    仅在需要时回退旧 4-route RRF，并记录 ACT-R 访问与召回统计
     let recent_ctx: Vec<&str> = history
         .iter()
         .rev()
         .take(4)
         .map(|m| m.content.as_str())
         .collect();
-    let memory_block = match memories.retrieve(user_input, 24).await {
-        Ok(hits) if !hits.is_empty() => {
-            let (block, _taken, ids) = build_context_aware_memory_block(
-                &hits,
-                user_input,
-                &recent_ctx,
-                INJECTION_CHAR_BUDGET,
-            );
+    let memory_block = match memories.retrieve_apex(user_input, &recent_ctx, 12).await {
+        Ok(apex_res) if !apex_res.abstained && !apex_res.hits.is_empty() => {
+            let mut lines = Vec::new();
+            let mut ids = Vec::new();
+            let mut used_chars = 0usize;
+            for h in &apex_res.hits {
+                let date = h.created_at.format("%m-%d");
+                let bridge_note = if h.hop_round >= 2 && !h.bridge_entities.is_empty() {
+                    format!(" · 联想:{}", h.bridge_entities.join("/"))
+                } else {
+                    String::new()
+                };
+                let line = format!("- [{} · {}{bridge_note}] {}", h.kind, date, h.content);
+                if used_chars + line.chars().count() > INJECTION_CHAR_BUDGET {
+                    break;
+                }
+                used_chars += line.chars().count();
+                lines.push(line);
+                ids.push(h.memory_id);
+            }
             if !ids.is_empty() {
                 let _ = memories.record_recall(&ids).await;
+                let _ = yq_memory::log_memory_access(
+                    pool,
+                    Some(scope),
+                    &ids,
+                    tom.latent_valence.abs().clamp(0.1, 1.0),
+                    "partner_turn",
+                )
+                .await;
             }
-            block
+            lines.join("\n")
         }
-        _ => String::new(),
+        Ok(_) => String::new(), // MemR³ 主动拒答：不注入无关噪音，杜绝幻觉回忆
+        Err(_) => match memories.retrieve(user_input, 24).await {
+            Ok(hits) if !hits.is_empty() => {
+                let (block, _taken, ids) = build_context_aware_memory_block(
+                    &hits,
+                    user_input,
+                    &recent_ctx,
+                    INJECTION_CHAR_BUDGET,
+                );
+                if !ids.is_empty() {
+                    let _ = memories.record_recall(&ids).await;
+                }
+                block
+            }
+            _ => String::new(),
+        },
     };
 
     // 8) 选出最多一条未冷却的伙伴回调线索
@@ -286,7 +363,7 @@ pub async fn prepare_partner_turn(
         Err(_) => None,
     };
 
-    // 9) 意图路由（仅用于群聊潜水判定）与动态区尾部拼装
+    // 9) 意图路由（仅用于群聊潜水判定）与动态区尾部拼装（接入自然非机械行为罗盘，绝不触碰固定区）
     let route = route_input(user_input, force_worker);
     let room_hint = reading.render_dynamic_hint();
     let time_notice_text = time_notice(local_now);
@@ -294,7 +371,7 @@ pub async fn prepare_partner_turn(
     let dynamic_context = assemble_partner_dynamic_context(
         &time_notice_text,
         Some(&room_hint),
-        None,
+        Some(&natural_compass),
         None,
         background_self.as_deref(),
         None,
@@ -308,6 +385,8 @@ pub async fn prepare_partner_turn(
         reading,
         actor_state,
         relationship,
+        tom,
+        relational,
     }
 }
 

@@ -608,6 +608,10 @@ pub struct Agent {
     /// `None` = 未接线（REPL / 桌面 / Gateway 等路径），回合行为完全不变。
     /// 接线后，回合循环在每个决策点消费它，把用户插话作为 user 消息进历史。
     insert_inbox: std::sync::Mutex<Option<Arc<crate::insert::InsertInbox>>>,
+    /// v4.0 ACE 自进化程序性策略库（严格只注入动态区尾部，零污染固定区前缀）。
+    playbook: Arc<std::sync::Mutex<yq_core::ProceduralPlaybook>>,
+    /// 最近一轮完整执行的元认知轨迹快照（供观测与睡眠期自进化使用）。
+    last_trajectory: std::sync::Mutex<Option<yq_core::ExecutionTrajectory>>,
 }
 
 /// 累计 token 用量统计。
@@ -823,7 +827,21 @@ impl Agent {
             checkpoint: Arc::new(std::sync::Mutex::new(None)),
             usage_recorder: std::sync::Mutex::new(None),
             insert_inbox: std::sync::Mutex::new(None),
+            playbook: Arc::new(std::sync::Mutex::new(yq_core::ProceduralPlaybook::new())),
+            last_trajectory: std::sync::Mutex::new(None),
         })
+    }
+
+    /// 取得当前会话绑定的 ACE 程序性策略库句柄（供跨会话共享或离线测试观测）。
+    #[allow(dead_code)]
+    pub fn playbook(&self) -> Arc<std::sync::Mutex<yq_core::ProceduralPlaybook>> {
+        Arc::clone(&self.playbook)
+    }
+
+    /// 读取最近一轮执行产生的元认知轨迹快照。
+    #[allow(dead_code)]
+    pub fn last_trajectory(&self) -> Option<yq_core::ExecutionTrajectory> {
+        self.last_trajectory.lock().ok().and_then(|g| g.clone())
     }
 
     /// 当前会话的工作区边界；`None` = 操作员全权（默认）。
@@ -1701,6 +1719,24 @@ impl Agent {
         let mut turn_usage = TurnUsageAccumulator::default();
         // 本轮内被回合循环消费掉的插入消息（收尾时随 AgentReply 返回，供补账）。
         let mut inserted_messages: Vec<String> = Vec::new();
+        // v4.0 元认知执行护栏：震荡检测 / 结构错误反思转向 / 变更核验台账 / 防测试弱化审计
+        let enforce_verify_gate = std::env::var("YQ_ENFORCE_VERIFY_GATE")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"));
+        let mut harness = yq_core::MetacognitiveHarness::new(
+            user,
+            yq_core::HarnessConfig {
+                max_verification_nudges: if enforce_verify_gate { 1 } else { 0 },
+                ..yq_core::HarnessConfig::default()
+            },
+        );
+        // v4.0 ACE 策略检索（严格只入动态区，零触碰 StaticPrefix）
+        let playbook_hint = self
+            .playbook
+            .lock()
+            .ok()
+            .and_then(|pb| pb.render_dynamic_hint(harness.domain(), user, 3));
+        let mut harness_circuit_broken = false;
 
         for iteration in 0..self.config.max_iterations {
             // ── 中断检查：用户发了 /stop 就立即收手 ──
@@ -1818,6 +1854,9 @@ impl Agent {
             }
             if let Some(extra) = extra_context.map(str::trim).filter(|s| !s.is_empty()) {
                 context_parts.push(extra.to_string());
+            }
+            if let Some(ref pb_hint) = playbook_hint {
+                context_parts.push(pb_hint.clone());
             }
             let merged_context = context_parts.join("\n\n");
 
@@ -2171,6 +2210,20 @@ impl Agent {
                     );
                     continue;
                 }
+                // v4.0 收尾前变更-核验自检门禁（仅当开启验证门禁且存在未验证代码改动时有界触发至多 1 次）
+                if !last_round {
+                    if let Some(verify_nudge) = harness.check_pre_completion_gate() {
+                        tracing::info!("元认知核验门禁拦截未验证收尾，注入自检提示");
+                        working_history.push(Message::assistant(text.clone()));
+                        working_history.push(Message::user(verify_nudge));
+                        cap_task_history(
+                            &mut working_history,
+                            self.config.max_working_history,
+                            &mut task_anchor,
+                        );
+                        continue;
+                    }
+                }
                 final_text = text;
                 break;
             }
@@ -2297,12 +2350,42 @@ impl Agent {
                     futures_util::future::join_all(futures).await
                 };
 
-                // ── 按顺序落账：备份日志 / 审计 / 证据串 / 进度通知 / 历史回写 ──
+                // ── 按顺序落账：备份日志 / 审计 / 证据串 / 进度通知 / 历史回写 / 元认知护栏 ──
                 let mut await_user_question: Option<String> = None;
                 let mut interrupted_pending: Option<crate::checkpoint::ToolCallSummary> = None;
+                let mut harness_nudge_prompt: Option<String> = None;
                 for (it, out) in run.iter().zip(outcomes.iter()) {
                     let result = &out.result;
                     let was_interrupted = out.interrupted;
+                    if !was_interrupted {
+                        match harness.observe_tool_call(
+                            &it.call.tool,
+                            &it.call.arguments,
+                            &result.content,
+                            result.is_error,
+                        ) {
+                            yq_core::HarnessIntervention::Continue => {}
+                            yq_core::HarnessIntervention::ReflexionPivot { reason, prompt } => {
+                                tracing::warn!(%reason, "元认知护栏触发 Reflexion 反思转向");
+                                harness_nudge_prompt = Some(prompt);
+                            }
+                            yq_core::HarnessIntervention::RewardHackWarning {
+                                target,
+                                pattern,
+                                prompt,
+                            } => {
+                                tracing::warn!(%target, %pattern, "元认知防作弊守卫拦截测试弱化改动");
+                                harness_nudge_prompt = Some(prompt);
+                            }
+                            yq_core::HarnessIntervention::CircuitBreak { reason } => {
+                                tracing::warn!(%reason, "元认知护栏触发熔断止损");
+                                harness_circuit_broken = true;
+                                final_text = format!(
+                                    "（元认知护栏熔断止损：{reason}。请检查当前状态或调整策略后继续。）"
+                                );
+                            }
+                        }
+                    }
                     tool_invocations += 1;
                     if !result.is_error && !was_interrupted {
                         any_success = true;
@@ -2438,8 +2521,20 @@ impl Agent {
                     }
                 }
 
+                // 若元认知护栏注入了反思转向或防作弊提示，追加到动态历史供下一轮决策参考
+                if !harness_circuit_broken {
+                    if let Some(prompt) = harness_nudge_prompt {
+                        working_history.push(Message::user(prompt));
+                        cap_task_history(
+                            &mut working_history,
+                            self.config.max_working_history,
+                            &mut task_anchor,
+                        );
+                    }
+                }
+
                 // 中断或等待用户澄清回复后，不再启动下一组工具调用
-                if stop.is_stopped() || await_user_question.is_some() {
+                if stop.is_stopped() || await_user_question.is_some() || harness_circuit_broken {
                     if let Some(q) = await_user_question {
                         final_text = q;
                         break;
@@ -2540,6 +2635,27 @@ impl Agent {
 
         if final_text.is_empty() {
             final_text = "（模型未产生有效答复）".to_string();
+        }
+
+        // ── v4.0 元认知轨迹沉淀与 ACE 程序性策略自进化（纯内存微秒级，零阻塞）──
+        let traj = harness.finalize_trajectory(
+            !harness_circuit_broken && !stop.is_stopped(),
+            chrono::Utc::now(),
+        );
+        if !traj.recovery_arcs.is_empty()
+            || (traj.succeeded
+                && traj.verified_after_last_mutation
+                && !traj.mutated_paths.is_empty())
+        {
+            let deltas = yq_core::reflect_trajectory(&traj);
+            if !deltas.is_empty() {
+                if let Ok(mut pb) = self.playbook.lock() {
+                    let _ = pb.apply_deltas(deltas, chrono::Utc::now());
+                }
+            }
+        }
+        if let Ok(mut guard) = self.last_trajectory.lock() {
+            *guard = Some(traj);
         }
 
         // ── P4 采集：本回合结算（fire-and-forget，绝不 await、绝不影响回复）──
@@ -7818,5 +7934,179 @@ mod tests {
             "{rendered_verbose}"
         );
         assert!(rendered_verbose.starts_with("⚠️"), "{rendered_verbose}");
+    }
+
+    #[tokio::test]
+    async fn e2e_loopback_agent_reflexion_pivot_distills_ace_playbook_and_preserves_kv_prefix() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let seen_requests: Arc<std::sync::Mutex<Vec<String>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_srv = Arc::clone(&seen_requests);
+
+        let responses: Arc<Vec<String>> = Arc::new(vec![
+            r#"<tool_call>{"tool":"read","arguments":{"path":"nonexistent_apex_e2e_file_a.rs"}}</tool_call>"#.to_string(),
+            r#"<tool_call>{"tool":"read","arguments":{"path":"nonexistent_apex_e2e_file_b.rs"}}</tool_call>"#.to_string(),
+            r#"<tool_call>{"tool":"todo","arguments":{"action":"read"}}</tool_call>"#.to_string(),
+            "已根据反思调整策略并完成检查。".to_string(),
+            "收到，已参考历史验证策略直接处理。".to_string(),
+        ]);
+        let resp_srv = Arc::clone(&responses);
+
+        let srv_handle = tokio::spawn(async move {
+            for idx in 0..resp_srv.len() {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut content_len: Option<usize> = None;
+                let mut header_end: Option<usize> = None;
+                loop {
+                    let n = stream.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let headers = String::from_utf8_lossy(&buf[..pos]);
+                            for line in headers.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        content_len = v.trim().parse::<usize>().ok();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let (Some(hend), Some(clen)) = (header_end, content_len) {
+                        if buf.len() >= hend + clen {
+                            break;
+                        }
+                    }
+                }
+                let body_str = header_end
+                    .map(|hend| String::from_utf8_lossy(&buf[hend..]).to_string())
+                    .unwrap_or_default();
+                seen_srv.lock().unwrap().push(body_str);
+
+                let content = &resp_srv[idx];
+                let payload = serde_json::json!({
+                    "id": format!("chatcmpl-apex-{idx}"),
+                    "model": "mock-apex",
+                    "choices": [{
+                        "index": 0,
+                        "message": { "role": "assistant", "content": content },
+                        "finish_reason": "stop"
+                    }],
+                    "usage": { "prompt_tokens": 120, "completion_tokens": 30, "total_tokens": 150 }
+                })
+                .to_string();
+                let http_resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    payload.len(),
+                    payload
+                );
+                let _ = stream.write_all(http_resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(50))
+            .connect_lazy("postgres://u:p@127.0.0.1:1/yq_test")
+            .expect("lazy pool");
+
+        let cfg = AgentConfig {
+            tool_protocol: ToolProtocol::Text,
+            ..AgentConfig::default()
+        };
+        let agent = Agent::new(
+            LlmConfig {
+                base_url: format!("http://{addr}/v1"),
+                api_key: "test-key".into(),
+                model: "mock-apex".into(),
+                max_tokens: 512,
+                ..LlmConfig::default()
+            },
+            crate::build_static_prefix_for(false),
+            yq_memory::Memories::new(pool),
+            cfg,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("agent init");
+
+        // Turn 1：同类错误 2 次 → 反思转向 → 恢复 → 自动提炼 ACE 策略
+        let reply1 = agent
+            .respond_with_context(
+                &[],
+                &[],
+                None,
+                "帮我排查 Rust 文件读取报错",
+                |_| {},
+                |_| {},
+                crate::stop::StopSignal::new(),
+            )
+            .await
+            .expect("turn 1 ok");
+
+        let traj1 = agent.last_trajectory().expect("trajectory recorded");
+        assert!(traj1.succeeded);
+        assert!(
+            traj1.reflexion_pivots_triggered >= 1,
+            "expected reflexion pivot on 2nd identical error class, got {traj1:?}"
+        );
+        assert!(
+            !traj1.recovery_arcs.is_empty(),
+            "expected captured error->recovery arc, got {traj1:?}"
+        );
+        assert!(
+            agent.playbook().lock().unwrap().active_count() >= 1,
+            "ACE playbook should have auto-distilled at least 1 bullet"
+        );
+
+        // Turn 2：同域新任务 → 自动在动态区注入自进化策略，且固定区 SHA256 逐字节一致！
+        let reply2 = agent
+            .respond_with_context(
+                &[],
+                &[],
+                None,
+                "再帮我查一下 Rust 文件读取报错",
+                |_| {},
+                |_| {},
+                crate::stop::StopSignal::new(),
+            )
+            .await
+            .expect("turn 2 ok");
+
+        let _ = srv_handle.await;
+
+        assert_eq!(
+            reply1.prefix_sha256, reply2.prefix_sha256,
+            "KV-cache StaticPrefix SHA256 MUST stay 100% identical after ACE playbook evolution"
+        );
+        let reqs = seen_requests.lock().unwrap();
+        assert_eq!(reqs.len(), 5, "expected 5 wire requests");
+        assert!(
+            reqs[2].contains("元认知反思转向"),
+            "Request #3 must carry injected ReflexionPivot prompt, got: {}",
+            reqs[2]
+        );
+        assert!(
+            reqs[4].contains("经验策略参考（经真实执行验证）"),
+            "Turn 2 wire request must carry auto-evolved ACE playbook hint in dynamic zone, got: {}",
+            reqs[4]
+        );
     }
 }

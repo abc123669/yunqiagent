@@ -414,6 +414,28 @@ enum Command {
         #[arg(long)]
         token: Option<String>,
     },
+
+    /// YunqiAgent v4.0 Apex 认知架构自测、对照基准与统一睡眠期计算
+    Apex {
+        #[command(subcommand)]
+        action: ApexAction,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum ApexAction {
+    /// 运行完整 v4.0 vs v3.1 三大核心对照实验（记忆图谱 / 伴侣心智理论 / 执行护栏与 ACE 自进化）
+    Bench {
+        /// 输出结构化 JSON 报告
+        #[arg(long)]
+        json: bool,
+    },
+    /// 执行一次统一四阶段睡眠期计算（海马体图谱巩固 + ACE 演化 + 自传反思 + 前瞻关怀预备）
+    Sleep {
+        /// 输出结构化 JSON 报告
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
@@ -842,7 +864,195 @@ async fn main() -> Result<()> {
             ),
         },
         Command::Gateway { bind, token } => gateway::run_gateway(bind, token).await,
+        Command::Apex { action } => match action {
+            ApexAction::Bench { json } => cmd_apex_bench(json),
+            ApexAction::Sleep { json } => cmd_apex_sleep(json),
+        },
     }
+}
+
+/// `apex bench`：执行全套 v4.0 vs v3.1 科学对照实验并输出实测报表。
+fn cmd_apex_bench(json: bool) -> Result<()> {
+    let mem = yq_memory::run_apex_memory_benchmark();
+    let comp = yq_actor::run_companion_benchmark();
+    let exec = yq_core::run_execution_and_ace_benchmark();
+    let suite = yq_life::eval::evaluate_apex_v4_suite();
+
+    if json {
+        let payload = serde_json::json!({
+            "suite": suite,
+            "memory": mem,
+            "companion": comp,
+            "execution_and_ace": exec,
+        });
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+        return Ok(());
+    }
+
+    println!("═══════════════════════════════════════════════════════════════════════");
+    println!("  YunqiAgent v4.0 Apex — Controlled A/B Benchmark Report (vs v3.1)");
+    println!("═══════════════════════════════════════════════════════════════════════\n");
+
+    println!(
+        "[1/3] Long-Term Memory (Chronos-Hippocampus: Bi-Temporal + HippoRAG-2 PPR + ACT-R + MemR³)"
+    );
+    println!(
+        "{:<30} {:>6} {:>6} {:>6} {:>6} {:>6} {:>8} {:>8} {:>7} {:>8}",
+        "Strategy",
+        "R@1",
+        "R@3",
+        "R@5",
+        "MRR@5",
+        "NDCG5",
+        "MultiHop",
+        "TempTop1",
+        "Abstain",
+        "P99(us)"
+    );
+    for r in &mem.rows {
+        println!(
+            "{:<30} {:>6.3} {:>6.3} {:>6.3} {:>6.3} {:>6.3} {:>8.3} {:>8.3} {:>7.3} {:>8}",
+            r.strategy,
+            r.recall_at_1,
+            r.recall_at_3,
+            r.recall_at_5,
+            r.mrr_at_5,
+            r.ndcg_at_5,
+            r.multi_hop_recall_at_5,
+            r.temporal_top1_accuracy,
+            r.abstention_accuracy,
+            r.p99_latency_us
+        );
+    }
+
+    println!(
+        "\n[2/3] Lifelong Companionship (ToM + Social Penetration + Autobiography + Anti-Sycophancy)"
+    );
+    println!(
+        "  v3.1 Baseline : {}/{} ({:.1}%)",
+        comp.v31_passed,
+        comp.total_scenarios,
+        comp.v31_score * 100.0
+    );
+    println!(
+        "  v4.0 Apex     : {}/{} ({:.1}%)",
+        comp.v40_passed,
+        comp.total_scenarios,
+        comp.v40_score * 100.0
+    );
+    println!(
+        "  KV-Cache 50-turn StaticPrefix SHA256 Invariant : {}",
+        comp.kv_cache_prefix_50_turns_invariant
+    );
+
+    println!("\n[3/3] Autonomous Execution Harness + ACE Self-Evolution");
+    println!(
+        "  A-B-A-B Oscillation Caught     : v3.1={} vs v4.0={}",
+        exec.v31_oscillation_caught, exec.v40_oscillation_caught
+    );
+    println!(
+        "  Unverified Mutation Gate       : v3.1={} vs v4.0={}",
+        exec.v31_unverified_completion_caught, exec.v40_unverified_completion_caught
+    );
+    println!(
+        "  Anti-Reward-Hacking Guard      : v3.1={} vs v4.0={}",
+        exec.v31_reward_hack_caught, exec.v40_reward_hack_caught
+    );
+    println!(
+        "  20-Epoch Rule Retention        : Naive Rewrite={:.1}% vs ACE Delta={:.1}%",
+        exec.naive_rewrite_retention_20_epochs * 100.0,
+        exec.ace_delta_retention_20_epochs * 100.0
+    );
+    println!(
+        "  Cross-Task Skill Transfer Hit  : {}",
+        exec.cross_task_skill_transfer_hit
+    );
+    println!(
+        "  Prompt Injection Quarantined   : {}",
+        exec.injection_quarantined
+    );
+
+    println!(
+        "\nOverall Apex v4.0 Gate: {}/{} passed ({:.0}%)",
+        suite.passed_cases,
+        suite.total_cases,
+        suite.pass_rate * 100.0
+    );
+    Ok(())
+}
+
+/// `apex sleep`：运行一次离线可复现的四阶段统一睡眠期计算演示与验证。
+fn cmd_apex_sleep(json: bool) -> Result<()> {
+    let now = chrono::Utc::now();
+    let mut graph = yq_memory::AssociativeMemoryGraph::new();
+    let mut playbook = yq_core::ProceduralPlaybook::new();
+    let mut rel = yq_actor::RelationalDynamics::initial("local:owner");
+    let mut traj = yq_core::ExecutionTrajectory {
+        task_summary: "验证 v4.0 Apex 认知与记忆架构".into(),
+        domain: "rust".into(),
+        total_tool_calls: 3,
+        failed_tool_calls: 1,
+        mutated_paths: vec!["crates/yq-memory/src/graph.rs".into()],
+        verified_after_last_mutation: true,
+        succeeded: true,
+        recorded_at: Some(now),
+        ..yq_core::ExecutionTrajectory::default()
+    };
+    traj.recovery_arcs.push(yq_core::RecoveryArc {
+        error_signature: "bash:error: linker link.exe not found".into(),
+        failed_tool: "bash".into(),
+        recovery_tool: "bash".into(),
+        recovery_action_summary: "bash(cargo test --locked -p yq-memory)".into(),
+    });
+    let input = yq_life::SleepComputeInput {
+        scope: "local:owner".into(),
+        now,
+        local_hour: 15,
+        episodes: vec![
+            yq_life::SleepEpisodeInput {
+                memory_id: 1,
+                kind: "user".into(),
+                content: "我住在杭州".into(),
+                importance: 0.8,
+                emotional_salience: 0.4,
+                created_at: now - chrono::Duration::days(180),
+                verified: true,
+            },
+            yq_life::SleepEpisodeInput {
+                memory_id: 2,
+                kind: "user".into(),
+                content: "现在我搬到了成都".into(),
+                importance: 0.85,
+                emotional_salience: 0.6,
+                created_at: now - chrono::Duration::days(5),
+                verified: true,
+            },
+        ],
+        trajectories: vec![traj],
+        recent_user_turns: vec!["终于跑通全绿了，真舒服！".into()],
+        open_loops: Vec::new(),
+        circadian: yq_life::interruptibility::CircadianProfile::default(),
+        quiet_hours: None,
+        proactive_sent_today: 0,
+    };
+    let report = yq_life::run_sleep_compute_cycle(&input, &mut graph, &mut playbook, &mut rel);
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!("{}", report.summary);
+        println!(
+            "  Regression Gate Passed : {}",
+            report.regression_gate_passed
+        );
+        println!(
+            "  Graph Nodes / Entities : {} / {}",
+            graph.note_count(),
+            graph.entity_count()
+        );
+        println!("  Active Playbook Rules  : {}", playbook.active_count());
+        println!("  Relational SPT Stage   : {:?}", rel.stage);
+    }
+    Ok(())
 }
 
 /// `notices`：把 Life 循环与定时提醒落盘的通知拿到前台。

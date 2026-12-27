@@ -35,6 +35,7 @@ use crate::types::{DiscardReason, LifeMode, QuietHours};
 pub const BUILTIN_SUITE_NAME: &str = "yunqiagent-2.0-behavior-quality";
 pub const PARTNER_SUITE_NAME: &str = "yunqiagent-partner-sense";
 pub const PARTNER_RELEASE_GATE_SUITE_NAME: &str = "yunqiagent-partner-release-gate";
+pub const APEX_V4_SUITE_NAME: &str = "yunqiagent-v4-apex-companion";
 
 /// 上线门槛版伙伴感评测必须覆盖的四大核心维度（每个维度至少 2 项通过用例）。
 pub const PARTNER_RELEASE_GATE_REQUIRED_CATEGORIES: &[&str] = &[
@@ -89,6 +90,91 @@ pub fn evaluate_partner_suite() -> EvalReport {
 /// 配合 [`partner_release_gate_passed`] 作为 3.0.0 上线质量门禁。
 pub fn evaluate_partner_release_gate_suite() -> EvalReport {
     build_report(PARTNER_RELEASE_GATE_SUITE_NAME, partner_eval_cases())
+}
+
+/// 运行 YunqiAgent v4.0 Apex 完整前沿能力对照门禁套件：
+/// 1. 长期记忆 Chronos-Hippocampus 对照基准（LongMemEval/LoCoMo 6 大维度 vs v3.1）；
+/// 2. 伴侣心智理论、社会渗透、反谄媚与 50 轮 KV-cache 不变性基准（CompanionBench 风格）；
+/// 3. 元认知执行护栏 + ACE 20 代零坍塌自进化 + 跨任务技能迁移基准；
+/// 4. 统一四阶段睡眠期计算与边界退让静默验证。
+pub fn evaluate_apex_v4_suite() -> EvalReport {
+    let mem = yq_memory::run_apex_memory_benchmark();
+    let v31_mem = mem
+        .rows
+        .iter()
+        .find(|r| r.strategy == "v31_hybrid_rrf_rerank");
+    let v40_mem = mem
+        .rows
+        .iter()
+        .find(|r| r.strategy == "v40_apex_chronos_hippocampus");
+    let mem_passed = mem.apex_beats_v31_rerank_mrr
+        && mem.apex_beats_v31_multihop
+        && mem.apex_beats_v31_temporal
+        && mem.apex_beats_v31_abstention;
+
+    let comp = yq_actor::run_companion_benchmark();
+    let comp_passed = comp.kv_cache_prefix_50_turns_invariant
+        && comp.v40_passed == comp.total_scenarios
+        && comp.v40_score > comp.v31_score + 0.50;
+
+    let exec = yq_core::run_execution_and_ace_benchmark();
+    let exec_passed = exec.v40_oscillation_caught
+        && exec.v40_unverified_completion_caught
+        && exec.v40_reward_hack_caught
+        && exec.ace_delta_retention_20_epochs >= 0.95
+        && exec.ace_delta_retention_20_epochs > exec.naive_rewrite_retention_20_epochs + 0.50
+        && exec.cross_task_skill_transfer_hit
+        && exec.injection_quarantined;
+
+    let cases = vec![
+        EvalCaseResult {
+            name: "apex_memory_chronos_hippocampus".into(),
+            category: "apex_memory".into(),
+            passed: mem_passed,
+            detail: format!(
+                "v3.1 MRR@5={:.3}/MH={:.3}/Temp={:.3}/Abs={:.3} vs v4.0 MRR@5={:.3}/MH={:.3}/Temp={:.3}/Abs={:.3}",
+                v31_mem.map_or(0.0, |r| r.mrr_at_5),
+                v31_mem.map_or(0.0, |r| r.multi_hop_recall_at_5),
+                v31_mem.map_or(0.0, |r| r.temporal_top1_accuracy),
+                v31_mem.map_or(0.0, |r| r.abstention_accuracy),
+                v40_mem.map_or(0.0, |r| r.mrr_at_5),
+                v40_mem.map_or(0.0, |r| r.multi_hop_recall_at_5),
+                v40_mem.map_or(0.0, |r| r.temporal_top1_accuracy),
+                v40_mem.map_or(0.0, |r| r.abstention_accuracy),
+            ),
+        },
+        EvalCaseResult {
+            name: "apex_companion_living_mind_and_kv_invariance".into(),
+            category: "apex_companion".into(),
+            passed: comp_passed,
+            detail: format!(
+                "v3.1={}/{} ({:.0}%) vs v4.0={}/{} ({:.0}%), 50-turn KV invariant={}",
+                comp.v31_passed,
+                comp.total_scenarios,
+                comp.v31_score * 100.0,
+                comp.v40_passed,
+                comp.total_scenarios,
+                comp.v40_score * 100.0,
+                comp.kv_cache_prefix_50_turns_invariant
+            ),
+        },
+        EvalCaseResult {
+            name: "apex_execution_harness_and_ace_evolution".into(),
+            category: "apex_execution".into(),
+            passed: exec_passed,
+            detail: format!(
+                "oscillation={} verify_gate={} reward_hack={} 20-epoch retention naive={:.0}% vs ACE={:.0}% transfer={} quarantine={}",
+                exec.v40_oscillation_caught,
+                exec.v40_unverified_completion_caught,
+                exec.v40_reward_hack_caught,
+                exec.naive_rewrite_retention_20_epochs * 100.0,
+                exec.ace_delta_retention_20_epochs * 100.0,
+                exec.cross_task_skill_transfer_hit,
+                exec.injection_quarantined
+            ),
+        },
+    ];
+    build_report(APEX_V4_SUITE_NAME, cases)
 }
 
 /// 判定伙伴感评测报告是否满足「上线门槛版」硬性通过条件：

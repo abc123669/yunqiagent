@@ -65,10 +65,15 @@ pub mod reminders;
 pub mod scheduler;
 pub mod share;
 pub mod share_delivery;
+pub mod sleep_compute;
 pub mod store;
 pub mod types;
 
 pub use share_delivery::shard_failure_error;
+pub use sleep_compute::{
+    PreparedCareCue, SleepComputeInput, SleepComputeReport, SleepEpisodeInput,
+    persist_sleep_compute_run, run_sleep_compute_cycle, upsert_playbook_bullet_db,
+};
 
 #[cfg(test)]
 mod test_http;
