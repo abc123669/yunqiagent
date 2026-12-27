@@ -14,12 +14,14 @@
 pub mod ask;
 pub mod ask_user;
 pub mod bash;
+pub mod concurrency;
 pub mod delegate;
 pub mod distributed_task;
 pub mod edit;
 pub mod fetch;
 pub mod memory;
 pub mod notify;
+pub mod plan;
 pub mod read;
 #[allow(dead_code)]
 mod regex_engine;
@@ -187,6 +189,8 @@ pub struct ToolRegistry {
     /// 清单本身仍是「本会话内」的，不落独立表；留句柄只为会话收尾时能
     /// 只读地取一次「还没做完」的快照，写进会话归档（见 `unfinished_todos`）。
     todo_items: Option<std::sync::Arc<std::sync::Mutex<Vec<todo::TodoItem>>>>,
+    /// 读前校验文件状态缓存（与 read / write / edit / apply_patch 共享，防并发漂移误覆盖）。
+    file_state: crate::file_state::FileStateCache,
 }
 
 impl ToolRegistry {
@@ -209,10 +213,20 @@ impl ToolRegistry {
         delegator: Option<delegate::DelegateFn>,
         boundary: Option<WorkspaceBoundary>,
     ) -> Self {
+        let file_state = crate::file_state::FileStateCache::new();
         let tools: Vec<Box<dyn Tool>> = vec![
-            Box::new(read::ReadTool::with_boundary(boundary.clone())),
-            Box::new(write::WriteTool::with_boundary(boundary.clone())),
-            Box::new(edit::EditTool::with_boundary(boundary.clone())),
+            Box::new(read::ReadTool::with_boundary_and_state(
+                boundary.clone(),
+                Some(file_state.clone()),
+            )),
+            Box::new(write::WriteTool::with_boundary_and_state(
+                boundary.clone(),
+                Some(file_state.clone()),
+            )),
+            Box::new(edit::EditTool::with_boundary_and_state(
+                boundary.clone(),
+                Some(file_state.clone()),
+            )),
             Box::new(bash::BashTool::with_boundary(boundary.clone())),
             match delegator {
                 Some(f) => Box::new(delegate::DelegateTool::with_delegator(f)),
@@ -225,7 +239,13 @@ impl ToolRegistry {
             remind_remote: None,
             remind_session: None,
             todo_items: None,
+            file_state,
         }
+    }
+
+    /// 取得当前注册表共享的读前校验文件状态缓存（供 `apply_patch` 等写工具共享）。
+    pub fn file_state(&self) -> &crate::file_state::FileStateCache {
+        &self.file_state
     }
 
     /// 当前注册表的工作区边界。默认交互注册表返回 `None`。

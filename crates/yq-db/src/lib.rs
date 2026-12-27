@@ -588,6 +588,28 @@ mod tests {
     }
 
     #[test]
+    fn embedded_migrations_include_v5_generalist_durable_runtime() {
+        let migration = MIGRATOR
+            .iter()
+            .find(|migration| migration.version == 32)
+            .expect("032 必须包含 v5.0 通用长程持久化任务、MCP 与深度研究迁移");
+        for table in [
+            "durable_missions",
+            "durable_mission_events",
+            "durable_hitl_tickets",
+            "mcp_server_registry",
+            "research_artifacts",
+        ] {
+            assert!(
+                migration
+                    .sql
+                    .contains(&format!("CREATE TABLE IF NOT EXISTS {table}")),
+                "032 缺少表 {table}"
+            );
+        }
+    }
+
+    #[test]
     fn embedded_migrations_include_partition_safety() {
         // 007 = DEFAULT 分区 + 预建月分区，少了它 12-01 起写入必炸
         assert!(MIGRATOR.iter().any(|migration| migration.version == 7));
