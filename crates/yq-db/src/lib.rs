@@ -563,6 +563,31 @@ mod tests {
     }
 
     #[test]
+    fn embedded_migrations_include_apex_v4_evolution() {
+        let migration = MIGRATOR
+            .iter()
+            .find(|migration| migration.version == 31)
+            .expect("031 必须包含 v4.0 Apex 认知、图谱、心智理论与 ACE 策略库迁移");
+        for table in [
+            "memory_bitemporal_facts",
+            "memory_graph_entities",
+            "memory_graph_edges",
+            "memory_access_log",
+            "companion_tom_state",
+            "companion_autobiography",
+            "procedural_playbook",
+            "sleep_compute_runs",
+        ] {
+            assert!(
+                migration
+                    .sql
+                    .contains(&format!("CREATE TABLE IF NOT EXISTS {table}")),
+                "031 缺少表 {table}"
+            );
+        }
+    }
+
+    #[test]
     fn embedded_migrations_include_partition_safety() {
         // 007 = DEFAULT 分区 + 预建月分区，少了它 12-01 起写入必炸
         assert!(MIGRATOR.iter().any(|migration| migration.version == 7));

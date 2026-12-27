@@ -12,12 +12,30 @@
 //!
 //! 提供：写入、按 kind/scope 过滤查询。检索（RRF 融合）见 `search` 模块。
 
+pub mod apex_eval;
+pub mod bitemporal;
+pub mod cognitive;
 pub mod embedding;
 pub mod eval;
+pub mod graph;
 pub mod lifecycle;
+pub mod memr3;
 pub mod rerank;
 pub mod search;
 
+pub use apex_eval::{ApexBenchmarkRow, ApexMemoryBenchmarkReport, run_apex_memory_benchmark};
+pub use bitemporal::{
+    BiTemporalFact, BiTemporalLedger, EpistemicState, ExtractedFact, FactUpsertOutcome,
+    TemporalQueryScope, classify_temporal_query, extract_bitemporal_facts, persist_bitemporal_fact,
+};
+pub use cognitive::{
+    CognitiveTrace, DEFAULT_ACTR_DECAY, base_level_activation, cognitive_strength,
+    log_memory_access, retrieval_probability,
+};
+pub use graph::{
+    AssociativeMemoryGraph, EdgeKind, EntityKind, EntityNode, IngestReport, MemoryLink, MemoryNote,
+    PprHit, canonicalize_entity, extract_entities, persist_memory_graph_links,
+};
 pub use lifecycle::{
     ArchiveReason, ArchivedMemory, AuditEntry, Conflict, ConflictKind, ConsolidationPolicy,
     ConsolidationReport, DistilledFact, LIFECYCLE_ACTIVE, LIFECYCLE_ARCHIVED, LIFECYCLE_SUPERSEDED,
@@ -25,6 +43,7 @@ pub use lifecycle::{
     distill_facts, forgetting_score, is_flush_fact_safe, plan_consolidation, recent_audit,
     write_audit,
 };
+pub use memr3::{MemR3Config, MemR3Hit, MemR3Result, retrieve_memr3};
 pub use rerank::{RerankConfig, RerankedHit, rerank_hits, rerank_pairs};
 
 use chrono::{DateTime, Utc};
@@ -465,5 +484,91 @@ impl Memories {
     /// 解析用户输入的 kind 字符串。
     pub fn parse_kind(s: &str) -> Result<MemoryKind, MemoryError> {
         MemoryKind::from_str_opt(s).ok_or_else(|| MemoryError::InvalidKind(s.to_string()))
+    }
+
+    /// v4.0 Apex 混合检索：加载当前作用域活跃记忆构建瞬时联想图谱 + 双时态账本，
+    /// 运行 HippoRAG-2 PPR + ACT-R + MemR³ 闭环多跳检索与校准拒答；
+    /// 同时兼容底层数据库向量检索（若已配置 embedding）。
+    pub async fn retrieve_apex(
+        &self,
+        query: &str,
+        recent_context: &[&str],
+        limit: usize,
+    ) -> Result<MemR3Result, MemoryError> {
+        let now = Utc::now();
+        if query.trim().is_empty() || limit == 0 {
+            return Ok(MemR3Result {
+                temporal_scope: classify_temporal_query(query, now),
+                abstained: true,
+                abstention_reason: Some("空查询".into()),
+                rounds_executed: 0,
+                expanded_bridges: Vec::new(),
+                top_confidence: 0.0,
+                hits: Vec::new(),
+            });
+        }
+
+        // 取近期 300 条活跃记忆（树莓派低内存安全上限）按时间升序重建图谱与双时态演化链
+        let rows: Vec<Memory> = self.list_all(300).await?;
+        let mut ordered = rows;
+        ordered.sort_by_key(|m| m.created_at);
+        let mut graph = AssociativeMemoryGraph::new();
+        for m in ordered {
+            graph.ingest_memory(
+                m.id,
+                m.kind,
+                m.content,
+                m.importance,
+                0.35,
+                m.created_at,
+                "db",
+                true,
+                None,
+            );
+        }
+
+        let cfg = MemR3Config {
+            top_k: limit,
+            ..MemR3Config::default()
+        };
+        Ok(retrieve_memr3(
+            &graph,
+            query,
+            None,
+            recent_context,
+            now,
+            cfg,
+        ))
+    }
+
+    /// 将新写入记忆同步沉淀进双时态事实账本与实体联想图谱（fail-open 辅助入口）。
+    pub async fn index_bitemporal_and_graph(
+        &self,
+        memory_id: i64,
+        content: &str,
+        source_kind: &str,
+    ) -> Result<(usize, usize), MemoryError> {
+        let now = Utc::now();
+        let facts = extract_bitemporal_facts(content, now);
+        let mut facts_written = 0usize;
+        for f in &facts {
+            if persist_bitemporal_fact(
+                &self.pool,
+                self.scope.as_deref(),
+                Some(memory_id),
+                f,
+                source_kind,
+            )
+            .await
+            .is_ok()
+            {
+                facts_written += 1;
+            }
+        }
+        let edges =
+            persist_memory_graph_links(&self.pool, self.scope.as_deref(), memory_id, content)
+                .await
+                .unwrap_or(0);
+        Ok((facts_written, edges))
     }
 }
