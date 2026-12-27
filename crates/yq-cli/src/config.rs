@@ -122,7 +122,7 @@ impl Default for HubConfig {
     }
 }
 
-/// Usage Center（任务书 P4）采集配置。
+/// Usage Center 采集配置。
 ///
 /// 对应 config.toml 的 `[usage]` 段。**默认开启**：采集是每回合一次
 /// 后台 INSERT（fire-and-forget，失败只 warn，绝不影响对话），
@@ -175,13 +175,13 @@ pub struct AppConfig {
     ///   · `skip_serializing_if = "Option::is_none"` + 缺省不写段，使老配置
     ///     文件的序列化结果与接线前**逐字节一致**，零副作用。
     ///
-    /// 缺省关闭（任务书红线）：`None` 与 `Some(enabled=false)` 行为一致，
+    /// 缺省关闭（红线）：`None` 与 `Some(enabled=false)` 行为一致，
     /// 但前者能如实告诉用户"还没配这一段"。写 `[life].enabled` 走
     /// `life_cli::set_life_enabled_text` 的文本级改写，同样绕开序列化风险，
     /// 并保证用户手写的注释与密钥排版不被重排。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub life: Option<yq_life::LifeConfig>,
-    /// Usage Center（P4 采集）——对应 config.toml 的 `[usage]` 段。
+    /// Usage Center——对应 config.toml 的 `[usage]` 段。
     ///
     /// 值类型直接内嵌（`UsageConfig` 只有一个标量字段，不存在
     /// `[life]` 那种"标量排在子表之后"的 TOML 序列化坑），

@@ -1,4 +1,4 @@
-//! yunqiagent `usage` —— Usage Center（任务书 P4 采集）在 CLI 侧的接线层。
+//! yunqiagent `usage` —— Usage Center 在 CLI 侧的接线层。
 //!
 //! ## 职责边界
 //! 数据层全部住在 `yq-usage`（`UsageStore` / `NewUsageRecord` / 渲染函数），
@@ -23,7 +23,7 @@
 //!     同一章法；关闭态（`[usage].enabled=false`）零 DB IO；
 //!   · hub_task 路：Hub 的 `ExecutorEvent` 协议里**没有任何 token/成本字段**
 //!     （TextDelta/Progress/Tool*/Failed/Completed），真实数据无从取得，
-//!     按任务书如实不硬造 —— 留待执行器 adapter 上报后再补接线。
+//!     如实不硬造 —— 留待执行器 adapter 上报后再补接线。
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};

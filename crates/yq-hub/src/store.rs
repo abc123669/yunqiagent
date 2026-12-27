@@ -309,7 +309,7 @@ pub trait HubStore: Send + Sync {
         result: Option<Value>,
         error: Option<String>,
     ) -> Result<(), StoreError>;
-    /// P2 路由回填：不改状态机，仅写 `executor` 列 + 把决策 JSON 合并进
+    /// 路由回填：不改状态机，仅写 `executor` 列 + 把决策 JSON 合并进
     /// `payload.routing`（`hub_tasks` 无 reason/score 列且迁移不可改；
     /// 列存在 → 选中执行器直接填 executor，完整中文理由走 payload 与
     /// hub_task_events 的 routed 事件）。表达式只出现在 UPDATE SET 里，
@@ -393,7 +393,7 @@ pub trait HubStore: Send + Sync {
         &self,
         states: &[&str],
     ) -> Result<Vec<ExecutionRow>, StoreError>;
-    /// 路由评分用：按 started_at 倒序取最近 limit 条（P2 路由历史窗口；
+    /// 路由评分用：按 started_at 倒序取最近 limit 条（路由历史窗口；
     /// 纯列 SELECT，limit 由调用方给保守值，绝不 SELECT 聚合表达式）。
     async fn list_recent_executions_in_states(
         &self,

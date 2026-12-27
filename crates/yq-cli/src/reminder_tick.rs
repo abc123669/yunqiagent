@@ -4,7 +4,7 @@
 //!
 //! 提醒本身早就齐全了：`life_reminders` 表、`remind` 工具、`yq life remind
 //! add/list/cancel`。但「把已到点的 pending 变成一条看得见的通知」这一步，
-//! 此前只有 LifeLoop 每轮唤醒前的轮询会做（`crates/yq-life/src/lib.rs`）。
+//! 原先只有 LifeLoop 每轮唤醒前的轮询会做（`crates/yq-life/src/lib.rs`）。
 //! 心迹没开（默认就是没开）的 CLI / TUI 用户，设下的提醒到点后一直静静躺在
 //! 库里 —— 设了不响，比没设更伤人。
 //!

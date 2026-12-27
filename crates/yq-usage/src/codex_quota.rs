@@ -24,7 +24,7 @@ use tokio::process::Command;
 use crate::usage::NewQuotaSnapshot;
 use crate::{QuotaKind, QuotaSource};
 
-/// 探测超时默认值（任务书：20s）。
+/// 探测超时默认值（20s）。
 pub const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// codex 子进程可执行名（PATH 解析）。
