@@ -22,7 +22,103 @@ use yq_core::message::Message;
 use yq_core::prompt::StaticPrefix;
 
 use crate::config::LlmConfig;
-use crate::types::{ChatMessage, ChatRequest, ImageUrlPart, StreamOptions, ToolSpec};
+use crate::types::{
+    ChatMessage, ChatRequest, ImageUrlPart, StreamOptions, ToolMediaAttachment, ToolSpec,
+};
+
+/// 历史 assistant 消息中内嵌思维链的可选起始信封标记（带 ASCII Record Separator `\u{001e}`
+/// 内部前缀，避免普通助手正文提及 `<reasoning_content>` 时被误判为思维链；用于在
+/// `yq_core::Message` 尚无独立字段时跨多轮工具调用无损传递 DeepSeek-R1 / Reasoner 的
+/// `reasoning_content`）。
+pub const REASONING_TAG_OPEN: &str = "\u{001e}<reasoning_content>";
+/// 历史 assistant 消息中内嵌思维链的结束标记。
+pub const REASONING_TAG_CLOSE: &str = "</reasoning_content>";
+
+const REASONING_CLOSE_SUFFIX: &str = "/reasoning_content>";
+
+/// 可逆转义 CoT 内部的 `</reasoning_content>`（以及已含反斜杠的 `<\/reasoning_content>`），
+/// 保证编码后的思维链正文绝不包含字面 `</reasoning_content>`。
+fn escape_reasoning_close_tag(input: &str) -> String {
+    if !input.contains(REASONING_CLOSE_SUFFIX) {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len() + 8);
+    let mut cursor = 0usize;
+    while let Some(rel) = input[cursor..].find(REASONING_CLOSE_SUFFIX) {
+        let suffix_pos = cursor + rel;
+        let mut slash_start = suffix_pos;
+        while slash_start > cursor && input.as_bytes()[slash_start - 1] == b'\\' {
+            slash_start -= 1;
+        }
+        let preceded_by_lt = slash_start > cursor && input.as_bytes()[slash_start - 1] == b'<';
+        out.push_str(&input[cursor..suffix_pos]);
+        if preceded_by_lt {
+            out.push('\\');
+        }
+        out.push_str(REASONING_CLOSE_SUFFIX);
+        cursor = suffix_pos + REASONING_CLOSE_SUFFIX.len();
+    }
+    out.push_str(&input[cursor..]);
+    out
+}
+
+/// [`escape_reasoning_close_tag`] 的精确逆变换。
+fn unescape_reasoning_close_tag(input: &str) -> String {
+    if !input.contains(REASONING_CLOSE_SUFFIX) {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    while let Some(rel) = input[cursor..].find(REASONING_CLOSE_SUFFIX) {
+        let suffix_pos = cursor + rel;
+        let mut slash_start = suffix_pos;
+        while slash_start > cursor && input.as_bytes()[slash_start - 1] == b'\\' {
+            slash_start -= 1;
+        }
+        let has_slashes = slash_start < suffix_pos;
+        let preceded_by_lt = slash_start > cursor && input.as_bytes()[slash_start - 1] == b'<';
+        if has_slashes && preceded_by_lt {
+            out.push_str(&input[cursor..suffix_pos - 1]);
+        } else {
+            out.push_str(&input[cursor..suffix_pos]);
+        }
+        out.push_str(REASONING_CLOSE_SUFFIX);
+        cursor = suffix_pos + REASONING_CLOSE_SUFFIX.len();
+    }
+    out.push_str(&input[cursor..]);
+    out
+}
+
+/// 把 assistant 的正文与可选思维链编码为单条历史文本（无思维链或空串时原样返回 `content`）。
+pub fn encode_assistant_content_with_reasoning(content: &str, reasoning: Option<&str>) -> String {
+    match reasoning.filter(|r| !r.is_empty()) {
+        Some(r) => {
+            let escaped = escape_reasoning_close_tag(r);
+            format!("{REASONING_TAG_OPEN}{escaped}{REASONING_TAG_CLOSE}{content}")
+        }
+        None => content.to_string(),
+    }
+}
+
+/// 从 assistant 历史文本头部提取 `\u{001e}<reasoning_content>...</reasoning_content>`。
+///
+/// 未命中内部信封前缀时原样返回 `(content.to_string(), None)`，保证提及
+/// `<reasoning_content>` 的普通文本与既有纯文本历史逐字节不变。
+pub fn extract_embedded_reasoning(content: &str) -> (String, Option<String>) {
+    let Some(rest) = content.strip_prefix(REASONING_TAG_OPEN) else {
+        return (content.to_string(), None);
+    };
+    let Some(end) = rest.find(REASONING_TAG_CLOSE) else {
+        return (content.to_string(), None);
+    };
+    let reasoning = unescape_reasoning_close_tag(&rest[..end]);
+    let body = &rest[end + REASONING_TAG_CLOSE.len()..];
+    if reasoning.is_empty() {
+        (body.to_string(), None)
+    } else {
+        (body.to_string(), Some(reasoning))
+    }
+}
 
 /// 组装结果（含诊断信息）。
 #[derive(Debug, Clone)]
@@ -136,7 +232,12 @@ pub fn build_chat_request_with_context(
                     },
                 })
                 .collect();
-            ChatMessage::assistant_with_calls(h.content.clone(), calls)
+            let (body, reasoning) = if h.role == yq_core::message::Role::Assistant {
+                extract_embedded_reasoning(&h.content)
+            } else {
+                (h.content.clone(), None)
+            };
+            ChatMessage::assistant_with_calls_and_reasoning(body, calls, reasoning)
         } else if !h.images.is_empty() && h.role == yq_core::message::Role::User {
             // Telegram / Feishu 直接上传的 `data:` 图片直通多模态数组；
             // 其余图片附件遵循 `config.vision_enabled`（关闭时优雅降级为文字描述）。
@@ -148,6 +249,17 @@ pub fn build_chat_request_with_context(
                 config.effective_max_vision_images(),
                 config.vision_detail.as_deref(),
             )
+        } else if h.role == yq_core::message::Role::Assistant {
+            let (body, reasoning) = extract_embedded_reasoning(&h.content);
+            ChatMessage {
+                role: h.role.as_str().to_string(),
+                content: body,
+                images: Vec::new(),
+                reasoning_content: reasoning,
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                image_urls: Vec::new(),
+            }
         } else {
             ChatMessage {
                 role: h.role.as_str().to_string(),
@@ -229,6 +341,233 @@ pub fn build_chat_request_with_context(
         prefix_bytes: prefix.len(),
         dynamic_messages,
     }
+}
+
+/// 直接以 `&[ChatMessage]` 作为动态区历史组装 KV-cache 友好请求。
+///
+/// 与 [`build_chat_request_with_context`] 遵循完全相同的 `messages[0]` 固定区纪律，
+/// 但完整保留历史 `assistant` 消息上的 `reasoning_content`（不强制置为 `None`），
+/// 供 DeepSeek-R1 / Reasoner 等思考模型在多轮原生工具调用间持续保留思维链。
+#[allow(clippy::too_many_arguments)]
+pub fn build_chat_request_from_chat_messages(
+    prefix: &StaticPrefix,
+    memories: &[String],
+    context: Option<&str>,
+    history: &[ChatMessage],
+    user: &str,
+    config: &LlmConfig,
+    stream: bool,
+    tools: Vec<ToolSpec>,
+) -> AssembledRequest {
+    let mut messages: Vec<ChatMessage> = Vec::with_capacity(2 + history.len());
+
+    // messages[0]：固定区全文，字节级固定。
+    messages.push(ChatMessage::system(prefix.text()));
+
+    // messages[1]：记忆注入（仅非空时追加）。
+    if !memories.is_empty() {
+        let mut block = String::from(MEMORY_BLOCK_HEADER);
+        block.push('\n');
+        for m in memories {
+            block.push_str("- ");
+            block.push_str(m);
+            block.push('\n');
+        }
+        messages.push(ChatMessage::system(block));
+    }
+
+    // 动态区历史：完整保留 assistant 消息的 reasoning_content、tool_calls 与附件。
+    for h in history {
+        let mut cloned = h.clone();
+        if cloned.role != "assistant"
+            || cloned
+                .reasoning_content
+                .as_deref()
+                .is_some_and(str::is_empty)
+        {
+            cloned.reasoning_content = None;
+        }
+        messages.push(cloned);
+    }
+
+    if let Some(ctx) = context {
+        let ctx = ctx.trim();
+        if !ctx.is_empty() {
+            messages.push(ChatMessage::system(ctx.to_string()));
+        }
+    }
+
+    if !user.is_empty() {
+        let (clean_text, inline_images) = yq_core::message::extract_inline_image_refs(user);
+        if inline_images.is_empty() {
+            messages.push(ChatMessage::user(user));
+        } else {
+            messages.push(build_multimodal_user_message_with_options(
+                &clean_text,
+                &inline_images,
+                config.vision_enabled,
+                config.effective_max_vision_images(),
+                config.vision_detail.as_deref(),
+            ));
+        }
+    }
+
+    let dynamic_messages = messages.len() - 1;
+    let tool_choice = if tools.is_empty() {
+        None
+    } else {
+        Some("auto".to_string())
+    };
+
+    let request = ChatRequest {
+        model: config.model.clone(),
+        messages,
+        temperature: Some(config.temperature),
+        max_tokens: Some(config.max_tokens),
+        stream: if stream { Some(true) } else { None },
+        stream_options: if stream {
+            Some(StreamOptions {
+                include_usage: true,
+            })
+        } else {
+            None
+        },
+        tools,
+        tool_choice,
+    };
+
+    AssembledRequest {
+        request,
+        prefix_sha256: prefix.sha256().to_string(),
+        prefix_bytes: prefix.len(),
+        dynamic_messages,
+    }
+}
+
+/// 将侧车（sidecar）保存的思维链按顺序回填到已组装请求中的历史 `assistant` 消息上。
+///
+/// 绝不触碰 `messages[0]`（固定区）以及 `system` / `user` / `tool` 消息；
+/// 仅在目标 `assistant` 消息尚未携带 `reasoning_content` 且对应条目非空时写入。
+pub fn apply_assistant_reasoning(
+    request: &mut ChatRequest,
+    assistant_reasoning: &[Option<String>],
+) {
+    let mut reasoning_iter = assistant_reasoning.iter();
+    for msg in request.messages.iter_mut().skip(1) {
+        if msg.role != "assistant" {
+            continue;
+        }
+        let Some(slot) = reasoning_iter.next() else {
+            break;
+        };
+        if msg.reasoning_content.is_none()
+            && let Some(r) = slot.as_deref().filter(|s| !s.is_empty())
+        {
+            msg.reasoning_content = Some(r.to_string());
+        }
+    }
+}
+
+/// 安全地将浏览器 / 桌面等工具返回的截图追加到消息序列末尾，而不向 `role = "tool"`
+/// 中塞入多模态数组。
+///
+/// 大多数 OpenAI 兼容网关（OpenAI / DeepSeek / New-API / vLLM 等）要求 `role = "tool"`
+/// 的 `content` 必须是纯文本字符串，传入数组会直接返回 HTTP 400。调用方应先写入本轮全部
+/// `role = "tool"` 文本结果，再调用本函数追加一条 `role = "user"` 视觉补充消息：
+/// - `vision_enabled == true`：编码为标准 OpenAI Vision `image_url` 多模态消息；
+/// - `vision_enabled == false`：优雅降级为纯文本图片说明，避免触发纯文本模型 400；
+/// - 若 `attachments` 中没有有效载荷，则不修改 `messages` 并返回 `false`。
+pub fn append_multimodal_tool_followup(
+    messages: &mut Vec<ChatMessage>,
+    tool_name: &str,
+    tool_call_id: Option<&str>,
+    attachments: &[ToolMediaAttachment],
+    vision_enabled: bool,
+) -> bool {
+    append_multimodal_tool_followup_with_options(
+        messages,
+        tool_name,
+        tool_call_id,
+        attachments,
+        vision_enabled,
+        4,
+        None,
+    )
+}
+
+/// [`append_multimodal_tool_followup`] 的可配置变体（可限制最大图像数与默认 `detail`）。
+pub fn append_multimodal_tool_followup_with_options(
+    messages: &mut Vec<ChatMessage>,
+    tool_name: &str,
+    tool_call_id: Option<&str>,
+    attachments: &[ToolMediaAttachment],
+    vision_enabled: bool,
+    max_images: usize,
+    default_detail: Option<&str>,
+) -> bool {
+    let usable: Vec<&ToolMediaAttachment> =
+        attachments.iter().filter(|att| att.is_valid()).collect();
+    if usable.is_empty() {
+        return false;
+    }
+
+    let clean_tool = tool_name.trim();
+    let label = if clean_tool.is_empty() {
+        "tool"
+    } else {
+        clean_tool
+    };
+    let call_ref = tool_call_id
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(|id| format!(" (call_id={id})"))
+        .unwrap_or_default();
+
+    if vision_enabled {
+        let cap = if max_images == 0 {
+            4
+        } else {
+            max_images.clamp(1, 8)
+        };
+        let detail_override = default_detail
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let shown = usable.len().min(cap);
+        let caption = format!(
+            "[工具视觉输出] 工具 `{label}`{call_ref} 返回了 {shown} 张图像，请结合前一条 tool 结果查看。"
+        );
+        let mut followup = ChatMessage::user(caption);
+        for att in usable.into_iter().take(cap) {
+            let mut part = att.to_image_url_part();
+            if let Some(detail) = &detail_override {
+                part.detail = Some(detail.clone());
+            }
+            followup = followup.with_image_attachment(part);
+        }
+        messages.push(followup);
+    } else {
+        let mut degraded = format!(
+            "[工具视觉输出] 工具 `{label}`{call_ref} 返回了 {} 张图像：",
+            usable.len()
+        );
+        for (idx, att) in usable.iter().enumerate() {
+            let mime = att.media_type.trim();
+            let mime = if mime.is_empty() { "image/png" } else { mime };
+            degraded.push_str(&format!(
+                "\n[附带工具图像 #{}: {}, base64 {} chars]",
+                idx + 1,
+                mime,
+                att.data_base64.trim().len()
+            ));
+        }
+        degraded.push_str(
+            "\n（提示：当前模型未开启视觉模式，已降级为图像说明；如需直接看图请在配置开启 vision_enabled）",
+        );
+        messages.push(ChatMessage::user(degraded));
+    }
+
+    true
 }
 
 /// 构造多模态用户消息：开启视觉时编码为 OpenAI Vision `image_url` 数组；
@@ -561,5 +900,189 @@ mod tests {
         assert_eq!(arr[0]["type"], "text");
         assert_eq!(arr[1]["type"], "image_url");
         assert_eq!(arr[1]["image_url"]["url"], "https://example.com/err.png");
+    }
+
+    #[test]
+    fn assistant_reasoning_content_is_preserved_across_multi_round_tool_calls() {
+        let prefix = make_prefix();
+        let cfg = make_config();
+
+        // 1) 通过 yq_core::Message 嵌入标记传递 CoT（含 tool_calls 与普通 assistant）
+        let mut assistant_call = Message::assistant(encode_assistant_content_with_reasoning(
+            "准备读取文件",
+            Some("先检查 Cargo.toml 确认依赖版本"),
+        ));
+        assistant_call.tool_calls.push(yq_core::message::ToolCall {
+            tool_call_id: "call_1".into(),
+            tool_name: "read".into(),
+            arguments: serde_json::json!({"path": "Cargo.toml"}),
+        });
+        let tool_res = Message::tool(yq_core::message::ToolResult {
+            tool_call_id: "call_1".into(),
+            tool_name: "read".into(),
+            content: "[package]\nname = \"yq-llm\"".into(),
+            is_error: false,
+        });
+        let assistant_plain = Message::assistant(encode_assistant_content_with_reasoning(
+            "确认完毕",
+            Some("依赖正常，无需额外修改"),
+        ));
+
+        let assembled = build_chat_request(
+            &prefix,
+            &[],
+            &[assistant_call, tool_res, assistant_plain],
+            "",
+            &cfg,
+            false,
+            Vec::new(),
+        );
+        assert_eq!(assembled.prefix_sha256, prefix.sha256());
+        let json = serde_json::to_value(&assembled.request).unwrap();
+        let msgs = json["messages"].as_array().unwrap();
+        assert_eq!(msgs[1]["role"], "assistant");
+        assert_eq!(msgs[1]["content"], "准备读取文件");
+        assert_eq!(
+            msgs[1]["reasoning_content"],
+            "先检查 Cargo.toml 确认依赖版本"
+        );
+        assert_eq!(msgs[1]["tool_calls"][0]["id"], "call_1");
+        assert_eq!(msgs[2]["role"], "tool");
+        assert!(msgs[2].get("reasoning_content").is_none());
+        assert_eq!(msgs[3]["role"], "assistant");
+        assert_eq!(msgs[3]["content"], "确认完毕");
+        assert_eq!(msgs[3]["reasoning_content"], "依赖正常，无需额外修改");
+
+        // 2) 直接用 ChatMessage 历史组装时，reasoning_content 必须原样保留
+        let chat_history = vec![
+            ChatMessage::assistant_with_reasoning("第一轮结论", "深度推导过程"),
+            ChatMessage::tool_result("call_9", "ok"),
+        ];
+        let direct = build_chat_request_from_chat_messages(
+            &prefix,
+            &[],
+            None,
+            &chat_history,
+            "继续",
+            &cfg,
+            false,
+            Vec::new(),
+        );
+        assert_eq!(direct.request.messages[0].content, prefix.text());
+        assert_eq!(
+            direct.request.messages[1].reasoning_content.as_deref(),
+            Some("深度推导过程")
+        );
+        assert!(direct.request.messages[2].reasoning_content.is_none());
+
+        // 3) 侧车回填 apply_assistant_reasoning
+        let mut plain_req = build_chat_request(
+            &prefix,
+            &[],
+            &[Message::user("hi"), Message::assistant("hello")],
+            "",
+            &cfg,
+            false,
+            Vec::new(),
+        )
+        .request;
+        apply_assistant_reasoning(&mut plain_req, &[Some("侧车思维链".into())]);
+        assert!(plain_req.messages[0].reasoning_content.is_none());
+        assert!(plain_req.messages[1].reasoning_content.is_none());
+        assert_eq!(
+            plain_req.messages[2].reasoning_content.as_deref(),
+            Some("侧车思维链")
+        );
+    }
+
+    #[test]
+    fn multimodal_tool_followup_keeps_tool_role_text_only() {
+        let mut messages = vec![
+            ChatMessage::system("static prefix"),
+            ChatMessage::tool_result("call_browser_1", "已截取页面 viewport"),
+        ];
+        let screenshots = vec![ToolMediaAttachment::new(
+            "image/png",
+            "iVBORw0KGgo=",
+            Some("high".into()),
+        )];
+
+        // 开启视觉 → 追加 role=user 多模态数组，role=tool 保持纯字符串
+        assert!(append_multimodal_tool_followup(
+            &mut messages,
+            "browser_screenshot",
+            Some("call_browser_1"),
+            &screenshots,
+            true,
+        ));
+        assert_eq!(messages.len(), 3);
+        let tool_json = serde_json::to_value(&messages[1]).unwrap();
+        assert_eq!(tool_json["role"], "tool");
+        assert!(tool_json["content"].is_string());
+
+        let followup_json = serde_json::to_value(&messages[2]).unwrap();
+        assert_eq!(followup_json["role"], "user");
+        let parts = followup_json["content"].as_array().unwrap();
+        assert_eq!(parts.len(), 2);
+        assert!(
+            parts[0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("browser_screenshot")
+        );
+        assert_eq!(
+            parts[1]["image_url"]["url"],
+            "data:image/png;base64,iVBORw0KGgo="
+        );
+        assert_eq!(parts[1]["image_url"]["detail"], "high");
+
+        // 关闭视觉 → 降级为纯文本 user 消息，不发 image_url 数组
+        let mut degraded_msgs = vec![ChatMessage::tool_result("call_2", "ok")];
+        assert!(append_multimodal_tool_followup(
+            &mut degraded_msgs,
+            "desktop_capture",
+            Some("call_2"),
+            &screenshots,
+            false,
+        ));
+        let degraded_json = serde_json::to_value(&degraded_msgs[1]).unwrap();
+        assert_eq!(degraded_json["role"], "user");
+        assert!(degraded_json["content"].is_string());
+        assert!(
+            degraded_json["content"]
+                .as_str()
+                .unwrap()
+                .contains("desktop_capture")
+        );
+
+        // 空或无效附件 → 不追加消息
+        let empty = vec![ToolMediaAttachment::new("image/png", "   ", None)];
+        assert!(!append_multimodal_tool_followup(
+            &mut degraded_msgs,
+            "desktop_capture",
+            None,
+            &empty,
+            true,
+        ));
+        assert_eq!(degraded_msgs.len(), 2);
+    }
+
+    #[test]
+    fn embedded_reasoning_escapes_literal_close_tag_and_ignores_plain_text_tag() {
+        // 1) CoT 内部出现字面 `</reasoning_content>` 及转义形式 `<\/reasoning_content>` 时必须无损往返
+        let cot = "分析标签 </reasoning_content> 以及已转义的 <\\/reasoning_content> 不能提前截断";
+        let answer = "正式回复正文（也可包含 </reasoning_content>）";
+        let encoded = encode_assistant_content_with_reasoning(answer, Some(cot));
+        assert!(encoded.starts_with(REASONING_TAG_OPEN));
+        let (body, extracted) = extract_embedded_reasoning(&encoded);
+        assert_eq!(body, answer);
+        assert_eq!(extracted.as_deref(), Some(cot));
+
+        // 2) 普通助手回复直接以 `<reasoning_content>...</reasoning_content>` 开头（无内部信封前缀）时，
+        // 绝不能被误拆为思维链
+        let plain_mention = "<reasoning_content>示例说明</reasoning_content> 这是普通回复正文";
+        let (plain_body, plain_reasoning) = extract_embedded_reasoning(plain_mention);
+        assert_eq!(plain_body, plain_mention);
+        assert!(plain_reasoning.is_none());
     }
 }

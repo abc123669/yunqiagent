@@ -53,6 +53,35 @@ pub enum ActivityWrite {
     Duplicate,
 }
 
+/// `life_wake_state` 单行退避状态快照（显式普通列读取）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WakeState {
+    pub consecutive_failures: i32,
+    pub updated_at: Option<DateTime<Utc>>,
+}
+
+/// 在指定时区下判断持久化退避时间戳相对 `now` 是否已跨越本地日边界
+/// （与 `life_budget_day` / `failure_backoff_recovered` 共用单一一致日边界），
+/// 或发生超过 24 小时的 NTP 向后校时修正。
+/// 小幅时钟回拨（`<= 24h`）保守返回 `false`，避免误清刚记录的状态。
+pub fn wake_state_rolled_over_in_tz<Tz: chrono::TimeZone>(
+    last_updated: DateTime<Utc>,
+    now: DateTime<Utc>,
+    tz: &Tz,
+) -> bool {
+    if crate::scheduler::is_ntp_backward_clock_correction(last_updated, now) {
+        return true;
+    }
+    now.with_timezone(tz).date_naive() > last_updated.with_timezone(tz).date_naive()
+}
+
+/// 判断持久化退避时间戳相对 `now` 是否已跨越本地日边界（[`crate::scheduler::local_day`]），
+/// 或发生超过 24 小时的 NTP 向后校时修正。
+/// 小幅时钟回拨（`<= 24h`）保守返回 `false`，避免误清刚记录的状态。
+pub fn wake_state_rolled_over(last_updated: DateTime<Utc>, now: DateTime<Utc>) -> bool {
+    wake_state_rolled_over_in_tz(last_updated, now, &chrono::Local)
+}
+
 // ───────────────────────────── 私有行记录（FromRow 只映射显式列） ─────────────────────────────
 
 #[derive(sqlx::FromRow)]
@@ -1034,45 +1063,95 @@ impl LifeStore {
 
     // ── life_wake_state ──
 
-    /// 读连续失败计数（缺行 = 0）。
-    pub async fn consecutive_failures(&self) -> Result<i32> {
-        let n: Option<i32> = sqlx::query_scalar(
-            "SELECT consecutive_failures FROM life_wake_state WHERE key = 'global'",
+    /// 读全局退避状态（`consecutive_failures` + `updated_at`，显式普通列；缺行 = 0 / None）。
+    pub async fn load_wake_state(&self) -> Result<WakeState> {
+        let row: Option<(i32, DateTime<Utc>)> = sqlx::query_as(
+            "SELECT consecutive_failures, updated_at FROM life_wake_state WHERE key = 'global'",
         )
         .fetch_optional(&self.pool)
         .await?;
-        Ok(n.unwrap_or(0))
+        Ok(match row {
+            Some((consecutive_failures, updated_at)) => WakeState {
+                consecutive_failures,
+                updated_at: Some(updated_at),
+            },
+            None => WakeState::default(),
+        })
     }
 
-    /// 失败 +1（返回新值）。
-    pub async fn bump_failures(&self) -> Result<i32> {
+    /// 按计划唤醒时刻读取全局退避状态：若库中失败记录已跨越本地日边界或发生 NTP 大幅回拨修正，
+    /// 立即清零并落库，杜绝前一日连续失败或异常未来时钟永久锁死唤醒。
+    pub async fn load_wake_state_for_wake(&self, now: DateTime<Utc>) -> Result<WakeState> {
+        let state = self.load_wake_state().await?;
+        if state.consecutive_failures > 0
+            && state
+                .updated_at
+                .is_some_and(|last| wake_state_rolled_over(last, now))
+        {
+            self.reset_failures_at(now).await?;
+            return Ok(WakeState {
+                consecutive_failures: 0,
+                updated_at: Some(now),
+            });
+        }
+        Ok(state)
+    }
+
+    /// 读当前生效的连续失败计数（缺行或已跨日翻转 = 0）。
+    pub async fn consecutive_failures(&self) -> Result<i32> {
+        let state = self.load_wake_state().await?;
+        let now = Utc::now();
+        if state.consecutive_failures > 0
+            && state
+                .updated_at
+                .is_some_and(|last| wake_state_rolled_over(last, now))
+        {
+            return Ok(0);
+        }
+        Ok(state.consecutive_failures)
+    }
+
+    /// 失败 +1 并显式记录发生时刻（返回新值）。
+    pub async fn bump_failures_at(&self, at: DateTime<Utc>) -> Result<i32> {
         let n: i32 = sqlx::query_scalar(
             r#"
-            INSERT INTO life_wake_state (key, consecutive_failures)
-            VALUES ('global', 1)
+            INSERT INTO life_wake_state (key, consecutive_failures, updated_at)
+            VALUES ('global', 1, $1)
             ON CONFLICT (key) DO UPDATE
             SET consecutive_failures = life_wake_state.consecutive_failures + 1,
-                updated_at = now()
+                updated_at = $1
             RETURNING consecutive_failures
             "#,
         )
+        .bind(at)
         .fetch_one(&self.pool)
         .await?;
         Ok(n)
     }
 
-    /// 成功 → 失败计数清零。
-    pub async fn reset_failures(&self) -> Result<()> {
+    /// 失败 +1（返回新值，以当前 UTC 时刻记账）。
+    pub async fn bump_failures(&self) -> Result<i32> {
+        self.bump_failures_at(Utc::now()).await
+    }
+
+    /// 成功、跨日自动恢复或运维手动解锁 → 失败计数清零并更新时间戳。
+    pub async fn reset_failures_at(&self, at: DateTime<Utc>) -> Result<()> {
         sqlx::query(
             r#"
-            INSERT INTO life_wake_state (key, consecutive_failures)
-            VALUES ('global', 0)
-            ON CONFLICT (key) DO UPDATE SET consecutive_failures = 0, updated_at = now()
+            INSERT INTO life_wake_state (key, consecutive_failures, updated_at)
+            VALUES ('global', 0, $1)
+            ON CONFLICT (key) DO UPDATE SET consecutive_failures = 0, updated_at = $1
             "#,
         )
+        .bind(at)
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    /// 成功 / 手动恢复 → 失败计数清零。
+    pub async fn reset_failures(&self) -> Result<()> {
+        self.reset_failures_at(Utc::now()).await
     }
 
     // ── CLI 支撑：clear ──
@@ -1353,6 +1432,28 @@ mod tests {
             last_active_at: Utc::now(),
         };
         assert!(rec.into_thread().is_none());
+    }
+
+    #[test]
+    fn wake_state_rollover_detects_next_day_and_ignores_same_day_or_future() {
+        use chrono::TimeZone;
+        let local_to_utc = |y, mo, d, h, mi, s| {
+            chrono::Local
+                .with_ymd_and_hms(y, mo, d, h, mi, s)
+                .earliest()
+                .expect("valid local datetime")
+                .with_timezone(&Utc)
+        };
+        let t0 = local_to_utc(2026, 12, 27, 10, 5, 0);
+        let same_day = local_to_utc(2026, 12, 27, 10, 10, 0);
+        let next_local_day = local_to_utc(2026, 12, 28, 0, 1, 0);
+        let minor_rollback = t0 - chrono::Duration::hours(12);
+        let ntp_skew_future = t0 + chrono::Duration::hours(36);
+
+        assert!(!wake_state_rolled_over(t0, same_day));
+        assert!(wake_state_rolled_over(t0, next_local_day));
+        assert!(!wake_state_rolled_over(t0, minor_rollback));
+        assert!(wake_state_rolled_over(ntp_skew_future, t0));
     }
 
     // ── 真库集成（一次性库；对齐 yq-hub / yq-master 惯例）──

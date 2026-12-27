@@ -71,8 +71,9 @@ pub mod types;
 
 pub use share_delivery::shard_failure_error;
 pub use sleep_compute::{
-    PreparedCareCue, SleepComputeInput, SleepComputeReport, SleepEpisodeInput,
-    persist_sleep_compute_run, run_sleep_compute_cycle, upsert_playbook_bullet_db,
+    PreparedCareCue, SleepComputeInput, SleepComputeReport, SleepEpisodeInput, load_playbook_db,
+    persist_sleep_compute_run, run_scheduled_sleep_compute, run_sleep_compute_cycle,
+    should_run_sleep_compute, trajectories_from_activities, upsert_playbook_bullet_db,
 };
 
 #[cfg(test)]
@@ -81,9 +82,13 @@ mod test_http;
 pub use config::LifeConfig;
 pub use explore::{ExploreError, Explorer, strip_external_content};
 pub use planner::{PlannerContext, parse_decision, plan, validate};
-pub use scheduler::{GateInput, GateVerdict, wake_id_for};
+pub use scheduler::{
+    BudgetExhaustedMission, DEFAULT_FAIL_COOLDOWN_SECS, DEFAULT_MISSION_WAKES_PER_TICK,
+    DueMissionWake, GateInput, GateVerdict, MissionSuspendState, MissionWakeCandidate,
+    MissionWakePlan, MissionWakeReason, failure_backoff_recovered, plan_mission_wakes, wake_id_for,
+};
 pub use share::{ShareVerdict, gate as share_gate};
-pub use store::{ActivityWrite, LifeStore, StoreError};
+pub use store::{ActivityWrite, LifeStore, StoreError, WakeState, wake_state_rolled_over};
 pub use types::{
     ActivityEvent, ActivityKind, ActivityOutcome, ExplorationThread, InterestState, LifeMode,
     NewActivity, NewShareCandidate, QuietHours, ShareCandidate, WakeDecision, WakeReport,
@@ -130,6 +135,18 @@ pub type NotifySink = Arc<dyn Fn(String) -> BoxFuture<'static, ()> + Send + Sync
 /// 不破坏既有 yq-cli 接线。
 pub type NotifySinkResult =
     Arc<dyn Fn(String) -> BoxFuture<'static, Result<(), String>> + Send + Sync>;
+
+/// 持久化挂起任务拉取探针：供 5 秒快轮询读取处于 `Sleeping` 或 `WaitingHuman` 的任务快照
+/// （不常驻 sleeping Tokio 任务，重启/断电后由数据库状态续跑）。
+pub type MissionProbeFn = Arc<
+    dyn Fn(DateTime<Utc>) -> BoxFuture<'static, Result<Vec<MissionWakeCandidate>, String>>
+        + Send
+        + Sync,
+>;
+
+/// 持久化多步任务续跑回调：接收确定性预算门禁裁剪后的 [`MissionWakePlan`] 并触发单步续跑。
+pub type MissionContinuationHook =
+    Arc<dyn Fn(MissionWakePlan) -> BoxFuture<'static, Result<(), String>> + Send + Sync>;
 
 /// 单轮通知最多尝试次数（首次 + 两次重试）。
 pub const NOTIFY_MAX_ATTEMPTS: u32 = 3;
@@ -666,6 +683,10 @@ pub struct LifeLoop {
     /// 提醒专用出口（带会话键）。没设时退回 `notify_sink`（忽略会话键的旧行为）。
     reminder_sink: Option<reminders::ReminderSink>,
     foreground_busy: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    /// 持久化多步任务挂起探针（`Sleeping` / `WaitingHuman`）与续跑回调。
+    mission_probe: Option<MissionProbeFn>,
+    mission_continuation: Option<MissionContinuationHook>,
+    mission_max_wakes_per_tick: usize,
 }
 
 impl LifeLoop {
@@ -679,6 +700,9 @@ impl LifeLoop {
             notify_sink: None,
             reminder_sink: None,
             foreground_busy: None,
+            mission_probe: None,
+            mission_continuation: None,
+            mission_max_wakes_per_tick: scheduler::DEFAULT_MISSION_WAKES_PER_TICK,
         }
     }
 
@@ -772,6 +796,80 @@ impl LifeLoop {
         self
     }
 
+    /// 注入持久化挂起任务探针（供 5 秒快轮询发现到期 `Sleeping` 或已解决 `WaitingHuman` 任务）。
+    pub fn with_mission_probe(
+        mut self,
+        f: impl Fn(DateTime<Utc>) -> BoxFuture<'static, Result<Vec<MissionWakeCandidate>, String>>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.mission_probe = Some(Arc::new(f));
+        self
+    }
+
+    /// 注入持久化多步任务续跑回调（接收经硬预算裁剪后的 [`MissionWakePlan`]）。
+    pub fn with_mission_continuation(
+        mut self,
+        f: impl Fn(MissionWakePlan) -> BoxFuture<'static, Result<(), String>> + Send + Sync + 'static,
+    ) -> Self {
+        self.mission_continuation = Some(Arc::new(f));
+        self
+    }
+
+    /// 设置 5 秒快轮询单拍最多唤醒续跑的持久化任务数（至少 1）。
+    pub fn with_mission_max_wakes_per_tick(mut self, max_per_tick: usize) -> Self {
+        self.mission_max_wakes_per_tick = max_per_tick.max(1);
+        self
+    }
+
+    /// 运维/CLI 显式清零连续失败退避计数，立即解除 `life_wake_state` 退避锁定。
+    pub async fn reset_failure_backoff(&self) -> Result<(), LifeError> {
+        self.store.reset_failures().await?;
+        tracing::info!("life 连续失败退避计数已显式清零");
+        Ok(())
+    }
+
+    /// 手动/CLI 触发一次 v4.0 统一睡眠期计算（fail-open，未迁移表零报错）。
+    pub async fn run_sleep_compute_once(&self, force: bool) -> Option<SleepComputeReport> {
+        let now = Utc::now();
+        let quiet = self
+            .store
+            .all_rhythm()
+            .await
+            .ok()
+            .and_then(|rhythm| effective_quiet(&rhythm, &self.cfg))
+            .or_else(|| self.cfg.quiet_minutes());
+        sleep_compute::run_scheduled_sleep_compute(
+            self.store.pool(),
+            "life:global",
+            now,
+            quiet,
+            self.cfg.consolidation_interval_hours,
+            force,
+        )
+        .await
+    }
+
+    /// 执行一次持久化任务续跑检查（5 秒快轮询与单测共用）。
+    ///
+    /// 无探针或前台会话忙碌时返回 `Ok(None)`（让位前台）；有到期 `Sleeping` 或已解决
+    /// `WaitingHuman` 任务（或预算耗尽项）时交由 `mission_continuation` 回调处理。
+    pub async fn poll_mission_continuations(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<Option<MissionWakePlan>, String> {
+        let busy = self.foreground_busy.as_ref().is_some_and(|f| f());
+        poll_mission_continuations_core(
+            self.mission_probe.as_ref(),
+            self.mission_continuation.as_ref(),
+            self.mission_max_wakes_per_tick,
+            now,
+            busy,
+        )
+        .await
+    }
+
     /// 启动 ticker 循环（serve 接线口）。`enabled=false` 直接不启动（零成本）。
     /// 间隔 = interval_minutes ± jitter_ratio，抖动种子 = 当日序 + 唤醒序号
     /// （scheduler::jittered_interval，确定性可测）；等价
@@ -790,6 +888,9 @@ impl LifeLoop {
             notify_sink: self.notify_sink.clone(),
             reminder_sink: self.reminder_sink.clone(),
             foreground_busy: self.foreground_busy.clone(),
+            mission_probe: self.mission_probe.clone(),
+            mission_continuation: self.mission_continuation.clone(),
+            mission_max_wakes_per_tick: self.mission_max_wakes_per_tick,
         };
         Some(tokio::spawn(async move {
             // 抖动间隔 + 每拍重算 → 用「先干活、再按抖动时长 sleep」循环实现，
@@ -866,6 +967,30 @@ impl LifeLoop {
                                 }
                             }
                             if inner.foreground_busy.as_ref().is_some_and(|busy| busy()) { continue; }
+                            // 持久化多步任务续跑检查（零常驻 sleeping Tokio 任务：发现到期 Sleeping 或已解决 WaitingHuman）
+                            match poll_mission_continuations_core(
+                                inner.mission_probe.as_ref(),
+                                inner.mission_continuation.as_ref(),
+                                inner.mission_max_wakes_per_tick,
+                                Utc::now(),
+                                false,
+                            )
+                            .await
+                            {
+                                Ok(Some(plan)) if !plan.is_empty() => {
+                                    tracing::info!(
+                                        due = plan.due.len(),
+                                        exhausted = plan.budget_exhausted.len(),
+                                        deferred = plan.deferred_by_tick_cap,
+                                        waiting = plan.still_waiting,
+                                        "durable mission continuation plan dispatched"
+                                    );
+                                }
+                                Ok(_) => {}
+                                Err(error) => {
+                                    tracing::warn!(%error, "durable mission continuation poll failed");
+                                }
+                            }
                             match inner.store.all_rhythm().await {
                                 Ok(rhythm) => {
                                     let quiet = effective_quiet(&rhythm, &inner.cfg)
@@ -887,12 +1012,14 @@ impl LifeLoop {
                 }
                 let planned = scheduler::floor_minute(chrono::Utc::now());
                 let wake_id = wake_id_for(planned);
+                let consolidation_now = Utc::now();
+                let mut run_sleep_compute = false;
                 // 周期性后台记忆睡眠整理 + 关心线索自动收割（零模型成本，默认每 12 小时执行一次）
                 match consolidation::run_sleep_consolidation(
                     inner.store.pool(),
                     Some(&inner.llm),
                     &yq_memory::ConsolidationPolicy::default(),
-                    Utc::now(),
+                    consolidation_now,
                     inner.cfg.consolidation_interval_hours,
                     false,
                     false,
@@ -900,6 +1027,7 @@ impl LifeLoop {
                 .await
                 {
                     Ok(out) if out.ran => {
+                        run_sleep_compute = true;
                         tracing::info!(
                             scanned = out.consolidation.scanned,
                             distilled = out.consolidation.distilled,
@@ -912,7 +1040,42 @@ impl LifeLoop {
                         );
                     }
                     Ok(_) => {}
-                    Err(e) => tracing::warn!("background sleep consolidation failed: {e}"),
+                    Err(e) => {
+                        run_sleep_compute = true;
+                        tracing::warn!("background sleep consolidation failed: {e}");
+                    }
+                }
+                // v4.0 统一四阶段睡眠期计算（fail-open 与旧记忆整理并行推进，未迁移表零影响）
+                if run_sleep_compute {
+                    let quiet = inner
+                        .store
+                        .all_rhythm()
+                        .await
+                        .ok()
+                        .and_then(|rhythm| effective_quiet(&rhythm, &inner.cfg))
+                        .or_else(|| inner.cfg.quiet_minutes());
+                    if let Some(sc_report) = sleep_compute::run_scheduled_sleep_compute(
+                        inner.store.pool(),
+                        "life:global",
+                        consolidation_now,
+                        quiet,
+                        inner.cfg.consolidation_interval_hours,
+                        false,
+                    )
+                    .await
+                    {
+                        tracing::info!(
+                            run_id = %sc_report.run_id,
+                            memories = sc_report.memories_consolidated,
+                            edges = sc_report.graph_edges_created,
+                            superseded = sc_report.facts_superseded,
+                            playbook_applied = sc_report.playbook_deltas_applied,
+                            playbook_quarantined = sc_report.playbook_quarantined,
+                            reflections = sc_report.reflections_synthesized.len(),
+                            regression_gate_passed = sc_report.regression_gate_passed,
+                            "v4.0 unified sleep compute cycle completed"
+                        );
+                    }
                 }
                 match run_scheduled_wake(
                     &inner.store,
@@ -1028,6 +1191,32 @@ struct LifeLoopInner {
     /// 提醒专用出口（带会话键）；`None` 时退回 `notify_sink`。
     reminder_sink: Option<reminders::ReminderSink>,
     foreground_busy: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    mission_probe: Option<MissionProbeFn>,
+    mission_continuation: Option<MissionContinuationHook>,
+    mission_max_wakes_per_tick: usize,
+}
+
+async fn poll_mission_continuations_core(
+    probe: Option<&MissionProbeFn>,
+    continuation: Option<&MissionContinuationHook>,
+    max_per_tick: usize,
+    now: DateTime<Utc>,
+    foreground_busy: bool,
+) -> Result<Option<MissionWakePlan>, String> {
+    if foreground_busy {
+        return Ok(None);
+    }
+    let Some(probe) = probe else {
+        return Ok(None);
+    };
+    let candidates = probe(now).await?;
+    let plan = scheduler::plan_mission_wakes(&candidates, now, max_per_tick.max(1));
+    if !plan.is_empty()
+        && let Some(hook) = continuation
+    {
+        hook(plan.clone()).await?;
+    }
+    Ok(Some(plan))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1074,13 +1263,13 @@ async fn run_once_core(
     planned_at: DateTime<Utc>,
     wake_id: Uuid,
 ) -> Result<WakeReport, LifeError> {
-    // ── 1. 确定性门禁（先门禁后模型：本步全部是库读，0 模型成本）──
+    // ── 1. 确定性门禁（先门禁后模型：本步全部是只读库读，0 写入、0 模型成本）──
     let day = scheduler::local_day(planned_at);
     let rhythm = store.all_rhythm().await?;
     let mode = effective_mode(&rhythm, cfg);
     let quiet = effective_quiet(&rhythm, cfg);
     let budget = store.budget_for_day(day).await?;
-    let failures = store.consecutive_failures().await?;
+    let wake_state = store.load_wake_state().await?;
     let already = store.activity_for_wake(wake_id).await?;
 
     let input = GateInput {
@@ -1093,8 +1282,11 @@ async fn run_once_core(
         cap_model_calls: budget.cap_model_calls.unwrap_or(cfg.caps.model_calls),
         tokens_used: budget.tokens_spent,
         cap_tokens: budget.cap_tokens.unwrap_or(cfg.caps.tokens),
-        consecutive_failures: failures,
+        consecutive_failures: wake_state.consecutive_failures,
         fail_backoff_at: cfg.fail_backoff_after,
+        last_failure_at: wake_state.updated_at,
+        now: planned_at,
+        fail_cooldown_secs: cfg.fail_cooldown_secs,
         quiet,
         minute_of_day: scheduler::local_minute_of_day(planned_at),
     };
@@ -1115,6 +1307,21 @@ async fn run_once_core(
         a.summary = scheduler::skip_summary(&verdict).to_string();
         store.insert_activity(&a).await?;
         return Ok(WakeReport::short_circuit(wake_id, planned_at, outcome));
+    }
+    let rolled_over = wake_state.consecutive_failures > 0
+        && wake_state
+            .updated_at
+            .is_some_and(|last| store::wake_state_rolled_over(last, planned_at));
+    if rolled_over {
+        // 仅在门禁放行后才清理跨日/NTP 回拨的陈旧失败计数，确保 disabled/paused/replay 绝不写库。
+        store.reset_failures_at(planned_at).await?;
+    }
+    if wake_state.consecutive_failures >= cfg.fail_backoff_after {
+        tracing::info!(
+            consecutive_failures = wake_state.consecutive_failures,
+            rolled_over,
+            "life wake {wake_id} 连续失败冷却期满/跨日，放行一次探针唤醒"
+        );
     }
 
     // ── 2. 预算计数：唤醒落账 ──
@@ -1202,7 +1409,7 @@ async fn run_once_core(
             finished_at: Some(Utc::now()),
         };
         let (_, activity) = store.insert_activity(&a).await?;
-        store.bump_failures().await?;
+        store.bump_failures_at(planned_at).await?;
         return Ok(WakeReport {
             wake_id,
             planned_at,
@@ -1255,7 +1462,7 @@ async fn run_once_core(
                 finished_at: Some(Utc::now()),
             };
             let (_, activity) = store.insert_activity(&a).await?;
-            store.reset_failures().await?; // 校验拒绝是门禁正常工作，不是执行失败
+            store.reset_failures_at(planned_at).await?; // 校验拒绝是门禁正常工作，不是执行失败
             return Ok(WakeReport {
                 wake_id,
                 planned_at,
@@ -1286,7 +1493,7 @@ async fn run_once_core(
             finished_at: Some(Utc::now()),
         };
         let (_, activity) = store.insert_activity(&a).await?;
-        store.reset_failures().await?;
+        store.reset_failures_at(planned_at).await?;
         return Ok(WakeReport {
             wake_id,
             planned_at,
@@ -1448,7 +1655,7 @@ async fn run_once_core(
                         finished_at: Some(Utc::now()),
                     };
                     let (_, activity) = store.insert_activity(&a).await?;
-                    store.reset_failures().await?;
+                    store.reset_failures_at(planned_at).await?;
                     return Ok(WakeReport {
                         wake_id,
                         planned_at,
@@ -1482,9 +1689,9 @@ async fn run_once_core(
     };
     let (_write, activity) = store.insert_activity(&a).await?;
     if act_outcome.counts_as_failure() {
-        store.bump_failures().await?;
+        store.bump_failures_at(planned_at).await?;
     } else {
-        store.reset_failures().await?;
+        store.reset_failures_at(planned_at).await?;
     }
 
     // 若活动行是幂等命中（Duplicate 回读到的既有行），仍继续候选评估（候选插入
@@ -2109,7 +2316,15 @@ mod tests {
                 ActivityOutcome::Error
             );
         }
-        assert_eq!(life.store().consecutive_failures().await.unwrap(), 3);
+        // 本测试使用 2099 年合成时间戳（远超当前墙钟 24h），直接断言持久化原始计数值。
+        assert_eq!(
+            life.store()
+                .load_wake_state()
+                .await
+                .unwrap()
+                .consecutive_failures,
+            3
+        );
 
         let cooled = Utc.with_ymd_and_hms(2099, 1, 2, 2, 3, 0).unwrap();
         let report = life.run_once_at(cooled, wake_id_for(cooled)).await.unwrap();
@@ -2188,6 +2403,86 @@ mod tests {
             .with_notify_sink(|_t| Box::pin(async {}));
         // enabled=false：start 直接返回 None，零线程零成本
         assert!(life.start().is_none());
+    }
+
+    #[tokio::test]
+    async fn mission_continuation_hook_wakes_due_missions_and_defers_when_foreground_busy() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use yq_llm::LlmConfig;
+
+        let mut lc = LlmConfig::default();
+        lc.api_key = "k".into();
+        lc.base_url = "http://127.0.0.1:1/v1".into();
+        lc.model = "m".into();
+        let llm = Arc::new(LlmClient::new(lc).unwrap());
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect_lazy("postgres://lazy:lazy@127.0.0.1:1/lazy")
+            .unwrap();
+
+        let now = Utc.with_ymd_and_hms(2026, 12, 27, 12, 0, 0).unwrap();
+        let busy = Arc::new(AtomicBool::new(false));
+        let busy_flag = Arc::clone(&busy);
+        let dispatched = Arc::new(AtomicUsize::new(0));
+        let dispatched_counter = Arc::clone(&dispatched);
+
+        let life = LifeLoop::new(pool, llm, LifeConfig::default())
+            .with_foreground_busy(move || busy_flag.load(Ordering::SeqCst))
+            .with_mission_max_wakes_per_tick(2)
+            .with_mission_probe(move |at| {
+                Box::pin(async move {
+                    Ok(vec![
+                        MissionWakeCandidate {
+                            mission_id: "m-sleep".into(),
+                            state: MissionSuspendState::Sleeping,
+                            wake_at: Some(at - chrono::Duration::seconds(1)),
+                            ticket_id: None,
+                            ticket_resolved: false,
+                            priority: 60,
+                            steps_used: 1,
+                            max_steps: 5,
+                            tokens_used: 100,
+                            max_tokens: 10_000,
+                        },
+                        MissionWakeCandidate {
+                            mission_id: "m-human".into(),
+                            state: MissionSuspendState::WaitingHuman,
+                            wake_at: None,
+                            ticket_id: Some("tk-1".into()),
+                            ticket_resolved: true,
+                            priority: 20,
+                            steps_used: 2,
+                            max_steps: 5,
+                            tokens_used: 200,
+                            max_tokens: 10_000,
+                        },
+                    ])
+                })
+            })
+            .with_mission_continuation(move |plan| {
+                let counter = Arc::clone(&dispatched_counter);
+                Box::pin(async move {
+                    counter.fetch_add(plan.due_count(), Ordering::SeqCst);
+                    Ok(())
+                })
+            });
+
+        // 前台空闲：立即发现到期 Sleeping 与已解决 WaitingHuman 并移交续跑回调
+        let plan = life
+            .poll_mission_continuations(now)
+            .await
+            .unwrap()
+            .expect("应产出唤醒计划");
+        assert_eq!(plan.due_count(), 2);
+        assert_eq!(plan.due[0].mission_id, "m-human");
+        assert_eq!(plan.due[1].mission_id, "m-sleep");
+        assert_eq!(dispatched.load(Ordering::SeqCst), 2);
+
+        // 前台忙碌：确定性让位，不调用探针也不触发续跑回调
+        busy.store(true, Ordering::SeqCst);
+        let deferred = life.poll_mission_continuations(now).await.unwrap();
+        assert!(deferred.is_none());
+        assert_eq!(dispatched.load(Ordering::SeqCst), 2);
     }
 
     #[test]

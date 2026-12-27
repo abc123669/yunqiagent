@@ -31,8 +31,11 @@ pub const DEFAULT_CAP_TOKENS: i64 = 200_000;
 /// 默认日分享配额。
 pub const DEFAULT_CAP_SHARES: i32 = 1;
 
-/// 默认连续失败退避阈值：失败达到该数后 skip，直至次日（确定性门禁）。
+/// 默认连续失败退避阈值：失败达到该数后进入退避冷却，直至冷却到期、跨日翻转或成功清零。
 pub const DEFAULT_FAIL_BACKOFF_AFTER: i32 = 3;
+
+/// 默认连续失败退避冷却时长（秒，默认 6 小时）：冷却到期后允许一次探针唤醒，避免永久锁死。
+pub const DEFAULT_FAIL_COOLDOWN_SECS: i64 = 6 * 3600;
 
 /// 默认探索种子页（goal 文本未携带 URL 时回退使用）。
 pub const DEFAULT_SEED_URLS: &[&str] = &[
@@ -102,8 +105,11 @@ pub struct LifeConfig {
     pub planner_max_tokens: u32,
     /// 委派（Delegate）活动是否允许走 Hub。默认允许（仍受队列检查回调约束）。
     pub delegation_enabled: bool,
-    /// 连续失败退避阈值：失败达到该数后 skip，直至成功清零（支持 `YQ_LIFE_FAIL_BACKOFF_AFTER`）。
+    /// 连续失败退避阈值：失败达到该数后进入冷却跳过（支持 `YQ_LIFE_FAIL_BACKOFF_AFTER`）。
     pub fail_backoff_after: i32,
+    /// 连续失败退避冷却时长（秒，默认 21600=6 小时；支持 `YQ_LIFE_FAIL_COOLDOWN_SECS`）。
+    /// 到期或跨 UTC 日边界后允许一次探针唤醒，防止永久锁死。
+    pub fail_cooldown_secs: i64,
     /// 探索默认种子页（goal 未给出 URL 时使用）。
     pub seed_urls: Vec<String>,
     /// 主循环后台轮询间隔（秒，默认 5）。
@@ -188,6 +194,7 @@ impl Default for LifeConfig {
             planner_max_tokens: 800,
             delegation_enabled: true,
             fail_backoff_after: DEFAULT_FAIL_BACKOFF_AFTER,
+            fail_cooldown_secs: DEFAULT_FAIL_COOLDOWN_SECS,
             seed_urls: DEFAULT_SEED_URLS.iter().map(|s| s.to_string()).collect(),
             poll_interval_secs: DEFAULT_POLL_INTERVAL_SECS,
             outbox_stale_secs: DEFAULT_OUTBOX_STALE_SECS,
@@ -271,6 +278,7 @@ impl LifeConfig {
         self.fetch_timeout_secs = self.fetch_timeout_secs.clamp(1, 120);
         self.planner_max_tokens = self.planner_max_tokens.clamp(128, 4096);
         self.fail_backoff_after = self.fail_backoff_after.clamp(1, 100);
+        self.fail_cooldown_secs = self.fail_cooldown_secs.clamp(60, 7 * 24 * 3600);
         self.seed_urls.retain(|u| !u.trim().is_empty());
         self.poll_interval_secs = self.poll_interval_secs.clamp(1, 300);
         self.outbox_stale_secs = self.outbox_stale_secs.clamp(60, 7 * 24 * 3600);
@@ -316,6 +324,11 @@ impl LifeConfig {
             if let Ok(n) = v.trim().parse::<i32>() {
                 self.fail_backoff_after = n;
             }
+        }
+        if let Ok(v) = std::env::var("YQ_LIFE_FAIL_COOLDOWN_SECS")
+            && let Ok(n) = v.trim().parse::<i64>()
+        {
+            self.fail_cooldown_secs = n;
         }
     }
 
@@ -525,5 +538,28 @@ wakes = 12
         assert_eq!(junk.poll_interval_secs, 1);
         assert!((junk.alert_threshold - DEFAULT_ALERT_THRESHOLD).abs() < f64::EPSILON);
         assert_eq!(junk.delegation_timeout_secs, 30);
+    }
+
+    #[test]
+    fn fail_cooldown_secs_parses_clamps_and_serializes() {
+        let cfg = LifeConfig::parse_toml_str(
+            r#"
+[life]
+enabled = true
+fail_backoff_after = 3
+fail_cooldown_secs = 1800
+
+[life.caps]
+wakes = 12
+"#,
+        );
+        assert_eq!(cfg.fail_cooldown_secs, 1800);
+        let serialized = toml::to_string(&cfg).expect("fail_cooldown_secs 必须位于子表前可序列化");
+        assert!(serialized.contains("fail_cooldown_secs = 1800"));
+
+        let mut low = LifeConfig::default();
+        low.fail_cooldown_secs = 5;
+        low.normalize();
+        assert_eq!(low.fail_cooldown_secs, 60);
     }
 }

@@ -7,18 +7,6 @@
 
 use serde::{Deserialize, Serialize};
 
-/// 反序列化 `content` 时容忍 `null`。
-///
-/// OpenAI 原生协议下，assistant 发起 tool_calls 时 `content` 常为 `null`
-/// （而非空字符串）。严格按 `String` 反序列化会直接失败，导致整个响应被丢弃。
-fn null_to_empty_string<'de, D>(d: D) -> Result<String, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let v: Option<String> = Option::deserialize(d)?;
-    Ok(v.unwrap_or_default())
-}
-
 /// OpenAI 原生协议中单个工具调用的函数载荷。
 ///
 /// 注意：原生协议里 `arguments` 是 **JSON 字符串**（不是对象），
@@ -68,6 +56,76 @@ impl From<&str> for ImageUrlPart {
     }
 }
 
+/// 多模态工具输出附件（如浏览器或桌面工具返回的截图）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolMediaAttachment {
+    /// MIME 类型，如 `"image/png"` / `"image/jpeg"` / `"image/webp"`
+    pub media_type: String,
+    /// Base64 编码的图像数据（不含 `data:...;base64,` 前缀；若已含 `data:` 前缀也会自动兼容）
+    pub data_base64: String,
+    /// OpenAI Vision 细节级别（`"auto"` / `"low"` / `"high"`）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+impl ToolMediaAttachment {
+    /// 构造一个多模态工具媒体附件。
+    pub fn new(
+        media_type: impl Into<String>,
+        data_base64: impl Into<String>,
+        detail: Option<String>,
+    ) -> Self {
+        Self {
+            media_type: media_type.into(),
+            data_base64: data_base64.into(),
+            detail,
+        }
+    }
+
+    /// 便捷构造 PNG 截图附件。
+    pub fn png(data_base64: impl Into<String>) -> Self {
+        Self::new("image/png", data_base64, Some("auto".to_string()))
+    }
+
+    /// 转为完整的 `data:<media_type>;base64,<data>` URL。
+    /// 若 `data_base64` 本身已以 `data:` 开头，则直接返回去空白后的原串避免重复拼接。
+    pub fn to_data_url(&self) -> String {
+        let data = self.data_base64.trim();
+        if data.starts_with("data:") {
+            data.to_string()
+        } else {
+            let mime = self.media_type.trim();
+            let mime = if mime.is_empty() { "image/png" } else { mime };
+            format!("data:{mime};base64,{data}")
+        }
+    }
+
+    /// 转换为 OpenAI Vision 的 [`ImageUrlPart`]。
+    pub fn to_image_url_part(&self) -> ImageUrlPart {
+        ImageUrlPart {
+            url: self.to_data_url(),
+            detail: self.detail.clone(),
+        }
+    }
+
+    /// 附件是否包含非空图像载荷。
+    pub fn is_valid(&self) -> bool {
+        !self.data_base64.trim().is_empty()
+    }
+}
+
+impl From<&ToolMediaAttachment> for ImageUrlPart {
+    fn from(att: &ToolMediaAttachment) -> Self {
+        att.to_image_url_part()
+    }
+}
+
+impl From<ToolMediaAttachment> for ImageUrlPart {
+    fn from(att: ToolMediaAttachment) -> Self {
+        att.to_image_url_part()
+    }
+}
+
 /// 一条 chat 消息（OpenAI 格式）。
 ///
 /// ## 图片（多模态）
@@ -75,36 +133,125 @@ impl From<&str> for ImageUrlPart {
 /// 当 `images` 与 `image_urls` 均为空时，序列化 `"content"` 为普通字符串（与旧版逐字节一致），
 /// 既有请求体的前缀缓存不受影响；任意一个非空时，序列化 `"content"` 为 OpenAI Vision 标准的
 /// 多模态数组 `[{"type":"text","text":...}, {"type":"image_url","image_url":{...}}]`。
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct ChatMessage {
     /// 角色：system / user / assistant / tool
     pub role: String,
     /// 文本内容
-    #[serde(default, deserialize_with = "null_to_empty_string")]
     pub content: String,
     /// 随文附带的图片，每项是一个完整的 `data:` URL（`data:image/jpeg;base64,…`）。
     ///
-    /// 只在非空时才出现在请求体里；响应里不会有图片，反序列化恒为空。
-    #[serde(default, skip_deserializing)]
+    /// 只在非空时才出现在请求体里；反序列化多模态数组时会统一归一化到 `image_urls`。
     pub images: Vec<String>,
     /// **思维链内容**（推理模型专用，如 LongCat-2.5-Preview / deepseek-reasoner）
     ///
     /// 推理模型把思考过程放在这个字段，正文仍在 `content`。
-    /// 只读性字段：我们不回传它，仅用于展示与诊断。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// 序列化时若为 `Some` 会原样保留（用于 DeepSeek-R1/Reasoner 等多轮工具调用回传 CoT），
+    /// `None` 时省略字段，不影响普通模型与既有请求的字节形态。
     pub reasoning_content: Option<String>,
     /// assistant 发起的**原生**工具调用数组（OpenAI 原生协议）。
     ///
     /// 仅在 `role == "assistant"` 且模型走了原生协议时非空；
     /// 序列化时为空则整个字段省略，不影响其它消息的形态。
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_calls: Vec<ChatToolCall>,
     /// `role == "tool"` 的结果消息携带的配对 ID。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
     /// 多模态视觉图片列表（OpenAI Vision 协议；为空时完全不改变序列化字节）。
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub image_urls: Vec<ImageUrlPart>,
+}
+
+/// 手写的反序列化：`content` 同时兼容 `null`、普通字符串以及 OpenAI Vision 多模态内容数组
+/// `[{"type":"text","text":"..."},{"type":"image_url","image_url":{"url":"...","detail":"..."}}]`，
+/// 保障多模态 `ChatMessage` 与 `ExtendedChatRequest` 的完整 serde 往返一致性。
+impl<'de> Deserialize<'de> for ChatMessage {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum RawImageUrl {
+            Part(ImageUrlPart),
+            Url(String),
+        }
+
+        #[derive(Deserialize)]
+        struct RawContentPart {
+            #[serde(rename = "type", default)]
+            part_type: String,
+            #[serde(default)]
+            text: Option<String>,
+            #[serde(default)]
+            image_url: Option<RawImageUrl>,
+        }
+
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum RawChatContent {
+            Text(String),
+            Parts(Vec<RawContentPart>),
+        }
+
+        #[derive(Deserialize)]
+        struct RawChatMessage {
+            role: String,
+            #[serde(default)]
+            content: Option<RawChatContent>,
+            #[serde(default)]
+            reasoning_content: Option<String>,
+            #[serde(default)]
+            tool_calls: Vec<ChatToolCall>,
+            #[serde(default)]
+            tool_call_id: Option<String>,
+            #[serde(default)]
+            image_urls: Vec<ImageUrlPart>,
+        }
+
+        let raw = RawChatMessage::deserialize(deserializer)?;
+        let mut content = String::new();
+        let mut image_urls = raw.image_urls;
+
+        match raw.content {
+            None => {}
+            Some(RawChatContent::Text(text)) => {
+                content = text;
+            }
+            Some(RawChatContent::Parts(parts)) => {
+                for part in parts {
+                    match part.part_type.as_str() {
+                        "text" | "input_text" | "output_text" => {
+                            if let Some(text) = part.text
+                                && !text.is_empty()
+                            {
+                                if !content.is_empty() {
+                                    content.push('\n');
+                                }
+                                content.push_str(&text);
+                            }
+                        }
+                        "image_url" | "input_image" => {
+                            if let Some(img) = part.image_url {
+                                match img {
+                                    RawImageUrl::Part(part) => image_urls.push(part),
+                                    RawImageUrl::Url(url) => {
+                                        image_urls.push(ImageUrlPart::from(url));
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        Ok(Self {
+            role: raw.role,
+            content,
+            images: Vec::new(),
+            reasoning_content: raw.reasoning_content,
+            tool_calls: raw.tool_calls,
+            tool_call_id: raw.tool_call_id,
+            image_urls,
+        })
+    }
 }
 
 /// 手写的序列化：没有图片时 `content` 仍是**字符串**（与旧版逐字节一致），
@@ -255,6 +402,54 @@ impl ChatMessage {
             image_urls: Vec::new(),
         }
     }
+
+    /// 为当前消息追加一张多模态图片（支持 [`ToolMediaAttachment`]、[`ImageUrlPart`]、`String`、`&str`）。
+    pub fn with_image_attachment(mut self, attachment: impl Into<ImageUrlPart>) -> Self {
+        self.image_urls.push(attachment.into());
+        self
+    }
+
+    /// 为当前消息批量追加多模态图片。
+    pub fn with_image_attachments<I: Into<ImageUrlPart>>(
+        mut self,
+        attachments: impl IntoIterator<Item = I>,
+    ) -> Self {
+        self.image_urls
+            .extend(attachments.into_iter().map(Into::into));
+        self
+    }
+
+    /// 附加或覆写推理模型的思维链内容（用于多轮工具调用回传 CoT）。
+    pub fn with_reasoning_content(mut self, reasoning: impl Into<String>) -> Self {
+        let text = reasoning.into();
+        if !text.is_empty() {
+            self.reasoning_content = Some(text);
+        }
+        self
+    }
+
+    /// 构造带思维链的 assistant 消息。
+    pub fn assistant_with_reasoning(
+        content: impl Into<String>,
+        reasoning: impl Into<String>,
+    ) -> Self {
+        Self::assistant(content).with_reasoning_content(reasoning)
+    }
+
+    /// 构造带原生 tool_calls 与思维链的 assistant 消息（多轮推理工具调用回传用）。
+    pub fn assistant_with_calls_and_reasoning(
+        content: impl Into<String>,
+        tool_calls: Vec<ChatToolCall>,
+        reasoning: Option<String>,
+    ) -> Self {
+        let mut msg = Self::assistant_with_calls(content, tool_calls);
+        if let Some(r) = reasoning
+            && !r.is_empty()
+        {
+            msg.reasoning_content = Some(r);
+        }
+        msg
+    }
 }
 
 /// 工具协议模式。
@@ -288,23 +483,28 @@ impl ToolProtocol {
 /// Chat Completions 请求体。
 ///
 /// **KV-cache 关键**：`messages[0]` 必须是字节级固定的 system 消息。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// 注：如需携带 `reasoning_effort` / `response_format` / `parallel_tool_calls` /
+/// `extra_body` 等 v5.0 协议扩展参数，请通过 [`ChatRequest::with_options`] 或
+/// [`ChatRequest::with_reasoning_effort`] 等构造 [`ExtendedChatRequest`]，以保持下游
+/// 既有 `ChatRequest { ... }` 结构体字面量的 100% 编译兼容。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ChatRequest {
     /// 模型名
     pub model: String,
     /// 消息数组（`messages[0]` = 固定区）
     pub messages: Vec<ChatMessage>,
     /// 采样温度
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f32>,
     /// 最大生成 token
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u32>,
     /// 是否流式
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stream: Option<bool>,
     /// 流式时是否带 usage 统计
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stream_options: Option<StreamOptions>,
     /// 原生协议的工具定义数组（**请求顶层字段**，不是 messages 成员）。
     ///
@@ -316,11 +516,321 @@ pub struct ChatRequest {
     /// 就不会引起 messages 前缀的任何漂移。
     ///
     /// 序列化时为空则整个字段省略，文本协议请求形态与旧版完全一致。
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<ToolSpec>,
     /// 工具选择策略（原生协议用，通常 `"auto"`）
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_choice: Option<String>,
+}
+
+impl ChatRequest {
+    /// 构造最小化 Chat Completions 请求（其余可选字段均为 `None` / 空）。
+    pub fn new(model: impl Into<String>, messages: Vec<ChatMessage>) -> Self {
+        Self {
+            model: model.into(),
+            messages,
+            ..Self::default()
+        }
+    }
+
+    /// 升级为支持 v5.0 协议扩展参数的 [`ExtendedChatRequest`]。
+    pub fn into_extended(self) -> ExtendedChatRequest {
+        ExtendedChatRequest::from(self)
+    }
+
+    /// 附带 [`ChatRequestOptions`] 升级为 [`ExtendedChatRequest`]。
+    pub fn with_options(self, options: ChatRequestOptions) -> ExtendedChatRequest {
+        ExtendedChatRequest {
+            base: self,
+            reasoning_effort: options.reasoning_effort,
+            response_format: options.response_format,
+            parallel_tool_calls: options.parallel_tool_calls,
+            extra_body: options.extra_body,
+        }
+    }
+
+    /// 快捷设置 `reasoning_effort` 并返回 [`ExtendedChatRequest`]。
+    pub fn with_reasoning_effort(self, effort: impl Into<String>) -> ExtendedChatRequest {
+        self.into_extended().with_reasoning_effort(effort)
+    }
+
+    /// 快捷设置 `response_format` 并返回 [`ExtendedChatRequest`]。
+    pub fn with_response_format(self, format: serde_json::Value) -> ExtendedChatRequest {
+        self.into_extended().with_response_format(format)
+    }
+
+    /// 快捷设置 `parallel_tool_calls` 并返回 [`ExtendedChatRequest`]。
+    pub fn with_parallel_tool_calls(self, enabled: bool) -> ExtendedChatRequest {
+        self.into_extended().with_parallel_tool_calls(enabled)
+    }
+
+    /// 快捷设置 `extra_body` 并返回 [`ExtendedChatRequest`]。
+    pub fn with_extra_body(
+        self,
+        extra_body: serde_json::Map<String, serde_json::Value>,
+    ) -> ExtendedChatRequest {
+        self.into_extended().with_extra_body(extra_body)
+    }
+}
+
+/// Chat Completions v5.0 协议扩展选项（推理深度、结构化输出、并行工具调用、网关透传字段）。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ChatRequestOptions {
+    /// 推理模型的思考深度（如 `"low"` / `"medium"` / `"high"`）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+    /// 结构化输出格式（如 `{"type":"json_object"}` 或 `{"type":"json_schema","json_schema":{...}}`）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_format: Option<serde_json::Value>,
+    /// 是否允许单轮并行发起多个原生工具调用
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parallel_tool_calls: Option<bool>,
+    /// Provider 专有顶层扩展参数（平铺写入请求 JSON，自动忽略基础保留字段防覆盖）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_body: Option<serde_json::Map<String, serde_json::Value>>,
+}
+
+impl ChatRequestOptions {
+    /// 创建空扩展选项。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 设置推理深度。
+    pub fn with_reasoning_effort(mut self, effort: impl Into<String>) -> Self {
+        self.reasoning_effort = Some(effort.into());
+        self
+    }
+
+    /// 设置自定义 `response_format`。
+    pub fn with_response_format(mut self, format: serde_json::Value) -> Self {
+        self.response_format = Some(format);
+        self
+    }
+
+    /// 快捷启用 `{"type": "json_object"}` 结构化输出。
+    pub fn with_json_object_response(self) -> Self {
+        self.with_response_format(serde_json::json!({ "type": "json_object" }))
+    }
+
+    /// 快捷启用 OpenAI Structured Outputs `json_schema`。
+    pub fn with_json_schema_response(
+        self,
+        name: impl Into<String>,
+        schema: serde_json::Value,
+        strict: bool,
+    ) -> Self {
+        self.with_response_format(serde_json::json!({
+            "type": "json_schema",
+            "json_schema": {
+                "name": name.into(),
+                "schema": schema,
+                "strict": strict,
+            }
+        }))
+    }
+
+    /// 设置并行工具调用开关。
+    pub fn with_parallel_tool_calls(mut self, enabled: bool) -> Self {
+        self.parallel_tool_calls = Some(enabled);
+        self
+    }
+
+    /// 追加单个 `extra_body` 顶层扩展字段。
+    pub fn with_extra_field(mut self, key: impl Into<String>, value: serde_json::Value) -> Self {
+        self.extra_body
+            .get_or_insert_with(serde_json::Map::new)
+            .insert(key.into(), value);
+        self
+    }
+
+    /// 设置完整的 `extra_body` 映射。
+    pub fn with_extra_body(
+        mut self,
+        extra_body: serde_json::Map<String, serde_json::Value>,
+    ) -> Self {
+        self.extra_body = Some(extra_body);
+        self
+    }
+
+    /// 是否未配置任何扩展参数。
+    pub fn is_empty(&self) -> bool {
+        self.reasoning_effort.is_none()
+            && self.response_format.is_none()
+            && self.parallel_tool_calls.is_none()
+            && self
+                .extra_body
+                .as_ref()
+                .is_none_or(serde_json::Map::is_empty)
+    }
+}
+
+/// 携带 v5.0 协议扩展字段的 Chat Completions 请求。
+///
+/// 序列化为单个扁平 OpenAI JSON 对象：
+/// - 所有 4 个扩展字段均为 `None` 时，序列化结果与 [`ChatRequest`] **逐字节完全一致**
+///   （保留 `tools[].function.parameters` 的 `RawValue` 零解析直通特性，绝不破坏 KV-cache）。
+/// - `extra_body` 中的键自动平铺至顶层 JSON，并跳过基础与扩展保留键以杜绝重复键或覆盖 `messages[0]`。
+#[derive(Debug, Clone, Default)]
+pub struct ExtendedChatRequest {
+    /// 基础请求体（与所有既有调用点完全兼容）
+    pub base: ChatRequest,
+    /// 推理深度（如 `"low"` / `"medium"` / `"high"`）
+    pub reasoning_effort: Option<String>,
+    /// 结构化输出格式
+    pub response_format: Option<serde_json::Value>,
+    /// 是否允许单轮并行发起多个原生工具调用
+    pub parallel_tool_calls: Option<bool>,
+    /// Provider 专有顶层扩展参数
+    pub extra_body: Option<serde_json::Map<String, serde_json::Value>>,
+}
+
+impl From<ChatRequest> for ExtendedChatRequest {
+    fn from(base: ChatRequest) -> Self {
+        Self {
+            base,
+            reasoning_effort: None,
+            response_format: None,
+            parallel_tool_calls: None,
+            extra_body: None,
+        }
+    }
+}
+
+impl ExtendedChatRequest {
+    /// 链式设置 `reasoning_effort`。
+    pub fn with_reasoning_effort(mut self, effort: impl Into<String>) -> Self {
+        self.reasoning_effort = Some(effort.into());
+        self
+    }
+
+    /// 链式设置 `response_format`。
+    pub fn with_response_format(mut self, format: serde_json::Value) -> Self {
+        self.response_format = Some(format);
+        self
+    }
+
+    /// 链式设置 `parallel_tool_calls`。
+    pub fn with_parallel_tool_calls(mut self, enabled: bool) -> Self {
+        self.parallel_tool_calls = Some(enabled);
+        self
+    }
+
+    /// 链式设置 `extra_body`。
+    pub fn with_extra_body(
+        mut self,
+        extra_body: serde_json::Map<String, serde_json::Value>,
+    ) -> Self {
+        self.extra_body = Some(extra_body);
+        self
+    }
+
+    /// 链式追加单个 `extra_body` 顶层字段。
+    pub fn with_extra_field(mut self, key: impl Into<String>, value: serde_json::Value) -> Self {
+        self.extra_body
+            .get_or_insert_with(serde_json::Map::new)
+            .insert(key.into(), value);
+        self
+    }
+}
+
+fn is_reserved_chat_request_key(key: &str) -> bool {
+    matches!(
+        key,
+        "model"
+            | "messages"
+            | "temperature"
+            | "max_tokens"
+            | "stream"
+            | "stream_options"
+            | "tools"
+            | "tool_choice"
+            | "reasoning_effort"
+            | "response_format"
+            | "parallel_tool_calls"
+    )
+}
+
+impl Serialize for ExtendedChatRequest {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("model", &self.base.model)?;
+        map.serialize_entry("messages", &self.base.messages)?;
+        if let Some(temperature) = &self.base.temperature {
+            map.serialize_entry("temperature", temperature)?;
+        }
+        if let Some(max_tokens) = &self.base.max_tokens {
+            map.serialize_entry("max_tokens", max_tokens)?;
+        }
+        if let Some(stream) = &self.base.stream {
+            map.serialize_entry("stream", stream)?;
+        }
+        if let Some(stream_options) = &self.base.stream_options {
+            map.serialize_entry("stream_options", stream_options)?;
+        }
+        if !self.base.tools.is_empty() {
+            map.serialize_entry("tools", &self.base.tools)?;
+        }
+        if let Some(tool_choice) = &self.base.tool_choice {
+            map.serialize_entry("tool_choice", tool_choice)?;
+        }
+        if let Some(reasoning_effort) = &self.reasoning_effort {
+            map.serialize_entry("reasoning_effort", reasoning_effort)?;
+        }
+        if let Some(response_format) = &self.response_format {
+            map.serialize_entry("response_format", response_format)?;
+        }
+        if let Some(parallel_tool_calls) = &self.parallel_tool_calls {
+            map.serialize_entry("parallel_tool_calls", parallel_tool_calls)?;
+        }
+        if let Some(extra_body) = &self.extra_body {
+            for (k, v) in extra_body {
+                if is_reserved_chat_request_key(k) {
+                    continue;
+                }
+                map.serialize_entry(k, v)?;
+            }
+        }
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for ExtendedChatRequest {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut raw = serde_json::Map::<String, serde_json::Value>::deserialize(deserializer)?;
+        let reasoning_effort: Option<String> = raw
+            .remove("reasoning_effort")
+            .filter(|v| !v.is_null())
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(serde::de::Error::custom)?;
+        let response_format = raw.remove("response_format").filter(|v| !v.is_null());
+        let parallel_tool_calls: Option<bool> = raw
+            .remove("parallel_tool_calls")
+            .filter(|v| !v.is_null())
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(serde::de::Error::custom)?;
+        let mut base_map = serde_json::Map::new();
+        let mut extra = serde_json::Map::new();
+        for (k, v) in raw {
+            if is_reserved_chat_request_key(&k) {
+                base_map.insert(k, v);
+            } else {
+                extra.insert(k, v);
+            }
+        }
+        let base: ChatRequest = serde_json::from_value(serde_json::Value::Object(base_map))
+            .map_err(serde::de::Error::custom)?;
+        Ok(Self {
+            base,
+            reasoning_effort,
+            response_format,
+            parallel_tool_calls,
+            extra_body: if extra.is_empty() { None } else { Some(extra) },
+        })
+    }
 }
 
 /// OpenAI 原生协议的单个工具定义（请求 `tools` 数组成员）。
@@ -627,22 +1137,31 @@ impl StreamEvent {
 }
 
 /// 面向调用方的 token 分片（TUI / REPL 逐 token 渲染用）。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TokenChunk {
     /// 文本分片
+    #[serde(default)]
     pub text: String,
+    /// 增量思维链分片（推理模型，如 DeepSeek-R1 / deepseek-reasoner / LongCat）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<String>,
     /// 是否最后一片
+    #[serde(default)]
     pub is_final: bool,
     /// Terminal error diagnostic. Failed streams must not resemble successful
     /// empty completions to consumers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     /// Semantic class for a terminal provider error; used to decide whether a
     /// fallback is still safe before any text has been exposed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_class: Option<ProviderFailureClass>,
     /// Provider-reported stream usage, normally present on the terminal event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<Usage>,
     /// 原生流式工具调用。只在终止片上非空：provider 通过 `delta.tool_calls`
     /// 增量下发的参数在此按 `index` 聚合完毕。空数组表示本轮没有工具调用。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_calls: Vec<ChatToolCall>,
     /// **provider 报告的结束原因**（`stop` / `length` / `tool_calls` / `content_filter`…）。
     ///
@@ -654,6 +1173,7 @@ pub struct TokenChunk {
     ///
     /// 只有终止片（`is_final == true`）可能非 `None`；provider 用 `[DONE]`
     /// 收尾或未下发 finish 片段时保持 `None`（表示「不知道」，而非「没截断」）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finish_reason: Option<String>,
 }
 
@@ -1206,7 +1726,8 @@ mod tool_call_accumulator_tests {
 }
 
 /// Normalized upstream failure classes shared by HTTP and SSE response paths.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ProviderFailureClass {
     Authentication,
     Permission,
@@ -1303,5 +1824,199 @@ mod image_tests {
         let msg: ChatMessage =
             serde_json::from_str(r#"{"role":"assistant","content":null}"#).unwrap();
         assert_eq!(msg.content, "");
+    }
+
+    #[test]
+    fn chat_message_preserves_reasoning_content_and_tool_media_attachment() {
+        let assistant = ChatMessage::assistant_with_calls_and_reasoning(
+            "正在查询",
+            vec![ChatToolCall {
+                id: "call_1".into(),
+                call_type: "function".into(),
+                function: FunctionCallPayload {
+                    name: "browser_screenshot".into(),
+                    arguments: "{}".into(),
+                },
+            }],
+            Some("先截图确认当前页面状态".into()),
+        );
+        let value = serde_json::to_value(&assistant).unwrap();
+        assert_eq!(value["reasoning_content"], "先截图确认当前页面状态");
+        assert_eq!(value["tool_calls"][0]["id"], "call_1");
+
+        let screenshot = ToolMediaAttachment::new("image/png", "iVBORw0KGgo=", Some("high".into()));
+        let user_msg = ChatMessage::user("请查看截图").with_image_attachment(&screenshot);
+        let uval = serde_json::to_value(&user_msg).unwrap();
+        let parts = uval["content"].as_array().unwrap();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(
+            parts[1],
+            serde_json::json!({
+                "type": "image_url",
+                "image_url": {
+                    "url": "data:image/png;base64,iVBORw0KGgo=",
+                    "detail": "high"
+                }
+            })
+        );
+
+        // 已带 data: 前缀时绝不重复拼接
+        let pre_prefixed =
+            ToolMediaAttachment::new("image/jpeg", "data:image/jpeg;base64,AAAA", None);
+        assert_eq!(pre_prefixed.to_data_url(), "data:image/jpeg;base64,AAAA");
+    }
+
+    #[test]
+    fn extended_chat_request_is_byte_identical_when_empty_and_flattens_extensions() {
+        let base = ChatRequest {
+            model: "deepseek-reasoner".into(),
+            messages: vec![
+                ChatMessage::system("static prefix"),
+                ChatMessage::user("hi"),
+            ],
+            temperature: Some(0.2),
+            max_tokens: Some(4096),
+            stream: None,
+            stream_options: None,
+            tools: vec![ToolSpec {
+                spec_type: "function".into(),
+                function: ToolFunctionSpec {
+                    name: "read".into(),
+                    description: "read file".into(),
+                    parameters_json: r#"{"type":"object","properties":{"path":{"type":"string"}}}"#
+                        .into(),
+                },
+            }],
+            tool_choice: Some("auto".into()),
+        };
+
+        let plain_bytes = serde_json::to_string(&base).unwrap();
+        let ext_empty_bytes = serde_json::to_string(&base.clone().into_extended()).unwrap();
+        assert_eq!(
+            plain_bytes, ext_empty_bytes,
+            "未设置扩展字段时 ExtendedChatRequest 必须与 ChatRequest 逐字节相同"
+        );
+
+        let mut extra = serde_json::Map::new();
+        extra.insert("thinking".into(), serde_json::json!({"type": "enabled"}));
+        // 保留键不应被 extra_body 覆盖
+        extra.insert("model".into(), serde_json::json!("evil-override"));
+
+        let ext = base
+            .with_reasoning_effort("high")
+            .with_response_format(serde_json::json!({"type": "json_object"}))
+            .with_parallel_tool_calls(false)
+            .with_extra_body(extra);
+        let val = serde_json::to_value(&ext).unwrap();
+        assert_eq!(val["model"], "deepseek-reasoner");
+        assert_eq!(val["reasoning_effort"], "high");
+        assert_eq!(
+            val["response_format"],
+            serde_json::json!({"type": "json_object"})
+        );
+        assert_eq!(val["parallel_tool_calls"], false);
+        assert_eq!(val["thinking"], serde_json::json!({"type": "enabled"}));
+
+        // 往返反序列化验证
+        let roundtrip: ExtendedChatRequest = serde_json::from_value(val).unwrap();
+        assert_eq!(roundtrip.base.model, "deepseek-reasoner");
+        assert_eq!(roundtrip.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(roundtrip.parallel_tool_calls, Some(false));
+        assert_eq!(
+            roundtrip
+                .extra_body
+                .as_ref()
+                .and_then(|m| m.get("thinking")),
+            Some(&serde_json::json!({"type": "enabled"}))
+        );
+    }
+
+    #[test]
+    fn token_chunk_default_and_serde_preserve_reasoning() {
+        let def = TokenChunk::default();
+        assert!(def.text.is_empty());
+        assert!(def.reasoning.is_none());
+        assert!(!def.is_final);
+
+        let chunk = TokenChunk {
+            reasoning: Some("步骤一：先检查依赖".into()),
+            ..TokenChunk::default()
+        };
+        let serialized = serde_json::to_string(&chunk).unwrap();
+        let decoded: TokenChunk = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(decoded.reasoning.as_deref(), Some("步骤一：先检查依赖"));
+        assert!(decoded.text.is_empty());
+
+        // 缺失 reasoning 字段的旧 JSON 仍可反序列化
+        let legacy: TokenChunk = serde_json::from_str(r#"{"text":"ok","is_final":true}"#).unwrap();
+        assert_eq!(legacy.text, "ok");
+        assert!(legacy.reasoning.is_none());
+        assert!(legacy.is_final);
+    }
+
+    #[test]
+    fn multimodal_chat_message_and_extended_request_serde_roundtrip() {
+        let msg = ChatMessage::user_with_images(
+            "帮我检查这两张架构图",
+            vec![
+                ImageUrlPart {
+                    url: "data:image/png;base64,iVBORw0KGgo=".into(),
+                    detail: Some("high".into()),
+                },
+                ImageUrlPart {
+                    url: "https://example.com/diagram.webp".into(),
+                    detail: None,
+                },
+            ],
+        );
+
+        let serialized = serde_json::to_value(&msg).unwrap();
+        let decoded: ChatMessage = serde_json::from_value(serialized.clone()).unwrap();
+        assert_eq!(decoded.role, "user");
+        assert_eq!(decoded.content, "帮我检查这两张架构图");
+        assert_eq!(decoded.image_urls.len(), 2);
+        assert_eq!(
+            decoded.image_urls[0],
+            ImageUrlPart {
+                url: "data:image/png;base64,iVBORw0KGgo=".into(),
+                detail: Some("high".into()),
+            }
+        );
+        assert_eq!(
+            decoded.image_urls[1],
+            ImageUrlPart {
+                url: "https://example.com/diagram.webp".into(),
+                detail: None,
+            }
+        );
+        // 再次序列化必须与原 JSON 完全一致
+        assert_eq!(serde_json::to_value(&decoded).unwrap(), serialized);
+
+        // 仅图片（无 text part）往返一致
+        let image_only = ChatMessage::user_with_images("", vec!["data:image/jpeg;base64,QQ=="]);
+        let image_only_val = serde_json::to_value(&image_only).unwrap();
+        let image_only_dec: ChatMessage = serde_json::from_value(image_only_val.clone()).unwrap();
+        assert!(image_only_dec.content.is_empty());
+        assert_eq!(image_only_dec.image_urls.len(), 1);
+        assert_eq!(
+            serde_json::to_value(&image_only_dec).unwrap(),
+            image_only_val
+        );
+
+        // ExtendedChatRequest 携带多模态消息也能无损往返
+        let ext = ChatRequest::new("gpt-4o", vec![ChatMessage::system("static prefix"), msg])
+            .with_reasoning_effort("medium")
+            .with_parallel_tool_calls(true);
+        let ext_val = serde_json::to_value(&ext).unwrap();
+        let ext_roundtrip: ExtendedChatRequest = serde_json::from_value(ext_val.clone()).unwrap();
+        assert_eq!(ext_roundtrip.base.messages.len(), 2);
+        assert_eq!(
+            ext_roundtrip.base.messages[1].content,
+            "帮我检查这两张架构图"
+        );
+        assert_eq!(ext_roundtrip.base.messages[1].image_urls.len(), 2);
+        assert_eq!(ext_roundtrip.reasoning_effort.as_deref(), Some("medium"));
+        assert_eq!(ext_roundtrip.parallel_tool_calls, Some(true));
+        assert_eq!(serde_json::to_value(&ext_roundtrip).unwrap(), ext_val);
     }
 }

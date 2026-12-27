@@ -51,7 +51,9 @@ use yq_core::{
 
 use crate::config::LlmConfig;
 pub use crate::types::ProviderFailureClass;
-use crate::types::{ChatRequest, ChatResponse, StreamEvent, TokenChunk, ToolCallAccumulator};
+use crate::types::{
+    ChatRequest, ChatResponse, ExtendedChatRequest, StreamEvent, TokenChunk, ToolCallAccumulator,
+};
 
 // ───────────────────────────── 重试策略常量 ─────────────────────────────
 
@@ -1352,10 +1354,10 @@ impl LlmClient {
     ///
     /// 注意本函数**不做降级**——降级由调用方按 [`LlmError::is_fallback_worthy`] 决定，
     /// 这样「同档重试」与「跨档降级」两个维度不会互相纠缠。
-    async fn send_with_retry(
+    async fn send_with_retry<T: serde::Serialize + ?Sized>(
         &self,
         cfg: &LlmConfig,
-        request: &ChatRequest,
+        request: &T,
         streaming: bool,
         budget: &mut RequestBudget,
     ) -> Result<reqwest::Response, LlmError> {
@@ -1506,12 +1508,38 @@ impl LlmClient {
 
     pub async fn complete_with_budget(
         &self,
-        mut request: ChatRequest,
+        request: ChatRequest,
+        budget: &mut RequestBudget,
+    ) -> Result<ChatResponse, LlmError> {
+        self.complete_extended_with_budget(request.into_extended(), budget)
+            .await
+    }
+
+    /// 非流式补全（支持 v5.0 `reasoning_effort` / `response_format` / `parallel_tool_calls` / `extra_body`）。
+    pub async fn complete_extended(
+        &self,
+        request: ExtendedChatRequest,
+    ) -> Result<ChatResponse, LlmError> {
+        let max_per_route = self
+            .snapshot()
+            .map(|c| c.effective_max_attempts())
+            .unwrap_or(MAX_ATTEMPTS);
+        let mut budget = RequestBudget::new(
+            max_per_route.saturating_mul(crate::config::MAX_FALLBACKS as u32 + 1),
+        );
+        self.complete_extended_with_budget(request, &mut budget)
+            .await
+    }
+
+    /// 带预算上限的扩展非流式补全（同档重试 + 跨档降级）。
+    pub async fn complete_extended_with_budget(
+        &self,
+        mut request: ExtendedChatRequest,
         budget: &mut RequestBudget,
     ) -> Result<ChatResponse, LlmError> {
         // 非流式路径强制关闭 stream，避免服务端返回 SSE
-        request.stream = None;
-        request.stream_options = None;
+        request.base.stream = None;
+        request.base.stream_options = None;
 
         let base = self.snapshot()?;
         let candidates = base.candidates();
@@ -1521,7 +1549,7 @@ impl LlmClient {
         while idx < total {
             let cfg = &candidates[idx];
             let mut req = request.clone();
-            req.model = cfg.model.clone();
+            req.base.model = cfg.model.clone();
 
             let result = match self.send_with_retry(cfg, &req, false, budget).await {
                 Ok(resp) => parse_chat_response(resp, cfg.timeout()).await,
@@ -1587,9 +1615,34 @@ impl LlmClient {
         request: ChatRequest,
         budget: &mut RequestBudget,
     ) -> Result<mpsc::Receiver<TokenChunk>, LlmError> {
-        let mut request = request;
-        request.stream = Some(true);
-        request.stream_options = Some(crate::types::StreamOptions {
+        self.complete_stream_extended_with_budget(request.into_extended(), budget)
+            .await
+    }
+
+    /// 流式补全（支持 v5.0 `reasoning_effort` / `response_format` / `parallel_tool_calls` / `extra_body`）。
+    pub async fn complete_stream_extended(
+        &self,
+        request: ExtendedChatRequest,
+    ) -> Result<mpsc::Receiver<TokenChunk>, LlmError> {
+        let max_per_route = self
+            .snapshot()
+            .map(|c| c.effective_max_attempts())
+            .unwrap_or(MAX_ATTEMPTS);
+        let mut budget = RequestBudget::new(
+            max_per_route.saturating_mul(crate::config::MAX_FALLBACKS as u32 + 1),
+        );
+        self.complete_stream_extended_with_budget(request, &mut budget)
+            .await
+    }
+
+    /// 带预算上限的扩展流式补全（同档重试 + 跨档降级）。
+    pub async fn complete_stream_extended_with_budget(
+        &self,
+        mut request: ExtendedChatRequest,
+        budget: &mut RequestBudget,
+    ) -> Result<mpsc::Receiver<TokenChunk>, LlmError> {
+        request.base.stream = Some(true);
+        request.base.stream_options = Some(crate::types::StreamOptions {
             include_usage: true,
         });
 
@@ -1601,7 +1654,7 @@ impl LlmClient {
         while idx < total {
             let cfg = &candidates[idx];
             let mut req = request.clone();
-            req.model = cfg.model.clone();
+            req.base.model = cfg.model.clone();
 
             // 只重试「建立流之前」的失败：连接 / 超时 / 非 2xx（带 Retry-After）
             let resp = match self.send_with_retry(cfg, &req, true, budget).await {
@@ -1734,8 +1787,11 @@ impl LlmClient {
             let mut stream_error_class: Option<ProviderFailureClass> = None;
             let mut stream_usage = None;
             let mut tool_calls = ToolCallAccumulator::default();
-            // provider 报的结束原因必须在终止片上交给调用方。
-            let mut stream_finish_reason: Option<String> = None;
+            // provider 报的结束原因与已聚合工具调用在收到 finish_reason 时暂存，
+            // 继续读取直至 `[DONE]` 或 EOF，以捕获 OpenAI `stream_options.include_usage`
+            // 紧随其后的独立 usage 分片（`choices: [], usage: {...}`）。
+            let mut pending_finish_reason: Option<String> = None;
+            let mut pending_tool_calls: Option<Vec<crate::types::ChatToolCall>> = None;
 
             let mut sse_events = SseEventMerger::default();
             loop {
@@ -1778,6 +1834,11 @@ impl LlmClient {
                         }
                         Ok(None) => (sse_events.finish(), true),
                         Err(_) => {
+                            if pending_finish_reason.is_some() {
+                                // 已收到 finish_reason，仅等待可选尾部 usage / [DONE] 超时：
+                                // 按正常完成收尾，不误判为流中断。
+                                break;
+                            }
                             stream_error = Some(format!(
                                 "provider stream stalled longer than {} seconds",
                                 idle_timeout.as_secs()
@@ -1798,7 +1859,9 @@ impl LlmClient {
                         continue;
                     }
                     if data == "[DONE]" {
-                        let calls = tool_calls.finish();
+                        let calls = pending_tool_calls
+                            .take()
+                            .unwrap_or_else(|| std::mem::take(&mut tool_calls).finish());
                         let has_output = sent_any || !calls.is_empty();
                         let (error, class) = if has_output {
                             (None, None)
@@ -1811,13 +1874,15 @@ impl LlmClient {
                         let _ = tx
                             .send(TokenChunk {
                                 text: String::new(),
+                                reasoning: None,
                                 is_final: true,
                                 error,
                                 error_class: class,
                                 usage: stream_usage,
                                 tool_calls: calls,
-                                // 该流从未下发 finish 片段：保持 None，表示「不知道」。
-                                finish_reason: stream_finish_reason.take(),
+                                // 若从未下发 finish 片段则保持 None，表示「不知道」；
+                                // 若已暂存 finish_reason 则与尾部 usage 一并下发。
+                                finish_reason: pending_finish_reason.take(),
                             })
                             .await;
                         return;
@@ -1844,31 +1909,27 @@ impl LlmClient {
                             if ev.usage.is_some() {
                                 stream_usage = ev.usage.clone();
                             }
-                            if let Some(text) = ev.delta_text() {
-                                if !text.is_empty() {
-                                    sent_any = true;
-                                    if tx
-                                        .send(TokenChunk {
-                                            text: text.to_string(),
-                                            is_final: false,
-                                            error: None,
-                                            error_class: None,
-                                            usage: None,
-                                            tool_calls: Vec::new(),
-                                            finish_reason: None,
-                                        })
-                                        .await
-                                        .is_err()
-                                    {
-                                        return; // 接收端关闭
-                                    }
-                                }
-                            }
-                            // 推理模型可能只流 reasoning_content：只要出现过推理，
-                            // 就不能把「正文为空」当成失败终止（否则会误报）。
-                            if let Some(reasoning) = ev.delta_reasoning() {
-                                if !reasoning.is_empty() {
-                                    sent_any = true;
+                            // 正文增量与推理模型的思维链增量一并透传给调用方：
+                            // 不再丢弃 `delta_reasoning()`，且在仅流式输出推理时仍标记 `sent_any`。
+                            let delta_text = ev.delta_text().filter(|t| !t.is_empty());
+                            let delta_reasoning = ev.delta_reasoning().filter(|r| !r.is_empty());
+                            if delta_text.is_some() || delta_reasoning.is_some() {
+                                sent_any = true;
+                                if tx
+                                    .send(TokenChunk {
+                                        text: delta_text.unwrap_or_default().to_string(),
+                                        reasoning: delta_reasoning.map(str::to_string),
+                                        is_final: false,
+                                        error: None,
+                                        error_class: None,
+                                        usage: None,
+                                        tool_calls: Vec::new(),
+                                        finish_reason: None,
+                                    })
+                                    .await
+                                    .is_err()
+                                {
+                                    return; // 接收端关闭
                                 }
                             }
                             // 原生工具调用增量：按 index 聚合，终止片统一下发。
@@ -1879,36 +1940,20 @@ impl LlmClient {
                                 sent_any = true;
                             }
                             if ev.is_final() {
-                                // 把 provider 真正报的结束原因带出去。
-                                // 此前这里直接 return，finish_reason 被整个丢掉，
-                                // 调用方只能硬编码 "stop"/"tool_calls"，于是
-                                // finish_reason=="length" 的截断在流式下恒不可见 ——
-                                // 半截工具调用被当成「格式错误」回灌重试提示，
-                                // 连撞 MAX_MALFORMED_ROUNDS。
-                                stream_finish_reason =
-                                    ev.choices.first().and_then(|c| c.finish_reason.clone());
-                                let calls = tool_calls.finish();
-                                let has_output = sent_any || !calls.is_empty();
-                                let (error, class) = if has_output {
-                                    (None, None)
-                                } else {
-                                    (
-                                        Some("provider completed without text output".into()),
-                                        Some(ProviderFailureClass::MalformedResponse),
-                                    )
-                                };
-                                let _ = tx
-                                    .send(TokenChunk {
-                                        text: String::new(),
-                                        is_final: true,
-                                        error,
-                                        error_class: class,
-                                        usage: stream_usage,
-                                        tool_calls: calls,
-                                        finish_reason: stream_finish_reason.take(),
-                                    })
-                                    .await;
-                                return;
+                                // 记录 provider 报的结束原因与已聚合的工具调用，但不在此立即 return：
+                                // OpenAI `stream_options.include_usage=true` 会把 usage（含
+                                // `prompt_tokens_details.cached_tokens`）放在 finish_reason 之后的
+                                // `choices: []` 独立分片中，随后才发送 `data: [DONE]` 或 EOF。
+                                // 保持读取直至 `[DONE]` / EOF，将 finish_reason 与 usage 合并到
+                                // 唯一一个 `is_final: true` 的 `TokenChunk` 中统一发出。
+                                if pending_finish_reason.is_none() {
+                                    pending_finish_reason =
+                                        ev.choices.first().and_then(|c| c.finish_reason.clone());
+                                }
+                                if pending_tool_calls.is_none() {
+                                    pending_tool_calls =
+                                        Some(std::mem::take(&mut tool_calls).finish());
+                                }
                             }
                         }
                         Err(_) => {
@@ -1923,17 +1968,25 @@ impl LlmClient {
                 }
             }
 
-            // 流正常结束但没看到 [DONE]/finish_reason：
-            //   · 已收到 usage 且有正文/推理/工具调用 → provider 用 usage 终态收尾，按成功处理；
+            // 流正常结束（EOF 或收到 finish_reason 后等待尾部超时）：
+            //   · 已收到 finish_reason → 按完成处理（有输出则成功，无输出则报空输出错误）；
+            //   · 未收到 finish_reason 但已收到 usage 且有正文/推理/工具调用 → 按 usage 终态成功处理；
             //   · 否则保持「未完成即失败」，绝不把半截流伪装成成功。
             let final_calls = if stream_error.is_none() {
-                tool_calls.finish()
+                pending_tool_calls
+                    .take()
+                    .unwrap_or_else(|| std::mem::take(&mut tool_calls).finish())
             } else {
                 Vec::new()
             };
             if stream_error.is_none() {
                 let has_output = sent_any || !final_calls.is_empty();
-                if !(stream_usage.is_some() && has_output) {
+                if pending_finish_reason.is_some() {
+                    if !has_output {
+                        stream_error = Some("provider completed without text output".into());
+                        stream_error_class = Some(ProviderFailureClass::MalformedResponse);
+                    }
+                } else if !(stream_usage.is_some() && has_output) {
                     // 尾巴里还有没写完的一行：明确说出来，便于区分「网关掐断」
                     // 与「provider 从没发完」。
                     let pending = framer.pending_len();
@@ -1958,13 +2011,14 @@ impl LlmClient {
             let _ = tx
                 .send(TokenChunk {
                     text: String::new(),
+                    reasoning: None,
                     is_final: true,
                     error: stream_error,
                     error_class: stream_error_class,
                     usage: stream_usage,
                     tool_calls: final_calls,
-                    // EOF 收尾的分支同理：没有 finish 片段就是 None。
-                    finish_reason: stream_finish_reason.take(),
+                    // EOF 收尾时若有已暂存的 finish_reason 一并带出，否则为 None。
+                    finish_reason: pending_finish_reason.take(),
                 })
                 .await;
         });
@@ -1990,8 +2044,10 @@ impl LlmClient {
             if chunk.is_final {
                 break;
             }
-            out.push_str(&chunk.text);
-            on_delta(&chunk.text);
+            if !chunk.text.is_empty() {
+                out.push_str(&chunk.text);
+                on_delta(&chunk.text);
+            }
         }
         Ok(out)
     }
@@ -2526,6 +2582,85 @@ mod stream_finish_reason_tests {
         assert_eq!(text, "hello-bom-multiline");
         assert_eq!(last.finish_reason.as_deref(), Some("stop"));
     }
+
+    #[tokio::test]
+    async fn streaming_reasoning_deltas_are_emitted_on_token_chunks() {
+        let body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"先分析\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"再验证\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"最终结论\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let chunks = collect_stream(body).await;
+        let last = terminal(&chunks);
+        assert!(last.is_final);
+        assert!(last.error.is_none(), "{:?}", last.error);
+        assert_eq!(last.finish_reason.as_deref(), Some("stop"));
+
+        let reasoning: String = chunks
+            .iter()
+            .filter_map(|c| c.reasoning.as_deref())
+            .collect();
+        let text: String = chunks.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(reasoning, "先分析再验证");
+        assert_eq!(text, "最终结论");
+    }
+
+    #[tokio::test]
+    async fn reasoning_only_stream_completes_without_empty_output_error() {
+        let body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"仅推理输出\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let chunks = collect_stream(body).await;
+        let last = terminal(&chunks);
+        assert!(last.is_final);
+        assert!(last.error.is_none(), "{:?}", last.error);
+        assert_eq!(last.finish_reason.as_deref(), Some("length"));
+        let reasoning: String = chunks
+            .iter()
+            .filter_map(|c| c.reasoning.as_deref())
+            .collect();
+        assert_eq!(reasoning, "仅推理输出");
+    }
+
+    #[tokio::test]
+    async fn two_chunk_final_sequence_preserves_finish_reason_and_trailing_cached_usage() {
+        // OpenAI `stream_options.include_usage=true` 标准两段式收尾：
+        // chunk N 带 finish_reason="stop"，chunk N+1 带 choices=[] + usage(含 cached_tokens)，
+        // 最后以 [DONE] 结束。必须合并到单个 is_final=true 的 TokenChunk，两者均不丢失。
+        let body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":2000,\"completion_tokens\":42,\"total_tokens\":2042,\"prompt_tokens_details\":{\"cached_tokens\":1200}}}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let chunks = collect_stream(body).await;
+        assert_eq!(
+            chunks.iter().filter(|c| c.is_final).count(),
+            1,
+            "只能发出一个 is_final=true 终止片"
+        );
+        let last = terminal(&chunks);
+        assert!(last.is_final);
+        assert!(last.error.is_none(), "{:?}", last.error);
+        assert_eq!(last.finish_reason.as_deref(), Some("stop"));
+        let usage = last.usage.as_ref().expect("尾部 usage 分片不能被丢弃");
+        assert_eq!(usage.prompt_tokens, 2000);
+        assert_eq!(usage.completion_tokens, 42);
+        assert_eq!(usage.total_tokens, 2042);
+        assert_eq!(
+            usage
+                .prompt_tokens_details
+                .as_ref()
+                .map(|d| d.cached_tokens),
+            Some(1200)
+        );
+        let text: String = chunks.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(text, "hello");
+    }
 }
 
 #[cfg(test)]
@@ -2968,6 +3103,7 @@ mod fallback_tests {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
                             thread_connections.fetch_add(1, Ordering::Relaxed);
+                            stream.set_nonblocking(false).ok();
                             stream.set_read_timeout(Some(Duration::from_secs(1))).ok();
                             stream.set_write_timeout(Some(Duration::from_secs(1))).ok();
                             stream.set_nodelay(true).ok();
