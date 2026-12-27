@@ -348,7 +348,7 @@ pub struct RawToolCall {
 /// 超过此值说明模型「改不过来」，继续重试只是浪费 token（实测 LongCat
 /// 曾连续 14 次输出非法格式），此时应当停止并如实说明，而不是死循环。
 const MAX_MALFORMED_ROUNDS: usize = 3;
-const MAX_PARALLEL_READS: usize = 4;
+const MAX_PARALLEL_READS: usize = 12;
 
 /// 单条工具进度通知（携带成功/失败标记，供默认静默模式按结果过滤）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -496,12 +496,17 @@ struct ToolOutcome {
     is_error: bool,
 }
 
-/// 可并行执行的**只读**工具集合。
-///
-/// 只有结构化 read 工具具备只读保证。bash 接受任意 shell 程序，
-/// 不能因备份闸存在就假定只读；未知工具也按写处理。
+/// 可并行执行的**只读**工具判定（无参保底口径；真实循环使用参数感知的 `is_readonly_call`）。
+#[allow(dead_code)]
 fn is_readonly_tool(name: &str) -> bool {
-    name == "read"
+    yq_core::classify_tool_concurrency(name, &serde_json::json!({}))
+        == yq_core::ConcurrencyMode::ReadOnlyConcurrent
+}
+
+/// 参数感知的并发安全判定（失败关闭：未知工具、写动作、非只读 shell 均按独占写处理）。
+fn is_readonly_call(call: &RawToolCall) -> bool {
+    yq_core::classify_tool_concurrency(&call.tool, &call.arguments)
+        == yq_core::ConcurrencyMode::ReadOnlyConcurrent
 }
 
 /// 无进展判定：正文与上一轮的相似度阈值。
@@ -610,8 +615,28 @@ pub struct Agent {
     insert_inbox: std::sync::Mutex<Option<Arc<crate::insert::InsertInbox>>>,
     /// v4.0 ACE 自进化程序性策略库（严格只注入动态区尾部，零污染固定区前缀）。
     playbook: Arc<std::sync::Mutex<yq_core::ProceduralPlaybook>>,
+    /// 可选 ACE 策略库本地 JSON 持久化路径（启用后跨重启自动加载与原子回写）。
+    playbook_path: std::sync::Mutex<Option<std::path::PathBuf>>,
+    /// v5.0 依赖感知分层计划图（与 `plan` 工具共享，每轮及压缩后锚定到动态区尾部）。
+    plan_dag: Arc<std::sync::Mutex<yq_core::PlanDag>>,
+    /// v5.0 工具输出落盘保真存储（超长输出落盘而非不可逆销毁，支持按行按需回读）。
+    spill_store: yq_core::ToolOutputSpillStore,
+    /// 本会话落盘临时目录（Drop 时自动清理，杜绝临时目录泄漏）。
+    spill_dir: std::path::PathBuf,
+    /// v5.0 读前校验文件状态缓存（与 read / write / edit / apply_patch 共享）。
+    file_state: yq_core::FileStateCache,
+    /// v5.0 项目记忆/规则/技能 Tier-0 渐进披露缓存（严格进动态区尾部）。
+    project_context_cache: std::sync::Mutex<Option<String>>,
     /// 最近一轮完整执行的元认知轨迹快照（供观测与睡眠期自进化使用）。
     last_trajectory: std::sync::Mutex<Option<yq_core::ExecutionTrajectory>>,
+}
+
+impl Drop for Agent {
+    fn drop(&mut self) {
+        if self.spill_dir.exists() {
+            let _ = std::fs::remove_dir_all(&self.spill_dir);
+        }
+    }
 }
 
 /// 累计 token 用量统计。
@@ -810,6 +835,24 @@ impl Agent {
             Some(shared) => shared.backup_queue().clone(),
             None => yq_core::ops::BackupQueue::spawn(yq_core::ops::BackupConfig::default()),
         };
+        let spill_dir = match tools.workspace_boundary() {
+            Some(b) => b
+                .root()
+                .join(".yunqi")
+                .join("tmp")
+                .join(format!("spills-{}", uuid::Uuid::new_v4())),
+            None => std::env::temp_dir().join(format!("yunqi-spills-{}", uuid::Uuid::new_v4())),
+        };
+        let spill_store = yq_core::ToolOutputSpillStore::new(
+            spill_dir.clone(),
+            yq_core::SpillConfig {
+                soft_inline_chars: MAX_TOOL_RESULT_CHARS,
+                soft_inline_lines: 220,
+                preview_budget_chars: MAX_TOOL_RESULT_CHARS,
+                ..yq_core::SpillConfig::default()
+            },
+        );
+        let file_state = tools.file_state().clone();
         Ok(Self {
             llm,
             tools,
@@ -828,8 +871,100 @@ impl Agent {
             usage_recorder: std::sync::Mutex::new(None),
             insert_inbox: std::sync::Mutex::new(None),
             playbook: Arc::new(std::sync::Mutex::new(yq_core::ProceduralPlaybook::new())),
+            playbook_path: std::sync::Mutex::new(None),
+            plan_dag: Arc::new(std::sync::Mutex::new(yq_core::PlanDag::new("session"))),
+            spill_store,
+            spill_dir,
+            file_state,
+            project_context_cache: std::sync::Mutex::new(None),
             last_trajectory: std::sync::Mutex::new(None),
         })
+    }
+
+    /// 绑定 ACE 程序性策略库持久化路径：若磁盘已有文件则立即加载，后续新提炼的 Delta 自动原子落盘。
+    #[allow(dead_code)]
+    pub fn set_playbook_path(&self, path: std::path::PathBuf) {
+        if path.exists() {
+            let loaded = yq_core::ProceduralPlaybook::load_from_path(&path);
+            if let Ok(mut pb) = self.playbook.lock() {
+                *pb = loaded;
+            }
+        }
+        if let Ok(mut guard) = self.playbook_path.lock() {
+            *guard = Some(path);
+        }
+    }
+
+    /// 取得当前会话共享的分层计划图（`PlanDag`）句柄。
+    #[allow(dead_code)]
+    pub fn plan_dag(&self) -> Arc<std::sync::Mutex<yq_core::PlanDag>> {
+        Arc::clone(&self.plan_dag)
+    }
+
+    /// 挂载 v5.0 全栈通用工具（`apply_patch` / `repo_map` / `plan` + 可选 `subagent` / `extension` /
+    /// `browser` / `desktop` / `deep_research`），全部通过 `append_tool` 走动态区声明，
+    /// 100% 保持固定区 `StaticPrefix` 字节恒定。
+    #[allow(dead_code)]
+    pub fn attach_v5_generalist_tools(
+        &mut self,
+        subagent_executor: Option<yq_core::SubagentExecutorFn>,
+        mcp_hub: Option<Arc<yq_mcp::McpToolHub>>,
+        browser_tool: Option<Box<dyn yq_core::tools::Tool>>,
+        desktop_tool: Option<Box<dyn yq_core::tools::Tool>>,
+        deep_research_tool: Option<Box<dyn yq_core::tools::Tool>>,
+    ) {
+        let boundary = self.tools.workspace_boundary().cloned();
+        self.append_tool(Box::new(yq_core::ApplyPatchTool::with_boundary_and_state(
+            boundary.clone(),
+            Some(self.file_state.clone()),
+        )));
+        self.append_tool(Box::new(yq_core::RepoMapTool::with_boundary(
+            boundary.clone(),
+        )));
+        self.append_tool(Box::new(yq_core::PlanTool::with_shared(
+            Arc::clone(&self.plan_dag),
+            None,
+        )));
+        self.append_tool(Box::new(yq_core::VerifyTool::with_boundary(
+            boundary.clone(),
+        )));
+        if let Some(exec) = subagent_executor {
+            self.append_tool(Box::new(yq_core::SubagentTool::with_executor(exec)));
+        }
+        if let Some(hub) = mcp_hub {
+            self.append_tool(Box::new(yq_mcp::ExtensionMetaTool::new(hub)));
+        }
+        if let Some(tool) = browser_tool {
+            self.append_tool(tool);
+        }
+        if let Some(tool) = desktop_tool {
+            self.append_tool(tool);
+        }
+        if let Some(tool) = deep_research_tool {
+            self.append_tool(tool);
+        }
+    }
+
+    /// 懒加载当前工作区的 `AGENTS.md`/`CLAUDE.md`/`YUNQI.md` 与 `SKILL.md` Tier-0 索引（只入动态区）。
+    fn load_dynamic_project_context(&self) -> Option<String> {
+        if let Ok(guard) = self.project_context_cache.lock() {
+            if let Some(cached) = guard.as_ref() {
+                return (!cached.is_empty()).then(|| cached.clone());
+            }
+        }
+        let root = self
+            .tools
+            .workspace_boundary()
+            .map(|b| b.root().to_path_buf())?;
+        let cfg = yq_core::ProjectContextConfig::default();
+        let rendered = yq_core::load_project_context(&root, &cfg)
+            .ok()
+            .map(|bundle| bundle.rendered)
+            .unwrap_or_default();
+        if let Ok(mut guard) = self.project_context_cache.lock() {
+            *guard = Some(rendered.clone());
+        }
+        (!rendered.is_empty()).then_some(rendered)
     }
 
     /// 取得当前会话绑定的 ACE 程序性策略库句柄（供跨会话共享或离线测试观测）。
@@ -880,12 +1015,15 @@ impl Agent {
         // 远程会话看不到服务器的本地收件箱：提醒缺省回推当前通道，否则「设了不响」。
         self.tools.set_remote_reminder_channel();
         self.tools.retain(yq_core::tools::REMOTE_CHAT_TOOLS);
+        self.dynamic_tools
+            .retain(|d| yq_core::tools::REMOTE_CHAT_TOOLS.contains(&d.name));
         self.native_tools = build_tools_array(&self.tools.definitions());
     }
 
     /// 按显式白名单收敛当前 Agent 可用工具（供远程聊天管理员只读分级授权使用）。
     pub fn restrict_tools(&mut self, allowed: &[&str]) {
         self.tools.retain(allowed);
+        self.dynamic_tools.retain(|d| allowed.contains(&d.name));
         self.native_tools = build_tools_array(&self.tools.definitions());
     }
 
@@ -1055,6 +1193,56 @@ impl Agent {
         Ok(confined)
     }
 
+    /// 判定 shell 命令是否为「仅向尚不存在的单一安全路径重定向新建文件」：
+    /// 失败关闭：拒绝任何多段命令、变量/通配/引号/波浪号/子壳、破坏性命令（含带路径前缀如 `/bin/rm`）、
+    /// 或多目标/越界/已存在路径。
+    fn safe_new_redirect_target(&self, cmd: &str) -> Option<std::path::PathBuf> {
+        // 任何元字符（子壳、变量、通配、引号、多段链、波浪号）一律失败关闭
+        if cmd.chars().any(|c| {
+            matches!(
+                c,
+                '$' | '`' | '*' | '(' | ')' | '"' | '\'' | '~' | ';' | '|' | '&' | '\n' | '\r'
+            )
+        }) {
+            return None;
+        }
+        let seg = cmd.trim();
+        if seg.is_empty() || !has_real_redirect(seg) {
+            return None;
+        }
+        let tokens: Vec<&str> = seg.split_whitespace().collect();
+        if let Some(cmd_index) = command_word_index(&tokens) {
+            let base = std::path::Path::new(tokens[cmd_index])
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(tokens[cmd_index]);
+            if matches!(base, "rm" | "mv" | "truncate" | "shred" | "dd")
+                || inplace_edit_command(base, &tokens[cmd_index..])
+            {
+                return None;
+            }
+        }
+        // 统计非 `/dev/null` 的 `>` 出现次数必须与解析出的目标数严格一致（杜绝跳过第二个动态重定向）
+        let raw_gt_count = seg.split(">>").count().saturating_sub(1)
+            + seg.replace(">>", "").chars().filter(|&c| c == '>').count();
+        let mut targets = redirect_targets(seg);
+        if targets.len() != 1 || raw_gt_count != 1 {
+            return None;
+        }
+        let raw = targets.pop()?;
+        if raw.contains("..") {
+            return None;
+        }
+        let resolved = self.confine_snapshot_path(&raw).ok()?;
+        let s = resolved.to_string_lossy();
+        for bad in ["/dev", "/proc", "/sys", "/run", "/boot", "/etc"] {
+            if s == bad || s.starts_with(&format!("{bad}/")) {
+                return None;
+            }
+        }
+        (!resolved.exists()).then_some(resolved)
+    }
+
     /// 危险操作执行前做快照备份。
     ///
     /// 返回 `Some(OpRecord)` 表示已备份、可回滚；
@@ -1072,6 +1260,10 @@ impl Agent {
         }
 
         let (op_type, target_path) = match call.tool.as_str() {
+            "apply_patch" => {
+                // `apply_patch` 自带两阶段内存预演与原子回滚日志，无需外部单文件快照。
+                return Ok(None);
+            }
             "write" | "edit" => {
                 let Some(p) = call.arguments.get("path").and_then(|v| v.as_str()) else {
                     return Ok(None);
@@ -1101,6 +1293,16 @@ impl Agent {
                     Err(reason) => return Err(reason),
                 };
                 if paths.is_empty() {
+                    // 纯新建文件重定向（无 rm/mv/truncate/shred/dd/就地编辑，且唯一目标安全落在工作区内且尚不存在）
+                    // 与 `write` 新建文件等价，不误杀 `echo hi > newfile.txt`。
+                    if let Some(new_target) = self.safe_new_redirect_target(cmd) {
+                        return Ok(Some(crate::stop::OpRecord {
+                            op_type: "bash".to_string(),
+                            target: new_target.to_string_lossy().to_string(),
+                            backup_path: std::path::PathBuf::new(),
+                            existed_before: false,
+                        }));
+                    }
                     return if bash_requires_snapshot(cmd) {
                         Err("危险 shell 操作的目标无法安全识别或备份；命令未执行。请改用 write/edit 工具，或把操作拆成可核验的单目标命令。".into())
                     } else {
@@ -1711,7 +1913,8 @@ impl Agent {
         let mut last_text: Option<String> = None;
         // 连续停滞轮数：本轮所有工具都失败 + 正文与上轮高度重复
         let mut stagnant_rounds = 0usize;
-        let mut emergency_compacted = false;
+        let mut emergency_compactions = 0usize;
+        let mut mid_loop_handoff: Option<yq_core::StructuredHandoff> = None;
         let mut output_tokens_used = 0u64;
         let mut output_budget_estimated = false;
         // 用量采集：本回合（一次 respond 全程）的用量累积器，
@@ -1858,6 +2061,23 @@ impl Agent {
             if let Some(ref pb_hint) = playbook_hint {
                 context_parts.push(pb_hint.clone());
             }
+            if let Some(project_ctx) = self.load_dynamic_project_context() {
+                context_parts.push(project_ctx);
+            }
+            if let Ok(dag) = self.plan_dag.lock() {
+                if yq_core::compute_progress_stats(&dag).total > 0 {
+                    let compact_plan = dag.render_compact();
+                    if !compact_plan.trim().is_empty() {
+                        context_parts.push(compact_plan);
+                    }
+                }
+            }
+            if let Some(ref handoff) = mid_loop_handoff {
+                let rendered_handoff = handoff.render(1600);
+                if !rendered_handoff.trim().is_empty() {
+                    context_parts.push(rendered_handoff);
+                }
+            }
             let merged_context = context_parts.join("\n\n");
 
             let mem_tokens_now: usize = active_memories
@@ -1916,9 +2136,9 @@ impl Agent {
                                 &mut provider_budget,
                             )
                             .await?
-                        } else if !emergency_compacted && is_context_length_anyhow(&err) {
-                            // ── 阶段 B：ContextLength 透明紧急压缩救援重试 ──
-                            emergency_compacted = true;
+                        } else if emergency_compactions < 3 && is_context_length_anyhow(&err) {
+                            // ── 阶段 B：ContextLength 透明紧急压缩救援重试（支持多轮长程任务最多 3 次救援）──
+                            emergency_compactions += 1;
                             if self
                                 .try_emergency_compact(
                                     &mut working_history,
@@ -1971,14 +2191,14 @@ impl Agent {
                             self.llm
                                 .complete_with_budget(assembled.request, &mut provider_budget)
                                 .await?
-                        } else if !emergency_compacted
+                        } else if emergency_compactions < 3
                             && yq_llm::client::FailureSignal::of(&e)
                                 == yq_llm::client::FailureSignal::Provider(
                                     yq_llm::types::ProviderFailureClass::ContextLength,
                                 )
                         {
-                            // ── 阶段 B：ContextLength 透明紧急压缩救援重试 ──
-                            emergency_compacted = true;
+                            // ── 阶段 B：ContextLength 透明紧急压缩救援重试（支持多轮长程任务最多 3 次救援）──
+                            emergency_compactions += 1;
                             if self
                                 .try_emergency_compact(
                                     &mut working_history,
@@ -2277,28 +2497,24 @@ impl Agent {
             //
             // 判据（保守）：仅 `read` 视为只读可并行；`bash` / `write` / `edit` /
             // `todo` / `memory` / `delegate` 及**未知工具**一律按写处理、单独串行。
-            // join_all 保序返回，结果按 calls 顺序写回历史，顺序确定。
-            let mut idx = 0usize;
-            while idx < items.len() {
+            // 按参数感知 ConcurrencyMode 失败关闭分批：只读批并发（上限 MAX_PARALLEL_READS=12），
+            // 写类调用严格串行，join_all 保序写回历史。
+            let call_pairs: Vec<(String, serde_json::Value)> = items
+                .iter()
+                .map(|it| (it.call.tool.clone(), it.call.arguments.clone()))
+                .collect();
+            let batches = yq_core::partition_tool_calls(&call_pairs, MAX_PARALLEL_READS);
+            for batch in batches {
                 // 中断检查：用户发了 /stop 就跳过剩余工具
                 if stop.is_stopped() {
                     tracing::info!("检测到中断请求，跳过剩余工具调用");
                     break;
                 }
 
-                let run_is_readonly = is_readonly_tool(&items[idx].call.tool);
-                let mut end = idx + 1;
-                if run_is_readonly {
-                    while end < items.len()
-                        && end - idx < MAX_PARALLEL_READS
-                        && is_readonly_tool(&items[end].call.tool)
-                        && !stop.is_stopped()
-                    {
-                        end += 1;
-                    }
-                }
-                let run: Vec<ToolCallItem> = items[idx..end].to_vec();
-                idx = end;
+                let run: Vec<ToolCallItem> =
+                    batch.indices.iter().map(|&i| items[i].clone()).collect();
+                let run_is_readonly =
+                    batch.concurrent && run.iter().all(|it| is_readonly_call(&it.call));
 
                 // 写类工具执行前落一条 `pending_tool` 检查点：若进程崩溃于工具中途，
                 // 恢复侧会精确看到「已开始但结果未知」的工具，必须经人工对账确认，绝不自动重放。
@@ -2450,10 +2666,24 @@ impl Agent {
                         !result.is_error,
                     ));
 
+                    // v5.0 Spill-First：超长工具输出先完整落盘（保留行号指针与报错高亮），绝不不可逆销毁
+                    let spill_call_id = it
+                        .native_id
+                        .clone()
+                        .unwrap_or_else(|| format!("iter{iteration}-tool{tool_invocations}"));
+                    let processed_content =
+                        if result.content.chars().count() > MAX_TOOL_RESULT_CHARS {
+                            self.spill_store
+                                .process_output(&spill_call_id, &it.call.tool, &result.content)
+                                .map(|r| r.rendered_output)
+                                .unwrap_or_else(|_| result.content.clone())
+                        } else {
+                            result.content.clone()
+                        };
                     // 渲染结果并按协议回写历史
                     let rendered = render_tool_result(
                         &it.call,
-                        &result.content,
+                        &processed_content,
                         result.is_error,
                         repeat_count,
                     );
@@ -2469,12 +2699,20 @@ impl Agent {
                         // 文本协议：user 角色承载（旧路径，字节不变）
                         working_history.push(Message::user(rendered));
                     }
-                    // 动态区封顶：不封顶则 prompt token 随轮次线性膨胀
-                    cap_task_history(
-                        &mut working_history,
-                        self.config.max_working_history,
-                        &mut task_anchor,
-                    );
+                    // 动态区封顶：跨轮累进合并 9 段结构化交接并锚定在动态上下文尾部，绝不盲删失忆
+                    if working_history.len() > self.config.max_working_history {
+                        let active_dag = self.plan_dag.lock().ok().map(|d| d.clone());
+                        mid_loop_handoff = Some(yq_core::StructuredHandoff::extract_from_history(
+                            &working_history,
+                            active_dag.as_ref(),
+                            mid_loop_handoff.as_ref(),
+                        ));
+                        cap_task_history(
+                            &mut working_history,
+                            self.config.max_working_history,
+                            &mut task_anchor,
+                        );
+                    }
 
                     // 检查点摘要（仅在启用持久化检查点时累积，避免无谓开销）
                     if self.checkpoint.lock().map(|g| g.is_some()).unwrap_or(false) {
@@ -2651,6 +2889,11 @@ impl Agent {
             if !deltas.is_empty() {
                 if let Ok(mut pb) = self.playbook.lock() {
                     let _ = pb.apply_deltas(deltas, chrono::Utc::now());
+                    if let Ok(path_guard) = self.playbook_path.lock() {
+                        if let Some(path) = path_guard.as_ref() {
+                            let _ = pb.save_to_path(path);
+                        }
+                    }
                 }
             }
         }
@@ -2814,7 +3057,9 @@ impl Agent {
         budget: &mut yq_llm::client::RequestBudget,
     ) -> Result<yq_llm::types::ChatResponse> {
         let mut text = String::new();
+        let mut reasoning = String::new();
         let mut usage: Option<yq_llm::types::Usage> = None;
+        let mut stream_finish_reason: Option<String> = None;
         // 原生流式工具调用：终止片上由 yq-llm 聚合好，这里收集后回填到响应，
         // 否则 TUI（streaming:true + Auto）路径会静默丢弃工具调用。
         let mut tool_calls: Vec<yq_llm::types::ChatToolCall> = Vec::new();
@@ -2841,6 +3086,12 @@ impl Agent {
             if chunk.usage.is_some() {
                 usage = chunk.usage.clone();
             }
+            if let Some(r) = chunk.reasoning.as_deref() {
+                reasoning.push_str(r);
+            }
+            if let Some(fr) = chunk.finish_reason.clone() {
+                stream_finish_reason = Some(fr);
+            }
             if !chunk.tool_calls.is_empty() {
                 tool_calls = chunk.tool_calls.clone();
             }
@@ -2860,17 +3111,22 @@ impl Agent {
         if stop.is_stopped() && text.trim().is_empty() {
             text = "（已停止生成）".into();
         }
-        // 有工具调用时 finish_reason 用 tool_calls，让 Agent 循环走原生协议分支。
-        let finish_reason = if tool_calls.is_empty() {
-            "stop"
-        } else {
-            "tool_calls"
+        // 优先透传上游真实 finish_reason（保住 "length" 截断检测），缺省才按 tool_calls 回退。
+        let finish_reason = match stream_finish_reason {
+            Some(ref fr) if !fr.trim().is_empty() => fr.as_str(),
+            _ if !tool_calls.is_empty() => "tool_calls",
+            _ => "stop",
         };
-        let message = if tool_calls.is_empty() {
-            serde_json::json!({"role":"assistant","content":text})
-        } else {
-            serde_json::json!({"role":"assistant","content":text,"tool_calls":tool_calls})
-        };
+        let mut msg_obj = serde_json::Map::new();
+        msg_obj.insert("role".into(), serde_json::json!("assistant"));
+        msg_obj.insert("content".into(), serde_json::json!(text));
+        if !reasoning.is_empty() {
+            msg_obj.insert("reasoning_content".into(), serde_json::json!(reasoning));
+        }
+        if !tool_calls.is_empty() {
+            msg_obj.insert("tool_calls".into(), serde_json::json!(tool_calls));
+        }
+        let message = serde_json::Value::Object(msg_obj);
         Ok(serde_json::from_value(serde_json::json!({
             "choices":[{"message":message,"finish_reason":finish_reason}],
             "usage":usage
@@ -8108,5 +8364,202 @@ mod tests {
             "Turn 2 wire request must carry auto-evolved ACE playbook hint in dynamic zone, got: {}",
             reqs[4]
         );
+    }
+
+    #[tokio::test]
+    async fn e2e_v5_agent_parallel_batch_patch_spill_plan_pinning_and_kv_invariance() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let ws_dir = std::env::temp_dir().join(format!("yq-v5-e2e-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(ws_dir.join("src")).expect("create ws");
+        std::fs::write(
+            ws_dir.join("src").join("lib.rs"),
+            "pub fn add(a: i32, b: i32) -> i32 {\n    a - b\n}\n",
+        )
+        .expect("write lib.rs");
+        // 创建一个超过 4000 字符的大日志验证 Spill-First 落盘且可在工作区边界内被读回
+        let big_log = (0..260)
+            .map(|i| {
+                if i == 130 {
+                    "error[E0308]: mismatched types in src/lib.rs:2".to_string()
+                } else {
+                    format!("build step line #{i:04}: compiling module artifact ok")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(ws_dir.join("build.log"), &big_log).expect("write build.log");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let seen_requests: Arc<std::sync::Mutex<Vec<String>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_srv = Arc::clone(&seen_requests);
+
+        // Turn 1 Round 1: 先用 plan 初始化 DAG，并并发读取 src/lib.rs + build.log + repo_map
+        // Turn 1 Round 2: 用 apply_patch 原子修复 src/lib.rs 中的减号 Bug
+        // Turn 1 Round 3: 输出最终总结
+        let patch_body = "*** Begin Patch\n*** Update File: src/lib.rs\n@@\n pub fn add(a: i32, b: i32) -> i32 {\n-    a - b\n+    a + b\n }\n*** End Patch";
+        let responses: Arc<Vec<String>> = Arc::new(vec![
+            format!(
+                "{}\n{}\n{}\n{}",
+                r#"<tool_call>{"tool":"plan","arguments":{"action":"init","goal":"修复 add 函数","nodes":[{"id":"n1","title":"排查构建日志与源码"},{"id":"n2","title":"打补丁修复","depends_on":["n1"]}]}}</tool_call>"#,
+                r#"<tool_call>{"tool":"read","arguments":{"path":"src/lib.rs"}}</tool_call>"#,
+                r#"<tool_call>{"tool":"read","arguments":{"path":"build.log"}}</tool_call>"#,
+                r#"<tool_call>{"tool":"repo_map","arguments":{"action":"map","token_budget":512}}</tool_call>"#,
+            ),
+            format!(
+                r#"<tool_call>{{"tool":"apply_patch","arguments":{{"patch":{}}}}}</tool_call>"#,
+                serde_json::to_string(patch_body).unwrap()
+            ),
+            "已完成排查并使用 apply_patch 修复 src/lib.rs 中的 add 函数。".to_string(),
+        ]);
+        let resp_srv = Arc::clone(&responses);
+
+        let srv_handle = tokio::spawn(async move {
+            for idx in 0..resp_srv.len() {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut content_len: Option<usize> = None;
+                let mut header_end: Option<usize> = None;
+                loop {
+                    let n = stream.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let headers = String::from_utf8_lossy(&buf[..pos]);
+                            for line in headers.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        content_len = v.trim().parse::<usize>().ok();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let (Some(hend), Some(clen)) = (header_end, content_len) {
+                        if buf.len() >= hend + clen {
+                            break;
+                        }
+                    }
+                }
+                let body_str = header_end
+                    .map(|hend| String::from_utf8_lossy(&buf[hend..]).to_string())
+                    .unwrap_or_default();
+                seen_srv.lock().unwrap().push(body_str);
+
+                let content = &resp_srv[idx];
+                let payload = serde_json::json!({
+                    "id": format!("chatcmpl-v5-{idx}"),
+                    "model": "mock-v5",
+                    "choices": [{
+                        "index": 0,
+                        "message": { "role": "assistant", "content": content },
+                        "finish_reason": "stop"
+                    }],
+                    "usage": { "prompt_tokens": 200, "completion_tokens": 40, "total_tokens": 240 }
+                })
+                .to_string();
+                let http_resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    payload.len(),
+                    payload
+                );
+                let _ = stream.write_all(http_resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(50))
+            .connect_lazy("postgres://u:p@127.0.0.1:1/yq_test")
+            .expect("lazy pool");
+        let prefix = crate::build_static_prefix_for(false);
+        let initial_sha = prefix.sha256().to_string();
+        let boundary = yq_core::WorkspaceBoundary::open(&ws_dir).expect("boundary");
+        let cfg = AgentConfig {
+            tool_protocol: ToolProtocol::Text,
+            ..AgentConfig::default()
+        };
+        let mut agent = Agent::new(
+            LlmConfig {
+                base_url: format!("http://{addr}/v1"),
+                api_key: "test-key".into(),
+                model: "mock-v5".into(),
+                max_tokens: 512,
+                ..LlmConfig::default()
+            },
+            prefix,
+            yq_memory::Memories::new(pool),
+            cfg,
+            None,
+            None,
+            None,
+            None,
+            Some(boundary),
+        )
+        .expect("agent init");
+        agent.attach_v5_generalist_tools(None, None, None, None, None);
+
+        // 验证空 PlanDag 不会注入幽灵 100% 横幅，且持久化目录在 Drop 时清理
+        let spill_dir_path = agent.spill_dir.clone();
+        let reply = agent
+            .respond_with_context(
+                &[],
+                &[],
+                None,
+                "帮我排查 build.log 并修复 src/lib.rs 的 add 函数",
+                |_| {},
+                |_| {},
+                crate::stop::StopSignal::new(),
+            )
+            .await
+            .expect("v5 e2e ok");
+        let _ = srv_handle.await;
+
+        assert_eq!(
+            reply.prefix_sha256, initial_sha,
+            "挂载全套 v5 工具后固定区 StaticPrefix SHA256 必须 100% 不变"
+        );
+        let patched = std::fs::read_to_string(ws_dir.join("src").join("lib.rs")).unwrap();
+        assert!(
+            patched.contains("a + b"),
+            "apply_patch 必须把 src/lib.rs 原子修复为 a + b，实际: {patched}"
+        );
+
+        let reqs = seen_requests.lock().unwrap();
+        assert_eq!(reqs.len(), 3);
+        assert!(
+            !reqs[0].contains("进度 100%"),
+            "首轮 PlanDag 为空时绝不应注入幽灵 100% 横幅"
+        );
+        assert!(
+            reqs[1].contains("修复 add 函数"),
+            "第二轮动态区尾部应锚定已初始化的 PlanDag"
+        );
+        assert!(
+            reqs[1].contains("error[E0308]"),
+            "Spill-First 预览必须保留超长日志中间的高信号报错行"
+        );
+        assert!(
+            reqs[1].contains(".yunqi"),
+            "有边界时落盘路径应位于工作区 .yunqi/tmp 内以确保模型可读回"
+        );
+
+        // 验证 Drop 自动清理 spill_dir
+        drop(agent);
+        assert!(
+            !spill_dir_path.exists(),
+            "Agent Drop 必须自动清理会话落盘目录"
+        );
+        let _ = std::fs::remove_dir_all(&ws_dir);
     }
 }

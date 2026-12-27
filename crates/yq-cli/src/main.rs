@@ -35,6 +35,7 @@ mod desktop_notify;
 mod diagnostics;
 mod digest;
 mod doctor;
+mod durable_runner;
 mod feishu;
 mod gate;
 mod gateway;
@@ -53,9 +54,11 @@ mod shared;
 mod state;
 mod stop;
 mod stt;
+mod subagent_runtime;
 mod sysmon;
 mod telegram;
 mod usage_cli;
+mod v5_eval;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, BufRead, IsTerminal, Write};
@@ -432,6 +435,12 @@ enum ApexAction {
     },
     /// 执行一次统一四阶段睡眠期计算（海马体图谱巩固 + ACE 演化 + 自传反思 + 前瞻关怀预备）
     Sleep {
+        /// 输出结构化 JSON 报告
+        #[arg(long)]
+        json: bool,
+    },
+    /// 运行 v5.0 通用个人智能体 7 大实战领域基准（编码补丁赛 / 80 轮上下文压缩赛 / 深度研究 / CDP 浏览器与桌面 / MCP 2025-2026 / 并发编排 / 多天崩溃恢复）
+    BenchV5 {
         /// 输出结构化 JSON 报告
         #[arg(long)]
         json: bool,
@@ -867,6 +876,7 @@ async fn main() -> Result<()> {
         Command::Apex { action } => match action {
             ApexAction::Bench { json } => cmd_apex_bench(json),
             ApexAction::Sleep { json } => cmd_apex_sleep(json),
+            ApexAction::BenchV5 { json } => cmd_apex_bench_v5(json).await,
         },
     }
 }
@@ -978,6 +988,80 @@ fn cmd_apex_bench(json: bool) -> Result<()> {
         suite.total_cases,
         suite.pass_rate * 100.0
     );
+    Ok(())
+}
+
+/// 为本地交互式操作员会话（REPL / TUI）挂载 v5.0 全栈通用工具与持久化策略库。
+///
+/// 所有扩展工具均通过 `append_tool` 进入动态区声明，100% 保持固定区 `StaticPrefix` 字节恒定；
+/// 外部 `~/.yunqiagent/mcp_servers.toml` 缺省不存在时安静跳过，存在则 fail-open 接入 `McpToolHub`。
+async fn attach_operator_v5_suite(
+    agent: &mut Agent,
+    llm_cfg: yq_llm::LlmConfig,
+    prefix: Arc<StaticPrefix>,
+    memories: Memories,
+    pool: Option<sqlx::PgPool>,
+) {
+    let home = yq_home();
+    agent.set_playbook_path(home.join("playbook.json"));
+
+    let boundary = agent.workspace_boundary().cloned();
+    let supervisor = Arc::new(subagent_runtime::InProcessSubagentSupervisor::new(
+        llm_cfg,
+        prefix,
+        memories,
+        pool,
+        None,
+        boundary.clone(),
+        yq_core::SubagentConfig::default(),
+        yq_llm::types::ToolProtocol::Auto,
+    ));
+
+    let mcp_hub = Arc::new(yq_mcp::McpToolHub::new(yq_mcp::McpSecurityPolicy::default()));
+    let mcp_cfg_path = home.join(yq_mcp::DEFAULT_MCP_SERVERS_FILENAME);
+    if mcp_cfg_path.exists() {
+        match yq_mcp::load_and_connect_mcp_servers(&mcp_cfg_path, &mcp_hub).await {
+            Ok(report) => {
+                tracing::info!(
+                    connected = report.connected.len(),
+                    failed = report.failed.len(),
+                    "已加载本地 MCP 扩展配置"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %yq_redact::redact_secrets(&err.to_string()),
+                    "加载本地 mcp_servers.toml 失败，已 fail-open 忽略"
+                );
+            }
+        }
+    }
+
+    let auto_policy = Arc::new(yq_automation::SafetyPolicy::default());
+    let mut browser_tool = yq_automation::BrowserTool::new(Arc::clone(&auto_policy));
+    let mut desktop_tool = yq_automation::DesktopTool::native(auto_policy);
+    if let Some(b) = boundary {
+        browser_tool = browser_tool.with_workspace_boundary(b.clone());
+        desktop_tool = desktop_tool.with_workspace_boundary(b);
+    }
+
+    agent.attach_v5_generalist_tools(
+        Some(supervisor.as_executor_fn()),
+        Some(mcp_hub),
+        Some(Box::new(browser_tool)),
+        Some(Box::new(desktop_tool)),
+        None,
+    );
+}
+
+/// `apex bench-v5`：执行 v5.0 通用个人智能体 7 大实战领域基准并输出实测报表。
+async fn cmd_apex_bench_v5(json: bool) -> Result<()> {
+    let report = v5_eval::run_v5_generalist_benchmark().await;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!("{}", v5_eval::render_v5_benchmark_report(&report));
+    }
     Ok(())
 }
 
@@ -4050,7 +4134,8 @@ async fn cmd_tui(debug_cache_prefix: bool) -> Result<()> {
     // 抓取回调要在 `cfg.llm` 被部分移动之前构造。
     let fetcher = fetcher_for(&cfg);
     let compaction_cfg = cfg.compaction.clone();
-    let agent = Agent::new(
+    let llm_for_v5 = cfg.llm.clone();
+    let mut agent = Agent::new(
         cfg.llm,
         prefix.clone(),
         memories.clone(),
@@ -4068,6 +4153,14 @@ async fn cmd_tui(debug_cache_prefix: bool) -> Result<()> {
         None,
         boundary,
     )?;
+    attach_operator_v5_suite(
+        &mut agent,
+        llm_for_v5,
+        prefix.clone(),
+        memories.clone(),
+        Some(pool.clone()),
+    )
+    .await;
     announce_workspace_boundary(&agent);
     let memories_repo = memories.clone();
     let session_id = Uuid::new_v4();
@@ -5439,6 +5532,14 @@ async fn cmd_repl(
     if io::stdin().is_terminal() {
         agent.set_asker(partner_runtime::build_repl_asker());
     }
+    attach_operator_v5_suite(
+        &mut agent,
+        llm_cfg.clone(),
+        prefix.clone(),
+        memories.clone(),
+        Some(pool.clone()),
+    )
+    .await;
     announce_workspace_boundary(&agent);
 
     let session_id = match session {
