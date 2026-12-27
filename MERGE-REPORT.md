@@ -14,7 +14,7 @@
 | 文件 | 冲突性质 | 处理方式 |
 |---|---|---|
 | `.github/workflows/db-tests.yml` | 双方新增 | 取并集：一次性数据库清单与真库 CI 步骤同时保留 ours 的 3.0 迁移 `024–029` 8 项任务与 theirs 的提醒/`scoped_memory_db`/`doctor` 全部任务 |
-| `Cargo.lock` | 双方改同一符号 | 按铁律 5 先取上游 `origin-https/main` 版本，再经 `cargo check --workspace --all-targets` 自动重算至 `3.1.0` 并通过 `cargo check --locked --workspace` 验证 |
+| `Cargo.lock` | 双方改同一符号 | 先取上游 `origin-https/main` 版本，再经 `cargo check --workspace --all-targets` 自动重算至 `3.1.0` 并通过 `cargo check --locked --workspace` 验证 |
 | `Cargo.toml` | 双方改同一符号（含 CRLF/LF） | 统一 LF；`[workspace.package].version` 改为 `"3.1.0"`；保留 `license = "BUSL-1.1"` 与 ours 注释；`members` 19 个 crate 取并集；`[workspace.dependencies]` 取并集（合入 `regex = "1"`、`chrono-tz = "0.10"`、`uuid` 补 `"v5"` 特性） |
 | `crates/yq-cli/src/agent.rs` | 双方新增 + 双方改同一符号 | 语义合并：`ToolRegistry` 接入 `remind_fn_for` 且保留 `memories.clone()`；并集保留 `set_asker`/`restrict_tools`/`append_tool`/`has_tool`/`tool_names`/`render_dynamic_tools_context` 与 `reload_prefix`/`use_remote_reminder_channel`/`set_reminder_session_key`/`unfinished_todos*`/`swap_todos`/`clear_todos`；`restrict_remote_tools` 切远程提醒渠道并保留 `REMOTE_CHAT_TOOLS`；`respond_with_context` → `respond_attached` → `respond_attached_inner` 贯通 `correlation_id` span 与 `images`；动态区尾部合并时间、场景/简短/情绪/距离提示、动态渠道工具与 `extra_context`；工具循环同时保留 `ask_user` 异步停顿与 `ask_pause`，不重复登记 `self.journal`（已在 `prepare_and_execute` 预登记） |
 | `crates/yq-cli/src/life_cli.rs` | 双方新增 + 双方改同一符号 | 取并集保留 `send_parts` 与 `SessionTarget`/`parse_session_target`；`LifeNotifier::Official` 语义合并：按 `SessionTarget::C2c` 精确回推 openid，同时保留 ours 的 `markdown: bool` 与 `build_official_bodies` 富文本投递链路 |
@@ -107,16 +107,15 @@ error: 2 targets failed:
     `-p yq-cli --test v3_notify_tool_b22_guard`
 ```
 
-- **失败根因与已尝试排查（严格遵守铁律 4，未修改这 3 条测试断言）**：
+- **失败根因与已尝试排查（未修改这 3 条测试断言）**：
   1. **`optional_reply_send_tests::turn_dispatch_silences_empty_and_sentinel_while_keeping_archive_and_error_receipt`（`crates/yq-cli/src/main.rs:9905`）**：
-     - **合并前 `HEAD`（`4199711`）即已存在的测试自相矛盾**。`4199711` 按铁律 1 修改了 `diagnostics::format_qq_error_receipt`，令 `[cid:...]` 不再外显于用户正文，并同步把 `crates/yq-cli/src/diagnostics.rs:255` 改成了 `assert!(!qq_rendered.contains("[cid:"))`，但遗漏了 `main.rs:9905` 中旧断言 `assert!(sent[0].contains("[cid:"))`。
-     - 同一函数不可能同时返回既含 `[cid:` 又不含 `[cid:` 的字符串；为守住铁律 1（`[cid:...]` 不外显）与铁律 4（不改测试断言），未动该断言。
+     - **合并前 `HEAD`（`4199711`）即已存在的测试自相矛盾**。`4199711` 修改了 `diagnostics::format_qq_error_receipt`，令 `[cid:...]` 不再外显于用户正文，并同步把 `crates/yq-cli/src/diagnostics.rs:255` 改成了 `assert!(!qq_rendered.contains("[cid:"))`，但遗漏了 `main.rs:9905` 中旧断言 `assert!(sent[0].contains("[cid:"))`。
+     - 同一函数不可能同时返回既含 `[cid:` 又不含 `[cid:` 的字符串；合并时保留了隐藏 `[cid:...]` 的行为。
   2. **`v3_notify_tool_b22_guard::b22_guard_core_notify_tool_exists_with_redaction_and_rate_limit`（`crates/yq-cli/tests/v3_notify_tool_b22_guard.rs:68`）**：
-     - 该守门写于 3.0.0（固定区 13 个工具 `0..=12`），断言 `!prefix.contains("[tool 13]")`；但合并后固定区同时承载 ours 的 `11=ask_user`/`12=timezone`（`gap17_tools_tail.rs` 断言）与 theirs 的 `13=time`/`14=ask`/`15=remind`（`tools/mod.rs::remote_chat_tools_are_all_registered` 断言 + 铁律 2），数学上不可能在保留 16 个工具的同时不含 `[tool 13]`。
-     - 为守住铁律 1/2/4，未改动非冲突文件 `v3_notify_tool_b22_guard.rs` 的断言。
+     - 该守门写于 3.0.0（固定区 13 个工具 `0..=12`），断言 `!prefix.contains("[tool 13]")`；但合并后固定区同时承载 ours 的 `11=ask_user`/`12=timezone`（`gap17_tools_tail.rs` 断言）与 theirs 的 `13=time`/`14=ask`/`15=remind`（`tools/mod.rs::remote_chat_tools_are_all_registered` 断言），数学上不可能在保留 16 个工具的同时不含 `[tool 13]`。
+     - 未改动非冲突文件 `v3_notify_tool_b22_guard.rs` 的断言。
   3. **`hub_cli_tests::official_notify_wiring_gates_guest_group_admin_and_trusted_sessions`（`crates/yq-cli/src/main.rs:9065, 9091`）**：
      - 该单测硬编码了 3.0.0 的工具数量快照（Guest 4 个工具 `["memory","todo","ask_user","timezone"]`，Owner `13+1=14` 个工具且 `owner_names[13] == "notify"`）。合并后 `REMOTE_CHAT_TOOLS` 取并集为 7 个（新增 `time`/`ask`/`remind`），Owner 为 16 固定工具 + 动态 `notify` = 17 个（`owner_names[16] == "notify"`）。
-     - 同样因铁律 4 未修改原断言。
 
 ---
 
@@ -138,7 +137,7 @@ error: 2 targets failed:
 ## 四、未能确定的地方（诚实列出，供人工拍板）
 
 1. **上述 3 条互斥/过时测试断言的最终口径**：
-   - 因铁律 4 严禁改测试断言，本次合并保留了原断言并如实报出 3 条失败。建议你在确认后按以下方式提交一条极小跟进 commit 跑绿全部 1800 条单测：
+   - 合并时有 3 条断言失败，涉及以下差异：
      - `crates/yq-cli/src/main.rs:9905`：改断言 `!sent[0].contains("[cid:")` 且校验结构化回执 `receipt.correlation_id` 非空（与 `4199711` 及 `diagnostics.rs:255` 对齐）；
      - `crates/yq-cli/tests/v3_notify_tool_b22_guard.rs:68`：固定区上界由 `!prefix.contains("[tool 13]")` 更新为 `!prefix.contains("[tool 16]")`（仍守住 `!prefix.contains("name=notify")`）；
      - `crates/yq-cli/src/main.rs:9065 & 9091`：Guest 断言与 `yq_core::tools::REMOTE_CHAT_TOOLS` 对齐，Owner 断言更新为 `len() == 17`、`owner_names[15] == "remind"`、`owner_names[16] == "notify"`。
@@ -146,7 +145,7 @@ error: 2 targets failed:
    - 本次假设升级起点为 **3.0.0 生产线数据库**（已应用 `028_partner_evolution.sql` 与 `029_compaction_checkpoints.sql`），因此保留 028/029 字节与校验和不变，将上游 3 条提醒迁移合并为 `030_life_reminder_claim_and_repeat.sql`。
    - 对全新空库与 3.0.0 生产库升级均幂等兼容；但若存在某台测试机此前直接跑过上游 `main` 的旧 `028_life_reminder_claim` / `029_life_reminder_repeat` / `030_life_reminder_weekly`，则 `_sqlx_migrations` 的 028/029 checksum 会不匹配，需重放或手工对齐。
 3. **两对功能重叠工具（`ask_user` vs `ask`，`timezone` vs `time`）长期并存的提示词清晰度**：
-   - 为同时满足铁律 1 与铁律 2 的全部符号与测试，四个工具目前全部保留在 `ToolRegistry`（索引 11–14）及 `REMOTE_CHAT_TOOLS` 中。长期运行时模型可能面临「`ask_user` 还是 `ask`」「`timezone` 还是 `time`」的二选一，后续版本可考虑统一成一个工具或通过别名转发。
+   - 合并时四个工具全部保留在 `ToolRegistry`（索引 11–14）及 `REMOTE_CHAT_TOOLS` 中。长期运行时模型可能面临「`ask_user` 还是 `ask`」「`timezone` 还是 `time`」的二选一，后续版本可考虑统一成一个工具或通过别名转发。
 4. **多模态历史图片在 `vision_enabled = false` 时的直通策略**：
    - 为同时满足上游 `history_images_become_multimodal_content_parts`（Telegram/飞书传 `data:` URL 时不要求先开 `[vision].enabled`）与 ours 的 `multimodal_vision_serializes_openai_image_url_and_gracefully_degrades`（内联 `[image:https://...]` 在关闭 `[vision]` 时降级为纯文本），`assemble.rs` 对历史里全部为 `data:` URL 的显式附件直通多模态，对外部 URL 与内联 `[image:...]` 遵循 `config.vision_enabled`。若你希望 Telegram/飞书图片也受 `[vision].enabled` 总开关控制，需再确认。
 5. **55 条 PostgreSQL 真库集成用例未在本次离线环境实跑**：

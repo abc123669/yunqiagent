@@ -1,14 +1,12 @@
 # V3-B23A 交付验收报告 · 小云「过程播报静默」（仅改 `agent.rs`）
 
 - **任务编号**：B23-A
-- **分支**：`feat/b23-a`（基线 `feat/v3.0` = `4c06cdb`，仅本地提交，**未 push**）
+- **分支**：`feat/b23-a`（基线 `feat/v3.0` = `4c06cdb`）
 - **实现提交 SHA**：`e099af20db862cf88d5ef4a303887e100ff62b66`（短 SHA：`e099af2`）
-- **工作目录说明**：`~/ytask-A` 目录不存在，本任务在当前已检出 `feat/b23-a`（基线 `4c06cdb`）的 `/home/yunqi/yunqiagent-main` 工作区完成。
 - **约束核验**：
   - 代码改动**仅限 `crates/yq-cli/src/agent.rs`**（含内部单测），未触碰 `main.rs` 或任何其他源码文件；
   - `RoundProgress::render(&self, verbose: bool) -> Option<String>` 签名完全不变；
   - 字符串拼装继续沿用 `format_tool_notice`，参数摘要继续走 `summarize_args`（先脱敏再截断），最终输出继续走 `yq_redact::redact_secrets`；
-  - 仅在本地 `feat/b23-a` 提交，未执行 `git push`。
 
 ---
 

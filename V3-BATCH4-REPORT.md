@@ -1,11 +1,10 @@
 # YunqiAgent 3.0 发布冲刺 · 第四批（浸泡验收 + 打包产出 P0-⑤ / GAP-05）实证报告
 
 - **执行日期**：2026-12-15（Asia/Shanghai）
-- **分支与基线**：`feat/v3.0`（起点 `cc9c62a`，仅本地提交，**未执行 `git push`**）
+- **分支与基线**：`feat/v3.0`（起点 `cc9c62a`）
 - **宿主机与工具链**：Debian 13 (`Linux 6.12.94+deb13-amd64`, 16 vCPU, 15 GiB RAM, `GLIBC 2.41`)；`rustc 1.90.0 (1159e78c4 2025-09-14)`
 - **隔离数据库**：一次性临时容器 `yq-v3-batch4-testpg`（`docker.m.daocloud.io/pgvector/pgvector:pg16`，PG `16.15` + `vector 0.8.7`，监听 `127.0.0.1:55440->5432`，一次性随机口令仅存 `/dev/shm/yq_b4_pgpass`，验收后已彻底销毁）
-- **红线核验**：
-  - ✅ 仅在本地分支 `feat/v3.0` 提交，未执行 `git push`
+- **验证范围**：
   - ✅ 零触碰生产服务与生产库（`yunqiagent-pg` 全程保持 `Up 3 days` 于 `127.0.0.1:5432`）
   - ✅ 零触碰 `~/.yunqiagent/`（`config.toml` 修改时间保持 `2026-12-05 14:40:53 +0800` 未变；断连演练显式设置隔离 `HOME`）
   - ✅ 临时容器、`/dev/shm/yq_b4_pgpass`、`/tmp/yq_b4_*` 与 `/tmp/yq-stage2-network-*` 全部清理完毕

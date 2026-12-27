@@ -1,14 +1,13 @@
-# YunqiAgent 产品化冲刺 · B14（真实长跑浸泡 P-3）交付报告
+# YunqiAgent B14（真实长跑浸泡 P-3）交付报告
 
 - **执行日期**：2026-12-15（Asia/Shanghai）
-- **分支与基线**：`feat/v3.0`（起点 `9bc6112`，仅本地 commit，**未执行 `git push`**）
-- **宿主机与工具链**：Debian 13 (`Linux x86_64`)；`rustc 1.90.0 (1159e78c4 2025-09-14)`（严格遵循根目录 `rust-toolchain.toml`）
+- **分支与基线**：`feat/v3.0`（起点 `9bc6112`）
+- **宿主机与工具链**：Debian 13 (`Linux x86_64`)；`rustc 1.90.0 (1159e78c4 2025-09-14)`
 - **被测真二进制**：Release 编译产物 `target/release/yunqiagent`（16 MiB）、`target/release/yunqiagent-worker`（4.4 MiB）、`target/release/deps/stage3_soak-c6c9832d9cb7a64f`（均基于 `feat/v3.0` 当前代码以 `--release --locked` 构建）
 - **隔离数据库**：两台一次性独立容器（`docker.m.daocloud.io/pgvector/pgvector:pg16`，PostgreSQL `16.15` + `pgvector`，彼此隔离、零指标串扰）：
   - `yq-v3-b14-soak-pg`（`127.0.0.1:55444->5432`）：承载 `stage3_soak` 与伴随 `yunqiagent gateway`
   - `yq-v3-b14-net-pg`（`127.0.0.1:55445->5432`）：承载 `stage2_network_smoke.py` 连续长跑重复演练
-- **红线核验**：
-  - ✅ 仅在 `feat/v3.0` 本地 commit，**未执行 `git push`**
+- **验证范围**：
   - ✅ 零触碰 `~/.yunqiagent/`（`config.toml` 修改时间前后一致保持 `2026-12-05 14:40:53.290408636 +0800`；所有子进程强制隔离独立临时 `HOME`）
   - ✅ 零触碰生产数据库与服务（`yunqiagent-pg` 全程保持 `Up 3 days 127.0.0.1:5432->5432/tcp`）
   - ✅ 零凭据进入代码、提交与报告（一次性随机口令与网关 Token 仅驻留 `/dev/shm/yq_b14_*`，验收完成后连同两台临时容器与临时目录全部销毁）
@@ -35,7 +34,6 @@
 | `docs/soak-acceptance.md` | 修改 | 补充 `scripts/stage3_soak_runner.py` 与 `scripts/stage2_network_smoke.py` 长跑重复入口，写入 B14 30 分钟实测记录并明确 2h/6h/24h 仍未验收 |
 | `docs/release-criteria.md` | 修改 | 在 `P-3` 与 `P-3.1` 索引 B14 30 分钟实测基线，同时严格保持 `P-3.2`（至少 2h/6h 连续长跑）为 `- [ ]` |
 | `docs/rd-status.md` | 修改 | 增补 B14 30 分钟长跑与 53 轮网络浸泡实测数字，维持诚实边界声明 |
-| `V3-BATCH14-REPORT.md` | **新增** | 本批次实证交付报告 |
 
 ---
 

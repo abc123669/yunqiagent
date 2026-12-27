@@ -1,10 +1,9 @@
-# YunqiAgent 3.0 发布马拉松 · B11（GAP-12 `yq-mcp` 决策）交付报告
+# YunqiAgent 3.0 B11（GAP-12 `yq-mcp` 决策）交付报告
 
 - **执行日期**：2026-12-15（Asia/Shanghai）
-- **分支与基线**：`feat/v3.0`（起点 `7a65dce`，仅本地提交，**未执行 `git push`**）
-- **工具链**：`rustc 1.90.0 (1159e78c4 2025-09-14)`（严格遵循根目录 `rust-toolchain.toml`）
-- **红线核验**：
-  - ✅ 仅在 `feat/v3.0` 本地 commit，**未执行 `git push`**
+- **分支与基线**：`feat/v3.0`（起点 `7a65dce`）
+- **工具链**：`rustc 1.90.0 (1159e78c4 2025-09-14)`
+- **验证范围**：
   - ✅ 零触碰 `~/.yunqiagent/` 与生产服务（`config --init` / `config` 诚实性校验均在独立临时 `HOME` 中完成并清理）
   - ✅ 零凭据入提交与报告
   - ✅ 零新增外部 crate 依赖（工作区保持 19 crates，`Cargo.lock` 零改动）

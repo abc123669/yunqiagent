@@ -1,10 +1,9 @@
-# YunqiAgent 3.0 发布马拉松 · B12（mc99 历史目录盘点与归档）交付报告
+# YunqiAgent 3.0 B12（mc99 历史目录盘点与归档）交付报告
 
 - **执行日期**：2026-12-15（Asia/Shanghai）
-- **分支与基线**：`feat/v3.0`（起点 `209729f`，仅本地提交，**未执行 `git push`**）
-- **工具链**：`rustc 1.90.0 (1159e78c4 2025-09-14)`（严格遵循根目录 `rust-toolchain.toml`）
-- **红线核验**：
-  - ✅ 仅在 `feat/v3.0` 本地 commit，**未执行 `git push`**
+- **分支与基线**：`feat/v3.0`（起点 `209729f`）
+- **工具链**：`rustc 1.90.0 (1159e78c4 2025-09-14)`
+- **验证范围**：
   - ✅ **未删除任何历史目录**（全部 8 个 `~/yunqiagent-*` 目录原样保留并完成逐一核验）
   - ✅ 零触碰 `~/.yunqiagent/` 与线上生产服务（仅只读检查 `ps`/`systemctl --user`/`docker inspect`）
   - ✅ 零凭据入提交与报告（`yunqi-gateway-luna.json` 等私有配置严格脱敏核查，未引入明文密钥）
@@ -45,7 +44,6 @@
 | `crates/yq-llm/src/types.rs` | 修改（并入 `official-dev@28048a1` · **LLM-02**） | `ToolCallAccumulator` 升级为 `(index, seq)` 分段累积，中转网关复用流式 `index`（新 `id` 或新 `function.name`/已闭合参数）时完整保留独立工具调用，并在 `finish()` 丢弃缺少函数名的残缺分片。新增 4 项单测。 |
 | `crates/yq-llm/src/client.rs` | 修改（并入 `official-dev@47e59f3` · **LLM-03**） | `SseFramer` 在流起点剥离 UTF-8 BOM（兼容跨 chunk 切分）；新增 `SseEventMerger` 按 SSE 规范合并多行 `data:`（非 JSON 时退化为逐条兼容，EOF 排空尾部事件组）。新增 7 项单测（含端到端流式测试）。 |
 | `crates/yq-cli/tests/v3_archive_b12_guard.rs` | **新增** | 4 项 B12 归档守门测试：校验 `ARCHIVE-REPORT.md` 覆盖全部 8 目录、使用规范三选一结论、明确标注两处生产活体依赖与不直接删除政策、记录已并入的 6 项核心修复且零明文凭据。 |
-| `V3-B12-REPORT.md` | **新增** | 本批次交付报告。 |
 
 ---
 

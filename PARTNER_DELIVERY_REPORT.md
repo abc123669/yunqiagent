@@ -1,4 +1,4 @@
-# YunqiAgent「从助手跃升为真正的伙伴」全量升级验收报告
+# YunqiAgent 伙伴功能验收报告
 
 - **分支**：`feat/partner-evolution`（基线 `main@aad4323`）
 - **交付日期**：2026-12-13

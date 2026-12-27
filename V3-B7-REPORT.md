@@ -1,11 +1,10 @@
-# YunqiAgent 3.0 发布马拉松 · B7（GAP-09 `yq-plugin` 策略 + GAP-10 Windows 一致性）交付报告
+# YunqiAgent 3.0 B7（GAP-09 `yq-plugin` 策略 + GAP-10 Windows 一致性）交付报告
 
 - **执行日期**：2026-12-15（Asia/Shanghai）
-- **分支与基线**：`feat/v3.0`（起点 `f127f4c`，仅本地提交，**未执行 `git push`**）
-- **工具链**：`rustc 1.90.0 (1159e78c4 2025-09-14)`（严格遵循根目录 `rust-toolchain.toml`）
+- **分支与基线**：`feat/v3.0`（起点 `f127f4c`）
+- **工具链**：`rustc 1.90.0 (1159e78c4 2025-09-14)`
 - **宿主机环境**：Debian Linux `x86_64-unknown-linux-gnu`（无真实 Windows 宿主机 / `pwsh` / `wine`，Windows 实机冒烟边界已明确登记）
-- **红线核验**：
-  - ✅ 仅在 `feat/v3.0` 本地提交，**未执行 `git push`**
+- **验证范围**：
   - ✅ 零触碰 `~/.yunqiagent/` 与生产服务（全部路径回退测试在独立临时目录 + 隔离环境变量的子进程中完成）
   - ✅ 零凭据入提交与报告
   - ✅ 零新增外部 crate 依赖（`Cargo.lock` 零改动）

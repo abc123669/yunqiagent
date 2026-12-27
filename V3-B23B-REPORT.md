@@ -1,15 +1,13 @@
 # V3-B23B 交付验收报告 · 小云「可选发送」（Prompt 静默哨兵 + 通道发送前守卫）
 
 - **任务编号**：B23-B
-- **分支**：`feat/b23-b`（基线 `feat/v3.0` = `4c06cdb`，仅本地提交，**未 push**）
+- **分支**：`feat/b23-b`（基线 `feat/v3.0` = `4c06cdb`）
 - **实现提交 SHA**：`6998de2228e38abc3749b6ac7a69265952ca7236`（短 SHA：`6998de2`）
-- **工作目录说明**：启动时 `~/ytask-B` 不存在，当前仓库 `/home/yunqi/yunqiagent-main` 已签出在 `feat/b23-b`（基线 `4c06cdb`），在严格遵守文件白名单前提下原地完成改动与本地提交。
-- **红线核验**：
+- **验证范围**：
   - 仅修改 `crates/yq-core/src/prompt/mod.rs` 与 `crates/yq-cli/src/main.rs`（以及本报告 `V3-B23B-REPORT.md`），**未触碰** `crates/yq-cli/src/agent.rs` 及任何其他源码/配置/迁移文件；
   - 固定区前缀 `0..=12` 字节（含 `SYSTEM_PROMPT`、`STATIC_RULES` 与完整 `StaticPrefix::build(...)`）逐字节未改动，已加单测锁死；
   - 进度消息（`on_progress`）与错误回执（`diagnostics::format_qq_error_receipt`）完全不受静默守卫影响，失败仍照常发送错误回执；
   - 归档入库（`sessions` 表）、压缩检查点持久化与历史窗口更新（`store.push_history`）均在发送守卫之前完成、照常执行；
-  - 仅在本地 `feat/b23-b` 提交，未执行 `git push`。
 
 ---
 

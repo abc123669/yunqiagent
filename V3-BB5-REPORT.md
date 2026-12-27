@@ -1,10 +1,9 @@
-# YunqiAgent 3.0 发布马拉松 · B5（GAP-08 文档漂移 + GAP-11 systemd 模板风险）交付报告
+# YunqiAgent 3.0 B5（GAP-08 文档漂移 + GAP-11 systemd 模板风险）交付报告
 
 - **执行日期**：2026-12-15（Asia/Shanghai）
-- **分支与基线**：`feat/v3.0`（起点 `df136ab`，仅本地提交，**未执行 `git push`**）
-- **工具链**：`rustc 1.90.0 (1159e78c4 2025-09-14)`（严格遵循根目录 `rust-toolchain.toml`）
-- **红线核验**：
-  - ✅ 仅在 `feat/v3.0` 本地提交，**未执行 `git push`**
+- **分支与基线**：`feat/v3.0`（起点 `df136ab`）
+- **工具链**：`rustc 1.90.0 (1159e78c4 2025-09-14)`
+- **验证范围**：
   - ✅ 零触碰 `~/.yunqiagent/`（`~/.yunqiagent/config.toml` mtime 保持 `2026-12-05 14:40:53 +0800` 未变）
   - ✅ 零触碰生产服务与系统 `/etc/systemd/system`（安装脚本测试全部使用隔离临时目录与 mock `systemctl`）
   - ✅ 零凭据入提交、零新增外部 crate 依赖（`Cargo.lock` 零改动）

@@ -1,9 +1,9 @@
-# YunqiAgent 产品化冲刺 · B16 交付报告 — 发布工程与许可定案（P-5）
+# YunqiAgent B16 交付报告 — 发布工程与许可定案（P-5）
 
 - **任务编号**：B16（对应 `docs/PRODUCT-GAPS.md` 缺口 `P-5`：发布工程与许可定案）
-- **分支**：`feat/v3.0`（仅本地 commit，未 push）
+- **分支**：`feat/v3.0`
 - **日期**：2026-12-15
-- **红线核验**：全程未触碰宿主机 `~/.yunqiagent/`（演练前后 `config.toml` 时间戳与字节数 `384` 完全一致）及生产 PostgreSQL 容器 `yunqiagent-pg`（`127.0.0.1:5432`）。
+- **验证范围**：全程未触碰宿主机 `~/.yunqiagent/`（演练前后 `config.toml` 时间戳与字节数 `384` 完全一致）及生产 PostgreSQL 容器 `yunqiagent-pg`（`127.0.0.1:5432`）。
 
 ---
 

@@ -1,12 +1,11 @@
-# YunqiAgent 产品化冲刺 · B15（性能预算实测 P-4）交付报告
+# YunqiAgent B15（性能预算实测 P-4）交付报告
 
 - **执行日期**：2026-12-15（Asia/Shanghai）
-- **分支与基线**：`feat/v3.0`（起点 `cccb2b5`，仅本地提交，**未执行 `git push`**）
+- **分支与基线**：`feat/v3.0`（起点 `cccb2b5`）
 - **宿主机与工具链**：Debian 13 (`Linux 6.12.94+deb13-amd64` / `x86_64` / 16 核 / 15 GiB RAM)；`rustc 1.90.0 (1159e78c4 2025-09-14)`（严格遵循 `rust-toolchain.toml`）
 - **被测真二进制**：Release 编译产物 `target/release/yunqiagent`（`3.0.0`）、`target/release/yunqiagent-worker`（`3.0.0`），以及 Release 基准产物 `perf_retrieval_bench`、`perf_heartbeat_jitter`
 - **隔离数据库**：一次性独立容器 `yq-v3-b15-perf-pg`（`docker.m.daocloud.io/pgvector/pgvector:pg16`，PostgreSQL `16.15` + `pgvector`，监听 `127.0.0.1:55446`，严格启用 SPEC §5 激进调优参数：`shared_buffers=64MB`、`work_mem=2MB`、`maintenance_work_mem=32MB`、`max_connections=20`、`effective_cache_size=256MB`、`jit=off`、`max_parallel_workers=2`、`max_worker_processes=4`、`wal_buffers=4MB`、`checkpoint_timeout=30min`），跑完即自动销毁
-- **红线核验**：
-  - ✅ 仅在 `feat/v3.0` 本地 commit，**未执行 `git push`**
+- **验证范围**：
   - ✅ 零触碰 `~/.yunqiagent/`（`config.toml` 修改时间前后一致保持 `2026-12-05 14:40:53.290408636 +0800`；所有子进程强制隔离独立临时 `HOME` 与临时 `cwd`）
   - ✅ 零触碰生产服务与数据库（`yunqiagent-pg` 全程保持 `Up 3 days 127.0.0.1:5432->5432/tcp`）
   - ✅ 零凭据进入代码、提交与报告（测试库随机口令与网关 Token 仅驻留进程内存，未落盘；零新增 crate 依赖，`Cargo.lock` 零改动）
@@ -23,7 +22,6 @@
 | `crates/yq-cli/src/gateway.rs` | 修改 | **修复实测暴露的真实观测缺口**：B15 首轮端到端 10 轮压测发现 `run_gateway` 漏接 `agent.set_usage_recorder(...)`（导致 `gateway` 对话写入 0 条 `usage_records`，`yunqiagent usage` 始终显示「未知」）；按 `desktop.rs` / `main.rs` 统一口径在 `cfg.usage_enabled()` 时接入异步非阻塞 `make_companion_recorder(pool.clone(), "gateway".to_string())` |
 | `crates/yq-cli/tests/v3_perf_budget_guard.rs` | **新增** | 5 项 B15 自动化守门测试（先红后绿）：覆盖 `perf_baseline.py` 新参数与离线 `--self-test`、`perf_retrieval_bench.rs` 分布与 `EXPLAIN` 拆解、`perf_heartbeat_jitter.rs` 隔离与指标、`gateway.rs` 用量采集接线、以及 `docs/release-criteria.md` / `docs/rd-status.md` 诚实记录与 `P-4.3` 未勾选守门 |
 | `docs/release-criteria.md`、`docs/rd-status.md` | 修改 | 同步写入 B15 实测基线与 `EXPLAIN (ANALYZE, BUFFERS)` 实证根因，索引 `V3-B15-REPORT.md`，并严格保持 `P-4.3`（外网真实 Provider 线上流量）为 `- [ ]` |
-| `V3-B15-REPORT.md` | **新增** | 本批次性能预算实测交付报告 |
 
 ---
 

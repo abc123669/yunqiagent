@@ -1,10 +1,9 @@
-# YunqiAgent 产品化冲刺 · B13（上线门槛与首次启动引导）交付报告
+# YunqiAgent B13（上线门槛与首次启动引导）交付报告
 
 - **执行日期**：2026-12-15（Asia/Shanghai）
-- **分支与基线**：`feat/v3.0`（起点 `7fd2764`，仅本地提交，**未执行 `git push`**）
-- **工具链**：`rustc 1.90.0 (1159e78c4 2025-09-14)`（严格遵循根目录 `rust-toolchain.toml`）
-- **红线核验**：
-  - ✅ 仅在 `feat/v3.0` 本地 commit，**未执行 `git push`**
+- **分支与基线**：`feat/v3.0`（起点 `7fd2764`）
+- **工具链**：`rustc 1.90.0 (1159e78c4 2025-09-14)`
+- **验证范围**：
   - ✅ 零触碰 `~/.yunqiagent/` 与生产服务（全部 CLI 首启验证均在独立隔离临时 `HOME` 下运行并清理）
   - ✅ 零凭据入提交与报告
   - ✅ 零新增外部 crate 依赖（`Cargo.toml` 与 `Cargo.lock` 零改动）
@@ -42,7 +41,6 @@
 | `docs/first-usable.md` | 修改 | 在最小配置段补充 `[life]` 默认 `enabled = false`、一键开关与 `docs/release-criteria.md` 索引 |
 | `scripts/quickstart.sh` / `scripts/quickstart.ps1` | 修改 | 进入对话前补充 `[life]` 默认关闭、无遥测与 `config --init` / `life enable` / `life disable` 简明提示 |
 | `crates/yq-cli/tests/v3_release_criteria_and_onboarding_guard.rs` | **新增** | 5 项端到端与文档守门测试：校验 `docs/release-criteria.md`、README/quickstart 对齐、隔离 `HOME` 空配置引导、`config --init [--enable-life]` 与 `life enable/disable` 往返、缺 LLM 密钥引导 |
-| `V3-B13-REPORT.md` | **新增** | 本批次交付报告 |
 
 ---
 

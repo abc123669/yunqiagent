@@ -1,11 +1,10 @@
-# YunqiAgent 3.0 发布马拉松 · B8（GAP-13 Hub 动态心跳 + OpenCode/Hermes 实测清理与 `hub_executions` 约束评估）交付报告
+# YunqiAgent 3.0 B8（GAP-13 Hub 动态心跳 + OpenCode/Hermes 实测清理与 `hub_executions` 约束评估）交付报告
 
 - **执行日期**：2026-12-15（Asia/Shanghai）
-- **分支与基线**：`feat/v3.0`（起点 `a32e989`，仅本地提交，**未执行 `git push`**）
-- **工具链**：`rustc 1.90.0 (1159e78c4 2025-09-14)`（严格遵循根目录 `rust-toolchain.toml`）
+- **分支与基线**：`feat/v3.0`（起点 `a32e989`）
+- **工具链**：`rustc 1.90.0 (1159e78c4 2025-09-14)`
 - **宿主机执行器环境**：`which opencode hermes claude codex` 实测仅存在 `/usr/local/bin/claude` 与 `/usr/local/bin/codex`；本机未安装真实 `opencode` 或 `hermes` 上游可执行程序，故本地回环 HTTP/SSE 夹具锁定全部可验证协议字段，并将 OpenCode / Hermes 明确标注为 **3.0.0 实验性适配器**（严禁将本地夹具冒充真机端到端验收）
-- **红线核验**：
-  - ✅ 仅在 `feat/v3.0` 本地提交，**未执行 `git push`**
+- **验证范围**：
   - ✅ 零触碰 `~/.yunqiagent/` 与生产服务
   - ✅ 零凭据入提交与报告
   - ✅ 零新增外部 crate 依赖（`Cargo.lock` 零改动），零破坏性/额外 DB 迁移（3.0.0 保持 `001`–`029`）

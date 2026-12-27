@@ -1,4 +1,4 @@
-# YunqiAgent 上下文压缩引擎跃升实证验收报告（78 → 95+ 顶级水准）
+# YunqiAgent 上下文压缩验收
 
 - **工作目录**：`/home/yunqi/yunqiagent-partner-dev`（未触碰生产 Master/Worker 进程）
 - **分支与基线**：`feat/partner-evolution`（基线 commit `4b982df`）
