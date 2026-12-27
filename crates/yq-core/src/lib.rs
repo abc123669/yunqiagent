@@ -13,10 +13,13 @@
 
 pub mod compaction;
 pub mod error;
+pub mod harness;
 pub mod message;
 pub mod net;
 pub mod ops;
 pub mod persona;
+pub mod plan_dag;
+pub mod playbook;
 mod proc;
 pub mod prompt;
 pub mod text;
@@ -27,11 +30,20 @@ pub use error::{
     ErrorCategory, ErrorReceipt, ErrorSeverity, Recovery, ToolError, classify_error_text,
     classify_io_error, current_correlation_id, current_or_new_correlation_id, with_correlation_id,
 };
+pub use harness::{
+    ExecutionTrajectory, HarnessConfig, HarnessIntervention, MetacognitiveHarness, RecoveryArc,
+    detect_test_weakening, infer_task_domain, is_verification_command, normalize_error_signature,
+};
 pub use message::{Message, Role, ToolCall, ToolResult};
 pub use ops::{BackupConfig, BackupQueue, DangerOp, OpType};
 pub use persona::{
     PERSONA_SCHEMA, Persona, PersonaAuditEntry, PersonaError, PersonaPatch, PersonaStore,
     PersonaTool,
+};
+pub use plan_dag::{NodeStatus, PlanDag, PlanDagError, PlanNode};
+pub use playbook::{
+    BulletCategory, BulletStatus, CurationReport, ExecutionAndAceBenchmarkReport, PlaybookBullet,
+    PlaybookDelta, ProceduralPlaybook, reflect_trajectory, run_execution_and_ace_benchmark,
 };
 pub use prompt::{
     ACTOR_RULES, BuiltContext, ContextBuilder, STATIC_RULES, SYSTEM_PROMPT, StaticPrefix,
