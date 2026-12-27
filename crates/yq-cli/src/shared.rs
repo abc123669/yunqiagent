@@ -79,7 +79,7 @@ impl SharedResources {
     /// 超时、CA 信任链都没有变化，只是从「每会话一份」变成「全进程一份」。
     ///
     /// HTTP 客户端构造失败**不**是致命错误：记一条 warn，退回每会话自建，
-    /// 让真正的配置错误在 Agent 构造时原样浮现（与从前一致）。
+    /// 让真正的配置错误在 Agent 构造时原样浮现。
     pub fn new(llm_config: LlmConfig) -> Self {
         let http = match SharedHttpClient::build(&llm_config) {
             Ok(http) => Some(http),
@@ -91,7 +91,7 @@ impl SharedResources {
                 None
             }
         };
-        // 分布式库池：原来每个会话建一个（`PgPoolOptions::new()
+        // 分布式库池：每个会话曾建一个（`PgPoolOptions::new()
         // .max_connections(4).connect_lazy(url)`），现在全进程建一个。
         // 参数与语义完全一致，只是「谁建的」变了。
         let distributed_pool = std::env::var("YQ_DISTRIBUTED_DATABASE_URL")

@@ -532,7 +532,7 @@ impl AgentExecutor for OpenCodeAdapter {
         // 关闭本地 SSE 不能证明远端停止，因此绝不能返回 Ok 或把状态写成
         // Cancelled；调用方会保留监督登记并写入 cancel_failed 事件。
         //
-        // 本地泵仍要关掉。PR #13 去掉了事件流客户端的总超时，manager 的
+        // 本地泵仍要关掉。上游去掉了事件流客户端的总超时，manager 的
         // 任务级看门狗到点只会调用这里的 cancel。若不丢弃 streams 里的
         // shutdown sender，泵会继续堵在 GET /event 的响应体上，每次卡住
         // 的运行泄漏一条连接和一个 detached task。

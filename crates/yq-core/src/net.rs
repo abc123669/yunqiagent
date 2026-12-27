@@ -75,7 +75,7 @@ pub fn check_url(url: &str, whitelist: &[String]) -> UrlVerdict {
 
 /// 注入中和的 needle 表（大小写不敏感的子串匹配）。
 /// 命中 → 该子串替换为 `[neutralized]`，让"指令句式"失去可执行形态。
-/// 简单即可（任务书：简单 needle 即可，测试覆盖）——深度防护靠 prompt
+/// 简单即可（简单 needle 即可，测试覆盖）——深度防护靠 prompt
 /// 层声明（system 规则 3）+ `<untrusted>` 包裹的双保险。
 pub const INJECTION_NEEDLES: &[&str] = &[
     "ignore previous",

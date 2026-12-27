@@ -79,7 +79,7 @@ impl Default for LlmConfig {
             api_key: String::new(),
             model: "deepseek-chat".to_string(),
             temperature: 0.7,
-            // **注意**：默认 16384 而不是更小的值 —— 2026-10-11 线上事故：
+            // **注意**：默认 16384 而不是更小的值 —— 线上事故：
             // 工具调用 JSON 输出到 8192 就被腰斩（finish_reason=length），
             // 截断的 <tool_call> 块导致解析失败、连环重试。
             // 已实测网关对 16384 / 32768 均返回 HTTP 200，取 16384 兜底。

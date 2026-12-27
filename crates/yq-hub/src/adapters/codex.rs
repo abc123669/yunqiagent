@@ -671,7 +671,7 @@ impl AgentExecutor for CodexAdapter {
             supported_protocols: vec![ApiProtocol::OpenAiResponses],
             available: true,
             availability_reason: None,
-            // 登录态探测 P2 接线；诚实原则：没验证 = false。
+            // 登录态探测接线；没验证 = false。
             local_auth_available: false,
         }))
     }

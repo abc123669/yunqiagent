@@ -59,14 +59,14 @@ pub(crate) fn resolve_tool_path(
 
 /// 展开路径开头的 `~` 为用户家目录。
 ///
-/// ## 为什么需要（2026-10-05 实测）
+/// ## 为什么需要
 ///
 /// 模型很自然地会写 `~/wordfreq/main.py` 这样的路径，但 `std::path::PathBuf`
 /// **不会**展开 `~` —— 结果是创建一个**名为 `~` 的字面量目录**，
 /// 文件写到 `./~/wordfreq/main.py`，模型随后发现"文件找不到"，
 /// 白费一轮去排查。
 ///
-/// 实测对照评测中，我们这边的 agent 自己发现了这个问题并改用绝对路径绕开，
+/// 实测对照评测中，agent 自己发现这个问题并改用绝对路径绕开，
 /// 但工具层本就该处理它 —— 让模型不必操心这种 shell 惯例。
 ///
 /// 规则：
@@ -534,7 +534,7 @@ impl ToolRegistry {
     ///
     /// `delegate_active=true` 时第 5 位工具用**真委派文案**渲染 ——
     /// serve 启停 hub 会让本固定区变一次字节（重启边界，会话内稳定；
-    /// 与任务书约定一致）。缺省的零参版本恒为占位态，字节恒定。
+    /// 缺省的零参版本恒为占位态，字节恒定。
     pub fn render_for_prefix_with_memory() -> String {
         Self::render_for_prefix_with_memory_state(false)
     }

@@ -591,7 +591,7 @@ pub struct TokenChunk {
     pub tool_calls: Vec<ChatToolCall>,
     /// **provider 报告的结束原因**（`stop` / `length` / `tool_calls` / `content_filter`…）。
     ///
-    /// 2026-11-09 修正：此前流式路径把 `finish_reason` 整个丢掉了 ——
+    /// 流式路径曾把 `finish_reason` 整个丢掉 ——
     /// 终止片不带该信息，调用方只能按「有没有工具调用」硬编码 `stop`/`tool_calls`，
     /// 于是 `finish_reason == "length"` 的截断在流式下**恒不可见**。
     /// 2026-10-11 线上事故的流式复活版：被 max_tokens 腰斩的半截工具调用
@@ -608,7 +608,7 @@ pub struct TokenChunk {
 /// 首个分片带 `id` / `function.name`，后续分片只补 `function.arguments` 的
 /// 片段。因此必须按 `index` 合并、拼接 `arguments`，否则工具调用会被静默丢弃。
 ///
-/// 2026-11-09 修正：此前 `spawn_stream_reader` 完全不消费 `delta.tool_calls`，
+/// `spawn_stream_reader` 曾完全不消费 `delta.tool_calls`，
 /// TUI（`streaming:true` + `Auto`）路径下原生工具调用被丢弃，Agent 空转。
 #[derive(Debug, Default, Clone)]
 pub struct ToolCallAccumulator {
@@ -666,7 +666,7 @@ impl ToolCallAccumulator {
 
     /// 输出按 `index` 首次出现顺序排列的完整调用。
     ///
-    /// ## 两项 2026-11-09 修正
+    /// ## 两项修正
     ///
     /// 1. **缺失 id 的兜底**。部分网关（尤其把文本协议包装成原生协议的中转站）
     ///    全程不下发 `tool_calls[].id`。此前会静默产出 `id: ""`，

@@ -1,8 +1,6 @@
 <div align="center">
 
-# ✦ YunqiAgent ✦
-
-### 让智能跨越时间，让陪伴不止于此。
+# YunqiAgent
 
 ![Rust](https://img.shields.io/badge/Rust-核心运行时-DEA584?style=for-the-badge&logo=rust&logoColor=white)
 ![Version](https://img.shields.io/badge/Version-2.0--Dev-6366F1?style=for-the-badge)

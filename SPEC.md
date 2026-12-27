@@ -1,16 +1,8 @@
-# 第 1 份
+# YunqiAgent 设计与规划
 
 ## 一、项目定位
 
-整合五家 Agent 精华，规避各自坑：
-
-· Hermes：吸收四层记忆、Skill 自进化、自动注入；规避记忆无序塞满 → 用 scope 隔离 + 冲突检测
-· Pi Agent：吸收 5 工具内核、极简、扩展按需；规避配置负担 → 明确扩展系统
-· Cloud Code：吸收子代理编排、长会话完整；规避结果污染 → 结构化摘要
-· OpenClaw：吸收 HEARTBEAT.md、HEARTBEAT_OK 静默；规避心跳阻塞 → 独立 tokio task
-· DSH：吸收插件热插拔、时间/空间可组合；规避生态毛边 → WASM 沙箱 + 权限声明
-
-最终通过 OneBot11 接入 QQ，日常在 TUI 使用。
+面向 QQ（OneBot11）和终端（TUI）的个人助手。记忆按作用域隔离并检查冲突，子代理返回结构化摘要，心跳独立运行，WASM 插件按授权访问资源。
 
 ## 二、技术栈（已锁定）
 
@@ -39,9 +31,7 @@
 · Linux aarch64
 · 内存预算：PostgreSQL < 150MB，yunqiagent 本体 < 80MB
 
-# 第 2 份
-
-## 四、KV-cache 友好（一等设计约束，省钱核心）
+## 四、KV-cache 前缀稳定性
 
 用户使用自建 New API 中转，provider 的 prompt 缓存命中即免费无限用。因此：
 
@@ -59,9 +49,7 @@
 
 验证要求：
 
-阶段二结束时，输出一份实测报告：连续 10 轮对话，前缀 SHA256 是否保持一致。
-
-# 第 3 份
+验证：连续 10 轮对话的固定前缀 SHA256 应相同。
 
 ## 五、PostgreSQL 激进调优（树莓派 4B / 4GB / 剩 1GB）
 
@@ -101,8 +89,6 @@ PRIMARY KEY (id, created_at)
 CREATE INDEX ON memories USING hnsw (embedding vector_cosine_ops);
 CREATE INDEX ON memories USING gin (fts);
 CREATE INDEX ON memories (kind, scope, updated_at DESC);
-
-# 第 4 份
 
 -- 原始会话归档
 CREATE TABLE sessions (
@@ -149,7 +135,7 @@ created_at   TIMESTAMPTZ DEFAULT now()
 
 用单条 CTE 完成三路融合，避免多次往返：向量相似度（pgvector HNSW）+ 全文相关度（tsvector）+ 时间衰减 × importance 加权。用 Reciprocal Rank Fusion 合并，返回 top-K。目标 P99 < 10ms（100 万条规模）。
 
-## 八、记忆系统（用户不懂细节，Agent 自己管）
+## 八、记忆系统
 
 四层结构：
 
@@ -174,15 +160,13 @@ created_at   TIMESTAMPTZ DEFAULT now()
 
 记忆检索工具：session_search，按需回溯历史，返回结构化片段 + 时间戳。
 
-# 第 5 份
-
-## 九、心跳机制（非阻塞，硬性）
+## 九、异步心跳
 
 执行模型：
 
 · 心跳在独立 tokio task 中运行
 · 结果通过 mpsc channel 投递到主事件循环
-· 绝不阻塞消息处理（OpenClaw 最大教训）
+· 心跳不得阻塞消息处理
 · 心跳触发时若有用户消息在处理 → 排队，不插队
 
 默认配置：
@@ -212,8 +196,6 @@ QQ 投递风控约束：
 · 心跳消息加 [心跳] 前缀区分
 
 手动触发：system heartbeat now 立即执行，不等计划时刻。
-
-# 第 6 份
 
 ## 十、危险操作：备份 + 提醒
 
@@ -266,8 +248,6 @@ WASM 轨（推荐，安全）：
 
 首批插件（阶段四）优先级：web 搜索 → 网页抓取 → MCP client → PDF 解析 → 代码执行
 
-# 第 7 份
-
 ## 十二、MCP 集成（仅客户端）
 
 · 实现 MCP client 协议
@@ -298,8 +278,6 @@ WASM 轨（推荐，安全）：
 · 单条 ≤ 200 字，超长分片或摘要
 · 心跳加 [心跳] 前缀
 · QQ 适配层（yq-qq）与 Agent 核心（yq-core）完全解耦
-
-# 第 8 份
 
 ## 十六、Cargo Workspace
 
@@ -344,17 +322,3 @@ yunqiagent/
 · 阶段五：可观测性 + 性能调优（criterion）+ 树莓派实测
 
 每阶段结束：可运行 + 测试通过 + 文档更新 + 性能数据。
-
-## 十九、现在开始
-
-先输出：
-
-1. workspace Cargo.toml（含所有依赖版本，aarch64-musl 目标）
-2. docker-compose.yml（PostgreSQL 16 + pgvector + 树莓派调优参数）
-3. systemd/yunqiagent.service 模板（含内存上限 MemoryMax=150M）
-4. 阶段一完整代码：yq-db 迁移 + yq-memory 读写 + yq-cli 最小 REPL
-5. 运行方式与验证步骤（含 KV-cache 前缀 SHA256 验证方法）
-
-不要问选型，不要问要不要 Rust。KV-cache 前缀固定是硬性要求，心跳非阻塞是硬性要求，备份后台慢速是硬性要求。
-
-以上 8 份全部读完后再开始。收到请回复"全部已读，开始阶段一"。
