@@ -4446,6 +4446,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "yq-automation"
+version = "3.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "base64 0.22.1",
+ "chrono",
+ "futures-util",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-tungstenite",
+ "tracing",
+ "url",
+ "uuid",
+ "yq-core",
+ "yq-redact",
+]
+
+[[package]]
 name = "yq-cli"
 version = "3.1.0"
 dependencies = [
@@ -4474,6 +4496,7 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "yq-actor",
+ "yq-automation",
  "yq-core",
  "yq-db",
  "yq-distributed",
@@ -4482,6 +4505,7 @@ dependencies = [
  "yq-life",
  "yq-llm",
  "yq-master",
+ "yq-mcp",
  "yq-memory",
  "yq-onebot",
  "yq-qq",
@@ -4638,6 +4662,27 @@ dependencies = [
  "yq-db",
  "yq-distributed",
  "zeroize",
+]
+
+[[package]]
+name = "yq-mcp"
+version = "3.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "futures-util",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "toml 0.8.23",
+ "tracing",
+ "url",
+ "uuid",
+ "yq-core",
+ "yq-plugin",
+ "yq-redact",
 ]
 
 [[package]]

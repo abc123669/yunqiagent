@@ -34,6 +34,8 @@ members = [
     "crates/yq-qq",
     "crates/yq-plugin",
     "crates/yq-qqofficial",
+    "crates/yq-mcp",
+    "crates/yq-automation",
 ]
 
 [workspace.package]
@@ -105,6 +107,8 @@ yq-redact      = { path = "crates/yq-redact" }
 yq-master = { path = "crates/yq-master" }
 yq-hub    = { path = "crates/yq-hub" }
 yq-actor  = { path = "crates/yq-actor" }
+yq-mcp    = { path = "crates/yq-mcp" }
+yq-automation = { path = "crates/yq-automation" }
 
 # ── 发布 / 性能 ──
 [profile.release]
