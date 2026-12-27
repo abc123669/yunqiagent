@@ -1,30 +1,8 @@
-# YunqiAgent Homecoming IV RC4.1
+# YunqiAgent
 
-当前交叉审查候选继承原始 RC4。先看 [独立结论](docs/rc4-verdict.md)、[启动与约束](docs/rc4-start.md)、[47 项复核](docs/rc4-47.md)、[旧 3.0 迁移](docs/rc4-legacy.md) 及 [接续记录](docs/rc4-handoff.md)。旧 3.0 禁止原地执行新 migrate。下方为历史里程碑，不作为本次上线许可。
-
----
-
-# YunqiAgent Homecoming III RC3a
-
-审计修订版的入口是 [启动与运行](docs/rc3a-start.md)、[对话实测](docs/rc3a-results.md)、[47 项复核](docs/rc3a-audit.md)、[数据库 048 升级与回退](docs/rc3a-migration.md)、[通道授权](docs/rc3a-channels.md) 和 [接续簿](docs/rc3a-ledger.md)。后面的 RC3 与更早版本均为历史记录。
-
----
-
-# YunqiAgent Homecoming III RC3
-
-本分支的入口为 [本机试聊与构建](docs/rc3-start.md)、[真实回答和失败记录](docs/rc3-results.md)、[升级和回滚](docs/rc3-migration.md)、[聊天通道](docs/rc3-channels.md)、[驻留调查](docs/rc3-soak.md) 和 [接续簿](docs/rc3-ledger.md)。数据库运行时已合轨至 046，勿用下面早期版本的升级脚本代替 RC3 手册。旧版说明保留供追溯。
-
----
-
-**Homecoming II · RC2 试用版**　[Windows 启动、升级和回滚](docs/rc2-start.md)　[实测对话和失败样本](docs/rc2-results.md)　[设计与隐私边界](docs/rc2-design.md)　[复测](docs/rc2-retest.md)　[开发记录](docs/rc2-ledger.md)
-
-飞书陪伴使用独立私聊会话，默认关闭主机操作和主动联系。以 034 为升级起点，迁移到 036。请先用副本验证。独立的 Gemini 031 不能混装。
+旧 3.0 数据库禁止原地执行新版 `migrate`。先用副本验证[迁移流程](docs/rc4-legacy.md)。[启动与回滚](docs/rc42-start.md) · [验收结论](docs/rc4-verdict.md)
 
 <div align="center">
-
-# ✦ YunqiAgent ✦
-
-### 让智能跨越时间，让陪伴不止于此。
 
 ![Rust](https://img.shields.io/badge/Rust-核心运行时-DEA584?style=for-the-badge&logo=rust&logoColor=white)
 ![Version](https://img.shields.io/badge/Version-2.0--Dev-6366F1?style=for-the-badge)

@@ -189,7 +189,7 @@ impl ProviderFailureClass {
 
 /// 判定 provider 错误 body 是否为**本端从 HTTP 200 内嵌 error 对象合成**的状态错误。
 ///
-/// 2026-11-09 修正：中转站（new-api / one-api 系）常见把上游 4xx/5xx 包成
+/// 中转站（new-api / one-api 系）常见把上游 4xx/5xx 包成
 /// `HTTP 200 + {"error":{...}}`。此前 `embedded_error_as_status` 只把 code/message
 /// 拼进 body，与真 200 的正常响应无法区分，导致「分类落到 Unknown 就硬失败」。
 /// 这里在合成 body 里留一个 `embedded: true` 标记，只有带标记的 200 才允许走
@@ -237,7 +237,7 @@ fn classify_provider_failure_raw(status: u16, body: &str) -> ProviderFailureClas
     }
     // 4xx/5xx 的语义分档：5xx 时 **不采信** 认证/权限关键词。
     //
-    // 2026-11-09 修正：此前 needle 表无条件优先于状态码，一条 `500` 的 body 里
+    // needle 表曾无条件优先于状态码，一条 `500` 的 body 里
     // 只要出现 "forbidden" / "unauthorized"（网关把上游 5xx 与鉴权文案混着回、
     // 或 body 里带了段上游诊断 JSON）就会被判成 Permission / Authentication ——
     // 两者都 **既不重试也不降级**，于是「服务端故障」被当成「权限问题」硬失败，
@@ -363,7 +363,7 @@ fn classify_provider_failure_raw(status: u16, body: &str) -> ProviderFailureClas
             // 中文中转站：账号封禁是凭证级问题，换模型/换档都没用；
             // 且必须**先于**下面的线路故障判定 —— 因为「账号已被封禁」这类
             // 硬边界绝不能被兜底成「可降级」的响应畸形。
-            // 2026-11-09 收尾：**不**在这里收 billing_error / payment required /
+            // **不**在这里收 billing_error / payment required /
             // billing issue —— 402 账单是「同档不重试、跨档可降级」（Billing），
             // 混进 Permission 会把 402 既有语义改成不可降级（回归）。
             "账号已被封禁",
@@ -520,10 +520,10 @@ fn sanitize_provider_body(body: &str) -> String {
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 const MAX_COMPLETION_BODY_BYTES: usize = 16 * 1024 * 1024;
 
-/// 流式分帧 buffer 的字节上限（缺陷 4）。
+/// 流式分帧 buffer 的字节上限。
 ///
 /// `MAX_COMPLETION_BODY_BYTES` 只管非流式；`spawn_stream_reader` 的 buffer
-/// 此前**没有任何上限** —— provider 持续下发不含 `\n` 的数据就能在 idle timeout
+/// **没有任何上限** —— provider 持续下发不含 `\n` 的数据就能在 idle timeout
 /// 之内把内存吃满（每条 chunk 都合法，超时永远不触发）。
 pub const MAX_STREAM_BUFFER_BYTES: usize = 32 * 1024 * 1024;
 
@@ -564,7 +564,7 @@ impl SseFramingError {
 
 /// SSE 分帧器：字节流 → 完整文本行。
 ///
-/// 三条纪律（2026-11-09 修正，缺陷 2 / 缺陷 4）：
+/// 三条纪律：
 ///
 /// 1. **只在行完整（`\n` 已出现）时解码**。多字节字符被 chunk 从中间切开时，
 ///    该字符必然落在「还没有 `\n`」的尾巴里，于是它连同后半段一起留到下个
@@ -826,7 +826,7 @@ pub fn backoff_delay(attempt: u32) -> Duration {
 /// `seed` 由调用方提供（见 [`jitter_seed`]），这样函数本身是纯的、可测边界。
 /// 结果落在 `[0.75x, 1.25x]` 闭区间内，`seed` 取 0 与取 `width` 分别命中两端。
 ///
-/// 2026-11-09 修正：抖动后的结果统一夹到 [`BACKOFF_CAP`]，避免基准顶到上限时
+/// 抖动后的结果统一夹到 [`BACKOFF_CAP`]，避免基准顶到上限时
 /// 抖动窗口上界（1.25x）突破退避序列上限。
 pub fn jittered_delay(attempt: u32, seed: u64) -> Duration {
     let micros = backoff_delay(attempt).as_micros() as u64;
@@ -1421,7 +1421,7 @@ impl LlmClient {
     ///
     /// ## 为什么这里也必须有降级链
     ///
-    /// QQ 生产主路径走流式（`serve` 逐 token 回复）。此前只有 `complete()` 有
+    /// QQ 生产主路径走流式（`serve` 逐 token 回复）。原先只有 `complete()` 有
     /// 降级链，流式第一档一挂就直接报错——**配置了备用模型等于没配**，
     /// 主模型限流/下线时机器人整段沉默。现在流式与非流式同构。
     ///
@@ -1588,14 +1588,14 @@ impl LlmClient {
 
         tokio::spawn(async move {
             let mut stream = resp.bytes_stream();
-            // 缺陷 2 / 缺陷 4：分帧、解码、字节上限全部交给 SseFramer（见其文档）。
+            // 分帧、解码、字节上限全部交给 SseFramer（见其文档）。
             let mut framer = SseFramer::new(max_buffer_bytes, max_line_bytes);
             let mut sent_any = false;
             let mut stream_error: Option<String> = None;
             let mut stream_error_class: Option<ProviderFailureClass> = None;
             let mut stream_usage = None;
             let mut tool_calls = ToolCallAccumulator::default();
-            // 缺陷 1：provider 报的结束原因必须在终止片上交给调用方。
+            // provider 报的结束原因必须在终止片上交给调用方。
             let mut stream_finish_reason: Option<String> = None;
 
             loop {
@@ -1732,19 +1732,19 @@ impl LlmClient {
                                 }
                             }
                             // 原生工具调用增量：按 index 聚合，终止片统一下发。
-                            // 2026-11-09 修正：此前完全忽略 `delta.tool_calls`，
+                            // 曾完全忽略 `delta.tool_calls`，
                             // TUI（streaming:true + Auto）路径会静默丢弃工具调用。
                             tool_calls.push_delta(ev.delta_tool_calls());
                             if !tool_calls.is_empty() {
                                 sent_any = true;
                             }
                             if ev.is_final() {
-                                // 缺陷 1 的核心：把 provider 真正报的结束原因带出去。
+                                // 把 provider 真正报的结束原因带出去。
                                 // 此前这里直接 return，finish_reason 被整个丢掉，
                                 // 调用方只能硬编码 "stop"/"tool_calls"，于是
                                 // finish_reason=="length" 的截断在流式下恒不可见 ——
                                 // 半截工具调用被当成「格式错误」回灌重试提示，
-                                // 连撞 MAX_MALFORMED_ROUNDS（2026-10-11 事故的流式版）。
+                                // 连撞 MAX_MALFORMED_ROUNDS。
                                 stream_finish_reason =
                                     ev.choices.first().and_then(|c| c.finish_reason.clone());
                                 let calls = tool_calls.finish();

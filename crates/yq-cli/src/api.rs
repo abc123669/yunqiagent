@@ -34,7 +34,7 @@
 //! 历史与一份 todo 清单（见 `main.rs` 的 `ApiSessions`），这里只做长度与控制
 //! 字符校验，不分配任何服务端状态。
 //!
-//! ## 收件箱：它想说的话也得能到手机上
+//! ## 收件箱：通知也得能到手机上
 //!
 //! `GET /v1/notices` 把本地收件箱（`~/.yunqiagent/notices/`，心迹分享与到点
 //! 提醒都落在这里，见 `notices.rs`）交出去，手机端不必再去翻服务器上的文件。
@@ -696,7 +696,7 @@ where
         }
         Route::MethodNotAllowed(allow) => {
             // `Allow` 必须跟着路径走：/healthz 只认 GET，写死 POST 会让客户端
-            // 照着一个同样不允许的方法去重试（以前两条路径共用一句 "POST"）。
+            // 照着一个同样不允许的方法去重试（Allow 曾写死成 "POST"）。
             write_response(
                 stream,
                 405,
@@ -841,7 +841,7 @@ fn authorized(head: &Head, token: &str) -> bool {
 
 /// 定长时间比较：长度不同也走完整轮，不靠提前返回省时间。
 ///
-/// 长度差必须用 `usize` 累加。以前写成 `(a.len() ^ b.len()) as u8`，长度差
+/// 长度差必须用 `usize` 累加。写成 `(a.len() ^ b.len()) as u8` 时长度差
 /// 是 256 的整数倍时会被截成 0 —— 带真实令牌做前缀、长度多 256 字符的值
 /// 就能通过校验。
 pub(crate) fn token_matches(expected: &str, got: &str) -> bool {

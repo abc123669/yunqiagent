@@ -2,7 +2,7 @@
 //! 住 `~/.yunqiagent/config.toml`；文件缺失回退环境变量；解析失败告警回退，
 //! 不静默吞掉。
 //!
-//! 默认值即安全值：`enabled = false`（任务书禁止事项：不默认开启）。
+//! 默认值即安全值：`enabled = false`（禁止默认开启）。
 
 #![allow(clippy::field_reassign_with_default)]
 

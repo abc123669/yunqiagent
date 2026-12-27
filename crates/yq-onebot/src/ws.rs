@@ -184,7 +184,7 @@ pub async fn connect_with_token(
 ///
 /// `bearer_token` 非空时，会用 `Authorization: Bearer <token>` 完成握手。
 ///
-/// ## 为什么需要自定义 header（2026-10-06 加）
+/// ## 为什么需要自定义 header
 ///
 /// Kenkin Chat 的反向 WS 端点要求 `Authorization: Bearer <token>` 鉴权；
 /// 而 NapCat 之类的本地 OneBot 实现通常不需要。因此把 token 做成可选参数，

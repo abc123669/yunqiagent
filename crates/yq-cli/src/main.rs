@@ -775,7 +775,7 @@ async fn main() -> Result<()> {
 
 /// `notices`：把 Life 循环与定时提醒落盘的通知拿到前台。
 ///
-/// QQ 服务与桌面桥各自有推送通道，CLI 用户只有这里能看到「它想说的话」。
+/// QQ 服务与桌面桥各自有推送通道，CLI 用户只有这里能看到通知。
 /// 带 `--desktop` 时同一批通知再弹一次系统通知；带 `--watch` 时变成常驻轮询，
 /// 新通知一到就弹出来 —— 不用再等人主动来问。
 async fn cmd_notices(limit: usize, desktop: bool, watch: Option<u64>) -> Result<()> {
@@ -1688,9 +1688,9 @@ async fn cmd_hub_submit(
     json_output: bool,
 ) -> Result<()> {
     // `--wait` 是在**这个一次性进程**里起执行器，环境变量只有你自己的；
-    // serve 的 systemd drop-in 里的 `Environment=` 不会被继承。2026-12-11 的真机
+    // serve 的 systemd drop-in 里的 `Environment=` 不会被继承。真机
     // 部署就是这么踩的：任务跑到 codex 内部才报 `Missing environment variable:
-    // YUNQIAGENT_PROVIDER_KEY`，白等 20 秒。这里先把话说在前面（只提示，不拦）。
+    // YUNQIAGENT_PROVIDER_KEY`，白等 20 秒。这里先提示（只提示，不拦）。
     if wait {
         warn_missing_executor_env(&request.executor);
     }
@@ -2398,7 +2398,7 @@ fn build_agent(
         cfg.llm, prefix, memories, pool, None, fetcher, None, boundary,
     )?;
 
-    // P0 持久化检查点：设置 `YQ_CHECKPOINT_DIR` 即启用。
+    // 持久化检查点：设置 `YQ_CHECKPOINT_DIR` 即启用。
     // 每次工具调用完成后 fsync 一条记录，进程崩溃后可恢复「已完成的操作 / 阶段 / 用量」。
     // 未设置时 Agent 行为完全不变。
     if let Ok(dir) = std::env::var("YQ_CHECKPOINT_DIR") {
@@ -2456,23 +2456,23 @@ fn build_agent_from(
 }
 
 // ════════════════════════════════════════════════════════════════
-//  会话隔离基础设施（R18 / R20 / R21 / R19）
+//  会话隔离基础设施
 //
-//  R18：QQ serve 此前所有会话共享一个 Agent，`OpJournal` 与 todo 工具状态
+//  QQ serve 曾所有会话共享一个 Agent，`OpJournal` 与 todo 工具状态
 //  都是 Agent 实例字段 → 甲会话 `/stop` 会把乙会话的备份记录一起回滚，
 //  乙的消息还会清掉甲未回滚的日志。修复：serve 路径**每会话一个 Agent 实例**
 //  （`Agent::new` 是廉价构造：`LlmConfig` clone、同一 `Arc<StaticPrefix>`、
 //  同一 `Memories`、同一 `PgPool`；journal 与 todo 随实例天然隔离）。
 //
-//  R20：会话数无界增长（histories / stop_flags / agents 三张表）→
+//  会话数无界增长（histories / stop_flags / agents 三张表）→
 //  统一走 [`SessionTable`]：LRU 上限 [`MAX_TRACKED_SESSIONS`]，逐出前检查
 //  该会话是否有运行中任务（[`ActiveCounts`]），活跃会话跳过逐出、下轮再试。
 //
-//  R21：OneBot serve 路径接入停止指令（[`is_stop_command`]）+ per-session
-//  StopSignal；R19：备份清理周期任务（[`spawn_backup_cleanup_task`]）。
+//  OneBot serve 路径接入停止指令（[`is_stop_command`]）+ per-session
+//  StopSignal；备份清理周期任务（[`spawn_backup_cleanup_task`]）。
 // ════════════════════════════════════════════════════════════════
 
-/// 会话资源表的 LRU 上限（R20）。
+/// 会话资源表的 LRU 上限。
 ///
 /// 超限后按「最近使用时间」逐出最旧且无运行中任务的会话；
 /// 全部活跃时允许临时超限（逐出器下轮再试），绝不断掉正在跑的任务。
@@ -2646,7 +2646,7 @@ struct SessionStore {
     /// delegate 真委派回调（`[hub] enabled=true` 时接线）。
     /// 闭包持 Arc，所有会话共享同一个回调，agent_for 里逐会话透传。
     delegator: Option<yq_core::tools::delegate::DelegateFn>,
-    /// P4 采集接线：`Some((池, scope 前缀))` 时每会话 Agent 装一个
+    /// 用量采集接线：`Some((池, scope 前缀))` 时每会话 Agent 装一个
     /// companion 采集回调，scope = `前缀:会话键`（会话键天然唯一）。
     /// `None` = 不采集（`[usage].enabled=false`），Agent 行为完全不变。
     /// 用 `with_usage_wire` 装配，不动 `new` 的签名（既有测试零改动）。
@@ -2693,7 +2693,7 @@ impl SessionStore {
         }
     }
 
-    /// 接线 P4 companion 采集（serve-official / kenkin 路径用）。
+    /// 接线 companion 用量采集（serve-official / kenkin 路径用）。
     ///
     /// `scope_prefix` 区分子通道（如 `"serve-official"`），最终 scope 由
     /// `agent_for` 拼上会话键。开启判定在**调用方**做完再进来
@@ -2769,7 +2769,7 @@ impl SessionStore {
             agent.restrict_remote_tools();
         }
         let agent = Arc::new(agent);
-        // P4 采集：接线开启时为该会话装独立 recorder
+        // 用量采集：接线开启时为该会话装独立 recorder
         // （scope = 前缀+会话键，会话键天然唯一；回合号 per-Agent 实例递增，
         // 同一会话重建 Agent 会从头计数——request_id 撞旧行时被
         // ON CONFLICT 幂等跳过，宁可少记一条也不错记）
@@ -3023,7 +3023,7 @@ mod maintenance_tests {
 ///
 /// 为什么要在同一条命令里自检：二进制包和数据库是分开升级的，部署后
 /// 「这份二进制到底带没带最新的 012–023」以前只能靠 `strings <bin> | grep <名字>`
-/// 去猜 —— 2026-12-11 的真机部署就这么试过，好几个名字 grep 出来是 0（字符串被
+/// 去猜 —— 真机部署就这么试过，好几个名字 grep 出来是 0（字符串被
 /// 合并/优化掉），差点被误判成没编进去。这里直接读编译期内嵌的静态清单，
 /// 再把库里的实际版本一起打出来，两个数字一对就知道新鲜不新鲜。
 async fn cmd_migrate() -> Result<()> {
@@ -3267,7 +3267,7 @@ async fn cmd_tui(debug_cache_prefix: bool, session: Option<Uuid>) -> Result<()> 
     )?;
     announce_workspace_boundary(&agent);
     let memories_repo = memories.clone();
-    // P4 采集：scope 用本次 TUI 会话的 UUID（与 sessions 归档同一 id）。
+    // 用量采集：scope 用本次 TUI 会话的 UUID（与 sessions 归档同一 id）。
     if usage_on {
         agent.set_usage_recorder(usage_cli::make_companion_recorder(
             pool.clone(),
@@ -3337,7 +3337,7 @@ async fn cmd_tui(debug_cache_prefix: bool, session: Option<Uuid>) -> Result<()> 
             tracing::warn!(%error,"TUI archive deferred");
         }
     });
-    // 收件箱轮到 TUI：它想说的话直接进对话，不必让人再跑一次 `yq notices`。
+    // 收件箱轮到 TUI：通知直接进对话，不必让人再跑一次 `yq notices`。
     // 30 秒一次 —— 与 Life 循环的小时级节奏比足够快，又不至于空转。
     let notice_tx = event_tx.clone();
     // 到点提醒的投递也挂在同一个轮询里：TUI 是常驻前台入口，最该「到点就响」。
@@ -5066,7 +5066,7 @@ async fn cmd_repl(
     agent.swap_todos(todos);
     announce_workspace_boundary(&agent);
 
-    // P4 采集：scope 用 session UUID（会话天然唯一键），
+    // 用量采集：scope 用 session UUID（会话天然唯一键），
     // 与 sessions 归档同一 id，报表里可直接对账。
     if app_cfg.usage_enabled() {
         agent.set_usage_recorder(usage_cli::make_companion_recorder(
@@ -5468,9 +5468,9 @@ async fn cmd_serve(
     let pool = pool().await?;
     let memories = Memories::new(pool.clone());
 
-    // ── R18：每会话一个 Agent 实例 ──
+    // ── 每会话一个 Agent 实例 ──
     //
-    // 此前 serve 全局共享一个 Agent，而 OpJournal 与 todo 工具状态都是
+    // serve 曾全局共享一个 Agent，而 OpJournal 与 todo 工具状态都是
     // Agent 实例字段：甲会话 `/stop` 会把乙会话的备份记录一起回滚，
     // 乙的新消息还会清掉甲尚未回滚的日志（跨会话误回滚，实测定级最重）。
     // 现在按 session_key 缓存独立实例；`Agent::new` 是廉价构造，
@@ -5508,7 +5508,7 @@ async fn cmd_serve(
     if trusted_gateway {
         store = store.with_trusted_private_session(trusted.map(|id| format!("private:{id}")));
     }
-    // P4 采集：默认开启（纯后台 INSERT，失败只 warn），关闭态零状态。
+    // 用量采集：默认开启（纯后台 INSERT，失败只 warn），关闭态零状态。
     // scope 前缀按通道区分，会话键沿用 SessionStore 的 LRU 键。
     if app_cfg.usage_enabled() {
         store = store.with_usage_wire(pool.clone(), "serve".to_string());
@@ -5584,7 +5584,7 @@ async fn cmd_serve(
     // ── hub 接线：[hub] enabled=true 才 boot（失败只 warn，绝不拖垮 serve）──
     spawn_hub_boot(pool.clone(), &app_cfg);
 
-    // ── life 接线：[life] enabled=true 才启动心迹 ticker（任务书 P3 §5）──
+    // ── life 接线：[life] enabled=true 才启动心迹 ticker ──
     //
     // 关闭态 `wire_life_on_serve` 直接返回 None：零 DB IO、零 task、零成本，
     // 与 spawn_hub_boot 同一纪律。开启时全程独立 task，消息路径只多做一次
@@ -5948,7 +5948,7 @@ async fn cmd_serve_official(probe: bool) -> Result<()> {
         .with_interactive_boundary(interactive_boundary(&app_cfg)?)
         // 前台联网取页：与 serve 路径同一份只读 Explorer。
         .with_fetcher(fetcher_for(&app_cfg));
-    // P4 采集：与 serve 路径同一开关（scope 前缀区分官方通道）
+    // 用量采集：与 serve 路径同一开关（scope 前缀区分官方通道）
     if app_cfg.usage_enabled() {
         store = store.with_usage_wire(pool.clone(), "serve-official".to_string());
     }
@@ -6007,7 +6007,7 @@ async fn cmd_serve_official(probe: bool) -> Result<()> {
     // ── hub 接线：[hub] enabled=true 才 boot（失败只 warn，绝不拖垮 serve）──
     spawn_hub_boot(pool.clone(), &app_cfg);
 
-    // ── life 接线：[life] enabled=true 才启动心迹 ticker（任务书 P3 §5）──
+    // ── life 接线：[life] enabled=true 才启动心迹 ticker ──
     //
     // 关闭态返回 None：零 DB IO、零 task，与 spawn_hub_boot 同一纪律。
     let life_recipient = configured_openid("YQ_LIFE_OFFICIAL_C2C_OPENID");
@@ -6017,7 +6017,7 @@ async fn cmd_serve_official(probe: bool) -> Result<()> {
             user_openid,
         },
         // 没配私聊收件人：分享改投本地收件箱（`yq notices` 看得到），
-        // 不让「它想说的话」因为少配一个 openid 就彻底消失。
+        // 不让通知因为少配一个 openid 就彻底消失。
         None => life_cli::LifeNotifier::Local {
             dir: yq_life::reminders::default_notices_dir(),
         },

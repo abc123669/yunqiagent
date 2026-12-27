@@ -1,4 +1,4 @@
-//! yq-life —— Life Loop（心迹）后端最小闭环（P3 任务书）。
+//! yq-life —— Life Loop（心迹）后端最小闭环。
 //!
 //! ## 组成
 //!   · [`types`]：封闭枚举的公共数据类型（无伪造出口）；
@@ -20,7 +20,7 @@
 //! [`DelegationSpec`] 逐字段镜像 `yq_hub::manager::SubmitRequest`（goal /
 //! workspace / executor / timeout / idempotency_key / source），lead 接线时
 //! 一行适配 `spawn_task` 即可；重研究提交前必须过 [`QueueProbe`]（Hub 执行器
-//! 空闲 + 队列空才委派，否则降级轻活动——任务书"让位用户任务"）。
+//! 空闲 + 队列空才委派，否则降级轻活动——"让位用户任务"）。
 //!
 //! ## lead 接线最小面（main.rs，本任务不动）
 //! ```text
@@ -156,7 +156,7 @@ pub enum LifeError {
 }
 
 /// 生效值合成（纯函数）：**用户硬设置（rhythm origin=user_set）优先于
-/// learned，learned 优先于静态 config**（任务书 §7 + 设计稿原则）。
+/// learned，learned 优先于静态 config**（设计稿原则）。
 pub fn effective_mode(rhythm: &[types::RhythmRow], cfg: &LifeConfig) -> LifeMode {
     if cfg.safety_hold {
         return LifeMode::Paused;
@@ -1111,7 +1111,7 @@ async fn run_once_core(
     let validated = match planner::validate(&outcome_plan.decision, &vin) {
         planner::Validated::Ok(d) => d,
         planner::Validated::DelegationBlocked => {
-            // delegate 被禁 → 任务书语义"降级为轻活动"：browse
+            // delegate 被禁 → 语义"降级为轻活动"：browse
             WakeDecision {
                 action: ActivityKind::Browse,
                 thread_id: outcome_plan.decision.thread_id,
@@ -1272,7 +1272,7 @@ async fn run_once_core(
             tool_used = Some("thread:touch".into());
         }
         ActivityKind::Delegate => {
-            // 让位用户任务：队列探针非空即降级 browse（任务书硬约束）
+            // 让位用户任务：队列探针非空即降级 browse（硬约束）
             let idle_ok = match queue_probe {
                 Some(p) => p().await,
                 None => false, // 未接线 = 保守不可委派

@@ -2,7 +2,7 @@
 
 ## 版本和隔离
 
-代码基于 Codex Homecoming RC1 的 f12d498a。收到任务时，本机两个工作树分别是 2bfb380 的 feat/homecoming 与 f12d498 的 dev/homecoming-20261224，均干净。没有能确认的 RC2 提交。没有切换、覆盖另一个工作树或把它当成 RC2。此次研发在独立的 feat/homecoming-context-memory-codex 分支进行。迁移最高 039。仅供隔离试用，未调整你的生产模型、思考强度或身份绑定。
+代码基于 Codex Homecoming RC1 的 f12d498a，迁移最高 039。仅供隔离试用，未调整生产模型、思考强度或身份绑定。
 
 先读 [验收报告](context-results.md)、[接续清单](context-tasks.md)。继承 RC1 的 [个人私聊接入说明](homecoming.md)。旧 packaging/homecoming.ps1 固定校验 RC1 哈希，不能用来启动本轮新程序。直接运行新包内的 yunqiagent.exe 即可。
 

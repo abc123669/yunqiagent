@@ -1,6 +1,6 @@
 //! 本机任务调度与进程监督。
 //!
-//! 架构不变量（任务书）：`spawn_task` **立即返回** —— 提交路径只有
+//! 架构不变量：`spawn_task` **立即返回** —— 提交路径只有
 //! 一次 INSERT + 一个 `tokio::spawn`，零网络零等待。执行协程：
 //!   queued → running →（事件循环写 hub_task_events，seq 递增）→ 终态。
 //!
@@ -162,7 +162,7 @@ pub enum RouteDecision {
 /// 重启接管结果。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TakeoverReport {
-    /// 进程仍存活、Hub 无法重新附着 → recovered_unknown（P2 才做真附着）
+    /// 进程仍存活、Hub 无法重新附着 → recovered_unknown（真附着仅后续阶段执行）
     pub recovered_unknown: Vec<Uuid>,
     /// 进程已死 / 无法核验 → orphaned
     pub orphaned: Vec<Uuid>,
@@ -269,7 +269,7 @@ pub struct Manager {
     agy: Arc<dyn HubExecutor>,
     liveness: Arc<dyn ProcessLiveness>,
     active: Arc<Mutex<HashMap<Uuid, ActiveRun>>>,
-    /// P2 智能路由：分类器接口（第一期默认 NoopClassifier = 纯规则层；
+    /// 智能路由：分类器接口（第一期默认 NoopClassifier = 纯规则层；
     /// 第二期 LLM 分类器经 [`Manager::with_classifier`] 插入，签名不变）。
     classifier: Arc<dyn RouteClassifier>,
     /// 路由策略（权重/并发上限/窗口；默认值保守，可注入调参）。
@@ -551,7 +551,7 @@ impl Manager {
     /// [`HubStore::claim_unstarted_queued`]，再监督执行。幂等命中不二次启动。
     /// 一次性 CLI 不要用这个方法；默认提交走 [`Self::enqueue_task`]。
     ///
-    /// P2 路由接线：`request.executor` 为空串 / `auto`（见
+    /// 路由接线：`request.executor` 为空串 / `auto`（见
     /// [`crate::routing::is_auto_selection`]）时，**路由决策在执行协程内做**
     /// （提交路径保持只有一次 INSERT + spawn，读库快照不占提交延迟）：
     ///   1. [`decide_executor`] 读 `hub_executors` / `hub_executions`

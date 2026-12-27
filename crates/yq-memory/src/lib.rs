@@ -7,7 +7,7 @@
 //!   · 归档记忆  kind='session_summary' 会话摘要 + 原始对话
 //!   · 附加       kind='heartbeat'     心跳产生的记录
 //!
-//! 阶段一提供：写入、按 kind/scope 过滤查询。检索（RRF 融合）见 `search` 模块。
+//! 提供：写入、按 kind/scope 过滤查询。检索（RRF 融合）见 `search` 模块。
 
 mod cache;
 pub mod embedding;
@@ -67,7 +67,7 @@ impl std::fmt::Display for MemoryKind {
     }
 }
 
-/// 一条记忆记录（不含 embedding —— 阶段一不写向量）。
+/// 一条记忆记录（不含 embedding —— 不写向量）。
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
 pub struct Memory {
     pub id: i64,
@@ -182,7 +182,7 @@ impl Memories {
 
     /// 写入一条记忆。
     ///
-    /// `scope` 为 `None` 表示全局。`embedding` 阶段一留空。
+    /// `scope` 为 `None` 表示全局。`embedding` 留空。
     pub async fn insert(
         &self,
         kind: MemoryKind,

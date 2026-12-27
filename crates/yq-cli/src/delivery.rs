@@ -131,14 +131,14 @@ pub struct DeliveryLedger {
     owner_boot: i64,
 }
 
-// ── R22b：owner_boot 秒级碰撞修复 ──
+// ── owner_boot 秒级碰撞修复 ──
 //
 // 原实现 `owner_boot = Utc::now().timestamp()`，同一秒内重启两次
 // （崩溃循环 / systemd Restart=always 的典型场景）会得到**相同**的 boot id，
 // 新进程把自己的记录误判为「不是自己的孤儿」，或把上一个死进程的孤儿
 // 当成自己的而永不补发。
 //
-// 修复：boot id = `秒 << 24 | 24bit 进程熵`。
+// boot id = `秒 << 24 | 24bit 进程熵`。
 //   · 数据库列 `owner_boot` 是 `BIGINT NOT NULL`（yq-db/migrations/002），
 //     列与类型均不变，无需迁移。旧行存的是裸秒值（≈1.7e9 < 2^31），
 //     新格式值 ≥ 2^55，**数值域天然不相交**，sweep 的等值比较
