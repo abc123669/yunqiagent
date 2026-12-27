@@ -1,11 +1,5 @@
 # YunqiAgent 2.0 → 3.0.0 开发台账
 
-## 2026-11-27 源码基线
-
-本轮以用户指定完整包中的源码目录为工作树。父提交为 \`6abf26f\`，归档包含 36 条历史提交、已修改的 CLI／LLM／Core 文件，以及尚未跟踪的 \`gate.rs\`、\`shared.rs\`。这些归档内变更保留。部署配置、令牌文件、会话快照、备份和二进制留在原包中。归档内历史运维资料只用于了解背景。
-
-工作区有 17 个 Rust crate。归档的 README、SPEC、修复说明和历史评测描述的是不同阶段。部署、评测结论和已落地能力以源代码入口及本轮复验为准。
-
 ## 现状与验收口径
 
 | 子系统 | 归档中可确认的实现 | 本轮或后续验收 |
@@ -52,6 +46,13 @@
 4. **世界事实写入采用 CAS 修订和不可覆盖的历史。** 先实现本地操作员入口，以证明持久性和证据语义。备选是将状态直接纳入全局 Prompt，会污染上下文并把推断当事实。目标依赖只能引用已存在目标，禁止回写依赖边，因此当前 API 无循环。目标完成依据仍由操作员核对。
 5. **记忆采用较少 SQL 往返。** 工具不再扫描最近 500 条判断是否重复，以及扫描 1000 条汇报字数。去重使用事务 advisory lock。代价是同一条记忆的并发写入串行，精确去重与全文索引仍需大数据量压测。Prompt 方案变更会更新固定前缀哈希，应在滚动部署时观察 1 次冷缓存波动。
 
+### 授权与恢复
+
+- 认知授权绑定事实键、期望值和会话范围。模型只判断语义，提交前在事务内复核证据、版本、授权、依赖和租约。
+- 事件 ID 跨重试不变，每次领取生成新 Trace ID。经验和完成状态同事务提交；外部副作用不明时进入 `needs_review`，不自动重放。
+- 模型对已确认记忆的修改需审核，操作员纠正时保留旧修订。向量结果只接受原租约，正文编辑使旧索引和迟到响应失效，查询只使用匹配版本。
+- `--local-only` 仅放宽到回环地址，仍逐 Worker 鉴权。
+
 ## 升级和接续
 
 - 停止接收新的分布任务并记录正在执行的 attempt，备份 PostgreSQL，用新二进制运行 \`yunqiagent migrate\`。迁移 012、013 为新增字段和表。协调替换 Master 与 Worker。当前 unproven 适配器（Codex、Claude Code、Hermes、OpenCode、DeepSeek Harness）不能把 \`yunqiagent reconcile-task <uuid> --confirmed-safe-to-replay\` 当作恢复手段。该命令不会重新入队：确认重放返回 \`ReplayNotProven\`，任务保持 recovering。操作员应清理现场后提交新任务。步骤见 docs/release-rollback.md。
@@ -93,104 +94,6 @@ yunqiagent state transition-goal <GOAL_ID> complete --outcome "已核对验收�
 - 完成了服务逻辑、协议与数据库的局部并发和恢复测试。跨机断电、长任务进程树、真实群消息、数小时／数天稳定性、生产内存与延迟指标待验证。
 - 查询减少了全库预览扫描，默认的远端工具定义缩短，数据库去重增加一次事务锁。尚无可以外推到生产负载的延迟、吞吐或 Token 成本数据。
 
-
-## 第二阶段进行记录（2026-11-28）
-
-- 以此工作树及现有未提交变更为基线。编辑前重跑工作区测试，得到 862 通过、0 失败、16 项默认跳过。记录中的 14 项真库用例加 2 项外部适配器用例，与这 16 项对应。原始“888 项”报告或执行命令尚未找到。归档源码的条件编译计数可重建 888，详见第二阶段验收。原归档中唯一缺失的测试名是旧 Linux 重领规则用例，上一阶段已用启动围栏用例接续。
-- 迁移 014 增加记忆修订和受保护事实的更正提议，015 增加授权检查、持久事件和经过核验的经验，016 增加作用域内的增量向量索引。001–013 的已发布迁移内容保持原样。
-- 认知队列的首个受控动作是核验被操作员授权的目标。仅相关世界事实及授权会话的少量相关记忆进入模型上下文。模型可调用 verify_goal 或保持安静，实际完成由事务核对最新的观察事实、授权和目标依赖。活动没有通知权限。
-- 反复运行的动作有两类。目标完成、经验落库和终态在同一事务提交，持久模型决策可以复用。旧 Life 活动可能产生外部副作用，其执行前领取持久槽位，丢失回执后保留 needs_review，避免自动重放。
-- Embedding 启用要求显式配置端点、模型版本和确切会话。索引由独立进程批量领取，在发起网络 I/O 前释放数据库锁。查询只有 650 ms 语义预算，失败后回到现有关键词检索。当前使用固定 1024 维 PostgreSQL 列，维度不匹配会记录错误并延后索引。
-- 阶段验证进度。已有迁移升级、记忆更正、向量换代和认知闭环用例通过隔离 PostgreSQL 加本机 HTTP 夹具。跨进程网络故障脚本及完整回归继续执行，结果记录于本节后续验收。
-
-### 第二阶段架构决策
-
-1. 认知授权绑定精确的事实键、期望值和可选会话。模型只负责判断语义是否相符。Rust 在事务内重新确认观察证据、事实版本、授权、依赖和租约。开放任意更新目标或直接信任模型声称完成都会扩大权限面，暂缓这两种设计。
-2. 以事件 ID 作为稳定关联 ID，每次领取产生新的 Trace ID。已持久化的模型决策可以重放核验，经验记录与完成动作同事务提交。Life tick 复用这个事件台账，外部副作用结果不明时进入 needs_review。此版本认知错误信封和 Trace ID 在新链路内持久化，旧 QQ、Hub、Master 与 Worker 仍主要使用各自的请求、任务和尝试 ID。
-3. 模型提出对已确认记忆的修改时生成待审提议。只有操作员纠正才替换已确认内容，旧内容进入历史。直接编辑模型的待核实笔记也会保留上一修订。相比推断语义冲突并自动覆盖，这个方案保留可信来源及回溯能力，代价是自动冲突识别范围限于已定位的旧条目。
-4. 向量索引租约与原始记忆同存 PostgreSQL。外部响应只能提交给原领取租约，编辑正文时会清空旧索引并使迟到结果失效。当前向量列固定 1024 维，每条记忆保留一个活动版本。更换模型时，后台查询只召回匹配已配置版本的向量。避免同时运行同一作用域的不同版本索引进程。
-5. Master 和 Worker 加入显式 --local-only 用于真实进程故障演练，明确限制为回环，仍逐 Worker 鉴权。普通入口保持 Tailnet 地址校验与 V2 线协议。旧版注册会收到明确拒绝，Worker 对已确认的拒绝退出。
-
-### 第二阶段验收
-
-- Windows 上执行 cargo fmt、cargo check、严格 cargo clippy、完整工作区测试及两程序构建。常规测试 871 通过、0 失败、20 项默认跳过。all-targets 列表为 890 项，普通命令还执行 1 项 doctest。
-- 归档测试源码有 889 条声明。按类 Unix 默认特性扣掉 1 项 Windows 专有用例、1 项默认关闭的 WASM 用例，并加 1 项 doctest，可重建 888。Windows 归档口径排除 16 项 Unix 专有和 1 项 WASM，再计 doctest，得到 873。上一阶段 Windows 的执行清单比归档增加 6 个测试名，其中 1 个接续了旧启动规则测试，净增 5 项，得到 Windows 实测库存 878 项，其中 862 执行、16 默认跳过。当前阶段恢复了 Worker 模块中被整体 Unix gate 排除的 9 项跨平台测试，保留仅使用 shell fixture 的用例条件。
-- PostgreSQL 17.12 与 pgvector 0.8.7，18 条用例各自使用全新测试库，全部通过。覆盖 001–011→016 迁移、重跑迁移、记忆纠正与历史隔离、版本化批量向量索引、维度错误、模型工具权限、保持安静、检查点恢复、用户前台抢占、上下文溢出压缩与既有 Master/Hub/Life 回归。
-- 循环调用使用真实 Rust 运行路径和 PostgreSQL。测试 Provider 经回环 HTTP 提供可控响应。额外执行各独立 CLI 进程，事实未到时零请求，事实写入后完成一次模型工具调用并持久化关闭目标。
-- 本机网络演练运行实际 Master 和 Worker 二进制，经回环 TCP 转发。执行中断开转发并终止 Master，Worker 仍将完成事件写入磁盘且数据库无回执。终止 Worker、重启双方并恢复网络后，任务验证成功。数据库只记录一次执行尝试、一个完成事件，隔离工作区只出现一次执行效果。Codex 进程由受控 JSONL 测试夹具替代，旧协议拒绝由独立旧版本握手夹具验证。
-- 相同任务的上下文溢出夹具中，压缩请求从 1008 字节降到 931 字节，减少 77 字节。缺少证据的核验为零模型调用，恢复已有核验决策也为零模型调用。生产 Token、缓存命中率和延迟尚无实测。新事件记录 Provider 回报的 prompt、completion、cached tokens，以及 HTTP 尝试次数和模型应答总耗时。
-
-### 入口与部署
-
-运行迁移 014–016 前，停止新的后台派发，核对未确认的 Worker 尝试和 Life 通知，备份数据库并留存旧版二进制。在独立恢复库中验迁移与回滚后再升级生产。回滚时先冻结派发并保全升级后产生的业务记录。把升级前快照恢复到独立实例，确认旧二进制和原迁移记录一致后再切换，避免旧 SQLx 校验因新增版本记录拒绝启动。升级后产生的事实、核验记录和未确认操作需要人工对账。
-
-~~~text
-yunqiagent migrate
-yunqiagent state add-goal "确认服务已就绪" --done-when "观察记录确认服务就绪"
-yunqiagent state authorize-check <GOAL_ID> --subject service:demo --predicate ready --equals true
-yunqiagent state observe service:demo ready --value true --evidence observed --source operator
-yunqiagent state process-check
-yunqiagent state check-status <GOAL_ID>
-yunqiagent state revoke-check <GOAL_ID>
-yunqiagent mem proposals --session <SESSION_KEY>
-yunqiagent mem correct <MEMORY_ID> --session <SESSION_KEY> --expected "旧值" --content "确认的新值"
-yunqiagent mem history <MEMORY_ID> --session <SESSION_KEY>
-yunqiagent mem index --watch
-~~~
-
-启用 Life 后，常驻调度会在 Full 模式且未处于勿扰时段消费授权事件。可选 --memory-session 指定唯一允许纳入上下文的会话。向量进程使用 YQ_EMBEDDING_URL、YQ_EMBEDDING_MODEL、YQ_EMBEDDING_VERSION、YQ_EMBEDDING_SESSION 和可选 YQ_EMBEDDING_TOKEN。应将这些配置限定在已获授权的 Provider 和会话。
-
-### 余项
-
-- 跨机器、真实模型、真实外部 Agent、生产消息送达和长时间压测均未验收。本机网络故障演练覆盖进程与重放协议，执行器依旧使用夹具。
-- 新认知运行时的已授权动作是核验已有目标。通用外部委托、结果反馈、自主目标创建、世界状态写入、更多事件源及跨服务 Trace 尚未统一接入。Life 旧探索仍保留独立决策逻辑，调度和持久槽位已共用。
-- 下一阶段优先把经过验证的外部执行结果纳入同一事件队列，并打通跨进程 Trace、结果核验、可重放标记及独立日预算。随后补全语义冲突检测、效果验证和真实模型成本对照。
-
-## 第二阶段续开发（2026-11-29）
-
-从当前工作树继续，已有的 V2 协议、014–016 迁移、认知核验和测试均保留。重新执行上一轮工作区测试，仍为 871 通过、20 条环境用例默认跳过。新代码沿原队列、工具和 Master 状态机接线。
-
-### 本轮状态与决策
-
-- **取消与恢复。** 对同一任务和尝试加行锁，取消与执行或核验回执按提交顺序结算。已请求取消的任务停止领取新的核验，Worker 可以终止正在运行的核验直接子进程。失联的核验在收不到回执时标记恢复中，后来仅接受对应尝试的独立回执。取消不回滚已经发生的效果，审计保留收到的执行回执及处置原因。
-- **分布式结果接入。** 操作员通过 state authorize-task-result 绑定已存在任务。迁移 017 把 Master 状态投影到保留命名空间 distributed-task:<TASK_ID>/outcome，追加世界事实修订，并在同一事务进入认知队列。成功结果须经过独立验收，核验前的执行完成、失败和取消均不会关闭目标。待核对状态保留任务关联和处置。普通事实写入和普通授权入口拒绝保留命名空间。
-- **关联和预算。** 分布式核验事件以任务 ID 作为 Correlation ID，Worker 尝试 ID 和认知每次领取的 Trace ID 各自保留。Master 与认知共享结构化故障记录。迁移 018 提供 PostgreSQL 核验请求预算，按 UTC 日执行，默认预留上限 32 个 HTTP 尝试。每次模型核验保守预留最多 2 个名额，预算不足时推迟到下一 UTC 日，保留事件重试次数。YQ_COGNITIVE_MODEL 可以指定当前 Provider 上的后台核验模型，缓存前缀保持稳定。
-- **记忆。** 迁移 019 支持操作员接纳或驳回更正提议。接纳前会核对作用域与原版本并保留旧修订，重复请求和过期的提议不会重新应用。混合检索排除余弦距离超过 0.60 的向量候选，关键词候选及来源可信度规则保留。017–019 追加执行，既有迁移未改。
-- **隔离。** 跟进验证使用同一台机器上的独立 PostgreSQL、实际 Master 和 Worker 进程及回环故障转发。测试执行器和模型响应使用夹具。用户的生产节点、数据库和消息渠道不在实施范围内。
-
-测试、升级和余项见本节后续记录。
-
-### 本轮验收与接续
-
-- 通过全工作区格式、编译、严格 Clippy 和二进制构建。最后一次全量回归 871 通过、0 失败、23 项默认跳过。首轮并行执行时，已有 SSE 配额切换用例报告了额外主路请求。该用例独立连续五次通过，串行重跑整套工作区测试通过，未修改此用例或其断言。
-- 21 条 PostgreSQL 集成用例各使用独立库并全部通过。覆盖 011→019 与重复迁移、核验取消在租约过期后接收迟到回执、操作员记忆提议作用域和版本校验、每日预算推迟且保留事件重试次数，以及此前的索引、核验、注意力和检查点回归。
-- 扩展 scripts/stage2_network_smoke.py 并复跑最终二进制。真实 Master 与 Worker 通过本机 TCP relay，Codex 和模型是夹具。覆盖协议拒绝、执行期间断线、双方重启与 outbox 重放、在线取消和离线取消后迟到执行回执。在线取消的执行夹具没有写入完成证明。离线取消保留工作区已写入的完成证明和对账记录，未派发核验，也未关闭绑定目标。
-- 已验证真正的任务结果→世界状态→认知事件→原生工具→目标与经验提交。普通观察入口无法覆盖分布式结果。目标暂停期间 Master 仍可发布结果，恢复目标后队列可以消费它。核验结果和取消审计以任务 ID 关联，保持原来的执行与认知尝试 Trace ID。
-
-~~~text
-yunqiagent migrate
-yunqiagent state authorize-task-result <GOAL_ID> --task <TASK_ID>
-yunqiagent state check-status <GOAL_ID>
-yunqiagent mem resolve-proposal <PROPOSAL_ID> accept --session <SESSION_KEY>
-yunqiagent mem resolve-proposal <PROPOSAL_ID> reject --session <SESSION_KEY>
-~~~
-
-升级需先备份并核对在途尝试，再应用 017–019。上节的独立备份恢复与回滚流程继续适用。模型核验的请求预算按 2 个名额预留，配置 0 或 1 会延后需要模型的核验。已保存决定的复核和确定性的安静结束不消耗模型预算。
-
-跨物理机器、真实 Provider 与执行器、全进程树终止、生产消息送达及长时间运行仍待验收。本轮统一了分布式取消、失联与认知故障记录，尚未扩展到全部服务和插件。下一轮可沿已接入的任务结果事件补授权委托、全链路追踪和真实目标工作流的原生工具，保持效果回执与验证事务分离。
-
-## 第三阶段续开发（2026-11-29）
-
-- 延续本工作树，保留 V2、现有认知队列和迁移 017–019。原基线并行测试复现了 HTTP 夹具曾记录额外连接的失败。测试仍断言实际 HTTP 请求次数。夹具已调整为收到完整请求后再计数，并明确结束响应输出流。
-- 迁移 020 加入按 Provider 路由和模型登记的实测能力。探针使用合成数据，要求原生工具、工具回执和下一轮原生确认。核验路由只使用近期通过探针的模型提供多轮读取。已有单次核验保持有限、严格的原生工具权限。
-- 用户指定的 LongCat-2.5 已在真实网关通过两轮探针。合成证据充足的流程完成目标，2 次模型调用，591 输入、59 输出 Token，Provider 报告缓存 0，模型耗时 7560 ms。合成证据不足的流程安静结束，2 次调用，611 输入、101 输出 Token，缓存 128，模型耗时 5906 ms。没有向消息平台发通知。
-- 新增长期运行措施包括默认 360 分钟 Life 定时周期、Worker 作业对象或进程组隔离，以及以绝对截止时间结束异常关闭 stdout 的进程。Windows 创建时先挂起，分配 Job 后再恢复，防止执行器启动时派生出未隔离进程。
-- 迁移 021 提供显式授权的跟进目标草案。草案持久化核对来源事实版本、目标状态、租约和授权。任何草案都由操作员审阅，草案本身不授予执行权限。
-
-### 第三阶段验收结论
-
-真实 LongCat-2.5 验收已覆盖两轮原生工具、核验成功、保持安静和授权草案。Codex 与 Claude Code 直接验收均写入准确证据。额外运行真实 Claude Code 的本机 Master/Worker 链路，Master 独立验收后，真实模型关闭了与该任务关联的目标。格式、严格 Clippy、工作区回归 873 项和独立 PostgreSQL 回归 21 项均通过，驻留调度另通过 23.140 秒短测。详细指标、已验证范围、复跑入口及升级与回滚步骤见 docs/stage3-acceptance.md。
-
 ## DIST-04 软件控制（2026-11-29）
 
 PR #1 的开发起点是 `9e600af77e9f316674c4871907585626b6e44e40`，只作为合入前的 `v2.0.0-dev` 标签目标，不是当前操作基线。当前操作基线是合并提交 `68014554ee8a3ffcf9a845d496ba3de97375e248`（短 `6801455`）。本轮只做能在工作区证明的三项控制，DIST-04 仍是部分修复，不是可发布基线。发布与回滚见 docs/release-rollback.md，soak 与跨机入口见 docs/soak-acceptance.md。
@@ -213,53 +116,13 @@ PR #1 的开发起点是 `9e600af77e9f316674c4871907585626b6e44e40`，只作为�
 
 `running`、`orphaned`、`recovered_unknown` 不在领取范围内。已有执行行的任务也不会因为状态仍显示 queued 而被再领一次。接管扫描仍按 pid 把未完成执行标成 recovered_unknown 或 orphaned，不重放。`--wait` 只对本条尚未开始的任务做本机验证，不扫其它队列，也不是默认路径。
 
-2026-12-09 补一片容量预留：路由把「已领取、还没回填执行器」的 `auto` 行按
-最坏情况算进每个候选的占用（`decide_executor` 的 `current_task` 排除自己的
-那一条），两个 Hub 不会再按同一份快照选中同一个单并发执行器。领取之后路由
-才发现全部候选并发已满时（`NoExecutorAvailable::capacity_only`），收回那条
-尚未启动的 `starting` 行（`HubStore::release_unstarted_claim`），任务留在
-`queued` 等下一轮，不再写成 `no_executor` 终态。这一步仍不是按执行器的原子
-预留：预留发生在领取之后，`hub_executions` 没有执行器维度的唯一约束；也没有
-改变 DIST-04 或 soak 的验收结论。
+2026-12-09 起容量语义：路由把「已领取、未回填执行器」的 `auto` 行按最坏情况计入候选占用，两个 Hub 不会按同一份快照选中同一个单并发执行器；领取后若全部候选并发已满（`NoExecutorAvailable::capacity_only`），收回尚未启动的 `starting` 行，任务留在 `queued`。监督协程在容量 advisory 锁内按优先序把 `starting` 行写成第一个仍有空位的执行器（`HubStore::reserve_executor_for_starting_claim`）。`hub_executions` 没有执行器维度的唯一约束，串行化靠 `pg_advisory_xact_lock(HUB_CAPACITY_ADVISORY_KEY)`。
 
-2026-12-09 再补一片按执行器的原子预留，针对 #48 评审指出的整批退回：
-轮询一次领走的 `auto` 条数若等于总并发（例如 codex-cli 上限 1 + opencode
-上限 2，三条 queued），每条路由都把另外两条未回填的 `auto` 行算进每个候选，
-于是全部判定并发已满并收回领取，下一轮重复，队列不再前进。现在评分只统计
-已经回填成具体执行器的活跃行。监督协程在与领取相同的容量 advisory 锁内，
-按路由优先序把这条 `starting` 行写成第一个仍有空位的执行器
-（`HubStore::reserve_executor_for_starting_claim`）。后到的预留会看到前一条
-已经写上的执行器，因此同一批会分别落到不同候选，而不是一起退回。锁内发现
-具体并发都已满时，仍收回尚未启动的 `starting` 行，任务留在 `queued`。
-收回失败会重试有限次数，减少「queued 却带着执行行、之后再也领不到」的窗口。
-`hub_executions` 仍然没有执行器维度的唯一约束，串行化靠这把 advisory 锁。
-仍是 `auto` 的活跃行，只有在执行行还是 `starting`、任务还是 `queued`、
-任务上的执行器也仍是 auto 时，才当成尚未预留的领取而不摊到候选上。
-旧监督协程可能已经启动适配器却没回填执行行；这类行按最坏情况计入每一个候选。
-这不改变 DIST-04 或 soak 的验收结论。
+`hub submit --wait` 在并发位满时轮询等待空位，不写终态或执行行，取消即退出等待；这只是本机验证用途。
 
-这一步没有任务工作台，也没有动态能力发现。
+工作台：`TaskStatus::ALL` 是唯一状态清单，`hub tasks` 遍历并显示失败原因，统一脱敏截断；`cmd_hub` 入口统一先跑幂等迁移，新库上只读子命令不再报缺表。`hub capacity` 输出来自 `Manager::capacity_snapshot()` 的静态注册快照（含 `snapshot_age_secs` / `stale` / `probe_status` / `adapter_maturity`）与未回填 auto 领取计数，另有 `--live` 只读实时探活（CLI 探路径版本、HTTP 探 `/global/health`，不写库）。`Hub::boot` 默认 60s 执行器心跳刷新健康项 `updated_at`，不覆盖人工 `enabled=false`。OpenCode / Hermes 因无真实上游二进制仍标为实验性适配器。
 
-2026-12-09 把 `hub submit --wait` 的满载语义定下来：并发位已满时不再立刻返回 `queued`，而是在 CLI 里轮询等空位，直到领到任务、任务被取消或进入其它终态；等待不写终态、不写执行行，Ctrl-C 只退出等待。首次满载在 stderr 提示一次。行为变更写进 [first-usable.md](first-usable.md)。回归护栏是 `yq-cli` 的真库用例 `hub_integration_tests::wait_submit_polls_for_a_free_slot_and_returns_on_cancel`（占满并发位 → 不返回也不写执行行；取消 → 收口为 cancelled；让位 → 真的领到），已接进 `db-tests.yml` 的一次性库，和存储层的 `capacity_claim_db::blocked_claim_succeeds_after_a_slot_frees` 一起覆盖。`--wait` 仍只是本机验证用途。
-
-2026-12-09 补了工作台的只读一侧。`hub tasks` 原先手写六种状态，把 `awaiting_approval`、`recovering`、`needs_review` 这三种恰好在崩溃接管后最需要人看一眼的任务静默漏掉；原因是状态清单散落在 CLI 里，状态机新增取值时没有任何东西会红。现在 `TaskStatus::ALL` 是唯一清单，`hub tasks` 遍历它，另加一列「说明」：有失败原因就显示原因（例如 `hub restart takeover: orphaned`），没有就退回目标前缀，统一过一遍 `yq-redact`、压成单行、按字符截断。`hub tasks --json` 仍是整行结构，不截断。
-
-2026-12-09 修掉工作台的一个开门就绊人的毛病：`hub executors` / `tasks` / `events` / `cancel` 以前都不跑迁移，只有 `scan` / `submit` / `retry` 跑。在一个刚建好、还没建表的新库上，这四个子命令会直接抛 SQL「relation "hub_tasks" does not exist」，而不是一句话说清。现在 `cmd_hub` 入口统一跑一次迁移（文件嵌在二进制里、幂等），再把动作分派给 `cmd_hub_on`。回归护栏是真库用例 `hub_integration_tests::hub_read_commands_migrate_a_fresh_database`：在用例里新建一个空库，走入口跑四个子命令，必须全部成功；已接进 `db-tests.yml`。
-
-2026-12-09 补了 HUB-01 的「动态能力发现」只读一侧：`hub capacity` 打印每个已登记执行器的类型、启用位、是否在路由白名单、并发上限、当前活跃（`starting` + `running` 执行行）与还能领几个，另外单列「未回填执行器的 auto 领取」——那是已经花掉、还没落到具体执行器的并发位。数据来自新增的 `Manager::capacity_snapshot()`，口径与领取事务里的 `CapacityLimits` 一致；它只读，不改状态、不占锁，也不参与派发决策（派发仍只认 `claim_unstarted_queued_within_capacity`）。上限来自路由策略常量，因为 `hub_executors` 没有并发列。`--json` 输出 `{executors, unassigned_auto_claims}`。单测 `capacity_snapshot_reports_limits_active_and_unassigned_claims` 覆盖上限/活跃/可用/不可路由执行器与未回填领取计数。这仍不是「能力发现」的全部：能力摘要与探测时间还没进这张表，工作台也还没有重驱动。
-
-2026-12-09 给 `hub capacity` 的每行补上 `path` / `version` / `registered_at` 三个字段（表头「版本 / 探测(UTC) / 路径」）。注册表是 `hub scan` 时的快照，二进制被删、升级或改名后它不会自己失效；只看「可用位」会把过时信息当成实时容量。探测时间让操作员能判断这份快照是否还可信。
-
-2026-12-15（B8 / GAP-13）补齐执行器心跳与 `hub_executions` 约束评估：
-- **实时心跳与只读探活**：`Hub::boot` 现启动常驻执行器心跳循环（`Manager::spawn_executor_heartbeat`，默认 60s），对已登记执行器执行有界探活并仅刷新健康执行器的 `hub_executors.updated_at`（不覆盖人工 `enabled=false`，也不自动删除不可达项）。`hub capacity` 默认模式显式标注为静态注册快照并输出 `snapshot_mode="static_registry_snapshot"`、`snapshot_age_secs`、`stale`（默认 300s 阈值）、`probe_status` 与 `adapter_maturity`；新增 `hub capacity --live` 只读实时探活模式（`snapshot_mode="live_probe"`，CLI 探路径/版本、HTTP 探 `/global/health`，绝不写库）。
-- **OpenCode / Hermes 实测清理与实验性边界**：清空 `crates/yq-hub/src/adapters/opencode.rs` 全部 9 处 `TODO-实测`，通过本地回环 HTTP+SSE 夹具锁定 `?directory=`、多行 `data:` 拼接、`:` 心跳注释、跨 `sessionID` 隔离、EOF 尾帧冲刷、`properties.delta`/`part.text` 与 `permission.updated/asked` 选项解析。由于当前宿主机未安装真实 `opencode` / `hermes` 上游可执行程序，OpenCode 与 Hermes 在 3.0.0 仍明确标注为**实验性**适配器（`registry::adapter_maturity` 分别返回 `experimental` / `experimental_worker_only`）。
-- **`hub_executions` DB 级唯一约束评估**：
-  1. **不能建立执行器维度唯一约束**（如 `UNIQUE (executor) WHERE state IN ('starting', 'running')`）：`RoutePolicy::concurrency_http = 2` 要求 `opencode` 合法并存 2 条活跃执行行；预留回填前允许并存多条 `executor = 'auto'` 的 `starting` 行；且显式指定执行器的提交按设计绕过自动并发策略。因此容量 N 的串行化继续由事务级 `pg_advisory_xact_lock(HUB_CAPACITY_ADVISORY_KEY)` 承担（已由 `capacity_claim_db` 4 项真库并发测试验证）。
-  2. **任务维度活跃唯一约束**（`UNIQUE (task_id) WHERE state IN ('starting', 'running')`）：生产写入已统一经 `claim_unstarted_in_tx`（先 `FOR UPDATE` 锁 `hub_tasks` 行再检查既有执行行）；3.0.0 迁移集已封板在 `001`–`029`（40/40 真库用例通过），故不在 3.0.0 追加额外迁移，保留为 3.0.x/3.1 可选的 `CREATE UNIQUE INDEX CONCURRENTLY` 纵深防御项。
-
-2026-12-09 补了第一个恢复动作：`hub retry --task-id <id>` 把一条已落终态的任务复制成新的 `queued` 任务——原行一行不改（失败原因、事件、执行行都留作证据），新任务 `payload.retry_of` 记来源、清空幂等键、默认只入队不启动。只允许 `failed` / `cancelled` / `needs_review`：`succeeded` 和在途状态直接拒绝；还有 `starting` / `running` / `recovered_unknown` 执行行时也拒绝（否则同一份工作区会同时跑两个 agent；`recovered_unknown` 恰恰是 pid 仍存活、Hub 无法重新附着的行，任务虽已标 `failed` 但进程没死，绝不能当死任务重试）。它不自动重放 `orphaned` / `recovered_unknown`（`orphaned` 行表示进程已死，本身不在存活检查里，`hub retry` 已可显式重试；`recovered_unknown` 要带确认开关，见下条），也没有重驱动（把接管留下的行拉回队列）与动态能力发现（执行器实时容量与可用性快照）。它不改变 DIST-04：当前适配器仍是 unproven，不自动重放未证明的执行，真实断电、soak 和跨机掉电仍未验收。
-
-2026-12-09 给 HUB-01 补上重驱动的一侧：`hub retry --task-id <id> --process-dead-confirmed`。接管扫描留下 `recovered_unknown` 时，pid 仍存活、Hub 无法重新附着，任务被诚实标成 `failed`，默认拒绝重试（否则同一工作区会同时跑两个 agent）。操作员确认那个进程确实不在之后，带这个开关才放行：放行前还会在本机再实测一次 pid，探到存活就拒绝并指出 pid（确认不能覆盖实测）；`starting` / `running` 永远不被这个开关解锁。原任务仍然一行不改——`recovered_unknown` 执行行留在库里作证据，新任务 `payload` 记 `retry_of` 与 `retry_confirmed_process_dead: true`，`--json` 输出 `replayed_recovered_unknown`。它只重驱动「已确认进程退出」的那一条，`orphaned` 本来就可用 `hub retry` 直接重试；仍不做自动重放。
+恢复：`hub retry --task-id <id>` 把 `failed` / `cancelled` / `needs_review` 复制成新的 `queued` 任务（记 `retry_of`），原行保留为证据；`succeeded`、在途状态以及有 `starting` / `running` / `recovered_unknown` 执行行时拒绝。`--process-dead-confirmed` 仅用于 `recovered_unknown`，放行前实测 pid，确认不能覆盖实测。`orphaned` 可直接重试；不自动重放未证明的执行器。
 
 ### wasmtime 27 → 51（WASI preview1）升级（2026-12-09）
 

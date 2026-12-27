@@ -73,7 +73,7 @@ impl AppState {
                 self.stream_buffer.clear();
                 self.notice = Some(error);
             }
-            // 收件箱通知直接落进对话：用户不必再跑 `yq notices` 才看得到它想说的话。
+            // 收件箱通知直接落进对话：用户不必再跑 `yq notices`。
             TuiEvent::Notice(text) => {
                 if !text.trim().is_empty() {
                     self.messages.push((NOTICE_ROLE.into(), text));

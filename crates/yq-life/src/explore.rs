@@ -3,7 +3,7 @@
 
 //! 只读探索内核：白名单抓取 + 注入中和。
 //!
-//! 安全边界（任务书硬约束）：
+//! 安全边界（硬约束）：
 //!   · **GET only**——本模块绝不向外部发 POST/PUT/DELETE（HTTP 方法硬编码 GET，
 //!     reqwest 请求构造器不暴露 body）；
 //!   · 域名白名单（config 可扩；后缀匹配，含子域）；scheme 只允许 http/https；

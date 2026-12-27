@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BUSL-1.1
 // Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
 
-//! yq-usage —— Usage Center 数据层（任务书 P4）。
+//! yq-usage —— Usage Center 数据层。
 //!
 //! 职责边界：
 //!   · 010_usage.sql 三表（usage_records / quota_snapshots / pricing）的读写

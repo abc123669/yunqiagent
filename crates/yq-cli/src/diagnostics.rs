@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BUSL-1.1
 // Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
 
-//! 跨通道统一错误分类、脱敏与 Correlation ID 回执构造（GAP-07 / ERR-01）。
+//! 跨通道统一错误分类、脱敏与 Correlation ID 回执构造。
 //!
 //! 收口 REPL / Gateway / QQ / Hub / Agent 的错误归类与脱敏：
 //! 1. 优先沿 `anyhow::Error::chain()` 做精确强类型 downcast 分类；
@@ -108,7 +108,7 @@ pub fn format_repl_error_receipt(
 /// QQ（OneBot / 官方 QQ）错误回执格式化（保持场内人设）。
 ///
 /// **关联 ID 只进日志与结构化回执，不再拼进用户可见正文**：
-/// 之前是 `"{正文} [cid:xxxx]"`，用户看到的是一串莫名其妙的中括号噪声。
+/// 直接拼 `[cid:xxxx]` 会让用户看到一串中括号噪声。
 /// 反查日志仍然用 receipt.correlation_id（日志里本来就会打）。
 pub fn format_qq_error_receipt(
     err: &anyhow::Error,

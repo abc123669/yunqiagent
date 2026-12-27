@@ -271,7 +271,7 @@ fn split_sensitive_assignment(word: &str) -> Option<(&str, &str)> {
                 None => &[],
             };
             let mut left_sensitive = sensitive_key_bytes(candidate);
-            // PR #11 把键收成紧邻分隔符的标识符后，点号或斜杠后面的裸 key
+            // 键收成紧邻分隔符的标识符后，点号或斜杠后面的裸 key
             // （primary.key=value、/var/key=abc）也会命中敏感键 key，整个词
             // 被换成 [REDACTED]。裸 key 只有在它本身就是这个键时才算凭据。
             // password/token/secret 这类更具体的键不受影响。

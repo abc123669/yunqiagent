@@ -3,7 +3,7 @@
 
 //! yq-hub —— Unified Agent Hub 最小可用核心（本机直管路径）。
 //!
-//! 组成（对应 P1 任务书）：
+//! 组成：
 //!   · [`registry`]：PATH 探测 codex/claude/hermes/opencode → `hub_executors`；
 //!   · [`adapters`]：实现 `yq_distributed::executor::AgentExecutor`
 //!     （唯一 Adapter 抽象，**不另造类型**）—— Codex CLI 进程版 +
@@ -16,7 +16,7 @@
 //!   · [`store`]：四表读写（008_agent_hub.sql），PgStore + InMemoryStore
 //!     （逻辑层测试无库可跑；真实库测试标 `#[ignore]` + YQ_TEST_DATABASE_URL，
 //!     对齐 yq-master 现有做法）；
-//!   · [`routing`]（P2）：Hub 智能路由**规则优先层**——硬过滤（离线/禁用/
+//!   · [`routing`]：Hub 智能路由**规则优先层**——硬过滤（离线/禁用/
 //!     并发满/workspace 不受信）+ 软评分（能力匹配、空闲、真实历史成功率、
 //!     同类粘性），纯函数可单测；`spawn_task` 未指定执行器（`auto`/空）时在
 //!     执行协程内自动选择，理由以中文写进 `routed` 事件与 `payload.routing`；

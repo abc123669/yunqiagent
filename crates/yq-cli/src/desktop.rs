@@ -123,7 +123,7 @@ async fn request() -> Result<()> {
         boundary,
     )?;
     crate::announce_workspace_boundary(&agent);
-    // P4 采集：scope 用本次请求的会话 UUID（与 sessions 归档同一 id）
+    // 用量采集：scope 用本次请求的会话 UUID（与 sessions 归档同一 id）
     if usage_on {
         agent.set_usage_recorder(crate::usage_cli::make_companion_recorder(
             pool.clone(),

@@ -16,7 +16,7 @@ pub const CORRELATION_ID_ENV: &str = "YQ_CORRELATION_ID";
 /// `CorrelationId` 合法字符长度上限（防御超长 Header/日志注入）。
 pub const MAX_CORRELATION_ID_LEN: usize = 128;
 
-/// 统一错误分类（ERR-01 / GAP-07）：覆盖核心、数据库、LLM、Gateway、Hub、Master 与 Worker。
+/// 统一错误分类：覆盖核心、数据库、LLM、Gateway、Hub、Master 与 Worker。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorCategory {

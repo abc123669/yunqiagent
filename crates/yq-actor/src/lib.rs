@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BUSL-1.1
 // Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
 
-//! `yq-actor` —— YunqiAgent 极致扮演与双轨架构引擎。
+//! `yq-actor` —— YunqiAgent 扮演与双轨架构引擎。
 //!
 //! 将「伙伴感」工程化为七个解耦、可测试、对 KV-cache 友好的模块：
 //! 1. [`router`]：表里分离双轨意图路由与结果双态输出；

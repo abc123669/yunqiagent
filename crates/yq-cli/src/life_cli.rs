@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BUSL-1.1
 // Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
 
-//! yunqiagent `life` —— Life Loop（心迹）在 CLI 侧的接线层（任务书 P3 §5）。
+//! yunqiagent `life` —— Life Loop（心迹）在 CLI 侧的接线层。
 //!
 //! ## 为什么单独成模块
 //! 接线包含四件事：`[life]` 配置段、`life` 子命令族、serve 启动接线、
@@ -841,7 +841,7 @@ impl LifeNotifier {
                     _ => {
                         let Some(gid) = crate::events_group_cache() else {
                             // 没有目标群时至少落到本地收件箱：终端用户不该因为没配群就
-                            // 永远看不到它想说的话。
+                            // 看不到通知。
                             tracing::debug!(
                                 "心迹分享未投递（未配置 YQ_HEARTBEAT_GROUP），改投本地收件箱"
                             );
@@ -1102,7 +1102,7 @@ fn build_serve_loop(
     Arc::new(life)
 }
 
-/// serve / serve-official 启动接线（任务书 §5 第 3 点）。
+/// serve / serve-official 启动接线。
 ///
 /// 返回注入用的句柄：`[life].enabled=false` → `None`（零 DB IO、零 task、
 /// 零成本），与 `spawn_hub_boot` 的关闭态纪律一致。开启时先跑 009 迁移

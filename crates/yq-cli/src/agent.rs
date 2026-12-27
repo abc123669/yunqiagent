@@ -39,7 +39,7 @@ pub struct AgentConfig {
     ///
     /// 防止模型陷入工具循环导致烧钱。达到上限后强制要求最终答复。
     ///
-    /// **取值经验**（2026-10-05 实测）：5 轮**不够**完成"建项目 + 写多文件 +
+    /// **取值经验**：5 轮**不够**完成"建项目 + 写多文件 +
     /// 编译验证"这类任务（模型会写完代码但没轮次跑测试）。默认 **80**，
     /// 可用环境变量 `YQ_MAX_ITERATIONS` 覆盖。
     ///
@@ -592,12 +592,12 @@ pub struct Agent {
     /// 经 `append_tool` 挂载到当前会话的动态渠道工具定义（仅进动态区上下文与原生 tools，
     /// 绝不改动固定区 `0..=12` 前缀字节）。
     dynamic_tools: Vec<yq_core::tools::ToolDefinition>,
-    /// 可选的持久化检查点（P0 可靠性）。
+    /// 可选的持久化检查点。
     ///
     /// 未启用时为 `None`，Agent 行为完全不变。启用后每次工具调用完成都会
     /// fsync 一条检查点，进程崩溃后可从最后一条完整记录恢复「已完成的操作」。
     checkpoint: Arc<std::sync::Mutex<Option<crate::checkpoint::CheckpointStore>>>,
-    /// companion 用量采集回调（P4 Usage Center 接线，见 `usage_cli`）。
+    /// companion 用量采集回调（Usage Center 接线，见 `usage_cli`）。
     ///
     /// `None` = 不采集（`[usage].enabled=false` 或该路径未接线）。
     /// 回调实现是 **fire-and-forget**：内部 `tokio::spawn` 落库后立即返回，
@@ -632,7 +632,7 @@ impl UsageStats {
 
 /// 单个用户回合（一次 `respond`，含内部多轮工具循环）的用量累积器。
 ///
-/// P4 采集的口径地基：三个分量各自独立记账——
+/// 用量采集的口径地基：三个分量各自独立记账——
 ///   · 输入：各轮上游 `usage.prompt_tokens` 之和（每次 API 调用都按完整
 ///     prompt 计费，逐轮相加即真实账单口径）；
 ///   · 输出：真实回执轮进 `output_real`，无 usage 轮进 `output_est`
@@ -720,7 +720,7 @@ impl Agent {
     /// `Some` 时委派真提交并立即返回任务号，`None` 时保持诚实占位失败。
     /// 回调是 `Arc` 闭包（持 hub 句柄），跨会话共享安全。
     ///
-    /// **共享资源（P0）**：`shared` 给出进程级共享的 LLM 连接池与备份队列；
+    /// **共享资源**：`shared` 给出进程级共享的 LLM 连接池与备份队列；
     /// 传 `None` 时自建（REPL / TUI / Desktop 等单会话路径）。
     /// 注意：**配置（模型）仍按实例独立** —— `/model` 只改本会话，
     /// 共享的只是重的那部分（连接池、备份 worker）。
@@ -754,7 +754,7 @@ impl Agent {
         // 单独指向一条隧道/远端库：只影响 distributed_task 的 MasterStore，
         // 记忆/会话/审计/采集仍走本机 `pool`（不迁数据、不串库）。
         //
-        // P0：分布式池**全进程一份**（共享资源里建好），
+        // 分布式池**全进程一份**（共享资源里建好），
         // 不再每会话建一个（200 会话 → 200 个池 / 理论 800 条连接）。
         // 未配置该环境变量时为 None → 回退本机库，语义与从前一致。
         let distributed_pool = match &shared {
@@ -1107,7 +1107,7 @@ impl Agent {
         // ── 第三道闸：体积预检 ──
         //
         // 即使路径判定合法，也不该盲目备份大目录 ——
-        // 2026-10-05 事故中，一个误判的 `/` 就产生了 1.28GB 备份并撑爆磁盘。
+        // 一个误判的 `/` 会产生 1.28GB 备份并撑爆磁盘。
         // 因此超过阈值的目标直接跳过（宁可不回滚，不可撑爆盘）。
         if let Some(mb) = dir_size_mb(&target_path).await {
             if mb > MAX_BACKUP_TARGET_MB {
@@ -1214,7 +1214,7 @@ impl Agent {
         Ok(())
     }
 
-    /// 为本实例接线 companion 用量采集回调（P4）。
+    /// 为本实例接线 companion 用量采集回调。
     ///
     /// 与 `enable_checkpoint` 同一章法：未接线时行为完全不变；接线后
     /// 每个用户回合结束（`respond` 收尾）调用一次回调。回调实现必须
@@ -1659,7 +1659,7 @@ impl Agent {
 
         // ── 原始任务**只进历史一次**（关键修复）──
         //
-        // 2026-10-05 对照评测踩到的坑：原实现每轮都把 `user` 当参数传给
+        // 原实现每轮都把 `user` 当参数传给
         // `build_chat_request`，而那个函数会无条件把它追加为**最后一条消息**。
         // 结果每轮 messages 末尾都重复出现原始任务，模型被"重置"，
         // 反复重述计划、陷入循环（实测同一模型在 DSH 上顺利完成任务）。
@@ -1696,7 +1696,7 @@ impl Agent {
         let mut emergency_compacted = false;
         let mut output_tokens_used = 0u64;
         let mut output_budget_estimated = false;
-        // P4 采集：本回合（一次 respond 全程）的用量累积器，
+        // 用量采集：本回合（一次 respond 全程）的用量累积器，
         // 循环收尾处结算进 usage_recorder（fire-and-forget）。
         let mut turn_usage = TurnUsageAccumulator::default();
         // 本轮内被回合循环消费掉的插入消息（收尾时随 AgentReply 返回，供补账）。
@@ -2107,7 +2107,7 @@ impl Agent {
                 //
                 // 但要警惕：回复里**出现了 tool_call 标签却解析失败**的情况。
                 // 这说明模型想调工具但格式有问题，必须回灌错误让它重试，
-                // 否则它会误以为任务已完成（2026-10-05 实测踩到的坑）。
+                // 否则它会误以为任务已完成。
                 if contains_tool_call_markup(&text) {
                     let (count, should_stop) = advance_malformed_rounds(malformed_rounds, true);
                     malformed_rounds = count;
@@ -2147,7 +2147,7 @@ impl Agent {
 
                     // 按真实原因回灌：截断场景下说「输出被截断了，请缩短」，
                     // 别再灌「JSON 格式错误」——模型改不了根本不存在的格式问题
-                    //（2026-10-11 线上事故：截断被误判为格式错误，连撞三次南墙）。
+                    //（截断被误判为格式错误，连撞三次南墙）。
                     let retry_hint = if is_truncated {
                         "【系统提示】你上一条输出被截断了（达到了 token 数量上限），\
                          其中的 <tool_call> 块不完整，无法被解析。\n\
@@ -2955,7 +2955,7 @@ impl Agent {
 ///      （都会覆盖原文件，必须备份）
 ///   3. **真正的**输出重定向
 ///
-/// ## 2026-10-05 事故复盘（重要）
+/// ## 事故复盘
 ///
 /// 原实现用 `seg.contains('>')` 判断重定向，结果把 **`2>/dev/null`**
 /// （丢弃错误输出，纯只读操作）误判为"写入"，进而在 `du -xh / 2>/dev/null`
@@ -3204,7 +3204,7 @@ pub fn is_backupable_path(p: &std::path::Path) -> bool {
 /// 单个备份目标的体积上限（MB）。
 ///
 /// 超过即跳过备份（宁可不回滚，也不撑爆磁盘）。
-/// 参考：2026-10-05 误备份 `/` 产生了 1.28GB 产物，直接吃满 29G 系统盘。
+/// 参考：误备份 `/` 会产生 1.28GB 产物，直接吃满 29G 系统盘。
 pub const MAX_BACKUP_TARGET_MB: u64 = 100;
 
 /// 目录递归遍历的**条目数预算**（默认值）。
@@ -3346,7 +3346,7 @@ fn dir_size_mb_bounded(
 
 /// 单个工具结果进入上下文的最大字符数。
 ///
-/// ## 为什么必须截断（2026-10-05 对照评测的教训）
+/// ## 为什么必须截断
 ///
 /// 评测中同一个模型（LongCat）在 DSH 上顺利完成 13 个测试的项目，
 /// 在我们框架上却陷入「反复重述计划 + 幻觉」。
@@ -3678,7 +3678,7 @@ pub fn format_tool_notice(tool: &str, args_summary: &str, ok: bool) -> String {
 /// 2. DeepSeek 原生 **DSML** 格式：
 ///    `<DSML invoke name="read"><DSML parameter name="path">/a</DSML parameter></DSML invoke>`
 ///    （标记分隔符是全角竖线 U+FF5C）
-/// 3. **LongCat 原生格式**（2026-10-05 实测）：
+/// 3. **LongCat 原生格式**：
 ///    ```text
 ///    <longcat_tool_call>bash
 ///    <longcat_arg_key>command</longcat_arg_key>
@@ -3709,11 +3709,11 @@ pub fn parse_tool_calls(text: &str) -> Vec<RawToolCall> {
 /// never be presented to the user as a normal answer.
 ///
 /// 这份名单必须覆盖**所有**已接入的格式标记：漏掉一个，用户就会看到一次
-/// 原样外泄的机器调用串（2026-12-19 线上事故）。新增格式时两处都要改：
+/// 原样外泄的机器调用串。新增格式时两处都要改：
 /// 解析器 + 本表。
 fn contains_tool_call_markup(text: &str) -> bool {
     const MARKERS: [&str; 32] = [
-        // 项目文本协议 + 方括号变体（2026-12-19 线上实测）
+        // 项目文本协议 + 方括号变体
         "<tool_call>",
         "[TOOL_CALL]",
         // LongCat 原生（成对检测见 contains_longcat_block）
@@ -3886,7 +3886,7 @@ fn parse_text_protocol_calls(text: &str) -> Vec<RawToolCall> {
         let Some(end_rel) = text[start..].find(CLOSE) else {
             // 未闭合（多半是输出被 token 上限腰斩）：
             // **不能**因为最后一块截断就丢弃之前已完整解析的调用 ——
-            // 2026-10-11 线上事故：模型输出 2 个完整调用 + 1 个截断块，
+            // 模型输出 2 个完整调用 + 1 个截断块时，
             // 旧逻辑 break 丢掉全部，导致前 2 个合法调用陪葬。
             saw_unclosed = true;
             tracing::warn!(
@@ -3934,7 +3934,7 @@ fn parse_text_protocol_calls(text: &str) -> Vec<RawToolCall> {
     out
 }
 
-/// 解析 `[TOOL_CALL] {json}` 变体（2026-12-19 线上实测：模型/网关会输出方括号形式）。
+/// 解析 `[TOOL_CALL] {json}` 变体（模型/网关会输出方括号形式）。
 ///
 /// 语义与 `<tool_call>…</tool_call>` 完全一致：标记后紧跟一个 JSON 对象，
 /// 对象里是 `{"tool": "...", "arguments": {...}}`。用括号配平而不是「取到第一个 `}`」，
@@ -4005,12 +4005,12 @@ fn parse_bracket_tool_calls(text: &str) -> Vec<RawToolCall> {
 }
 
 // ══════════════════════════════════════════════════════════════
-// 各家大模型的原生工具调用格式（2026-12-19 调研后全量接入）
+// 各家大模型的原生工具调用格式
 //
 // 背景：网关后面挂的可能是任意一家的模型，而各家训练时用的**文本**协议并不
 // 统一。此前只认本项目 text-protocol / LongCat / DeepSeek DSML 三种，模型一旦
 // 冒出第 4 种写法就会因为「解析不出」而被当成最终答复原样发给用户
-// （2026-12-19 线上事故：方括号 TOOL_CALL 形式直接糊进群聊）。
+// （方括号 TOOL_CALL 形式会直接糊进群聊）。
 //
 // 两条铁律：
 //   1. **认不出也要拦住**：所有已知标记登记在 TOOL_MARKUP_MARKERS，只要出现
@@ -5132,7 +5132,7 @@ fn strip_tool_blocks(text: &str) -> String {
 
 /// 解析单个工具调用块，带 **JSON 容错修复**。
 ///
-/// ## 为什么需要修复（2026-10-05 实测）
+/// ## 为什么需要修复
 ///
 /// 模型在 `content` 字段里写多行代码时，会直接输出**真实换行**而不是 `\n` 转义：
 ///
@@ -5162,7 +5162,7 @@ fn parse_tool_call_payload(payload: &str) -> Result<RawToolCall, String> {
 
 /// 修复 JSON 字符串内**非法的反斜杠转义**。
 ///
-/// ## 为什么需要（2026-10-07 生产实测）
+/// ## 为什么需要
 ///
 /// 模型写 Python 时会把正则原样塞进 `content`：
 ///
@@ -5617,7 +5617,7 @@ mod tests {
         assert!(contains_tool_call_markup(text));
     }
 
-    // ── 各家原生格式回归（2026-12-19 调研接入）─────────────────────
+    // ── 各家原生格式回归 ─────────────────────
     //
     // 每一条样本都来自对应模型/推理框架的公开模板，不是编的。
     // 目的：任何一家的写法换到网关后面都能被认出来执行；
@@ -5929,7 +5929,7 @@ mod tests {
         assert!(calls[0].arguments.is_null());
     }
 
-    /// 核心回归：模型在 content 里写**真实换行**的多行代码（实测踩到的坑）。
+    /// 模型在 content 里写**真实换行**的多行代码。
     #[test]
     fn repairs_raw_newlines_inside_string() {
         let text = "<tool_call>{\"tool\":\"write\",\"arguments\":{\"path\":\"/tmp/x.rs\",\"content\":\"第一行\n第二行\n第三行\"}}</tool_call>";
@@ -5984,7 +5984,7 @@ mod tests {
         assert_eq!(fixed, r#"{"c":"a\nb\rc\td"}"#);
     }
 
-    // ── 非法 JSON 转义修复（2026-10-07 生产事故）──
+    // ── 非法 JSON 转义修复 ──
     //
     // 模型写 Python 正则时输出 `\d`，在 JSON 里是非法转义，严格解析必然失败。
     // 曾经的宽松解析只修裸控制字符，于是**含正则的文件一律写不进去**：
@@ -6096,7 +6096,7 @@ mod tests {
         assert!(content.contains(r"\d{3}"), "实际: {content:?}");
     }
 
-    // ── DSML 兼容（2026-10-05：DeepSeek 系模型会混用原生格式）──
+    // ── DSML 兼容（DeepSeek 系模型会混用原生格式）──
 
     /// 构造全角竖线的 DSML 标记，避免测试源码里出现裸标记。
     fn dsml(s: &str) -> String {
@@ -6210,7 +6210,7 @@ mod tests {
         assert!(parse_tool_calls(text).is_empty());
     }
 
-    // ── LongCat 原生格式（2026-10-05 实测抓到的真实输出）──
+    // ── LongCat 原生格式（实测抓到的真实输出）──
 
     #[test]
     fn parses_longcat_native_format() {
@@ -6252,7 +6252,7 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].tool, "read");
     }
-    // ── 工具结果截断与循环检测（2026-10-05 对照评测的教训）──
+    // ── 工具结果截断与循环检测 ──
 
     #[test]
     fn tool_result_under_limit_is_unchanged() {
@@ -6346,7 +6346,7 @@ mod tests {
         assert!(MAX_TOOL_RESULT_CHARS <= 8000, "太大会让噪声淹没模型");
     }
 
-    // ── 动态区封顶（回归测试，2026-10-06）──
+    // ── 动态区封顶 ──
 
     fn hist(n: usize) -> Vec<Message> {
         (0..n).map(|i| Message::user(format!("m{i}"))).collect()
@@ -6440,7 +6440,7 @@ mod tests {
         assert!(MAX_WORKING_HISTORY <= 60, "太大：80 轮迭代下封顶失去意义");
     }
 
-    // ── R2：组结构感知的裁剪（原生 tool 协议回归）────────────────
+    // ── 组结构感知的裁剪（原生 tool 协议回归）────────────────
     //
     // 上面 8 个用例**全部只造 user 消息** —— 这正是当初的盲区：
     // 真实的 working_history 在原生协议下是
@@ -7120,7 +7120,7 @@ mod tests {
         );
     }
 
-    // ── 截断场景：部分解析救回完整调用（2026-10-11 线上事故回归测试）──
+    // ── 截断场景：部分解析救回完整调用 ──
 
     #[test]
     fn partial_parse_rescues_complete_calls_before_truncated_one() {
@@ -7182,7 +7182,7 @@ mod tests {
     }
 
     // ════════════════════════════════════════════════════════════
-    // 原生协议 / 并行执行 / 无进展检测（2026-10-11 接线新增）
+    // 原生协议 / 并行执行 / 无进展检测
     // ════════════════════════════════════════════════════════════
 
     // ── 原生协议转换 ──
@@ -7215,7 +7215,7 @@ mod tests {
         assert!(parse_native_arguments("{不是JSON").is_err());
     }
 
-    /// 修复 4：原生通道与文本协议共享同一套非法转义修复。
+    /// 原生通道与文本协议共享同一套非法转义修复。
     ///
     /// 模型写含正则的文件时，原生 `arguments` 里会出现 `\d`（JSON 非法转义）。
     /// 若原生路径只修控制字符不修非法转义，就会解析失败走 preset 错误，
@@ -7229,7 +7229,7 @@ mod tests {
         assert!(content.contains(r"\d"), "正则原文应保留，实际: {content:?}");
     }
 
-    /// 修复 4 补充：`parse_json_with_repairs` 的两阶段修复不得二次转义合法转义。
+    /// `parse_json_with_repairs` 的两阶段修复不得二次转义合法转义。
     #[test]
     fn json_with_repairs_keeps_legal_escapes_intact() {
         let clean = r#"{"a":"b\nc","d":"e\\f","g":"\"h\""}"#;
@@ -7239,7 +7239,7 @@ mod tests {
         assert_eq!(v["g"].as_str().unwrap(), "\"h\"");
     }
 
-    /// 修复 1：流式路径的工具协议兼容降级判据 —— 只认握手期 400/422 工具
+    /// 流式路径的工具协议兼容降级判据 —— 只认握手期 400/422 工具
     /// schema 拒绝，流开始后的传输错误绝不降级重放。
     #[test]
     fn stream_downgrade_only_for_handshake_tool_compatibility_error() {
@@ -7282,7 +7282,7 @@ mod tests {
         assert!(!is_downgradeable_stream_error(&other));
     }
 
-    /// 修复 2：malformed_rounds 是**连续**计数 —— 中间只要成功一次就归零。
+    /// malformed_rounds 是**连续**计数 —— 中间只要成功一次就归零。
     #[test]
     fn malformed_rounds_counts_consecutive_failures_only() {
         // 连续 3 次 malformed 才熔断
@@ -7325,7 +7325,7 @@ mod tests {
         assert!(!bash_requires_snapshot("ls -la 2>/dev/null"));
     }
 
-    // ── 修复 3：sed -i / perl -i 就地编辑的备份覆盖 ──
+    // ── sed -i / perl -i 就地编辑的备份覆盖 ──
 
     /// `sed -i` / `perl -i` 会就地覆盖原文件，必须触发快照判定。
     #[test]
@@ -7416,7 +7416,7 @@ mod tests {
         assert_eq!(clamp_output_token_cap(16_384, 0), 0);
     }
 
-    // ── P4 采集：回合用量累积器（TurnUsageAccumulator）──
+    // ── 用量采集：回合用量累积器（TurnUsageAccumulator）──
 
     #[test]
     fn turn_accumulator_empty_turn_produces_no_record() {
@@ -7686,7 +7686,7 @@ mod tests {
         assert_eq!(ToolProtocol::default(), ToolProtocol::Auto);
     }
 
-    // ── B23-A：默认过程播报静默（只报失败）/ verbose 全量播报 ──
+    // ── 默认过程播报静默（只报失败）/ verbose 全量播报 ──
 
     #[test]
     fn round_progress_default_mode_silences_successful_tools() {

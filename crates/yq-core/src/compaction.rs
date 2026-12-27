@@ -1980,7 +1980,7 @@ pub fn deterministic_fallback_compact(plan: &CompactionPlan, max_summary_chars: 
                 Role::System => {}
             }
 
-            // 抓取路径、错误码、端口号、模块符号作为上下文锚点（跨代永保）
+            // 抓取路径、错误码、端口号、模块符号作为上下文锚点
             for anchor in extract_entity_anchors(main_body) {
                 if summary.entities.len() < 24 {
                     push_unique_item(&mut summary.entities, anchor);

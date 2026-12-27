@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BUSL-1.1
 // Copyright (c) 2026 云栖 (YunqiAgent). See LICENSE and LICENSE-NOTICE.
 
-//! Hub 智能路由（P2 第一期：规则优先层，纯函数为主，全部可单测）。
+//! Hub 智能路由（规则优先层，纯函数为主，全部可单测）。
 //!
 //! 设计纪律：
 //!   · **纯函数**：[`route`] 不做任何 IO。执行器在线性、活跃并发、历史成绩
@@ -184,7 +184,7 @@ const KEYWORDS: &[(TaskKind, &[&str])] = &[
 ];
 
 /// 关键词 → 类别（纯函数，ASCII 部分大小写不敏感；中英文均可）。
-/// 出处：任务书「规则优先，第一期不接 LLM 分类器」。判不出来返回
+/// 规则优先，不接 LLM 分类器；判不出来返回
 /// [`TaskKind::Generic`]，此时不附加任何能力需求（不臆造）。
 pub fn detect_task_kind(goal: &str) -> TaskKind {
     let text = goal.to_lowercase();
@@ -271,7 +271,7 @@ impl WorkspaceStatus {
     }
 
     /// 显式指定路径专用：只有「不受信」才阻断（安全边界不因偏好让路）；
-    /// 「不存在/不可访问」降级为**告警理由**——沿用 P1 提交语义（目录问题由
+    /// 「不存在/不可访问」降级为**告警理由**——沿用既有提交语义（目录问题由
     /// 执行器侧真实报错上报），避免在本机路径上改变既有行为。
     pub fn explicit_block(&self) -> Option<String> {
         match self {
@@ -792,7 +792,7 @@ pub fn route(
             });
         }
         // 显式指定的 workspace 告警：「不受信」已在入口阻断；「不存在」
-        // 降级为理由（保持 P1 提交语义：目录问题由执行器侧真实报错上报）。
+        // 降级为理由（保持既有提交语义：目录问题由执行器侧真实报错上报）。
         let mut reasons = vec![format!(
             "用户显式指定执行器 {}，跳过评分直选",
             candidate.name

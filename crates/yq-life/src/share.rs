@@ -3,7 +3,7 @@
 
 //! 分享门禁：候选 → **确定性**管道 → Sent | Defer | Discard。
 //!
-//! 纪律（任务书）：门禁是 **Rust 算的**，不信模型自评。规则顺序即优先级：
+//! 纪律：门禁是 **Rust 算的**，不信模型自评。规则顺序即优先级：
 //!   1. mode：paused / explore_only → 全丢（mode_blocked）；alerts_only → 只放
 //!      novelty ≥ alert_threshold 的（低价值 discard: low_value）；
 //!   2. 人设禁忌词：文案里出现人格里明令禁止的词 → discard 'persona_taboo'；
