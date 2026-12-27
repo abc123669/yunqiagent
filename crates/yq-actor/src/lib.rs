@@ -13,16 +13,28 @@
 //! 7. [`anti_ooc`]：Anti-OOC 系统异常拦截与场内兜底。
 
 pub mod anti_ooc;
+pub mod autobiography;
+pub mod companion_eval;
 pub mod dramatic_memory;
 pub mod presence;
 pub mod relationship;
 pub mod rhythm;
 pub mod router;
+pub mod social_penetration;
 pub mod state_machine;
 pub mod style_memory;
+pub mod theory_of_mind;
 pub mod timing_gate;
 
 pub use anti_ooc::{FaultKind, classify_error_message, render_in_character};
+pub use autobiography::{
+    AutobiographyEntry, AutobiographyKind, distill_autobiography_candidate,
+    load_autobiography_entries, mark_autobiography_surfaced, render_natural_behavioral_compass,
+    save_autobiography_entry, select_resonant_autobiography,
+};
+pub use companion_eval::{
+    CompanionBenchmarkReport, CompanionScenarioResult, run_companion_benchmark,
+};
 pub use dramatic_memory::{
     AnchorKind, ExtractedAnchor, MemoryAnchor, extract_partner_anchors, list_due_open_loops,
     load_active_anchors, mark_anchor_mentioned, render_callback_cue, resolve_anchor,
@@ -37,11 +49,18 @@ pub use router::{
     RouteDecision, Track, WorkerOutputKind, classify_worker_output, compose_dual_track_output,
     route_input,
 };
+pub use social_penetration::{
+    LifeDomain, RelationalDynamics, SptStage, detect_life_domains, load_relational_dynamics,
+    upsert_relational_dynamics,
+};
 pub use state_machine::{
     ActorState, advance_state, load_state, render_stage_direction, upsert_state,
 };
 pub use style_memory::{
     ExpressionSample, extract_candidate_expressions, render_style_hint, select_style_samples,
+};
+pub use theory_of_mind::{
+    CommunicativeNeed, MentalStateTrajectory, SubtextSignal, ToMInput, infer_mental_state,
 };
 pub use timing_gate::{BurstBuffer, ChannelKind, TimingDecision, TimingInput, evaluate_timing};
 
