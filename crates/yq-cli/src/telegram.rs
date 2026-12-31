@@ -1267,6 +1267,22 @@ mod tests {
     }
 
     impl MockBot {
+        async fn wait_for_offset(&self, expected: i64) {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if self.bodies_ending_with("getUpdates").iter().any(|body| {
+                        let request: serde_json::Value = serde_json::from_str(body).unwrap();
+                        request["offset"].as_i64() == Some(expected)
+                    }) {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("missing getUpdates offset {expected}"));
+        }
+
         fn requests(&self) -> Vec<(String, String)> {
             self.seen.lock().unwrap().clone()
         }
@@ -1498,7 +1514,7 @@ mod tests {
         .await;
         let api = BotApi::with_base(&mock.base, "123:abc").unwrap();
         let handler = Recorder::new("收到");
-        let shutdown = shutdown_when_seen(mock.seen.clone(), "sendMessage");
+        let shutdown = mock.wait_for_offset(8);
         serve(
             api,
             handler.clone(),
@@ -1519,12 +1535,6 @@ mod tests {
             sent[0]
         );
         assert!(sent[0].contains("在吗"), "发给模型的是去掉首尾空白的正文");
-        // 下一条轮询要带 offset=8，否则同一条会被反复取到。
-        let polls = mock.bodies_ending_with("getUpdates");
-        assert!(
-            polls.iter().any(|body| body.contains("\"offset\":8")),
-            "轮询要推进 offset: {polls:?}"
-        );
     }
 
     #[tokio::test]
@@ -1570,7 +1580,7 @@ mod tests {
             handler.clone(),
             ChatGate::new([42]),
             fast_options(),
-            tokio::time::sleep(Duration::from_millis(300)),
+            mock.wait_for_offset(100),
         )
         .await
         .unwrap();
@@ -1580,10 +1590,6 @@ mod tests {
         assert!(
             polls.iter().any(|body| body.contains("\"timeout\":0")),
             "排空这一次必须是非阻塞的: {polls:?}"
-        );
-        assert!(
-            polls.iter().any(|body| body.contains("\"offset\":100")),
-            "排空之后从下一条开始: {polls:?}"
         );
     }
 
