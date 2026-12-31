@@ -1,6 +1,3 @@
-#![allow(clippy::too_many_arguments)]
-#![allow(unknown_lints, clippy::possible_missing_else)]
-
 use std::{
     collections::HashMap,
     io::Write,
@@ -41,6 +38,7 @@ pub struct ActiveTask {
     pub lease_epoch: u64,
     pub executor_id: String,
     pub control: mpsc::UnboundedSender<TaskControl>,
+    pub steer_ledger: crate::steer::SteerLedger,
     pub workdir: Option<PathBuf>,
     /// Last expiry the Master granted. The Worker fences at this instant even
     /// while the socket is still open.
@@ -52,13 +50,13 @@ pub struct ActiveTask {
     pub renewal_sent_at: Option<DateTime<Utc>>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum TaskControl {
     Cancel,
     /// Stop the child because the lease was revoked or the offline budget
     /// ended. The receipt must not be an operator cancellation.
     Fence,
-    Steer(String),
+    Steer(crate::steer::SteerCommand),
 }
 
 /// Why a running executor is being stopped.
@@ -199,6 +197,7 @@ pub async fn start_task(
         lease_epoch: epoch,
         executor_id: active_executor_id,
         control,
+        steer_ledger: Default::default(),
         workdir,
         lease_expires_at,
         contact_lost_at: None,
@@ -206,6 +205,10 @@ pub async fn start_task(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "receipt boundary carries explicit immutable attempt and event identity"
+)]
 pub async fn verify_task(
     task_id: Uuid,
     attempt_id: AttemptId,
@@ -281,6 +284,10 @@ pub async fn emit_verification_fence(
     .await
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "receipt boundary carries explicit immutable attempt and event identity"
+)]
 async fn emit_verification_stop(
     spool: &SharedSpool,
     notify: &mpsc::UnboundedSender<RunnerSignal>,
@@ -516,6 +523,10 @@ fn hex_digest(bytes: &[u8]) -> String {
         .collect()
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "adapter boundary carries attempt identity, runner state and control channels"
+)]
 pub(super) async fn run_codex(
     task: LeasedTask,
     worker_id: WorkerId,
@@ -684,7 +695,8 @@ pub(super) async fn run_codex(
                     let _ = child.kill().await;
                     break;
                 }
-                Some(TaskControl::Steer(_instruction)) => {
+                Some(TaskControl::Steer(command)) => {
+                    let _ = command.ack.send(crate::steer::SteerOutcome::Unavailable);
                     emit_simple_event(&spool,&notify,worker_id,task_id,&executor.executor_id,attempt_id,epoch,
                         TaskEventKind::AgentError,json!({"class":"steer_unsupported"})).await?;
                 }
@@ -776,6 +788,10 @@ pub(super) async fn run_codex(
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "adapter boundary carries attempt identity, runner state and control channels"
+)]
 pub(super) async fn run_hermes(
     task: LeasedTask,
     worker_id: WorkerId,
@@ -960,7 +976,7 @@ pub(super) async fn run_hermes(
             control_event=control.recv()=>match control_event{
                 Some(TaskControl::Cancel)|None=>{stop=Some(StopKind::Cancel);let _=child.kill().await;break;}
                 Some(TaskControl::Fence)=>{stop=Some(StopKind::Fence);let _=child.kill().await;break;}
-                Some(TaskControl::Steer(_))=>{emit_simple_event(&spool,&notify,worker_id,task_id,"hermes",attempt_id,epoch,TaskEventKind::AgentError,json!({"class":"steer_unsupported"})).await?;}
+                Some(TaskControl::Steer(command))=>{let _ = command.ack.send(crate::steer::SteerOutcome::Unavailable);emit_simple_event(&spool,&notify,worker_id,task_id,"hermes",attempt_id,epoch,TaskEventKind::AgentError,json!({"class":"steer_unsupported"})).await?;}
             },
             line=lines.next_line()=>match line?{
                 Some(line) if !line.trim().is_empty()=>{
@@ -1069,6 +1085,10 @@ pub(super) async fn run_hermes(
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "adapter boundary carries attempt identity, runner state and control channels"
+)]
 pub(super) async fn run_claude(
     task: LeasedTask,
     worker_id: WorkerId,
@@ -1258,8 +1278,31 @@ pub(super) async fn run_claude(
             control_event=control.recv()=>match control_event{
                 Some(TaskControl::Cancel)|None=>{stop=Some(StopKind::Cancel);let _=child.kill().await;break;}
                 Some(TaskControl::Fence)=>{stop=Some(StopKind::Fence);let _=child.kill().await;break;}
-                Some(TaskControl::Steer(instruction))=>{if let Some(stdin)=stdin.as_mut(){write_claude_user_message(stdin,&instruction).await?;}
-                    emit_simple_event(&spool,&notify,worker_id,task_id,"claude-code",attempt_id,epoch,TaskEventKind::AgentProgress,json!({"phase":"steer_delivered"})).await?;}
+                Some(TaskControl::Steer(command)) => {
+                    // If the receipt waiter has gone away before we start, the
+                    // operator already has an unknown outcome; do not write late.
+                    if command.ack.is_closed() { continue; }
+                    let outcome = match stdin.as_mut() {
+                        Some(stdin) => {
+                            match timeout(Duration::from_secs(2), write_claude_user_message(stdin, &command.instruction)).await {
+                                Ok(Ok(())) => crate::steer::SteerOutcome::Written,
+                                _ => crate::steer::SteerOutcome::Unknown,
+                            }
+                        }
+                        None => crate::steer::SteerOutcome::Unavailable,
+                    };
+                    let _ = command.ack.send(outcome);
+                    if outcome == crate::steer::SteerOutcome::Written {
+                        emit_simple_event(&spool,&notify,worker_id,task_id,"claude-code",attempt_id,epoch,
+                            TaskEventKind::AgentProgress,json!({"phase":"steer_written_to_stdin","command_id":command.command_id})).await?;
+                    } else if outcome == crate::steer::SteerOutcome::Unknown {
+                        // A partial JSON frame may have been written. Do not
+                        // keep appending input to an unknown protocol state.
+                        protocol_error = true;
+                        let _ = child.kill().await;
+                        break;
+                    }
+                }
             },
             line=lines.next_line()=>match line?{
                 Some(line) if !line.trim().is_empty()=>{
@@ -1427,6 +1470,10 @@ fn parse_agy_json_output(raw: &str) -> Option<AgyJsonOutput> {
     })
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "adapter boundary carries attempt identity, runner state and control channels"
+)]
 pub(super) async fn run_agy(
     task: LeasedTask,
     worker_id: WorkerId,
@@ -1613,7 +1660,8 @@ pub(super) async fn run_agy(
                     let _ = child.kill().await;
                     break;
                 }
-                Some(TaskControl::Steer(_)) => {
+                Some(TaskControl::Steer(command)) => {
+                    let _ = command.ack.send(crate::steer::SteerOutcome::Unavailable);
                     emit_simple_event(
                         &spool,
                         &notify,
@@ -2033,6 +2081,10 @@ fn event(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "receipt boundary carries explicit immutable attempt and event identity"
+)]
 pub async fn emit_error_event(
     spool: &SharedSpool,
     notify: &mpsc::UnboundedSender<RunnerSignal>,
@@ -2057,6 +2109,10 @@ pub async fn emit_error_event(
     .await
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "receipt boundary carries explicit immutable attempt and event identity"
+)]
 pub async fn emit_executor_error_event(
     spool: &SharedSpool,
     notify: &mpsc::UnboundedSender<RunnerSignal>,
@@ -2082,6 +2138,10 @@ pub async fn emit_executor_error_event(
     .await
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "receipt boundary carries explicit immutable attempt and event identity"
+)]
 async fn emit_simple_event(
     spool: &SharedSpool,
     notify: &mpsc::UnboundedSender<RunnerSignal>,

@@ -5,9 +5,6 @@
 //! messages are accepted. WireGuard encrypts the Tailnet path; applications
 //! outside the Tailnet cannot reach the bound listener.
 
-#![allow(clippy::result_large_err)]
-#![allow(clippy::useless_conversion)]
-
 use std::{
     net::{IpAddr, SocketAddr},
     sync::Arc,
@@ -40,7 +37,7 @@ pub enum TransportError {
     #[error("local-only Master mode requires a loopback address")]
     NonLoopbackBind,
     #[error("WebSocket transport error: {0}")]
-    WebSocket(#[from] tokio_tungstenite::tungstenite::Error),
+    WebSocket(#[source] Box<tokio_tungstenite::tungstenite::Error>),
     #[error("network I/O error: {0}")]
     Io(#[from] std::io::Error),
     #[error("Master service error: {0}")]
@@ -49,6 +46,12 @@ pub enum TransportError {
     Protocol(String),
     #[error("first Worker frame must authenticate within 10 seconds")]
     AuthenticationTimeout,
+}
+
+impl From<tokio_tungstenite::tungstenite::Error> for TransportError {
+    fn from(error: tokio_tungstenite::tungstenite::Error) -> Self {
+        Self::WebSocket(Box::new(error))
+    }
 }
 
 pub fn is_tailnet_ip(ip: IpAddr) -> bool {
@@ -509,7 +512,7 @@ async fn send(
 ) -> Result<(), TransportError> {
     let json =
         serde_json::to_string(message).map_err(|e| TransportError::Protocol(e.to_string()))?;
-    socket.send(Message::Text(json.into())).await?;
+    socket.send(Message::Text(json)).await?;
     Ok(())
 }
 
@@ -637,8 +640,7 @@ mod tests {
                         token,
                         registration,
                     })
-                    .unwrap()
-                    .into(),
+                    .unwrap(),
                 ))
                 .await
                 .unwrap();
@@ -660,8 +662,7 @@ mod tests {
                             max_processes: 1,
                         },
                     }))
-                    .unwrap()
-                    .into(),
+                    .unwrap(),
                 ))
                 .await
                 .unwrap();
@@ -685,8 +686,7 @@ mod tests {
                         attempt_id: offer.attempt_id,
                         lease_epoch: offer.lease_epoch,
                     })
-                    .unwrap()
-                    .into(),
+                    .unwrap(),
                 ))
                 .await
                 .unwrap();

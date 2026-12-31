@@ -1,7 +1,3 @@
-#![allow(clippy::too_many_arguments)]
-#![allow(clippy::useless_conversion)]
-#![allow(clippy::assertions_on_constants)]
-
 use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
@@ -168,6 +164,10 @@ async fn build_registration(config: &WorkerConfig) -> Result<WorkerRegistration>
     })
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit shared session state stays borrowed across reconnects"
+)]
 async fn connect_session(
     config: &WorkerConfig,
     registration: &WorkerRegistration,
@@ -189,7 +189,7 @@ async fn connect_session(
     }
     send_frame(
         &mut socket,
-        WsMessage::Text(token_frame.clone().into()),
+        WsMessage::Text(token_frame.clone()),
         active,
         verifying,
         false,
@@ -250,7 +250,7 @@ async fn connect_session(
                         active_task_ids: active.keys().chain(pending.keys()).copied().collect(),
                         last_acked_event_seq: last_acked,
                         load,
-                    }))?.into()),
+                    }))?),
                     active,
                     verifying,
                     true,
@@ -294,7 +294,7 @@ async fn connect_session(
                                     anyhow::bail!("Master offered more tasks than this Worker capacity");
                                 }
                                 pending.insert(task_id, leased);
-                                send_frame(&mut socket, WsMessage::Text(serde_json::to_string(&WorkerMessage::TaskAccepted { task_id, attempt_id, lease_epoch })?.into()), active, verifying, true).await?;
+                                send_frame(&mut socket, WsMessage::Text(serde_json::to_string(&WorkerMessage::TaskAccepted { task_id, attempt_id, lease_epoch })?), active, verifying, true).await?;
                             }
                             MasterMessage::StartTask { task_id, attempt_id, lease_epoch, lease_expires_at } => {
                                 let eligible = pending.get(&task_id).is_some_and(|offer| {
@@ -413,14 +413,17 @@ async fn connect_session(
                                 );
                             }
                             MasterMessage::SteerTask { command_id, task_id, attempt_id, lease_epoch, instruction } => {
-                                let accepted = active.get(&task_id).is_some_and(|running| {
-                                    running.attempt_id == attempt_id && running.lease_epoch == lease_epoch
-                                        && running.executor_id == "claude-code"
-                                        && running.control.send(TaskControl::Steer(instruction)).is_ok()
-                                });
+                                let outcome = match active.get_mut(&task_id) {
+                                    Some(running) if running.attempt_id == attempt_id && running.lease_epoch == lease_epoch
+                                        && running.executor_id == "claude-code" => {
+                                        running.steer_ledger.dispatch(&running.control, command_id, instruction).await
+                                    }
+                                    _ => crate::steer::SteerOutcome::Unavailable,
+                                };
+                                let (accepted, code) = outcome.response();
                                 send_frame(&mut socket, WsMessage::Text(serde_json::to_string(&WorkerMessage::TaskCommandResult {
-                                    command_id, accepted, code: if accepted { "delivered" } else { "unsupported_or_stale" }.into()
-                                })?.into()), active, verifying, true).await?;
+                                    command_id, accepted, code: code.into()
+                                })?), active, verifying, true).await?;
                             }
                             MasterMessage::TaskFinalized { task_id, lease_epoch, .. } => {
                                 if active.get(&task_id).is_some_and(|task| task.lease_epoch == lease_epoch) {
@@ -572,7 +575,7 @@ async fn send_lease_renewals(
     for message in renewals {
         send_frame(
             socket,
-            WsMessage::Text(serde_json::to_string(&message)?.into()),
+            WsMessage::Text(serde_json::to_string(&message)?),
             active,
             verifying,
             connected,
@@ -603,7 +606,7 @@ async fn flush_outbox(
     let through = events.last().unwrap().worker_seq;
     send_frame(
         socket,
-        WsMessage::Text(serde_json::to_string(&WorkerMessage::Events(events))?.into()),
+        WsMessage::Text(serde_json::to_string(&WorkerMessage::Events(events))?),
         active,
         verifying,
         connected,
@@ -922,6 +925,7 @@ mod tests {
             lease_epoch,
             executor_id: "codex-cli".into(),
             control,
+            steer_ledger: Default::default(),
             workdir: None,
             lease_expires_at: Utc::now() + chrono::Duration::seconds(120),
             contact_lost_at: None,
@@ -960,15 +964,14 @@ mod tests {
         }
     }
 
-    #[test]
-    fn renewal_interval_stays_below_master_dispatch_ttl() {
+    const _: () = {
         // The Master dispatches with a 45s lease; renewals must arrive well
         // before that so a delayed heartbeat cannot expire a live lease.
         assert!(LEASE_RENEWAL_SECONDS < 45);
-        assert!(yq_distributed::OFFLINE_RUN_BUDGET.as_secs() < u64::from(LEASE_RENEWAL_SECONDS));
+        assert!(yq_distributed::OFFLINE_RUN_BUDGET.as_secs() < LEASE_RENEWAL_SECONDS as u64);
         assert!(yq_distributed::CONNECTED_UNANSWERED_BUDGET.as_secs() >= 45);
         assert!(yq_distributed::CONNECTED_UNANSWERED_BUDGET.as_secs() <= 60);
-    }
+    };
 
     #[test]
     fn registration_refuses_a_master_that_is_not_protocol_v3() {

@@ -2,8 +2,6 @@
 //! separate so leases, authentication, and event ACK rules can be tested and
 //! reviewed without a particular transport implementation.
 
-#![allow(clippy::manual_contains)]
-
 mod receipts;
 pub mod ws;
 
@@ -111,11 +109,7 @@ pub struct TaskSummary {
     pub updated_at: DateTime<Utc>,
 }
 
-/// 一条任务指令（目前是 `steer`）的回执状态。
-///
-/// 工具层只拿得到 `command_id`：到底送到没有，要看这一行最终停在
-/// `acknowledged` 还是 `failed`（`result.code='steer_delivery_timeout'` 就是
-/// 五分钟没等到 Worker 回执）。这是「入队不等于送达」的可查证据。
+/// Acknowledged means a Worker receipt, not that the agent acted on the instruction.
 #[derive(Debug, Clone)]
 pub struct TaskCommandSummary {
     pub command_id: Uuid,
@@ -391,7 +385,7 @@ impl MasterStore {
         let mut eligible = profile.eligible_workers.clone();
         eligible.sort();
         eligible.dedup();
-        if eligible.len() != profile.eligible_workers.len() || eligible.iter().any(Uuid::is_nil) {
+        if eligible.len() != profile.eligible_workers.len() || eligible.contains(&Uuid::nil()) {
             return Err(MasterError::InvalidTask(
                 "eligible worker IDs must be unique non-nil UUIDs".into(),
             ));
@@ -823,7 +817,7 @@ impl MasterStore {
         let row=sqlx::query("SELECT t.assigned_worker_id,t.lease_epoch,a.attempt_id,e.capabilities \
             FROM distributed_tasks t JOIN distributed_task_attempts a ON a.task_id=t.task_id AND a.worker_id=t.assigned_worker_id \
             JOIN distributed_executors e ON e.worker_id=t.assigned_worker_id AND e.executor_id=t.assigned_executor_id \
-            WHERE t.task_id=$1 AND t.status='running' AND e.health_state='healthy' ORDER BY a.attempt_number DESC LIMIT 1 FOR UPDATE OF t")
+            WHERE t.task_id=$1 AND t.status='running' AND t.cancel_requested_at IS NULL AND a.attempt_number=t.attempt_count AND e.health_state='healthy' ORDER BY a.attempt_number DESC LIMIT 1 FOR UPDATE OF t")
             .bind(task_id).fetch_optional(&mut *tx).await?.ok_or(MasterError::StaleLease)?;
         let capabilities: serde_json::Value = row.try_get("capabilities")?;
         if capabilities
@@ -845,51 +839,44 @@ impl MasterStore {
         Ok(command_id)
     }
 
-    /// 一次投递之后，多久允许把同一条 steer 再发一遍。
-    ///
-    /// Worker 的心跳默认 10 秒。以前 `pending_steers` 用
-    /// `status IN ('pending','dispatched')` 挑指令、`dispatched_at` 只记第一次
-    /// 投递时间，于是只要 `TaskCommandResult` 还没到，**每个心跳**都会把同一条
-    /// steer 再发一遍 —— 指令落进运行中的会话就会执行多次。15 秒窗口让「回执
-    /// 真的丢了」仍然能补投，但最多每 15 秒一次。
-    const STEER_REDELIVERY_WINDOW_SECONDS: i64 = 15;
-
-    /// steer 投递的硬上限：超过这个时间还没回执就判定投递失败。
-    ///
-    /// 没有上限的话，回执永远丢失的命令会在任务存续期间每 15 秒重投一次，
-    /// 等于把一条指令重复执行到底。失败关闭（`status='failed'` +
-    /// `result.code='steer_delivery_timeout'`）比静默重复执行诚实：操作员在
-    /// `distributed_task_commands` 里能直接看到这条指令没送到。
     const STEER_DELIVERY_DEADLINE_SECONDS: i64 = 5 * 60;
 
-    pub async fn pending_steers(
-        &self,
-        worker_id: WorkerId,
-    ) -> Result<Vec<SteerDispatch>, MasterError> {
-        // 1) 先让超过投递上限的命令失败关闭，避免它们继续参与重投。
+    async fn expire_steer_receipts(&self, worker_id: Option<WorkerId>) -> Result<(), MasterError> {
         sqlx::query(
-            "UPDATE distributed_task_commands \
-             SET status='failed', result=jsonb_build_object('code','steer_delivery_timeout'), acknowledged_at=now() \
-             WHERE worker_id=$1 AND command_type='steer' AND status='dispatched' \
-               AND created_at < now() - make_interval(secs => $2)",
+            "UPDATE distributed_task_commands
+             SET status='failed', acknowledged_at=now(),
+                 result=jsonb_build_object('code', CASE
+                     WHEN status='pending' THEN 'steer_not_dispatched'
+                     ELSE 'steer_delivery_unknown' END)
+             WHERE ($1::uuid IS NULL OR worker_id=$1) AND command_type='steer'
+               AND status IN ('pending','dispatched')
+               AND created_at <= now() - make_interval(secs => $2)",
         )
         .bind(worker_id)
         .bind(Self::STEER_DELIVERY_DEADLINE_SECONDS as f64)
         .execute(&self.pool)
         .await?;
-        // 2) 再挑可以投递的：待发的，或者已投递但超过重投窗口仍未回执的。
-        //    每次投递都把 dispatched_at 推到当前时刻，窗口从「上次投递」开始算。
-        let rows=sqlx::query("UPDATE distributed_task_commands c SET status='dispatched',dispatched_at=now() \
-            FROM distributed_tasks t, distributed_task_attempts a \
-            WHERE a.attempt_id=c.attempt_id AND a.task_id=t.task_id AND a.worker_id=c.worker_id \
-              AND c.worker_id=$1 AND c.command_type='steer' \
-              AND (c.status='pending' OR (c.status='dispatched' AND c.dispatched_at IS NOT NULL \
-                   AND c.dispatched_at < now() - make_interval(secs => $2))) \
-              AND t.task_id=c.task_id AND t.assigned_worker_id=c.worker_id AND t.lease_epoch=c.lease_epoch AND t.status='running' \
-              AND a.attempt_number=t.attempt_count \
+        Ok(())
+    }
+
+    pub async fn pending_steers(
+        &self,
+        worker_id: WorkerId,
+    ) -> Result<Vec<SteerDispatch>, MasterError> {
+        self.expire_steer_receipts(Some(worker_id)).await?;
+        // Claim exactly once before sending. A missing acknowledgement may
+        // mean the instruction was already written; never replay it automatically.
+        let rows=sqlx::query("UPDATE distributed_task_commands c SET status='dispatched',dispatched_at=now()
+            FROM distributed_tasks t, distributed_task_attempts a
+            WHERE a.attempt_id=c.attempt_id AND a.task_id=t.task_id AND a.worker_id=c.worker_id
+              AND c.worker_id=$1 AND c.command_type='steer' AND c.status='pending'
+              AND c.created_at > now() - make_interval(secs => $2)
+              AND t.task_id=c.task_id AND t.assigned_worker_id=c.worker_id AND t.lease_epoch=c.lease_epoch
+              AND t.status='running' AND t.cancel_requested_at IS NULL
+              AND a.attempt_number=t.attempt_count
             RETURNING c.command_id,c.task_id,c.attempt_id,c.lease_epoch,c.payload")
             .bind(worker_id)
-            .bind(Self::STEER_REDELIVERY_WINDOW_SECONDS as f64)
+            .bind(Self::STEER_DELIVERY_DEADLINE_SECONDS as f64)
             .fetch_all(&self.pool).await?;
         rows.into_iter()
             .map(|row| {
@@ -916,6 +903,13 @@ impl MasterStore {
         accepted: bool,
         code: &str,
     ) -> Result<(), MasterError> {
+        // Older protocol-v3 Workers said "delivered" after accepting a local
+        // queue entry. Do not upgrade that weak receipt into a proven write.
+        let code = if accepted && code == "delivered" {
+            "legacy_queue_acceptance"
+        } else {
+            code
+        };
         let status = if accepted { "acknowledged" } else { "failed" };
         sqlx::query("UPDATE distributed_task_commands SET status=$3, result=$4, acknowledged_at=now() WHERE command_id=$1 AND worker_id=$2 AND status='dispatched'")
             .bind(command_id).bind(worker_id).bind(status).bind(json!({"code": code})).execute(&self.pool).await?;
@@ -1118,6 +1112,7 @@ impl MasterStore {
     }
 
     pub async fn sweep_expired_leases(&self) -> Result<usize, MasterError> {
+        self.expire_steer_receipts(None).await?;
         let mut tx = self.pool.begin().await?;
         let rows = sqlx::query(
             "SELECT t.task_id,t.lease_epoch,t.attempt_count,t.max_attempts,t.status,t.assigned_worker_id,a.attempt_id,a.start_fenced \
