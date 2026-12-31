@@ -3,7 +3,7 @@
 # PG_BINDIR must contain PostgreSQL with pgvector installed. Never uses DATABASE_URL.
 set -euo pipefail
 : "${PG_BINDIR:?Specify PostgreSQL binaries (postgres, initdb, pg_ctl, createdb)}"
-export PATH="$PG_BINDIR:$PATH" PGHOST=127.0.0.1 PGUSER=yq_slim_test
+export PATH="$PG_BINDIR:$PATH" PGHOST=127.0.0.1 PGUSER=yq_test
 unset DATABASE_URL YQ_TEST_DATABASE_URL PGDATABASE PGSERVICE PGSERVICEFILE PGOPTIONS PGHOSTADDR
 umask 077
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/yq-slim-pg.XXXXXXXX")"
@@ -59,7 +59,7 @@ if [[ "${YQ_CASE:-}" != "idle" && "${YQ_CASE:-}" != "baseline" ]]; then
 fi
 run() {
     local label="$1" db="yq_$1"; shift
-    if [[ -n "${YQ_CASE:-}" && "$label" != "$YQ_CASE" && ! ( "$YQ_CASE" == "legacy" && "$label" == legacy_* ) ]]; then return; fi
+    if [[ -n "${YQ_CASE:-}" && "$label" != "$YQ_CASE" && ! ( "$YQ_CASE" == "legacy" && "$label" == legacy_* ) && ! ( "$YQ_CASE" == "extended" && "$label" == extra_* ) ]]; then return; fi
     createdb "$db"
     if ! YQ_TEST_DATABASE_URL="postgres://$PGUSER:$PGPASSWORD@127.0.0.1:$PGPORT/$db" \
         python3 scripts/test-binary.py run "$tmp/test-binaries.json" "$@" | tee "$tmp/result"; then failed=1; return; fi
@@ -95,8 +95,19 @@ if [[ "${YQ_CASE:-}" == "legacy" ]]; then
     run legacy_routing -p yq-hub --lib routing::tests::decide_executor_reads_real_store_snapshots
     run legacy_doctor -p yq-cli --bin yunqiagent doctor::tests::doctor_reports_green_on_a_real_migrated_database
 fi
+if [[ "${YQ_CASE:-}" == "extended" ]]; then
+    run extra_state -p yq-cli --bin yunqiagent state::tests::persisted_world_revisions_and_goal_transitions
+    run extra_budget -p yq-life --lib cognition::tests::cognitive_budget_defers_without_spending_event_retry
+    run extra_compact -p yq-life --lib cognition::tests::foreground_preemption_resumes_and_context_overflow_compacts
+    run extra_idempotent -p yq-life --lib store::tests::activity_idempotency_and_budget_upsert_against_real_db
+    run extra_replay -p yq-life --lib tests::replay_same_wake_does_not_execute_or_call_model_twice_against_real_db
+    YQ_SOAK_SECONDS=12 run extra_resident -p yq-life --test stage3_soak
+    run extra_start -p yq-master --lib ws::tests::worker_start_grant_round_trip_against_real_db
+    run extra_vector -p yq-memory --lib embedding::tests::embedding_batches_index_and_reindex_scoped_memories
+    run extra_usage -p yq-usage --test db_real
+fi
 case "${YQ_CASE:-}" in
-    ""|idle|baseline|legacy|recovery|source|reuse|cognition|delegation|memory|upgrade|lineage) ;;
+    ""|idle|baseline|legacy|extended|recovery|source|reuse|cognition|delegation|memory|upgrade|lineage) ;;
     *) echo "Unknown YQ_CASE" >&2; exit 1 ;;
 esac
 exit "$failed"
