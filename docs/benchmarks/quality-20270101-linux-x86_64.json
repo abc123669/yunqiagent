@@ -386,5 +386,36 @@
     "external_provider_calls": 0,
     "production_access": false,
     "ci_native_platforms": "main/PR workflow; status not asserted by Linux report"
+  },
+  "native_portability_fix_recheck": {
+    "github_revision": "47dbca082d44e19160108a39057b9c3847e5b5e6",
+    "local_idle": {
+      "personal_idle": {
+        "Rss_KiB": 12172,
+        "Pss_KiB": 11434
+      }
+    },
+    "local_recall_2002": {
+      "persisted_memories": 2002,
+      "filler": 2000,
+      "profiles": 2,
+      "observed_requests": 4,
+      "two_char_recall": "2/2",
+      "missing_query_controls": "2/2",
+      "cross_profile_markers": 0,
+      "process_start_to_mock_reply_ms": [
+        205.58,
+        117.45,
+        171.39,
+        120.18
+      ],
+      "root_database_bytes_after_clean_close": 880640
+    },
+    "executable_bytes": 18886920,
+    "executable_sha256": "dfcc3a7eba3fdf21a0d2fc8279b41bbcbdaf623d8f1a20c127ffb8718bdeca58",
+    "personal_standalone_passed": 16,
+    "clippy": "pass",
+    "macOS_ci": "pass (run 53010520576, job 164138915182)",
+    "postgres_ci": "pass (run 53010520638, job 164138914502)"
   }
 }

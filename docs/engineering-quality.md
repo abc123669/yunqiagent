@@ -36,3 +36,7 @@ Linux 的原生完整 `scripts/quality.sh` 实际通过，独立 personal 15 项
 ## 原生 CI 的真实可移植性修正
 
 [PR #219](https://github.com/abc123669/yunqiagent/pull/219) 第一轮已完成 Windows 原生个人版、LLVM coverage、mutation 与 Linux 全量质量/WASM，但 MacOS 真测试暴露系统临时目录的父路径别名被 SQLite NOFOLLOW 拒绝，Ubuntu 真库 runner 则缺少实际 PostgreSQL 客户端。Linux 上用真实父目录 symlink 复现旧错误后，Unix 只规范父路径、仍拒绝最终数据库 symlink、悬挂链接、无效尾部分隔符及孤儿日志；创建后重新核对父目录身份。Windows 路径保持原有逻辑。新增原生 CLI 回归，Linux 独立个人版最新 16/16、strict Clippy 均通过。CI 安装实际 PostgreSQL client；客户端选择保持命令的 argv0，新增符号链接 wrapper 回归（脚本契约 12 条）。最终各原生平台及实际 CI 结果以 PR 对当前 head 的检查为准。
+
+第二轮 PR 已实际通过 macOS 与 PostgreSQL CI、完整质量/WASM、LLVM 和 mutation；Windows 的 loopback 测试发现一个仅发生在测试服务器的非阻塞 socket 竞态：Winsock 接受的连接继承 listener 非阻塞模式，普通 Unix 不应被假定是其通用语义。现在所有该类 fixture 明确切回阻塞流并保留读写时限；未改变生产模型传输。最新 Linux 独立个人和无 core 的传输层测试均通过。
+
+父目录规范化后再次使用独立实际 CLI 测得 2,002 备忘同档案命中 2/2、无匹配控制 2/2、串档 0、数据库 880,640 B；空闲 PSS 11,434 KiB，RSS 12,172 KiB，开发版二进制 18,886,920 B。不重复冷构建，不把之前的时间当成这次重测。

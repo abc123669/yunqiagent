@@ -72,6 +72,7 @@ impl MockHttpServer {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
                         thread_connections.fetch_add(1, Ordering::Relaxed);
+                        stream.set_nonblocking(false).unwrap();
                         stream.set_read_timeout(Some(Duration::from_secs(1))).ok();
                         stream.set_write_timeout(Some(Duration::from_secs(1))).ok();
                         stream.set_nodelay(true).ok();

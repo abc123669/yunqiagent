@@ -96,7 +96,11 @@ fn provider_events(
                 Err(e) => panic!("loopback provider did not receive request: {e}"),
             }
         };
+        // Winsock accepted streams inherit the listener's nonblocking mode.
+        // Our bounded HTTP fixture uses blocking reads/writes on every platform.
+        tcp.set_nonblocking(false).unwrap();
         tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        tcp.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
         let req = {
             let mut reader = BufReader::new(&mut tcp);
             let mut line = String::new();
@@ -442,7 +446,11 @@ fn provider_redirect_does_not_forward_private_context() {
                 Err(e) => panic!("initial fixture did not connect: {e}"),
             }
         };
+        // Winsock accepted streams inherit the listener's nonblocking mode.
+        // Our bounded HTTP fixture uses blocking reads/writes on every platform.
+        tcp.set_nonblocking(false).unwrap();
         tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        tcp.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
         let mut reader = BufReader::new(tcp);
         let mut n = None;
         loop {
