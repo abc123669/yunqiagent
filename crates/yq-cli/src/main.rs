@@ -84,6 +84,9 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
+    /// Run the same local SQLite companion without connecting to PostgreSQL.
+    #[cfg(feature = "sqlite")]
+    Local(yq_local::LocalArgs),
     /// Windows 桌面客户端使用的 SSH / NDJSON 桥接（日志输出到 stderr）。
     DesktopStdio,
     /// 运行数据库迁移
@@ -569,6 +572,8 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
+        #[cfg(feature = "sqlite")]
+        Command::Local(args) => yq_local::run(args).await,
         Command::DesktopStdio => desktop::run().await,
         Command::Migrate => cmd_migrate().await,
         Command::Doctor => cmd_doctor().await,

@@ -14,6 +14,7 @@
 
 [workspace]
 resolver = "3"
+default-members = ["crates/yq-local"]
 members = [
     "crates/yq-db",
     "crates/yq-memory",
@@ -28,6 +29,7 @@ members = [
     "crates/yq-life",
     "crates/yq-actor",
     "crates/yq-cli",
+    "crates/yq-local",
     "crates/yq-heartbeat",
     "crates/yq-onebot",
     "crates/yq-llm",

@@ -6,6 +6,8 @@
 //! 接线之后最容易犯的错是把「入队」说成「送达」，所以这里不只断言成功，
 //! 也断言两类拒绝：任务不在运行中、执行器没声明能力。
 
+#![cfg(feature = "postgres-tools")]
+
 use serde_json::json;
 use uuid::Uuid;
 use yq_core::tools::Tool;
