@@ -52,7 +52,11 @@ impl NumericUsd {
         if bytes.len() < 8 {
             return None;
         }
-        let ndigits = i16::from_be_bytes(bytes[0..2].try_into().ok()?) as usize;
+        let ndigits_raw = i16::from_be_bytes(bytes[0..2].try_into().ok()?);
+        if ndigits_raw < 0 {
+            return None;
+        }
+        let ndigits = ndigits_raw as usize;
         let weight = i16::from_be_bytes(bytes[2..4].try_into().ok()?) as i32;
         let sign = u16::from_be_bytes(bytes[4..6].try_into().ok()?);
         // PG 语义常量：0x0000 正、0x4000 负、0xC000 NaN、0xF000 +Inf、0xFFFF -Inf
@@ -65,14 +69,15 @@ impl NumericUsd {
             INF => Some(f64::INFINITY),
             NEG_INF => Some(f64::NEG_INFINITY),
             s if s == 0x0000 || s == NEG => {
-                let need = 8 + ndigits * 2;
+                let need = ndigits.checked_mul(2)?.checked_add(8)?;
                 if bytes.len() < need {
                     return None;
                 }
                 let mut value = 0f64;
                 for i in 0..ndigits {
+                    let offset = 8 + i * 2;
                     let digit =
-                        u16::from_be_bytes(bytes[8 + i * 2..10 + i * 2].try_into().ok()?) as f64;
+                        u16::from_be_bytes(bytes[offset..offset + 2].try_into().ok()?) as f64;
                     value += digit * 10000f64.powi(weight - i as i32);
                 }
                 Some(if sign == NEG { -value } else { value })
@@ -356,7 +361,7 @@ fn sum_option(parts: [Option<i64>; 4]) -> Option<i64> {
     if parts.iter().all(Option::is_none) {
         return None;
     }
-    Some(parts.into_iter().flatten().sum())
+    Some(parts.into_iter().flatten().fold(0i64, i64::saturating_add))
 }
 
 // ─────────────────────────── SQL 构造层（可断言的常量/函数） ───────────────────────────
@@ -507,17 +512,21 @@ impl UsageStore {
         Ok(rows)
     }
 
-    /// 一段窗口 [from, to) 的聚合。成本与置信度分布在**同一次**逐行原始列
-    /// 查询里取回、Rust 侧合并 —— SQL 结果集零 numeric/表达式计算列。
+    /// 一段窗口 [from, to) 的聚合。成本与置信度分布在**同一 REPEATABLE READ READ ONLY 事务**
+    /// 内逐行原始列取回、Rust 侧合并 —— 快照一致，且 SQL 结果集零 numeric/表达式计算列。
     pub async fn usage_between(
         &self,
         from: DateTime<Utc>,
         to: DateTime<Utc>,
     ) -> Result<UsageTotals> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .execute(&mut *tx)
+            .await?;
         let agg = sqlx::query_as::<_, AggRow>(USAGE_AGGREGATE_SQL)
             .bind(from)
             .bind(to)
-            .fetch_one(&self.pool)
+            .fetch_one(&mut *tx)
             .await?;
         let mut totals = UsageTotals {
             record_count: agg.record_count,
@@ -537,8 +546,9 @@ impl UsageStore {
         let rows = sqlx::query_as::<_, CostConfRow>(&detail_sql)
             .bind(from)
             .bind(to)
-            .fetch_all(&self.pool)
+            .fetch_all(&mut *tx)
             .await?;
+        tx.commit().await?;
         let (cost_usd, cost_by_basis, by_confidence) = merge_cost_confidence(&rows);
         totals.cost_usd = cost_usd;
         totals.cost_by_basis = cost_by_basis;
@@ -879,7 +889,9 @@ pub fn estimate_cost_usd(
         return None;
     }
     let (ip, op) = (in_per_mtok.unwrap_or(0.0), out_per_mtok.unwrap_or(0.0));
-    let billed_input = input_tokens.unwrap_or(0) + cache_write_tokens.unwrap_or(0);
+    let billed_input = input_tokens
+        .unwrap_or(0)
+        .saturating_add(cache_write_tokens.unwrap_or(0));
     let billed_output = output_tokens.unwrap_or(0);
     let _ = cache_read_tokens; // 缓存读不计价（下限口径）
     Some(billed_input as f64 * ip / 1_000_000.0 + billed_output as f64 * op / 1_000_000.0)
@@ -1044,6 +1056,17 @@ mod tests {
         assert_eq!(NumericUsd::from_numeric_bytes(&nan), None);
         // 截断字节 → None，不 panic
         assert_eq!(NumericUsd::from_numeric_bytes(&[0u8; 3]), None);
+        // 负 ndigits → None，不溢出/越界 panic
+        let mut neg_ndigits = Vec::new();
+        neg_ndigits.extend_from_slice(&(-1i16).to_be_bytes());
+        neg_ndigits.extend_from_slice(&0i16.to_be_bytes());
+        neg_ndigits.extend_from_slice(&0x0000u16.to_be_bytes());
+        neg_ndigits.extend_from_slice(&0i16.to_be_bytes());
+        assert_eq!(NumericUsd::from_numeric_bytes(&neg_ndigits), None);
+        assert_eq!(
+            NumericUsd::from_numeric_bytes(&[0x80, 0x00, 0, 0, 0, 0, 0, 0]),
+            None
+        );
         // text 支路
         assert_eq!(NumericUsd::from_numeric_text(" 0.000123"), Some(0.000123));
         assert_eq!(NumericUsd::from_numeric_text("NaN"), None);
@@ -1082,6 +1105,9 @@ mod tests {
             Some(15.0),
         );
         assert!((got.unwrap() - 0.006).abs() < 1e-12);
+        // 极端大 token 数饱和相加不 panic
+        let saturated = estimate_cost_usd(Some(i64::MAX), None, None, Some(1024), Some(1.0), None);
+        assert!(saturated.is_some());
     }
 
     #[test]

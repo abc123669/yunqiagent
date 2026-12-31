@@ -1038,17 +1038,13 @@ impl MasterStore {
             return Err(MasterError::UnauthenticatedWorker);
         }
 
-        sqlx::query("DELETE FROM distributed_executors WHERE worker_id=$1")
-            .bind(authenticated_worker)
-            .execute(&mut *tx)
-            .await?;
         for executor in &registration.executors {
             sqlx::query(
-                "INSERT INTO distributed_executors (worker_id, executor_id, display_name, version, executable, capabilities, supported_protocols, health_state, health_note, local_auth_available) \
-                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) \
+                "INSERT INTO distributed_executors (worker_id, executor_id, display_name, version, executable, capabilities, supported_protocols, health_state, health_note, local_auth_available, last_healthy_at) \
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,CASE WHEN $8='healthy' THEN now() ELSE NULL END) \
                  ON CONFLICT (worker_id, executor_id) DO UPDATE SET display_name=EXCLUDED.display_name, version=EXCLUDED.version, \
                  executable=EXCLUDED.executable, capabilities=EXCLUDED.capabilities, supported_protocols=EXCLUDED.supported_protocols, \
-                 discovered_at=now(), last_healthy_at=CASE WHEN EXCLUDED.health_state='healthy' THEN now() ELSE distributed_executors.last_healthy_at END, \
+                 last_healthy_at=CASE WHEN EXCLUDED.health_state='healthy' THEN now() ELSE distributed_executors.last_healthy_at END, \
                  health_state=EXCLUDED.health_state, health_note=EXCLUDED.health_note, local_auth_available=EXCLUDED.local_auth_available",
             )
             .bind(authenticated_worker)
@@ -1061,6 +1057,25 @@ impl MasterStore {
             .bind(if executor.available { "healthy" } else { "degraded" })
             .bind(&executor.availability_reason)
             .bind(executor.local_auth_available)
+            .execute(&mut *tx)
+            .await?;
+        }
+        let registered_executor_ids: Vec<String> = registration
+            .executors
+            .iter()
+            .map(|executor| executor.executor_id.clone())
+            .collect();
+        if registered_executor_ids.is_empty() {
+            sqlx::query("DELETE FROM distributed_executors WHERE worker_id=$1")
+                .bind(authenticated_worker)
+                .execute(&mut *tx)
+                .await?;
+        } else {
+            sqlx::query(
+                "DELETE FROM distributed_executors WHERE worker_id=$1 AND NOT (executor_id = ANY($2))",
+            )
+            .bind(authenticated_worker)
+            .bind(&registered_executor_ids)
             .execute(&mut *tx)
             .await?;
         }
@@ -1879,6 +1894,22 @@ impl MasterStore {
             event
                 .validate_safe_payload()
                 .map_err(|e| MasterError::InvalidEvent(e.to_string()))?;
+            let attempt_id = event
+                .attempt_id
+                .ok_or_else(|| MasterError::InvalidEvent("task event missing attempt_id".into()))?;
+            let owns_attempt: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM distributed_task_attempts WHERE attempt_id=$1 AND task_id=$2 AND worker_id=$3)",
+            )
+            .bind(attempt_id)
+            .bind(event.task_id)
+            .bind(authenticated_worker)
+            .fetch_one(&mut *tx)
+            .await?;
+            if !owns_attempt {
+                return Err(MasterError::InvalidEvent(
+                    "event does not reference an attempt owned by this worker".into(),
+                ));
+            }
             let data = json!({"protocol_version":event.protocol_version,"event_id":event.event_id,
                 "occurred_at":event.occurred_at,"kind":event.kind,"data":event.data});
             sqlx::query(
@@ -2498,8 +2529,8 @@ async fn verify_task_in_transaction(
         let evidence =
             serde_json::to_value(result).map_err(|e| MasterError::InvalidEvent(e.to_string()))?;
         validate_safe_value(&evidence).map_err(|e| MasterError::InvalidEvent(e.to_string()))?;
-        sqlx::query("UPDATE distributed_tasks SET status='needs_review', snapshot=jsonb_set(snapshot,'{verification}',$5,true), result_summary=$6, updated_at=now(), completed_at=now() WHERE task_id=$1 AND assigned_worker_id=$2 AND lease_epoch=$3")
-            .bind(task_id).bind(worker_id).bind(lease_epoch as i64).bind("needs_review").bind(evidence.clone()).bind(summary)
+        sqlx::query("UPDATE distributed_tasks SET status='needs_review', snapshot=jsonb_set(snapshot,'{verification}',$4,true), result_summary=$5, updated_at=now(), completed_at=now() WHERE task_id=$1 AND assigned_worker_id=$2 AND lease_epoch=$3")
+            .bind(task_id).bind(worker_id).bind(lease_epoch as i64).bind(evidence.clone()).bind(summary)
             .execute(&mut **tx).await?;
         sqlx::query("UPDATE distributed_task_attempts SET state='succeeded', finish_snapshot=$4, finished_at=now() WHERE attempt_id=$1 AND task_id=$2 AND worker_id=$3")
             .bind(attempt_id).bind(task_id).bind(worker_id).bind(json!({"terminal":true})).execute(&mut **tx).await?;
@@ -2571,11 +2602,12 @@ async fn load_provider_health_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     provider_id: &str,
 ) -> Result<Option<ProviderHealth>, MasterError> {
-    let row =
-        sqlx::query("SELECT health_state, health_data FROM provider_registry WHERE provider_id=$1")
-            .bind(provider_id)
-            .fetch_optional(&mut **tx)
-            .await?;
+    let row = sqlx::query(
+        "SELECT health_state, health_data FROM provider_registry WHERE provider_id=$1 FOR UPDATE",
+    )
+    .bind(provider_id)
+    .fetch_optional(&mut **tx)
+    .await?;
     let Some(row) = row else {
         return Ok(None);
     };

@@ -340,6 +340,12 @@ mod tests {
 
     #[test]
     fn run_plan_succeeds_for_silent_program() {
+        #[cfg(windows)]
+        let plan = Plan {
+            program: "cmd".to_string(),
+            args: vec!["/C".to_string(), "exit".to_string(), "0".to_string()],
+        };
+        #[cfg(not(windows))]
         let plan = Plan {
             program: "true".to_string(),
             args: Vec::new(),

@@ -836,7 +836,7 @@ pub fn parse_head(text: &str) -> Result<Head, u16> {
     }
 
     let mut authorization: Option<String> = None;
-    let mut content_length: usize = 0;
+    let mut content_length: Option<usize> = None;
     for line in lines {
         if line.is_empty() {
             continue;
@@ -847,7 +847,10 @@ pub fn parse_head(text: &str) -> Result<Head, u16> {
         match name.as_str() {
             "authorization" => authorization = Some(value.to_string()),
             "content-length" => {
-                content_length = value.parse::<usize>().map_err(|_| 400u16)?;
+                if content_length.is_some() {
+                    return Err(400);
+                }
+                content_length = Some(value.parse::<usize>().map_err(|_| 400u16)?);
             }
             "transfer-encoding" => {
                 // 不实现 chunked：与其猜，不如让调用方改成带 Content-Length。
@@ -862,7 +865,7 @@ pub fn parse_head(text: &str) -> Result<Head, u16> {
         method: method.to_string(),
         path: path.to_string(),
         authorization,
-        content_length,
+        content_length: content_length.unwrap_or(0),
     })
 }
 
@@ -1697,5 +1700,14 @@ mod tests {
         );
         let listener = bind_with(addr, true).await.unwrap();
         assert_eq!(listener.local_addr().unwrap().ip().to_string(), "0.0.0.0");
+    }
+
+    #[test]
+    fn parse_head_rejects_duplicate_content_length_headers() {
+        let differing = "POST /v1/chat HTTP/1.1\r\nContent-Length: 10\r\nContent-Length: 500\r\n";
+        assert_eq!(parse_head(differing).unwrap_err(), 400);
+
+        let identical = "POST /v1/chat HTTP/1.1\r\nContent-Length: 10\r\ncontent-length: 10\r\n";
+        assert_eq!(parse_head(identical).unwrap_err(), 400);
     }
 }

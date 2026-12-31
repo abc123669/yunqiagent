@@ -118,7 +118,13 @@ setup_db() {
 
   local password=""
   if password="$(existing_container_password)" && [[ -n "$password" ]]; then
-    say "数据库：复用已有容器 $CONTAINER"
+    if container_running; then
+      say "数据库：复用已有容器 $CONTAINER"
+    else
+      say "数据库：启动已有容器 $CONTAINER"
+      docker start "$CONTAINER" >/dev/null ||
+        die "docker start $CONTAINER 失败。看 docker logs $CONTAINER 里的原因。"
+    fi
   else
     password="${POSTGRES_PASSWORD:-$(random_password)}"
     if [[ ! "$password" =~ ^[A-Za-z0-9]+$ ]]; then

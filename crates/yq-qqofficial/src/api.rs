@@ -41,6 +41,9 @@ pub enum ApiError {
     /// 群 openid 缺失
     #[error("group_openid 为空：官方 API 需要从消息事件中获取，不能使用 QQ 群号")]
     MissingGroupOpenid,
+    /// 私聊 openid 缺失
+    #[error("user_openid 为空：官方 API 需要从私聊事件中获取")]
+    MissingUserOpenid,
 }
 
 /// 服务端通用响应（成功或失败）。
@@ -140,6 +143,8 @@ pub struct OfficialApi {
     http: reqwest::Client,
     tokens: TokenManager,
     base: String,
+    #[cfg(test)]
+    mock_refreshed_token: Option<std::sync::Arc<std::sync::Mutex<Option<String>>>>,
 }
 
 impl OfficialApi {
@@ -150,6 +155,8 @@ impl OfficialApi {
             http,
             tokens: TokenManager::new(config)?,
             base: API_BASE.to_string(),
+            #[cfg(test)]
+            mock_refreshed_token: None,
         })
     }
 
@@ -160,12 +167,70 @@ impl OfficialApi {
             http: reqwest::Client::new(),
             tokens,
             base: base.into(),
+            mock_refreshed_token: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_mock_refresh(
+        base: impl Into<String>,
+        tokens: TokenManager,
+        refreshed_token: impl Into<String>,
+    ) -> Self {
+        Self {
+            http: reqwest::Client::new(),
+            tokens,
+            base: base.into(),
+            mock_refreshed_token: Some(std::sync::Arc::new(std::sync::Mutex::new(Some(
+                refreshed_token.into(),
+            )))),
         }
     }
 
     /// 带鉴权的 Authorization 头值。
     pub async fn auth_header(&self) -> Result<String, ApiError> {
         Ok(self.tokens.auth_header().await?)
+    }
+
+    async fn refresh_auth_header(&self) -> Result<String, ApiError> {
+        #[cfg(test)]
+        if let Some(slot) = &self.mock_refreshed_token {
+            if let Some(tok) = slot.lock().unwrap().take() {
+                return Ok(format!("QQBot {}", tok));
+            }
+        }
+        let token = self.tokens.force_refresh().await?;
+        Ok(format!("QQBot {}", token))
+    }
+
+    async fn ensure_success(resp: reqwest::Response) -> Result<reqwest::Response, ApiError> {
+        let status = resp.status();
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            return Err(ApiError::Api {
+                code: Some(status.as_u16() as i64),
+                message: yq_core::truncate_ellipsis(&text, 300),
+            });
+        }
+        Ok(resp)
+    }
+
+    async fn send_with_auth_retry<F, Fut>(
+        &self,
+        mut make_req: F,
+    ) -> Result<reqwest::Response, ApiError>
+    where
+        F: FnMut(String) -> Fut,
+        Fut: std::future::Future<Output = Result<reqwest::Response, reqwest::Error>>,
+    {
+        let auth = self.auth_header().await?;
+        let resp = make_req(auth).await?;
+        if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+            let refreshed = self.refresh_auth_header().await?;
+            let retry_resp = make_req(refreshed).await?;
+            return Self::ensure_success(retry_resp).await;
+        }
+        Self::ensure_success(resp).await
     }
 
     /// 发送群消息。
@@ -187,11 +252,13 @@ impl OfficialApi {
         );
 
         let resp = self
-            .http
-            .post(&url)
-            .header("Authorization", self.auth_header().await?)
-            .json(body)
-            .send()
+            .send_with_auth_retry(|auth| {
+                self.http
+                    .post(&url)
+                    .header("Authorization", auth)
+                    .json(body)
+                    .send()
+            })
             .await?
             .json::<ApiResponse>()
             .await?;
@@ -205,6 +272,10 @@ impl OfficialApi {
         user_openid: &str,
         body: &SendMessageBody,
     ) -> Result<Option<String>, ApiError> {
+        if user_openid.trim().is_empty() {
+            return Err(ApiError::MissingUserOpenid);
+        }
+
         let url = format!(
             "{}/v2/users/{}/messages",
             self.base.trim_end_matches('/'),
@@ -212,11 +283,13 @@ impl OfficialApi {
         );
 
         let resp = self
-            .http
-            .post(&url)
-            .header("Authorization", self.auth_header().await?)
-            .json(body)
-            .send()
+            .send_with_auth_retry(|auth| {
+                self.http
+                    .post(&url)
+                    .header("Authorization", auth)
+                    .json(body)
+                    .send()
+            })
             .await?
             .json::<ApiResponse>()
             .await?;
@@ -229,20 +302,8 @@ impl OfficialApi {
         let url = format!("{}/users/@me", self.base.trim_end_matches('/'));
 
         let resp = self
-            .http
-            .get(&url)
-            .header("Authorization", self.auth_header().await?)
-            .send()
+            .send_with_auth_retry(|auth| self.http.get(&url).header("Authorization", auth).send())
             .await?;
-
-        let status = resp.status();
-        if !status.is_success() {
-            let text = resp.text().await.unwrap_or_default();
-            return Err(ApiError::Api {
-                code: Some(status.as_u16() as i64),
-                message: yq_core::truncate_ellipsis(&text, 300),
-            });
-        }
 
         Ok(resp.json::<BotIdentity>().await?)
     }
@@ -261,10 +322,7 @@ impl OfficialApi {
 
         let url = format!("{}/gateway/bot", self.base.trim_end_matches('/'));
         let resp = self
-            .http
-            .get(&url)
-            .header("Authorization", self.auth_header().await?)
-            .send()
+            .send_with_auth_retry(|auth| self.http.get(&url).header("Authorization", auth).send())
             .await?
             .json::<GatewayResp>()
             .await?;
@@ -352,5 +410,188 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, ApiError::MissingGroupOpenid));
+    }
+
+    #[tokio::test]
+    async fn c2c_message_rejects_empty_openid_before_network() {
+        let tokens = crate::auth::manager_with_token("1", "s", "tk", 3600);
+        let api = OfficialApi::with_parts("https://example.invalid", tokens);
+        let err = api
+            .send_c2c_message("   ", &SendMessageBody::text("hi"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ApiError::MissingUserOpenid));
+    }
+
+    async fn spawn_mock_http_server(
+        responses: Vec<(&'static str, &'static str)>,
+    ) -> (
+        String,
+        std::sync::Arc<tokio::sync::Mutex<Vec<String>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let reqs_clone = std::sync::Arc::clone(&requests);
+
+        let handle = tokio::spawn(async move {
+            for (status_line, body) in responses {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 2048];
+                let mut expected_total: Option<usize> = None;
+                loop {
+                    let n = stream.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if expected_total.is_none() {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&buf[..pos]);
+                            let content_len = head
+                                .lines()
+                                .find_map(|line| {
+                                    let (k, v) = line.split_once(':')?;
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        v.trim().parse::<usize>().ok()
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or(0);
+                            expected_total = Some(pos + 4 + content_len);
+                        }
+                    }
+                    if let Some(total) = expected_total {
+                        if buf.len() >= total {
+                            break;
+                        }
+                    }
+                }
+                reqs_clone
+                    .lock()
+                    .await
+                    .push(String::from_utf8_lossy(&buf).into_owned());
+
+                let reply = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(reply.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        (format!("http://{addr}"), requests, handle)
+    }
+
+    #[tokio::test]
+    async fn http_errors_do_not_mask_status_with_json_parse_error() {
+        let (base, _reqs, server) =
+            spawn_mock_http_server(vec![("502 Bad Gateway", "upstream down")]).await;
+        let tokens = crate::auth::manager_with_token("1", "s", "tk", 3600);
+        let api = OfficialApi::with_parts(base, tokens);
+
+        let err = api
+            .send_group_message("grp1", &SendMessageBody::text("hi"))
+            .await
+            .unwrap_err();
+        match err {
+            ApiError::Api { code, message } => {
+                assert_eq!(code, Some(502));
+                assert!(message.contains("upstream down"));
+            }
+            other => panic!("expected ApiError::Api(502), got {other:?}"),
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn gateway_url_and_c2c_message_check_status_and_parse_ok() {
+        let (base, _reqs, server) = spawn_mock_http_server(vec![
+            ("500 Internal Server Error", "boom"),
+            ("200 OK", r#"{"url":"wss://gateway.example/ws"}"#),
+            ("200 OK", r#"{"id":"msg-c2c-1"}"#),
+        ])
+        .await;
+        let tokens = crate::auth::manager_with_token("1", "s", "tk", 3600);
+        let api = OfficialApi::with_parts(base, tokens);
+
+        let err = api.gateway_url().await.unwrap_err();
+        assert!(matches!(
+            err,
+            ApiError::Api {
+                code: Some(500),
+                ..
+            }
+        ));
+
+        let gw = api.gateway_url().await.unwrap();
+        assert_eq!(gw, "wss://gateway.example/ws");
+
+        let msg_id = api
+            .send_c2c_message("user-1", &SendMessageBody::text("hello"))
+            .await
+            .unwrap();
+        assert_eq!(msg_id.as_deref(), Some("msg-c2c-1"));
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn unauthorized_401_triggers_refresh_and_retries_once() {
+        let (base, reqs, server) = spawn_mock_http_server(vec![
+            ("401 Unauthorized", "expired"),
+            ("200 OK", r#"{"id":"msg-retried"}"#),
+            ("401 Unauthorized", "still expired"),
+            ("401 Unauthorized", "still unauthorized"),
+        ])
+        .await;
+
+        let tokens = crate::auth::manager_with_token("1", "s", "old-tk", 3600);
+        let api = OfficialApi::with_mock_refresh(&base, tokens, "fresh-tk");
+
+        let id = api
+            .send_group_message("grp1", &SendMessageBody::text("hi"))
+            .await
+            .unwrap();
+        assert_eq!(id.as_deref(), Some("msg-retried"));
+
+        let captured = reqs.lock().await.clone();
+        assert_eq!(captured.len(), 2);
+        assert!(
+            captured[0]
+                .to_ascii_lowercase()
+                .contains("authorization: qqbot old-tk")
+        );
+        assert!(
+            captured[1]
+                .to_ascii_lowercase()
+                .contains("authorization: qqbot fresh-tk")
+        );
+
+        // 第二次刷新后依然 401 时只重试一次并返回错误，不无限循环
+        let tokens2 = crate::auth::manager_with_token("1", "s", "old-tk", 3600);
+        let api2 = OfficialApi::with_mock_refresh(&base, tokens2, "fresh-tk-2");
+        let err = api2
+            .send_c2c_message("user1", &SendMessageBody::text("hi"))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            ApiError::Api {
+                code: Some(401),
+                ..
+            }
+        ));
+
+        server.abort();
     }
 }

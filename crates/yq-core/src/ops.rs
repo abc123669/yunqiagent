@@ -286,9 +286,12 @@ pub struct BackupConfig {
 
 impl Default for BackupConfig {
     fn default() -> Self {
-        let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+        let home = std::env::var_os("HOME").filter(|v| !v.is_empty());
+        #[cfg(windows)]
+        let home = home.or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()));
+        let home = home.unwrap_or_else(|| std::ffi::OsString::from("."));
         Self {
-            backup_dir: PathBuf::from(home).join(".yunqiagent/backups"),
+            backup_dir: PathBuf::from(home).join(".yunqiagent").join("backups"),
             retention_days: 7,
             window: Duration::from_secs(6 * 60 * 60),
         }
@@ -627,6 +630,21 @@ mod audit_tests {
             audit_error_summary(true, "（执行被 /stop 中断）", true).as_deref(),
             Some("（执行被 /stop 中断）")
         );
+    }
+
+    #[test]
+    fn backup_config_default_resolves_home_directory() {
+        let cfg = BackupConfig::default();
+        assert!(
+            cfg.backup_dir
+                .ends_with(Path::new(".yunqiagent").join("backups"))
+        );
+        #[cfg(windows)]
+        if std::env::var_os("HOME").is_none_or(|v| v.is_empty())
+            && std::env::var_os("USERPROFILE").is_some_and(|v| !v.is_empty())
+        {
+            assert!(cfg.backup_dir.is_absolute(), "{:?}", cfg.backup_dir);
+        }
     }
 }
 

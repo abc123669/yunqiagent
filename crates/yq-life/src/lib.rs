@@ -1084,14 +1084,8 @@ async fn run_once_core(
     let validated = match planner::validate(&outcome_plan.decision, &vin) {
         planner::Validated::Ok(d) => d,
         planner::Validated::DelegationBlocked => {
-            // delegate 被禁 → 语义"降级为轻活动"：browse
-            WakeDecision {
-                action: ActivityKind::Browse,
-                thread_id: outcome_plan.decision.thread_id,
-                goal: outcome_plan.decision.goal.clone(),
-                share: None,
-                stop_condition: None,
-            }
+            // delegate 被禁 → 语义"降级为轻活动"：browse，且保留权限允许的分享候选
+            degrade_blocked_delegation(&outcome_plan.decision, vin.allow_share)
         }
         other => {
             // 超预算 / 幻觉线程 / 空目标 → none + skipped_budget 留痕
@@ -1142,13 +1136,33 @@ async fn run_once_core(
         };
         let (_, activity) = store.insert_activity(&a).await?;
         store.reset_failures().await?;
+        let activity = activity.or(already);
+        let share_candidate_id = if let Some(draft) = validated.share.clone() {
+            Some(
+                process_share_candidate(
+                    store,
+                    cfg,
+                    mode,
+                    quiet,
+                    input.minute_of_day,
+                    &budget,
+                    day,
+                    notify_sink,
+                    activity.as_ref(),
+                    draft,
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
         return Ok(WakeReport {
             wake_id,
             planned_at,
             skipped: None,
             decision: Some(validated),
             activity,
-            share_candidate_id: None,
+            share_candidate_id,
             model_calls: outcome_plan.model_calls,
             tokens_spent: tokens,
         });
@@ -1300,13 +1314,33 @@ async fn run_once_core(
                     };
                     let (_, activity) = store.insert_activity(&a).await?;
                     store.reset_failures().await?;
+                    let activity = activity.or(already);
+                    let share_candidate_id = if let Some(draft) = validated.share.clone() {
+                        Some(
+                            process_share_candidate(
+                                store,
+                                cfg,
+                                mode,
+                                quiet,
+                                input.minute_of_day,
+                                &budget,
+                                day,
+                                notify_sink,
+                                activity.as_ref(),
+                                draft,
+                            )
+                            .await?,
+                        )
+                    } else {
+                        None
+                    };
                     return Ok(WakeReport {
                         wake_id,
                         planned_at,
                         skipped: None,
                         decision: Some(validated),
                         activity,
-                        share_candidate_id: None,
+                        share_candidate_id,
                         model_calls: outcome_plan.model_calls,
                         tokens_spent: tokens,
                     });
@@ -1343,70 +1377,25 @@ async fn run_once_core(
     let activity = activity.or(already);
 
     // ── 7. 分享候选（与活动分离：值得做 ≠ 值得说；发不发由 Rust 门禁算）──
-    let mut candidate_id = None;
-    if let Some(draft) = validated.share.clone() {
-        // mode=explore_only 已被 validate(allow_share) 剥掉，这里只会是 full/alerts
-        let cid = store
-            .insert_candidate(&NewShareCandidate {
-                activity_id: activity.as_ref().map(|e| e.id),
-                novelty: None,
-                relevance: None,
-                draft_text: draft.clone(),
-            })
-            .await?;
-        candidate_id = Some(cid);
-        // 门禁评估这一条（recent_sent 取近 20 条已发作去重基准）
-        let recent_sent: Vec<share::RecentShare> = store
-            .recent_sent(20)
-            .await?
-            .into_iter()
-            .map(|c| share::RecentShare {
-                id: c.id,
-                text: c.draft_text,
-                sent_at: c.created_at,
-            })
-            .collect();
-        let snap = share::GateSnapshot {
-            mode,
-            alert_threshold: 0.7,
-            quiet,
-            minute_of_day: input.minute_of_day,
-            now: Utc::now(),
-            ttl: chrono::Duration::hours(cfg.share_ttl_hours),
-            shares_sent: budget.shares_sent,
-            daily_share_cap: budget.cap_shares.unwrap_or(cfg.caps.shares),
-            recent_sent,
-            forbidden_words: crate::persona::forbidden_words(),
-            dedup_threshold: cfg.dedup_threshold,
-        };
-        let facts = share::CandidateFacts {
-            id: cid,
-            draft_text: draft,
-            novelty: None,
-            created_at: snap.now, // 新候选即现在创建
-        };
-        match share_gate(&facts, &snap) {
-            ShareVerdict::Sent => {
-                deliver_candidate(store, cid, facts.draft_text.clone(), notify_sink, day).await?;
-            }
-            ShareVerdict::Defer { until } => {
-                store
-                    .mark_candidate(cid, types::ShareStatus::Deferred, Some(until), None, None)
-                    .await?;
-            }
-            ShareVerdict::Discard { reason, dup_of } => {
-                store
-                    .mark_candidate(
-                        cid,
-                        types::ShareStatus::Discarded,
-                        None,
-                        Some(reason.as_str()),
-                        dup_of,
-                    )
-                    .await?;
-            }
-        }
-    }
+    let candidate_id = if let Some(draft) = validated.share.clone() {
+        Some(
+            process_share_candidate(
+                store,
+                cfg,
+                mode,
+                quiet,
+                input.minute_of_day,
+                &budget,
+                day,
+                notify_sink,
+                activity.as_ref(),
+                draft,
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
 
     Ok(WakeReport {
         wake_id,
@@ -1418,6 +1407,96 @@ async fn run_once_core(
         model_calls: outcome_plan.model_calls,
         tokens_spent: tokens,
     })
+}
+
+fn degrade_blocked_delegation(decision: &WakeDecision, allow_share: bool) -> WakeDecision {
+    WakeDecision {
+        action: ActivityKind::Browse,
+        thread_id: decision.thread_id,
+        goal: decision.goal.clone(),
+        share: if allow_share {
+            decision.share.clone()
+        } else {
+            None
+        },
+        stop_condition: None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn process_share_candidate(
+    store: &LifeStore,
+    cfg: &LifeConfig,
+    mode: LifeMode,
+    quiet: Option<QuietHours>,
+    minute_of_day: u32,
+    budget: &types::BudgetDay,
+    day: chrono::NaiveDate,
+    notify_sink: Option<&NotifySinkResult>,
+    activity: Option<&ActivityEvent>,
+    draft: String,
+) -> Result<i64, StoreError> {
+    // mode=explore_only 已被 validate(allow_share) 剥掉，这里只会是 full/alerts
+    let cid = store
+        .insert_candidate(&NewShareCandidate {
+            activity_id: activity.map(|e| e.id),
+            novelty: None,
+            relevance: None,
+            draft_text: draft.clone(),
+        })
+        .await?;
+    // 门禁评估这一条（recent_sent 取近 20 条已发作去重基准）
+    let recent_sent: Vec<share::RecentShare> = store
+        .recent_sent(20)
+        .await?
+        .into_iter()
+        .map(|c| share::RecentShare {
+            id: c.id,
+            text: c.draft_text,
+            sent_at: c.created_at,
+        })
+        .collect();
+    let snap = share::GateSnapshot {
+        mode,
+        alert_threshold: 0.7,
+        quiet,
+        minute_of_day,
+        now: Utc::now(),
+        ttl: chrono::Duration::hours(cfg.share_ttl_hours),
+        shares_sent: budget.shares_sent,
+        daily_share_cap: budget.cap_shares.unwrap_or(cfg.caps.shares),
+        recent_sent,
+        forbidden_words: crate::persona::forbidden_words(),
+        dedup_threshold: cfg.dedup_threshold,
+    };
+    let facts = share::CandidateFacts {
+        id: cid,
+        draft_text: draft,
+        novelty: None,
+        created_at: snap.now, // 新候选即现在创建
+    };
+    match share_gate(&facts, &snap) {
+        ShareVerdict::Sent => {
+            deliver_candidate(store, cid, facts.draft_text.clone(), notify_sink, day).await?;
+        }
+        ShareVerdict::Defer { until } => {
+            store
+                .mark_candidate(cid, types::ShareStatus::Deferred, Some(until), None, None)
+                .await?;
+        }
+        ShareVerdict::Discard { reason, dup_of } => {
+            store
+                .mark_candidate(
+                    cid,
+                    types::ShareStatus::Discarded,
+                    None,
+                    Some(reason.as_str()),
+                    dup_of,
+                )
+                .await?;
+        }
+    }
+    Ok(cid)
 }
 
 /// chrono-safe 截断（按字符）。
@@ -1555,6 +1634,33 @@ mod tests {
             delegate_execution(false, false),
             DelegateExecution::DegradeToBrowse
         );
+    }
+
+    #[test]
+    fn delegation_blocked_degrades_to_browse_while_preserving_allowed_share() {
+        let threads = [];
+        let decision = WakeDecision {
+            action: ActivityKind::Delegate,
+            thread_id: None,
+            goal: "看看 rust blog".into(),
+            share: Some("有新文章值得分享".into()),
+            stop_condition: Some("读完即止".into()),
+        };
+        let mut vin = planner::ValidatorInput::permissive(&threads);
+        vin.delegation_allowed = false;
+        vin.allow_share = true;
+        assert_eq!(
+            planner::validate(&decision, &vin),
+            planner::Validated::DelegationBlocked
+        );
+        let degraded = degrade_blocked_delegation(&decision, vin.allow_share);
+        assert_eq!(degraded.action, ActivityKind::Browse);
+        assert_eq!(degraded.share.as_deref(), Some("有新文章值得分享"));
+        assert!(degraded.stop_condition.is_none());
+
+        let stripped = degrade_blocked_delegation(&decision, false);
+        assert_eq!(stripped.action, ActivityKind::Browse);
+        assert_eq!(stripped.share, None);
     }
 
     #[tokio::test]

@@ -59,23 +59,41 @@ pub fn advance_state(
     // 精力回血或消耗
     let recovery = (elapsed_mins / 15).clamp(0, 30) as i16;
     let cost = if user_text.chars().count() > 80 { 4 } else { 2 };
-    next.energy = (prev.energy + recovery - cost).clamp(15, 100);
+    next.energy = prev
+        .energy
+        .saturating_add(recovery)
+        .saturating_sub(cost)
+        .clamp(15, 100);
 
     // 深夜时段降低唤醒度，模拟真实作息节律
-    let base_arousal = if local_hour >= 23 || local_hour <= 5 {
-        (prev.mood_arousal - 0.12).max(0.20)
+    let prev_arousal = if prev.mood_arousal.is_finite() {
+        prev.mood_arousal
     } else {
-        (prev.mood_arousal + 0.03).min(0.85)
+        0.55
     };
-    next.mood_arousal = base_arousal.clamp(0.0, 1.0);
+    let base_arousal = if local_hour >= 23 || local_hour <= 5 {
+        (prev_arousal - 0.12).max(0.20)
+    } else {
+        (prev_arousal + 0.03).min(0.85)
+    };
+    next.mood_arousal = if base_arousal.is_finite() {
+        base_arousal.clamp(0.0, 1.0)
+    } else {
+        0.55
+    };
 
     // 轻量情绪词微调
     let delta_v = sentiment_hint(user_text);
-    next.mood_valence = (prev.mood_valence * 0.85 + delta_v).clamp(-1.0, 1.0);
+    let raw_valence = prev.mood_valence * 0.85 + delta_v;
+    next.mood_valence = if raw_valence.is_finite() {
+        raw_valence.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
 
     // 有效互动缓慢积累亲密度
     if user_text.trim().chars().count() >= 3 {
-        next.intimacy = (prev.intimacy + 1).min(100);
+        next.intimacy = prev.intimacy.saturating_add(1).clamp(0, 100);
     }
 
     if let Some(act) = life_activity.map(str::trim).filter(|s| !s.is_empty()) {
@@ -208,5 +226,34 @@ mod tests {
         let stage = render_stage_direction(&next, &Persona::default());
         assert!(stage.contains("【舞台调度】"));
         assert!(stage.contains("刚整理完 2.0 进度"));
+    }
+
+    #[test]
+    fn advance_state_saturates_i16_and_recovers_from_non_finite_mood() {
+        let now = Utc::now();
+        let prev = ActorState {
+            mood_valence: f32::NAN,
+            mood_arousal: f32::NAN,
+            energy: i16::MAX,
+            intimacy: i16::MAX,
+            ..ActorState::initial("qq:corrupt", now - ChronoDuration::hours(5))
+        };
+        let next = advance_state(&prev, "哈哈太好了", now, 12, None);
+        assert_eq!(next.energy, 100);
+        assert_eq!(next.intimacy, 100);
+        assert!(next.mood_valence.is_finite() && (-1.0..=1.0).contains(&next.mood_valence));
+        assert_eq!(next.mood_valence, 0.0);
+        assert!(next.mood_arousal.is_finite() && (0.0..=1.0).contains(&next.mood_arousal));
+
+        let neg_prev = ActorState {
+            mood_valence: f32::INFINITY,
+            energy: i16::MIN,
+            intimacy: i16::MIN,
+            ..ActorState::initial("qq:corrupt-neg", now)
+        };
+        let neg_next = advance_state(&neg_prev, "hello", now, 12, None);
+        assert_eq!(neg_next.energy, 15);
+        assert_eq!(neg_next.intimacy, 0);
+        assert_eq!(neg_next.mood_valence, 0.0);
     }
 }

@@ -92,31 +92,37 @@ fn split_line_for_qq(line: &str, max_chars: usize) -> Vec<String> {
 
 /// 格式化一次普通回复（分片 + 续条标记）。
 pub fn format_reply(text: &str) -> Vec<String> {
-    let parts = split_for_qq(text, QQ_MAX_MESSAGE_CHARS);
-    mark_continuation(parts)
+    format_reply_with_limit(text, QQ_MAX_MESSAGE_CHARS)
 }
 
 /// 格式化回复（指定单条上限）。
 ///
-/// 官方开放平台路径应传 [`QQ_OFFICIAL_MAX_CHARS`]（900），
+/// 官方开放平台路径应传 [`QQ_OFFICIAL_MAX_CHARS`]（2000），
 /// 避免正常长度的回复被无谓切分。
 pub fn format_reply_with_limit(text: &str, max_chars: usize) -> Vec<String> {
-    let parts = split_for_qq(text, max_chars);
-    mark_continuation(parts)
+    let mut parts = split_for_qq(text, max_chars);
+    let mark_len = CONTINUATION_MARK.chars().count();
+    if parts.len() > 1 && max_chars > mark_len {
+        parts = split_for_qq(text, max_chars - mark_len);
+    }
+    mark_continuation(parts, max_chars)
 }
 
 /// 格式化心跳消息：加 `[心跳]` 前缀后分片。
 pub fn format_heartbeat_message(text: &str) -> Vec<String> {
     let body = text.strip_prefix(HEARTBEAT_PREFIX).unwrap_or(text);
     let full = format!("{}{}", HEARTBEAT_PREFIX, body);
-    let parts = split_for_qq(&full, QQ_MAX_MESSAGE_CHARS);
-    mark_continuation(parts)
+    format_reply_with_limit(&full, QQ_MAX_MESSAGE_CHARS)
 }
 
-/// 给多片消息加续条标记（仅当多于一片时）。
-fn mark_continuation(parts: Vec<String>) -> Vec<String> {
+/// 给多片消息加续条标记（仅当多于一片且不突破 `max_chars` 时）。
+fn mark_continuation(parts: Vec<String>, max_chars: usize) -> Vec<String> {
     let n = parts.len();
     if n <= 1 {
+        return parts;
+    }
+    let mark_len = CONTINUATION_MARK.chars().count();
+    if max_chars > 0 && max_chars <= mark_len {
         return parts;
     }
     parts
@@ -125,8 +131,12 @@ fn mark_continuation(parts: Vec<String>) -> Vec<String> {
         .map(|(i, p)| {
             if i == 0 {
                 p
-            } else {
+            } else if max_chars == 0 || p.chars().count() + mark_len <= max_chars {
                 format!("{}{}", CONTINUATION_MARK, p)
+            } else {
+                let keep = max_chars - mark_len;
+                let trimmed: String = p.chars().take(keep).collect();
+                format!("{}{}", CONTINUATION_MARK, trimmed)
             }
         })
         .collect()
@@ -188,5 +198,49 @@ mod tests {
         let text = "汉".repeat(200);
         let parts = split_for_qq(&text, 200);
         assert_eq!(parts.len(), 1);
+    }
+
+    #[test]
+    fn continuation_chunks_never_exceed_max_chars() {
+        let text = "甲".repeat(400);
+        let parts = format_reply(&text);
+        assert!(parts.len() > 1);
+        for p in &parts {
+            assert!(
+                p.chars().count() <= QQ_MAX_MESSAGE_CHARS,
+                "分片超长: {} > {}",
+                p.chars().count(),
+                QQ_MAX_MESSAGE_CHARS
+            );
+        }
+        let restored: String = parts
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                if i == 0 {
+                    p.as_str()
+                } else {
+                    p.strip_prefix(CONTINUATION_MARK).unwrap_or(p.as_str())
+                }
+            })
+            .collect();
+        assert_eq!(restored, text);
+
+        let hb_parts = format_heartbeat_message(&"心".repeat(400));
+        for p in &hb_parts {
+            assert!(p.chars().count() <= QQ_MAX_MESSAGE_CHARS);
+        }
+
+        let small_parts = format_reply_with_limit("abcdefghijklmno", 10);
+        assert!(small_parts.len() > 1);
+        for p in &small_parts {
+            assert!(p.chars().count() <= 10);
+        }
+    }
+
+    #[test]
+    fn tiny_max_chars_with_continuation_does_not_overflow() {
+        let parts = format_reply_with_limit("abcdef", 3);
+        assert!(parts.iter().all(|p| p.chars().count() <= 3));
     }
 }

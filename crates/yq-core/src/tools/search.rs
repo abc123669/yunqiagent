@@ -209,6 +209,9 @@ pub fn scan(root: &Path, query: &SearchQuery, max_results: usize) -> (Vec<Hit>, 
                     line: None,
                     snippet: rel.clone(),
                 });
+                if hits.len() >= max_results {
+                    return (hits, stats);
+                }
             }
             if query.content_wanted() {
                 if meta.len() > MAX_FILE_BYTES {
@@ -508,6 +511,23 @@ mod tests {
             3,
         );
         assert_eq!(hits.len(), 3);
+    }
+
+    #[test]
+    fn max_results_is_respected_when_both_name_and_content_match() {
+        let dir = scratch("both-cap");
+        std::fs::write(dir.join("target.txt"), "target line 1\ntarget line 2\n").unwrap();
+        let (hits, _) = scan(
+            &dir,
+            &SearchQuery {
+                name: Some("target".into()),
+                content: Some("target".into()),
+                ..Default::default()
+            },
+            1,
+        );
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].line, None);
     }
 
     #[tokio::test]

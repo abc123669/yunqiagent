@@ -443,19 +443,20 @@ mod tests {
     #[tokio::test]
     async fn probe_path_retries_a_transient_failure_once() {
         // 第一次非零退出、第二次成功：模拟 CI 上偶发的 fork/exec 抖动。
+        let ext = if cfg!(windows) { "cmd" } else { "sh" };
         let path = std::env::temp_dir().join(format!(
-            "yq-probe-retry-{}-{}.sh",
+            "yq-probe-retry-{}-{}.{ext}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos()
         ));
-        std::fs::write(
-            &path,
-            "#!/bin/sh\nif [ -f \"$0.attempt\" ]; then printf '2.5.0\\n'; else : > \"$0.attempt\"; exit 1; fi\n",
-        )
-        .unwrap();
+        #[cfg(windows)]
+        let script = "@echo off\r\nif exist \"%~f0.attempt\" (\r\n  echo 2.5.0\r\n  exit /b 0\r\n)\r\ntype nul > \"%~f0.attempt\"\r\nexit /b 1\r\n";
+        #[cfg(not(windows))]
+        let script = "#!/bin/sh\nif [ -f \"$0.attempt\" ]; then printf '2.5.0\\n'; else : > \"$0.attempt\"; exit 1; fi\n";
+        std::fs::write(&path, script).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -471,15 +472,20 @@ mod tests {
 
     #[tokio::test]
     async fn probe_path_gives_up_after_both_attempts() {
+        let ext = if cfg!(windows) { "cmd" } else { "sh" };
         let path = std::env::temp_dir().join(format!(
-            "yq-probe-fail-{}-{}.sh",
+            "yq-probe-fail-{}-{}.{ext}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos()
         ));
-        std::fs::write(&path, "#!/bin/sh\nexit 3\n").unwrap();
+        #[cfg(windows)]
+        let script = "@echo off\r\nexit /b 3\r\n";
+        #[cfg(not(windows))]
+        let script = "#!/bin/sh\nexit 3\n";
+        std::fs::write(&path, script).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

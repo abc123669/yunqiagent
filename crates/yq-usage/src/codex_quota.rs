@@ -141,7 +141,8 @@ fn parse_rpc_result_line(line: &str, expected_id: i64) -> Result<Option<Value>, 
     }
     let value: Value = serde_json::from_str(trimmed)
         .map_err(|e| QuotaProbeError::Parse(format!("非法 JSON: {e}")))?;
-    if value.get("id").and_then(Value::as_i64) != Some(expected_id) {
+    if value.get("id").and_then(Value::as_i64) != Some(expected_id) || value.get("method").is_some()
+    {
         return Ok(None);
     }
     if let Some(err) = value.get("error") {
@@ -427,6 +428,15 @@ mod tests {
             parse_rpc_line("not json at all"),
             Err(QuotaProbeError::Parse(_))
         ));
+    }
+
+    #[test]
+    fn skips_server_initiated_requests_even_with_matching_id() {
+        let server_req_id1 = r#"{"jsonrpc":"2.0","id":1,"method":"account/confirm","params":{}}"#;
+        assert!(parse_rpc_line(server_req_id1).unwrap().is_none());
+
+        let server_req_id0 = r#"{"jsonrpc":"2.0","id":0,"method":"client/ping","params":{}}"#;
+        assert!(parse_rpc_result_line(server_req_id0, 0).unwrap().is_none());
     }
 
     #[test]

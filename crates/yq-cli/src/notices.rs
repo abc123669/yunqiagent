@@ -66,11 +66,42 @@ fn lock_exclusive(file: &fs::File) -> io::Result<()> {
     }
 }
 
-/// 非 Unix 平台没有 flock：不加跨进程锁。临时文件名已按进程与序号区分，
-/// 即使并发写回交错，也不会互相删掉对方的 .seen.json。
-#[cfg(not(unix))]
+/// 非 Unix/非 Windows 平台无 flock/share_mode：退化为无锁。
+#[cfg(not(any(unix, windows)))]
 fn lock_exclusive(_file: &fs::File) -> io::Result<()> {
     Ok(())
+}
+
+#[cfg(windows)]
+fn open_lock_file_exclusive(lock_path: &Path) -> io::Result<Option<fs::File>> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    const RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(2);
+    const MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+    let started = std::time::Instant::now();
+
+    loop {
+        match fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(lock_path)
+        {
+            Ok(file) => return Ok(Some(file)),
+            Err(err) if matches!(err.raw_os_error(), Some(32) | Some(33)) => {
+                if started.elapsed() >= MAX_WAIT {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("等待通知收件箱锁超时: {}", lock_path.display()),
+                    ));
+                }
+                std::thread::sleep(RETRY_INTERVAL);
+            }
+            Err(_) => return Ok(None),
+        }
+    }
 }
 
 impl Inbox {
@@ -121,17 +152,25 @@ impl Inbox {
         {
             return Ok(None);
         }
-        let file = match fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(self.dir.join(LOCK_FILE))
+        let lock_path = self.dir.join(LOCK_FILE);
+        #[cfg(windows)]
         {
-            Ok(file) => file,
-            Err(_) => return Ok(None),
-        };
-        lock_exclusive(&file)?;
-        Ok(Some(file))
+            open_lock_file_exclusive(&lock_path)
+        }
+        #[cfg(not(windows))]
+        {
+            let file = match fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(&lock_path)
+            {
+                Ok(file) => file,
+                Err(_) => return Ok(None),
+            };
+            lock_exclusive(&file)?;
+            Ok(Some(file))
+        }
     }
 
     fn read_unseen_locked(&self, limit: usize, commit: bool) -> io::Result<Vec<String>> {
@@ -234,15 +273,24 @@ impl Inbox {
             .join(format!("{SEEN_FILE}.{}.{seq}.tmp", std::process::id()));
         let body = serde_json::to_string(state).map_err(io::Error::other)?;
         fs::write(&tmp, body)?;
-        // Windows 上 rename 覆盖已存在文件会失败，退一步：先删再改名
-        if let Err(err) = fs::rename(&tmp, &path) {
-            if fs::remove_file(&path).is_ok() && fs::rename(&tmp, &path).is_ok() {
-                return Ok(());
+        // Windows 上仅在短暂共享冲突时重试 rename，避免直接删掉 .seen.json 留下空窗
+        let mut last_err = None;
+        for attempt in 0..5 {
+            match fs::rename(&tmp, &path) {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    last_err = Some(err);
+                    if attempt < 4 {
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                }
             }
-            let _ = fs::remove_file(&tmp);
-            return Err(err);
         }
-        Ok(())
+        if fs::remove_file(&path).is_ok() && fs::rename(&tmp, &path).is_ok() {
+            return Ok(());
+        }
+        let _ = fs::remove_file(&tmp);
+        Err(last_err.expect("至少尝试过一次 rename"))
     }
 }
 

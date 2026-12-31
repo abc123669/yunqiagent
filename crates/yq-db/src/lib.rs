@@ -54,6 +54,14 @@ pub const DEFAULT_MAX_CONNECTIONS: u32 = 20;
 /// 服务端语句超时默认值（秒）。见 [`connect`] 文档。
 pub const DEFAULT_STATEMENT_TIMEOUT_SECS: u64 = 15;
 
+/// 服务端语句超时上限（秒，24 小时），防止 `secs * 1000` 整数溢出。
+pub const MAX_STATEMENT_TIMEOUT_SECS: u64 = 86_400;
+
+/// 把语句超时（秒）安全钳位并换算成毫秒。
+fn statement_timeout_ms(secs: u64) -> u64 {
+    secs.min(MAX_STATEMENT_TIMEOUT_SECS).saturating_mul(1000)
+}
+
 /// Migrations are embedded in the binary. Keep the static visible to tests so
 /// adding a SQL file is verified before a release is deployed.
 pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
@@ -81,7 +89,8 @@ pub async fn connect(database_url: &str) -> Result<PgPool, DbError> {
     let secs = std::env::var("YQ_DB_STATEMENT_TIMEOUT_SECS")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(DEFAULT_STATEMENT_TIMEOUT_SECS);
+        .unwrap_or(DEFAULT_STATEMENT_TIMEOUT_SECS)
+        .min(MAX_STATEMENT_TIMEOUT_SECS);
     let mut builder = PgPoolOptions::new()
         .max_connections(DEFAULT_MAX_CONNECTIONS)
         .min_connections(1)
@@ -89,11 +98,12 @@ pub async fn connect(database_url: &str) -> Result<PgPool, DbError> {
         .idle_timeout(Some(Duration::from_secs(600)))
         .max_lifetime(Some(Duration::from_secs(1800)));
     if secs > 0 {
+        let timeout_ms = statement_timeout_ms(secs);
         // sqlx 0.8 无池级 statement_timeout 便捷方法：在每条物理连接建立后
         // 设置会话级 statement_timeout（连接复用，语义等价）。
         builder = builder.after_connect(move |conn, _| {
             Box::pin(async move {
-                sqlx::query(&format!("SET statement_timeout = {}", secs * 1000))
+                sqlx::query(&format!("SET statement_timeout = {timeout_ms}"))
                     .execute(conn)
                     .await
                     .map(|_| ())
@@ -203,9 +213,7 @@ pub fn expected_partition_specs(year: i32, month: u32) -> Vec<PartitionSpec> {
 ///   pgvector 镜像上 pgx 类驱动的 SIGSEGV 缺陷），整段是 plpgsql DDL；
 /// · DEFAULT 分区已存在时靠 exception 分支跳过（老版本 PG 对 DEFAULT 分区的
 ///   IF NOT EXISTS 语义不完全一致，多一道保险）。
-pub async fn ensure_memory_partitions(pool: &PgPool) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        r#"
+const ENSURE_MEMORY_PARTITIONS_SQL: &str = r#"
 DO $yqpart$
 DECLARE
     v_cur   date := (date_trunc('month', now()))::date;
@@ -228,6 +236,8 @@ BEGIN
     EXCEPTION
         WHEN duplicate_table THEN NULL;
         WHEN duplicate_object THEN NULL;
+        WHEN check_violation THEN
+            RAISE WARNING 'memories partition % skipped because matching rows already exist in memories_default (SQLSTATE 23514)', 'memories_' || to_char(v_cur, 'YYYY_MM');
     END;
 
     -- 3) 下月分区
@@ -238,13 +248,29 @@ BEGIN
     EXCEPTION
         WHEN duplicate_table THEN NULL;
         WHEN duplicate_object THEN NULL;
+        WHEN check_violation THEN
+            RAISE WARNING 'memories partition % skipped because matching rows already exist in memories_default (SQLSTATE 23514)', 'memories_' || to_char(v_next, 'YYYY_MM');
     END;
 END
 $yqpart$
-        "#,
-    )
-    .execute(pool)
-    .await?;
+"#;
+
+pub async fn ensure_memory_partitions(pool: &PgPool) -> Result<(), sqlx::Error> {
+    if let Err(err) = sqlx::query(ENSURE_MEMORY_PARTITIONS_SQL)
+        .execute(pool)
+        .await
+    {
+        if let Some(db_err) = err.as_database_error() {
+            if db_err.code().as_deref() == Some("23514") {
+                tracing::warn!(
+                    "memories 分区维护跳过（SQLSTATE 23514: 已有数据落在 memories_default）: {}",
+                    db_err.message()
+                );
+                return Ok(());
+            }
+        }
+        return Err(err);
+    }
 
     tracing::debug!("memories 分区维护完成（DEFAULT + 本月 + 下月）");
     Ok(())
@@ -413,5 +439,20 @@ mod tests {
     fn expected_specs_reject_invalid_month_without_panicking() {
         assert!(expected_partition_specs(2027, 0).is_empty());
         assert!(expected_partition_specs(2027, 13).is_empty());
+    }
+
+    #[test]
+    fn statement_timeout_ms_clamps_without_overflow() {
+        assert_eq!(statement_timeout_ms(0), 0);
+        assert_eq!(statement_timeout_ms(15), 15_000);
+        assert_eq!(
+            statement_timeout_ms(u64::MAX),
+            MAX_STATEMENT_TIMEOUT_SECS * 1000
+        );
+    }
+
+    #[test]
+    fn ensure_memory_partitions_sql_handles_check_violation() {
+        assert!(ENSURE_MEMORY_PARTITIONS_SQL.contains("WHEN check_violation THEN"));
     }
 }

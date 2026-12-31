@@ -1263,23 +1263,88 @@ async fn fail_claimed(
             .entry("error")
             .or_insert_with(|| Value::String(message.clone()));
     }
-    let _ = store
-        .update_execution(
-            execution_row_id,
-            states::FAILED,
-            None,
-            None,
-            None,
-            Some(message.clone()),
-            false,
-        )
-        .await;
-    let seq = store.last_event_seq(task_id).await.unwrap_or(0) + 1;
+    update_execution_until_durable(
+        store,
+        execution_row_id,
+        states::FAILED,
+        None,
+        None,
+        None,
+        Some(message.clone()),
+        false,
+    )
+    .await;
+    let seq = last_event_seq_with_retry(store, task_id).await + 1;
     // 这两条以前都是 `let _ =`：一次瞬时写库失败就把「任务为什么永久失败」
     // 的唯一解释吞掉，操作员只看到一条没有原因的 failed 任务。这条路径上
     // 没有事件循环的待写队列，所以退避重试到落库为止。
     persist_event_until_durable(store, task_id, seq, kind, data).await;
     persist_status_until_durable(store, task_id, TaskStatus::Failed, None, Some(message)).await;
+}
+
+async fn last_event_seq_with_retry(store: &Arc<dyn HubStore>, task_id: Uuid) -> i64 {
+    const ATTEMPTS: u32 = 5;
+    let mut delay = Duration::from_millis(50);
+    for attempt in 1..=ATTEMPTS {
+        match store.last_event_seq(task_id).await {
+            Ok(seq) => return seq,
+            Err(error) => {
+                tracing::warn!(
+                    "hub task {task_id} 读取 last_event_seq 失败（第 {attempt}/{ATTEMPTS} 次）: {error}"
+                );
+                if attempt < ATTEMPTS {
+                    tokio::time::sleep(delay).await;
+                    delay = (delay * 2).min(Duration::from_secs(1));
+                }
+            }
+        }
+    }
+    0
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn update_execution_until_durable(
+    store: &Arc<dyn HubStore>,
+    execution_row_id: Uuid,
+    state: &str,
+    pid: Option<i32>,
+    external_session_id: Option<String>,
+    exit_code: Option<i32>,
+    note: Option<String>,
+    touch_output: bool,
+) {
+    let mut delay = Duration::from_millis(50);
+    let mut attempts = 0u32;
+    loop {
+        match store
+            .update_execution(
+                execution_row_id,
+                state,
+                pid,
+                external_session_id.clone(),
+                exit_code,
+                note.clone(),
+                touch_output,
+            )
+            .await
+        {
+            Ok(()) => return,
+            Err(error @ (StoreError::ExecutionNotFound(_) | StoreError::TaskNotFound(_))) => {
+                tracing::warn!("hub execution {execution_row_id} 更新 {state} 放弃：{error}");
+                return;
+            }
+            Err(error) => {
+                attempts += 1;
+                if attempts == 3 || attempts % 20 == 0 {
+                    tracing::error!(
+                        "hub execution {execution_row_id} 状态 {state} 第 {attempts} 次写库失败，继续重试: {error}"
+                    );
+                }
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_secs(1));
+            }
+        }
+    }
 }
 
 /// 把一条事件写进 `hub_task_events`，直到成功为止（退避 50ms 起、1s 封顶）。
@@ -1528,18 +1593,18 @@ async fn run_task(
         Ok(handle) => handle,
         Err(error) => {
             let message = crate::adapters::sanitize_diagnostic(&error.to_string());
-            let _ = store
-                .update_execution(
-                    execution_row_id,
-                    states::FAILED,
-                    None,
-                    None,
-                    None,
-                    Some(message.clone()),
-                    false,
-                )
-                .await;
-            let seq = store.last_event_seq(task_id).await? + 1;
+            update_execution_until_durable(
+                &store,
+                execution_row_id,
+                states::FAILED,
+                None,
+                None,
+                None,
+                Some(message.clone()),
+                false,
+            )
+            .await;
+            let seq = last_event_seq_with_retry(&store, task_id).await + 1;
             // 启动就失败时事件循环还没建起来：这条 start_failed 是任务为什么
             // 失败的唯一解释，一次写库抖动不能把它吞掉（以前是 `.ok()`）。
             persist_event_until_durable(
@@ -1565,54 +1630,137 @@ async fn run_task(
         },
     );
 
-    // queued → running（被 cancel_task 抢先则优雅退出，不留幽灵监督）。
-    if let Err(error) = store
-        .set_task_status(task_id, TaskStatus::Running, None, None)
-        .await
-    {
-        tracing::debug!("hub task {task_id} 未进入 running（{error}）");
-        let _ = adapter.cancel(execution_id).await;
+    // queued → running（被 cancel_task 抢先则优雅退出，同时把 starting 执行行清理出活跃态）。
+    let mut running_err = None;
+    for attempt in 1..=3u32 {
+        match store
+            .set_task_status(task_id, TaskStatus::Running, None, None)
+            .await
+        {
+            Ok(()) => {
+                running_err = None;
+                break;
+            }
+            Err(error @ (StoreError::IllegalTransition { .. } | StoreError::TaskNotFound(_))) => {
+                running_err = Some(error);
+                break;
+            }
+            Err(error) => {
+                tracing::warn!(
+                    "hub task {task_id} 写入 running 瞬时失败（第 {attempt}/3 次）: {error}"
+                );
+                running_err = Some(error);
+                if attempt < 3 {
+                    tokio::time::sleep(Duration::from_millis(50 * u64::from(attempt))).await;
+                }
+            }
+        }
+    }
+    if let Some(error) = running_err {
+        let cancel_race = matches!(
+            error,
+            StoreError::IllegalTransition { .. } | StoreError::TaskNotFound(_)
+        );
+        let note = if cancel_race {
+            tracing::debug!("hub task {task_id} 未进入 running（{error}）");
+            format!("task left queue before running: {error}")
+        } else {
+            tracing::warn!("hub task {task_id} 无法进入 running，取消已启动执行（{error}）");
+            format!("failed to transition task to running: {error}")
+        };
+        let note = match adapter.cancel(execution_id).await {
+            Ok(()) => note,
+            Err(cancel_err) => {
+                let redacted = crate::adapters::sanitize_diagnostic(&cancel_err.to_string());
+                format!("{note}; cancel_failed: {redacted}")
+            }
+        };
         active.lock().await.remove(&task_id);
+        let exec_state = if cancel_race {
+            states::CANCELLED
+        } else {
+            states::FAILED
+        };
+        update_execution_until_durable(
+            &store,
+            execution_row_id,
+            exec_state,
+            None,
+            handle.external_session_id.clone(),
+            None,
+            Some(note.clone()),
+            false,
+        )
+        .await;
+        if !cancel_race {
+            let seq = last_event_seq_with_retry(&store, task_id).await + 1;
+            persist_event_until_durable(
+                &store,
+                task_id,
+                seq,
+                "start_failed",
+                json!({"executor": executor, "error": note}),
+            )
+            .await;
+            persist_status_until_durable(&store, task_id, TaskStatus::Failed, None, Some(note))
+                .await;
+        }
         return Ok(());
     }
 
     // 领取时已经写下 starting 行。这里只回填 pid / session，不另插一行。
     let pid = adapter.pid_of(execution_id).await.map(|pid| pid as i32);
-    store
-        .update_execution(
-            execution_row_id,
-            states::RUNNING,
-            pid,
-            handle.external_session_id.clone(),
-            None,
-            None,
-            true,
-        )
-        .await
-        .ok();
-    let seq = store.last_event_seq(task_id).await? + 1;
-    store
-        .append_event(
-            task_id,
-            seq,
-            "started",
-            json!({"execution_id": execution_id.to_string(),
-                   "external_session_id": handle.external_session_id,
-                   "pid": pid}),
-        )
-        .await?;
+    for attempt in 1..=3u32 {
+        match store
+            .update_execution(
+                execution_row_id,
+                states::RUNNING,
+                pid,
+                handle.external_session_id.clone(),
+                None,
+                None,
+                true,
+            )
+            .await
+        {
+            Ok(()) => break,
+            Err(error @ (StoreError::ExecutionNotFound(_) | StoreError::TaskNotFound(_))) => {
+                tracing::warn!("hub execution {execution_row_id} 回填 running 跳过：{error}");
+                break;
+            }
+            Err(error) => {
+                tracing::warn!(
+                    "hub execution {execution_row_id} 回填 running 失败（第 {attempt}/3 次）: {error}"
+                );
+                if attempt < 3 {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+        }
+    }
 
     // 事件循环：drain adapter-local 缓冲 → hub_task_events（seq 单调递增）。
+    // 写库失败的事件先留在队列里重试，不再只 warn 一句就丢，也绝不因瞬时库错 `?` 退出而遗弃子进程。
     let mut cursor: u64 = 0;
-    let mut durable_seq = store.last_event_seq(task_id).await?;
+    let mut durable_seq = last_event_seq_with_retry(&store, task_id).await;
     let poll = Duration::from_millis(50);
     let started = Instant::now();
     // 看门狗上限：adapter 泵自带 deadline kill；这里多给 60s 宽限防泵丢失。
     let mut exit_code: Option<i32> = None;
-    // 写库失败的事件先留在队列里重试，不再只 warn 一句就丢：hub_task_events
-    // 的 seq 是下游判断「有没有漏事件」的唯一依据，少写一条就是永久缺口。
     let mut pending: std::collections::VecDeque<(i64, String, Value)> =
         std::collections::VecDeque::new();
+    durable_seq += 1;
+    stage_event(
+        &store,
+        task_id,
+        &mut pending,
+        durable_seq,
+        "started".to_string(),
+        json!({"execution_id": execution_id.to_string(),
+               "external_session_id": handle.external_session_id,
+               "pid": pid}),
+    )
+    .await;
     loop {
         // 上一轮没落库的先补写；还失败就本轮不吞新事件（背压），下一轮再试。
         flush_pending_events(&store, task_id, &mut pending).await;
@@ -1751,28 +1899,20 @@ async fn run_task(
         tokio::time::sleep(retry_delay).await;
         retry_delay = (retry_delay * 2).min(Duration::from_secs(1));
     }
-    store
-        .update_execution(
-            execution_row_id,
-            state_name,
-            None,
-            status
-                .as_ref()
-                .and_then(|status| status.external_session_id.clone()),
-            exit_code,
-            None,
-            false,
-        )
-        .await
-        .ok();
-    if store
-        .set_task_status(task_id, task_status, Some(result), error_text)
-        .await
-        .is_err()
-    {
-        // cancel_task 抢先落终态是合法竞争；其它非法转移记日志即可。
-        tracing::debug!("hub task {task_id} 终态竞争（可能已 cancel）: {task_status:?}");
-    }
+    update_execution_until_durable(
+        &store,
+        execution_row_id,
+        state_name,
+        None,
+        status
+            .as_ref()
+            .and_then(|status| status.external_session_id.clone()),
+        exit_code,
+        None,
+        false,
+    )
+    .await;
+    persist_status_until_durable(&store, task_id, task_status, Some(result), error_text).await;
     active.lock().await.remove(&task_id);
     Ok(())
 }
@@ -2500,7 +2640,10 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&scratch).unwrap();
-        let workspace = std::fs::canonicalize(&scratch).unwrap();
+        let workspace = yq_distributed::WorkspaceBoundary::open(&scratch)
+            .unwrap()
+            .root()
+            .to_path_buf();
         let store = Arc::new(InMemoryStore::new());
         let manager = fake_manager(
             store.clone(),
@@ -4479,5 +4622,383 @@ mod tests {
         assert_eq!(disabled.limit, None);
         assert_eq!(disabled.free, None);
         assert_eq!(unassigned, 1);
+    }
+
+    struct FaultInjectingStore {
+        inner: Arc<InMemoryStore>,
+        last_seq_failures: AtomicU32,
+        update_exec_failures: AtomicU32,
+        running_status_failures: AtomicU32,
+        terminal_status_failures: AtomicU32,
+        force_running_error: bool,
+    }
+
+    impl FaultInjectingStore {
+        fn new(inner: Arc<InMemoryStore>) -> Self {
+            Self {
+                inner,
+                last_seq_failures: AtomicU32::new(0),
+                update_exec_failures: AtomicU32::new(0),
+                running_status_failures: AtomicU32::new(0),
+                terminal_status_failures: AtomicU32::new(0),
+                force_running_error: false,
+            }
+        }
+    }
+
+    fn dec_if_nonzero(counter: &AtomicU32) -> bool {
+        let mut cur = counter.load(Ordering::SeqCst);
+        while cur > 0 {
+            match counter.compare_exchange(cur, cur - 1, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => return true,
+                Err(next) => cur = next,
+            }
+        }
+        false
+    }
+
+    #[async_trait]
+    impl HubStore for FaultInjectingStore {
+        async fn insert_task(&self, task: &NewTask) -> Result<SubmitResult, StoreError> {
+            self.inner.insert_task(task).await
+        }
+        async fn get_task(&self, id: Uuid) -> Result<Option<crate::store::TaskRow>, StoreError> {
+            self.inner.get_task(id).await
+        }
+        async fn set_task_status(
+            &self,
+            id: Uuid,
+            status: TaskStatus,
+            result: Option<Value>,
+            error: Option<String>,
+        ) -> Result<(), StoreError> {
+            if status == TaskStatus::Running
+                && (self.force_running_error || dec_if_nonzero(&self.running_status_failures))
+            {
+                return Err(StoreError::Sqlx(sqlx::Error::PoolTimedOut));
+            }
+            if status.is_terminal() && dec_if_nonzero(&self.terminal_status_failures) {
+                return Err(StoreError::Sqlx(sqlx::Error::PoolTimedOut));
+            }
+            self.inner.set_task_status(id, status, result, error).await
+        }
+        async fn set_task_routing(
+            &self,
+            id: Uuid,
+            executor: &str,
+            decision: Value,
+        ) -> Result<(), StoreError> {
+            self.inner.set_task_routing(id, executor, decision).await
+        }
+        async fn append_event(
+            &self,
+            task_id: Uuid,
+            seq: i64,
+            kind: &str,
+            data: Value,
+        ) -> Result<(), StoreError> {
+            self.inner.append_event(task_id, seq, kind, data).await
+        }
+        async fn set_execution_note(&self, id: Uuid, note: &str) -> Result<(), StoreError> {
+            self.inner.set_execution_note(id, note).await
+        }
+        async fn events_after(
+            &self,
+            task_id: Uuid,
+            after: i64,
+            limit: usize,
+        ) -> Result<Vec<EventRow>, StoreError> {
+            self.inner.events_after(task_id, after, limit).await
+        }
+        async fn last_event_seq(&self, task_id: Uuid) -> Result<i64, StoreError> {
+            if dec_if_nonzero(&self.last_seq_failures) {
+                return Err(StoreError::Sqlx(sqlx::Error::PoolTimedOut));
+            }
+            self.inner.last_event_seq(task_id).await
+        }
+        async fn insert_execution(&self, execution: &NewExecution) -> Result<(), StoreError> {
+            self.inner.insert_execution(execution).await
+        }
+        async fn claim_unstarted_queued(
+            &self,
+            task_id: Uuid,
+            execution_id: Uuid,
+        ) -> Result<Option<Uuid>, StoreError> {
+            self.inner
+                .claim_unstarted_queued(task_id, execution_id)
+                .await
+        }
+        async fn claim_unstarted_queued_within_capacity(
+            &self,
+            task_id: Uuid,
+            execution_id: Uuid,
+            limits: &CapacityLimits,
+        ) -> Result<Option<Uuid>, StoreError> {
+            self.inner
+                .claim_unstarted_queued_within_capacity(task_id, execution_id, limits)
+                .await
+        }
+        async fn set_execution_executor(&self, id: Uuid, executor: &str) -> Result<(), StoreError> {
+            self.inner.set_execution_executor(id, executor).await
+        }
+        async fn update_execution(
+            &self,
+            id: Uuid,
+            state: &str,
+            pid: Option<i32>,
+            external_session_id: Option<String>,
+            exit_code: Option<i32>,
+            note: Option<String>,
+            touch_output: bool,
+        ) -> Result<(), StoreError> {
+            if dec_if_nonzero(&self.update_exec_failures) {
+                return Err(StoreError::Sqlx(sqlx::Error::PoolTimedOut));
+            }
+            self.inner
+                .update_execution(
+                    id,
+                    state,
+                    pid,
+                    external_session_id,
+                    exit_code,
+                    note,
+                    touch_output,
+                )
+                .await
+        }
+        async fn list_executions_in_states(
+            &self,
+            states: &[&str],
+        ) -> Result<Vec<ExecutionRow>, StoreError> {
+            self.inner.list_executions_in_states(states).await
+        }
+        async fn list_recent_executions_in_states(
+            &self,
+            states: &[&str],
+            limit: usize,
+        ) -> Result<Vec<ExecutionRow>, StoreError> {
+            self.inner
+                .list_recent_executions_in_states(states, limit)
+                .await
+        }
+        async fn task_status(&self, task_id: Uuid) -> Result<Option<TaskStatus>, StoreError> {
+            self.inner.task_status(task_id).await
+        }
+        async fn list_tasks_in_status(
+            &self,
+            status: TaskStatus,
+        ) -> Result<Vec<crate::store::TaskRow>, StoreError> {
+            self.inner.list_tasks_in_status(status).await
+        }
+        async fn list_recent_tasks_in_status(
+            &self,
+            status: TaskStatus,
+            limit: usize,
+        ) -> Result<Vec<crate::store::TaskRow>, StoreError> {
+            self.inner.list_recent_tasks_in_status(status, limit).await
+        }
+        async fn upsert_executor(&self, row: &ExecutorRow) -> Result<(), StoreError> {
+            self.inner.upsert_executor(row).await
+        }
+        async fn list_executors(&self) -> Result<Vec<ExecutorRow>, StoreError> {
+            self.inner.list_executors().await
+        }
+        async fn set_executor_enabled(&self, name: &str, enabled: bool) -> Result<(), StoreError> {
+            self.inner.set_executor_enabled(name, enabled).await
+        }
+        async fn release_unstarted_claim(
+            &self,
+            execution_row_id: Uuid,
+        ) -> Result<bool, StoreError> {
+            self.inner.release_unstarted_claim(execution_row_id).await
+        }
+        async fn reserve_executor_for_starting_claim(
+            &self,
+            execution_row_id: Uuid,
+            candidates: &[(String, usize)],
+        ) -> Result<ExecutorReservation, StoreError> {
+            self.inner
+                .reserve_executor_for_starting_claim(execution_row_id, candidates)
+                .await
+        }
+        async fn task_has_execution(&self, task_id: Uuid) -> Result<bool, StoreError> {
+            self.inner.task_has_execution(task_id).await
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_task_recovers_from_transient_db_errors_without_wedging_task_or_execution() {
+        let inner = Arc::new(InMemoryStore::new());
+        let store = Arc::new(FaultInjectingStore::new(Arc::clone(&inner)));
+        store.last_seq_failures.store(2, Ordering::SeqCst);
+        store.update_exec_failures.store(2, Ordering::SeqCst);
+        store.terminal_status_failures.store(2, Ordering::SeqCst);
+        inner.fail_next_appends(2);
+
+        let task_id = seed_task(&inner, TaskStatus::Queued, None).await;
+        let execution_row_id = Uuid::new_v4();
+        inner
+            .insert_execution(&NewExecution {
+                id: execution_row_id,
+                task_id,
+                executor: "codex-cli".into(),
+                state: states::STARTING.into(),
+            })
+            .await
+            .unwrap();
+
+        let fake: Arc<dyn HubExecutor> =
+            Arc::new(FakeExecutor::new(vec![ExecutorEvent::Completed {
+                exit_code: 0,
+                summary: "ok".into(),
+            }]));
+        let active = Arc::new(Mutex::new(HashMap::new()));
+        let req =
+            submit_request("transient test", "/tmp", "codex-cli").to_execution_request(task_id);
+
+        run_task(
+            store.clone(),
+            fake,
+            Arc::clone(&active),
+            task_id,
+            "codex-cli".into(),
+            req,
+            execution_row_id,
+        )
+        .await
+        .unwrap();
+
+        assert!(active.lock().await.is_empty());
+        assert_eq!(
+            inner.task_status(task_id).await.unwrap(),
+            Some(TaskStatus::Succeeded)
+        );
+        assert!(
+            inner
+                .list_executions_in_states(states::LIVE_PROCESS)
+                .await
+                .unwrap()
+                .is_empty(),
+            "execution must not remain in starting/running"
+        );
+        let events = inner.events_after(task_id, 0, 20).await.unwrap();
+        let kinds: Vec<&str> = events.iter().map(|e| e.kind.as_str()).collect();
+        assert_eq!(kinds, vec!["started", "completed", "final"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn set_task_status_running_cancel_race_clears_starting_execution_slot() {
+        let store = Arc::new(InMemoryStore::new());
+        let task_id = seed_task(&store, TaskStatus::Queued, None).await;
+        let execution_row_id = Uuid::new_v4();
+        store
+            .insert_execution(&NewExecution {
+                id: execution_row_id,
+                task_id,
+                executor: "codex-cli".into(),
+                state: states::STARTING.into(),
+            })
+            .await
+            .unwrap();
+        // Simulate concurrent cancel_task winning before set_task_status(Running) runs.
+        store
+            .set_task_status(
+                task_id,
+                TaskStatus::Cancelled,
+                None,
+                Some("cancelled".into()),
+            )
+            .await
+            .unwrap();
+
+        let fake = Arc::new(FakeExecutor::new(vec![ExecutorEvent::Progress {
+            summary: "still running".into(),
+        }]));
+        let adapter: Arc<dyn HubExecutor> = fake.clone();
+        let active = Arc::new(Mutex::new(HashMap::new()));
+        let req = submit_request("cancel race", "/tmp", "codex-cli").to_execution_request(task_id);
+
+        run_task(
+            store.clone(),
+            adapter,
+            Arc::clone(&active),
+            task_id,
+            "codex-cli".into(),
+            req,
+            execution_row_id,
+        )
+        .await
+        .unwrap();
+
+        assert!(active.lock().await.is_empty());
+        assert_eq!(fake.inner.lock().await.state, ExecutionState::Cancelled);
+        assert!(
+            store
+                .list_executions_in_states(states::LIVE_PROCESS)
+                .await
+                .unwrap()
+                .is_empty(),
+            "starting execution row must be cleared on cancel race"
+        );
+        let cancelled = store
+            .list_executions_in_states(&[states::CANCELLED])
+            .await
+            .unwrap();
+        assert_eq!(cancelled.len(), 1);
+        assert_eq!(cancelled[0].id, execution_row_id);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn set_task_status_running_persistent_db_error_cancels_child_and_finalizes() {
+        let inner = Arc::new(InMemoryStore::new());
+        let mut fault = FaultInjectingStore::new(Arc::clone(&inner));
+        fault.force_running_error = true;
+        let store = Arc::new(fault);
+
+        let task_id = seed_task(&inner, TaskStatus::Queued, None).await;
+        let execution_row_id = Uuid::new_v4();
+        inner
+            .insert_execution(&NewExecution {
+                id: execution_row_id,
+                task_id,
+                executor: "codex-cli".into(),
+                state: states::STARTING.into(),
+            })
+            .await
+            .unwrap();
+
+        let fake = Arc::new(FakeExecutor::new(vec![ExecutorEvent::Progress {
+            summary: "running".into(),
+        }]));
+        let adapter: Arc<dyn HubExecutor> = fake.clone();
+        let active = Arc::new(Mutex::new(HashMap::new()));
+        let req =
+            submit_request("running db fail", "/tmp", "codex-cli").to_execution_request(task_id);
+
+        run_task(
+            store,
+            adapter,
+            Arc::clone(&active),
+            task_id,
+            "codex-cli".into(),
+            req,
+            execution_row_id,
+        )
+        .await
+        .unwrap();
+
+        assert!(active.lock().await.is_empty());
+        assert_eq!(fake.inner.lock().await.state, ExecutionState::Cancelled);
+        assert_eq!(
+            inner.task_status(task_id).await.unwrap(),
+            Some(TaskStatus::Failed)
+        );
+        assert!(
+            inner
+                .list_executions_in_states(states::LIVE_PROCESS)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 }

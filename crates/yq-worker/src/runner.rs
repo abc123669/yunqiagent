@@ -18,7 +18,7 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::Command,
     sync::mpsc,
-    time::{timeout, timeout_at},
+    time::timeout,
 };
 use uuid::Uuid;
 use yq_distributed::{
@@ -487,8 +487,9 @@ fn validate_verified_argument_shape(program: &str, args: &[&str]) -> Result<()> 
             };
             if !matches!(*first, "test" | "check" | "clippy" | "fmt")
                 || args.iter().any(|arg| {
+                    let key = arg.split_once('=').map(|(k, _)| k).unwrap_or(arg);
                     matches!(
-                        *arg,
+                        key,
                         "run"
                             | "build"
                             | "install"
@@ -596,8 +597,11 @@ pub(super) async fn run_codex(
         &config,
         task.provider.as_ref(),
         task.request.preferred_model.as_deref(),
+        task_id,
+        attempt_id,
     )
     .await?;
+    let mut profile_guard = ProfileDirGuard(config_home.as_ref().map(|(dir, _)| dir.clone()));
     let mut command = Command::new(&executor.executable);
     command
         .arg("exec")
@@ -621,7 +625,7 @@ pub(super) async fn run_codex(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     apply_minimal_child_environment(&mut command);
-    if let Some((codex_home, provider_key)) = config_home {
+    if let Some((codex_home, provider_key)) = config_home.as_ref() {
         command.env("CODEX_HOME", codex_home);
         command.env("YUNQIAGENT_PROVIDER_KEY", provider_key.as_str());
     }
@@ -646,13 +650,14 @@ pub(super) async fn run_codex(
     if let Some(mut stdin) = child.stdin.take() {
         let mut prompt = task_prompt(&task.request);
         prompt.push('\n');
-        stdin.write_all(prompt.as_bytes()).await?;
-        stdin.shutdown().await?;
+        let _ = write_and_shutdown_ignore_broken_pipe(&mut stdin, prompt.as_bytes()).await?;
     }
     let stdout = child.stdout.take().context("Codex stdout pipe missing")?;
     let stderr = child.stderr.take().context("Codex stderr pipe missing")?;
     let stderr_task = tokio::spawn(read_capped(stderr, 64 * 1024));
-    let mut lines = BufReader::new(stdout).lines();
+    let mut stdout_reader = BufReader::new(stdout);
+    let mut line_buf = Vec::new();
+    let mut line_exceeded = false;
     let mut session_id: Option<String> = None;
     let mut final_text = String::new();
     let deadline = task
@@ -689,9 +694,9 @@ pub(super) async fn run_codex(
                         TaskEventKind::AgentError,json!({"class":"steer_unsupported"})).await?;
                 }
             },
-            line = lines.next_line() => match line? {
-                Some(line) if !line.trim().is_empty() => {
-                    if line.len() > 1024 * 1024 { protocol_error=true; let _=child.kill().await; break; }
+            line = read_line_lossy_capped(&mut stdout_reader, &mut line_buf, &mut line_exceeded, 1024 * 1024) => match line? {
+                Some((_, true)) => { protocol_error = true; let _ = child.kill().await; break; }
+                Some((line, false)) if !line.trim().is_empty() => {
                     let Ok(value) = serde_json::from_str::<Value>(&line) else { protocol_error=true; continue; };
                     if let Some(event) = codex_event(&value, worker_id, task_id, attempt_id, epoch, &mut session_id, &mut final_text) {
                         append_event(&spool, event).await?;
@@ -704,12 +709,13 @@ pub(super) async fn run_codex(
         }
     }
     if child_status.is_none() {
-        child_status = timeout_at(until, child.wait())
+        child_status = timeout(Duration::from_secs(2), child.wait())
             .await
             .ok()
             .and_then(Result::ok);
     }
     drop(tree);
+    profile_guard.cleanup_async().await;
     if stop.is_none() && session_id.is_none() && final_text.trim().is_empty() {
         protocol_error = true;
     }
@@ -939,32 +945,34 @@ pub(super) async fn run_hermes(
     };
     if let Some(mut stdin) = child.stdin.take() {
         let prompt = format!("{}\n", task_prompt(&task.request));
-        stdin.write_all(prompt.as_bytes()).await?;
-        stdin.shutdown().await?;
+        let _ = write_and_shutdown_ignore_broken_pipe(&mut stdin, prompt.as_bytes()).await?;
     }
     let stdout = child.stdout.take().context("Hermes stdout pipe missing")?;
     let stderr = child.stderr.take().context("Hermes stderr pipe missing")?;
     let stderr_task = tokio::spawn(read_capped(stderr, 64 * 1024));
-    let mut lines = BufReader::new(stdout).lines();
+    let mut stdout_reader = BufReader::new(stdout);
+    let mut line_buf = Vec::new();
+    let mut line_exceeded = false;
     let mut session_id: Option<String> = None;
     let mut final_text = String::new();
     let mut structured_exit = None;
     let mut protocol_error = false;
     let mut stop: Option<StopKind> = None;
+    let mut timed_out = false;
     let until = tokio::time::Instant::now() + Duration::from_secs(timeout_seconds);
     let wait = tokio::time::sleep_until(until);
     tokio::pin!(wait);
     loop {
         tokio::select! {
-            _=&mut wait=>{let _=child.kill().await;break;}
+            _=&mut wait=>{timed_out=true;let _=child.kill().await;break;}
             control_event=control.recv()=>match control_event{
                 Some(TaskControl::Cancel)|None=>{stop=Some(StopKind::Cancel);let _=child.kill().await;break;}
                 Some(TaskControl::Fence)=>{stop=Some(StopKind::Fence);let _=child.kill().await;break;}
                 Some(TaskControl::Steer(_))=>{emit_simple_event(&spool,&notify,worker_id,task_id,"hermes",attempt_id,epoch,TaskEventKind::AgentError,json!({"class":"steer_unsupported"})).await?;}
             },
-            line=lines.next_line()=>match line?{
-                Some(line) if !line.trim().is_empty()=>{
-                    if line.len()>1024*1024{protocol_error=true;let _=child.kill().await;break;}
+            line=read_line_lossy_capped(&mut stdout_reader, &mut line_buf, &mut line_exceeded, 1024*1024)=>match line?{
+                Some((_, true))=>{protocol_error=true;let _=child.kill().await;break;}
+                Some((line, false)) if !line.trim().is_empty()=>{
                     let Ok(value)=serde_json::from_str::<Value>(&line) else {protocol_error=true;continue};
                     match value.get("type").and_then(Value::as_str).unwrap_or(""){
                         "system"=>{if let Some(id)=value.get("session_id").and_then(Value::as_str){session_id=Some(id.to_string());emit_simple_event(&spool,&notify,worker_id,task_id,"hermes",attempt_id,epoch,TaskEventKind::AgentProgress,json!({"phase":"session_started"})).await?;}}
@@ -996,7 +1004,7 @@ pub(super) async fn run_hermes(
             }
         }
     }
-    let status = timeout_at(until, child.wait())
+    let status = timeout(Duration::from_secs(2), child.wait())
         .await
         .ok()
         .and_then(Result::ok);
@@ -1005,13 +1013,7 @@ pub(super) async fn run_hermes(
         protocol_error = true;
     }
     let stderr = stderr_task.await.unwrap_or_default();
-    let exit_code = if stop.is_some() {
-        130
-    } else {
-        structured_exit
-            .or_else(|| status.and_then(|s| s.code()))
-            .unwrap_or(1)
-    };
+    let exit_code = resolve_hermes_exit_code(stop, timed_out, structured_exit, status);
     let mut snapshot = capture_snapshot(
         &task,
         &cwd,
@@ -1037,7 +1039,11 @@ pub(super) async fn run_hermes(
         .await?;
     } else {
         let stderr_tail = String::from_utf8_lossy(&stderr);
-        let diagnostic_source = format!("{stderr_tail}\n{final_text}");
+        let diagnostic_source = if timed_out {
+            format!("Hermes CLI timed out after {timeout_seconds}s\n{stderr_tail}\n{final_text}")
+        } else {
+            format!("{stderr_tail}\n{final_text}")
+        };
         let error_class = classify_local_exit(exit_code, protocol_error, &diagnostic_source);
         let diagnostic = if exit_code == 0 {
             String::new()
@@ -1229,15 +1235,21 @@ pub(super) async fn run_claude(
         }
     };
     let mut stdin = Some(child.stdin.take().context("Claude stdin pipe missing")?);
-    write_claude_user_message(
-        stdin.as_mut().context("Claude stdin pipe closed")?,
-        &task_prompt(&task.request),
-    )
-    .await?;
+    if let Some(writer) = stdin.as_mut() {
+        match write_claude_user_message(writer, &task_prompt(&task.request)).await {
+            Ok(()) => {}
+            Err(err) if is_broken_pipe(&err) => {
+                stdin = None;
+            }
+            Err(err) => return Err(err),
+        }
+    }
     let stdout = child.stdout.take().context("Claude stdout pipe missing")?;
     let stderr = child.stderr.take().context("Claude stderr pipe missing")?;
     let stderr_task = tokio::spawn(read_capped(stderr, 64 * 1024));
-    let mut lines = BufReader::new(stdout).lines();
+    let mut stdout_reader = BufReader::new(stdout);
+    let mut line_buf = Vec::new();
+    let mut line_exceeded = false;
     let mut session_id: Option<String> = None;
     let mut final_text = String::new();
     let mut reported_error = false;
@@ -1258,12 +1270,29 @@ pub(super) async fn run_claude(
             control_event=control.recv()=>match control_event{
                 Some(TaskControl::Cancel)|None=>{stop=Some(StopKind::Cancel);let _=child.kill().await;break;}
                 Some(TaskControl::Fence)=>{stop=Some(StopKind::Fence);let _=child.kill().await;break;}
-                Some(TaskControl::Steer(instruction))=>{if let Some(stdin)=stdin.as_mut(){write_claude_user_message(stdin,&instruction).await?;}
-                    emit_simple_event(&spool,&notify,worker_id,task_id,"claude-code",attempt_id,epoch,TaskEventKind::AgentProgress,json!({"phase":"steer_delivered"})).await?;}
+                Some(TaskControl::Steer(instruction))=>{
+                    let delivered = if let Some(writer) = stdin.as_mut() {
+                        match write_claude_user_message(writer, &instruction).await {
+                            Ok(()) => true,
+                            Err(err) if is_broken_pipe(&err) => {
+                                stdin = None;
+                                false
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    } else {
+                        false
+                    };
+                    if delivered {
+                        emit_simple_event(&spool,&notify,worker_id,task_id,"claude-code",attempt_id,epoch,TaskEventKind::AgentProgress,json!({"phase":"steer_delivered"})).await?;
+                    } else {
+                        emit_simple_event(&spool,&notify,worker_id,task_id,"claude-code",attempt_id,epoch,TaskEventKind::AgentError,json!({"class":"steer_failed","reason":"child stdin closed"})).await?;
+                    }
+                }
             },
-            line=lines.next_line()=>match line?{
-                Some(line) if !line.trim().is_empty()=>{
-                    if line.len()>1024*1024{protocol_error=true;let _=child.kill().await;break;}
+            line=read_line_lossy_capped(&mut stdout_reader, &mut line_buf, &mut line_exceeded, 1024*1024)=>match line?{
+                Some((_, true))=>{protocol_error=true;let _=child.kill().await;break;}
+                Some((line, false)) if !line.trim().is_empty()=>{
                     let Ok(value)=serde_json::from_str::<Value>(&line) else {protocol_error=true;continue};
                     let kind=value.get("type").and_then(Value::as_str).unwrap_or("");
                     if let Some(id)=value.get("session_id").and_then(Value::as_str){session_id=Some(id.to_string());}
@@ -1307,7 +1336,7 @@ pub(super) async fn run_claude(
         }
     }
     drop(stdin);
-    let status = timeout_at(until, child.wait())
+    let status = timeout(Duration::from_secs(2), child.wait())
         .await
         .ok()
         .and_then(Result::ok);
@@ -2142,10 +2171,118 @@ struct CodexProvider<'a> {
     env_key: &'static str,
 }
 
+struct ProfileDirGuard(Option<PathBuf>);
+
+impl ProfileDirGuard {
+    async fn cleanup_async(&mut self) {
+        if let Some(dir) = self.0.take() {
+            let _ = tokio::fs::remove_dir_all(dir).await;
+        }
+    }
+}
+
+impl Drop for ProfileDirGuard {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+fn is_broken_pipe(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<std::io::Error>()
+        .is_some_and(|io_err| io_err.kind() == std::io::ErrorKind::BrokenPipe)
+}
+
+async fn write_and_shutdown_ignore_broken_pipe<W: tokio::io::AsyncWrite + Unpin>(
+    writer: &mut W,
+    bytes: &[u8],
+) -> Result<bool> {
+    match writer.write_all(bytes).await {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => return Ok(false),
+        Err(err) => return Err(err.into()),
+    }
+    match writer.shutdown().await {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => Ok(false),
+        Err(err) => Err(err.into()),
+    }
+}
+
+async fn read_line_lossy_capped<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    exceeded: &mut bool,
+    limit: usize,
+) -> Result<Option<(String, bool)>> {
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if buf.is_empty() && !*exceeded {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            if !*exceeded {
+                let take = pos.min(limit.saturating_sub(buf.len()));
+                buf.extend_from_slice(&available[..take]);
+                if pos > take {
+                    *exceeded = true;
+                }
+            }
+            reader.consume(pos + 1);
+            break;
+        } else {
+            let len = available.len();
+            if !*exceeded {
+                let take = len.min(limit.saturating_sub(buf.len()));
+                buf.extend_from_slice(&available[..take]);
+                if len > take {
+                    *exceeded = true;
+                }
+            }
+            reader.consume(len);
+        }
+    }
+    let was_exceeded = *exceeded;
+    *exceeded = false;
+    if was_exceeded {
+        buf.clear();
+        return Ok(Some((String::new(), true)));
+    }
+    if buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+    let line = String::from_utf8_lossy(buf).into_owned();
+    buf.clear();
+    Ok(Some((line, false)))
+}
+
+fn resolve_hermes_exit_code(
+    stop: Option<StopKind>,
+    timed_out: bool,
+    structured_exit: Option<i32>,
+    status: Option<std::process::ExitStatus>,
+) -> i32 {
+    if stop.is_some() {
+        130
+    } else if timed_out {
+        124
+    } else {
+        structured_exit
+            .or_else(|| status.and_then(|s| s.code()))
+            .unwrap_or(1)
+    }
+}
+
 async fn prepare_codex_profile(
     config: &WorkerConfig,
     provider: Option<&ProviderProfile>,
     model_override: Option<&str>,
+    task_id: Uuid,
+    attempt_id: AttemptId,
 ) -> Result<Option<(PathBuf, Zeroizing<String>)>> {
     let Some(provider) = provider else {
         return Ok(None);
@@ -2179,7 +2316,7 @@ async fn prepare_codex_profile(
         .state_directory
         .join("profiles")
         .join("codex")
-        .join(safe_id(&provider.provider_id));
+        .join(format!("{task_id}-{attempt_id}"));
     tokio::fs::create_dir_all(&profile_dir).await?;
     set_private_dir(&profile_dir)?;
     let providers = HashMap::from([(
@@ -2204,8 +2341,33 @@ async fn prepare_codex_profile(
     Ok(Some((profile_dir, secret)))
 }
 
+fn env_secret_allowed(sources: &[LocalSecretSource], reference: &str, name: &str) -> bool {
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    {
+        return false;
+    }
+    name.starts_with("YQ_PROVIDER_")
+        || matches!(
+            name,
+            "YQ_LLM_API_KEY"
+                | "OPENAI_API_KEY"
+                | "ANTHROPIC_API_KEY"
+                | "GEMINI_API_KEY"
+                | "OPENROUTER_API_KEY"
+                | "DEEPSEEK_API_KEY"
+        )
+        || sources.iter().any(|source| source.reference == reference)
+}
+
 fn resolve_secret(sources: &[LocalSecretSource], reference: &str) -> Result<Zeroizing<String>> {
     if let Some(name) = reference.strip_prefix("env:") {
+        anyhow::ensure!(
+            env_secret_allowed(sources, reference, name),
+            "environment secret reference {name} is not allowlisted"
+        );
         let value = std::env::var(name)
             .with_context(|| format!("Worker is missing secret environment variable {name}"))?;
         return Ok(Zeroizing::new(value));
@@ -2258,20 +2420,6 @@ fn resolve_secret(sources: &[LocalSecretSource], reference: &str) -> Result<Zero
     .filter(|value| !value.trim().is_empty())
     .context("local provider secret key is not defined or is empty")?;
     Ok(Zeroizing::new(secret))
-}
-
-fn safe_id(input: &str) -> String {
-    input
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .take(80)
-        .collect()
 }
 
 fn apply_minimal_child_environment(command: &mut Command) {
@@ -3012,6 +3160,213 @@ mod tests {
         let summary = completed.data["summary"].as_str().unwrap();
         assert!(summary.contains("agy-ok"), "{summary}");
         assert!(!summary.contains("secret_token_123456"), "{summary}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cargo_verification_blocks_equals_flag_overrides() {
+        assert!(
+            validate_verification_args(
+                "cargo",
+                &["test".into(), "--manifest-path=/evil/Cargo.toml".into()]
+            )
+            .is_err()
+        );
+        assert!(
+            validate_verification_args(
+                "cargo",
+                &["check".into(), "--config=/evil/config.toml".into()]
+            )
+            .is_err()
+        );
+        assert!(
+            validate_verification_args(
+                "cargo",
+                &["clippy".into(), "--exec-path=/evil/cargo".into()]
+            )
+            .is_err()
+        );
+        assert!(validate_verification_args("cargo", &["test".into(), "--locked".into()]).is_ok());
+    }
+
+    #[test]
+    fn resolve_secret_restricts_env_references_to_allowlist() {
+        assert!(env_secret_allowed(
+            &[],
+            "env:YQ_PROVIDER_OPENAI_KEY",
+            "YQ_PROVIDER_OPENAI_KEY"
+        ));
+        assert!(env_secret_allowed(
+            &[],
+            "env:YQ_LLM_API_KEY",
+            "YQ_LLM_API_KEY"
+        ));
+        assert!(env_secret_allowed(
+            &[],
+            "env:OPENAI_API_KEY",
+            "OPENAI_API_KEY"
+        ));
+
+        for blocked in [
+            "env:DATABASE_URL",
+            "env:PATH",
+            "env:YQ_MASTER_TOKEN",
+            "env:AWS_SECRET_ACCESS_KEY",
+            "env:",
+            "env:YQ_PROVIDER_BAD=1",
+        ] {
+            assert!(
+                resolve_secret(&[], blocked).is_err(),
+                "{blocked} should be rejected"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn read_line_lossy_capped_handles_non_utf8_crlf_and_length_cap() {
+        let data = b"ok-line\r\nbad-\xff\xfe-utf8\n".to_vec();
+        let mut reader = BufReader::with_capacity(5, data.as_slice());
+        let mut buf = Vec::new();
+        let mut exceeded = false;
+
+        let first = read_line_lossy_capped(&mut reader, &mut buf, &mut exceeded, 64)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first, ("ok-line".to_string(), false));
+
+        let second = read_line_lossy_capped(&mut reader, &mut buf, &mut exceeded, 64)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!second.1);
+        assert!(second.0.starts_with("bad-"));
+        assert!(second.0.ends_with("-utf8"));
+
+        assert!(
+            read_line_lossy_capped(&mut reader, &mut buf, &mut exceeded, 64)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let oversized = b"1234567890\nafter\n";
+        let mut over_reader = BufReader::with_capacity(3, oversized.as_slice());
+        let capped = read_line_lossy_capped(&mut over_reader, &mut buf, &mut exceeded, 8)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(capped, (String::new(), true));
+        let next = read_line_lossy_capped(&mut over_reader, &mut buf, &mut exceeded, 8)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(next, ("after".to_string(), false));
+    }
+
+    #[tokio::test]
+    async fn write_and_shutdown_handles_broken_pipe_cleanly() {
+        let (mut writer, reader) = tokio::io::duplex(64);
+        drop(reader);
+        let delivered = write_and_shutdown_ignore_broken_pipe(&mut writer, b"hello\n")
+            .await
+            .unwrap();
+        assert!(!delivered);
+    }
+
+    #[test]
+    fn hermes_timeout_forces_exit_code_124_even_with_zero_structured_exit() {
+        assert_eq!(resolve_hermes_exit_code(None, true, Some(0), None), 124);
+        assert_eq!(
+            resolve_hermes_exit_code(Some(StopKind::Cancel), true, Some(0), None),
+            130
+        );
+        assert_eq!(resolve_hermes_exit_code(None, false, Some(0), None), 0);
+    }
+
+    #[tokio::test]
+    async fn prepare_codex_profile_is_scoped_per_attempt_and_cleaned_up() {
+        let root = std::env::temp_dir().join(format!("yunqi-codex-profile-{}", Uuid::new_v4()));
+        let secret_path = root.join("secret.toml");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            &secret_path,
+            "[llm]\napi_key = \"sk-test-12345678901234567890\"\n",
+        )
+        .unwrap();
+        let config = WorkerConfig {
+            worker_id: WorkerId::new_v4(),
+            display_name: "worker-test".into(),
+            master_url: "ws://100.64.1.2:7428".into(),
+            credential_file: root.join("token"),
+            state_directory: root.clone(),
+            heartbeat_interval_seconds: 10,
+            max_parallel: 2,
+            workspaces: Vec::new(),
+            secret_sources: vec![LocalSecretSource {
+                reference: "worker:codex".into(),
+                kind: "toml_file".into(),
+                path: secret_path,
+                key: "llm.api_key".into(),
+            }],
+            verification: crate::config::VerificationPolicy::default(),
+            claude_permission_mode: "acceptEdits".to_string(),
+        };
+        let provider = ProviderProfile {
+            provider_id: "shared-provider".into(),
+            display_name: "Shared".into(),
+            api_base_url: "https://example.invalid/v1".into(),
+            protocol: ApiProtocol::OpenAiResponses,
+            authentication: AuthenticationKind::ApiKey,
+            secret_ref: Some("worker:codex".into()),
+            models: vec![yq_distributed::ModelProfile {
+                model_id: "gpt-default".into(),
+                ..Default::default()
+            }],
+            supported_executors: vec!["codex-cli".into()],
+            eligible_workers: Vec::new(),
+            priority: 1,
+            max_concurrency: None,
+            timeout_seconds: 60,
+            health: yq_distributed::ProviderHealth::default(),
+            enabled: true,
+        };
+
+        let task_a = Uuid::new_v4();
+        let attempt_a = Uuid::new_v4();
+        let task_b = Uuid::new_v4();
+        let attempt_b = Uuid::new_v4();
+
+        let (dir_a, _) =
+            prepare_codex_profile(&config, Some(&provider), Some("model-a"), task_a, attempt_a)
+                .await
+                .unwrap()
+                .unwrap();
+        let (dir_b, _) =
+            prepare_codex_profile(&config, Some(&provider), Some("model-b"), task_b, attempt_b)
+                .await
+                .unwrap()
+                .unwrap();
+
+        assert_ne!(dir_a, dir_b);
+        assert!(
+            std::fs::read_to_string(dir_a.join("config.toml"))
+                .unwrap()
+                .contains("model-a")
+        );
+        assert!(
+            std::fs::read_to_string(dir_b.join("config.toml"))
+                .unwrap()
+                .contains("model-b")
+        );
+
+        let guard_a = ProfileDirGuard(Some(dir_a.clone()));
+        let guard_b = ProfileDirGuard(Some(dir_b.clone()));
+        drop(guard_a);
+        drop(guard_b);
+        assert!(!dir_a.exists());
+        assert!(!dir_b.exists());
+
         std::fs::remove_dir_all(root).unwrap();
     }
 }

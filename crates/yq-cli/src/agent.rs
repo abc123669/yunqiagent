@@ -674,10 +674,10 @@ impl Agent {
     /// 无边界时原样使用调用方给出的路径。有边界时先展开 `~` 再收进工作区，
     /// 越界则在碰磁盘之前拒绝，避免快照去读工作区外面的文件。
     fn confine_snapshot_path(&self, raw: &str) -> Result<std::path::PathBuf, String> {
-        let Some(boundary) = self.tools.workspace_boundary() else {
-            return Ok(std::path::PathBuf::from(raw));
-        };
         let expanded = yq_core::tools::expand_tilde(raw);
+        let Some(boundary) = self.tools.workspace_boundary() else {
+            return Ok(expanded);
+        };
         boundary
             .confine(&expanded)
             .map_err(|error| format!("路径越出工作区，已拒绝: {error}"))
@@ -732,7 +732,7 @@ impl Agent {
                 if !pb.exists() {
                     return Ok(Some(crate::stop::OpRecord {
                         op_type: call.tool.clone(),
-                        target: p.to_string(),
+                        target: pb.to_string_lossy().to_string(),
                         backup_path: std::path::PathBuf::new(),
                         existed_before: false,
                     }));
@@ -1463,11 +1463,14 @@ impl Agent {
 
             // 调试探针：落盘模型响应，便于诊断工具调用解析问题。
             // 这是完整诊断副本，凭据先抹掉再写盘；排版保留，方便看工具块结构。
-            if std::env::var("YQ_DEBUG_RAW").is_ok() {
-                let path = format!("/tmp/yq_raw_round{}.txt", iteration);
+            if is_debug_raw_enabled(std::env::var("YQ_DEBUG_RAW").ok().as_deref()) {
+                let path = debug_raw_dump_path(iteration);
                 let dumped = yq_redact::redact_secrets(&text);
-                let _ = std::fs::write(&path, &dumped);
-                tracing::info!("原始响应已落盘: {} ({} 字节)", path, dumped.len());
+                if let Err(e) = write_private_debug_file(&path, dumped.as_bytes()) {
+                    tracing::warn!("原始响应落盘失败（{}）: {}", path.display(), e);
+                } else {
+                    tracing::info!("原始响应已落盘: {} ({} 字节)", path.display(), dumped.len());
+                }
             }
 
             // ── 协议路由：原生 tool_calls 优先，其次文本协议块 ──
@@ -1710,13 +1713,6 @@ impl Agent {
                             result.is_error,
                             was_interrupted,
                         );
-                    }
-
-                    // 备份登记内存日志（供 /stop 回滚）
-                    if let Some(record) = &out.snapshot {
-                        if let Ok(mut j) = self.journal.lock() {
-                            j.push(record.clone());
-                        }
                     }
 
                     // 重复调用统计（与旧版口径一致：连续相同调用计数）
@@ -2216,6 +2212,13 @@ impl Agent {
             };
         }
 
+        // 快照成功后立刻登记到操作日志，确保 /stop 在执行中途触发时也能回滚本次操作。
+        if let Some(record) = &snapshot {
+            if let Ok(mut j) = self.journal.lock() {
+                j.push(record.clone());
+            }
+        }
+
         // 与中断信号竞争（立即停止，不等执行跑完）
         let outcome = tokio::select! {
             biased;
@@ -2242,6 +2245,41 @@ impl Agent {
             },
         }
     }
+}
+
+/// 判断 `YQ_DEBUG_RAW` 是否显式开启（仅认 1/true/yes/on）。
+fn is_debug_raw_enabled(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+/// 为原始模型响应生成系统临时目录下的唯一落盘路径。
+fn debug_raw_dump_path(iteration: usize) -> std::path::PathBuf {
+    let name = format!(
+        "yq_raw_round{}_{}_{}.txt",
+        iteration,
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    );
+    std::env::temp_dir().join(name)
+}
+
+/// 以独占新建 + 私密权限（Unix 0600）写出调试文件。
+fn write_private_debug_file(path: &std::path::Path, content: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    file.write_all(content)
 }
 
 /// 从 bash 命令中提取**可能被破坏的路径**（尽力而为）。
@@ -5433,5 +5471,91 @@ mod tests {
         assert_eq!(ToolProtocol::parse(""), ToolProtocol::Auto);
         // 默认即 Auto
         assert_eq!(ToolProtocol::default(), ToolProtocol::Auto);
+    }
+
+    #[test]
+    fn debug_raw_requires_truthy_value_and_writes_private_temp_file() {
+        assert!(!is_debug_raw_enabled(None));
+        assert!(!is_debug_raw_enabled(Some("")));
+        assert!(!is_debug_raw_enabled(Some("0")));
+        assert!(!is_debug_raw_enabled(Some("false")));
+        assert!(is_debug_raw_enabled(Some("1")));
+        assert!(is_debug_raw_enabled(Some(" TRUE ")));
+
+        let p1 = debug_raw_dump_path(3);
+        let p2 = debug_raw_dump_path(3);
+        assert_ne!(p1, p2);
+        assert!(p1.starts_with(std::env::temp_dir()));
+        write_private_debug_file(&p1, b"hello").unwrap();
+        assert_eq!(std::fs::read(&p1).unwrap(), b"hello");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&p1).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let _ = std::fs::remove_file(&p1);
+    }
+
+    #[tokio::test]
+    async fn snapshot_before_records_confined_target_and_pushes_journal_immediately() {
+        let ws = std::env::temp_dir().join(format!("yq_agent_snap_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let boundary = yq_core::tools::WorkspaceBoundary::open(&ws).unwrap();
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://u:p@127.0.0.1:1/yq_test")
+            .unwrap();
+        let prefix = Arc::new(StaticPrefix::build(
+            "p",
+            "t",
+            &yq_core::Persona::default(),
+            "r",
+        ));
+        let agent = Agent::new(
+            yq_llm::LlmConfig {
+                base_url: "http://127.0.0.1:9/v1".into(),
+                api_key: "k".into(),
+                model: "m".into(),
+                ..yq_llm::LlmConfig::default()
+            },
+            prefix,
+            yq_memory::Memories::new(pool.clone()),
+            AgentConfig::default(),
+            Some(pool),
+            None,
+            None,
+            None,
+            Some(boundary.clone()),
+        )
+        .unwrap();
+
+        let call = RawToolCall {
+            tool: "write".into(),
+            arguments: serde_json::json!({
+                "path": "new_sub/created.txt",
+                "content": "hi"
+            }),
+        };
+        let stop = crate::stop::StopSignal::new();
+        // Even if stop is already triggered so execute_tool is aborted,
+        // snapshot_before succeeds and pushes OpRecord into journal immediately.
+        stop.trigger();
+        let out = agent.prepare_and_execute(&call, None, &stop).await;
+        assert!(out.interrupted);
+        let expected_target = boundary
+            .root()
+            .join("new_sub")
+            .join("created.txt")
+            .to_string_lossy()
+            .to_string();
+        let snap = out.snapshot.expect("new file should produce snapshot");
+        assert_eq!(snap.target, expected_target);
+        assert!(!snap.existed_before);
+
+        let journal = agent.journal_snapshot();
+        assert_eq!(journal.records().len(), 1);
+        assert_eq!(journal.records()[0].target, expected_target);
+
+        let _ = std::fs::remove_dir_all(&ws);
     }
 }

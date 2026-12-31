@@ -36,6 +36,11 @@ use crate::registry;
 /// 密码环境变量（只读进程环境；不落库、不进事件）。
 pub const PASSWORD_ENV: &str = "YQ_HUB_OPENCODE_PASSWORD";
 pub const DEFAULT_BASE_URL: &str = "http://127.0.0.1:4096";
+const SSE_BUFFER_LIMIT: usize = 1024 * 1024;
+const SSE_CONNECT_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+const EVENT_LIMIT: usize = 2048;
+const MAX_TERMINAL_RUNS: usize = 64;
+const TERMINAL_RUN_TTL_SECS: i64 = 3600;
 
 /// run 的内部状态。
 #[derive(Debug)]
@@ -44,6 +49,7 @@ struct RunRecord {
     session_id: Option<String>,
     exit_code: Option<i32>,
     last_output_at: Option<DateTime<Utc>>,
+    finished_at: Option<DateTime<Utc>>,
     events: Vec<(u64, ExecutorEvent)>,
     cancel_requested: bool,
 }
@@ -55,9 +61,49 @@ impl Default for RunRecord {
             session_id: None,
             exit_code: None,
             last_output_at: None,
+            finished_at: None,
             events: Vec::new(),
             cancel_requested: false,
         }
+    }
+}
+
+fn is_terminal_state(state: ExecutionState) -> bool {
+    matches!(
+        state,
+        ExecutionState::Completed | ExecutionState::Failed | ExecutionState::Cancelled
+    )
+}
+
+fn prune_terminal_runs(runs: &mut HashMap<ExecutionId, RunRecord>) {
+    let now = Utc::now();
+    let cutoff = now - chrono::Duration::seconds(TERMINAL_RUN_TTL_SECS);
+    runs.retain(|_, record| {
+        !is_terminal_state(record.state) || record.finished_at.is_none_or(|ts| ts >= cutoff)
+    });
+    let mut terminal: Vec<(ExecutionId, DateTime<Utc>)> = runs
+        .iter()
+        .filter(|(_, record)| is_terminal_state(record.state))
+        .map(|(id, record)| (*id, record.finished_at.unwrap_or(now)))
+        .collect();
+    if terminal.len() <= MAX_TERMINAL_RUNS {
+        return;
+    }
+    terminal.sort_by_key(|(_, finished_at)| *finished_at);
+    let to_remove = terminal.len() - MAX_TERMINAL_RUNS;
+    for (id, _) in terminal.into_iter().take(to_remove) {
+        runs.remove(&id);
+    }
+}
+
+fn push_record_event(record: &mut RunRecord, event: ExecutorEvent) {
+    let is_terminal = matches!(
+        event,
+        ExecutorEvent::Completed { .. } | ExecutorEvent::Failed { .. }
+    );
+    if is_terminal || record.events.len() < EVENT_LIMIT.saturating_sub(1) {
+        let seq = record.events.last().map_or(1, |(seq, _)| seq + 1);
+        record.events.push((seq, event));
     }
 }
 
@@ -93,6 +139,45 @@ pub struct OpenCodeAdapter {
     runs: Arc<Mutex<HashMap<ExecutionId, RunRecord>>>,
     /// 活跃 SSE 流的关停句柄：tx drop → 流终止。
     streams: Arc<Mutex<HashMap<ExecutionId, tokio::sync::oneshot::Sender<()>>>>,
+}
+
+fn decode_utf8_chunk(pending: &mut Vec<u8>, chunk: &[u8]) -> String {
+    let owned;
+    let mut rest: &[u8] = if pending.is_empty() {
+        chunk
+    } else {
+        owned = [pending.as_slice(), chunk].concat();
+        pending.clear();
+        &owned
+    };
+    let mut out = String::new();
+    while !rest.is_empty() {
+        match std::str::from_utf8(rest) {
+            Ok(valid) => {
+                out.push_str(valid);
+                break;
+            }
+            Err(err) => {
+                let valid_up_to = err.valid_up_to();
+                if valid_up_to > 0 {
+                    if let Ok(valid) = std::str::from_utf8(&rest[..valid_up_to]) {
+                        out.push_str(valid);
+                    }
+                }
+                match err.error_len() {
+                    Some(bad_len) => {
+                        out.push('\u{FFFD}');
+                        rest = &rest[valid_up_to + bad_len..];
+                    }
+                    None => {
+                        pending.extend_from_slice(&rest[valid_up_to..]);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 /// 取出缓冲区里所有完整行（按 `\n` 切分，行尾的 `\r` 去掉），不完整的残留
@@ -231,7 +316,14 @@ impl OpenCodeAdapter {
     }
 
     /// 后台 SSE 泵：GET /event → map_opencode_event → local seq 缓冲。
-    async fn spawn_event_pump(&self, execution_id: ExecutionId, session_id: String) {
+    ///
+    /// 等待 SSE 响应头（2xx）建立后才返回 `Ok(())`，确保调用方发送
+    /// `prompt_async` 之前事件订阅已就绪，不丢快速终态或早期增量。
+    async fn spawn_event_pump(
+        &self,
+        execution_id: ExecutionId,
+        session_id: String,
+    ) -> Result<(), ExecutorError> {
         // 长连接必须走无总超时的客户端：复用控制面客户端会在 60s 截止点
         // 把仍在推进的事件流掐断（sse_read_failed → 任务被判失败）。
         let http = self.stream_http.clone();
@@ -240,8 +332,10 @@ impl OpenCodeAdapter {
         let runs = Arc::clone(&self.runs);
         let streams = Arc::clone(&self.streams);
         let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<(), ExecutorError>>();
         streams.lock().await.insert(execution_id, shutdown_tx);
         tokio::spawn(async move {
+            let mut ready_tx = Some(ready_tx);
             'pump: {
                 let mut request = http.get(format!("{}/event", base_url));
                 if let Some((user, password)) = auth {
@@ -251,6 +345,11 @@ impl OpenCodeAdapter {
                 // 服务端若接受连接却一直不回响应头，泵会停在 send 上。
                 let response = tokio::select! {
                     _ = &mut shutdown_rx => {
+                        if let Some(tx) = ready_tx.take() {
+                            let _ = tx.send(Err(ExecutorError::StartFailed {
+                                message: "SSE 事件流建连被取消".into(),
+                            }));
+                        }
                         break 'pump;
                     }
                     response = request.send() => response,
@@ -258,30 +357,34 @@ impl OpenCodeAdapter {
                 let response = match response {
                     Ok(response) => response,
                     Err(error) => {
-                        fail(
-                            &runs,
-                            execution_id,
-                            "sse_connect_failed",
-                            &error.to_string(),
-                        )
-                        .await;
+                        let detail = sanitize_diagnostic(&error.to_string());
+                        if let Some(tx) = ready_tx.take() {
+                            let _ = tx.send(Err(ExecutorError::StartFailed {
+                                message: format!("SSE 事件流连接失败: {detail}"),
+                            }));
+                        }
+                        fail(&runs, execution_id, "sse_connect_failed", &detail).await;
                         break 'pump;
                     }
                 };
                 if !response.status().is_success() {
-                    fail(
-                        &runs,
-                        execution_id,
-                        "sse_bad_status",
-                        &response.status().to_string(),
-                    )
-                    .await;
+                    let status = response.status();
+                    if let Some(tx) = ready_tx.take() {
+                        let _ = tx.send(Err(ExecutorError::StartFailed {
+                            message: format!("SSE 事件流返回 {status}"),
+                        }));
+                    }
+                    fail(&runs, execution_id, "sse_bad_status", &status.to_string()).await;
                     break 'pump;
+                }
+                if let Some(tx) = ready_tx.take() {
+                    let _ = tx.send(Ok(()));
                 }
                 // SSE：逐行 data: {...}（eventsource 语义的手动子集；
                 // TODO-实测：多行 data 拼接与心跳注释行的真实形态）。
                 let mut stream = response.bytes_stream();
                 let mut buffer = String::new();
+                let mut utf8_pending = Vec::new();
                 loop {
                     tokio::select! {
                         _ = &mut shutdown_rx => {
@@ -291,12 +394,18 @@ impl OpenCodeAdapter {
                             if let Some(record) = guard.get_mut(&execution_id) {
                                 if record.cancel_requested {
                                     record.state = ExecutionState::Cancelled;
+                                    record.finished_at.get_or_insert_with(Utc::now);
                                 }
                             }
+                            prune_terminal_runs(&mut guard);
                             break 'pump;
                         }
                         chunk = stream.next() => {
                             let Some(chunk) = chunk else {
+                                if !utf8_pending.is_empty() {
+                                    buffer.push_str(&String::from_utf8_lossy(&utf8_pending));
+                                    utf8_pending.clear();
+                                }
                                 fail(&runs, execution_id, "sse_eof", "OpenCode SSE stream ended before a terminal event").await;
                                 break;
                             };
@@ -307,7 +416,24 @@ impl OpenCodeAdapter {
                                     break;
                                 }
                             };
-                            buffer.push_str(&String::from_utf8_lossy(&bytes));
+                            if bytes.len() > SSE_BUFFER_LIMIT
+                                || buffer
+                                    .len()
+                                    .saturating_add(utf8_pending.len())
+                                    .saturating_add(bytes.len())
+                                    > SSE_BUFFER_LIMIT
+                            {
+                                fail(
+                                    &runs,
+                                    execution_id,
+                                    "sse_buffer_overflow",
+                                    "OpenCode SSE buffer exceeded 1 MiB limit",
+                                )
+                                .await;
+                                break 'pump;
+                            }
+                            let decoded = decode_utf8_chunk(&mut utf8_pending, &bytes);
+                            buffer.push_str(&decoded);
                             for line in take_complete_lines(&mut buffer) {
                                 let Some(payload) = line.strip_prefix("data:") else { continue };
                                 let payload = payload.trim();
@@ -321,7 +447,9 @@ impl OpenCodeAdapter {
                                 let mut terminal = false;
                                 {
                                     let mut guard = runs.lock().await;
-                                    let record = guard.entry(execution_id).or_default();
+                                    let Some(record) = guard.get_mut(&execution_id) else {
+                                        break 'pump;
+                                    };
                                     record.last_output_at = Some(Utc::now());
                                     for event in events {
                                         let is_terminal = matches!(
@@ -329,7 +457,6 @@ impl OpenCodeAdapter {
                                             ExecutorEvent::Completed { .. }
                                                 | ExecutorEvent::Failed { .. }
                                         );
-                                        let seq = record.events.len() as u64 + 1;
                                         match &event {
                                             ExecutorEvent::Completed { exit_code, .. } => {
                                                 record.exit_code = Some(*exit_code);
@@ -338,14 +465,19 @@ impl OpenCodeAdapter {
                                                 } else {
                                                     ExecutionState::Failed
                                                 };
+                                                record.finished_at.get_or_insert_with(Utc::now);
                                             }
                                             ExecutorEvent::Failed { .. } => {
                                                 record.state = ExecutionState::Failed;
+                                                record.finished_at.get_or_insert_with(Utc::now);
                                             }
                                             _ => record.state = ExecutionState::Running,
                                         }
-                                        record.events.push((seq, event));
+                                        push_record_event(record, event);
                                         terminal |= is_terminal;
+                                    }
+                                    if terminal {
+                                        prune_terminal_runs(&mut guard);
                                     }
                                 }
                                 if terminal {
@@ -360,6 +492,26 @@ impl OpenCodeAdapter {
             // 避免 streams 里留下已经没人读的 sender。
             streams.lock().await.remove(&execution_id);
         });
+
+        match tokio::time::timeout(SSE_CONNECT_HANDSHAKE_TIMEOUT, ready_rx).await {
+            Ok(Ok(Ok(()))) => Ok(()),
+            Ok(Ok(Err(error))) => {
+                self.streams.lock().await.remove(&execution_id);
+                Err(error)
+            }
+            Ok(Err(_)) => {
+                self.streams.lock().await.remove(&execution_id);
+                Err(ExecutorError::StartFailed {
+                    message: "SSE 事件流建连通道意外关闭".into(),
+                })
+            }
+            Err(_) => {
+                self.streams.lock().await.remove(&execution_id);
+                Err(ExecutorError::StartFailed {
+                    message: "SSE 事件流建连超时".into(),
+                })
+            }
+        }
     }
 }
 
@@ -370,16 +522,28 @@ async fn fail(
     message: &str,
 ) {
     let mut guard = runs.lock().await;
-    let record = guard.entry(execution_id).or_default();
+    let Some(record) = guard.get_mut(&execution_id) else {
+        return;
+    };
     record.state = ExecutionState::Failed;
-    let seq = record.events.len() as u64 + 1;
-    record.events.push((
-        seq,
+    record.finished_at.get_or_insert_with(Utc::now);
+    push_record_event(
+        record,
         ExecutorEvent::Failed {
             class: class.to_string(),
             message: sanitize_diagnostic(message),
         },
-    ));
+    );
+    prune_terminal_runs(&mut guard);
+}
+
+fn event_session_id(value: &Value) -> Option<&str> {
+    value
+        .pointer("/properties/sessionID")
+        .or_else(|| value.pointer("/properties/part/sessionID"))
+        .or_else(|| value.pointer("/properties/info/sessionID"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
 }
 
 /// SSE payload → 事件集。**保守映射**：官方未逐字段承诺 schema，未知类型
@@ -392,6 +556,11 @@ async fn fail(
 ///   · `{"type":"error", ...}`
 pub fn map_opencode_event(value: &Value, session_id: &str) -> Vec<ExecutorEvent> {
     let mut out = Vec::new();
+    if let Some(event_sid) = event_session_id(value) {
+        if event_sid != session_id {
+            return out;
+        }
+    }
     // 顶层或嵌套 info 里都可能出现 type；取第一处非空。
     let kind = value
         .get("type")
@@ -489,6 +658,7 @@ impl AgentExecutor for OpenCodeAdapter {
         let execution_id = Uuid::new_v4();
         {
             let mut guard = self.runs.lock().await;
+            prune_terminal_runs(&mut guard);
             guard.insert(
                 execution_id,
                 RunRecord {
@@ -499,9 +669,18 @@ impl AgentExecutor for OpenCodeAdapter {
                 },
             );
         }
-        self.prompt_async(&session_id, &request.task.goal).await?;
-        self.spawn_event_pump(execution_id, session_id.clone())
-            .await;
+        if let Err(error) = self
+            .spawn_event_pump(execution_id, session_id.clone())
+            .await
+        {
+            self.runs.lock().await.remove(&execution_id);
+            return Err(error);
+        }
+        if let Err(error) = self.prompt_async(&session_id, &request.task.goal).await {
+            self.runs.lock().await.remove(&execution_id);
+            self.streams.lock().await.remove(&execution_id);
+            return Err(error);
+        }
         Ok(ExecutionHandle {
             execution_id,
             executor_id: "opencode".into(),
@@ -587,6 +766,7 @@ impl AgentExecutor for OpenCodeAdapter {
         let execution_id = Uuid::new_v4();
         {
             let mut guard = self.runs.lock().await;
+            prune_terminal_runs(&mut guard);
             guard.insert(
                 execution_id,
                 RunRecord {
@@ -597,9 +777,18 @@ impl AgentExecutor for OpenCodeAdapter {
                 },
             );
         }
-        self.prompt_async(&session_id, &request.task.goal).await?;
-        self.spawn_event_pump(execution_id, session_id.clone())
-            .await;
+        if let Err(error) = self
+            .spawn_event_pump(execution_id, session_id.clone())
+            .await
+        {
+            self.runs.lock().await.remove(&execution_id);
+            return Err(error);
+        }
+        if let Err(error) = self.prompt_async(&session_id, &request.task.goal).await {
+            self.runs.lock().await.remove(&execution_id);
+            self.streams.lock().await.remove(&execution_id);
+            return Err(error);
+        }
         Ok(ExecutionHandle {
             execution_id,
             executor_id: "opencode".into(),
@@ -851,7 +1040,10 @@ mod tests {
                 ..Default::default()
             },
         );
-        adapter.spawn_event_pump(id, "remote-session".into()).await;
+        adapter
+            .spawn_event_pump(id, "remote-session".into())
+            .await
+            .unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(2), ready)
             .await
             .expect("SSE 服务端应在超时前写出响应头")
@@ -890,5 +1082,315 @@ mod tests {
         let adapter = OpenCodeAdapter::new(None);
         let body = adapter.health().await.unwrap();
         tracing::info!("opencode health: {body}");
+    }
+
+    #[test]
+    fn map_opencode_event_filters_other_session_ids() {
+        let same_top = event(r#"{"type":"session.idle","properties":{"sessionID":"ses_a"}}"#);
+        assert_eq!(map_opencode_event(&same_top, "ses_a").len(), 1);
+
+        let other_top = event(r#"{"type":"session.idle","properties":{"sessionID":"ses_b"}}"#);
+        assert!(map_opencode_event(&other_top, "ses_a").is_empty());
+
+        let other_part = event(
+            r#"{"type":"message.part.updated","properties":{"part":{"sessionID":"ses_b","type":"text","text":"wrong"}}}"#,
+        );
+        assert!(map_opencode_event(&other_part, "ses_a").is_empty());
+
+        let same_part = event(
+            r#"{"type":"message.part.updated","properties":{"part":{"sessionID":"ses_a","type":"text","text":"right"}}}"#,
+        );
+        assert!(matches!(
+            &map_opencode_event(&same_part, "ses_a")[..],
+            [ExecutorEvent::TextDelta { text }] if text == "right"
+        ));
+
+        let other_info = event(
+            r#"{"type":"error","properties":{"info":{"sessionID":"ses_b"},"error":{"message":"other boom"}}}"#,
+        );
+        assert!(map_opencode_event(&other_info, "ses_a").is_empty());
+    }
+
+    #[tokio::test]
+    async fn start_subscribes_sse_before_prompt_async_and_cleans_run_on_failure() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let order = Arc::new(Mutex::new(Vec::<String>::new()));
+        let order_srv = Arc::clone(&order);
+        let (prompt_tx, prompt_rx) = tokio::sync::oneshot::channel::<()>();
+        let prompt_tx = Arc::new(Mutex::new(Some(prompt_tx)));
+        let fail_prompt = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fail_prompt_srv = Arc::clone(&fail_prompt);
+
+        let server = tokio::spawn(async move {
+            let mut sse_socket = None;
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                if first_line.starts_with("POST /session ") {
+                    order_srv.lock().await.push("POST /session".into());
+                    let body = r#"{"id":"ses_sync"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                } else if first_line.starts_with("GET /event ") {
+                    order_srv.lock().await.push("GET /event".into());
+                    let _ = socket
+                        .write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n")
+                        .await;
+                    sse_socket = Some(socket);
+                } else if first_line.starts_with("POST /session/ses_sync/prompt_async ") {
+                    order_srv.lock().await.push("POST prompt_async".into());
+                    if fail_prompt_srv.load(std::sync::atomic::Ordering::SeqCst) {
+                        let _ = socket
+                            .write_all(
+                                b"HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\n\r\n",
+                            )
+                            .await;
+                        break;
+                    } else {
+                        let _ = socket.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").await;
+                        if let Some(mut sse) = sse_socket.take() {
+                            // Immediately send completion over the already-open SSE stream.
+                            let _ = sse
+                                .write_all(b"data: {\"type\":\"session.idle\",\"properties\":{\"sessionID\":\"ses_sync\"}}\n\n")
+                                .await;
+                            let _ = sse.shutdown().await;
+                        }
+                        if let Some(tx) = prompt_tx.lock().await.take() {
+                            let _ = tx.send(());
+                        }
+                    }
+                }
+            }
+        });
+
+        let adapter = OpenCodeAdapter::new(Some(format!("http://{addr}")));
+        let handle = adapter
+            .start(crate::manager::tests_support::sample_request(
+                "opencode-order",
+            ))
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), prompt_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if adapter.get_status(handle.execution_id).await.unwrap().state
+                    == ExecutionState::Completed
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let recorded = order.lock().await.clone();
+        assert_eq!(
+            recorded,
+            vec!["POST /session", "GET /event", "POST prompt_async"]
+        );
+
+        // Now test failure cleanup in recover() when prompt_async fails.
+        fail_prompt.store(true, std::sync::atomic::Ordering::SeqCst);
+        let err = adapter
+            .recover(
+                crate::manager::tests_support::sample_request("opencode-recover-fail"),
+                TaskSnapshot {
+                    session_id: Some("ses_sync".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ExecutorError::StartFailed { .. }));
+        // Only the earlier completed run should be present; the failed recover must not leak a RunRecord.
+        assert_eq!(adapter.runs.lock().await.len(), 1);
+        assert!(adapter.streams.lock().await.is_empty());
+
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn sse_buffer_overflow_fails_run_without_unbounded_growth() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = socket.read(&mut buf).await;
+            let _ = socket
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n")
+                .await;
+            let big = vec![b'a'; SSE_BUFFER_LIMIT + 1024];
+            let _ = socket.write_all(&big).await;
+            let _ = socket.shutdown().await;
+        });
+
+        let adapter = OpenCodeAdapter::new(Some(format!("http://{addr}")));
+        let id = Uuid::new_v4();
+        adapter.runs.lock().await.insert(
+            id,
+            RunRecord {
+                state: ExecutionState::Running,
+                session_id: Some("ses_big".into()),
+                ..Default::default()
+            },
+        );
+        adapter
+            .spawn_event_pump(id, "ses_big".into())
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if adapter.get_status(id).await.unwrap().state == ExecutionState::Failed {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let events = adapter.collect_events(id, 0, 16).await.unwrap();
+        assert!(events.iter().any(|(_, e)| matches!(
+            e,
+            ExecutorEvent::Failed { class, .. } if class == "sse_buffer_overflow"
+        )));
+        let _ = server.await;
+    }
+
+    #[test]
+    fn event_limit_and_terminal_pruning_are_bounded() {
+        let mut record = RunRecord::default();
+        for i in 0..(EVENT_LIMIT + 20) {
+            push_record_event(
+                &mut record,
+                ExecutorEvent::TextDelta {
+                    text: format!("d-{i}"),
+                },
+            );
+        }
+        assert_eq!(record.events.len(), EVENT_LIMIT - 1);
+        push_record_event(
+            &mut record,
+            ExecutorEvent::Completed {
+                exit_code: 0,
+                summary: "ok".into(),
+            },
+        );
+        assert_eq!(record.events.len(), EVENT_LIMIT);
+
+        let mut runs = HashMap::new();
+        let active_id = Uuid::new_v4();
+        runs.insert(
+            active_id,
+            RunRecord {
+                state: ExecutionState::Running,
+                ..Default::default()
+            },
+        );
+        let now = Utc::now();
+        for i in 0..(MAX_TERMINAL_RUNS + 5) {
+            runs.insert(
+                Uuid::new_v4(),
+                RunRecord {
+                    state: ExecutionState::Completed,
+                    finished_at: Some(
+                        now - chrono::Duration::seconds((MAX_TERMINAL_RUNS + 5 - i) as i64),
+                    ),
+                    ..Default::default()
+                },
+            );
+        }
+        prune_terminal_runs(&mut runs);
+        assert!(runs.contains_key(&active_id));
+        assert_eq!(runs.len(), 1 + MAX_TERMINAL_RUNS);
+    }
+
+    #[tokio::test]
+    async fn sse_preserves_multibyte_utf8_split_across_chunks() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut pending = Vec::new();
+        let sample = "你好🦀";
+        let mut decoded = String::new();
+        for b in sample.as_bytes() {
+            decoded.push_str(&decode_utf8_chunk(&mut pending, std::slice::from_ref(b)));
+        }
+        assert!(pending.is_empty());
+        assert_eq!(decoded, sample);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = socket.read(&mut buf).await;
+            let _ = socket
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n")
+                .await;
+            let event_line = "data: {\"type\":\"message.part.updated\",\"properties\":{\"part\":{\"sessionID\":\"ses_utf8\",\"type\":\"text\",\"text\":\"你好🦀世界\"}}}\n\n";
+            let bytes = event_line.as_bytes();
+            // Split right inside the 4-byte emoji '🦀'.
+            let split = bytes.windows(4).position(|w| w == "🦀".as_bytes()).unwrap() + 2;
+            let _ = socket.write_all(&bytes[..split]).await;
+            let _ = socket.flush().await;
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            let _ = socket.write_all(&bytes[split..]).await;
+            let _ = socket
+                .write_all(b"data: {\"type\":\"session.idle\",\"properties\":{\"sessionID\":\"ses_utf8\"}}\n\n")
+                .await;
+            let _ = socket.shutdown().await;
+        });
+
+        let adapter = OpenCodeAdapter::new(Some(format!("http://{addr}")));
+        let id = Uuid::new_v4();
+        adapter.runs.lock().await.insert(
+            id,
+            RunRecord {
+                state: ExecutionState::Running,
+                session_id: Some("ses_utf8".into()),
+                ..Default::default()
+            },
+        );
+        adapter
+            .spawn_event_pump(id, "ses_utf8".into())
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if adapter.get_status(id).await.unwrap().state == ExecutionState::Completed {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let events = adapter.collect_events(id, 0, 16).await.unwrap();
+        assert!(events.iter().any(|(_, e)| matches!(
+            e,
+            ExecutorEvent::TextDelta { text } if text == "你好🦀世界"
+        )));
+        let _ = server.await;
     }
 }
