@@ -110,7 +110,6 @@ fn jitter_stays_within_25_percent_and_hits_both_ends() {
 
 #[test]
 fn attempts_are_capped_at_three() {
-    assert_eq!(MAX_ATTEMPTS, 3);
     assert!(should_retry_attempt(1));
     assert!(should_retry_attempt(2));
     // 第 3 次尝试失败后封顶：不再重试

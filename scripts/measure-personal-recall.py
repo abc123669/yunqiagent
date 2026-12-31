@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise indexed recall at the real CLI boundary. Synthetic fixtures only; no model."""
 import argparse
+from contextlib import closing
 import json
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import os
@@ -38,10 +39,11 @@ def run(binary, count):
             thread.start()
 
             def cli(owner, *args):
-                env = {"HOME": directory, "USERPROFILE": directory, "PATH": os.environ["PATH"],
+                env = {key: os.environ[key] for key in ("SystemRoot", "WINDIR") if key in os.environ}
+                env.update({"HOME": directory, "USERPROFILE": directory, "PATH": os.environ["PATH"],
                        "YQ_LLM_BASE_URL": f"http://127.0.0.1:{server.server_port}/v1",
                        "YQ_LLM_MODEL": "fixture", "YQ_LLM_API_KEY": "local-fixture",
-                       "NO_PROXY": "127.0.0.1"}
+                       "NO_PROXY": "127.0.0.1"})
                 subprocess.run([binary, "--db", db, "--profile", owner, *args],
                                timeout=15, env=env, check=True, stdout=subprocess.DEVNULL)
 
@@ -64,7 +66,7 @@ def run(binary, count):
                     raise ValueError(f"context mismatch in case {n}")
             server.shutdown()
             thread.join()
-        with sqlite3.connect(db.as_uri() + "?mode=ro", uri=True) as conn:
+        with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
             stored = conn.execute("SELECT count(*) FROM memory").fetchone()[0]
             if stored != count + len(fixture):
                 raise ValueError("fixture count mismatch")

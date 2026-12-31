@@ -86,6 +86,14 @@ impl Store {
                 .create(parent)
                 .context("create local data directory")?;
         }
+        // A new main file must not be associated with journals left by another database.
+        // Existing databases may legitimately have a WAL and must remain recoverable.
+        if path
+            .symlink_metadata()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        {
+            ensure_no_sidecars(path)?;
+        }
         // Create locally owned files with private permissions. Never truncate a file.
         let mut options = OpenOptions::new();
         options.create_new(true).write(true);
@@ -103,6 +111,9 @@ impl Store {
             }
             Err(e) => return Err(e).context("create SQLite database"),
         };
+        if created_here {
+            ensure_no_sidecars(path)?;
+        }
         let mut conn = Connection::open_with_flags(
             path,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
@@ -280,6 +291,21 @@ impl Store {
         tx.commit()?;
         Ok(())
     }
+}
+
+fn ensure_no_sidecars(path: &Path) -> Result<()> {
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut name = path.as_os_str().to_os_string();
+        name.push(suffix);
+        match fs::symlink_metadata(&name) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).context("inspect SQLite sidecar"),
+            Ok(_) => {
+                anyhow::bail!("refusing orphan SQLite sidecar {suffix}; choose a new database path")
+            }
+        }
+    }
+    Ok(())
 }
 
 fn identity(conn: &Connection) -> rusqlite::Result<(i64, i64)> {
@@ -462,9 +488,8 @@ mod schema_tests {
             let db = root.0.join(format!("from-v{previous}"));
             {
                 let v1 = Connection::open(&db).unwrap();
-                v1.execute_batch(SCHEMA).unwrap();
-                v1.pragma_update(None, "application_id", APP_ID).unwrap();
-                v1.pragma_update(None, "user_version", 1).unwrap();
+                v1.execute_batch(include_str!("../tests/fixtures/local-v1.sql"))
+                    .unwrap();
                 v1.execute_batch(r#"
                 INSERT INTO profile(name,generation) VALUES ('alice',1);
                 INSERT INTO memory(id,profile,content) VALUES (1,'alice','宁波台账');
@@ -472,7 +497,8 @@ mod schema_tests {
                 INSERT INTO turn(profile,session,input,reply) VALUES ('alice','home','回来了','欢迎回来');
             "#).unwrap();
                 if previous == 2 {
-                    install_v2(&v1).unwrap();
+                    v1.execute_batch(include_str!("../tests/fixtures/local-v2.sql"))
+                        .unwrap();
                     v1.execute("INSERT INTO local_life_inbox(profile,event_key,observed_at,body,source_ids) VALUES ('alice','fixture',42,'old review','[1]')", []).unwrap();
                 }
             }

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """v2 → v3 and rollback, using the released personal binaries and disposable user data."""
 import hashlib
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -8,8 +9,10 @@ from tempfile import TemporaryDirectory
 
 
 def call(binary, db, *args, ok=True):
+    env = {key: os.environ[key] for key in ("SystemRoot", "WINDIR") if key in os.environ}
+    env.update(HOME=str(db.parent), USERPROFILE=str(db.parent))
     p = subprocess.run([binary, "--db", db, "--profile", "synthetic", *args],
-                       env={"HOME": str(db.parent), "USERPROFILE": str(db.parent)},
+                       env=env,
                        capture_output=True, text=True, timeout=8)
     if ok != (p.returncode == 0):
         raise RuntimeError(f"unexpected exit {p.returncode}: {p.stderr}")

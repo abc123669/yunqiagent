@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 #[derive(Clone)]
 pub(crate) enum Reply {
     Drop,
+    Redirect(String),
     DelayedDrop(std::time::Duration),
     Delayed {
         delay: std::time::Duration,
@@ -67,6 +68,13 @@ impl ScriptedServer {
 fn respond(stream: &mut TcpStream, reply: Reply) {
     match reply {
         Reply::Drop => {}
+        Reply::Redirect(location) => {
+            let _ = write!(
+                stream,
+                "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.flush();
+        }
         Reply::DelayedDrop(delay) => std::thread::sleep(delay),
         Reply::Delayed { delay, reply } => {
             std::thread::sleep(delay);

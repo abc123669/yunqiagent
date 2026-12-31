@@ -37,7 +37,14 @@ impl FaultKind {
 /// 将底层错误信息归一化为封闭的 `FaultKind`。
 pub fn classify_error_message(raw: &str) -> FaultKind {
     let lower = raw.to_ascii_lowercase();
-    if lower.contains("timeout") || lower.contains("timed out") || lower.contains("超时") {
+    if lower.contains("timeout")
+        || lower.contains("time-out")
+        || lower.contains("timed out")
+        || lower.contains("gateway time out")
+        || lower.contains("http 504")
+        || lower.contains("status 504")
+        || lower.contains("超时")
+    {
         FaultKind::Timeout
     } else if lower.contains("429") || lower.contains("rate limit") || lower.contains("限流") {
         FaultKind::RateLimit
@@ -81,9 +88,18 @@ pub fn render_in_character(
     mood_valence: f32,
     include_diagnostic_code: bool,
 ) -> String {
-    let custom = if !persona.ooc_fallbacks.is_empty() {
-        let idx = (fault as usize) % persona.ooc_fallbacks.len();
-        persona.ooc_fallbacks[idx].trim().to_string()
+    // Untyped custom fallbacks cannot describe a specific known failure.
+    let custom = if let Some(line) = (fault == FaultKind::Unknown)
+        .then(|| {
+            persona
+                .ooc_fallbacks
+                .iter()
+                .map(|line| line.trim())
+                .find(|line| !line.is_empty())
+        })
+        .flatten()
+    {
+        line.to_string()
     } else {
         let me = if persona.self_claim.trim().is_empty() {
             "我"
@@ -99,13 +115,13 @@ pub fn render_in_character(
         match fault {
             FaultKind::Timeout => {
                 if gentle {
-                    format!("刚才这边思绪卡了一下没接住，{you}等{me}两秒重新顺一遍。")
+                    format!("刚才请求超时了，{me}没拿到完整结果，{you}可以稍后再试。")
                 } else {
-                    format!("哎呀，刚才信号跑慢了半拍，{me}缓口气再帮{you}看一次！")
+                    format!("哎呀，刚才请求超时了，{me}没拿到结果。{you}可以再试一次。")
                 }
             }
             FaultKind::RateLimit => {
-                format!("这边消息挤一块儿了，先喘口气，稍等一会儿{me}再接上{you}的话。")
+                format!("这边触发了限流，{me}暂时没接上{you}的话，稍后可以再试。")
             }
             FaultKind::ToolFailed => {
                 format!("{me}刚才顺手去翻工具箱结果卡壳了，{you}要不再换个说法试一下？")
@@ -117,7 +133,7 @@ pub fn render_in_character(
                 format!("今天折腾得差不多到上限啦，{me}先收手省点力气，剩下的明天或改天再继续～")
             }
             FaultKind::ProviderDown => {
-                format!("对面脑子临时掉线了，{me}先记下这茬，等链路稳了再陪{you}接着说。")
+                format!("模型服务暂时不可用，{me}还没拿到结果。等恢复后，{you}可以再试。")
             }
             FaultKind::Interrupted => {
                 format!("好，{me}先停手不往下跑了，听{you}接下来怎么安排。")
@@ -138,6 +154,52 @@ pub fn render_in_character(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gateway_timeout_stays_a_timeout_in_character() {
+        for raw in [
+            "HTTP 504 Gateway Time-out",
+            "504 Gateway timeout",
+            "upstream gateway time out",
+            "request timed out",
+            "模型超时",
+        ] {
+            let kind = classify_error_message(raw);
+            assert_eq!(kind, FaultKind::Timeout, "{raw}");
+            for preset in ["hutao", "calm_engineer"] {
+                let persona = Persona::preset(preset).unwrap();
+                let line = render_in_character(kind, &persona, 0.2, false);
+                assert!(line.contains("超时"), "{preset}: {line}");
+                assert!(!line.contains("门锁") && !line.contains("越界"));
+            }
+        }
+    }
+
+    #[test]
+    fn known_faults_ignore_untyped_custom_lines() {
+        let persona = Persona {
+            ooc_fallbacks: vec!["自定义未知错误".into(), "门锁着".into()],
+            ..Persona::default()
+        };
+        for (message, kind, expected) in [
+            ("HTTP 429 rate limit exceeded", FaultKind::RateLimit, "限流"),
+            ("HTTP 503", FaultKind::ProviderDown, "模型服务暂时不可用"),
+            ("permission denied", FaultKind::BoundaryDenied, "越界"),
+            ("budget exhausted", FaultKind::BudgetExhausted, "上限"),
+            ("interrupted", FaultKind::Interrupted, "停手"),
+            ("tool failed", FaultKind::ToolFailed, "工具"),
+        ] {
+            assert_eq!(classify_error_message(message), kind);
+            let line = render_in_character(kind, &persona, 0.0, false);
+            assert!(line.contains(expected), "{line}");
+            assert!(!line.contains("自定义未知错误"));
+            assert_ne!(line, "门锁着");
+        }
+        assert_eq!(
+            render_in_character(FaultKind::Unknown, &persona, 0.0, false),
+            "自定义未知错误"
+        );
+    }
 
     #[test]
     fn error_classification_and_in_character_rendering_never_leak_raw_stack() {

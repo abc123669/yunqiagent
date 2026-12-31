@@ -317,14 +317,18 @@ async fn connect_session(
                                 let std::collections::hash_map::Entry::Vacant(entry) =
                                     verifying.entry((task_id, attempt_id, lease_epoch)) else { continue; };
                                 let (cancel, mut cancelled) = oneshot::channel();
-                                let lease_expires_at = active
-                                    .get(&task_id)
+                                let matching_active = active.get(&task_id).filter(|task| {
+                                    task.attempt_id == attempt_id && task.lease_epoch == lease_epoch
+                                });
+                                let another_attempt_active =
+                                    active.contains_key(&task_id) && matching_active.is_none();
+                                let lease_expires_at = matching_active
                                     .map(|task| task.lease_expires_at)
                                     .unwrap_or_else(|| {
                                         Utc::now()
                                             + chrono::Duration::seconds(i64::from(LEASE_RENEWAL_SECONDS))
                                     });
-                                let contact_lost_at = active.get(&task_id).and_then(|task| task.contact_lost_at);
+                                let contact_lost_at = matching_active.and_then(|task| task.contact_lost_at);
                                 entry.insert(VerificationWatch {
                                     cancel: Some(cancel),
                                     lease_expires_at,
@@ -336,15 +340,25 @@ async fn connect_session(
                                 let notify = notify.clone();
                                 let worker_id = config.worker_id;
                                 let verification_policy = config.verification.clone();
-                                let executor_id = active.get(&task_id).map(|a| a.executor_id.clone()).unwrap_or_else(|| "codex-cli".into());
-                                let workdir = if workdir.is_empty() {
-                                    active.get(&task_id).and_then(|task| task.workdir.clone()).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()
-                                } else { workdir };
+                                let executor_id = matching_active.map(|a| a.executor_id.clone()).unwrap_or_else(|| "codex-cli".into());
+                                let local_workdir = matching_active.and_then(|task| task.workdir.clone());
+                                let state_directory = config.state_directory.clone();
                                 tokio::spawn(async move {
-                                    if workdir.is_empty() {
-                                        let _ = emit_verification_failure(&spool, &notify, worker_id, task_id, attempt_id, lease_epoch, executor_id).await;
-                                        return;
-                                    }
+                                    let scoped = if another_attempt_active {
+                                        Err(anyhow::anyhow!("another attempt is active"))
+                                    } else {
+                                        crate::verification_scope::resolve_verification_workdir(
+                                            &state_directory, task_id, attempt_id, &workdir, local_workdir.as_deref(),
+                                        )
+                                    };
+                                    let workdir = match scoped {
+                                        Ok(path) => path,
+                                        Err(_) => {
+                                            tracing::warn!(correlation_id=%task_id, trace_id=%attempt_id, "verification workdir is outside its local attempt scope or unavailable");
+                                            let _ = emit_verification_failure(&spool, &notify, worker_id, task_id, attempt_id, lease_epoch, executor_id).await;
+                                            return;
+                                        }
+                                    };
                                     let outcome = tokio::select! {
                                         biased;
                                         Ok(kind) = &mut cancelled => {
@@ -358,7 +372,7 @@ async fn connect_session(
                                                 ).await,
                                             }
                                         }
-                                        result = runner::verify_task(task_id, attempt_id, lease_epoch, PathBuf::from(workdir),
+                                        result = runner::verify_task(task_id, attempt_id, lease_epoch, workdir,
                                             spec, verification_policy, worker_id, executor_id.clone(),
                                             spool.clone(), notify.clone()) => {
                                             if result.is_err() {

@@ -1,5 +1,6 @@
 import ast
 import hashlib
+import shutil
 import subprocess
 import tempfile
 import tomllib
@@ -7,9 +8,10 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from coverage_local import project_rows
 from migration_history import check as check_migration_history, git
 from mutation_local import MUTATIONS, verify_killed
-from postgres import connection, plan, run_case
+from postgres import connection, fixture_path, plan, run_case
 
 
 class Contracts(unittest.TestCase):
@@ -40,13 +42,14 @@ class Contracts(unittest.TestCase):
         with patch("postgres.subprocess.run", side_effect=sequence) as sp:
             with self.assertRaises(subprocess.TimeoutExpired):
                 run_case("/fixture-bin", name, "yq_case_abc_1", "5444", "p@ss?",
-                         "/isolated-home", ("/createdb", "/dropdb"))
+                         "/isolated-home", ("/createdb", "/dropdb"), "/fixture-tools")
         create, execute, drop = sp.call_args_list
         self.assertEqual(create.args[0][0], "/createdb")
         self.assertEqual(drop.args[0][0], "/dropdb")
         self.assertEqual(create.args[0][-1], drop.args[0][-1])
         self.assertEqual(drop.kwargs["check"], True)
         self.assertEqual(execute.kwargs["cwd"], "/isolated-home")
+        self.assertEqual(execute.kwargs["env"]["PATH"], "/fixture-tools")
         self.assertEqual(execute.kwargs["env"]["YQ_TEST_DATABASE_URL"],
                          "postgres://yq_test:p%40ss%3F@127.0.0.1:5444/yq_case_abc_1")
         self.assertNotIn("PGPASSWORD", execute.kwargs["env"])
@@ -60,8 +63,31 @@ class Contracts(unittest.TestCase):
                 subprocess.CompletedProcess([], 0),
             ]) as sp, self.assertRaisesRegex(ValueError, "did not pass exactly once"):
                 run_case("/fixture-bin", name, "yq_case_abc_1", "5444", "secret",
-                         "/isolated-home", ("/createdb", "/dropdb"))
+                         "/isolated-home", ("/createdb", "/dropdb"), "/fixture-tools")
             self.assertEqual(sp.call_args_list[-1].args[0][0], "/dropdb")
+
+    def test_postgres_fixture_path_does_not_discover_host_agents(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = fixture_path(directory)
+            self.assertIsNotNone(shutil.which("git", path=path))
+            self.assertIsNotNone(shutil.which("sh", path=path))
+            for program in ("codex", "claude", "opencode", "hermes", "dsh", "agy"):
+                self.assertIsNone(shutil.which(program, path=path))
+
+    def test_coverage_counts_project_code_not_dependencies(self):
+        root = Path("/fixture-project")
+        def entry(path, covered):
+            return {"filename": str(path), "summary": {
+                key: {"covered": covered, "count": 4}
+                for key in ("lines", "functions", "regions")}}
+        local = entry(root / "crates/yq-local/src/lib.rs", 2)
+        other = entry(root / "crates/yq-hub/src/lib.rs", 4)
+        dependency = entry(Path("/external/crates/dep/src/lib.rs"), 4)
+        report = {"data": [{"files": [local, other, dependency]}]}
+        self.assertEqual(project_rows(report, root, False)["totals"]["lines"]["percent"], 50)
+        self.assertEqual(project_rows(report, root, True)["totals"]["lines"]["percent"], 75)
+        with self.assertRaisesRegex(ValueError, "no exercised"):
+            project_rows({"data": [{"files": [dependency]}]}, root, True)
 
     def test_mutation_evidence_requires_expected_assertion(self):
         case = MUTATIONS[0]

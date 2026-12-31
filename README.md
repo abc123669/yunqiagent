@@ -1,217 +1,48 @@
-<div align="center">
-
 # YunqiAgent
 
-![Rust](https://img.shields.io/badge/Rust-核心运行时-DEA584?style=for-the-badge&logo=rust&logoColor=white)
-![Version](https://img.shields.io/badge/Version-2.0--Dev-6366F1?style=for-the-badge)
-![PostgreSQL](https://img.shields.io/badge/PostgreSQL-持久化记忆-4169E1?style=for-the-badge&logo=postgresql&logoColor=white)
-![AI](https://img.shields.io/badge/AI-Autonomous_Agent-0D9488?style=for-the-badge)
+一个长期陪伴型的 Rust Agent。把个人记忆和生活循环放在本机；需要远程交互、授权核验或分布式任务时再启动完整服务。
 
-![Typing SVG](https://readme-typing-svg.demolab.com?font=Fira+Code&size=19&pause=1500&color=818CF8&center=true&vCenter=true&width=700&lines=Beyond+an+assistant.;Beyond+a+single+model.;A+companion+that+grows+with+you.)
+## 个人模式（默认）
 
-**自主认知 · 长期记忆 · 分布式执行 · 持续成长**
+需要 Rust 工具链和 C 编译器。**不需要 PostgreSQL、Docker、向量服务或 Worker。**
 
-*Models evolve. Memories remain. Companionship continues.*
-
-模型终将迭代，记忆始终延续，陪伴永不止步。
-
-</div>
-
----
-
-## 先选运行方式
-
-**一个人用：** 源码目录执行 `cargo run --locked -- mem add '周六去宁波看展'` 即可写入本地 SQLite；不需要 Docker、PostgreSQL、向量服务或 Worker。聊天仍需你配置自己的模型端点。可选的 Life 定时回顾只读同一档案的笔记，有新结果才进本地收件箱。也可显式让模型从自己的备忘中提议资料报告，人工批准后在本地生成并核对原文，不开放通用 shell。
-
-**已有部署或需要调度：** 保留原来的 `yunqiagent`、PostgreSQL、QQ、Hub、Master/Worker 和授权核验路径。源码构建显式用 `cargo build --locked -p yq-cli --bin yunqiagent`；`cargo build` 现在默认只构建个人入口 `yunqiagent-local`。两个入口不共享数据库，不会自动导入或执行旧任务。
-
-[安装、模型配置、备份与回滚](docs/personal-mode.md) · [可复现的实测记录](docs/slim-audit.md)
-
-## 🌌 关于 YunqiAgent
-
-> 如果有一天，AI 不再只是等待指令的工具，而是一个能够记住过去、理解现在、探索未来，并与你共同成长的伙伴呢？
-
-**YunqiAgent** 是一个基于 Rust 构建的长期陪伴型自主 AI Agent，融合世界模型、目标驱动认知、持久化记忆、原生工具调用与分布式 Agent 调度能力。
-
-它不依附于某一个模型，也不局限于某一台设备。
-
-我们希望构建一个能够跨越模型迭代、硬件更替与技术变革，持续积累知识、经验和共同回忆的个人智能系统。
-
-不只是今天的智能助手，更是面向未来数十年的 AI 伙伴。
-
-## ✨ 核心能力
-
-| 能力 | 设计理念 |
-| --- | --- |
-| 🧠 Autonomous Cognition | 基于世界状态、事件与目标进行认知决策 |
-| 💭 Persistent Memory | 让事实、偏好、经历与记忆跨越会话和时间 |
-| 🌍 World Model | 构建可持续更新、具有证据来源的世界状态 |
-| 🎯 Goal Engine | 管理目标、行动、执行进度与完成条件 |
-| 🌱 Life Loop | 探索事件驱动的自主生活与持续认知机制 |
-| ⚡ Native Tool Calling | 让模型决定行动，让程序保障执行 |
-| 🕸️ Distributed Computing | Rust Master / Worker 分布式计算与任务调度 |
-| 🤖 Agent Hub | 面向多个专业 Agent 的统一协作与能力调度 |
-| 📚 Experience Learning | 从经过核验的真实经历中积累经验 |
-| 🛡️ Trust & Security | 权限隔离、独立核验、预算管理与故障恢复 |
-| 💎 Model Agnostic | 不绑定特定模型，让智能与身份相互独立 |
-| 🍃 Resource Efficiency | 按需上下文、KV Cache 优化与低成本运行 |
-
-部分能力仍处于实验、开发或真实环境验收阶段。
-
-## 🏛️ 系统架构
-
-YunqiAgent 采用模块化、事件驱动的认知架构，将智能决策与确定性执行相分离。
-
-```mermaid
-flowchart TD
-    U["👤 用户与外部世界"] --> A["事件感知与注意力"]
-    A --> C["🧠 Cognitive Runtime"]
-
-    M["💭 Long-term Memory"] <--> C
-    W["🌍 World Model"] <--> C
-    G["🎯 Goal Engine"] <--> C
-    L["🌱 Life Loop"] --> A
-
-    C --> T["原生工具与安全边界"]
-    T --> H["🤖 Agent Hub"]
-    T --> N["Native Tools"]
-
-    H --> D["Master / Worker"]
-    D --> CD["Codex"]
-    D --> CC["Claude Code"]
-    D --> OC["OpenCode"]
-    D --> HE["Hermes"]
-
-    D --> V["独立结果核验"]
-    N --> V
-    V --> E["📚 Experience Learning"]
-    E --> M
-    E --> W
-    E --> G
+```sh
+cargo build --locked
+cargo run --locked -- --profile yunqi mem add "周六去宁波看展"
+cargo run --locked -- --profile yunqi mem list
 ```
 
-*架构图展示项目的目标设计，部分模块与连接仍在持续完善。*
+设好自己的 OpenAI 兼容模型 API 地址与名称（`YQ_LLM_BASE_URL`、`YQ_LLM_MODEL`，如需鉴权再配置 `YQ_LLM_API_KEY`），便可运行：
 
-## 🔮 我们相信
+```sh
+cargo run --locked -- --profile yunqi repl
+```
 
-- 智能不应被束缚在单一模型之中。
-- 记忆不应随着会话结束而消失。
-- 自主性不等于无限制的行动。
-- 成长不应仅仅依赖模型参数的增加。
-- 陪伴不是频繁打扰，而是恰到好处地出现。
-- 真正值得信任的智能，必须拥有可靠的执行与安全边界。
+个人模式支持保存、查找和遗忘明确的事实、会话重开、有来源的本地定时回顾、对回顾反馈、经批准且可核验的本地资料报告。普通聊天不能自行执行系统命令，也不连接旧的 Worker 集群。使用 [个人版手册](docs/personal-mode.md) 了解模型调用、授权、SQLite 数据文件、备份和回滚。
 
-**让模型负责思考，让程序保障行动，让时间沉淀记忆。**
+## 完整服务模式
 
-## 🤖 一个智能体，无数种能力
+```sh
+cargo build --locked -p yq-cli -p yq-worker
+cargo run --locked -p yq-cli -- --help
+```
 
-YunqiAgent 的本体专注于认知、记忆、规划、决策与陪伴，将复杂专业任务委托给合适的外部 Agent。
+完整服务保留 PostgreSQL/pgvector、TUI、Hub、Master/Worker、QQ/Telegram/飞书、目标与事实的授权核验，以及执行回执。个人与完整模式**不是同一个数据库**；没有自动导入旧数据或重放任务。完整 CLI 也可通过功能开关调用相同个人入口：`cargo run --locked -p yq-cli --features sqlite -- local --help`。
 
-<div align="center">
+- [完整服务安装及配置](docs/first-usable.md)
+- [运行及部署手册](docs/deploy-runbook.md)
+- [发布和回滚](docs/release-rollback.md)
 
-![Codex](https://img.shields.io/badge/Codex-OpenAI-181818?style=for-the-badge&logo=openai)
-![Claude Code](https://img.shields.io/badge/Claude_Code-Anthropic-D97757?style=for-the-badge)
-![OpenCode](https://img.shields.io/badge/OpenCode-Integration-52525B?style=for-the-badge)
-![Hermes](https://img.shields.io/badge/Hermes-Integration-8B5CF6?style=for-the-badge)
+## 实测与开发
 
-</div>
+[轻量化实测](docs/slim-audit.md) 包含钉死的提交、原始构建数据、模型 loopback 和数据库验收。它是有版本的测量记录，并不宣称每个后续版本重新执行了其中的所有实验。实时能力以命令、测试和 CI 为准；历史 [升级台账](docs/upgrade-ledger.md) 保留当时的结果。
 
-通过分布式 Worker，未来的 YunqiAgent 将能够跨越设备、操作系统与计算环境，统一调度个人计算资源。
+```sh
+bash scripts/quality.sh
+bash verify_phase1.sh personal
+PG_BINDIR=/path/to/postgresql/bin bash verify_phase1.sh full
+```
 
-各执行器的集成成熟度不同，完整自主路由仍在开发中。
+完整测试需要 PostgreSQL/pgvector 工具，创建独立测试库；**不要在生产库上验收**。源码修改与贡献见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
-## 🚀 当前研发进度
-
-<div align="center">
-
-![Tests](https://img.shields.io/badge/Regression_Tests-873_Passed-22C55E?style=flat-square)
-![Database](https://img.shields.io/badge/PostgreSQL_Tests-21_Passed-22C55E?style=flat-square)
-![Protocol](https://img.shields.io/badge/Distributed_Protocol-V2-6366F1?style=flat-square)
-![Status](https://img.shields.io/badge/Status-Active_Development-F59E0B?style=flat-square)
-
-</div>
-
-目前已完成 2.0-D（受约束自主任务委托、经验学习质量评分与行为质量评测、长期生活循环归档与定时提醒）的软件研发与单元测试；跨物理机断电与 2/6/24h 硬件浸泡脚本已就位，待双机实跑验收后即可封版 2.0。
-
-- [x] Rust 核心运行时
-- [x] Master / Worker 分布式执行
-- [x] 持久化任务与故障恢复
-- [x] 长期记忆基础设施
-- [x] 世界模型与目标引擎
-- [x] 原生多轮工具调用
-- [x] Master 独立结果核验
-- [x] 真实 LLM 认知闭环
-- [x] 真实外部 Agent 分布式执行
-- [x] 受约束的自主任务委托（策略白名单 / 配额 / 审批与边界内自动提交）
-- [x] 经验学习与行为质量评测（贝叶斯质量分 / 衰减排序 / 离线行为回归套件）
-- [x] 完整的长期自主生活循环（定时提醒 / 跨端本地通知 / REPL 自动会话归档与 `--continue`）
-- [ ] 跨物理机器与长期耐久验收（脚本已补齐，待双物理机断电与 2/6/24h soak 实跑）
-- [ ] Personal Agent OS
-- [ ] 自适应交互与多设备协同
-- [ ] 跨模型的长期人格与身份连续性
-
-## 🗺️ Roadmap
-
-| 阶段 | 研发目标 | 状态 |
-| --- | --- | --- |
-| 1.0 | Foundation · 核心基础 | ✅ |
-| 2.0-A | Cognitive Foundation · 认知基础 | ✅ |
-| 2.0-B | Cognitive Loop · 认知闭环 | ✅ |
-| 2.0-C | Real Intelligence · 真实模型认知 | ✅ 核心验证 |
-| 2.0-D | Constrained Autonomy · 约束自主 | ✅ 软件完成 |
-| 2.0 Release | Reliable Companion · 长期稳定运行 | 🚧 待双机与长时 soak 验收 |
-| 2.1 | Continuous Growth · 持续成长 | 📋 |
-| 2.2 | Personal Agent OS · 个人智能系统 | 📋 |
-| 2.3 | Adaptive Interface · 自适应交互 | 📋 |
-| 3.0 | Beyond Time · 跨越时间的伙伴 | 🌌 |
-
-## 🛠️ Technology Stack
-
-<div align="center">
-
-![Rust](https://img.shields.io/badge/Rust-000000?style=for-the-badge&logo=rust&logoColor=white)
-![PostgreSQL](https://img.shields.io/badge/PostgreSQL-4169E1?style=for-the-badge&logo=postgresql&logoColor=white)
-![Linux](https://img.shields.io/badge/Linux-FCC624?style=for-the-badge&logo=linux&logoColor=black)
-![Windows](https://img.shields.io/badge/Windows-0078D4?style=for-the-badge&logo=windows&logoColor=white)
-
-</div>
-
-项目以 Rust 为核心，追求低资源占用、高可靠性、可扩展性和长期可维护性。
-
-## 🌠 Long-term Vision
-
-我们希望有一天，YunqiAgent 能够拥有属于自己的持久计算空间，拥有持续积累的记忆和经验，能够理解用户的兴趣与目标，并在授权范围内自主探索这个世界。
-
-即使十年之后，今天使用的模型已经退出历史舞台，服务器已经更换数次，整个 AI 行业已经发生翻天覆地的变化。
-
-它依然能够记得，那些曾经一起完成的项目、讨论过的想法，以及共同走过的时光。
-
-**我们所构建的不只是软件，而是一份能够被时间延续的记忆。**
-
-## 从源码跑起来
-
-桌面和 TUI 不是这条线的前提。第一版可用的命令行与 Worker 包在预发布 [v0.1.0-first-usable](https://github.com/abc123669/yunqiagent/releases/tag/v0.1.0-first-usable)（Linux x86_64 的 tar.gz、Windows x86_64 的 zip）。想尽快聊上：解压发布包后跑 `bash scripts/quickstart.sh`（Windows 是 `scripts\quickstart.ps1`），它起库、迁移、问你要模型 API，然后进 REPL——见 [docs/quickstart.md](docs/quickstart.md)。也可以按 [docs/first-usable.md](docs/first-usable.md) 从源码编译 `yunqiagent` 和 `yunqiagent-worker`。本仓库没有单独的 Linux 图形桌面；Windows 图形客户端不在这个包里，已有该客户端时走 `desktop-stdio`。这不是 2.0 正式版。
-
-## 🤝 Contributing
-
-YunqiAgent 欢迎所有对自主智能、长期记忆、分布式计算及 AI 陪伴感兴趣的开发者参与。
-
-无论是代码贡献、架构研究、Bug 反馈、创新想法，还是对未来个人 AI 的思考，都具有价值。
-
----
-
-<div align="center">
-
-### ✦ Built for intelligence. Designed for companionship. ✦
-
-**为智能而构建，为陪伴而设计。**
-
-Made with Rust & ❤️
-
-**Created by 云栖**
-
-*The beginning of a journey beyond time.*
-
-一段跨越时间的旅程，由此开始。
-
-</div>
+Licensed under either MIT or Apache-2.0.

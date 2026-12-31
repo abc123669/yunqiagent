@@ -1,20 +1,6 @@
-//! 只读探索内核：白名单抓取 + 注入中和。
+//! Read-only exploration with a bounded response body and redirect allowlist.
 //!
-//! 安全边界（硬约束）：
-//!   · **GET only**——本模块绝不向外部发 POST/PUT/DELETE（HTTP 方法硬编码 GET，
-//!     reqwest 请求构造器不暴露 body）；
-//!   · 域名白名单（config 可扩；后缀匹配，含子域）；scheme 只允许 http/https；
-//!     重定向跟随但**每一跳都重新过白名单**（reqwest 的 redirect policy
-//!     `restricted` + 自定义 check，防 302 洗白到内网）；
-//!   · 超时 20s、正文上限 128KB（config 可调）；
-//!   · 外部正文进 prompt 前必须过 [`strip_external_content`]：包裹
-//!     `<untrusted source="url">…</untrusted>` 并中和 "ignore previous"-类
-//!     指令模式（简单 needle 替换，测试覆盖）。
-//!
-//! 无网可测：白名单判定、注入中和、正文裁剪全是纯函数；
-//! `fetch` 走真实 reqwest，只进 `run_once`/集成路径（真库/真网测试标 ignore）。
-
-#![allow(clippy::string_from_utf8_as_bytes)]
+//! Remote text is untrusted data. Use the wrapped form for prompts.
 
 use std::time::Duration;
 
@@ -22,9 +8,7 @@ use chrono::{DateTime, Utc};
 
 use crate::types::SourceRef;
 
-// 纯判定与包裹逻辑已上收到 `yq_core::net`：后台探索与前台 fetch 工具共用同一份，
-// 两处各写一遍迟早漂移（那样前台就成了绕过白名单的后门）。这里只做再导出，
-// 既有调用点与测试无需改动。
+// Share URL validation and content wrapping with the foreground fetch tool.
 pub use yq_core::net::{
     INJECTION_NEEDLES, UrlVerdict, check_url, clip_utf8, extract_title, host_allowed,
     neutralize_injections, strip_external_content,
@@ -44,7 +28,7 @@ pub struct FetchedPage {
     /// 不能依赖调用方记得做。
     pub body: String,
     pub fetched_at: DateTime<Utc>,
-    /// 原始字节数（裁剪前 Content-Length 或实读长度，膨胀审计用）
+    /// Number of captured response bytes; never exceeds `Explorer::max_bytes`.
     pub raw_bytes: usize,
 }
 
@@ -83,6 +67,12 @@ pub struct Explorer {
     allow_ephemeral_ports: bool,
 }
 
+const MAX_REDIRECTS: usize = 4;
+
+fn redirect_allowed(url: &str, whitelist: &[String], previous: usize) -> bool {
+    previous <= MAX_REDIRECTS && check_url(url, whitelist) == UrlVerdict::Allowed
+}
+
 impl Explorer {
     pub fn new(
         whitelist: Vec<String>,
@@ -90,8 +80,7 @@ impl Explorer {
         timeout_secs: u64,
     ) -> Result<Self, ExploreError> {
         let timeout = Duration::from_secs(timeout_secs);
-        // 重定向：最多 4 跳；自定义检查每一跳都在白名单内（reqwest 内置
-        // Policy::restricted 只挡私网，挡不了白名单外的公网跳转）。
+        // Validate the destination and hop count before each redirect.
         let wl = whitelist.clone();
         let http = reqwest::Client::builder()
             .timeout(timeout)
@@ -99,7 +88,7 @@ impl Explorer {
             .user_agent("yunqiagent-lifeloop/0.1 (readonly exploration)")
             .redirect(reqwest::redirect::Policy::custom(move |attempt| {
                 let url = attempt.url().to_string();
-                if check_url(&url, &wl) == UrlVerdict::Allowed {
+                if redirect_allowed(&url, &wl, attempt.previous().len()) {
                     attempt.follow()
                 } else {
                     attempt.stop()
@@ -315,6 +304,44 @@ mod tests {
     }
 
     // ── 注入中和 ──
+
+    #[test]
+    fn redirect_policy_rechecks_destination_and_bounds_hop_count() {
+        for hops in 1..=MAX_REDIRECTS {
+            assert!(redirect_allowed("https://github.com/path", &wl(), hops));
+            assert!(!redirect_allowed(
+                "https://attacker.example/path",
+                &wl(),
+                hops
+            ));
+            assert!(!redirect_allowed(
+                "https://github.com:8443/path",
+                &wl(),
+                hops
+            ));
+        }
+        assert!(!redirect_allowed(
+            "https://github.com/path",
+            &wl(),
+            MAX_REDIRECTS + 1
+        ));
+    }
+
+    #[tokio::test]
+    async fn explorer_does_not_follow_redirect_to_disallowed_port() {
+        let server =
+            crate::test_http::ScriptedServer::start(vec![crate::test_http::Reply::Redirect(
+                "/another-page".into(),
+            )]);
+        let mut ex = Explorer::new(vec!["127.0.0.1".into()], 1024, 5).unwrap();
+        ex.allow_fixture_port();
+        let error = ex
+            .fetch(&format!("{}/start", server.base_url()))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ExploreError::HttpStatus(302)), "{error}");
+        assert_eq!(server.hits(), 1);
+    }
 
     #[test]
     fn neutralize_ignore_previous_variants() {

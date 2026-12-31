@@ -210,7 +210,7 @@ pub async fn verify_task(
     task_id: Uuid,
     attempt_id: AttemptId,
     lease_epoch: u64,
-    workdir: PathBuf,
+    workdir: crate::verification_scope::VerificationWorkdir,
     spec: yq_distributed::VerificationSpec,
     policy: VerificationPolicy,
     worker_id: WorkerId,
@@ -218,7 +218,7 @@ pub async fn verify_task(
     spool: SharedSpool,
     notify: mpsc::UnboundedSender<RunnerSignal>,
 ) -> Result<()> {
-    let result = run_verification(&workdir, &spec, &policy).await?;
+    let result = run_verification(workdir.as_path(), &spec, &policy).await?;
     let event = TaskEvent {
         protocol_version: yq_distributed::PROTOCOL_VERSION,
         event_id: EventId::new_v4(),
@@ -1845,10 +1845,11 @@ async fn create_isolated_worktree(
         .context("worker does not have the assigned workspace")?;
     let (repo_root, relative_dir) =
         resolve_workspace(&workspace.local_path, &task.request.workdir)?;
-    let worktree = config
-        .state_directory
-        .join("worktrees")
-        .join(format!("{}-{}", task.request.task_id, task.attempt_id));
+    let worktree = crate::verification_scope::attempt_worktree_path(
+        &config.state_directory,
+        task.request.task_id,
+        task.attempt_id,
+    );
     tokio::fs::create_dir_all(
         worktree
             .parent()

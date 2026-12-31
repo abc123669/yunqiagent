@@ -95,19 +95,37 @@ def pg_tools(environ):
     return [str(Path(path).resolve()) for path in paths]
 
 
-def run_case(binary, name, db, port, password, scratch, tools):
+# The hub CLI regressions discover executors on PATH. Expose only system tools
+# used by our fixtures, never an installed coding agent from the caller's host.
+FIXTURE_PROGRAMS = ("git", "sh", "bash", "env", "sleep", "cat", "true", "false",
+                    "touch", "mkdir", "rm", "chmod", "cp", "mv", "printf", "pwd")
+
+
+def fixture_path(scratch):
+    directory = Path(scratch) / "bin"
+    directory.mkdir()
+    for name in FIXTURE_PROGRAMS:
+        program = shutil.which(name, path="/usr/bin:/bin")
+        if not program:
+            raise ValueError(f"missing system fixture executable: {name}")
+        (directory / name).symlink_to(Path(program).resolve())
+    return str(directory)
+
+
+def run_case(binary, name, db, port, password, scratch, tools, path):
     createdb, dropdb = tools
     common = ["--host=127.0.0.1", f"--port={port}", "--username=yq_test",
               "--maintenance-db=postgres", "--no-password"]
     fixture_env = {
-        "PATH": "/usr/bin:/bin",
+        "PATH": path,
+        "GIT_CONFIG_NOSYSTEM": "1",
         "HOME": scratch,
         "USERPROFILE": scratch,
         "XDG_CONFIG_HOME": str(Path(scratch) / "config"),
         "XDG_DATA_HOME": str(Path(scratch) / "data"),
         "TMPDIR": scratch,
     }
-    pg_env = dict(fixture_env, PGPASSWORD=password)
+    pg_env = dict(fixture_env, PATH="/usr/bin:/bin", PGPASSWORD=password)
     subprocess.run([createdb, *common, "--template=template0", db],
                    env=pg_env, check=True, timeout=30)
     try:
@@ -133,7 +151,7 @@ def run(suite):
     for i, (binary, name) in enumerate(tests, 1):
         print(f"[{i}/{len(tests)}] {name}", flush=True)
         with tempfile.TemporaryDirectory(prefix=f"{prefix}_{i}_") as scratch:
-            run_case(binary, name, f"{prefix}_{i}", port, password, scratch, tools)
+            run_case(binary, name, f"{prefix}_{i}", port, password, scratch, tools, fixture_path(scratch))
     print(f"{len(tests)} isolated PostgreSQL cases passed")
 
 

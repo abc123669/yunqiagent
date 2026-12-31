@@ -1,4 +1,6 @@
-# 最快上手：一条命令开始对话
+# 完整服务版快速上手
+
+默认个人模式不需要这些数据库部署步骤：[个人伴侣安装](personal-mode.md)。本页适用于 PostgreSQL 完整服务及旧发行包。
 
 这一页只干一件事：让你的机器上出现一个**能对话**的 `yunqiagent`。三步之内跑起来；哪一步需要你自己准备东西，页面上直接写清楚。
 
@@ -14,7 +16,7 @@
 | Docker | 二选一 | 脚本用它起一个带 pgvector 的 Postgres。没有 Docker 就走「手动路径」，自己装 PostgreSQL + pgvector。 |
 | 模型 API | 是 | 任意 OpenAI 兼容接口：地址、模型名、令牌。没有令牌只能跑到报错，聊不起来。 |
 
-数据库不是可选项：记忆、会话、用量都落在 PostgreSQL 里，`repl` 启动时会连库。这是这一版的结构，不是配置问题。
+对于完整服务入口，PostgreSQL 不是可选项：记忆、会话、用量都落在 PostgreSQL 里，`repl` 启动时会连库。这是这一版的结构，不是配置问题。
 
 ## 路径 A：有 Docker（推荐）
 
@@ -221,25 +223,15 @@ cargo build --locked -p yq-cli -p yq-worker
 YQ=target/debug/yunqiagent bash scripts/quickstart.sh
 ```
 
-`rust-version = "1.85"`、edition 2024；仓库根的 `rust-toolchain.toml` 把工具链钉在 1.90.0，装了 rustup 就会自动下载，别自己另挑版本。脚本会自动在 `./target/release/`、`./target/debug/` 里找二进制，找不到时用 `YQ=` 指定。
+`rust-version = "1.90"`、edition 2024；仓库根的 `rust-toolchain.toml` 把工具链钉在 1.90.0，装了 rustup 就会自动下载，别自己另挑版本。脚本会自动在 `./target/release/`、`./target/debug/` 里找二进制，找不到时用 `YQ=` 指定。
 
-## 哪些还需要你在真机上确认
+## 验收
 
-下面这些**我这边没有真实环境**，只能说「按设计应该如此」。你跑通之后如果哪条不对，直接贴报错，我改。
-
-> 2026-12-11 的真机部署已经补上了其中 1–3 的真实验证（编译、迁移 v11→v23、服务重启、
-> 一条真实 Hub 任务），过程与坑都写进了 [`deploy-runbook.md`](deploy-runbook.md)。
-> 但**那是另一台机器的结果**，不是你在自己机器上跑通的证据；下面的清单按你的机器重新核对。
-
-1. **Docker 起库**：沙箱里没有 Docker 守护进程，`docker run`、`pg_isready` 轮询、复用已有容器这三段只在逻辑上验证过（`--print-only` 打印的就是会执行的命令）。真机部署用的是已有容器，不是这条路径。
-2. **迁移成功**：沙箱装不了 PostgreSQL（包源被代理挡住）。真机上 v11→v23 全部 success；`migrate` 现在会打印「内嵌迁移 N 个」和「数据库版本 x / N」，一眼能对。
-3. **真实模型对话**：沙箱没有真实令牌。真机上 official 已连上 QQ 网关、模型就绪，但 `repl` 的端到端回复仍建议你自己说一句确认。
-4. **Windows**：`scripts/quickstart.ps1` 在沙箱里没有 PowerShell 可跑，只做了静态检查。按路径 B 的命令手工跑是更稳的退路。
-5. **全屏 TUI**：`--tui` 需要真终端；沙箱里没有 TTY。
+先在隔离开发机运行 `bash verify_phase1.sh full`，再按 [部署手册](deploy-runbook.md) 核对实际机器与数据库版本。不要把历史实测、脚本输出或编译成功当作当前实机迁移和模型调用已经成功。
 
 ## 已知边界
 
-- 这一版 `repl` / `tui` **必须**有 PostgreSQL。需要一个不依赖数据库的纯对话模式，是另一件事，不在这版里。
+- 这一版 `repl` / `tui` **必须**有 PostgreSQL。新建个人环境使用独立的 SQLite [个人入口](personal-mode.md)，不会自动接管旧数据。
 - 桌面图形客户端不在本仓库；`desktop-stdio` 是给已有 Windows 客户端做 NDJSON 桥的。
 - `serve` 是 OneBot11 WebSocket，不是 HTTP API；第一天先别开。
 - DIST-04 的 soak / 跨机 / 断电，SEC-05 的工作区边界，LIFE-01 的真实 QQ 送达，SEC-04 的线上验收，全部**未关闭**。跑通这一页不代表它们验收了。

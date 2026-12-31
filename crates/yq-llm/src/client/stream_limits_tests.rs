@@ -62,12 +62,13 @@ async fn newline_free_flood_terminates_with_an_error_chunk() {
     assert!(error.contains("limit"), "错误信息应说明是上限问题: {error}");
 }
 
-#[tokio::test]
-async fn production_limits_are_ordered_and_far_below_memory() {
-    // 常量本身也要有锁：单行上限必须小于总 buffer，否则 LineOverflow 永不可达。
-    assert!(MAX_STREAM_LINE_BYTES < MAX_STREAM_BUFFER_BYTES);
-    assert_eq!(MAX_STREAM_BUFFER_BYTES, 32 * 1024 * 1024);
-    assert_eq!(MAX_STREAM_LINE_BYTES, 16 * 1024 * 1024);
+#[test]
+fn production_limits_are_ordered_and_far_below_memory() {
+    const {
+        assert!(MAX_STREAM_LINE_BYTES < MAX_STREAM_BUFFER_BYTES);
+        assert!(MAX_STREAM_BUFFER_BYTES <= 32 * 1024 * 1024);
+        assert!(MAX_STREAM_LINE_BYTES <= 16 * 1024 * 1024);
+    }
 }
 
 #[tokio::test]

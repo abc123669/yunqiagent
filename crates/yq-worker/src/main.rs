@@ -14,6 +14,7 @@ mod config;
 mod process_tree;
 mod runner;
 mod runtime;
+mod verification_scope;
 
 #[derive(Debug, Parser)]
 #[command(

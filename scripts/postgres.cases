@@ -3,6 +3,7 @@ delegation yq-cli test delegation_db delegation_cli_and_master_close_the_receipt
 extra_budget yq-life lib yq_life cognition::tests::cognitive_budget_defers_without_spending_event_retry
 extra_compact yq-life lib yq_life cognition::tests::foreground_preemption_resumes_and_context_overflow_compacts
 extra_idempotent yq-life lib yq_life store::tests::activity_idempotency_and_budget_upsert_against_real_db
+extra_receipt yq-master test receipt_fences_db worker_receipts_dependencies_and_verification_are_attempt_fenced
 extra_replay yq-life lib yq_life tests::replay_same_wake_does_not_execute_or_call_model_twice_against_real_db
 extra_resident yq-life test stage3_soak stage3_resident_attention_soak
 extra_start yq-master lib yq_master ws::tests::worker_start_grant_round_trip_against_real_db

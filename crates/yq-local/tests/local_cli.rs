@@ -42,6 +42,12 @@ fn command(db: &Path, profile: &str) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_yunqiagent-local"));
     cmd.env_clear()
         .args(["--db", db.to_str().unwrap(), "--profile", profile]);
+    // Retain only instrumentation and operating-system runtime requirements.
+    for key in ["LLVM_PROFILE_FILE", "SystemRoot", "WINDIR"] {
+        if let Some(value) = std::env::var_os(key) {
+            cmd.env(key, value);
+        }
+    }
     cmd
 }
 
@@ -658,4 +664,39 @@ fn report_scope_validation_and_revocation_survive_model_and_source_changes() {
     assert!(alice(&["task", "list"]).is_empty());
     assert!(ok(run(&db, "bob", &["task", "list"])).contains("#3 proposed"));
     assert!(!run(&db, "alice", &["task", "show", "2"]).status.success());
+}
+
+#[test]
+fn orphan_journals_are_never_adopted_as_a_new_database() {
+    let sandbox = Sandbox::new();
+    let db = sandbox.db();
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut name = db.as_os_str().to_os_string();
+        name.push(suffix);
+        let sidecar = PathBuf::from(name);
+        fs::write(&sidecar, "unrelated data").unwrap();
+        let out = run(&db, "alice", &["mem", "add", "不应创建"]);
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("orphan SQLite sidecar"));
+        assert!(!db.exists());
+        assert_eq!(fs::read(&sidecar).unwrap(), b"unrelated data");
+        fs::remove_file(sidecar).unwrap();
+    }
+    ok(run(&db, "alice", &["mem", "add", "现在可以创建"]));
+}
+
+#[test]
+fn a_future_local_schema_is_refused_without_changing_its_main_file() {
+    let sandbox = Sandbox::new();
+    let db = sandbox.db();
+    ok(run(&db, "alice", &["mem", "add", "保留未来数据"]));
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.pragma_update(None, "user_version", 99).unwrap();
+    }
+    let before = fs::read(&db).unwrap();
+    let out = run(&db, "alice", &["mem", "list"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("refusing unknown"));
+    assert_eq!(fs::read(&db).unwrap(), before);
 }
