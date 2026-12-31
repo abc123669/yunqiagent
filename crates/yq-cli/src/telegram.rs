@@ -818,7 +818,12 @@ where
     // 或收到退出信号；令牌被拒仍然立刻停。
     let mut drain_backoff = options.backoff_start;
     let mut offset = loop {
-        match api.get_updates(None, 0).await {
+        let drain = tokio::select! {
+            biased;
+            () = &mut shutdown => return Ok(()),
+            res = api.get_updates(None, 0) => res,
+        };
+        match drain {
             Ok(backlog) => {
                 let next = backlog.iter().map(|u| u.update_id + 1).max();
                 if !backlog.is_empty() {
@@ -1494,11 +1499,24 @@ mod tests {
             (200, r#"{"ok":true,"result":[]}"#.to_string()),
             (200, update.to_string()),
             (200, r#"{"ok":true,"result":{"message_id":2}}"#.to_string()),
+            (200, r#"{"ok":true,"result":[]}"#.to_string()),
         ])
         .await;
         let api = BotApi::with_base(&mock.base, "123:abc").unwrap();
         let handler = Recorder::new("收到");
-        let shutdown = shutdown_when_seen(mock.seen.clone(), "sendMessage");
+        let shutdown = {
+            let seen = mock.seen.clone();
+            async move {
+                for _ in 0..250 {
+                    if seen.lock().unwrap().iter().any(|(path, body)| {
+                        path.ends_with("/getUpdates") && body.contains("\"offset\":8")
+                    }) {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+        };
         serve(
             api,
             handler.clone(),

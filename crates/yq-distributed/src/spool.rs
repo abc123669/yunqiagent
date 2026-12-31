@@ -145,9 +145,19 @@ impl EventSpool {
 
     /// Events above the last master acknowledgement, in sequence order.
     pub fn pending(&self, limit: usize) -> Result<Vec<TaskEvent>, SpoolError> {
+        self.pending_after(0, limit)
+    }
+
+    /// Events above `self.acknowledged_seq.max(after_seq)`, in sequence order.
+    pub fn pending_after(
+        &self,
+        after_seq: u64,
+        limit: usize,
+    ) -> Result<Vec<TaskEvent>, SpoolError> {
         if limit == 0 {
             return Ok(Vec::new());
         }
+        let floor = self.acknowledged_seq.max(after_seq);
         let file = File::open(&self.path)?;
         let reader = BufReader::new(file);
         let mut events = Vec::new();
@@ -157,7 +167,7 @@ impl EventSpool {
                 continue;
             }
             if let JournalRecord::Event { event } = decode_record(&line, idx + 1)? {
-                if event.worker_seq > self.acknowledged_seq {
+                if event.worker_seq > floor {
                     events.push(event);
                     if events.len() == limit {
                         break;
@@ -476,6 +486,38 @@ mod tests {
             EventSpool::open(&dir, worker).unwrap().append(item),
             Err(SpoolError::UnsafePayload(_))
         ));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn pending_after_pages_past_unacknowledged_prefix() {
+        let dir = temp_dir();
+        let worker = WorkerId::new_v4();
+        let task = TaskId::new_v4();
+        let mut spool = EventSpool::open(&dir, worker).unwrap();
+        for _ in 0..5 {
+            spool.append(event(worker, task)).unwrap();
+        }
+        spool.acknowledge(1).unwrap();
+
+        assert!(spool.pending_after(0, 0).unwrap().is_empty());
+        let first_page = spool.pending_after(0, 2).unwrap();
+        assert_eq!(
+            first_page.iter().map(|e| e.worker_seq).collect::<Vec<_>>(),
+            vec![2, 3]
+        );
+        let second_page = spool.pending_after(3, 2).unwrap();
+        assert_eq!(
+            second_page.iter().map(|e| e.worker_seq).collect::<Vec<_>>(),
+            vec![4, 5]
+        );
+        assert!(spool.pending_after(5, 2).unwrap().is_empty());
+        // `after_seq` below `acknowledged_seq` still respects `acknowledged_seq`.
+        let from_zero = spool.pending_after(0, 10).unwrap();
+        assert_eq!(
+            from_zero.iter().map(|e| e.worker_seq).collect::<Vec<_>>(),
+            vec![2, 3, 4, 5]
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 }

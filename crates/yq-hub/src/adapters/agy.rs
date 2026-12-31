@@ -32,6 +32,8 @@ pub const EXECUTABLE_ENV: &str = "YQ_HUB_AGY_PATH";
 /// 单次执行 stdout/stderr 采集总上限：足够容纳完整 JSON 回复，同时防内存无限膨胀。
 const OUTPUT_LIMIT: usize = 512 * 1024;
 const EVENT_LIMIT: usize = 512;
+const MAX_TERMINAL_RUNS: usize = 64;
+const TERMINAL_RUN_TTL_SECS: i64 = 3600;
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 #[derive(Debug)]
@@ -40,6 +42,7 @@ struct RunRecord {
     session_id: Option<String>,
     exit_code: Option<i32>,
     last_output_at: Option<DateTime<Utc>>,
+    finished_at: Option<DateTime<Utc>>,
     output_bytes: usize,
     stdout: String,
     stderr: String,
@@ -56,6 +59,7 @@ impl Default for RunRecord {
             session_id: None,
             exit_code: None,
             last_output_at: None,
+            finished_at: None,
             output_bytes: 0,
             stdout: String::new(),
             stderr: String::new(),
@@ -64,6 +68,45 @@ impl Default for RunRecord {
             process_exited: false,
             events: Vec::new(),
         }
+    }
+}
+
+fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+fn is_terminal_state(state: ExecutionState) -> bool {
+    matches!(
+        state,
+        ExecutionState::Completed | ExecutionState::Failed | ExecutionState::Cancelled
+    )
+}
+
+fn prune_terminal_runs(runs: &mut HashMap<ExecutionId, RunRecord>) {
+    let now = Utc::now();
+    let cutoff = now - chrono::Duration::seconds(TERMINAL_RUN_TTL_SECS);
+    runs.retain(|_, record| {
+        !is_terminal_state(record.state) || record.finished_at.is_none_or(|ts| ts >= cutoff)
+    });
+    let mut terminal: Vec<(ExecutionId, DateTime<Utc>)> = runs
+        .iter()
+        .filter(|(_, record)| is_terminal_state(record.state))
+        .map(|(id, record)| (*id, record.finished_at.unwrap_or(now)))
+        .collect();
+    if terminal.len() <= MAX_TERMINAL_RUNS {
+        return;
+    }
+    terminal.sort_by_key(|(_, finished_at)| *finished_at);
+    let to_remove = terminal.len() - MAX_TERMINAL_RUNS;
+    for (id, _) in terminal.into_iter().take(to_remove) {
+        runs.remove(&id);
     }
 }
 
@@ -172,14 +215,18 @@ impl AntigravityAdapter {
 
         let execution_id = Uuid::new_v4();
         let pid = child.id();
-        self.runs.lock().await.insert(
-            execution_id,
-            RunRecord {
-                state: ExecutionState::Running,
-                last_output_at: Some(Utc::now()),
-                ..Default::default()
-            },
-        );
+        {
+            let mut guard = self.runs.lock().await;
+            prune_terminal_runs(&mut guard);
+            guard.insert(
+                execution_id,
+                RunRecord {
+                    state: ExecutionState::Running,
+                    last_output_at: Some(Utc::now()),
+                    ..Default::default()
+                },
+            );
+        }
         if let Some(pid) = pid {
             self.pids.lock().await.insert(execution_id, pid);
         }
@@ -280,6 +327,76 @@ async fn spawn_retrying_busy(command: &mut Command) -> std::io::Result<Child> {
     }
 }
 
+fn decode_utf8_chunk(pending: &mut Vec<u8>, chunk: &[u8]) -> String {
+    let owned;
+    let mut rest: &[u8] = if pending.is_empty() {
+        chunk
+    } else {
+        owned = [pending.as_slice(), chunk].concat();
+        pending.clear();
+        &owned
+    };
+    let mut out = String::new();
+    while !rest.is_empty() {
+        match std::str::from_utf8(rest) {
+            Ok(valid) => {
+                out.push_str(valid);
+                break;
+            }
+            Err(err) => {
+                let valid_up_to = err.valid_up_to();
+                if valid_up_to > 0 {
+                    if let Ok(valid) = std::str::from_utf8(&rest[..valid_up_to]) {
+                        out.push_str(valid);
+                    }
+                }
+                match err.error_len() {
+                    Some(bad_len) => {
+                        out.push('\u{FFFD}');
+                        rest = &rest[valid_up_to + bad_len..];
+                    }
+                    None => {
+                        pending.extend_from_slice(&rest[valid_up_to..]);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+async fn append_decoded_output(
+    execution_id: ExecutionId,
+    is_stderr: bool,
+    text: &str,
+    runs: &Arc<Mutex<HashMap<ExecutionId, RunRecord>>>,
+) -> bool {
+    if text.is_empty() {
+        return true;
+    }
+    let mut guard = runs.lock().await;
+    let Some(record) = guard.get_mut(&execution_id) else {
+        return false;
+    };
+    if record.output_bytes >= OUTPUT_LIMIT {
+        return true;
+    }
+    let remaining = OUTPUT_LIMIT - record.output_bytes;
+    let text = truncate_utf8_bytes(text, remaining);
+    if text.is_empty() {
+        return true;
+    }
+    record.output_bytes += text.len();
+    record.last_output_at = Some(Utc::now());
+    if is_stderr {
+        record.stderr.push_str(text);
+    } else {
+        record.stdout.push_str(text);
+    }
+    true
+}
+
 async fn read_output<R>(
     execution_id: ExecutionId,
     mut reader: R,
@@ -289,31 +406,20 @@ async fn read_output<R>(
     R: tokio::io::AsyncRead + Unpin,
 {
     let mut buffer = [0_u8; 4096];
+    let mut utf8_pending = Vec::new();
     loop {
         let count = match reader.read(&mut buffer).await {
             Ok(0) | Err(_) => break,
             Ok(count) => count,
         };
-        let text = String::from_utf8_lossy(&buffer[..count]);
-        let mut guard = runs.lock().await;
-        let Some(record) = guard.get_mut(&execution_id) else {
+        let text = decode_utf8_chunk(&mut utf8_pending, &buffer[..count]);
+        if !append_decoded_output(execution_id, is_stderr, &text, &runs).await {
             break;
-        };
-        if record.output_bytes >= OUTPUT_LIMIT {
-            continue;
         }
-        let remaining = OUTPUT_LIMIT - record.output_bytes;
-        let text: String = text.chars().take(remaining).collect();
-        if text.is_empty() {
-            continue;
-        }
-        record.output_bytes += text.len();
-        record.last_output_at = Some(Utc::now());
-        if is_stderr {
-            record.stderr.push_str(&text);
-        } else {
-            record.stdout.push_str(&text);
-        }
+    }
+    if !utf8_pending.is_empty() {
+        let tail = String::from_utf8_lossy(&utf8_pending);
+        let _ = append_decoded_output(execution_id, is_stderr, &tail, &runs).await;
     }
     if let Some(record) = runs.lock().await.get_mut(&execution_id) {
         if is_stderr {
@@ -339,6 +445,25 @@ async fn monitor(
     pids: Arc<Mutex<HashMap<ExecutionId, u32>>>,
 ) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_seconds);
+    monitor_with_deadline(
+        execution_id,
+        timeout_seconds,
+        deadline,
+        runs,
+        children,
+        pids,
+    )
+    .await;
+}
+
+async fn monitor_with_deadline(
+    execution_id: ExecutionId,
+    timeout_seconds: u64,
+    deadline: tokio::time::Instant,
+    runs: Arc<Mutex<HashMap<ExecutionId, RunRecord>>>,
+    children: Arc<Mutex<HashMap<ExecutionId, Child>>>,
+    pids: Arc<Mutex<HashMap<ExecutionId, u32>>>,
+) {
     loop {
         let status = {
             let mut guard = children.lock().await;
@@ -352,171 +477,213 @@ async fn monitor(
                 children.lock().await.remove(&execution_id);
                 // 直接子进程被回收后，它派生的工具仍可能占着 stdout/stderr；
                 // 保留 pids 中的进程组 id，确保后续超时或 cancel 仍能整组回收。
-                let mut guard = runs.lock().await;
-                if let Some(record) = guard.get_mut(&execution_id) {
-                    record.exit_code = status.code();
-                    record.process_exited = true;
+                {
+                    let mut guard = runs.lock().await;
+                    if let Some(record) = guard.get_mut(&execution_id) {
+                        record.exit_code = status.code();
+                        record.process_exited = true;
+                    }
                 }
+                // 给同一时刻刚看到 EOF 的 read_output 任务一次调度机会，避免跨过 deadline 后误判超时。
+                tokio::task::yield_now().await;
             }
-            Ok(None) if tokio::time::Instant::now() < deadline => {
-                if let Some(record) = runs.lock().await.get_mut(&execution_id) {
-                    if record.process_exited && record.stdout_done && record.stderr_done {
-                        // cancel 可能已先将状态落成 Cancelled；管道随后关闭时不得改写为 Completed/Failed。
+            Ok(None) => {
+                let mut finished = false;
+                let mut process_exited = false;
+                {
+                    let mut guard = runs.lock().await;
+                    if let Some(record) = guard.get_mut(&execution_id) {
+                        if record.process_exited && record.stdout_done && record.stderr_done {
+                            // cancel 可能已先将状态落成 Cancelled；管道随后关闭时不得改写为 Completed/Failed。
+                            if record.state == ExecutionState::Cancelled {
+                                record.finished_at.get_or_insert_with(Utc::now);
+                                prune_terminal_runs(&mut guard);
+                                finished = true;
+                            } else {
+                                let parsed = parse_agy_json(&record.stdout);
+                                if let Some(session_id) =
+                                    parsed.as_ref().and_then(|out| out.conversation_id.clone())
+                                {
+                                    record.session_id = Some(session_id.clone());
+                                    push_event(
+                                        record,
+                                        ExecutorEvent::SessionIdentified { session_id },
+                                    );
+                                }
+
+                                let process_ok = record.exit_code == Some(0);
+                                let stderr = sanitize_diagnostic(&record.stderr);
+                                let (success, response_text, failure_class, failure_detail) =
+                                    match parsed {
+                                        Some(out) => {
+                                            let status_ok = out
+                                                .status
+                                                .as_deref()
+                                                .is_none_or(|s| s.eq_ignore_ascii_case("SUCCESS"));
+                                            let text = sanitize_summary(
+                                                out.response.as_deref().unwrap_or(""),
+                                            );
+                                            if process_ok && status_ok {
+                                                (true, text, "", String::new())
+                                            } else {
+                                                let status_label = out
+                                                    .status
+                                                    .unwrap_or_else(|| "UNKNOWN".to_string());
+                                                let detail = if !stderr.is_empty() {
+                                                    sanitize_diagnostic(&format!(
+                                                        "status={status_label} exit={}: {stderr}",
+                                                        record.exit_code.unwrap_or(-1)
+                                                    ))
+                                                } else if !text.is_empty() {
+                                                    sanitize_diagnostic(&format!(
+                                                        "status={status_label} exit={}: {text}",
+                                                        record.exit_code.unwrap_or(-1)
+                                                    ))
+                                                } else {
+                                                    sanitize_diagnostic(&format!(
+                                                        "Antigravity CLI 执行失败 (status={status_label}, exit={})",
+                                                        record.exit_code.unwrap_or(-1)
+                                                    ))
+                                                };
+                                                (false, text, "agy_status_failed", detail)
+                                            }
+                                        }
+                                        None => {
+                                            let stdout_fallback = sanitize_summary(&record.stdout);
+                                            if process_ok {
+                                                // 要求 --output-format json 却拿不到合法 JSON，诚实落失败。
+                                                let detail = if stderr.is_empty() {
+                                                    sanitize_diagnostic(&format!(
+                                                        "Antigravity CLI 未返回合法 JSON 输出: {stdout_fallback}"
+                                                    ))
+                                                } else {
+                                                    sanitize_diagnostic(&format!(
+                                                        "Antigravity CLI 未返回合法 JSON 输出: {stderr}"
+                                                    ))
+                                                };
+                                                (
+                                                    false,
+                                                    stdout_fallback,
+                                                    "invalid_json_output",
+                                                    detail,
+                                                )
+                                            } else {
+                                                let detail = if !stderr.is_empty() {
+                                                    sanitize_diagnostic(&format!(
+                                                        "{}: {stderr}",
+                                                        record.exit_code.unwrap_or(-1)
+                                                    ))
+                                                } else if !stdout_fallback.is_empty() {
+                                                    sanitize_diagnostic(&format!(
+                                                        "{}: {stdout_fallback}",
+                                                        record.exit_code.unwrap_or(-1)
+                                                    ))
+                                                } else {
+                                                    format!(
+                                                        "Antigravity CLI 退出异常: {}",
+                                                        record.exit_code.unwrap_or(-1)
+                                                    )
+                                                };
+                                                (
+                                                    false,
+                                                    stdout_fallback,
+                                                    "agy_process_failed",
+                                                    detail,
+                                                )
+                                            }
+                                        }
+                                    };
+
+                                if !response_text.is_empty() {
+                                    push_event(
+                                        record,
+                                        ExecutorEvent::TextDelta {
+                                            text: response_text.clone(),
+                                        },
+                                    );
+                                }
+                                if success {
+                                    record.state = ExecutionState::Completed;
+                                    let summary = if response_text.is_empty() {
+                                        "Antigravity CLI 任务完成".into()
+                                    } else {
+                                        response_text
+                                    };
+                                    push_event(
+                                        record,
+                                        ExecutorEvent::Completed {
+                                            exit_code: 0,
+                                            summary,
+                                        },
+                                    );
+                                } else {
+                                    record.state = ExecutionState::Failed;
+                                    if record.exit_code == Some(0) {
+                                        record.exit_code = Some(1);
+                                    }
+                                    push_event(
+                                        record,
+                                        ExecutorEvent::Failed {
+                                            class: failure_class.into(),
+                                            message: failure_detail,
+                                        },
+                                    );
+                                }
+                                record.finished_at.get_or_insert_with(Utc::now);
+                                prune_terminal_runs(&mut guard);
+                                finished = true;
+                            }
+                        } else {
+                            process_exited = record.process_exited;
+                        }
+                    }
+                }
+                if finished {
+                    pids.lock().await.remove(&execution_id);
+                    return;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    let stored_pid = pids.lock().await.remove(&execution_id);
+                    let mut child = children.lock().await.remove(&execution_id);
+                    // 直接子进程已退出时 child.id() 为 None，需回退使用启动时记下的进程组 id 收掉派生进程。
+                    let group_pid = child.as_ref().and_then(|child| child.id()).or(stored_pid);
+                    if let Some(pid) = group_pid {
+                        crate::adapters::process::kill_group(pid);
+                    }
+                    if let Some(child) = child.as_mut() {
+                        let _ = child.kill().await;
+                    }
+                    let mut guard = runs.lock().await;
+                    if let Some(record) = guard.get_mut(&execution_id) {
                         if record.state == ExecutionState::Cancelled {
+                            record.finished_at.get_or_insert_with(Utc::now);
+                            prune_terminal_runs(&mut guard);
                             return;
                         }
-                        let parsed = parse_agy_json(&record.stdout);
-                        if let Some(session_id) =
-                            parsed.as_ref().and_then(|out| out.conversation_id.clone())
-                        {
-                            record.session_id = Some(session_id.clone());
-                            push_event(record, ExecutorEvent::SessionIdentified { session_id });
-                        }
-
-                        let process_ok = record.exit_code == Some(0);
-                        let stderr = sanitize_diagnostic(&record.stderr);
-                        let (success, response_text, failure_class, failure_detail) = match parsed {
-                            Some(out) => {
-                                let status_ok = out
-                                    .status
-                                    .as_deref()
-                                    .is_none_or(|s| s.eq_ignore_ascii_case("SUCCESS"));
-                                let text = sanitize_summary(out.response.as_deref().unwrap_or(""));
-                                if process_ok && status_ok {
-                                    (true, text, "", String::new())
-                                } else {
-                                    let status_label =
-                                        out.status.unwrap_or_else(|| "UNKNOWN".to_string());
-                                    let detail = if !stderr.is_empty() {
-                                        sanitize_diagnostic(&format!(
-                                            "status={status_label} exit={}: {stderr}",
-                                            record.exit_code.unwrap_or(-1)
-                                        ))
-                                    } else if !text.is_empty() {
-                                        sanitize_diagnostic(&format!(
-                                            "status={status_label} exit={}: {text}",
-                                            record.exit_code.unwrap_or(-1)
-                                        ))
-                                    } else {
-                                        sanitize_diagnostic(&format!(
-                                            "Antigravity CLI 执行失败 (status={status_label}, exit={})",
-                                            record.exit_code.unwrap_or(-1)
-                                        ))
-                                    };
-                                    (false, text, "agy_status_failed", detail)
-                                }
-                            }
-                            None => {
-                                let stdout_fallback = sanitize_summary(&record.stdout);
-                                if process_ok {
-                                    // 要求 --output-format json 却拿不到合法 JSON，诚实落失败。
-                                    let detail = if stderr.is_empty() {
-                                        sanitize_diagnostic(&format!(
-                                            "Antigravity CLI 未返回合法 JSON 输出: {stdout_fallback}"
-                                        ))
-                                    } else {
-                                        sanitize_diagnostic(&format!(
-                                            "Antigravity CLI 未返回合法 JSON 输出: {stderr}"
-                                        ))
-                                    };
-                                    (false, stdout_fallback, "invalid_json_output", detail)
-                                } else {
-                                    let detail = if !stderr.is_empty() {
-                                        sanitize_diagnostic(&format!(
-                                            "{}: {stderr}",
-                                            record.exit_code.unwrap_or(-1)
-                                        ))
-                                    } else if !stdout_fallback.is_empty() {
-                                        sanitize_diagnostic(&format!(
-                                            "{}: {stdout_fallback}",
-                                            record.exit_code.unwrap_or(-1)
-                                        ))
-                                    } else {
-                                        format!(
-                                            "Antigravity CLI 退出异常: {}",
-                                            record.exit_code.unwrap_or(-1)
-                                        )
-                                    };
-                                    (false, stdout_fallback, "agy_process_failed", detail)
-                                }
-                            }
-                        };
-
-                        if !response_text.is_empty() {
-                            push_event(
-                                record,
-                                ExecutorEvent::TextDelta {
-                                    text: response_text.clone(),
-                                },
-                            );
-                        }
-                        if success {
-                            record.state = ExecutionState::Completed;
-                            let summary = if response_text.is_empty() {
-                                "Antigravity CLI 任务完成".into()
-                            } else {
-                                response_text
-                            };
-                            push_event(
-                                record,
-                                ExecutorEvent::Completed {
-                                    exit_code: 0,
-                                    summary,
-                                },
-                            );
-                        } else {
-                            record.state = ExecutionState::Failed;
-                            if record.exit_code == Some(0) {
-                                record.exit_code = Some(1);
-                            }
-                            push_event(
-                                record,
-                                ExecutorEvent::Failed {
-                                    class: failure_class.into(),
-                                    message: failure_detail,
-                                },
-                            );
-                        }
-                        return;
+                        record.state = ExecutionState::Failed;
+                        record.finished_at.get_or_insert_with(Utc::now);
+                        push_event(
+                            record,
+                            ExecutorEvent::Failed {
+                                class: "timeout".into(),
+                                message: format!(
+                                    "Antigravity CLI 任务在 {timeout_seconds}s 后超时终止"
+                                ),
+                            },
+                        );
                     }
-                    if record.process_exited {
-                        tokio::time::sleep(POLL_INTERVAL).await;
-                        continue;
-                    }
+                    prune_terminal_runs(&mut guard);
+                    return;
+                }
+                if process_exited {
+                    tokio::time::sleep(POLL_INTERVAL).await;
+                    continue;
                 }
                 if !children.lock().await.contains_key(&execution_id) {
+                    pids.lock().await.remove(&execution_id);
                     return;
                 }
                 tokio::time::sleep(POLL_INTERVAL).await;
-            }
-            Ok(None) => {
-                let stored_pid = pids.lock().await.remove(&execution_id);
-                let mut child = children.lock().await.remove(&execution_id);
-                // 直接子进程已退出时 child.id() 为 None，需回退使用启动时记下的进程组 id 收掉派生进程。
-                let group_pid = child.as_ref().and_then(|child| child.id()).or(stored_pid);
-                if let Some(pid) = group_pid {
-                    crate::adapters::process::kill_group(pid);
-                }
-                if let Some(child) = child.as_mut() {
-                    let _ = child.kill().await;
-                }
-                let mut guard = runs.lock().await;
-                if let Some(record) = guard.get_mut(&execution_id) {
-                    if record.state == ExecutionState::Cancelled {
-                        return;
-                    }
-                    record.state = ExecutionState::Failed;
-                    push_event(
-                        record,
-                        ExecutorEvent::Failed {
-                            class: "timeout".into(),
-                            message: format!(
-                                "Antigravity CLI 任务在 {timeout_seconds}s 后超时终止"
-                            ),
-                        },
-                    );
-                }
-                return;
             }
             Err(error) => {
                 children.lock().await.remove(&execution_id);
@@ -524,6 +691,7 @@ async fn monitor(
                 let mut guard = runs.lock().await;
                 if let Some(record) = guard.get_mut(&execution_id) {
                     record.state = ExecutionState::Failed;
+                    record.finished_at.get_or_insert_with(Utc::now);
                     push_event(
                         record,
                         ExecutorEvent::Failed {
@@ -532,6 +700,7 @@ async fn monitor(
                         },
                     );
                 }
+                prune_terminal_runs(&mut guard);
                 return;
             }
         }
@@ -626,6 +795,7 @@ impl AgentExecutor for AntigravityAdapter {
             ) {
                 record.state = ExecutionState::Cancelled;
             }
+            record.finished_at.get_or_insert_with(Utc::now);
         }
         self.pids.lock().await.remove(&execution_id);
         Ok(())
@@ -809,5 +979,185 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, ExecutorError::RecoveryUnsupported { .. }));
         let _ = std::fs::remove_file(path);
+    }
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+
+    #[test]
+    fn truncate_utf8_bytes_respects_byte_limit_and_char_boundaries() {
+        let s = "你好世界abc"; // each CJK char is 3 bytes
+        assert_eq!(truncate_utf8_bytes(s, 0), "");
+        assert_eq!(truncate_utf8_bytes(s, 2), "");
+        assert_eq!(truncate_utf8_bytes(s, 3), "你");
+        assert_eq!(truncate_utf8_bytes(s, 5), "你");
+        assert_eq!(truncate_utf8_bytes(s, 6), "你好");
+        assert_eq!(truncate_utf8_bytes(s, 100), s);
+        let emoji = "🦀🦀"; // 4 bytes each
+        assert_eq!(truncate_utf8_bytes(emoji, 3), "");
+        assert_eq!(truncate_utf8_bytes(emoji, 4), "🦀");
+        assert_eq!(truncate_utf8_bytes(emoji, 7), "🦀");
+    }
+
+    #[tokio::test]
+    async fn read_output_enforces_output_limit_in_bytes_for_multibyte_utf8() {
+        let runs = Arc::new(Mutex::new(HashMap::new()));
+        let id = Uuid::new_v4();
+        runs.lock().await.insert(id, RunRecord::default());
+
+        let (mut writer, reader) = tokio::io::duplex(8192);
+        let reader_task = tokio::spawn(read_output(id, reader, false, Arc::clone(&runs)));
+        // Send > OUTPUT_LIMIT bytes of 3-byte UTF-8 characters.
+        let chunk = "中".repeat(4096); // 12288 bytes
+        for _ in 0..50 {
+            writer.write_all(chunk.as_bytes()).await.unwrap();
+        }
+        drop(writer);
+        reader_task.await.unwrap();
+
+        let guard = runs.lock().await;
+        let record = guard.get(&id).unwrap();
+        assert!(record.stdout_done);
+        assert!(
+            record.output_bytes <= OUTPUT_LIMIT,
+            "output_bytes {} exceeded OUTPUT_LIMIT {}",
+            record.output_bytes,
+            OUTPUT_LIMIT
+        );
+        assert!(
+            record.stdout.len() <= OUTPUT_LIMIT,
+            "stdout bytes {} exceeded OUTPUT_LIMIT {}",
+            record.stdout.len(),
+            OUTPUT_LIMIT
+        );
+        assert_eq!(record.output_bytes, record.stdout.len());
+    }
+
+    #[test]
+    fn prune_terminal_runs_evicts_expired_and_excess_terminal_entries_only() {
+        let mut runs = HashMap::new();
+        let active_id = Uuid::new_v4();
+        runs.insert(
+            active_id,
+            RunRecord {
+                state: ExecutionState::Running,
+                ..Default::default()
+            },
+        );
+        let expired_id = Uuid::new_v4();
+        runs.insert(
+            expired_id,
+            RunRecord {
+                state: ExecutionState::Completed,
+                finished_at: Some(
+                    Utc::now() - chrono::Duration::seconds(TERMINAL_RUN_TTL_SECS + 10),
+                ),
+                ..Default::default()
+            },
+        );
+        let now = Utc::now();
+        let mut ordered_ids = Vec::new();
+        for i in 0..(MAX_TERMINAL_RUNS + 10) {
+            let id = Uuid::new_v4();
+            ordered_ids.push(id);
+            runs.insert(
+                id,
+                RunRecord {
+                    state: ExecutionState::Completed,
+                    finished_at: Some(
+                        now - chrono::Duration::seconds((MAX_TERMINAL_RUNS + 10 - i) as i64),
+                    ),
+                    ..Default::default()
+                },
+            );
+        }
+
+        prune_terminal_runs(&mut runs);
+
+        assert!(
+            runs.contains_key(&active_id),
+            "active run must not be evicted"
+        );
+        assert!(
+            !runs.contains_key(&expired_id),
+            "expired terminal run must be evicted"
+        );
+        assert_eq!(runs.len(), 1 + MAX_TERMINAL_RUNS);
+        for old_id in &ordered_ids[..10] {
+            assert!(
+                !runs.contains_key(old_id),
+                "oldest excess terminal run should be evicted"
+            );
+        }
+        for recent_id in &ordered_ids[10..] {
+            assert!(
+                runs.contains_key(recent_id),
+                "newest terminal runs should be retained"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn read_output_preserves_multibyte_utf8_across_chunk_boundaries() {
+        let runs = Arc::new(Mutex::new(HashMap::new()));
+        let id = Uuid::new_v4();
+        runs.lock().await.insert(id, RunRecord::default());
+
+        let (mut writer, reader) = tokio::io::duplex(64);
+        let reader_task = tokio::spawn(read_output(id, reader, false, Arc::clone(&runs)));
+        // Split "中🦀" (3 + 4 bytes) across separate writes so each read() sees partial UTF-8.
+        let payload = "你好🦀世界";
+        for byte in payload.as_bytes() {
+            writer.write_all(std::slice::from_ref(byte)).await.unwrap();
+            tokio::task::yield_now().await;
+        }
+        drop(writer);
+        reader_task.await.unwrap();
+
+        let guard = runs.lock().await;
+        let record = guard.get(&id).unwrap();
+        assert_eq!(record.stdout, payload);
+        assert!(!record.stdout.contains('\u{FFFD}'));
+    }
+
+    #[tokio::test]
+    async fn monitor_finalizes_already_exited_process_even_at_or_past_deadline() {
+        let runs = Arc::new(Mutex::new(HashMap::new()));
+        let children = Arc::new(Mutex::new(HashMap::new()));
+        let pids = Arc::new(Mutex::new(HashMap::new()));
+        let id = Uuid::new_v4();
+        runs.lock().await.insert(
+            id,
+            RunRecord {
+                state: ExecutionState::Running,
+                exit_code: Some(0),
+                process_exited: true,
+                stdout_done: true,
+                stderr_done: true,
+                stdout: r#"{"conversation_id":"c1","status":"SUCCESS","response":"ok"}"#.into(),
+                ..Default::default()
+            },
+        );
+        pids.lock().await.insert(id, 99999);
+
+        let expired_deadline = tokio::time::Instant::now() - Duration::from_secs(1);
+        monitor_with_deadline(
+            id,
+            1,
+            expired_deadline,
+            Arc::clone(&runs),
+            Arc::clone(&children),
+            Arc::clone(&pids),
+        )
+        .await;
+
+        let guard = runs.lock().await;
+        let record = guard.get(&id).unwrap();
+        assert_eq!(record.state, ExecutionState::Completed);
+        assert_eq!(record.exit_code, Some(0));
+        assert!(!pids.lock().await.contains_key(&id));
     }
 }

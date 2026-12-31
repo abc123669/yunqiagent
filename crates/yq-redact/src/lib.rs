@@ -110,8 +110,11 @@ pub fn redact_secrets(input: &str) -> String {
         let mut next = index + 1;
         if let Some(redacted) = redact_url_credentials(word) {
             // URL 里的凭据不是空格分隔的键值（`https://user:pass@host`、
-            // `https://host/v1?api_key=…`），必须在键值分支之前处理。
-            replacement = Some(redacted);
+            // `https://host/v1?api_key=…`），先脱敏 URL，再继续检查同一词元里
+            // 可能紧跟在 URL 后面的非 URL 敏感键值或裸凭据。
+            let (final_text, consumed_next) = redact_non_url_tail(&redacted, &words, index);
+            replacement = Some(final_text);
+            next = consumed_next;
         } else {
             // 同一个词里可能同时有冒号和等号：api_key:abc=def、紧凑 JSON
             // {"api_key":"abc=def"}。若总是先按等号切，键会变成 api_key:abc，
@@ -158,7 +161,9 @@ pub fn redact_secrets(input: &str) -> String {
                     }
                     next = consume_secret_value(&words, value_at);
                 } else if has_secret_prefix(word) || looks_like_bare_secret(word) {
-                    replacement = Some("[REDACTED]".to_string());
+                    replacement = Some(replace_preserving_outer_punct(word));
+                } else if let Some(seg_redacted) = redact_delimited_segments(word) {
+                    replacement = Some(seg_redacted);
                 }
             }
         }
@@ -256,10 +261,14 @@ fn sensitive_key_bytes(candidate: &[u8]) -> bool {
 /// `headers={"x-api-key":"…"}`），把整段前缀当键名会永远对不上。
 /// 每遇到一个分隔符只比较一次定长标识符串，扫描保持线性。
 fn split_sensitive_assignment(word: &str) -> Option<(&str, &str)> {
+    split_sensitive_assignment_at(word, 0).map(|(k, v, _)| (k, v))
+}
+
+fn split_sensitive_assignment_at(word: &str, start_at: usize) -> Option<(&str, &str, usize)> {
     let bytes = word.as_bytes();
     let mut run: Option<(usize, usize)> = None;
     let mut prev_ident = false;
-    let mut index = 0;
+    let mut index = start_at;
     while index < bytes.len() {
         let ch = bytes[index];
         if ch == b':' || ch == b'=' {
@@ -291,7 +300,7 @@ fn split_sensitive_assignment(word: &str) -> Option<(&str, &str)> {
             }
             if left_sensitive {
                 let (start, end) = run.unwrap_or((index, index));
-                return Some((&word[start..end], &word[index + 1..]));
+                return Some((&word[start..end], &word[index + 1..], index));
             }
             // 键名之后、分隔符之前可能还有收尾的引号/括号，
             // 例如 `{"api_key":`，它们不清掉已扫到的标识符串。
@@ -310,6 +319,141 @@ fn split_sensitive_assignment(word: &str) -> Option<(&str, &str)> {
     None
 }
 
+/// 在保留 `word` 外围标点（如引号、括号、逗号）的前提下把中间 token 替换为 `[REDACTED]`。
+fn replace_preserving_outer_punct(word: &str) -> String {
+    let trimmed = trim_token_punct(word);
+    if trimmed.is_empty() {
+        return "[REDACTED]".to_string();
+    }
+    let prefix_len = trimmed.as_ptr() as usize - word.as_ptr() as usize;
+    let suffix_start = prefix_len + trimmed.len();
+    format!("{}[REDACTED]{}", &word[..prefix_len], &word[suffix_start..])
+}
+
+/// 对已经经过 `redact_url_credentials` 的词元继续做非 URL 部分的敏感键值与裸凭据脱敏，
+/// 同时保留 URL 结构（不把已脱敏的 `?api_key=[REDACTED]` 再次整词抹掉）。
+fn redact_non_url_tail(redacted: &str, words: &[&str], index: usize) -> (String, usize) {
+    let mut current = redacted.to_string();
+    let mut next = index + 1;
+    let mut scan_from = 0usize;
+
+    // 1. 扫描尚未脱敏的 `key=value` / `key:value`（跳过 URL 中已变成 `[REDACTED]` 的参数）。
+    while let Some((_, value, sep_idx)) = split_sensitive_assignment_at(&current, scan_from) {
+        let val_start = sep_idx + 1;
+        let trimmed_val = value.trim_start_matches(['"', '\'', ' ']);
+        if trimmed_val.starts_with("[REDACTED]") {
+            scan_from = val_start + "[REDACTED]".len();
+            continue;
+        }
+        if value.is_empty() {
+            current.push_str("[REDACTED]");
+            next = consume_secret_value(words, index + 1);
+            break;
+        }
+        if is_scheme_word(value) {
+            current.truncate(val_start);
+            current.push_str("[REDACTED]");
+            next = consume_secret_value(words, index + 1);
+            break;
+        }
+        if let Some(quote) = leading_quote(value) {
+            if let Some(open_rel) = value.find(quote) {
+                let abs_open = val_start + open_rel;
+                if quoted_fragment_closed(value, quote, true) {
+                    // 找到对应的闭合引号，仅替换引号内部的值。
+                    let mut escaped = false;
+                    let mut close_abs = current.len();
+                    for (rel, ch) in current[abs_open + quote.len_utf8()..].char_indices() {
+                        if escaped {
+                            escaped = false;
+                            continue;
+                        }
+                        if ch == '\\' {
+                            escaped = true;
+                            continue;
+                        }
+                        if ch == quote {
+                            close_abs = abs_open + quote.len_utf8() + rel;
+                            break;
+                        }
+                    }
+                    let repl = "[REDACTED]";
+                    current.replace_range(abs_open + quote.len_utf8()..close_abs, repl);
+                    scan_from = abs_open + quote.len_utf8() + repl.len();
+                    continue;
+                } else {
+                    current.replace_range(abs_open + quote.len_utf8().., "[REDACTED]");
+                    next = consume_quoted_tail(words, index + 1, quote);
+                    break;
+                }
+            }
+        }
+        // 非引号值：替换到下一个分隔符（`,` / `;` / `}` / `]` / `)`）为止。
+        let val_end_rel = value.find([',', ';', '}', ']', ')']).unwrap_or(value.len());
+        let abs_end = val_start + val_end_rel;
+        current.replace_range(val_start..abs_end, "[REDACTED]");
+        scan_from = val_start + "[REDACTED]".len();
+    }
+
+    // 2. 对逗号/分号切分出的非 URL 片段（含 `key:val` / `key=val` 右侧）检查裸凭据或已知前缀。
+    if let Some(rebuilt) = redact_delimited_segments(&current) {
+        current = rebuilt;
+    }
+
+    (current, next)
+}
+
+/// 按 `,` 和 `;` 切分非空白词元，对不含 `://` 的片段（以及其中的 `key:val` / `key=val` 值侧）
+/// 做前缀凭据与裸凭据脱敏，并保留原有分隔符与外围标点。
+fn redact_delimited_segments(input: &str) -> Option<String> {
+    let mut out = String::with_capacity(input.len());
+    let mut changed = false;
+    let mut start = 0usize;
+    for (idx, ch) in input.char_indices() {
+        if ch == ',' || ch == ';' {
+            let seg = &input[start..idx];
+            if let Some(redacted) = redact_single_segment(seg) {
+                out.push_str(&redacted);
+                changed = true;
+            } else {
+                out.push_str(seg);
+            }
+            out.push(ch);
+            start = idx + ch.len_utf8();
+        }
+    }
+    let tail = &input[start..];
+    if let Some(redacted) = redact_single_segment(tail) {
+        out.push_str(&redacted);
+        changed = true;
+    } else {
+        out.push_str(tail);
+    }
+    changed.then_some(out)
+}
+
+fn redact_single_segment(seg: &str) -> Option<String> {
+    if seg.contains("://") {
+        return redact_url_credentials(seg);
+    }
+    if has_secret_prefix(seg) || looks_like_bare_secret(seg) {
+        return Some(replace_preserving_outer_punct(seg));
+    }
+    for (sep_pos, ch) in seg.char_indices() {
+        if ch == ':' || ch == '=' {
+            let val = &seg[sep_pos + 1..];
+            if has_secret_prefix(val) || looks_like_bare_secret(val) {
+                return Some(format!(
+                    "{}{}",
+                    &seg[..=sep_pos],
+                    replace_preserving_outer_punct(val)
+                ));
+            }
+        }
+    }
+    None
+}
+
 /// 脱敏 URL 里内嵌的凭据：
 ///
 ///   · userinfo：`https://user:pass@host` → `https://[REDACTED]@host`；
@@ -324,7 +468,9 @@ fn redact_url_credentials(word: &str) -> Option<String> {
     let mut rest = word[scheme_end + 3..].to_string();
     let mut changed = false;
 
-    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority_end = rest
+        .find(['/', '?', '#', '"', '\'', ',', '}', ']', ')'])
+        .unwrap_or(rest.len());
     if let Some(at) = rest[..authority_end].find('@') {
         rest.replace_range(..=at, "[REDACTED]@");
         changed = true;
@@ -455,6 +601,10 @@ fn consume_secret_value(words: &[&str], start: usize) -> usize {
 /// 刻意保守：只匹配无空格、无 `.`/`/`/`=` 的纯 token 形态，避免误伤模型名、
 /// 路径或普通长单词。
 fn looks_like_bare_secret(word: &str) -> bool {
+    let word = trim_token_punct(word);
+    if word.is_empty() {
+        return false;
+    }
     let is_b64url = |s: &str| {
         !s.is_empty()
             && s.chars()
@@ -778,5 +928,86 @@ mod tests {
         // 值跨词被一起吞掉时，只该留下一个占位符，且两侧原有空白不丢。
         let out = redact_secrets("head  password : \"two words\"  tail");
         assert_eq!(out, "head  [REDACTED]  tail");
+    }
+
+    #[test]
+    fn redacts_url_and_trailing_sensitive_kv_or_bare_secret_in_same_token() {
+        let compact = r#"{"url":"https://user:pass@host","api_key":"sk-secret123"}"#;
+        let out = redact_secrets(compact);
+        assert!(!out.contains("pass"), "{out}");
+        assert!(!out.contains("sk-secret123"), "{out}");
+        assert!(out.contains("https://[REDACTED]@host"), "{out}");
+
+        let query_and_pw = r#"{"url":"https://host?token=abcSECRET&v=1","password":"hunter2"}"#;
+        let out = redact_secrets(query_and_pw);
+        assert!(!out.contains("abcSECRET"), "{out}");
+        assert!(!out.contains("hunter2"), "{out}");
+        assert!(out.contains("https://host?token=[REDACTED]&v=1"), "{out}");
+
+        let kv_comma = "url=https://user:pass@host,api_key=sk-123";
+        let out = redact_secrets(kv_comma);
+        assert!(!out.contains("pass"), "{out}");
+        assert!(!out.contains("sk-123"), "{out}");
+        assert!(out.contains("https://[REDACTED]@host"), "{out}");
+
+        let url_and_hex = "https://user:pass@host,a1b2c3d4e5f60718293a4b5c6d7e8f90";
+        let out = redact_secrets(url_and_hex);
+        assert!(!out.contains("pass"), "{out}");
+        assert!(!out.contains("a1b2c3d4e5f60718293a4b5c6d7e8f90"), "{out}");
+        assert!(out.contains("https://[REDACTED]@host"), "{out}");
+    }
+
+    #[test]
+    fn redacts_punctuation_wrapped_bare_secrets() {
+        let hex = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
+        let out = redact_secrets(&format!("token=\"{hex}\", next"));
+        assert!(!out.contains(hex), "{out}");
+
+        let bare_hex = redact_secrets(&format!("seen \"{hex}\", ok"));
+        assert!(!bare_hex.contains(hex), "{bare_hex}");
+        assert_eq!(bare_hex, "seen \"[REDACTED]\", ok");
+
+        let jwt = "abcdefgh.ijklmnop.qrstuvwx";
+        let bare_jwt = redact_secrets(&format!("({jwt}),"));
+        assert!(!bare_jwt.contains(jwt), "{bare_jwt}");
+        assert_eq!(bare_jwt, "([REDACTED]),");
+
+        let b64 = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcd";
+        let bare_b64 = redact_secrets(&format!("[{b64}];"));
+        assert!(!bare_b64.contains(b64), "{bare_b64}");
+        assert_eq!(bare_b64, "[[REDACTED]];");
+    }
+
+    #[test]
+    fn redacts_semicolon_comma_and_non_sensitive_key_prefixed_secrets() {
+        let sk = "sk-abcdefghijklmnopqrstuvwx";
+        let hex = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
+
+        let semi = redact_secrets(&format!("https://user:pass@host;{sk}"));
+        assert!(!semi.contains("pass"), "{semi}");
+        assert!(!semi.contains(sk), "{semi}");
+        assert_eq!(semi, "https://[REDACTED]@host;[REDACTED]");
+
+        let json_extra = redact_secrets(&format!(
+            r#"{{"url":"https://user:pass@host","extra":"{sk}"}}"#
+        ));
+        assert!(!json_extra.contains("pass"), "{json_extra}");
+        assert!(!json_extra.contains(sk), "{json_extra}");
+        assert_eq!(
+            json_extra,
+            r#"{"url":"https://[REDACTED]@host","extra":"[REDACTED]"}"#
+        );
+
+        let url_comma = redact_secrets(&format!("https://example.com/path,{sk}"));
+        assert!(!url_comma.contains(sk), "{url_comma}");
+        assert_eq!(url_comma, "https://example.com/path,[REDACTED]");
+
+        let id_comma = redact_secrets(&format!("id=123,{sk}"));
+        assert!(!id_comma.contains(sk), "{id_comma}");
+        assert_eq!(id_comma, "id=123,[REDACTED]");
+
+        let extra_hex = redact_secrets(&format!("id=123;extra={hex}"));
+        assert!(!extra_hex.contains(hex), "{extra_hex}");
+        assert_eq!(extra_hex, "id=123;extra=[REDACTED]");
     }
 }

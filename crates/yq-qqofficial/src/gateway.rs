@@ -22,7 +22,11 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::mpsc;
-use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tokio_tungstenite::tungstenite::{Message as WsMessage, protocol::WebSocketConfig};
+
+const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_WS_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_WS_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
 use crate::api::OfficialApi;
 use crate::config::OfficialConfig;
@@ -129,7 +133,7 @@ async fn run_supervisor(config: OfficialConfig, tx: mpsc::Sender<OfficialEvent>)
     let mut last_seq: Option<i64> = None;
 
     loop {
-        if !policy.max_retries == 0 && attempt >= policy.max_retries {
+        if should_stop_retrying(&policy, attempt) {
             tracing::error!("已达最大重连次数 {}，停止", policy.max_retries);
             return;
         }
@@ -201,6 +205,21 @@ struct SessionState {
     last_seq: Option<i64>,
 }
 
+fn should_stop_retrying(policy: &ReconnectPolicy, attempt: u32) -> bool {
+    policy.max_retries > 0 && attempt >= policy.max_retries
+}
+
+fn extract_access_token(auth_header: &str) -> String {
+    auth_header
+        .strip_prefix("QQBot ")
+        .unwrap_or(auth_header)
+        .to_string()
+}
+
+fn is_session_ready_event(raw_type: &str) -> bool {
+    raw_type == "READY" || raw_type == "RESUMED"
+}
+
 /// 依据「本轮是否连通过」与「累计失败次数」决定下一档退避。
 ///
 /// ## 为什么要单独抽出来
@@ -239,9 +258,18 @@ async fn run_once(
     tracing::info!("QQ 官方网关地址: {}", gateway_url);
 
     // ── 2. 建立 WebSocket ──
-    let (ws, _) = tokio_tungstenite::connect_async(&gateway_url)
-        .await
-        .map_err(|e| GatewayError::Ws(format!("连接失败: {}", e)))?;
+    let ws_config = WebSocketConfig {
+        max_message_size: Some(MAX_WS_MESSAGE_BYTES),
+        max_frame_size: Some(MAX_WS_FRAME_BYTES),
+        ..Default::default()
+    };
+    let (ws, _) = tokio::time::timeout(
+        WS_CONNECT_TIMEOUT,
+        tokio_tungstenite::connect_async_with_config(&gateway_url, Some(ws_config), false),
+    )
+    .await
+    .map_err(|_| GatewayError::Ws("连接网关超时".to_string()))?
+    .map_err(|e| GatewayError::Ws(format!("连接失败: {}", e)))?;
     let (mut write, mut read) = ws.split();
 
     // ── 3. 等 Hello，拿心跳间隔 ──
@@ -249,11 +277,8 @@ async fn run_once(
     tracing::info!("收到 Hello，心跳间隔: {:?}", heartbeat_interval);
 
     // ── 4. Identify 或 Resume ──
-    let access_token = api
-        .auth_header()
-        .await?
-        .trim_start_matches("QQBot ")
-        .to_string();
+    let auth_header = api.auth_header().await?;
+    let access_token = extract_access_token(&auth_header);
 
     let payload = match (&resume_session, resume_seq) {
         (Some(sid), Some(seq)) => {
@@ -306,20 +331,27 @@ async fn run_once(
     // ── 6. 读循环 ──
     let mut session_id: Option<String> = resume_session;
     let mut last_seq: Option<i64> = resume_seq;
+    let read_timeout = heartbeat_interval
+        .saturating_mul(2)
+        .saturating_add(Duration::from_secs(15));
 
     loop {
-        let msg = match read.next().await {
-            Some(Ok(m)) => m,
-            Some(Err(e)) => {
+        let msg = match tokio::time::timeout(read_timeout, read.next()).await {
+            Ok(Some(Ok(m))) => m,
+            Ok(Some(Err(e))) => {
                 hb_timer.abort();
                 return Err(GatewayError::Ws(e.to_string()));
             }
-            None => {
+            Ok(None) => {
                 hb_timer.abort();
                 return Ok(SessionState {
                     session_id,
                     last_seq,
                 });
+            }
+            Err(_) => {
+                hb_timer.abort();
+                return Err(GatewayError::Ws("网关读超时".to_string()));
             }
         };
 
@@ -359,16 +391,19 @@ async fn run_once(
                 let raw_type = payload.t.clone().unwrap_or_default();
                 let event_type = EventType::from_event_name(&raw_type);
 
-                // READY 事件携带 session_id
-                if raw_type == "READY" {
-                    // 链路已确认可用 —— 退避计数可以归零
+                // READY / RESUMED 均确认会话链路已建立，重置退避计数
+                if is_session_ready_event(&raw_type) {
                     connected.store(true, std::sync::atomic::Ordering::Relaxed);
-                    if let Some(d) = &payload.d {
-                        session_id = d
-                            .get("session_id")
-                            .and_then(|v| v.as_str())
-                            .map(|s| s.to_string());
-                        tracing::info!("已就绪（session={:?}）", session_id);
+                    if raw_type == "READY" {
+                        if let Some(d) = &payload.d {
+                            session_id = d
+                                .get("session_id")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.to_string());
+                            tracing::info!("已就绪（session={:?}）", session_id);
+                        }
+                    } else {
+                        tracing::info!("会话已恢复（session={:?}）", session_id);
                     }
                 }
 
@@ -573,5 +608,45 @@ mod tests {
             ReconnectPolicy::default().backoff(attempt),
             Duration::from_secs(60)
         );
+    }
+
+    #[test]
+    fn extract_access_token_preserves_leading_qqbot_charset() {
+        for tok in [
+            "Qabc",
+            "Bot123",
+            "other",
+            "token",
+            " lead_space",
+            "QQBotInner",
+        ] {
+            let hdr = format!("QQBot {}", tok);
+            assert_eq!(extract_access_token(&hdr), tok);
+        }
+        assert_eq!(extract_access_token("raw_token"), "raw_token");
+    }
+
+    #[test]
+    fn max_retries_enforces_positive_limit_and_allows_zero_unlimited() {
+        let unlimited = ReconnectPolicy::default();
+        assert!(!should_stop_retrying(&unlimited, 0));
+        assert!(!should_stop_retrying(&unlimited, 1000));
+
+        let limited = ReconnectPolicy {
+            max_retries: 3,
+            ..ReconnectPolicy::default()
+        };
+        assert!(!should_stop_retrying(&limited, 0));
+        assert!(!should_stop_retrying(&limited, 2));
+        assert!(should_stop_retrying(&limited, 3));
+        assert!(should_stop_retrying(&limited, 4));
+    }
+
+    #[test]
+    fn resumed_event_is_treated_as_connected_session() {
+        assert!(is_session_ready_event("READY"));
+        assert!(is_session_ready_event("RESUMED"));
+        assert!(!is_session_ready_event("GROUP_AT_MESSAGE_CREATE"));
+        assert_eq!(next_attempt(5, is_session_ready_event("RESUMED")), 0);
     }
 }

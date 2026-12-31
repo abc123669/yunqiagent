@@ -46,12 +46,28 @@ pub const LIFE_SECTION: &str = "life";
 ///   · 没有 `[life]` 段 → 文件末尾追加最小段（其余字段走 serde 默认）；
 ///   · 注释行（`#` 开头）不参与匹配；多个同名段只改第一个（病态配置防御）；
 ///   · 行尾 `\r\n` 逐行保持（Windows 上手改的配置不会被整片转成 LF）。
+fn parse_toml_section_header(line: &str) -> Option<&str> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('[') {
+        return None;
+    }
+    let without_comment = trimmed.split_once('#').map_or(trimmed, |(h, _)| h).trim();
+    if without_comment.starts_with('[') && without_comment.ends_with(']') {
+        Some(without_comment)
+    } else {
+        None
+    }
+}
+
 pub fn set_life_enabled_text(text: &str, on: bool) -> String {
     let header = format!("[{LIFE_SECTION}]");
     // split 而非 lines：保留每行原有 \r，除目标行外逐字节不动
     let mut lines: Vec<String> = text.split('\n').map(str::to_string).collect();
 
-    let Some(start) = lines.iter().position(|l| l.trim() == header) else {
+    let Some(start) = lines
+        .iter()
+        .position(|l| parse_toml_section_header(l) == Some(header.as_str()))
+    else {
         // 无该段：追加最小段（末尾换行按原文件风格补齐）
         let mut out = text.to_string();
         if !out.is_empty() && !out.ends_with('\n') {
@@ -71,7 +87,7 @@ pub fn set_life_enabled_text(text: &str, on: bool) -> String {
         if t.is_empty() || t.starts_with('#') {
             continue;
         }
-        if t.starts_with('[') && t.ends_with(']') {
+        if parse_toml_section_header(t).is_some() {
             end = idx;
             break;
         }
@@ -1914,5 +1930,29 @@ shares = 2
         assert!(ALLOWED.contains(&"all"));
         // notifications 由 candidates 级联清理，不单独暴露
         assert!(!ALLOWED.contains(&"notifications"));
+    }
+
+    #[test]
+    fn set_life_enabled_text_handles_inline_comments_on_section_headers() {
+        let input = "[life] # heartbeat config\nenabled = false\n\n[usage] # usage config\nenabled = true\n";
+        let updated = set_life_enabled_text(input, true);
+        let parsed: AppConfig = toml::from_str(&format!("{BASE_CFG}\n{updated}"))
+            .expect("带行内注释的表头改写后必须仍是合法 TOML");
+        assert!(parsed.life.expect("应保留 [life] 段").enabled);
+        assert!(parsed.usage.enabled, "[usage] 段不应被改写");
+        assert_eq!(
+            updated.matches("[life]").count(),
+            1,
+            "不得重复追加 [life] 段"
+        );
+
+        let inserted = set_life_enabled_text(
+            "[life] # only comment\n[usage] # next\nenabled = false\n",
+            true,
+        );
+        let parsed2: AppConfig = toml::from_str(&format!("{BASE_CFG}\n{inserted}"))
+            .expect("在 [usage] # next 之前插入 enabled 后必须合法");
+        assert!(parsed2.life.unwrap().enabled);
+        assert!(!parsed2.usage.enabled);
     }
 }

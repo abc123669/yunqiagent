@@ -148,19 +148,41 @@ impl TokenManager {
 
     /// 实际请求令牌。
     async fn fetch_token(&self) -> Result<CachedToken, TokenError> {
+        self.fetch_token_from(TOKEN_URL).await
+    }
+
+    async fn fetch_token_from(&self, url: &str) -> Result<CachedToken, TokenError> {
         let body = serde_json::json!({
             "appId": self.app_id.as_ref(),
             "clientSecret": self.client_secret.as_ref(),
         });
 
-        let resp = self
-            .http
-            .post(TOKEN_URL)
-            .json(&body)
-            .send()
-            .await?
-            .json::<TokenResponse>()
-            .await?;
+        let http_resp = self.http.post(url).json(&body).send().await?;
+        let status = http_resp.status();
+        if !status.is_success() {
+            let text = http_resp.text().await.unwrap_or_default();
+            if let Ok(parsed) = serde_json::from_str::<TokenResponse>(&text) {
+                if parsed.code.is_some_and(|c| c != 0) || parsed.message.is_some() {
+                    return Err(TokenError::Api {
+                        code: parsed.code.or(Some(status.as_u16() as i64)),
+                        message: parsed
+                            .message
+                            .unwrap_or_else(|| yq_core::truncate_ellipsis(&text, 300)),
+                    });
+                }
+            }
+            let msg = yq_core::truncate_ellipsis(&text, 300);
+            return Err(TokenError::Api {
+                code: Some(status.as_u16() as i64),
+                message: if msg.trim().is_empty() {
+                    status.to_string()
+                } else {
+                    msg
+                },
+            });
+        }
+
+        let resp = http_resp.json::<TokenResponse>().await?;
 
         if let Some(code) = resp.code {
             // 官方失败时返回 {code, message}
@@ -300,5 +322,99 @@ mod tests {
     async fn token_returns_cached_value_without_network() {
         let mgr = manager_with_token("123", "sec", "CACHED", 3600);
         assert_eq!(mgr.token().await.unwrap(), "CACHED");
+    }
+
+    async fn spawn_mock_token_server(
+        responses: Vec<(&'static str, &'static str)>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            for (status_line, body) in responses {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 1024];
+                let mut expected_total: Option<usize> = None;
+                loop {
+                    let n = stream.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if expected_total.is_none() {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&buf[..pos]);
+                            let content_len = head
+                                .lines()
+                                .find_map(|line| {
+                                    let (k, v) = line.split_once(':')?;
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        v.trim().parse::<usize>().ok()
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or(0);
+                            expected_total = Some(pos + 4 + content_len);
+                        }
+                    }
+                    if let Some(total) = expected_total {
+                        if buf.len() >= total {
+                            break;
+                        }
+                    }
+                }
+                let reply = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(reply.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        (format!("http://{addr}/app/getAppAccessToken"), handle)
+    }
+
+    #[tokio::test]
+    async fn fetch_token_reports_non_json_http_error_and_preserves_json_api_error() {
+        let (url, server) = spawn_mock_token_server(vec![
+            ("502 Bad Gateway", "upstream gateway error"),
+            ("400 Bad Request", r#"{"code":1001,"message":"bad secret"}"#),
+            (
+                "200 OK",
+                r#"{"access_token":"tok-123","expires_in":"7200"}"#,
+            ),
+        ])
+        .await;
+
+        let mgr = manager_with_token("123", "sec", "old", 3600);
+
+        let err_502 = mgr.fetch_token_from(&url).await.unwrap_err();
+        match err_502 {
+            TokenError::Api { code, message } => {
+                assert_eq!(code, Some(502));
+                assert!(message.contains("upstream gateway error"));
+            }
+            other => panic!("expected TokenError::Api(502), got {other:?}"),
+        }
+
+        let err_400 = mgr.fetch_token_from(&url).await.unwrap_err();
+        match err_400 {
+            TokenError::Api { code, message } => {
+                assert_eq!(code, Some(1001));
+                assert_eq!(message, "bad secret");
+            }
+            other => panic!("expected TokenError::Api(1001), got {other:?}"),
+        }
+
+        let ok = mgr.fetch_token_from(&url).await.unwrap();
+        assert_eq!(ok.value, "tok-123");
+
+        server.abort();
     }
 }

@@ -32,6 +32,8 @@ pub const HOME_ENV: &str = "YQ_HUB_DSH_HOME";
 pub const PATCH_ENV: &str = "YQ_HUB_DSH_PATCH";
 const OUTPUT_LIMIT: usize = 64 * 1024;
 const EVENT_LIMIT: usize = 512;
+const MAX_TERMINAL_RUNS: usize = 64;
+const TERMINAL_RUN_TTL_SECS: i64 = 3600;
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 #[derive(Debug)]
@@ -39,6 +41,7 @@ struct RunRecord {
     state: ExecutionState,
     exit_code: Option<i32>,
     last_output_at: Option<DateTime<Utc>>,
+    finished_at: Option<DateTime<Utc>>,
     output_bytes: usize,
     stdout: String,
     stderr: String,
@@ -54,6 +57,7 @@ impl Default for RunRecord {
             state: ExecutionState::Starting,
             exit_code: None,
             last_output_at: None,
+            finished_at: None,
             output_bytes: 0,
             stdout: String::new(),
             stderr: String::new(),
@@ -62,6 +66,45 @@ impl Default for RunRecord {
             process_exited: false,
             events: Vec::new(),
         }
+    }
+}
+
+fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+fn is_terminal_state(state: ExecutionState) -> bool {
+    matches!(
+        state,
+        ExecutionState::Completed | ExecutionState::Failed | ExecutionState::Cancelled
+    )
+}
+
+fn prune_terminal_runs(runs: &mut HashMap<ExecutionId, RunRecord>) {
+    let now = Utc::now();
+    let cutoff = now - chrono::Duration::seconds(TERMINAL_RUN_TTL_SECS);
+    runs.retain(|_, record| {
+        !is_terminal_state(record.state) || record.finished_at.is_none_or(|ts| ts >= cutoff)
+    });
+    let mut terminal: Vec<(ExecutionId, DateTime<Utc>)> = runs
+        .iter()
+        .filter(|(_, record)| is_terminal_state(record.state))
+        .map(|(id, record)| (*id, record.finished_at.unwrap_or(now)))
+        .collect();
+    if terminal.len() <= MAX_TERMINAL_RUNS {
+        return;
+    }
+    terminal.sort_by_key(|(_, finished_at)| *finished_at);
+    let to_remove = terminal.len() - MAX_TERMINAL_RUNS;
+    for (id, _) in terminal.into_iter().take(to_remove) {
+        runs.remove(&id);
     }
 }
 
@@ -203,14 +246,18 @@ impl DshHeadlessAdapter {
         });
         let execution_id = Uuid::new_v4();
         let pid = child.id();
-        self.runs.lock().await.insert(
-            execution_id,
-            RunRecord {
-                state: ExecutionState::Running,
-                last_output_at: Some(Utc::now()),
-                ..Default::default()
-            },
-        );
+        {
+            let mut guard = self.runs.lock().await;
+            prune_terminal_runs(&mut guard);
+            guard.insert(
+                execution_id,
+                RunRecord {
+                    state: ExecutionState::Running,
+                    last_output_at: Some(Utc::now()),
+                    ..Default::default()
+                },
+            );
+        }
         if let Some(pid) = pid {
             self.pids.lock().await.insert(execution_id, pid);
         }
@@ -295,6 +342,76 @@ pub(crate) async fn probe_path_version(path: &Path) -> Option<(PathBuf, String)>
     Some((path.to_path_buf(), version))
 }
 
+fn decode_utf8_chunk(pending: &mut Vec<u8>, chunk: &[u8]) -> String {
+    let owned;
+    let mut rest: &[u8] = if pending.is_empty() {
+        chunk
+    } else {
+        owned = [pending.as_slice(), chunk].concat();
+        pending.clear();
+        &owned
+    };
+    let mut out = String::new();
+    while !rest.is_empty() {
+        match std::str::from_utf8(rest) {
+            Ok(valid) => {
+                out.push_str(valid);
+                break;
+            }
+            Err(err) => {
+                let valid_up_to = err.valid_up_to();
+                if valid_up_to > 0 {
+                    if let Ok(valid) = std::str::from_utf8(&rest[..valid_up_to]) {
+                        out.push_str(valid);
+                    }
+                }
+                match err.error_len() {
+                    Some(bad_len) => {
+                        out.push('\u{FFFD}');
+                        rest = &rest[valid_up_to + bad_len..];
+                    }
+                    None => {
+                        pending.extend_from_slice(&rest[valid_up_to..]);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+async fn append_decoded_output(
+    execution_id: ExecutionId,
+    is_stderr: bool,
+    text: &str,
+    runs: &Arc<Mutex<HashMap<ExecutionId, RunRecord>>>,
+) -> bool {
+    if text.is_empty() {
+        return true;
+    }
+    let mut guard = runs.lock().await;
+    let Some(record) = guard.get_mut(&execution_id) else {
+        return false;
+    };
+    if record.output_bytes >= OUTPUT_LIMIT {
+        return true;
+    }
+    let remaining = OUTPUT_LIMIT - record.output_bytes;
+    let text = truncate_utf8_bytes(text, remaining);
+    if text.is_empty() {
+        return true;
+    }
+    record.output_bytes += text.len();
+    record.last_output_at = Some(Utc::now());
+    if is_stderr {
+        record.stderr.push_str(text);
+    } else {
+        record.stdout.push_str(text);
+    }
+    true
+}
+
 async fn read_output<R>(
     execution_id: ExecutionId,
     mut reader: R,
@@ -304,31 +421,20 @@ async fn read_output<R>(
     R: tokio::io::AsyncRead + Unpin,
 {
     let mut buffer = [0_u8; 4096];
+    let mut utf8_pending = Vec::new();
     loop {
         let count = match reader.read(&mut buffer).await {
             Ok(0) | Err(_) => break,
             Ok(count) => count,
         };
-        let text = String::from_utf8_lossy(&buffer[..count]);
-        let mut guard = runs.lock().await;
-        let Some(record) = guard.get_mut(&execution_id) else {
+        let text = decode_utf8_chunk(&mut utf8_pending, &buffer[..count]);
+        if !append_decoded_output(execution_id, is_stderr, &text, &runs).await {
             break;
-        };
-        if record.output_bytes >= OUTPUT_LIMIT {
-            continue;
         }
-        let remaining = OUTPUT_LIMIT - record.output_bytes;
-        let text: String = text.chars().take(remaining).collect();
-        if text.is_empty() {
-            continue;
-        }
-        record.output_bytes += text.len();
-        record.last_output_at = Some(Utc::now());
-        if is_stderr {
-            record.stderr.push_str(&text);
-        } else {
-            record.stdout.push_str(&text);
-        }
+    }
+    if !utf8_pending.is_empty() {
+        let tail = String::from_utf8_lossy(&utf8_pending);
+        let _ = append_decoded_output(execution_id, is_stderr, &tail, &runs).await;
     }
     if let Some(record) = runs.lock().await.get_mut(&execution_id) {
         if is_stderr {
@@ -347,6 +453,25 @@ async fn monitor(
     pids: Arc<Mutex<HashMap<ExecutionId, u32>>>,
 ) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_seconds);
+    monitor_with_deadline(
+        execution_id,
+        timeout_seconds,
+        deadline,
+        runs,
+        children,
+        pids,
+    )
+    .await;
+}
+
+async fn monitor_with_deadline(
+    execution_id: ExecutionId,
+    timeout_seconds: u64,
+    deadline: tokio::time::Instant,
+    runs: Arc<Mutex<HashMap<ExecutionId, RunRecord>>>,
+    children: Arc<Mutex<HashMap<ExecutionId, Child>>>,
+    pids: Arc<Mutex<HashMap<ExecutionId, u32>>>,
+) {
     loop {
         let status = {
             let mut guard = children.lock().await;
@@ -361,100 +486,125 @@ async fn monitor(
                 // 直接子进程被回收后，它派生的工具仍可能占着 stdout/stderr。
                 // 进程组 id 就是启动时记下的 pid；这里不能丢掉，否则后面的
                 // 超时和 cancel 找不到组，派生进程会继续写工作区。
-                let mut guard = runs.lock().await;
-                if let Some(record) = guard.get_mut(&execution_id) {
-                    record.exit_code = status.code();
-                    record.process_exited = true;
+                {
+                    let mut guard = runs.lock().await;
+                    if let Some(record) = guard.get_mut(&execution_id) {
+                        record.exit_code = status.code();
+                        record.process_exited = true;
+                    }
                 }
+                // 给同一时刻刚看到 EOF 的 read_output 任务一次调度机会，避免跨过 deadline 后误判超时。
+                tokio::task::yield_now().await;
             }
-            Ok(None) if tokio::time::Instant::now() < deadline => {
-                if let Some(record) = runs.lock().await.get_mut(&execution_id) {
-                    if record.process_exited && record.stdout_done && record.stderr_done {
-                        // cancel 可能已经把状态写成 Cancelled，并杀掉仍占着管道的派生进程。
-                        // 管道随后关闭时，不能把这次取消改写成 Completed/Failed。
+            Ok(None) => {
+                let mut finished = false;
+                let mut process_exited = false;
+                {
+                    let mut guard = runs.lock().await;
+                    if let Some(record) = guard.get_mut(&execution_id) {
+                        if record.process_exited && record.stdout_done && record.stderr_done {
+                            // cancel 可能已经把状态写成 Cancelled，并杀掉仍占着管道的派生进程。
+                            // 管道随后关闭时，不能把这次取消改写成 Completed/Failed。
+                            if record.state == ExecutionState::Cancelled {
+                                record.finished_at.get_or_insert_with(Utc::now);
+                                prune_terminal_runs(&mut guard);
+                                finished = true;
+                            } else {
+                                let output = sanitize_summary(&record.stdout);
+                                let stderr = sanitize_diagnostic(&record.stderr);
+                                let success = record.exit_code == Some(0);
+                                record.state = if success {
+                                    ExecutionState::Completed
+                                } else {
+                                    ExecutionState::Failed
+                                };
+                                record.finished_at.get_or_insert_with(Utc::now);
+                                if !output.is_empty() && record.events.len() < EVENT_LIMIT {
+                                    let seq = record.events.last().map_or(1, |(seq, _)| seq + 1);
+                                    record
+                                        .events
+                                        .push((seq, ExecutorEvent::TextDelta { text: output }));
+                                }
+                                let seq = record.events.last().map_or(1, |(seq, _)| seq + 1);
+                                let event = if success {
+                                    ExecutorEvent::Completed {
+                                        exit_code: 0,
+                                        summary: "DeepSeek Harness headless task completed".into(),
+                                    }
+                                } else {
+                                    let message = if stderr.is_empty() {
+                                        format!(
+                                            "DeepSeek Harness headless task exited: {}",
+                                            record.exit_code.unwrap_or(-1)
+                                        )
+                                    } else {
+                                        sanitize_diagnostic(&format!(
+                                            "{}: {stderr}",
+                                            record.exit_code.unwrap_or(-1)
+                                        ))
+                                    };
+                                    ExecutorEvent::Failed {
+                                        class: "headless_process_failed".into(),
+                                        message,
+                                    }
+                                };
+                                record.events.push((seq, event));
+                                prune_terminal_runs(&mut guard);
+                                finished = true;
+                            }
+                        } else {
+                            process_exited = record.process_exited;
+                        }
+                    }
+                }
+                if finished {
+                    pids.lock().await.remove(&execution_id);
+                    return;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    let stored_pid = pids.lock().await.remove(&execution_id);
+                    let mut child = children.lock().await.remove(&execution_id);
+                    // child.id() 在子进程已被 poll 到结束后返回 None。
+                    // 回退到启动时保存的进程组 id，才能收掉仍活着的派生进程。
+                    let group_pid = child.as_ref().and_then(|child| child.id()).or(stored_pid);
+                    if let Some(pid) = group_pid {
+                        crate::adapters::process::kill_group(pid);
+                    }
+                    if let Some(child) = child.as_mut() {
+                        let _ = child.kill().await;
+                    }
+                    let mut guard = runs.lock().await;
+                    if let Some(record) = guard.get_mut(&execution_id) {
                         if record.state == ExecutionState::Cancelled {
+                            record.finished_at.get_or_insert_with(Utc::now);
+                            prune_terminal_runs(&mut guard);
                             return;
                         }
-                        let output = sanitize_summary(&record.stdout);
-                        let stderr = sanitize_diagnostic(&record.stderr);
-                        let success = record.exit_code == Some(0);
-                        record.state = if success {
-                            ExecutionState::Completed
-                        } else {
-                            ExecutionState::Failed
-                        };
-                        if !output.is_empty() && record.events.len() < EVENT_LIMIT {
-                            let seq = record.events.last().map_or(1, |(seq, _)| seq + 1);
-                            record
-                                .events
-                                .push((seq, ExecutorEvent::TextDelta { text: output }));
-                        }
+                        record.state = ExecutionState::Failed;
+                        record.finished_at.get_or_insert_with(Utc::now);
                         let seq = record.events.last().map_or(1, |(seq, _)| seq + 1);
-                        let event = if success {
-                            ExecutorEvent::Completed {
-                                exit_code: 0,
-                                summary: "DeepSeek Harness headless task completed".into(),
-                            }
-                        } else {
-                            let message = if stderr.is_empty() {
-                                format!(
-                                    "DeepSeek Harness headless task exited: {}",
-                                    record.exit_code.unwrap_or(-1)
-                                )
-                            } else {
-                                sanitize_diagnostic(&format!(
-                                    "{}: {stderr}",
-                                    record.exit_code.unwrap_or(-1)
-                                ))
-                            };
+                        record.events.push((
+                            seq,
                             ExecutorEvent::Failed {
-                                class: "headless_process_failed".into(),
-                                message,
-                            }
-                        };
-                        record.events.push((seq, event));
-                        return;
+                                class: "timeout".into(),
+                                message: format!(
+                                    "DeepSeek Harness headless task timed out after {timeout_seconds}s"
+                                ),
+                            },
+                        ));
                     }
-                    if record.process_exited {
-                        tokio::time::sleep(POLL_INTERVAL).await;
-                        continue;
-                    }
+                    prune_terminal_runs(&mut guard);
+                    return;
+                }
+                if process_exited {
+                    tokio::time::sleep(POLL_INTERVAL).await;
+                    continue;
                 }
                 if !children.lock().await.contains_key(&execution_id) {
+                    pids.lock().await.remove(&execution_id);
                     return;
                 }
                 tokio::time::sleep(POLL_INTERVAL).await;
-            }
-            Ok(None) => {
-                let stored_pid = pids.lock().await.remove(&execution_id);
-                let mut child = children.lock().await.remove(&execution_id);
-                // child.id() 在子进程已被 poll 到结束后返回 None。
-                // 回退到启动时保存的进程组 id，才能收掉仍活着的派生进程。
-                let group_pid = child.as_ref().and_then(|child| child.id()).or(stored_pid);
-                if let Some(pid) = group_pid {
-                    crate::adapters::process::kill_group(pid);
-                }
-                if let Some(child) = child.as_mut() {
-                    let _ = child.kill().await;
-                }
-                let mut guard = runs.lock().await;
-                if let Some(record) = guard.get_mut(&execution_id) {
-                    if record.state == ExecutionState::Cancelled {
-                        return;
-                    }
-                    record.state = ExecutionState::Failed;
-                    let seq = record.events.last().map_or(1, |(seq, _)| seq + 1);
-                    record.events.push((
-                        seq,
-                        ExecutorEvent::Failed {
-                            class: "timeout".into(),
-                            message: format!(
-                                "DeepSeek Harness headless task timed out after {timeout_seconds}s"
-                            ),
-                        },
-                    ));
-                }
-                return;
             }
             Err(error) => {
                 children.lock().await.remove(&execution_id);
@@ -462,6 +612,7 @@ async fn monitor(
                 let mut guard = runs.lock().await;
                 if let Some(record) = guard.get_mut(&execution_id) {
                     record.state = ExecutionState::Failed;
+                    record.finished_at.get_or_insert_with(Utc::now);
                     let seq = record.events.last().map_or(1, |(seq, _)| seq + 1);
                     record.events.push((
                         seq,
@@ -471,6 +622,7 @@ async fn monitor(
                         },
                     ));
                 }
+                prune_terminal_runs(&mut guard);
                 return;
             }
         }
@@ -567,6 +719,7 @@ impl AgentExecutor for DshHeadlessAdapter {
             ) {
                 record.state = ExecutionState::Cancelled;
             }
+            record.finished_at.get_or_insert_with(Utc::now);
         }
         self.pids.lock().await.remove(&execution_id);
         Ok(())
@@ -924,5 +1077,155 @@ mod windows_tests {
             output.contains("DSH_HUB_OK"),
             "expected DSH_HUB_OK in output, got: {output:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    #[test]
+    fn truncate_utf8_bytes_respects_byte_limit_and_char_boundaries() {
+        let s = "你好世界abc";
+        assert_eq!(truncate_utf8_bytes(s, 0), "");
+        assert_eq!(truncate_utf8_bytes(s, 2), "");
+        assert_eq!(truncate_utf8_bytes(s, 3), "你");
+        assert_eq!(truncate_utf8_bytes(s, 5), "你");
+        assert_eq!(truncate_utf8_bytes(s, 6), "你好");
+    }
+
+    #[tokio::test]
+    async fn read_output_enforces_output_limit_in_bytes_for_multibyte_utf8() {
+        let runs = Arc::new(Mutex::new(HashMap::new()));
+        let id = Uuid::new_v4();
+        runs.lock().await.insert(id, RunRecord::default());
+
+        let (mut writer, reader) = tokio::io::duplex(8192);
+        let reader_task = tokio::spawn(read_output(id, reader, false, Arc::clone(&runs)));
+        let chunk = "中".repeat(2048); // 6144 bytes
+        for _ in 0..20 {
+            writer.write_all(chunk.as_bytes()).await.unwrap();
+        }
+        drop(writer);
+        reader_task.await.unwrap();
+
+        let guard = runs.lock().await;
+        let record = guard.get(&id).unwrap();
+        assert!(record.stdout_done);
+        assert!(record.output_bytes <= OUTPUT_LIMIT);
+        assert!(record.stdout.len() <= OUTPUT_LIMIT);
+        assert_eq!(record.output_bytes, record.stdout.len());
+    }
+
+    #[test]
+    fn prune_terminal_runs_evicts_expired_and_excess_terminal_entries_only() {
+        let mut runs = HashMap::new();
+        let active_id = Uuid::new_v4();
+        runs.insert(
+            active_id,
+            RunRecord {
+                state: ExecutionState::Running,
+                ..Default::default()
+            },
+        );
+        let expired_id = Uuid::new_v4();
+        runs.insert(
+            expired_id,
+            RunRecord {
+                state: ExecutionState::Failed,
+                finished_at: Some(
+                    Utc::now() - chrono::Duration::seconds(TERMINAL_RUN_TTL_SECS + 5),
+                ),
+                ..Default::default()
+            },
+        );
+        let now = Utc::now();
+        let mut ordered = Vec::new();
+        for i in 0..(MAX_TERMINAL_RUNS + 5) {
+            let id = Uuid::new_v4();
+            ordered.push(id);
+            runs.insert(
+                id,
+                RunRecord {
+                    state: ExecutionState::Completed,
+                    finished_at: Some(
+                        now - chrono::Duration::seconds((MAX_TERMINAL_RUNS + 5 - i) as i64),
+                    ),
+                    ..Default::default()
+                },
+            );
+        }
+
+        prune_terminal_runs(&mut runs);
+
+        assert!(runs.contains_key(&active_id));
+        assert!(!runs.contains_key(&expired_id));
+        assert_eq!(runs.len(), 1 + MAX_TERMINAL_RUNS);
+        for old_id in &ordered[..5] {
+            assert!(!runs.contains_key(old_id));
+        }
+        for recent_id in &ordered[5..] {
+            assert!(runs.contains_key(recent_id));
+        }
+    }
+
+    #[tokio::test]
+    async fn read_output_preserves_multibyte_utf8_across_chunk_boundaries() {
+        let runs = Arc::new(Mutex::new(HashMap::new()));
+        let id = Uuid::new_v4();
+        runs.lock().await.insert(id, RunRecord::default());
+
+        let (mut writer, reader) = tokio::io::duplex(64);
+        let reader_task = tokio::spawn(read_output(id, reader, false, Arc::clone(&runs)));
+        let payload = "你好🦀世界";
+        for byte in payload.as_bytes() {
+            writer.write_all(std::slice::from_ref(byte)).await.unwrap();
+            tokio::task::yield_now().await;
+        }
+        drop(writer);
+        reader_task.await.unwrap();
+
+        let guard = runs.lock().await;
+        let record = guard.get(&id).unwrap();
+        assert_eq!(record.stdout, payload);
+        assert!(!record.stdout.contains('\u{FFFD}'));
+    }
+
+    #[tokio::test]
+    async fn monitor_finalizes_already_exited_process_even_at_or_past_deadline() {
+        let runs = Arc::new(Mutex::new(HashMap::new()));
+        let children = Arc::new(Mutex::new(HashMap::new()));
+        let pids = Arc::new(Mutex::new(HashMap::new()));
+        let id = Uuid::new_v4();
+        runs.lock().await.insert(
+            id,
+            RunRecord {
+                state: ExecutionState::Running,
+                exit_code: Some(0),
+                process_exited: true,
+                stdout_done: true,
+                stderr_done: true,
+                stdout: "ok".into(),
+                ..Default::default()
+            },
+        );
+        pids.lock().await.insert(id, 99999);
+
+        let expired_deadline = tokio::time::Instant::now() - Duration::from_secs(1);
+        monitor_with_deadline(
+            id,
+            1,
+            expired_deadline,
+            Arc::clone(&runs),
+            Arc::clone(&children),
+            Arc::clone(&pids),
+        )
+        .await;
+
+        let guard = runs.lock().await;
+        let record = guard.get(&id).unwrap();
+        assert_eq!(record.state, ExecutionState::Completed);
+        assert_eq!(record.exit_code, Some(0));
+        assert!(!pids.lock().await.contains_key(&id));
     }
 }

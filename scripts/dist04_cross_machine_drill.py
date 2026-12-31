@@ -23,9 +23,14 @@ import subprocess
 import sys
 import time
 from typing import Any
+import uuid
 
 SHANGHAI_TZ = timezone(timedelta(hours=8))
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1", "0.0.0.0"}
+
+
+def validate_task_id(task_id: str) -> str:
+    return str(uuid.UUID(task_id.strip()))
 
 
 def shanghai_now_iso() -> str:
@@ -93,6 +98,7 @@ def evaluate_evidence(
 
 
 def query_master_task(master_db: str, task_id: str) -> tuple[str, int, bool]:
+    safe_task_id = validate_task_id(task_id)
     sql = (
         "SELECT t.status, t.attempt_count, COALESCE(a.replay_capable, false) "
         "FROM distributed_tasks t "
@@ -100,7 +106,7 @@ def query_master_task(master_db: str, task_id: str) -> tuple[str, int, bool]:
         "  SELECT replay_capable FROM distributed_task_attempts "
         "  WHERE task_id = t.task_id ORDER BY attempt_number DESC LIMIT 1"
         ") a ON true "
-        f"WHERE t.task_id = '{task_id}';"
+        f"WHERE t.task_id = '{safe_task_id}';"
     )
     proc = subprocess.run(
         ["psql", master_db, "-t", "-A", "-F", "|", "-c", sql],
@@ -116,6 +122,14 @@ def query_master_task(master_db: str, task_id: str) -> tuple[str, int, bool]:
 
 
 def run_self_test() -> int:
+    valid_uuid = "12345678-1234-5678-1234-567812345678"
+    assert validate_task_id(valid_uuid) == valid_uuid
+    try:
+        validate_task_id("not-a-uuid")
+        raise AssertionError("非法 task_id 必须抛出 ValueError")
+    except ValueError:
+        pass
+
     assert is_loopback_host("127.0.0.1")
     assert is_loopback_host("root@localhost")
     assert not is_loopback_host("ubuntu@100.69.10.22")
@@ -182,8 +196,13 @@ def main() -> int:
         print("错误：--worker-host 不能是本机 loopback，跨物理机验收必须使用独立主机。", file=sys.stderr)
         return 2
 
+    try:
+        task_id = validate_task_id(args.task_id)
+    except ValueError:
+        parser.error(f"--task-id 必须是合法 UUID: {args.task_id}")
+
     started_at = shanghai_now_iso()
-    _, attempts_before, _ = query_master_task(args.master_db, args.task_id)
+    _, attempts_before, _ = query_master_task(args.master_db, task_id)
 
     subprocess.run(args.cut_cmd, shell=True, check=True)
     time.sleep(max(1, args.wait_seconds))
@@ -194,7 +213,7 @@ def main() -> int:
     snap_final = snapshot_workspace_mtime(ws)
     writes = detect_workspace_writes(snap_after_grace, snap_final)
 
-    status_after, attempts_after, replay_capable = query_master_task(args.master_db, args.task_id)
+    status_after, attempts_after, replay_capable = query_master_task(args.master_db, task_id)
     verdict = evaluate_evidence(
         worker_host=args.worker_host,
         writes_after_grace=writes,

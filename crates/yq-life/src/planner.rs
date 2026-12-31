@@ -319,7 +319,11 @@ pub enum Validated {
 /// 校验并收紧模型决策（**模型决定内容，Rust 决定权限**的执行面）。
 pub fn validate(d: &WakeDecision, v: &ValidatorInput) -> Validated {
     if d.action == ActivityKind::None {
-        return Validated::Ok(WakeDecision::none());
+        let mut out = WakeDecision::none();
+        if v.allow_share {
+            out.share = d.share.clone();
+        }
+        return Validated::Ok(out);
     }
     // 执行动作需要至少一点模型余量（执行期可能还要 1 次整合调用）
     if v.model_calls_remaining <= 0 {
@@ -681,6 +685,37 @@ mod tests {
     }
 
     #[test]
+    fn validate_none_preserves_share_only_when_allowed() {
+        let threads = [];
+        let d = WakeDecision {
+            action: ActivityKind::None,
+            thread_id: None,
+            goal: "ignored".into(),
+            share: Some("值得主动说一句".into()),
+            stop_condition: None,
+        };
+        let mut v = ValidatorInput::permissive(&threads);
+        v.model_calls_remaining = 0;
+        match validate(&d, &v) {
+            Validated::Ok(x) => {
+                assert_eq!(x.action, ActivityKind::None);
+                assert!(x.goal.is_empty());
+                assert_eq!(x.share.as_deref(), Some("值得主动说一句"));
+            }
+            other => panic!("action=none 且 allow_share=true 应保留 share: {other:?}"),
+        }
+
+        v.allow_share = false;
+        match validate(&d, &v) {
+            Validated::Ok(x) => {
+                assert_eq!(x.action, ActivityKind::None);
+                assert_eq!(x.share, None);
+            }
+            other => panic!("allow_share=false 应剥离 share: {other:?}"),
+        }
+    }
+
+    #[test]
     fn validate_empty_or_oversized_goal_rejected() {
         let threads = [];
         let v = ValidatorInput::permissive(&threads);
@@ -842,5 +877,58 @@ mod tests {
         assert_eq!(outcome.tokens_spent, 5);
         assert!(outcome.llm_error.is_none(), "{:?}", outcome.llm_error);
         assert_eq!(server.hits(), 2);
+    }
+
+    #[tokio::test]
+    async fn planner_notification_tool_call_survives_empty_content() {
+        let server = crate::test_http::ScriptedServer::start(vec![crate::test_http::Reply::Http {
+            status: 200,
+            content_type: "application/json",
+            body: serde_json::json!({
+                "choices": [{
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [{
+                            "id": "call_notify_1",
+                            "type": "function",
+                            "function": {
+                                "name": "propose_notification",
+                                "arguments": r#"{"text":"今天编译测试全绿了"}"#
+                            }
+                        }]
+                    }
+                }],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 8, "total_tokens": 18}
+            })
+            .to_string(),
+        }]);
+        let client = LlmClient::new(yq_llm::LlmConfig {
+            base_url: format!("{}/v1", server.base_url()),
+            api_key: "test-key".into(),
+            model: "test-model".into(),
+            ..yq_llm::LlmConfig::default()
+        })
+        .unwrap();
+
+        let outcome =
+            plan_with_notification(&Arc::new(client), &PlannerContext::default(), 800, true).await;
+        assert_eq!(outcome.decision.action, ActivityKind::None);
+        assert_eq!(
+            outcome.decision.share.as_deref(),
+            Some("今天编译测试全绿了")
+        );
+
+        let threads = [];
+        let mut v = ValidatorInput::permissive(&threads);
+        v.allow_share = true;
+        match validate(&outcome.decision, &v) {
+            Validated::Ok(validated) => {
+                assert_eq!(validated.action, ActivityKind::None);
+                assert_eq!(validated.share.as_deref(), Some("今天编译测试全绿了"));
+            }
+            other => panic!("propose_notification 候选应被 validate 保留: {other:?}"),
+        }
     }
 }

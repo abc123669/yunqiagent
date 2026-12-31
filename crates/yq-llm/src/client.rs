@@ -1691,36 +1691,16 @@ impl LlmClient {
                                 sent_any = true;
                             }
                             if ev.is_final() {
-                                // 把 provider 真正报的结束原因带出去。
-                                // 此前这里直接 return，finish_reason 被整个丢掉，
-                                // 调用方只能硬编码 "stop"/"tool_calls"，于是
-                                // finish_reason=="length" 的截断在流式下恒不可见 ——
-                                // 半截工具调用被当成「格式错误」回灌重试提示，
-                                // 连撞 MAX_MALFORMED_ROUNDS。
-                                stream_finish_reason =
-                                    ev.choices.first().and_then(|c| c.finish_reason.clone());
-                                let calls = tool_calls.finish();
-                                let has_output = sent_any || !calls.is_empty();
-                                let (error, class) = if has_output {
-                                    (None, None)
-                                } else {
-                                    (
-                                        Some("provider completed without text output".into()),
-                                        Some(ProviderFailureClass::MalformedResponse),
-                                    )
-                                };
-                                let _ = tx
-                                    .send(TokenChunk {
-                                        text: String::new(),
-                                        is_final: true,
-                                        error,
-                                        error_class: class,
-                                        usage: stream_usage,
-                                        tool_calls: calls,
-                                        finish_reason: stream_finish_reason.take(),
-                                    })
-                                    .await;
-                                return;
+                                // 记录 provider 报的 finish_reason，但不要立即 return：
+                                // 标准 OpenAI 流式协议会在 finish_reason 之后再发一条
+                                // `{"choices":[],"usage":{...}}` 才接 `data: [DONE]`。
+                                // 等到 `[DONE]` 或流正常 EOF 时再统一发出唯一终止片，
+                                // 既保留 finish_reason，也不丢末尾 usage。
+                                if let Some(reason) =
+                                    ev.choices.first().and_then(|c| c.finish_reason.clone())
+                                {
+                                    stream_finish_reason = Some(reason);
+                                }
                             }
                         }
                         Err(_) => {
@@ -1735,8 +1715,9 @@ impl LlmClient {
                 }
             }
 
-            // 流正常结束但没看到 [DONE]/finish_reason：
-            //   · 已收到 usage 且有正文/推理/工具调用 → provider 用 usage 终态收尾，按成功处理；
+            // 流正常结束但没看到 [DONE]：
+            //   · 已收到 finish_reason 或 usage 且有正文/推理/工具调用 → 正常完成；
+            //   · 已收到 finish_reason 但没有任何输出 → 空响应格式错误；
             //   · 否则保持「未完成即失败」，绝不把半截流伪装成成功。
             let final_calls = if stream_error.is_none() {
                 tool_calls.finish()
@@ -1745,18 +1726,24 @@ impl LlmClient {
             };
             if stream_error.is_none() {
                 let has_output = sent_any || !final_calls.is_empty();
-                if !(stream_usage.is_some() && has_output) {
-                    // 尾巴里还有没写完的一行：明确说出来，便于区分「网关掐断」
-                    // 与「provider 从没发完」。
-                    let pending = framer.pending_len();
-                    stream_error = Some(if pending > 0 {
-                        format!(
-                            "provider stream ended before a completion marker ({pending} bytes of an unterminated SSE line left in the buffer)"
-                        )
+                let completed = stream_finish_reason.is_some() || stream_usage.is_some();
+                if !(completed && has_output) {
+                    if stream_finish_reason.is_some() && !has_output {
+                        stream_error = Some("provider completed without text output".into());
+                        stream_error_class = Some(ProviderFailureClass::MalformedResponse);
                     } else {
-                        "provider stream ended before a completion marker".into()
-                    });
-                    stream_error_class = Some(ProviderFailureClass::NetworkFailure);
+                        // 尾巴里还有没写完的一行：明确说出来，便于区分「网关掐断」
+                        // 与「provider 从没发完」。
+                        let pending = framer.pending_len();
+                        stream_error = Some(if pending > 0 {
+                            format!(
+                                "provider stream ended before a completion marker ({pending} bytes of an unterminated SSE line left in the buffer)"
+                            )
+                        } else {
+                            "provider stream ended before a completion marker".into()
+                        });
+                        stream_error_class = Some(ProviderFailureClass::NetworkFailure);
+                    }
                 }
             }
             if let Some(error) = &stream_error {
@@ -2258,8 +2245,7 @@ mod stream_finish_reason_tests {
 
     #[tokio::test]
     async fn usage_terminal_event_after_finish_reason_is_not_lost() {
-        // finish_reason 片先到、usage 片后到（部分网关形态）：
-        // is_final 分支立即返回，usage 也随之带出。
+        // finish_reason 片先到、usage 片同一帧内携带（部分网关形态）：
         let body = concat!(
             "data: {\"choices\":[{\"delta\":{\"content\":\"z\"},\"finish_reason\":null}]}\n\n",
             "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}],\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":3}}\n\n",
@@ -2268,6 +2254,35 @@ mod stream_finish_reason_tests {
         let last = terminal(&chunks);
         assert_eq!(last.finish_reason.as_deref(), Some("length"));
         assert_eq!(last.usage.as_ref().map(|u| u.completion_tokens), Some(3));
+    }
+
+    #[tokio::test]
+    async fn trailing_usage_chunk_after_finish_reason_before_done_is_captured() {
+        // 标准 OpenAI 流式格式：finish_reason 在前，独立 usage 块在后，[DONE] 收尾。
+        let body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":5,\"prompt_tokens_details\":{\"cached_tokens\":4}}}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let chunks = collect_stream(body).await;
+        let last = terminal(&chunks);
+        assert!(last.is_final);
+        assert!(last.error.is_none(), "{:?}", last.error);
+        assert_eq!(last.finish_reason.as_deref(), Some("stop"));
+        let usage = last
+            .usage
+            .as_ref()
+            .expect("trailing usage must be captured");
+        assert_eq!(usage.prompt_tokens, 12);
+        assert_eq!(usage.completion_tokens, 5);
+        assert_eq!(
+            usage
+                .prompt_tokens_details
+                .as_ref()
+                .map(|d| d.cached_tokens),
+            Some(4)
+        );
     }
 }
 
@@ -2711,6 +2726,9 @@ mod fallback_tests {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
                             thread_connections.fetch_add(1, Ordering::Relaxed);
+                            // Windows Winsock accept() inherits nonblocking mode from the listener;
+                            // reset to blocking so set_read_timeout works instead of returning WouldBlock.
+                            stream.set_nonblocking(false).ok();
                             stream.set_read_timeout(Some(Duration::from_secs(1))).ok();
                             stream.set_write_timeout(Some(Duration::from_secs(1))).ok();
                             stream.set_nodelay(true).ok();

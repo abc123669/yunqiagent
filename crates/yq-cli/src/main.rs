@@ -792,7 +792,10 @@ fn cmd_config(init: bool) -> Result<()> {
             }
         );
         println!("数据库: {}", mask_url(&cfg.database.url));
-        println!("LLM base_url: {}", cfg.llm.base_url);
+        println!(
+            "LLM base_url: {}",
+            yq_redact::redact_secrets(&cfg.llm.base_url)
+        );
         println!("LLM model: {}", cfg.llm.model);
         println!("LLM api_key: {}", mask_secret(&cfg.llm.api_key));
         println!("QQ mode: {}  端点: {}", cfg.qq.mode, cfg.qq.endpoint);
@@ -847,19 +850,7 @@ fn cmd_checkpoint(
                 .filter(|v| !v.trim().is_empty())
                 .map(std::path::PathBuf::from)
         })
-        .unwrap_or_else(|| {
-            std::env::var("HOME")
-                .or_else(|_| std::env::var("USERPROFILE"))
-                .map(|h| {
-                    std::path::PathBuf::from(h)
-                        .join(".yunqiagent")
-                        .join(crate::checkpoint::DEFAULT_CHECKPOINT_DIR)
-                })
-                .unwrap_or_else(|_| {
-                    std::path::PathBuf::from(".yunqiagent")
-                        .join(crate::checkpoint::DEFAULT_CHECKPOINT_DIR)
-                })
-        });
+        .unwrap_or_else(|| AppConfig::home_dir().join(crate::checkpoint::DEFAULT_CHECKPOINT_DIR));
 
     if !dir.exists() {
         println!("检查点目录不存在: {}", dir.display());
@@ -999,14 +990,15 @@ fn load_persona() -> Persona {
 
 /// persona 文件路径：`~/.yunqiagent/persona.toml`。
 fn dirs_persona_path() -> String {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    format!("{}/.yunqiagent/persona.toml", home)
+    AppConfig::home_dir()
+        .join("persona.toml")
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// `~/.yunqiagent` 目录路径。
 fn yq_home() -> String {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    format!("{}/.yunqiagent", home)
+    AppConfig::home_dir().to_string_lossy().into_owned()
 }
 
 /// 若开启 --debug-cache-prefix，打印前缀诊断信息。
@@ -1057,12 +1049,8 @@ async fn cmd_provision_worker(display_name: &str) -> Result<()> {
     let mut token = yq_master::MasterStore::new(pool)
         .provision_worker(worker_id, display_name.trim())
         .await?;
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .context("无法解析当前用户 home 目录")?;
-    let directory = std::path::PathBuf::from(home)
-        .join(".yunqiagent")
-        .join("worker-tokens");
+    let home = config::resolve_home_dir_opt().context("无法解析当前用户 home 目录")?;
+    let directory = home.join(".yunqiagent").join("worker-tokens");
     std::fs::create_dir_all(&directory)?;
     #[cfg(unix)]
     {
@@ -2421,6 +2409,7 @@ struct ActiveCounts {
 /// 不会出现「会话永久受保护、永不逐出」的泄漏。
 struct ActiveGuard {
     counts: Arc<std::sync::Mutex<ActiveCounts>>,
+    notify: Arc<tokio::sync::Notify>,
     key: String,
 }
 
@@ -2428,7 +2417,11 @@ impl ActiveGuard {
     /// 登记一次「该会话有运行中任务」并返回守卫。
     ///
     /// 加/减成对只出现在这里与 `Drop`，杜绝忘记增计。
-    fn try_acquire(counts: Arc<std::sync::Mutex<ActiveCounts>>, key: &str) -> Option<Self> {
+    fn try_acquire(
+        counts: Arc<std::sync::Mutex<ActiveCounts>>,
+        notify: Arc<tokio::sync::Notify>,
+        key: &str,
+    ) -> Option<Self> {
         {
             let mut active = counts.lock().ok()?;
             if active.counts.contains_key(key) {
@@ -2438,6 +2431,7 @@ impl ActiveGuard {
         }
         Some(Self {
             counts,
+            notify,
             key: key.to_string(),
         })
     }
@@ -2452,6 +2446,39 @@ impl Drop for ActiveGuard {
                     c.counts.remove(&self.key);
                 }
             }
+        }
+        self.notify.notify_waiters();
+    }
+}
+
+/// 等待指定会话的活跃任务结束（带超时上限，供 `/stop` 同步操作日志与回滚）。
+async fn wait_until_inactive(
+    active: &Arc<std::sync::Mutex<ActiveCounts>>,
+    notify: &Arc<tokio::sync::Notify>,
+    key: &str,
+    timeout: std::time::Duration,
+) -> bool {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let is_active = active
+            .lock()
+            .map(|g| g.counts.contains_key(key))
+            .unwrap_or(false);
+        if !is_active {
+            return true;
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        if tokio::time::timeout(remaining, notified).await.is_err() {
+            return !active
+                .lock()
+                .map(|g| g.counts.contains_key(key))
+                .unwrap_or(false);
         }
     }
 }
@@ -2555,7 +2582,10 @@ struct SessionStore {
     agents: SessionTable<Arc<Agent>>,
     histories: SessionTable<Vec<Message>>,
     stop_flags: SessionTable<crate::stop::StopSignal>,
+    verbose: SessionTable<bool>,
+    epochs: SessionTable<u64>,
     active: Arc<std::sync::Mutex<ActiveCounts>>,
+    active_notify: Arc<tokio::sync::Notify>,
     llm_config: yq_llm::LlmConfig,
     prefix: Arc<StaticPrefix>,
     memories: Memories,
@@ -2595,6 +2625,7 @@ impl SessionStore {
         delegator: Option<yq_core::tools::delegate::DelegateFn>,
     ) -> Self {
         let active = Arc::new(std::sync::Mutex::new(ActiveCounts::default()));
+        let active_notify = Arc::new(tokio::sync::Notify::new());
         // 进程级共享资源：LLM 连接池 + 备份队列 + 分布式库池全进程一份。
         // 构造失败不致命（内部已 warn），退回每会话自建，语义与从前一致。
         let shared = Arc::new(crate::shared::SharedResources::new(llm_config.clone()));
@@ -2602,7 +2633,10 @@ impl SessionStore {
             agents: SessionTable::new(max, active.clone()),
             histories: SessionTable::new(max, active.clone()),
             stop_flags: SessionTable::new(max, active.clone()),
+            verbose: SessionTable::new(max, active.clone()),
+            epochs: SessionTable::new(max, active.clone()),
             active,
+            active_notify,
             llm_config,
             prefix,
             memories,
@@ -2663,6 +2697,8 @@ impl SessionStore {
             self.agents.touch(key);
             self.histories.touch(key);
             self.stop_flags.touch(key);
+            self.verbose.touch(key);
+            self.epochs.touch(key);
             return Ok(a);
         }
         let trusted = self.trusted_private_session.as_deref() == Some(key);
@@ -2719,6 +2755,8 @@ impl SessionStore {
         self.agents.insert(key, agent.clone());
         self.histories.touch(key);
         self.stop_flags.touch(key);
+        self.verbose.touch(key);
+        self.epochs.touch(key);
         Ok(agent)
     }
 
@@ -2743,7 +2781,50 @@ impl SessionStore {
     ///
     /// 存在期间三张表都不会逐出该会话（R20 的「活跃会话不被逐出」）。
     fn begin_active(&self, key: &str) -> Option<ActiveGuard> {
-        ActiveGuard::try_acquire(self.active.clone(), key)
+        ActiveGuard::try_acquire(self.active.clone(), self.active_notify.clone(), key)
+    }
+
+    fn is_active(&self, key: &str) -> bool {
+        self.active
+            .lock()
+            .map(|g| g.counts.contains_key(key))
+            .unwrap_or(false)
+    }
+
+    fn active_sync(
+        &self,
+    ) -> (
+        Arc<std::sync::Mutex<ActiveCounts>>,
+        Arc<tokio::sync::Notify>,
+    ) {
+        (self.active.clone(), self.active_notify.clone())
+    }
+
+    fn is_verbose(&self, key: &str) -> bool {
+        self.verbose.get(key).copied().unwrap_or(false)
+    }
+
+    fn set_verbose(&mut self, key: &str, on: bool) {
+        if on {
+            self.verbose.insert(key, true);
+        } else {
+            self.verbose.remove(key);
+        }
+    }
+
+    fn session_epoch(&self, key: &str) -> u64 {
+        self.epochs.get(key).copied().unwrap_or(0)
+    }
+
+    /// `/new` 重置会话状态：清空历史、推进 epoch、清空当前 Agent 的待办与操作日志。
+    fn reset_session(&mut self, key: &str) {
+        let next_epoch = self.session_epoch(key).wrapping_add(1);
+        self.epochs.insert(key, next_epoch);
+        self.histories.remove(key);
+        if let Some(agent) = self.agents.get(key) {
+            agent.clear_todos();
+            agent.clear_journal();
+        }
     }
 
     /// 用本回合自动压缩产生的基准历史替换旧历史（保留 Epoch 摘要前缀）。
@@ -2972,9 +3053,7 @@ async fn cmd_migrate() -> Result<()> {
 /// 有硬阻塞（配置写坏、库连不上、迁移落后）时退出码为 1 —— 脚本里
 /// `yunqiagent doctor && yunqiagent repl` 才有意义。
 async fn cmd_doctor() -> Result<()> {
-    // 路径口径与 CLI 其它子命令一致：只看 HOME（Windows 上没有 HOME 时 CLI 会写到
-    // 当前目录的 .yunqiagent，这一条由 doctor 自己提醒，不替程序改行为）。
-    let home_dir = std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".yunqiagent"));
+    let home_dir = config::resolve_home_dir_opt().map(|home| home.join(".yunqiagent"));
     let config_path = home_dir
         .clone()
         .map_or_else(AppConfig::default_path, |dir| dir.join("config.toml"));
@@ -4021,17 +4100,24 @@ async fn cmd_serve_telegram(
     println!("  Ctrl-C 退出并写会话归档");
     println!("═══════════════════════════════════════════");
 
+    let shutdown_signal = handler.shutdown.clone();
+    let ctrl_c_task = tokio::spawn(async move {
+        let _ = tokio::signal::ctrl_c().await;
+        shutdown_signal.trigger();
+    });
+    let wait_shutdown = handler.shutdown.clone();
     let outcome = telegram::serve_with_stt(
         api,
         handler.clone(),
         gate,
         telegram::LoopOptions::default(),
         stt,
-        async {
-            let _ = tokio::signal::ctrl_c().await;
+        async move {
+            wait_shutdown.wait().await;
         },
     )
     .await;
+    ctrl_c_task.abort();
 
     // 无论正常退出还是异常退出，聊过的内容都要归档：`tg:` 前缀与这次
     // `serve-telegram` 一一对应，`repl --continue` 与「上次会话」都读得到。
@@ -4221,6 +4307,12 @@ async fn cmd_serve_feishu(
     println!("  Ctrl-C 退出并写会话归档");
     println!("═══════════════════════════════════════════");
 
+    let shutdown_signal = handler.shutdown.clone();
+    let ctrl_c_task = tokio::spawn(async move {
+        let _ = tokio::signal::ctrl_c().await;
+        shutdown_signal.trigger();
+    });
+    let wait_shutdown = handler.shutdown.clone();
     let outcome = feishu::serve(
         listener,
         api,
@@ -4229,11 +4321,12 @@ async fn cmd_serve_feishu(
         feishu::ServerOptions::new(verification_token)
             .with_transcriber(stt)
             .with_encrypt_key(encrypt_key),
-        async {
-            let _ = tokio::signal::ctrl_c().await;
+        async move {
+            wait_shutdown.wait().await;
         },
     )
     .await;
+    ctrl_c_task.abort();
 
     // 无论正常退出还是异常退出，聊过的内容都要归档：`feishu:` 前缀与这次
     // `serve-feishu` 一一对应，`repl --continue` 与「上次会话」都读得到。
@@ -4344,6 +4437,22 @@ impl ApiSessions {
     }
 }
 
+/// RAII 守卫：确保 `HttpChat` 持有某个会话的 `todos` 期间即使被取消/abort
+/// （例如 `feishu::serve` 超时 `worker.abort()`）也能把最新 `todos` 换回 `slot`。
+struct TodoRestoreGuard<'a> {
+    agent: &'a Agent,
+    slot_todos: &'a mut Vec<yq_core::tools::todo::TodoItem>,
+    saved_todos: Option<Vec<yq_core::tools::todo::TodoItem>>,
+}
+
+impl Drop for TodoRestoreGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(saved) = self.saved_todos.take() {
+            *self.slot_todos = self.agent.swap_todos(saved);
+        }
+    }
+}
+
 /// HTTP 接口背后的一次对话：一个 Agent + 每个客户端标签一段滚动历史。
 ///
 /// 只用一把锁：两条请求同时进来就排队，绝不交叉写历史。换清单（`swap_todos`）
@@ -4389,6 +4498,11 @@ impl api::ChatHandler for HttpChat {
             // 先换进这条会话的清单：`todo` 工具看到的一直是「当前会话」那一份。
             let slot = sessions.slot_or_load(&self.pool, name).await;
             let saved_todos = self.agent.swap_todos(std::mem::take(&mut slot.todos));
+            let todo_guard = TodoRestoreGuard {
+                agent: &self.agent,
+                slot_todos: &mut slot.todos,
+                saved_todos: Some(saved_todos),
+            };
 
             let injected: Vec<String> = match self
                 .memories
@@ -4416,7 +4530,7 @@ impl api::ChatHandler for HttpChat {
                 }
             };
 
-            let reply = match self
+            let reply = self
                 .agent
                 .respond_with_images(
                     &slot.history,
@@ -4434,15 +4548,7 @@ impl api::ChatHandler for HttpChat {
                     },
                     self.shutdown.clone(),
                 )
-                .await
-            {
-                Ok(reply) => reply,
-                Err(e) => {
-                    // 失败也要把清单换回去，否则这条会话的清单会丢。
-                    slot.todos = self.agent.swap_todos(saved_todos);
-                    return Err(e);
-                }
-            };
+                .await?;
 
             if let Some(base) = reply.compacted_history.clone() {
                 slot.history.clear();
@@ -4466,7 +4572,7 @@ impl api::ChatHandler for HttpChat {
             // 内存会一直涨。只保留最近若干张、限定总量，并丢掉已滑出滚动窗口的图。
             bound_stored_images(&mut slot.history, AgentConfig::default().history_window);
             // 跑完把清单收回这条会话（下一次换进别的标签时互不影响）。
-            slot.todos = self.agent.swap_todos(saved_todos);
+            drop(todo_guard);
 
             // 与桌面桥同一张表：`repl --continue` 与「上次会话」都能读到这一段。
             // 落库失败只告警 —— 答复已经生成，不该因为审计写不进去就变成 500。
@@ -4557,7 +4663,11 @@ async fn cmd_repl(
     println!("═══════════════════════════════════════════");
     println!("  yunqiagent REPL");
     println!("  会话 ID: {}", session_id);
-    println!("  模型: {} @ {}", llm_cfg.model, llm_cfg.base_url);
+    println!(
+        "  模型: {} @ {}",
+        llm_cfg.model,
+        yq_redact::redact_secrets(&llm_cfg.base_url)
+    );
     println!("  输入内容开始对话；输入 exit / quit 或 Ctrl-D 退出");
     // 让用户知道 REPL 也认这些命令（此前打了会被当普通消息喂给模型）
     println!("  可用命令：/new /model /usage /compress /help");
@@ -4892,12 +5002,12 @@ async fn cmd_serve(
                 } else {
                     "已设置"
                 },
-                k.ws_url
+                yq_redact::redact_secrets(&k.ws_url)
             );
         }
         println!("── Kenkin Chat 接入 ──");
         println!("  机器人: {} ", k.name);
-        println!("  端点:   {}", k.ws_url);
+        println!("  端点:   {}", yq_redact::redact_secrets(&k.ws_url));
         println!("  令牌:   已配置");
         (
             "forward".to_string(),
@@ -4987,8 +5097,16 @@ async fn cmd_serve(
 
     println!("═══════════════════════════════════════════");
     println!("  yunqiagent QQ 服务");
-    println!("  模式: {:?}  端点: {}", mode, endpoint);
-    println!("  模型: {} @ {}", llm_cfg.model, llm_cfg.base_url);
+    println!(
+        "  模式: {:?}  端点: {}",
+        mode,
+        yq_redact::redact_secrets(&endpoint)
+    );
+    println!(
+        "  模型: {} @ {}",
+        llm_cfg.model,
+        yq_redact::redact_secrets(&llm_cfg.base_url)
+    );
     println!("  心跳间隔: {}", heartbeat);
     println!("═══════════════════════════════════════════");
 
@@ -5133,27 +5251,40 @@ async fn cmd_serve(
         //   · trigger 该会话自己的 signal（正在跑的 respond 立即停止）
         //   · 回滚该会话 Agent 的 journal —— 且只回滚这一个会话（R18）
         if is_stop_command(&msg.text) {
-            let (signal, agent_opt) = {
+            let (signal, agent_opt, active_sync) = {
                 let mut s = store.lock().await;
                 let signal = s.signal_for(&key);
-                // 锁外回滚（备份恢复可能跑 shell，慢路径不占共享锁）
-                (signal, s.agent_ref(&key))
+                // 锁外等待活跃轮次收尾后再回滚（慢路径不占共享锁）
+                (signal, s.agent_ref(&key), s.active_sync())
             };
             signal.trigger();
+            wait_until_inactive(
+                &active_sync.0,
+                &active_sync.1,
+                &key,
+                std::time::Duration::from_secs(2),
+            )
+            .await;
             let notice = stop_rollback_notice(agent_opt.as_deref()).await;
             let plain = yq_qq::markdown_to_plain(&notice);
-            let action = match msg.kind {
-                yq_qq::MessageKind::Group => {
-                    yq_onebot::Action::send_group_msg(msg.group_id.unwrap_or(0), plain)
-                }
-                yq_qq::MessageKind::Private => {
-                    yq_onebot::Action::send_private_msg(msg.user_id, plain)
-                }
-            };
+            let action = onebot_reply_action(&msg, plain);
             if let Err(e) = actions.send(action).await {
                 tracing::warn!("发送停止确认失败: {}", e);
             }
             tracing::info!("会话 {} 收到停止指令", key);
+            continue;
+        }
+
+        // 4b) ── 斜杠命令（与官方路径共享 yq-qq 解析与活跃轮次守卫）──
+        if yq_qq::looks_like_command(&msg.text) {
+            let response = handle_onebot_command(&msg.text, &key, &store, &mut session_map).await;
+            let plain = yq_qq::markdown_to_plain(&response);
+            for part in yq_qq::format_reply(&plain) {
+                if let Err(e) = actions.send(onebot_reply_action(&msg, part)).await {
+                    tracing::warn!("发送命令回复失败: {}", e);
+                    break;
+                }
+            }
             continue;
         }
 
@@ -5204,16 +5335,17 @@ async fn cmd_serve(
                 continue;
             };
 
-            let (agent, signal) = {
+            let (agent, signal, turn_epoch) = {
                 let mut s = store.lock().await;
                 let agent = match s.agent_for(&key) {
                     Ok(a) => a,
                     Err(e) => {
-                        tracing::error!("构造会话 Agent 失败: {}", e);
+                        let redacted = yq_redact::redact_secrets(&e.to_string());
+                        tracing::error!("构造会话 Agent 失败: {}", redacted);
                         let _ = actions
-                            .send(yq_onebot::Action::send_group_msg(
-                                msg.group_id.unwrap_or(0),
-                                format!("（内部错误：{e}）"),
+                            .send(onebot_reply_action(
+                                &msg,
+                                format!("（内部错误：{redacted}）"),
                             ))
                             .await;
                         continue;
@@ -5223,7 +5355,7 @@ async fn cmd_serve(
                 signal.reset();
                 // 新一轮开始，只清空**该会话**上一轮的操作日志（R18）
                 agent.clear_journal();
-                (agent, signal)
+                (agent, signal, s.session_epoch(&key))
             };
 
             let store = store.clone();
@@ -5290,18 +5422,10 @@ async fn cmd_serve(
                 {
                     Ok(r) => r,
                     Err(e) => {
-                        tracing::error!(
-                            "Agent 调用失败: {}",
-                            yq_redact::redact_secrets(&e.to_string())
-                        );
+                        let redacted = yq_redact::redact_secrets(&e.to_string());
+                        tracing::error!("Agent 调用失败: {}", redacted);
                         let _ = actions
-                            .send(yq_onebot::Action::send_group_msg(
-                                msg.group_id.unwrap_or(0),
-                                format!(
-                                    "（出错了：{}）",
-                                    yq_redact::redact_secrets(&e.to_string())
-                                ),
-                            ))
+                            .send(onebot_reply_action(&msg, format!("（出错了：{redacted}）")))
                             .await;
                         return;
                     }
@@ -5332,11 +5456,13 @@ async fn cmd_serve(
                 // 用户可见的原始对话，不掺内部证据；发给 QQ 的 reply.text 同样不变。
                 {
                     let mut s = store.lock().await;
-                    let assistant_msg = Message::assistant(reply.history_text());
-                    if let Some(compacted) = reply.compacted_history {
-                        s.apply_compacted_history(&key, compacted);
+                    if s.session_epoch(&key) == turn_epoch {
+                        let assistant_msg = Message::assistant(reply.history_text());
+                        if let Some(compacted) = reply.compacted_history {
+                            s.apply_compacted_history(&key, compacted);
+                        }
+                        s.push_history(&key, &msg.text, assistant_msg);
                     }
-                    s.push_history(&key, &msg.text, assistant_msg);
                 }
 
                 // 5f) 分片发送
@@ -5472,9 +5598,6 @@ async fn cmd_serve_official(probe: bool) -> Result<()> {
         "{}/official_sessions.json",
         yq_home()
     ))));
-
-    // 详细模式开关（/verbose 控制）：开启后连思维链一起汇报
-    let official_verbose = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
     // msg_seq 计数器：QQ 官方 API 靠它区分「同一条消息的多次被动回复」，
     // 用固定值会被判定为重复并丢弃（实测 code=40054005）。
@@ -5645,13 +5768,20 @@ async fn cmd_serve_official(probe: bool) -> Result<()> {
         // R21：识别口径与 OneBot 路径共用 [`is_stop_command`]。
         if is_stop_command(&text) {
             // 1) 触发中断信号（立即打断正在执行的工具）
-            // 2) 回滚本轮已执行的操作（恢复快照；锁外执行，慢路径不占共享锁）
-            let (signal, agent_opt) = {
+            // 2) 等活跃轮次收尾后回滚本轮已执行的操作（锁外执行，慢路径不占共享锁）
+            let (signal, agent_opt, active_sync) = {
                 let mut s = store.lock().await;
                 let signal = s.signal_for(&key);
-                (signal, s.agent_ref(&key))
+                (signal, s.agent_ref(&key), s.active_sync())
             };
             signal.trigger();
+            wait_until_inactive(
+                &active_sync.0,
+                &active_sync.1,
+                &key,
+                std::time::Duration::from_secs(2),
+            )
+            .await;
             let notice = stop_rollback_notice(agent_opt.as_deref()).await;
             let plain = yq_qq::markdown_to_plain(&notice);
             let body = yq_qqofficial::api::SendMessageBody::reply(
@@ -5673,8 +5803,7 @@ async fn cmd_serve_official(probe: bool) -> Result<()> {
         if yq_qq::looks_like_command(&text) {
             // P0：`/compress` 在锁外跑 LLM（见 handle_official_command）。
             // 其余命令在两把锁内一次性完成。
-            let response =
-                handle_official_command(&text, &key, &store, &sessions, &official_verbose).await;
+            let response = handle_official_command(&text, &key, &store, &sessions).await;
 
             let plain = yq_qq::markdown_to_plain(&response);
             let parts = yq_qq::format_reply_with_limit(&plain, yq_qq::QQ_OFFICIAL_MAX_CHARS);
@@ -5761,8 +5890,9 @@ async fn cmd_serve_official(probe: bool) -> Result<()> {
                 let agent = match s.agent_for(&key) {
                     Ok(a) => a,
                     Err(e) => {
-                        tracing::error!("构造会话 Agent 失败: {}", e);
-                        let plain = yq_qq::markdown_to_plain(&format!("（内部错误：{e}）"));
+                        let redacted = yq_redact::redact_secrets(&e.to_string());
+                        tracing::error!("构造会话 Agent 失败: {}", redacted);
+                        let plain = yq_qq::markdown_to_plain(&format!("（内部错误：{redacted}）"));
                         let body = yq_qqofficial::api::SendMessageBody::reply(
                             &plain,
                             &msg.message_id,
@@ -5792,7 +5922,6 @@ async fn cmd_serve_official(probe: bool) -> Result<()> {
             let pool = pool.clone();
             let memories = memories.for_conversation(&key);
             let sessions = sessions.clone();
-            let verbose_flag = official_verbose.clone();
             let seq_counter = msg_seq_counter.clone();
             let ledger = ledger.clone();
             let life_for_msg = life_loop.clone().filter(|_| {
@@ -5829,7 +5958,6 @@ async fn cmd_serve_official(probe: bool) -> Result<()> {
                     memories,
                     sessions,
                     signal,
-                    verbose_flag,
                     seq_counter,
                     ledger,
                     life_for_msg,
@@ -5870,7 +5998,6 @@ async fn handle_official_message(
     memories: Memories,
     sessions: Arc<tokio::sync::Mutex<yq_qq::SessionMap>>,
     stop_signal: crate::stop::StopSignal,
-    verbose_flag: Arc<std::sync::atomic::AtomicBool>,
     seq_counter: Arc<std::sync::atomic::AtomicU32>,
     ledger: Arc<crate::delivery::DeliveryLedger>,
     life: Option<Arc<yq_life::LifeLoop>>,
@@ -5888,11 +6015,16 @@ async fn handle_official_message(
         seq_counter.clone(),
     );
 
-    // 会话 + 历史（读）
-    let (session_id, history) = {
+    // 会话 + 历史 + 每会话 verbose / epoch（读）
+    let (session_id, history, verbose, turn_epoch) = {
         let mut sess = sessions.lock().await;
         let s = store.lock().await;
-        (sess.get_or_create(&key), s.history_of(&key))
+        (
+            sess.get_or_create(&key),
+            s.history_of(&key),
+            s.is_verbose(&key),
+            s.session_epoch(&key),
+        )
     };
     // 守卫确保随任务存活（即便上面提前 return 也随函数 Drop 解除保护）
     let _ = &active_guard;
@@ -5981,8 +6113,6 @@ async fn handle_official_message(
         }
     });
 
-    let verbose = verbose_flag.load(std::sync::atomic::Ordering::Relaxed);
-
     let result = agent
         .respond(
             &history,
@@ -6063,11 +6193,13 @@ async fn handle_official_message(
     // 归档入库（上面 INSERT sessions）与发给用户的消息仍只用 reply.text。
     {
         let mut s = store.lock().await;
-        let assistant_msg = Message::assistant(reply.history_text());
-        if let Some(compacted) = reply.compacted_history {
-            s.apply_compacted_history(&key, compacted);
+        if s.session_epoch(&key) == turn_epoch {
+            let assistant_msg = Message::assistant(reply.history_text());
+            if let Some(compacted) = reply.compacted_history {
+                s.apply_compacted_history(&key, compacted);
+            }
+            s.push_history(&key, &text, assistant_msg);
         }
-        s.push_history(&key, &text, assistant_msg);
     }
 
     // ── 发送回复（经台账，保证不无痕丢失）──
@@ -6385,7 +6517,76 @@ async fn repl_compress(agent: &Agent, history: &mut Vec<Message>) -> String {
             ];
             yq_qq::compress_done_text(before, &summary)
         }
-        Err(e) => yq_qq::compress_failed_text(&e.to_string()),
+        Err(e) => yq_qq::compress_failed_text(&yq_redact::redact_secrets(&e.to_string())),
+    }
+}
+
+fn onebot_reply_action(msg: &yq_qq::IncomingMessage, text: impl Into<String>) -> yq_onebot::Action {
+    let text = text.into();
+    match msg.kind {
+        yq_qq::MessageKind::Group => {
+            yq_onebot::Action::send_group_msg(msg.group_id.unwrap_or(0), text)
+        }
+        yq_qq::MessageKind::Private => yq_onebot::Action::send_private_msg(msg.user_id, text),
+    }
+}
+
+async fn handle_onebot_command(
+    text: &str,
+    key: &str,
+    store: &Arc<tokio::sync::Mutex<SessionStore>>,
+    session_map: &mut yq_qq::SessionMap,
+) -> String {
+    use yq_qq::{Command, ParseResult};
+
+    let cmd = match yq_qq::parse(text) {
+        ParseResult::Command(c) => c,
+        ParseResult::NotACommand => return String::new(),
+    };
+
+    if matches!(cmd, Command::Compress) {
+        return compress_history(key, store).await;
+    }
+
+    let mut s = store.lock().await;
+    if matches!(cmd, Command::New) {
+        if s.is_active(key) {
+            return SESSION_BUSY_TEXT.to_string();
+        }
+        session_map.reset(key);
+        s.reset_session(key);
+        return yq_qq::new_conversation_text();
+    }
+
+    let agent = match s.agent_for(key) {
+        Ok(agent) => agent,
+        Err(e) => {
+            return format!(
+                "（内部错误：{}）",
+                yq_redact::redact_secrets(&e.to_string())
+            );
+        }
+    };
+
+    match cmd {
+        Command::New => yq_qq::new_conversation_text(),
+        Command::ShowModel => yq_qq::model_text(&agent.model()),
+        Command::SetModel(name) => match agent.set_model(&name) {
+            Ok(()) => yq_qq::model_switched_text(&agent.model()),
+            Err(e) => yq_qq::model_switch_failed_text(&yq_redact::redact_secrets(&e.to_string())),
+        },
+        Command::Usage => {
+            let u = agent.usage();
+            yq_qq::format_usage(
+                &agent.model(),
+                u.prompt_tokens,
+                u.completion_tokens,
+                u.rounds,
+            )
+        }
+        Command::Compress => yq_qq::compress_empty_text(),
+        Command::Help => yq_qq::help_text(),
+        Command::Unknown(name) => yq_qq::unknown_command_text(&name),
     }
 }
 
@@ -6412,23 +6613,21 @@ async fn handle_official_command(
     key: &str,
     store: &Arc<tokio::sync::Mutex<SessionStore>>,
     sessions: &Arc<tokio::sync::Mutex<yq_qq::SessionMap>>,
-    verbose: &std::sync::atomic::AtomicBool,
 ) -> String {
-    use std::sync::atomic::Ordering;
     use yq_qq::{Command, ParseResult};
 
-    // `/verbose on|off` 单独处理（不在 yq-qq 的 Command 枚举里，
-    // 因为它属于「服务层开关」而非通用命令）
+    // `/verbose on|off` 单独处理（按会话键隔离，避免跨群/跨私聊状态泄漏）
     let trimmed = text.trim().to_lowercase();
     if trimmed == "/verbose" {
-        return yq_qq::verbose_state_text(verbose.load(Ordering::Relaxed));
+        let on = store.lock().await.is_verbose(key);
+        return yq_qq::verbose_state_text(on);
     }
     if trimmed == "/verbose on" || trimmed == "/verbose 1" {
-        verbose.store(true, Ordering::Relaxed);
+        store.lock().await.set_verbose(key, true);
         return yq_qq::verbose_on_text();
     }
     if trimmed == "/verbose off" || trimmed == "/verbose 0" {
-        verbose.store(false, Ordering::Relaxed);
+        store.lock().await.set_verbose(key, false);
         return yq_qq::verbose_off_text();
     }
 
@@ -6448,25 +6647,34 @@ async fn handle_official_command(
     // 其余命令：纯内存操作，两把锁内一次性完成（取锁顺序 sessions → store）
     let mut sess = sessions.lock().await;
     let mut s = store.lock().await;
+    if matches!(cmd, Command::New) {
+        if s.is_active(key) {
+            return SESSION_BUSY_TEXT.to_string();
+        }
+        sess.reset(key);
+        s.reset_session(key);
+        return yq_qq::new_conversation_text();
+    }
     // /model /usage 需要该会话 Agent 的实时状态（R18：每个会话的模型
     // 切换与用量互不串扰）
     let agent = match s.agent_for(key) {
         Ok(agent) => agent,
-        Err(e) => return format!("（内部错误：{e}）"),
+        Err(e) => {
+            return format!(
+                "（内部错误：{}）",
+                yq_redact::redact_secrets(&e.to_string())
+            );
+        }
     };
 
     match cmd {
-        Command::New => {
-            sess.reset(key);
-            s.histories.remove(key);
-            yq_qq::new_conversation_text()
-        }
+        Command::New => yq_qq::new_conversation_text(),
 
         Command::ShowModel => yq_qq::model_text(&agent.model()),
 
         Command::SetModel(name) => match agent.set_model(&name) {
             Ok(()) => yq_qq::model_switched_text(&agent.model()),
-            Err(e) => yq_qq::model_switch_failed_text(&e.to_string()),
+            Err(e) => yq_qq::model_switch_failed_text(&yq_redact::redact_secrets(&e.to_string())),
         },
 
         Command::Usage => {
@@ -6494,27 +6702,28 @@ async fn handle_official_command(
 ///
 /// **P0 三段式（锁内取快照 → 锁外跑 LLM → 锁内写回）**：
 ///
-/// - **锁内**：取该会话的 Agent（`respond` 需要它）+ 历史快照；
-/// - **锁外**：`agent.respond(...)` 跑一整轮 LLM，**不持任何全局锁**
-///   —— 这一步是整个改造的核心。此前它在 `sessions` + `store` 两把锁内
-///   用 `block_in_place + block_on` 同步跑，一条 `/compress` 就能冻结
-///   全频道（连 `/stop` 都读不到），并且会把网关事件通道（容量 256）灌满。
-///   另外 `block_in_place` 在 current_thread runtime 上会 panic。
-/// - **锁内**：把摘要写回历史（用户占位消息 + 助手摘要两条，结构与从前一致）。
-///
-/// 语义与返回文案与从前完全一致（`compress_empty_text` /
-/// `compress_done_text` / `compress_failed_text`，摘要取 `reply.text.trim()`，
-/// 写回内容为 `COMPRESS_PLACEHOLDER` + 摘要）。
+/// - **锁内**：取该会话的 Agent（`respond` 需要它）+ 历史快照 + session epoch；
+/// - **锁外**：`agent.respond(...)` 跑一整轮 LLM，**不持任何全局锁**；
+/// - **锁内**：校对期间没有新消息或 `/new`（epoch 未变且非活跃）后把摘要写回历史。
 async fn compress_history(key: &str, store: &Arc<tokio::sync::Mutex<SessionStore>>) -> String {
     // ── 阶段 1：锁内取快照 ──
-    let (agent, history) = {
+    let (agent, history, epoch) = {
         let mut s = store.lock().await;
+        if s.is_active(key) {
+            return SESSION_BUSY_TEXT.to_string();
+        }
         let agent = match s.agent_for(key) {
             Ok(agent) => agent,
-            Err(e) => return format!("（内部错误：{e}）"),
+            Err(e) => {
+                return format!(
+                    "（内部错误：{}）",
+                    yq_redact::redact_secrets(&e.to_string())
+                );
+            }
         };
         let history = s.history_of(key);
-        (agent, history)
+        let epoch = s.session_epoch(key);
+        (agent, history, epoch)
     };
 
     if history.is_empty() {
@@ -6550,6 +6759,9 @@ async fn compress_history(key: &str, store: &Arc<tokio::sync::Mutex<SessionStore
         Ok(reply) => {
             let summary = reply.text.trim().to_string();
             let mut s = store.lock().await;
+            if s.is_active(key) || s.session_epoch(key) != epoch {
+                return "当前会话在压缩期间发生变更，已放弃写回本次压缩摘要。".to_string();
+            }
             // 用摘要替换历史（保留为用户+助手两条，维持结构）
             s.histories.insert(
                 key,
@@ -6560,7 +6772,7 @@ async fn compress_history(key: &str, store: &Arc<tokio::sync::Mutex<SessionStore
             );
             yq_qq::compress_done_text(before, &summary)
         }
-        Err(e) => yq_qq::compress_failed_text(&e.to_string()),
+        Err(e) => yq_qq::compress_failed_text(&yq_redact::redact_secrets(&e.to_string())),
     }
 }
 
@@ -7190,8 +7402,9 @@ mod tests {
     #[test]
     fn active_guard_decrements_on_drop() {
         let counts = Arc::new(std::sync::Mutex::new(ActiveCounts::default()));
+        let notify = Arc::new(tokio::sync::Notify::new());
         {
-            let _g = ActiveGuard::try_acquire(counts.clone(), "s0").unwrap();
+            let _g = ActiveGuard::try_acquire(counts.clone(), notify, "s0").unwrap();
             assert!(counts.lock().unwrap().counts.contains_key("s0"));
         }
         assert!(
@@ -7373,6 +7586,155 @@ mod tests {
         assert_eq!(sanitize_session_key("c2c:AA_bb-1.2"), "c2c_AA_bb-1.2");
         assert!(!sanitize_session_key("a/b\\c:*?\"<>|").contains([':', '/', '\\']));
     }
+
+    #[test]
+    fn onebot_reply_action_routes_private_and_group_correctly() {
+        let priv_msg = yq_qq::IncomingMessage {
+            kind: yq_qq::MessageKind::Private,
+            group_id: None,
+            user_id: 4242,
+            self_id: 9999,
+            text: "hi".into(),
+            message_id: None,
+        };
+        let priv_json = serde_json::to_value(onebot_reply_action(&priv_msg, "err")).unwrap();
+        assert_eq!(priv_json["action"], "send_private_msg");
+        assert_eq!(priv_json["params"]["user_id"], 4242);
+
+        let group_msg = yq_qq::IncomingMessage {
+            kind: yq_qq::MessageKind::Group,
+            group_id: Some(7777),
+            user_id: 4242,
+            self_id: 9999,
+            text: "hi".into(),
+            message_id: None,
+        };
+        let group_json = serde_json::to_value(onebot_reply_action(&group_msg, "err")).unwrap();
+        assert_eq!(group_json["action"], "send_group_msg");
+        assert_eq!(group_json["params"]["group_id"], 7777);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn official_verbose_is_per_session_and_new_guards_active_turns() {
+        let store = Arc::new(tokio::sync::Mutex::new(test_store(8)));
+        let sess_dir = std::env::temp_dir().join(format!(
+            "yq_official_cmd_test_{}.json",
+            uuid::Uuid::new_v4()
+        ));
+        let sessions = Arc::new(tokio::sync::Mutex::new(yq_qq::SessionMap::open(&sess_dir)));
+
+        let r1 = handle_official_command("/verbose on", "group:A", &store, &sessions).await;
+        assert!(r1.contains("开启"));
+        assert!(store.lock().await.is_verbose("group:A"));
+        assert!(!store.lock().await.is_verbose("group:B"));
+
+        // Seed history, todos, and journal on group:A
+        {
+            let mut s = store.lock().await;
+            let agent = s.agent_for("group:A").unwrap();
+            agent.swap_todos(vec![yq_core::tools::todo::TodoItem {
+                text: "unfinished".into(),
+                status: yq_core::tools::todo::TodoStatus::Pending,
+            }]);
+            s.push_history("group:A", "hi", Message::assistant("hello"));
+        }
+
+        // While active, /new and /compress are rejected
+        let active_guard = store.lock().await.begin_active("group:A").unwrap();
+        let busy_new = handle_official_command("/new", "group:A", &store, &sessions).await;
+        assert_eq!(busy_new, SESSION_BUSY_TEXT);
+        let busy_cmp = handle_official_command("/compress", "group:A", &store, &sessions).await;
+        assert_eq!(busy_cmp, SESSION_BUSY_TEXT);
+        drop(active_guard);
+
+        // Once inactive, /new resets history, todos, and advances epoch
+        let epoch_before = store.lock().await.session_epoch("group:A");
+        let ok_new = handle_official_command("/new", "group:A", &store, &sessions).await;
+        assert_eq!(ok_new, yq_qq::new_conversation_text());
+        {
+            let mut s = store.lock().await;
+            assert!(s.history_of("group:A").is_empty());
+            assert_ne!(s.session_epoch("group:A"), epoch_before);
+            assert_eq!(s.agent_for("group:A").unwrap().unfinished_todo_count(), 0);
+        }
+
+        let _ = std::fs::remove_file(&sess_dir);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn wait_until_inactive_wakes_when_active_guard_drops() {
+        let store = test_store(4);
+        let guard = store.begin_active("sess:1").unwrap();
+        let (active, notify) = store.active_sync();
+        let waiter = tokio::spawn(async move {
+            wait_until_inactive(
+                &active,
+                &notify,
+                "sess:1",
+                std::time::Duration::from_secs(2),
+            )
+            .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        drop(guard);
+        assert!(waiter.await.unwrap());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn todo_restore_guard_restores_todos_on_drop() {
+        let pool = lazy_pool();
+        let agent = Agent::new(
+            test_llm_config(),
+            build_static_prefix(),
+            Memories::new(pool.clone()),
+            AgentConfig::default(),
+            Some(pool),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let mut slot_todos = vec![yq_core::tools::todo::TodoItem {
+            text: "keep-me".into(),
+            status: yq_core::tools::todo::TodoStatus::Pending,
+        }];
+        let saved = agent.swap_todos(std::mem::take(&mut slot_todos));
+        assert!(slot_todos.is_empty());
+        {
+            let _guard = TodoRestoreGuard {
+                agent: &agent,
+                slot_todos: &mut slot_todos,
+                saved_todos: Some(saved),
+            };
+        }
+        assert_eq!(slot_todos.len(), 1);
+        assert_eq!(slot_todos[0].text, "keep-me");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn agent_for_touches_verbose_and_epochs_to_align_lru() {
+        let mut s = test_store(2);
+        s.agent_for("s1").unwrap();
+        s.set_verbose("s1", true);
+        s.reset_session("s1"); // epoch for s1 becomes 1
+        s.agent_for("s2").unwrap();
+        // Touch s1 via agent_for so s2 becomes the oldest in every SessionTable
+        s.agent_for("s1").unwrap();
+        s.agent_for("s3").unwrap();
+        s.set_verbose("s3", false);
+        s.reset_session("s3");
+
+        assert!(
+            s.is_verbose("s1"),
+            "recently used s1 must keep verbose flag"
+        );
+        assert_eq!(
+            s.session_epoch("s1"),
+            1,
+            "recently used s1 must keep session epoch"
+        );
+    }
 }
 
 //  hub 子命令单测（cmd 层可离线验证的部分）
@@ -7450,6 +7812,21 @@ mod hub_cli_tests {
         assert!(interactive_boundary(&interactive_cfg(missing.to_str().unwrap())).is_err());
     }
 
+    fn canonical_stripped(path: &std::path::Path) -> PathBuf {
+        let canon = std::fs::canonicalize(path).unwrap();
+        #[cfg(windows)]
+        {
+            let s = canon.to_string_lossy();
+            if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+                return PathBuf::from(format!(r"\\{rest}"));
+            }
+            if let Some(rest) = s.strip_prefix(r"\\?\") {
+                return PathBuf::from(rest);
+            }
+        }
+        canon
+    }
+
     #[test]
     fn interactive_boundary_opens_existing_directory() {
         let root = std::env::temp_dir().join(format!("yq-interactive-{}", std::process::id()));
@@ -7459,7 +7836,7 @@ mod hub_cli_tests {
             .expect("配置非空应返回边界");
         assert_eq!(
             boundary.root(),
-            std::fs::canonicalize(&root).unwrap(),
+            canonical_stripped(&root),
             "边界根应是规范化后的真实目录"
         );
         let _ = std::fs::remove_dir_all(&root);
@@ -7490,10 +7867,7 @@ mod hub_cli_tests {
             Some(&boundary),
         )
         .expect("边界内目录应通过");
-        assert_eq!(
-            ok.workspace,
-            std::fs::canonicalize(&inside).unwrap().to_string_lossy()
-        );
+        assert_eq!(ok.workspace, canonical_stripped(&inside).to_string_lossy());
 
         // 越界（含 `..` 与绝对路径）直接拒绝，不让适配器在边界外启动。
         for escape in [

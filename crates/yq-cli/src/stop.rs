@@ -235,37 +235,140 @@ fn delete_path(path: &Path) -> std::io::Result<()> {
     }
 }
 
+fn find_on_path(name: &str) -> bool {
+    let suffixes: &[&str] = if cfg!(windows) {
+        &["", ".exe", ".cmd", ".bat"]
+    } else {
+        &[""]
+    };
+    let Some(path) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path).any(|dir| {
+        suffixes
+            .iter()
+            .any(|suffix| dir.join(format!("{name}{suffix}")).is_file())
+    })
+}
+
+#[cfg(windows)]
+fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        return PathBuf::from(rest);
+    }
+    path.to_path_buf()
+}
+
+#[cfg(not(windows))]
+fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    path.to_path_buf()
+}
+
+async fn tar_supports_force_local() -> bool {
+    let Ok(out) = tokio::process::Command::new("tar")
+        .arg("--version")
+        .output()
+        .await
+    else {
+        return false;
+    };
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    stdout.contains("GNU tar")
+}
+
+fn backup_restore_parent(target: &Path) -> PathBuf {
+    let raw_parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    strip_verbatim_prefix(raw_parent)
+}
+
 /// 从 tar.zst 备份产物恢复目标。
 ///
 /// 备份是由 `yq-core::ops` 用
 /// `tar -C <parent> -cf - <name> | zstd` 生成的（只含目标自身的相对路径），
 /// 因此还原时解到同一个 parent 目录即可覆盖。
 async fn restore_from_backup(backup: &Path, target: &Path) -> Result<(), String> {
-    let parent = target.parent().unwrap_or_else(|| Path::new("."));
-
-    let cmd = format!(
-        "zstd -d -c {} | tar -C {} -xf -",
-        shell_quote(&backup.to_string_lossy()),
-        shell_quote(&parent.to_string_lossy()),
-    );
-
-    let out = tokio::process::Command::new("bash")
-        .arg("-c")
-        .arg(&cmd)
-        .output()
-        .await
-        .map_err(|e| e.to_string())?;
-
-    if out.status.success() {
-        Ok(())
-    } else {
-        Err(String::from_utf8_lossy(&out.stderr).to_string())
+    if !find_on_path("zstd") {
+        return Err(
+            "无法恢复备份：未在 PATH 中找到 `zstd` 命令（Windows 原生环境通常缺少 zstd，请安装后重试）"
+                .to_string(),
+        );
     }
-}
+    if !find_on_path("tar") {
+        return Err("无法恢复备份：未在 PATH 中找到 `tar` 命令".to_string());
+    }
 
-/// 简单的 shell 引号包裹。
-fn shell_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
+    let parent = backup_restore_parent(target);
+    let backup = strip_verbatim_prefix(backup);
+    let parent_str = parent.to_string_lossy().to_string();
+
+    let mut zstd_child = tokio::process::Command::new("zstd")
+        .arg("-d")
+        .arg("-c")
+        .arg(&backup)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("启动 zstd 解压失败: {e}"))?;
+
+    let mut tar_cmd = tokio::process::Command::new("tar");
+    if parent_str.contains(':') && tar_supports_force_local().await {
+        tar_cmd.arg("--force-local");
+    }
+    let mut tar_child = tar_cmd
+        .arg("-C")
+        .arg(&parent)
+        .arg("-xf")
+        .arg("-")
+        .stdin(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("启动 tar 解包失败: {e}"))?;
+
+    let mut zstd_stdout = zstd_child
+        .stdout
+        .take()
+        .ok_or_else(|| "无法获取 zstd 标准输出".to_string())?;
+    let mut tar_stdin = tar_child
+        .stdin
+        .take()
+        .ok_or_else(|| "无法获取 tar 标准输入".to_string())?;
+
+    let copy_res = tokio::io::copy(&mut zstd_stdout, &mut tar_stdin).await;
+    drop(tar_stdin);
+
+    let (zstd_out, tar_out) =
+        tokio::join!(zstd_child.wait_with_output(), tar_child.wait_with_output());
+
+    if let Err(e) = copy_res {
+        // BrokenPipe is possible if tar exits early with an error; still inspect process outputs.
+        if e.kind() != std::io::ErrorKind::BrokenPipe {
+            return Err(format!("管道传输解压数据失败: {e}"));
+        }
+    }
+
+    let zstd_out = zstd_out.map_err(|e| format!("等待 zstd 结束失败: {e}"))?;
+    let tar_out = tar_out.map_err(|e| format!("等待 tar 结束失败: {e}"))?;
+
+    if !zstd_out.status.success() {
+        return Err(format!(
+            "zstd 解压失败: {}",
+            String::from_utf8_lossy(&zstd_out.stderr).trim()
+        ));
+    }
+    if !tar_out.status.success() {
+        return Err(format!(
+            "tar 解包失败: {}",
+            String::from_utf8_lossy(&tar_out.stderr).trim()
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -625,5 +728,27 @@ mod tests {
             "单目标备份上限不该超过 500MB"
         );
         assert!(crate::agent::MAX_BACKUP_TARGET_MB >= 10, "也不该小到没意义");
+    }
+
+    #[tokio::test]
+    async fn restore_from_backup_returns_informative_error_when_backup_missing_or_tools_absent() {
+        let dir =
+            std::env::temp_dir().join(format!("yq_stop_missing_tools_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let backup = dir.join("missing.tar.zst");
+        let target = dir.join("target.txt");
+        let err = restore_from_backup(&backup, &target).await.unwrap_err();
+        assert!(!err.is_empty(), "应返回明确的失败原因");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backup_restore_parent_normalizes_empty_parent_to_dot() {
+        assert_eq!(backup_restore_parent(Path::new("foo.txt")), Path::new("."));
+        assert_eq!(backup_restore_parent(Path::new("")), Path::new("."));
+        assert_eq!(
+            backup_restore_parent(Path::new("sub/foo.txt")),
+            Path::new("sub")
+        );
     }
 }

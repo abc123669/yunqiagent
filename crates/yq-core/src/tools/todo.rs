@@ -195,9 +195,12 @@ impl TodoTool {
 
     /// 更新某条任务的状态。
     fn update(&self, args: &Value) -> Result<String, ToolError> {
-        let index = args.get("index").and_then(|v| v.as_u64()).ok_or_else(|| {
+        let raw_index = args.get("index").and_then(|v| v.as_u64()).ok_or_else(|| {
             ToolError::InvalidArguments("action=update 需要提供 index（从 1 起）".into())
-        })? as usize;
+        })?;
+        let index = usize::try_from(raw_index).map_err(|_| {
+            ToolError::InvalidArguments(format!("index={} 超出有效范围", raw_index))
+        })?;
         let status_str = args
             .get("status")
             .and_then(|v| v.as_str())
@@ -415,6 +418,15 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("超出范围"));
         assert!(err.to_string().contains("序号从 1 起"));
+
+        let huge_err = tool
+            .execute(json!({"action": "update", "index": u64::MAX, "status": "done"}))
+            .await
+            .unwrap_err();
+        assert!(
+            huge_err.to_string().contains("超出"),
+            "超大 index 不能被截断成合法下标: {huge_err}"
+        );
     }
 
     #[tokio::test]

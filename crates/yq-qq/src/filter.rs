@@ -119,17 +119,47 @@ impl TriggerPolicy {
 
 /// 判断原始消息（CQ 码形式）是否 @ 了指定 QQ。
 ///
-/// OneBot11 中 @ 表现为 `[CQ:at,qq=123456]`。
+/// OneBot11 中 @ 表现为 `[CQ:at,qq=123456]` 或 `[CQ:at,qq=123456,...]`，
+/// 需做边界检查（紧跟 `]` 或 `,`），避免前缀重合误触发。
 pub fn is_mentioned(raw: &str, self_id: i64) -> bool {
     let needle = format!("[CQ:at,qq={}", self_id);
-    raw.contains(&needle)
+    raw.match_indices(&needle).any(|(idx, _)| {
+        let rest = &raw[idx + needle.len()..];
+        rest.starts_with(']') || rest.starts_with(',')
+    })
 }
 
 /// 从原始消息（CQ 码形式）中剥离 @ 机器人的片段与首尾空白。
+///
+/// 与 [`is_mentioned`] 保持一致：同时剥离 `[CQ:at,qq={self_id}]` 与带额外属性的
+/// `[CQ:at,qq={self_id},...]`，且不误伤仅前缀相同的其他 QQ 号。
 pub fn strip_mention(raw: &str, self_id: i64) -> String {
-    let needle = format!("[CQ:at,qq={}]", self_id);
-    let cleaned = raw.replace(&needle, "");
-    cleaned.trim().to_string()
+    let prefix = format!("[CQ:at,qq={}", self_id);
+    let mut out = String::with_capacity(raw.len());
+    let mut cursor = 0usize;
+
+    while let Some(rel_idx) = raw[cursor..].find(&prefix) {
+        let start = cursor + rel_idx;
+        let after_prefix = start + prefix.len();
+        let rest = &raw[after_prefix..];
+        if rest.starts_with(']') {
+            out.push_str(&raw[cursor..start]);
+            cursor = after_prefix + 1;
+        } else if rest.starts_with(',') {
+            if let Some(close_rel) = rest.find(']') {
+                out.push_str(&raw[cursor..start]);
+                cursor = after_prefix + close_rel + 1;
+            } else {
+                out.push_str(&raw[cursor..after_prefix]);
+                cursor = after_prefix;
+            }
+        } else {
+            out.push_str(&raw[cursor..after_prefix]);
+            cursor = after_prefix;
+        }
+    }
+    out.push_str(&raw[cursor..]);
+    out.trim().to_string()
 }
 
 #[cfg(test)]
@@ -220,5 +250,39 @@ mod tests {
     fn strip_mention_removes_at_segment() {
         let cleaned = strip_mention("[CQ:at,qq=1905278430] 帮我看看", 1905278430);
         assert_eq!(cleaned, "帮我看看");
+    }
+
+    #[test]
+    fn strip_mention_removes_at_segment_with_extra_attributes_without_prefix_collision() {
+        assert_eq!(
+            strip_mention("[CQ:at,qq=12345,name=bot] 帮我看看", 12345),
+            "帮我看看"
+        );
+        assert_eq!(
+            strip_mention(
+                "[CQ:at,qq=1234567,name=other] [CQ:at,qq=12345,name=bot] 帮我看看",
+                12345
+            ),
+            "[CQ:at,qq=1234567,name=other]  帮我看看"
+        );
+        assert_eq!(
+            strip_mention("[CQ:at,qq=12345,name=unclosed", 12345),
+            "[CQ:at,qq=12345,name=unclosed"
+        );
+    }
+
+    #[test]
+    fn mention_check_requires_cq_boundary_and_avoids_prefix_collision() {
+        assert!(!is_mentioned("[CQ:at,qq=1234567] 你好", 12345));
+        assert!(is_mentioned("[CQ:at,qq=12345] 你好", 12345));
+        assert!(is_mentioned("[CQ:at,qq=12345,name=bot] 你好", 12345));
+        assert!(is_mentioned(
+            "[CQ:at,qq=1234567] [CQ:at,qq=12345] 你好",
+            12345
+        ));
+
+        let policy = TriggerPolicy::default();
+        let d = policy.decide(&group_event("[CQ:at,qq=190527843099] 帮我看看"), 1905278430);
+        assert!(matches!(d, TriggerDecision::Ignore { .. }));
     }
 }

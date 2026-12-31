@@ -16,16 +16,37 @@
 //! 安全：仅授予清单 `permissions.file_paths` 中声明的目录为 WASI preopen，
 //! 未声明则插件**完全无法访问文件系统**。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use wasmtime::{Engine, Linker, Module, Store};
+use wasmtime::{Config, Engine, Linker, Module, Store, StoreLimits, StoreLimitsBuilder};
 use wasmtime_wasi::p1::{self, WasiP1Ctx};
 use wasmtime_wasi::p2::pipe::{MemoryInputPipe, MemoryOutputPipe};
 use wasmtime_wasi::{FsPerms, WasiCtxBuilder};
 
-use crate::capability::CapabilitySet;
+use crate::capability::{CapabilitySet, confine_path, confine_preopen_dir};
 use crate::manifest::PluginManifest;
 use crate::process::{RpcRequest, RpcResponse};
+
+const EPOCH_TICK_MS: u64 = 50;
+const MAX_WASM_MEMORY_BYTES: usize = 64 * 1024 * 1024;
+const MAX_WASM_TABLE_ELEMENTS: usize = 10_000;
+
+struct WasmState {
+    wasi: WasiP1Ctx,
+    limits: StoreLimits,
+}
+
+struct ActiveCallGuard {
+    active_calls: Arc<AtomicUsize>,
+}
+
+impl Drop for ActiveCallGuard {
+    fn drop(&mut self) {
+        self.active_calls.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 /// WASM 插件错误。
 #[derive(Debug, thiserror::Error)]
@@ -56,6 +77,10 @@ pub struct WasmPlugin {
     capabilities: CapabilitySet,
     /// 技能允许的目录（用于 WASI preopen）
     allowed_dirs: Vec<PathBuf>,
+    /// 当前活跃调用计数（驱动按需 epoch ticker）
+    active_calls: Arc<AtomicUsize>,
+    /// ticker 任务是否在运行
+    ticker_running: Arc<AtomicBool>,
 }
 
 impl WasmPlugin {
@@ -68,19 +93,24 @@ impl WasmPlugin {
             .wasm_path
             .as_deref()
             .ok_or_else(|| WasmError::Module("清单缺少 wasm_path".to_string()))?;
-        let wasm_file = base_dir.join(wasm_rel);
+        let wasm_file = confine_path(base_dir, Path::new(wasm_rel))
+            .map_err(|e| WasmError::Module(format!("wasm_path 非法或越界: {}", e)))?;
 
-        let engine = Engine::default();
+        let mut allowed_dirs = Vec::with_capacity(manifest.permissions.file_paths.len());
+        for raw_dir in &manifest.permissions.file_paths {
+            let confined = confine_preopen_dir(base_dir, raw_dir)
+                .map_err(|e| WasmError::Module(format!("file_paths 权限受限: {}", e)))?;
+            allowed_dirs.push(confined);
+        }
+
+        let mut config = Config::new();
+        config.epoch_interruption(true);
+        let engine = Engine::new(&config)
+            .map_err(|e| WasmError::Module(format!("初始化 WASM 引擎失败: {}", e)))?;
         let module = Module::from_file(&engine, &wasm_file)
             .map_err(|e| WasmError::Module(format!("{}: {}", wasm_file.display(), e)))?;
 
         let capabilities = CapabilitySet::from_decl(&manifest.permissions);
-        let allowed_dirs = manifest
-            .permissions
-            .file_paths
-            .iter()
-            .map(PathBuf::from)
-            .collect();
 
         Ok(Self {
             name: manifest.name.clone(),
@@ -88,6 +118,8 @@ impl WasmPlugin {
             module,
             capabilities,
             allowed_dirs,
+            active_calls: Arc::new(AtomicUsize::new(0)),
+            ticker_running: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -101,6 +133,32 @@ impl WasmPlugin {
         &self.capabilities
     }
 
+    fn ensure_epoch_ticker(&self) {
+        if !self.ticker_running.swap(true, Ordering::AcqRel) {
+            let engine = self.engine.clone();
+            let active_calls = Arc::clone(&self.active_calls);
+            let ticker_running = Arc::clone(&self.ticker_running);
+            tokio::spawn(async move {
+                let mut interval =
+                    tokio::time::interval(std::time::Duration::from_millis(EPOCH_TICK_MS));
+                interval.tick().await;
+                loop {
+                    interval.tick().await;
+                    if active_calls.load(Ordering::Acquire) == 0 {
+                        ticker_running.store(false, Ordering::Release);
+                        if active_calls.load(Ordering::Acquire) > 0
+                            && !ticker_running.swap(true, Ordering::AcqRel)
+                        {
+                            continue;
+                        }
+                        break;
+                    }
+                    engine.increment_epoch();
+                }
+            });
+        }
+    }
+
     /// 执行一次 JSON-RPC 调用。
     ///
     /// 每次调用创建全新的 `Store` 与实例，**不跨调用保留状态** ——
@@ -112,22 +170,49 @@ impl WasmPlugin {
         let payload = serde_json::to_vec(&req)
             .map_err(|e| WasmError::Call(format!("请求序列化失败: {}", e)))?;
 
-        let fut = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, WasmError> {
-            // 构造 WASI（preview1）上下文：仅预开放声明的目录，读写权限成对授予。
+        self.active_calls.fetch_add(1, Ordering::AcqRel);
+        let guard = ActiveCallGuard {
+            active_calls: Arc::clone(&self.active_calls),
+        };
+        self.ensure_epoch_ticker();
+
+        let deadline_ticks = timeout_secs.saturating_mul(1000 / EPOCH_TICK_MS).max(1);
+
+        let mut fut = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, WasmError> {
+            let _guard = guard;
+            // 构造 WASI（preview1）上下文：仅预开放通过宿主约束的目录，并传播任何错误。
             // v51 的 preopen 只收一个 `FsPerms`，不再分 DirPerms / FilePerms。
             let stdout = MemoryOutputPipe::new(1 << 20);
             let mut builder = WasiCtxBuilder::new();
             builder.inherit_stderr();
             builder.stdout(stdout.clone());
             for dir in &allowed {
-                let _ = builder.preopened_dir(dir, dir.to_string_lossy(), FsPerms::ReadWrite);
+                builder
+                    .preopened_dir(dir, dir.to_string_lossy(), FsPerms::ReadWrite)
+                    .map_err(|e| {
+                        WasmError::Instantiate(format!(
+                            "preopen 目录 {} 失败: {}",
+                            dir.display(),
+                            e
+                        ))
+                    })?;
             }
             builder.stdin(MemoryInputPipe::new(payload));
 
             let wasi: WasiP1Ctx = builder.build_p1();
-            let mut store = Store::new(&engine, wasi);
-            let mut linker: Linker<WasiP1Ctx> = Linker::new(&engine);
-            p1::add_to_linker_sync(&mut linker, |ctx| ctx)
+            let limits = StoreLimitsBuilder::new()
+                .memory_size(MAX_WASM_MEMORY_BYTES)
+                .table_elements(MAX_WASM_TABLE_ELEMENTS)
+                .instances(10)
+                .tables(10)
+                .memories(4)
+                .build();
+            let mut store = Store::new(&engine, WasmState { wasi, limits });
+            store.limiter(|state| &mut state.limits);
+            store.set_epoch_deadline(deadline_ticks);
+
+            let mut linker: Linker<WasmState> = Linker::new(&engine);
+            p1::add_to_linker_sync(&mut linker, |state: &mut WasmState| &mut state.wasi)
                 .map_err(|e| WasmError::Instantiate(format!("WASI 链接失败: {}", e)))?;
 
             let instance = linker
@@ -148,12 +233,19 @@ impl WasmPlugin {
             Ok(stdout.contents().to_vec())
         });
 
-        match tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), fut).await {
+        match tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), &mut fut).await {
             Ok(Ok(Ok(bytes))) => serde_json::from_slice::<RpcResponse>(&bytes)
                 .map_err(|e| WasmError::Call(format!("响应解析失败: {}", e))),
             Ok(Ok(Err(e))) => Err(e),
             Ok(Err(e)) => Err(WasmError::Call(format!("任务失败: {}", e))),
-            Err(_) => Err(WasmError::Timeout(timeout_secs)),
+            Err(_) => {
+                if timeout_secs == 0 {
+                    self.engine.increment_epoch();
+                }
+                // 给阻塞线程一个短窗口让 epoch trap 生效并回收线程，防止泄漏 OS 线程。
+                let _ = tokio::time::timeout(std::time::Duration::from_millis(250), fut).await;
+                Err(WasmError::Timeout(timeout_secs))
+            }
         }
     }
 }
@@ -214,6 +306,11 @@ mod tests {
 
     #[test]
     fn allowed_dirs_come_from_manifest_permissions() {
+        #[cfg(windows)]
+        let allowed_dir = r"C:\tmp\yq-wasm";
+        #[cfg(not(windows))]
+        let allowed_dir = "/tmp/yq-wasm";
+
         let manifest = PluginManifest {
             name: "wasm_plug".to_string(),
             version: "1.0.0".to_string(),
@@ -224,7 +321,7 @@ mod tests {
             command: None,
             wasm_path: Some("plugin.wasm".to_string()),
             permissions: PermissionDecl {
-                file_paths: vec!["/tmp/yq-wasm".to_string()],
+                file_paths: vec![allowed_dir.to_string()],
                 network_domains: vec![],
                 commands: vec![],
             },
@@ -233,9 +330,10 @@ mod tests {
 
         // 不实际加载 wasm 文件（避免测试依赖二进制产物），只验证权限传递逻辑
         let caps = CapabilitySet::from_decl(&manifest.permissions);
+        let inside = std::path::Path::new(allowed_dir).join("x.txt");
         assert!(
             caps.check(&crate::capability::Capability::FilePath(
-                "/tmp/yq-wasm/x.txt".to_string()
+                inside.to_string_lossy().into_owned()
             ))
             .is_ok()
         );
@@ -245,5 +343,117 @@ mod tests {
             ))
             .is_err()
         );
+    }
+
+    fn base_manifest(wasm_path: &str, file_paths: Vec<String>) -> PluginManifest {
+        PluginManifest {
+            name: "wasm_test".to_string(),
+            version: "1.0.0".to_string(),
+            author: String::new(),
+            license: String::new(),
+            description: String::new(),
+            kind: "wasm".to_string(),
+            command: None,
+            wasm_path: Some(wasm_path.to_string()),
+            permissions: PermissionDecl {
+                file_paths,
+                network_domains: vec![],
+                commands: vec![],
+            },
+            tools: vec![],
+        }
+    }
+
+    #[test]
+    fn rejects_wasm_path_traversal_and_absolute() {
+        let dir = std::env::temp_dir().join(format!("yq-wasm-path-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let outside = dir.with_file_name(format!("yq-wasm-outside-{}.wasm", std::process::id()));
+        let wat = "(module (func (export \"_start\")))";
+        std::fs::write(&outside, wat::parse_str(wat).unwrap()).unwrap();
+
+        let rel_escape = format!("../{}", outside.file_name().unwrap().to_string_lossy());
+        assert!(WasmPlugin::from_manifest(&base_manifest(&rel_escape, vec![]), &dir).is_err());
+        assert!(
+            WasmPlugin::from_manifest(&base_manifest(&outside.to_string_lossy(), vec![]), &dir)
+                .is_err()
+        );
+
+        let _ = std::fs::remove_file(&outside);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_invalid_file_paths_in_manifest() {
+        let dir = std::env::temp_dir().join(format!("yq-wasm-dirs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let wat = "(module (func (export \"_start\")))";
+        std::fs::write(dir.join("plugin.wasm"), wat::parse_str(wat).unwrap()).unwrap();
+
+        for bad in ["", ".", "/", "../outside"] {
+            let res = WasmPlugin::from_manifest(
+                &base_manifest("plugin.wasm", vec![bad.to_string()]),
+                &dir,
+            );
+            assert!(res.is_err(), "file_paths=[{bad:?}] should be rejected");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn propagates_preopened_dir_error_when_dir_missing() {
+        let dir = std::env::temp_dir().join(format!("yq-wasm-preopen-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let wat = "(module (func (export \"_start\")))";
+        std::fs::write(dir.join("plugin.wasm"), wat::parse_str(wat).unwrap()).unwrap();
+
+        let plugin = WasmPlugin::from_manifest(
+            &base_manifest("plugin.wasm", vec!["missing_subdir".to_string()]),
+            &dir,
+        )
+        .unwrap();
+        let err = plugin.call(RpcRequest::describe(1), 5).await.unwrap_err();
+        assert!(matches!(err, WasmError::Instantiate(_)), "got {err:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn infinite_loop_times_out_via_epoch_interruption() {
+        let dir = std::env::temp_dir().join(format!("yq-wasm-loop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let wat = "(module (func (export \"_start\") (loop br 0)))";
+        std::fs::write(dir.join("loop.wasm"), wat::parse_str(wat).unwrap()).unwrap();
+
+        let plugin = WasmPlugin::from_manifest(&base_manifest("loop.wasm", vec![]), &dir).unwrap();
+        let err = plugin.call(RpcRequest::describe(1), 1).await.unwrap_err();
+        assert!(matches!(err, WasmError::Timeout(1)), "got {err:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn excessive_memory_growth_is_rejected_by_store_limits() {
+        let dir = std::env::temp_dir().join(format!("yq-wasm-mem-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // 2048 pages = 128 MiB > 64 MiB StoreLimits cap
+        let wat = r#"(module
+  (memory (export "memory") 1)
+  (func (export "_start")
+    (if (i32.eq (memory.grow (i32.const 2048)) (i32.const -1))
+      (then (unreachable)))))"#;
+        std::fs::write(dir.join("mem.wasm"), wat::parse_str(wat).unwrap()).unwrap();
+
+        let plugin = WasmPlugin::from_manifest(&base_manifest("mem.wasm", vec![]), &dir).unwrap();
+        let err = plugin.call(RpcRequest::describe(1), 5).await.unwrap_err();
+        assert!(matches!(err, WasmError::Call(_)), "got {err:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

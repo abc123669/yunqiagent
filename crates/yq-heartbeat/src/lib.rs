@@ -135,6 +135,12 @@ impl HeartbeatHandle {
     }
 }
 
+impl Drop for HeartbeatHandle {
+    fn drop(&mut self) {
+        self._task.abort();
+    }
+}
+
 /// 错误类型。
 #[derive(Debug, thiserror::Error)]
 pub enum HeartbeatError {
@@ -184,7 +190,10 @@ fn in_active_hours(now: &DateTime<Local>, hours: &(String, String)) -> bool {
         let mut parts = s.split(':');
         let h: u32 = parts.next()?.trim().parse().ok()?;
         let m: u32 = parts.next()?.trim().parse().ok()?;
-        Some(h * 60 + m)
+        if parts.next().is_some() || h >= 24 || m >= 60 {
+            return None;
+        }
+        h.checked_mul(60)?.checked_add(m)
     };
     match (parse(&hours.0), parse(&hours.1)) {
         (Some(start), Some(end)) => {
@@ -299,6 +308,9 @@ pub async fn archive_to_local(
 
 /// 把长消息按 ≤200 字分片（QQ 风控）。
 pub fn split_message(text: &str, max_chars: usize) -> Vec<String> {
+    if max_chars == 0 {
+        return vec![text.to_string()];
+    }
     let chars: Vec<char> = text.chars().collect();
     if chars.len() <= max_chars {
         return vec![text.to_string()];
@@ -307,4 +319,56 @@ pub fn split_message(text: &str, max_chars: usize) -> Vec<String> {
         .chunks(max_chars)
         .map(|c| c.iter().collect::<String>())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    #[test]
+    fn split_message_handles_zero_max_chars_without_panicking() {
+        assert_eq!(split_message("hello", 0), vec!["hello".to_string()]);
+        assert_eq!(split_message("", 0), vec![String::new()]);
+        assert_eq!(
+            split_message("abcd", 2),
+            vec!["ab".to_string(), "cd".to_string()]
+        );
+    }
+
+    #[test]
+    fn in_active_hours_validates_bounds_and_segments() {
+        let noon = Local.with_ymd_and_hms(2026, 12, 12, 12, 0, 0).unwrap();
+        // 合法窗口
+        assert!(in_active_hours(&noon, &("08:00".into(), "23:00".into())));
+        assert!(!in_active_hours(&noon, &("13:00".into(), "14:00".into())));
+        // 非法时段回退 true 且不溢出/不误解析
+        assert!(in_active_hours(&noon, &("99:99".into(), "10:00".into())));
+        assert!(in_active_hours(
+            &noon,
+            &("13:00:extra".into(), "14:00".into())
+        ));
+        assert!(in_active_hours(
+            &noon,
+            &("4294967295:0".into(), "14:00".into())
+        ));
+    }
+
+    #[tokio::test]
+    async fn dropping_heartbeat_handle_aborts_background_task() {
+        let cfg = HeartbeatConfig {
+            every: Some(Duration::from_secs(3600)),
+            ..HeartbeatConfig::default()
+        };
+        let handle = spawn(cfg);
+        let abort_handle = handle._task.abort_handle();
+        drop(handle);
+        for _ in 0..20 {
+            if abort_handle.is_finished() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(abort_handle.is_finished());
+    }
 }

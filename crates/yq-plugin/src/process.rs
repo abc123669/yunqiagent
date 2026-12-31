@@ -12,10 +12,29 @@
 //!   因此：**只运行你信任的插件**。需要强隔离时用 WASM 轨（需 `--features wasm`）。
 
 use std::process::Stdio;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+
+const MAX_RPC_LINE_BYTES: usize = 2 * 1024 * 1024;
+const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_STDERR_LOG_BYTES: usize = 64 * 1024;
+
+const CHILD_ENV_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "PATHEXT",
+    "HOME",
+    "USERPROFILE",
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "TMP",
+    "TEMP",
+    "LANG",
+    "TERM",
+];
 
 /// JSON-RPC 请求。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -118,6 +137,29 @@ pub enum ProcessError {
     /// 进程提前退出
     #[error("插件进程已退出（未返回响应）")]
     Closed,
+    /// 响应超长
+    #[error("插件响应超过最大字节限制（{0} 字节）")]
+    ResponseTooLarge(usize),
+    /// 调用超时
+    #[error("插件调用超时（{0:?}）")]
+    Timeout(Duration),
+    /// 响应 ID 不匹配
+    #[error("插件响应 ID 不匹配: expected={expected}, got={got}")]
+    IdMismatch {
+        /// 请求 ID
+        expected: u64,
+        /// 响应 ID
+        got: u64,
+    },
+}
+
+fn apply_minimal_child_environment(cmd: &mut Command) {
+    cmd.env_clear();
+    for name in CHILD_ENV_ALLOWLIST {
+        if let Some(value) = std::env::var_os(name) {
+            cmd.env(name, value);
+        }
+    }
 }
 
 impl ProcessPlugin {
@@ -133,9 +175,10 @@ impl ProcessPlugin {
         if command.len() > 1 {
             cmd.args(&command[1..]);
         }
+        apply_minimal_child_environment(&mut cmd);
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
+            .stderr(Stdio::piped())
             .kill_on_drop(true);
 
         let mut child = cmd
@@ -144,6 +187,29 @@ impl ProcessPlugin {
 
         let stdin = child.stdin.take().ok_or(ProcessError::NoPipe)?;
         let stdout = child.stdout.take().ok_or(ProcessError::NoPipe)?;
+        if let Some(mut stderr) = child.stderr.take() {
+            let plugin_name = name.to_string();
+            tokio::spawn(async move {
+                let mut preview = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    match stderr.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let remain = MAX_STDERR_LOG_BYTES.saturating_sub(preview.len());
+                            if remain > 0 {
+                                let take = n.min(remain);
+                                preview.extend_from_slice(&chunk[..take]);
+                            }
+                        }
+                    }
+                }
+                if !preview.is_empty() {
+                    let text = String::from_utf8_lossy(&preview);
+                    tracing::debug!(plugin = %plugin_name, "插件 stderr 输出: {}", text.trim_end());
+                }
+            });
+        }
 
         Ok(Self {
             name: name.to_string(),
@@ -159,22 +225,47 @@ impl ProcessPlugin {
         &self.name
     }
 
-    /// 发送一次 JSON-RPC 请求并等待响应。
+    /// 发送一次 JSON-RPC 请求并等待响应（带默认超时与响应大小/ID 校验）。
     pub async fn call(&mut self, req: RpcRequest) -> Result<RpcResponse, ProcessError> {
+        self.call_with_timeout(req, DEFAULT_CALL_TIMEOUT).await
+    }
+
+    /// 发送一次 JSON-RPC 请求并等待响应（显式指定超时）。
+    pub async fn call_with_timeout(
+        &mut self,
+        req: RpcRequest,
+        timeout: Duration,
+    ) -> Result<RpcResponse, ProcessError> {
         let mut line = serde_json::to_string(&req)?;
         line.push('\n');
 
-        self.stdin.write_all(line.as_bytes()).await?;
-        self.stdin.flush().await?;
+        let io_fut = async {
+            self.stdin.write_all(line.as_bytes()).await?;
+            self.stdin.flush().await?;
 
-        let mut buf = String::new();
-        let n = self.stdout.read_line(&mut buf).await?;
-        if n == 0 {
-            return Err(ProcessError::Closed);
-        }
+            let mut buf = Vec::new();
+            let mut limited = (&mut self.stdout).take((MAX_RPC_LINE_BYTES + 1) as u64);
+            let n = limited.read_until(b'\n', &mut buf).await?;
+            if n == 0 {
+                return Err(ProcessError::Closed);
+            }
+            if buf.len() > MAX_RPC_LINE_BYTES {
+                return Err(ProcessError::ResponseTooLarge(MAX_RPC_LINE_BYTES));
+            }
+            let text = String::from_utf8_lossy(&buf);
+            let resp: RpcResponse = serde_json::from_str(text.trim())?;
+            if resp.id != req.id {
+                return Err(ProcessError::IdMismatch {
+                    expected: req.id,
+                    got: resp.id,
+                });
+            }
+            Ok(resp)
+        };
 
-        let resp: RpcResponse = serde_json::from_str(buf.trim())?;
-        Ok(resp)
+        tokio::time::timeout(timeout, io_fut)
+            .await
+            .map_err(|_| ProcessError::Timeout(timeout))?
     }
 
     /// 询问插件能力（`describe`）。
@@ -288,5 +379,106 @@ mod tests {
         assert_eq!(resp.as_text(), "pong");
 
         plugin.shutdown().await.expect("应能优雅关闭");
+    }
+
+    #[test]
+    fn minimal_child_environment_clears_unlisted_vars() {
+        let mut cmd = Command::new("echo");
+        cmd.env("YQ_SECRET_TOKEN", "should_be_cleared");
+        apply_minimal_child_environment(&mut cmd);
+        let envs: Vec<_> = cmd
+            .as_std()
+            .get_envs()
+            .map(|(k, _)| k.to_string_lossy().into_owned())
+            .collect();
+        assert!(!envs.iter().any(|k| k == "YQ_SECRET_TOKEN"));
+        for k in &envs {
+            assert!(
+                CHILD_ENV_ALLOWLIST.contains(&k.as_str()),
+                "unexpected env var forwarded: {k}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_mismatched_response_id() {
+        #[cfg(not(windows))]
+        let command = [
+            "sh",
+            "-c",
+            r#"read -r _line; echo '{"jsonrpc":"2.0","id":999,"result":"wrong"}'"#,
+        ]
+        .map(str::to_owned);
+        #[cfg(windows)]
+        let command = [
+            "powershell.exe",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "$null = [Console]::ReadLine(); \
+             [Console]::WriteLine((@{jsonrpc='2.0';id=999;result='wrong'} | ConvertTo-Json -Compress))",
+        ]
+        .map(str::to_owned);
+
+        let mut plugin = ProcessPlugin::spawn("bad_id", &command).await.unwrap();
+        let err = plugin.call(RpcRequest::describe(1)).await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ProcessError::IdMismatch {
+                    expected: 1,
+                    got: 999
+                }
+            ),
+            "got {err:?}"
+        );
+        let _ = plugin.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn times_out_unresponsive_plugin() {
+        #[cfg(not(windows))]
+        let command = ["sh", "-c", "sleep 5"].map(str::to_owned);
+        #[cfg(windows)]
+        let command = ["cmd", "/C", "ping -n 6 127.0.0.1 >nul"].map(str::to_owned);
+
+        let mut plugin = ProcessPlugin::spawn("hang", &command).await.unwrap();
+        let err = plugin
+            .call_with_timeout(RpcRequest::describe(1), Duration::from_millis(120))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ProcessError::Timeout(_)), "got {err:?}");
+        let _ = plugin.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn rejects_oversized_stdout_line() {
+        #[cfg(not(windows))]
+        let command = [
+            "sh",
+            "-c",
+            "read -r _line; head -c 2200000 /dev/zero | tr '\\0' 'x'; echo",
+        ]
+        .map(str::to_owned);
+        #[cfg(windows)]
+        let command = [
+            "powershell.exe",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "$null = [Console]::ReadLine(); [Console]::WriteLine('x' * 2200000)",
+        ]
+        .map(str::to_owned);
+
+        let mut plugin = ProcessPlugin::spawn("chatty", &command).await.unwrap();
+        let err = plugin
+            .call_with_timeout(RpcRequest::describe(1), Duration::from_secs(10))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ProcessError::ResponseTooLarge(_)),
+            "got {err:?}"
+        );
+        let _ = plugin.shutdown().await;
     }
 }

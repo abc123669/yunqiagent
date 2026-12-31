@@ -6,19 +6,33 @@
 //!
 //! 解耦要点：本模块**只做协议收发**，不含任何 QQ 业务逻辑（路由/权限/格式在 yq-qq）。
 
-use std::{net::SocketAddr, time::Duration};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use futures_util::{SinkExt, StreamExt};
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 use tokio_tungstenite::tungstenite::{
     Message as WsMessage,
     handshake::server::{ErrorResponse, Request, Response},
     http::{StatusCode, header},
     protocol::WebSocketConfig,
 };
+
+const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const WS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_WS_MESSAGE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_WS_FRAME_BYTES: usize = 2 * 1024 * 1024;
+const MAX_PENDING_HANDSHAKES: usize = 16;
+
+fn default_ws_config() -> WebSocketConfig {
+    WebSocketConfig {
+        max_message_size: Some(MAX_WS_MESSAGE_BYTES),
+        max_frame_size: Some(MAX_WS_FRAME_BYTES),
+        ..Default::default()
+    }
+}
 
 use crate::protocol::{Action, ApiResponse, Event};
 
@@ -136,9 +150,13 @@ async fn forward_loop(
         }
     }
 
-    let (ws_stream, _) = tokio_tungstenite::connect_async(request)
-        .await
-        .with_context(|| format!("无法连接正向 WS: {}", console_text(url)))?;
+    let (ws_stream, _) = tokio::time::timeout(
+        WS_CONNECT_TIMEOUT,
+        tokio_tungstenite::connect_async_with_config(request, Some(default_ws_config()), false),
+    )
+    .await
+    .with_context(|| format!("连接正向 WS 超时: {}", console_text(url)))?
+    .with_context(|| format!("无法连接正向 WS: {}", console_text(url)))?;
     tracing::info!("正向 WS 已连接: {}", console_text(url));
 
     let (mut write, mut read) = ws_stream.split();
@@ -186,6 +204,8 @@ fn authorized(request: &Request, token: Option<&str>) -> bool {
 
 /// Serve one authenticated adapter at a time. Closing either half releases
 /// the connection even when the action queue is empty.
+///
+/// 握手任务在独立 task 中并发且受数量上限约束，避免慢速 TCP 对端阻塞重连监听。
 async fn reverse_loop(
     listener: TcpListener,
     token: Option<String>,
@@ -193,31 +213,59 @@ async fn reverse_loop(
     mut action_rx: ActionStream,
 ) -> Result<()> {
     tracing::info!(address = %listener.local_addr()?, "反向 WS 服务已监听");
+    let (ready_tx, mut ready_rx) = mpsc::channel(8);
+    let handshake_permits = Arc::new(Semaphore::new(MAX_PENDING_HANDSHAKES));
+
     loop {
-        let (stream, peer) = listener.accept().await?;
-        // Tungstenite fixes the callback error type.
-        #[allow(clippy::result_large_err)]
-        let validate = |request: &Request, response: Response| {
-            if authorized(request, token.as_deref()) {
-                return Ok(response);
+        let mut socket = loop {
+            tokio::select! {
+                accepted = listener.accept() => {
+                    let (stream, peer) = accepted?;
+                    let Ok(permit) = Arc::clone(&handshake_permits).try_acquire_owned() else {
+                        tracing::debug!(%peer, "OneBot reverse handshake capacity full");
+                        drop(stream);
+                        continue;
+                    };
+                    let token = token.clone();
+                    let ready_tx = ready_tx.clone();
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        // Tungstenite fixes the callback error type.
+                        #[allow(clippy::result_large_err)]
+                        let validate = |request: &Request, response: Response| {
+                            if authorized(request, token.as_deref()) {
+                                return Ok(response);
+                            }
+                            let mut denied = ErrorResponse::new(None);
+                            *denied.status_mut() = StatusCode::UNAUTHORIZED;
+                            Err(denied)
+                        };
+                        let handshake = tokio::time::timeout(
+                            WS_HANDSHAKE_TIMEOUT,
+                            tokio_tungstenite::accept_hdr_async_with_config(
+                                stream,
+                                validate,
+                                Some(default_ws_config()),
+                            ),
+                        )
+                        .await;
+                        match handshake {
+                            Ok(Ok(socket)) => {
+                                let _ = ready_tx.send(socket).await;
+                            }
+                            _ => {
+                                tracing::debug!(%peer, "OneBot reverse handshake rejected");
+                            }
+                        }
+                    });
+                }
+                maybe_socket = ready_rx.recv() => {
+                    let Some(socket) = maybe_socket else {
+                        return Ok(());
+                    };
+                    break socket;
+                }
             }
-            let mut denied = ErrorResponse::new(None);
-            *denied.status_mut() = StatusCode::UNAUTHORIZED;
-            Err(denied)
-        };
-        let config = WebSocketConfig {
-            max_message_size: Some(2 * 1024 * 1024),
-            max_frame_size: Some(2 * 1024 * 1024),
-            ..Default::default()
-        };
-        let handshake = tokio::time::timeout(
-            Duration::from_secs(5),
-            tokio_tungstenite::accept_hdr_async_with_config(stream, validate, Some(config)),
-        )
-        .await;
-        let Ok(Ok(mut socket)) = handshake else {
-            tracing::debug!(%peer, "OneBot reverse handshake rejected");
-            continue;
         };
 
         loop {
@@ -319,5 +367,46 @@ mod tests {
             console_text("ws://127.0.0.1:8080/onebot"),
             "ws://127.0.0.1:8080/onebot"
         );
+    }
+
+    #[tokio::test]
+    async fn slow_peer_handshake_does_not_block_valid_client() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("ws://{addr}");
+        let (events, mut receiver) = mpsc::channel(4);
+        let (_sender, actions) = mpsc::channel(4);
+        let token = "ephemeral-test-token";
+        let server = tokio::spawn(reverse_loop(listener, Some(token.into()), events, actions));
+
+        // 慢速 TCP 对端只建连不发 HTTP 升级请求（不触发 5s 超时阻塞）
+        let _stalled_peer = tokio::net::TcpStream::connect(addr).await.unwrap();
+
+        let mut request = url.as_str().into_client_request().unwrap();
+        request.headers_mut().insert(
+            header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        let (mut client, _) = tokio::time::timeout(
+            Duration::from_secs(1),
+            tokio_tungstenite::connect_async(request),
+        )
+        .await
+        .expect("slow peer must not block valid client handshake")
+        .unwrap();
+
+        let event =
+            serde_json::json!({"post_type":"message","user_id":42,"message_type":"private"});
+        client
+            .send(WsMessage::Text(event.to_string()))
+            .await
+            .unwrap();
+        let received = tokio::time::timeout(Duration::from_secs(1), receiver.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(received.user_id, Some(42));
+        client.close(None).await.unwrap();
+        server.abort();
     }
 }

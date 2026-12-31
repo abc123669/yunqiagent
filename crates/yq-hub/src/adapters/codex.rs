@@ -215,6 +215,12 @@ fn extract_agent_message(value: &Value) -> String {
     String::new()
 }
 
+const MAX_STDOUT_LINE_BYTES: usize = 1024 * 1024;
+const EVENT_LIMIT: usize = 2048;
+const FINAL_TEXT_LIMIT: usize = 512 * 1024;
+const MAX_TERMINAL_RUNS: usize = 64;
+const TERMINAL_RUN_TTL_SECS: i64 = 3600;
+
 /// 一次运行的内部记录：泵协程与查询路径共享。
 #[derive(Debug)]
 struct RunRecord {
@@ -222,6 +228,7 @@ struct RunRecord {
     session_id: Option<String>,
     exit_code: Option<i32>,
     last_output_at: Option<DateTime<Utc>>,
+    finished_at: Option<DateTime<Utc>>,
     /// executor-local 事件缓冲：(local_seq 1-based, event)
     events: Vec<(u64, ExecutorEvent)>,
     final_text: String,
@@ -236,11 +243,109 @@ impl Default for RunRecord {
             session_id: None,
             exit_code: None,
             last_output_at: None,
+            finished_at: None,
             events: Vec::new(),
             final_text: String::new(),
             stream_failure: None,
         }
     }
+}
+
+fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+fn is_terminal_state(state: ExecutionState) -> bool {
+    matches!(
+        state,
+        ExecutionState::Completed | ExecutionState::Failed | ExecutionState::Cancelled
+    )
+}
+
+fn prune_terminal_runs(runs: &mut HashMap<ExecutionId, RunRecord>) {
+    let now = Utc::now();
+    let cutoff = now - chrono::Duration::seconds(TERMINAL_RUN_TTL_SECS);
+    runs.retain(|_, record| {
+        !is_terminal_state(record.state) || record.finished_at.is_none_or(|ts| ts >= cutoff)
+    });
+    let mut terminal: Vec<(ExecutionId, DateTime<Utc>)> = runs
+        .iter()
+        .filter(|(_, record)| is_terminal_state(record.state))
+        .map(|(id, record)| (*id, record.finished_at.unwrap_or(now)))
+        .collect();
+    if terminal.len() <= MAX_TERMINAL_RUNS {
+        return;
+    }
+    terminal.sort_by_key(|(_, finished_at)| *finished_at);
+    let to_remove = terminal.len() - MAX_TERMINAL_RUNS;
+    for (id, _) in terminal.into_iter().take(to_remove) {
+        runs.remove(&id);
+    }
+}
+
+fn push_record_event(record: &mut RunRecord, event: ExecutorEvent) {
+    let is_terminal = matches!(
+        event,
+        ExecutorEvent::Completed { .. } | ExecutorEvent::Failed { .. }
+    );
+    if is_terminal || record.events.len() < EVENT_LIMIT.saturating_sub(1) {
+        let seq = record.events.last().map_or(1, |(seq, _)| seq + 1);
+        record.events.push((seq, event));
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum BoundedLine {
+    Line(String),
+    TooLong,
+    Eof,
+}
+
+async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::io::Result<BoundedLine> {
+    let mut buf = Vec::new();
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(BoundedLine::Eof);
+            }
+            break;
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let to_take = pos + 1;
+            if buf.len() + pos > max_bytes {
+                reader.consume(to_take);
+                return Ok(BoundedLine::TooLong);
+            }
+            buf.extend_from_slice(&available[..pos]);
+            reader.consume(to_take);
+            if buf.last() == Some(&b'\r') {
+                buf.pop();
+            }
+            break;
+        }
+        if buf.len() + available.len() > max_bytes {
+            let len = available.len();
+            reader.consume(len);
+            return Ok(BoundedLine::TooLong);
+        }
+        buf.extend_from_slice(available);
+        let len = available.len();
+        reader.consume(len);
+    }
+    Ok(BoundedLine::Line(
+        String::from_utf8_lossy(&buf).into_owned(),
+    ))
 }
 
 /// Codex CLI 适配器。
@@ -369,15 +474,19 @@ impl CodexAdapter {
                 message: "stderr 管道缺失".into(),
             })?;
 
-        self.runs.lock().await.insert(
-            execution_id,
-            RunRecord {
-                state: ExecutionState::Running,
-                session_id: resume_session_id.map(str::to_string),
-                last_output_at: Some(Utc::now()),
-                ..Default::default()
-            },
-        );
+        {
+            let mut guard = self.runs.lock().await;
+            prune_terminal_runs(&mut guard);
+            guard.insert(
+                execution_id,
+                RunRecord {
+                    state: ExecutionState::Running,
+                    session_id: resume_session_id.map(str::to_string),
+                    last_output_at: Some(Utc::now()),
+                    ..Default::default()
+                },
+            );
+        }
         if let Some(pid) = child.id() {
             self.pids.lock().await.insert(execution_id, pid);
         }
@@ -385,6 +494,7 @@ impl CodexAdapter {
 
         let runs = Arc::clone(&self.runs);
         let children = Arc::clone(&self.children);
+        let pids = Arc::clone(&self.pids);
         let deadline_seconds = request
             .task
             .timeout_seconds
@@ -396,6 +506,7 @@ impl CodexAdapter {
             stderr,
             runs,
             children,
+            pids,
             deadline_seconds,
         ));
 
@@ -430,10 +541,11 @@ async fn pump(
     stderr: tokio::process::ChildStderr,
     runs: Arc<Mutex<HashMap<ExecutionId, RunRecord>>>,
     children: Arc<Mutex<HashMap<ExecutionId, Child>>>,
+    pids: Arc<Mutex<HashMap<ExecutionId, u32>>>,
     deadline_seconds: u64,
 ) {
     let stderr_task = tokio::spawn(read_capped(stderr, 64 * 1024));
-    let mut lines = BufReader::new(stdout).lines();
+    let mut reader = BufReader::new(stdout);
     let deadline = tokio::time::sleep(std::time::Duration::from_secs(deadline_seconds));
     tokio::pin!(deadline);
     let mut timed_out = false;
@@ -445,17 +557,8 @@ async fn pump(
                 kill(&children, execution_id).await;
                 break;
             }
-            line = lines.next_line() => match line {
-                Ok(Some(line)) => {
-                    // 超长行视为协议异常（对齐 runner.rs 1MB 上限），保守杀。
-                    if line.len() > 1024 * 1024 {
-                        push_event(&runs, execution_id, ExecutorEvent::Failed {
-                            class: "invalid_structured_output".into(),
-                            message: "line exceeds 1 MiB".into(),
-                        }, None).await;
-                        kill(&children, execution_id).await;
-                        break;
-                    }
+            line = read_bounded_line(&mut reader, MAX_STDOUT_LINE_BYTES) => match line {
+                Ok(BoundedLine::Line(line)) => {
                     let mut guard = runs.lock().await;
                     let record = guard.entry(execution_id).or_default();
                     let mut st = CodexStreamState {
@@ -465,7 +568,11 @@ async fn pump(
                     };
                     let outcome = map_codex_line(&line, &mut st);
                     record.session_id = st.session_id.clone().or(record.session_id.take());
-                    record.final_text = st.final_text;
+                    record.final_text = if st.final_text.len() > FINAL_TEXT_LIMIT {
+                        truncate_utf8_bytes(&st.final_text, FINAL_TEXT_LIMIT).to_string()
+                    } else {
+                        st.final_text
+                    };
                     record.stream_failure = st.stream_failure;
                     drop(guard);
                     let now = Utc::now();
@@ -473,7 +580,16 @@ async fn pump(
                         push_event(&runs, execution_id, event, Some(now)).await;
                     }
                 }
-                Ok(None) => break,
+                Ok(BoundedLine::TooLong) => {
+                    // 超长行视为协议异常（对齐 runner.rs 1MB 上限），保守杀。
+                    push_event(&runs, execution_id, ExecutorEvent::Failed {
+                        class: "invalid_structured_output".into(),
+                        message: "line exceeds 1 MiB".into(),
+                    }, None).await;
+                    kill(&children, execution_id).await;
+                    break;
+                }
+                Ok(BoundedLine::Eof) => break,
                 Err(_) => {
                     push_event(&runs, execution_id, ExecutorEvent::Failed {
                         class: "io_error".into(),
@@ -546,43 +662,49 @@ async fn pump(
     };
     let stderr_bytes = stderr_task.await.unwrap_or_default();
     let stderr_tail = String::from_utf8_lossy(&stderr_bytes).to_string();
+    pids.lock().await.remove(&execution_id);
 
     let mut guard = runs.lock().await;
     if let Some(record) = guard.get_mut(&execution_id) {
         record.exit_code = exit_code;
         record.last_output_at = Some(Utc::now());
         match record.state {
-            ExecutionState::Cancelled => {} // cancel() 已定性
+            ExecutionState::Cancelled => {
+                record.finished_at.get_or_insert_with(Utc::now);
+            } // cancel() 已定性
             _ if timed_out => {
                 record.state = ExecutionState::Failed;
-                record.events.push((
-                    record.events.len() as u64 + 1,
+                record.finished_at.get_or_insert_with(Utc::now);
+                push_record_event(
+                    record,
                     ExecutorEvent::Failed {
                         class: "timeout".into(),
                         message: format!("exceeded {deadline_seconds}s deadline"),
                     },
-                ));
+                );
             }
             _ => {
                 let code = exit_code.unwrap_or(1);
                 if let Some(message) = record.stream_failure.clone() {
                     // 流已经报过错。即使退出码是 0，也不能记成成功。
                     record.state = ExecutionState::Failed;
-                    record.events.push((
-                        record.events.len() as u64 + 1,
+                    record.finished_at.get_or_insert_with(Utc::now);
+                    push_record_event(
+                        record,
                         ExecutorEvent::Failed {
                             class: "model_or_tool_error".into(),
                             message,
                         },
-                    ));
+                    );
                 } else {
                     record.state = if code == 0 {
                         ExecutionState::Completed
                     } else {
                         ExecutionState::Failed
                     };
-                    record.events.push((
-                        record.events.len() as u64 + 1,
+                    record.finished_at.get_or_insert_with(Utc::now);
+                    push_record_event(
+                        record,
                         ExecutorEvent::Completed {
                             exit_code: code,
                             summary: if code == 0 {
@@ -594,11 +716,12 @@ async fn pump(
                                 )
                             },
                         },
-                    ));
+                    );
                 }
             }
         }
     }
+    prune_terminal_runs(&mut guard);
 }
 
 async fn push_event(
@@ -615,9 +738,9 @@ async fn push_event(
     }
     if matches!(event, ExecutorEvent::Failed { .. }) {
         record.state = ExecutionState::Failed;
+        record.finished_at.get_or_insert_with(Utc::now);
     }
-    let seq = record.events.len() as u64 + 1;
-    record.events.push((seq, event));
+    push_record_event(record, event);
 }
 
 async fn kill(children: &Arc<Mutex<HashMap<ExecutionId, Child>>>, execution_id: ExecutionId) {
@@ -720,8 +843,10 @@ impl AgentExecutor for CodexAdapter {
             ) {
                 record.state = ExecutionState::Cancelled;
             }
+            record.finished_at.get_or_insert_with(Utc::now);
         }
         kill(&self.children, execution_id).await;
+        self.pids.lock().await.remove(&execution_id);
         Ok(())
     }
 
@@ -955,6 +1080,109 @@ mod tests {
             matches!(error, ExecutorError::RecoveryUnsupported { .. }),
             "{error:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn read_bounded_line_rejects_oversized_line_without_unbounded_buffering() {
+        let mut data = Vec::new();
+        data.extend_from_slice(b"{\"type\":\"turn.completed\"}\r\n");
+        data.extend(std::iter::repeat_n(b'x', 1024));
+        data.push(b'\n');
+
+        let mut reader = BufReader::with_capacity(64, std::io::Cursor::new(data));
+        assert_eq!(
+            read_bounded_line(&mut reader, 128).await.unwrap(),
+            BoundedLine::Line("{\"type\":\"turn.completed\"}".into())
+        );
+        assert_eq!(
+            read_bounded_line(&mut reader, 128).await.unwrap(),
+            BoundedLine::TooLong
+        );
+
+        let exact = format!("{}\n", "a".repeat(128));
+        let mut exact_reader =
+            BufReader::with_capacity(64, std::io::Cursor::new(exact.into_bytes()));
+        assert_eq!(
+            read_bounded_line(&mut exact_reader, 128).await.unwrap(),
+            BoundedLine::Line("a".repeat(128))
+        );
+        assert_eq!(
+            read_bounded_line(&mut exact_reader, 128).await.unwrap(),
+            BoundedLine::Eof
+        );
+    }
+
+    #[test]
+    fn push_record_event_caps_non_terminal_events_and_keeps_terminal_event() {
+        let mut record = RunRecord::default();
+        for i in 0..(EVENT_LIMIT + 50) {
+            push_record_event(
+                &mut record,
+                ExecutorEvent::Progress {
+                    summary: format!("step-{i}"),
+                },
+            );
+        }
+        assert_eq!(record.events.len(), EVENT_LIMIT - 1);
+        push_record_event(
+            &mut record,
+            ExecutorEvent::Completed {
+                exit_code: 0,
+                summary: "done".into(),
+            },
+        );
+        assert_eq!(record.events.len(), EVENT_LIMIT);
+        assert!(matches!(
+            record.events.last(),
+            Some((_, ExecutorEvent::Completed { exit_code: 0, .. }))
+        ));
+    }
+
+    #[test]
+    fn prune_terminal_runs_evicts_expired_and_excess_terminal_entries_only() {
+        let mut runs = HashMap::new();
+        let active_id = Uuid::new_v4();
+        runs.insert(
+            active_id,
+            RunRecord {
+                state: ExecutionState::Running,
+                ..Default::default()
+            },
+        );
+        let expired_id = Uuid::new_v4();
+        runs.insert(
+            expired_id,
+            RunRecord {
+                state: ExecutionState::Completed,
+                finished_at: Some(
+                    Utc::now() - chrono::Duration::seconds(TERMINAL_RUN_TTL_SECS + 10),
+                ),
+                ..Default::default()
+            },
+        );
+        let now = Utc::now();
+        let mut ordered = Vec::new();
+        for i in 0..(MAX_TERMINAL_RUNS + 5) {
+            let id = Uuid::new_v4();
+            ordered.push(id);
+            runs.insert(
+                id,
+                RunRecord {
+                    state: ExecutionState::Failed,
+                    finished_at: Some(
+                        now - chrono::Duration::seconds((MAX_TERMINAL_RUNS + 5 - i) as i64),
+                    ),
+                    ..Default::default()
+                },
+            );
+        }
+        prune_terminal_runs(&mut runs);
+        assert!(runs.contains_key(&active_id));
+        assert!(!runs.contains_key(&expired_id));
+        assert_eq!(runs.len(), 1 + MAX_TERMINAL_RUNS);
+        for old_id in &ordered[..5] {
+            assert!(!runs.contains_key(old_id));
+        }
     }
 }
 

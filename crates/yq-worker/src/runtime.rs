@@ -2,7 +2,12 @@
 #![allow(clippy::useless_conversion)]
 #![allow(clippy::assertions_on_constants)]
 
-use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, VecDeque},
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
@@ -50,6 +55,48 @@ pub(crate) struct SignalEffect {
     pub signaled_verification: bool,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct FinishedTaskMeta {
+    pub executor_id: String,
+    pub workdir: Option<PathBuf>,
+    pub lease_expires_at: DateTime<Utc>,
+    pub contact_lost_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Default)]
+pub(crate) struct FinishedTaskCache {
+    entries: HashMap<(TaskId, AttemptId, u64), FinishedTaskMeta>,
+    order: VecDeque<(TaskId, AttemptId, u64)>,
+}
+
+impl FinishedTaskCache {
+    const MAX_ENTRIES: usize = 256;
+
+    pub fn insert(&mut self, key: (TaskId, AttemptId, u64), meta: FinishedTaskMeta) {
+        if self.entries.insert(key, meta).is_none() {
+            self.order.push_back(key);
+            while self.entries.len() > Self::MAX_ENTRIES {
+                if let Some(oldest) = self.order.pop_front() {
+                    self.entries.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    pub fn get(&self, key: &(TaskId, AttemptId, u64)) -> Option<&FinishedTaskMeta> {
+        self.entries.get(key)
+    }
+
+    pub fn retain_not_finalized(&mut self, task_id: TaskId, lease_epoch: u64) {
+        self.entries
+            .retain(|(id, _, epoch), _| *id != task_id || *epoch != lease_epoch);
+        self.order
+            .retain(|(id, _, epoch)| *id != task_id || *epoch != lease_epoch);
+    }
+}
+
 pub type SharedSpool = Arc<Mutex<yq_distributed::spool::EventSpool>>;
 
 pub async fn run(config_path: PathBuf, local_only: bool) -> Result<()> {
@@ -64,6 +111,7 @@ pub async fn run(config_path: PathBuf, local_only: bool) -> Result<()> {
     let registration = build_registration(&config).await?;
     let (notify_tx, mut notify_rx) = mpsc::unbounded_channel::<RunnerSignal>();
     let mut active: HashMap<TaskId, ActiveTask> = HashMap::new();
+    let mut finished = FinishedTaskCache::default();
     let mut verifying = PendingVerifications::new();
     let mut retry = Duration::from_secs(1);
 
@@ -76,6 +124,7 @@ pub async fn run(config_path: PathBuf, local_only: bool) -> Result<()> {
             notify_tx.clone(),
             &mut notify_rx,
             &mut active,
+            &mut finished,
             &mut verifying,
         )
         .await
@@ -176,6 +225,7 @@ async fn connect_session(
     notify: mpsc::UnboundedSender<RunnerSignal>,
     notify_rx: &mut mpsc::UnboundedReceiver<RunnerSignal>,
     active: &mut HashMap<TaskId, ActiveTask>,
+    finished: &mut FinishedTaskCache,
     verifying: &mut PendingVerifications,
 ) -> Result<()> {
     let mut socket = connect_within_fence(&config.master_url, active, verifying).await?;
@@ -209,12 +259,17 @@ async fn connect_session(
         Ok(sequence) => sequence,
         Err(code) => return Err(RegistrationRejected(code).into()),
     };
-    spool.lock().await.acknowledge(acknowledged_seq)?;
-    let mut sent_through = acknowledged_seq;
+    let mut sent_through = {
+        let mut guard = spool.lock().await;
+        guard.acknowledge(acknowledged_seq)?;
+        guard.acknowledged_seq()
+    };
+    let mut in_flight_acks = 0usize;
     flush_outbox(
         &mut socket,
         &spool,
         &mut sent_through,
+        &mut in_flight_acks,
         active,
         verifying,
         true,
@@ -237,7 +292,7 @@ async fn connect_session(
             }
             _ = heartbeat.tick() => {
                 pending.retain(|_, offer| offer.lease_expires_at > Utc::now());
-                flush_outbox(&mut socket, &spool, &mut sent_through, active, verifying, true).await?;
+                flush_outbox(&mut socket, &spool, &mut sent_through, &mut in_flight_acks, active, verifying, true).await?;
                 let (last_acked, load) = {
                     let spool = spool.lock().await;
                     (spool.acknowledged_seq(), WorkerLoad { active_processes: (active.len() + pending.len()) as u16, max_processes: config.max_parallel })
@@ -256,20 +311,30 @@ async fn connect_session(
                     true,
                 ).await?;
                 send_lease_renewals(&mut socket, active, verifying, true).await?;
-                flush_outbox(&mut socket, &spool, &mut sent_through, active, verifying, true).await?;
+                flush_outbox(&mut socket, &spool, &mut sent_through, &mut in_flight_acks, active, verifying, true).await?;
             }
             Some(signal) = notify_rx.recv() => {
                 match signal {
                     RunnerSignal::Outbox => {
-                        flush_outbox(&mut socket, &spool, &mut sent_through, active, verifying, true).await?;
+                        flush_outbox(&mut socket, &spool, &mut sent_through, &mut in_flight_acks, active, verifying, true).await?;
                     }
                     RunnerSignal::Finished { task_id, attempt_id, lease_epoch } => {
                         if active.get(&task_id).is_some_and(|task| {
                             task.attempt_id == attempt_id && task.lease_epoch == lease_epoch
                         }) {
-                            active.remove(&task_id);
+                            if let Some(task) = active.remove(&task_id) {
+                                finished.insert(
+                                    (task_id, attempt_id, lease_epoch),
+                                    FinishedTaskMeta {
+                                        executor_id: task.executor_id,
+                                        workdir: task.workdir,
+                                        lease_expires_at: task.lease_expires_at,
+                                        contact_lost_at: task.contact_lost_at,
+                                    },
+                                );
+                            }
                         }
-                        flush_outbox(&mut socket, &spool, &mut sent_through, active, verifying, true).await?;
+                        flush_outbox(&mut socket, &spool, &mut sent_through, &mut in_flight_acks, active, verifying, true).await?;
                     }
                 }
             }
@@ -280,8 +345,13 @@ async fn connect_session(
                         let message: MasterMessage = serde_json::from_str(text.as_ref()).context("Master sent an invalid control message")?;
                         match message {
                             MasterMessage::AckEvents { worker_id, through_seq } if worker_id == config.worker_id => {
-                                spool.lock().await.acknowledge(through_seq)?;
-                                sent_through = sent_through.max(through_seq);
+                                let acked = {
+                                    let mut guard = spool.lock().await;
+                                    guard.acknowledge(through_seq)?;
+                                    guard.acknowledged_seq()
+                                };
+                                reconcile_ack_cursor(&mut sent_through, &mut in_flight_acks, acked);
+                                flush_outbox(&mut socket, &spool, &mut sent_through, &mut in_flight_acks, active, verifying, true).await?;
                             }
                             MasterMessage::Task(leased) => {
                                 let task_id = leased.request.task_id;
@@ -317,14 +387,20 @@ async fn connect_session(
                                 let std::collections::hash_map::Entry::Vacant(entry) =
                                     verifying.entry((task_id, attempt_id, lease_epoch)) else { continue; };
                                 let (cancel, mut cancelled) = oneshot::channel();
-                                let lease_expires_at = active
-                                    .get(&task_id)
+                                let active_match = active.get(&task_id).filter(|task| {
+                                    task.attempt_id == attempt_id && task.lease_epoch == lease_epoch
+                                });
+                                let finished_match = finished.get(&(task_id, attempt_id, lease_epoch));
+                                let lease_expires_at = active_match
                                     .map(|task| task.lease_expires_at)
+                                    .or_else(|| finished_match.map(|meta| meta.lease_expires_at))
                                     .unwrap_or_else(|| {
                                         Utc::now()
                                             + chrono::Duration::seconds(i64::from(LEASE_RENEWAL_SECONDS))
                                     });
-                                let contact_lost_at = active.get(&task_id).and_then(|task| task.contact_lost_at);
+                                let contact_lost_at = active_match
+                                    .and_then(|task| task.contact_lost_at)
+                                    .or_else(|| finished_match.and_then(|meta| meta.contact_lost_at));
                                 entry.insert(VerificationWatch {
                                     cancel: Some(cancel),
                                     lease_expires_at,
@@ -336,15 +412,47 @@ async fn connect_session(
                                 let notify = notify.clone();
                                 let worker_id = config.worker_id;
                                 let verification_policy = config.verification.clone();
-                                let executor_id = active.get(&task_id).map(|a| a.executor_id.clone()).unwrap_or_else(|| "codex-cli".into());
-                                let workdir = if workdir.is_empty() {
-                                    active.get(&task_id).and_then(|task| task.workdir.clone()).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()
-                                } else { workdir };
+                                let state_directory = config.state_directory.clone();
+                                let workspaces = config.workspaces.clone();
+                                let executor_id = active_match
+                                    .map(|task| task.executor_id.clone())
+                                    .or_else(|| finished_match.map(|meta| meta.executor_id.clone()))
+                                    .unwrap_or_else(|| "codex-cli".into());
+                                let raw_workdir = if workdir.trim().is_empty() {
+                                    active_match
+                                        .and_then(|task| task.workdir.clone())
+                                        .or_else(|| finished_match.and_then(|meta| meta.workdir.clone()))
+                                        .map(|p| p.to_string_lossy().into_owned())
+                                        .unwrap_or_default()
+                                } else {
+                                    workdir
+                                };
                                 tokio::spawn(async move {
-                                    if workdir.is_empty() {
-                                        let _ = emit_verification_failure(&spool, &notify, worker_id, task_id, attempt_id, lease_epoch, executor_id).await;
-                                        return;
-                                    }
+                                    let verified_workdir = match validate_verify_workdir(
+                                        &state_directory,
+                                        &workspaces,
+                                        &raw_workdir,
+                                    ) {
+                                        Ok(path) => path,
+                                        Err(err) => {
+                                            tracing::warn!(
+                                                correlation_id=%task_id,
+                                                trace_id=%attempt_id,
+                                                "rejected unsafe or invalid verification workdir: {err:#}"
+                                            );
+                                            let _ = emit_verification_failure(
+                                                &spool,
+                                                &notify,
+                                                worker_id,
+                                                task_id,
+                                                attempt_id,
+                                                lease_epoch,
+                                                executor_id,
+                                            )
+                                            .await;
+                                            return;
+                                        }
+                                    };
                                     let outcome = tokio::select! {
                                         biased;
                                         Ok(kind) = &mut cancelled => {
@@ -358,7 +466,7 @@ async fn connect_session(
                                                 ).await,
                                             }
                                         }
-                                        result = runner::verify_task(task_id, attempt_id, lease_epoch, PathBuf::from(workdir),
+                                        result = runner::verify_task(task_id, attempt_id, lease_epoch, verified_workdir,
                                             spec, verification_policy, worker_id, executor_id.clone(),
                                             spool.clone(), notify.clone()) => {
                                             if result.is_err() {
@@ -412,6 +520,7 @@ async fn connect_session(
                                 if active.get(&task_id).is_some_and(|task| task.lease_epoch == lease_epoch) {
                                     active.remove(&task_id);
                                 }
+                                finished.retain_not_finalized(task_id, lease_epoch);
                                 verifying.retain(|(id, _, epoch), _| *id != task_id || *epoch != lease_epoch);
                             }
                             MasterMessage::NoTaskAvailable { .. } => {}
@@ -568,35 +677,90 @@ async fn send_lease_renewals(
     Ok(())
 }
 
+fn strip_verbatim_prefix(raw: &str) -> &str {
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        if rest.starts_with(r"UNC\") {
+            return raw;
+        }
+        return rest;
+    }
+    raw
+}
+
+pub(crate) fn validate_verify_workdir(
+    state_directory: &Path,
+    workspaces: &[crate::config::WorkerWorkspace],
+    raw_workdir: &str,
+) -> Result<PathBuf> {
+    let trimmed = strip_verbatim_prefix(raw_workdir.trim());
+    if trimmed.is_empty() {
+        anyhow::bail!("verification workdir is empty");
+    }
+    let path = Path::new(trimmed);
+    if !path.is_absolute() {
+        anyhow::bail!("verification workdir must be an absolute path");
+    }
+    let worktrees_root = state_directory.join("worktrees");
+    if worktrees_root.is_dir() {
+        if let (Ok(canonical_root), Ok(confined)) = (
+            yq_distributed::confine_path(&worktrees_root, Path::new("")),
+            yq_distributed::confine_path(&worktrees_root, path),
+        ) {
+            if confined != canonical_root && confined.is_dir() {
+                return Ok(confined);
+            }
+        }
+    }
+    for workspace in workspaces {
+        if let Ok(confined) = yq_distributed::confine_path(&workspace.local_path, path) {
+            if confined.is_dir() {
+                return Ok(confined);
+            }
+        }
+    }
+    anyhow::bail!("verification workdir escapes Worker worktrees and configured workspaces")
+}
+
+fn reconcile_ack_cursor(sent_through: &mut u64, in_flight_acks: &mut usize, acked: u64) {
+    *in_flight_acks = in_flight_acks.saturating_sub(1);
+    if *in_flight_acks == 0 && acked < *sent_through {
+        *sent_through = acked;
+    } else {
+        *sent_through = (*sent_through).max(acked);
+    }
+}
+
 async fn flush_outbox(
     socket: &mut tokio_tungstenite::WebSocketStream<
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
     >,
     spool: &SharedSpool,
     sent_through: &mut u64,
+    in_flight_acks: &mut usize,
     active: &mut HashMap<TaskId, ActiveTask>,
     verifying: &mut PendingVerifications,
     connected: bool,
 ) -> Result<()> {
-    let events = spool.lock().await.pending(128)?;
-    let events: Vec<_> = events
-        .into_iter()
-        .filter(|event| event.worker_seq > *sent_through)
-        .collect();
-    if events.is_empty() {
-        return Ok(());
+    loop {
+        let events = spool.lock().await.pending_after(*sent_through, 128)?;
+        if events.is_empty() {
+            return Ok(());
+        }
+        let through = events.last().unwrap().worker_seq;
+        if through <= *sent_through {
+            return Ok(());
+        }
+        send_frame(
+            socket,
+            WsMessage::Text(serde_json::to_string(&WorkerMessage::Events(events))?.into()),
+            active,
+            verifying,
+            connected,
+        )
+        .await?;
+        *sent_through = through;
+        *in_flight_acks = in_flight_acks.saturating_add(1);
     }
-    let through = events.last().unwrap().worker_seq;
-    send_frame(
-        socket,
-        WsMessage::Text(serde_json::to_string(&WorkerMessage::Events(events))?.into()),
-        active,
-        verifying,
-        connected,
-    )
-    .await?;
-    *sent_through = through;
-    Ok(())
 }
 
 /// Lease duration requested on every renewal. It must stay comfortably below
@@ -1300,5 +1464,165 @@ mod tests {
             true,
         );
         assert!(verifying[&(task_id, attempt_id, 2)].fenced);
+    }
+
+    #[test]
+    fn ack_cursor_reconciles_lagging_acks_and_preserves_in_flight_pipeline() {
+        let mut sent_through = 200;
+        let mut in_flight = 2;
+
+        // First in-flight ACK arrives for batch 1..=128 while 129..=200 is still in flight.
+        reconcile_ack_cursor(&mut sent_through, &mut in_flight, 128);
+        assert_eq!(in_flight, 1);
+        assert_eq!(sent_through, 200);
+
+        // Second ACK only reached 150 (e.g., Master hit a gap): now in_flight == 0 so rewind.
+        reconcile_ack_cursor(&mut sent_through, &mut in_flight, 150);
+        assert_eq!(in_flight, 0);
+        assert_eq!(sent_through, 150);
+    }
+
+    #[test]
+    fn finished_task_cache_preserves_executor_and_bounds_entries() {
+        let mut cache = FinishedTaskCache::default();
+        let task_id = Uuid::new_v4();
+        let attempt_id = Uuid::new_v4();
+        cache.insert(
+            (task_id, attempt_id, 3),
+            FinishedTaskMeta {
+                executor_id: "claude-code".into(),
+                workdir: Some(PathBuf::from("/tmp/worktree")),
+                lease_expires_at: Utc::now(),
+                contact_lost_at: None,
+            },
+        );
+        assert_eq!(
+            cache.get(&(task_id, attempt_id, 3)).unwrap().executor_id,
+            "claude-code"
+        );
+        for epoch in 10..300u64 {
+            cache.insert(
+                (Uuid::new_v4(), Uuid::new_v4(), epoch),
+                FinishedTaskMeta {
+                    executor_id: "hermes".into(),
+                    workdir: None,
+                    lease_expires_at: Utc::now(),
+                    contact_lost_at: None,
+                },
+            );
+        }
+        assert!(cache.entries.len() <= FinishedTaskCache::MAX_ENTRIES);
+        assert!(cache.get(&(task_id, attempt_id, 3)).is_none());
+    }
+
+    #[test]
+    fn verify_workdir_validation_allows_worktree_or_workspace_and_rejects_escapes() {
+        let root = std::env::temp_dir().join(format!("yq-verify-dir-{}", Uuid::new_v4()));
+        let state = root.join("state");
+        let worktree = state.join("worktrees").join("task-attempt");
+        let workspace = root.join("workspace");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let workspaces = vec![crate::config::WorkerWorkspace {
+            workspace_id: "ws".into(),
+            display_name: "ws".into(),
+            local_path: workspace.clone(),
+            git_remote_fingerprint: None,
+        }];
+
+        assert!(validate_verify_workdir(&state, &workspaces, &worktree.to_string_lossy()).is_ok());
+        assert!(validate_verify_workdir(&state, &workspaces, &workspace.to_string_lossy()).is_ok());
+        assert!(
+            validate_verify_workdir(
+                &state,
+                &workspaces,
+                &state.join("worktrees").to_string_lossy()
+            )
+            .is_err()
+        );
+        assert!(validate_verify_workdir(&state, &workspaces, &outside.to_string_lossy()).is_err());
+        assert!(validate_verify_workdir(&state, &workspaces, "relative/path").is_err());
+        assert!(validate_verify_workdir(&state, &workspaces, "").is_err());
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn flush_outbox_delivers_more_than_128_events_without_stalling() {
+        let root = std::env::temp_dir().join(format!("yq-outbox-flush-{}", Uuid::new_v4()));
+        let worker_id = yq_distributed::WorkerId::new_v4();
+        let task_id = TaskId::new_v4();
+        let spool = Arc::new(Mutex::new(
+            yq_distributed::spool::EventSpool::open(&root, worker_id).unwrap(),
+        ));
+        {
+            let mut guard = spool.lock().await;
+            for _ in 0..260 {
+                guard
+                    .append(TaskEvent {
+                        protocol_version: PROTOCOL_VERSION,
+                        event_id: EventId::new_v4(),
+                        task_id,
+                        worker_id,
+                        executor_id: Some("claude-code".into()),
+                        attempt_id: Some(Uuid::new_v4()),
+                        lease_epoch: 1,
+                        worker_seq: 0,
+                        occurred_at: Utc::now(),
+                        kind: TaskEventKind::AgentProgress,
+                        data: serde_json::json!({"phase": "burst"}),
+                    })
+                    .unwrap();
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let mut received_seqs = Vec::new();
+            while let Some(Ok(frame)) = ws.next().await {
+                if let WsMessage::Text(text) = frame {
+                    let msg: WorkerMessage = serde_json::from_str(text.as_ref()).unwrap();
+                    if let WorkerMessage::Events(batch) = msg {
+                        received_seqs.extend(batch.into_iter().map(|e| e.worker_seq));
+                        if received_seqs.len() >= 260 {
+                            break;
+                        }
+                    }
+                }
+            }
+            received_seqs
+        });
+
+        let (mut client, _) = connect_async(format!("ws://{addr}")).await.unwrap();
+        let mut active = HashMap::new();
+        let mut verifying = PendingVerifications::new();
+        let mut sent_through = 0u64;
+        let mut in_flight_acks = 0usize;
+
+        flush_outbox(
+            &mut client,
+            &spool,
+            &mut sent_through,
+            &mut in_flight_acks,
+            &mut active,
+            &mut verifying,
+            true,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(sent_through, 260);
+        assert_eq!(in_flight_acks, 3);
+        let received = server.await.unwrap();
+        assert_eq!(received, (1..=260).collect::<Vec<_>>());
+
+        let _ = client.close(None).await;
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

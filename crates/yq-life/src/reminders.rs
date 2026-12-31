@@ -57,12 +57,23 @@ pub fn parse_due_time(spec: &str, now: DateTime<Utc>) -> Result<DateTime<Utc>, S
         .or_else(|| lowered.strip_prefix('+'))
         .unwrap_or(&lowered)
         .trim();
-    if body.len() < 2 {
+    let Some((unit_idx, unit_char)) = body.char_indices().next_back() else {
+        return Err(format!(
+            "无法解析提醒时间 `{raw}`（示例：+15m / in 2h / RFC3339）"
+        ));
+    };
+    let num_part = &body[..unit_idx];
+    if num_part.trim().is_empty() {
         return Err(format!(
             "无法解析提醒时间 `{raw}`（示例：+15m / in 2h / RFC3339）"
         ));
     }
-    let (num_part, unit) = body.split_at(body.len() - 1);
+    let unit = &body[unit_idx..];
+    if !unit_char.is_ascii() {
+        return Err(format!(
+            "不支持的时间单位 `{unit}`（仅支持 s / m / h / d 或 RFC3339）"
+        ));
+    }
     let value: i64 = num_part
         .trim()
         .parse()
@@ -71,20 +82,22 @@ pub fn parse_due_time(spec: &str, now: DateTime<Utc>) -> Result<DateTime<Utc>, S
         return Err("提醒相对时长必须大于 0".into());
     }
     let delta = match unit {
-        "s" => ChronoDuration::seconds(value),
-        "m" => ChronoDuration::minutes(value),
-        "h" => ChronoDuration::hours(value),
-        "d" => ChronoDuration::days(value),
+        "s" => ChronoDuration::try_seconds(value),
+        "m" => ChronoDuration::try_minutes(value),
+        "h" => ChronoDuration::try_hours(value),
+        "d" => ChronoDuration::try_days(value),
         _ => {
             return Err(format!(
                 "不支持的时间单位 `{unit}`（仅支持 s / m / h / d 或 RFC3339）"
             ));
         }
-    };
+    }
+    .ok_or_else(|| "单次提醒跨度不能超过 365 天".to_string())?;
     if delta > ChronoDuration::days(365) {
         return Err("单次提醒跨度不能超过 365 天".into());
     }
-    Ok(now + delta)
+    now.checked_add_signed(delta)
+        .ok_or_else(|| "提醒时间超出有效范围".to_string())
 }
 
 /// 抢占后多久算「投递途中失联」。
@@ -729,6 +742,37 @@ mod tests {
         assert!(parse_due_time("-5m", now).is_err());
         assert!(parse_due_time("in 400d", now).is_err());
         assert!(parse_due_time("bogus", now).is_err());
+    }
+
+    #[test]
+    fn parse_due_time_rejects_multibyte_units_without_panicking() {
+        let now = DateTime::parse_from_rfc3339("2026-12-12T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        for spec in ["1分", "明", "+1秒", "in 2小时", "m", "+"] {
+            assert!(
+                parse_due_time(spec, now).is_err(),
+                "多字节或残缺时间串 `{spec}` 应返回 Err 而不是 panic"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_due_time_rejects_overflowing_durations_without_panicking() {
+        let now = DateTime::parse_from_rfc3339("2026-12-12T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        for spec in [
+            "999999999999d",
+            "9223372036854775807s",
+            "9223372036854775807m",
+            "9223372036854775807h",
+            "9223372036854775807d",
+        ] {
+            let err = parse_due_time(spec, now).expect_err("超大相对时长必须返回 Err");
+            assert!(err.contains("365 天"), "{spec}: {err}");
+        }
+        assert!(parse_due_time("+1s", DateTime::<Utc>::MAX_UTC).is_err());
     }
 
     #[test]

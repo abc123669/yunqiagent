@@ -1047,13 +1047,34 @@ async fn finish_quiet(pool: &PgPool, event: &Event, code: &str) -> Result<(), sq
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FailurePlan {
+    code: &'static str,
+    category: &'static str,
+    retryable: bool,
+    retry: bool,
+    preserve_attempt: bool,
+}
+
+fn plan_failure(attempt: i32, error: &CognitiveError) -> FailurePlan {
+    let (code, category, retryable) = error.disposition();
+    let preserve_attempt = matches!(error, CognitiveError::Foreground);
+    let retry = preserve_attempt || (retryable && attempt < 3);
+    FailurePlan {
+        code,
+        category,
+        retryable,
+        retry,
+        preserve_attempt,
+    }
+}
+
 async fn save_failure(
     pool: &PgPool,
     event: &Event,
     error: &CognitiveError,
 ) -> Result<(), sqlx::Error> {
-    let (code, category, retryable) = error.disposition();
-    let retry = retryable && event.attempt < 3;
+    let plan = plan_failure(event.attempt, error);
     // No raw provider body or tool arguments cross the persistence boundary.
     let root_cause = match error {
         CognitiveError::Store(sqlx::Error::Database(db)) => db.code().map(|c| c.into_owned()),
@@ -1062,27 +1083,36 @@ async fn save_failure(
     };
     let message = error.to_string();
     let diagnostic = OperationDiagnostic {
-        error_code: code,
-        category,
+        error_code: plan.code,
+        category: plan.category,
         correlation_id: event.correlation_id,
         trace_id: event.trace_id,
         root_cause,
-        retryable,
-        recovery: if retry {
+        retryable: plan.retryable,
+        recovery: if plan.retry {
             Recovery::RetryWithBudget
         } else {
             Recovery::Stop
         },
         user_message: &message,
     };
-    let delay = 5 * (1i32 << event.attempt) + i32::from(event.id.as_bytes()[0] % 5);
+    let shift = if plan.preserve_attempt {
+        event.attempt.saturating_sub(1)
+    } else {
+        event.attempt
+    }
+    .clamp(0, 10) as u32;
+    let delay = 5 * (1i32 << shift) + i32::from(event.id.as_bytes()[0] % 5);
     sqlx::query(
         "UPDATE cognitive_events SET status=$3,result_code=$4,diagnostic=$5,lease_until=NULL,
+             attempt=CASE WHEN $7 THEN GREATEST(attempt - 1, 0) ELSE attempt END,
              available_at=now()+make_interval(secs=>$6),finished_at=CASE WHEN $3='failed' THEN now() END
          WHERE id=$1 AND attempt=$2 AND status='running' AND lease_until>now()",
-    ).bind(event.id).bind(event.attempt).bind(if retry { "queued" } else { "failed" }).bind(code)
+    ).bind(event.id).bind(event.attempt).bind(if plan.retry { "queued" } else { "failed" }).bind(plan.code)
         .bind(json!(diagnostic))
-        .bind(f64::from(delay)).execute(pool).await?;
+        .bind(f64::from(delay))
+        .bind(plan.preserve_attempt)
+        .execute(pool).await?;
     Ok(())
 }
 
@@ -1423,5 +1453,26 @@ mod tests {
                 .unwrap(),
             2
         );
+    }
+
+    #[test]
+    fn foreground_preemption_never_burns_retry_budget() {
+        for attempt in [1, 2, 3] {
+            let plan = plan_failure(attempt, &CognitiveError::Foreground);
+            assert_eq!(plan.code, "COG_FOREGROUND");
+            assert!(plan.retry, "attempt={attempt} 仍应排队重试");
+            assert!(
+                plan.preserve_attempt,
+                "attempt={attempt} 应回退 attempt 计数"
+            );
+        }
+
+        let timeout_final = plan_failure(3, &CognitiveError::Timeout);
+        assert!(!timeout_final.retry);
+        assert!(!timeout_final.preserve_attempt);
+
+        let denied = plan_failure(1, &CognitiveError::ToolDenied);
+        assert!(!denied.retry);
+        assert!(!denied.preserve_attempt);
     }
 }

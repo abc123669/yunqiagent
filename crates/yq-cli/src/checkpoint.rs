@@ -118,17 +118,54 @@ pub struct CheckpointStore {
     file: Mutex<File>,
 }
 
+/// 校验检查点 `task_id`：必须非空且仅含单文件名安全字符 `[A-Za-z0-9_.-]`，
+/// 拒绝 `/`、`\`、`..`、NUL 等路径穿越字符。
+fn validate_task_id(task_id: &str) -> std::io::Result<()> {
+    if task_id.is_empty()
+        || task_id == "."
+        || task_id == ".."
+        || task_id.contains("..")
+        || !task_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("非法的检查点 task_id: {task_id:?}"),
+        ));
+    }
+    Ok(())
+}
+
 #[allow(dead_code)]
 impl CheckpointStore {
     /// 在 `dir` 下为 `task_id` 打开（或新建）检查点文件。
     ///
     /// 目录权限收紧到 0700，文件 0600（Windows 上由 ACL 尽力而为）。
     pub fn open(dir: impl AsRef<Path>, task_id: impl Into<String>) -> std::io::Result<Self> {
+        let task_id = task_id.into();
+        validate_task_id(&task_id)?;
         let dir = dir.as_ref().to_path_buf();
         std::fs::create_dir_all(&dir)?;
-        let task_id = task_id.into();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+        }
         let path = dir.join(format!("{task_id}.jsonl"));
-        let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        let mut opts = OpenOptions::new();
+        opts.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts.open(&path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        }
         Ok(Self {
             dir,
             task_id,
@@ -454,5 +491,44 @@ mod tests {
             "{}",
             loaded.completed_tools[0].arguments_preview
         );
+    }
+
+    #[test]
+    fn open_rejects_unsafe_task_ids_and_accepts_sanitized_keys() {
+        let dir = temp_dir("task-id-guard");
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../evil",
+            "..\\evil",
+            "a/b",
+            "a\\b",
+            "a..b",
+            "bad\0id",
+            "group:123",
+        ] {
+            let err = CheckpointStore::open(&dir, bad).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::InvalidInput,
+                "{bad:?} 应被拒绝"
+            );
+        }
+        assert!(CheckpointStore::open(&dir, "c2c_AA_bb-1.2").is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_enforces_0700_dir_and_0600_file_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("perms");
+        let store = CheckpointStore::open(&dir, "task-perms").unwrap();
+        let dir_mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        let file_mode = fs::metadata(store.path()).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        assert_eq!(file_mode, 0o600);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

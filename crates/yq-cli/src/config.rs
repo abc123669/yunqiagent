@@ -284,11 +284,31 @@ impl KenkinConfig {
     }
 }
 
+/// 根据传入的环境变量解析用户家目录（仅作测试与内部复用）。
+pub(crate) fn resolve_home_dir_from(
+    home: Option<std::ffi::OsString>,
+    #[allow(unused_variables)] userprofile: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    let home = home.filter(|v| !v.is_empty());
+    #[cfg(windows)]
+    let home = home.or_else(|| userprofile.filter(|v| !v.is_empty()));
+    home.map(PathBuf::from)
+}
+
+/// 解析用户家目录：`HOME` 非空优先，Windows 下回退 `USERPROFILE`。
+pub(crate) fn resolve_home_dir_opt() -> Option<PathBuf> {
+    resolve_home_dir_from(std::env::var_os("HOME"), std::env::var_os("USERPROFILE"))
+}
+
+/// 解析用户家目录，均缺失时回退 `.`。
+pub fn resolve_home_dir() -> PathBuf {
+    resolve_home_dir_opt().unwrap_or_else(|| PathBuf::from("."))
+}
+
 impl AppConfig {
     /// yunqiagent 配置目录：`~/.yunqiagent`。
     pub fn home_dir() -> PathBuf {
-        let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-        PathBuf::from(home).join(".yunqiagent")
+        resolve_home_dir().join(".yunqiagent")
     }
 
     /// 配置文件路径：`~/.yunqiagent/config.toml`。
@@ -589,5 +609,43 @@ timeout_secs = 120
         let text = cfg.to_toml_string();
         let parsed: AppConfig = toml::from_str(&text).expect("应能解析回来");
         assert!(!parsed.usage.enabled);
+    }
+
+    #[test]
+    fn home_dir_resolution_handles_empty_home_and_windows_userprofile() {
+        use std::ffi::OsString;
+
+        assert_eq!(
+            resolve_home_dir_from(
+                Some(OsString::from("/home/alice")),
+                Some(OsString::from("C:\\Users\\Alice")),
+            ),
+            Some(PathBuf::from("/home/alice"))
+        );
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                resolve_home_dir_from(None, Some(OsString::from("C:\\Users\\Alice"))),
+                Some(PathBuf::from("C:\\Users\\Alice"))
+            );
+            assert_eq!(
+                resolve_home_dir_from(
+                    Some(OsString::from("")),
+                    Some(OsString::from("C:\\Users\\Alice")),
+                ),
+                Some(PathBuf::from("C:\\Users\\Alice"))
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(
+                resolve_home_dir_from(None, Some(OsString::from("/Users/Fallback"))),
+                None
+            );
+        }
+        assert_eq!(
+            resolve_home_dir_from(Some(OsString::from("")), Some(OsString::from(""))),
+            None
+        );
     }
 }

@@ -68,5 +68,5 @@ if [ "$mode" = "release" ]; then
     build_flags+=(--release)
 fi
 
-echo "+ cargo ${build_flags[*]} ${cargo_args[*]:-}"
-exec cargo "${build_flags[@]}" "${cargo_args[@]:-}"
+echo "+ cargo ${build_flags[*]}${cargo_args[*]:+ ${cargo_args[*]}}"
+exec cargo "${build_flags[@]}" ${cargo_args[@]+"${cargo_args[@]}"}

@@ -1,4 +1,4 @@
-# yunqiagent 一条命令开始对话（Windows PowerShell）。
+﻿# yunqiagent 一条命令开始对话（Windows PowerShell）。
 #
 # 做四件事：找到二进制 → 起一个只监听 127.0.0.1 的 Postgres（Docker，带 pgvector）
 # → 跑数据库迁移 → 问你要模型 API 信息，然后进 REPL（或 -Tui）。
@@ -75,6 +75,11 @@ function Get-ContainerPassword {
     ($lines | Where-Object { $_ -like 'POSTGRES_PASSWORD=*' } | Select-Object -First 1) -replace '^POSTGRES_PASSWORD=', ''
 }
 
+function Test-ContainerRunning {
+    $running = docker inspect -f '{{.State.Running}}' $Container 2>$null
+    return ($LASTEXITCODE -eq 0 -and $running -eq 'true')
+}
+
 function Initialize-Db {
     if ($NoDb) {
         if (-not $env:DATABASE_URL) { Die '用了 -NoDb，但没有 $env:DATABASE_URL。例：$env:DATABASE_URL="postgres://用户:口令@127.0.0.1:5432/库名"' }
@@ -85,7 +90,14 @@ function Initialize-Db {
 
     $password = Get-ContainerPassword
     if ($password) {
-        Say "数据库：复用已有容器 $Container"
+        if (Test-ContainerRunning) {
+            Say "数据库：复用已有容器 $Container"
+        }
+        else {
+            Say "数据库：启动已有容器 $Container"
+            docker start $Container *> $null
+            if ($LASTEXITCODE -ne 0) { Die "docker start $Container 失败。看 docker logs $Container。" }
+        }
     }
     else {
         if ($env:POSTGRES_PASSWORD) { $password = $env:POSTGRES_PASSWORD } else { $password = New-RandomPassword }

@@ -70,13 +70,11 @@ impl Notifier {
     ///
     /// `what` 是「哪一步出错了」，`detail` 是具体原因。
     pub async fn error(&self, what: &str, detail: &str) {
-        let text = format!("⚠️ 出错了：{what}\n原因：{detail}");
+        let redacted_what = yq_redact::redact_secrets(what);
+        let redacted_detail = yq_redact::redact_secrets(detail);
+        let text = format!("⚠️ 出错了：{redacted_what}\n原因：{redacted_detail}");
         self.send(&text).await;
-        tracing::error!(
-            "已向用户报告错误 —— {}: {}",
-            what,
-            yq_redact::redact_secrets(detail)
-        );
+        tracing::error!("已向用户报告错误 —— {}: {}", redacted_what, redacted_detail);
     }
 
     /// Anti-OOC 场内错误上报：聊天面向用户输出符合人设的兜底话术，原始脱敏详情只进审计日志。
@@ -101,9 +99,10 @@ impl Notifier {
 
     /// 报告一个警告（降级但继续）。
     pub async fn warn(&self, text: &str) {
-        let text = format!("⚠️ {text}");
-        self.send(&text).await;
-        tracing::warn!("已向用户报告警告 —— {}", yq_redact::redact_secrets(&text));
+        let redacted = yq_redact::redact_secrets(text);
+        let formatted = format!("⚠️ {redacted}");
+        self.send(&formatted).await;
+        tracing::warn!("已向用户报告警告 —— {}", redacted);
     }
 
     /// 发送一条提示（不做任何包装，调用方自己写好）。
@@ -190,5 +189,13 @@ mod tests {
                 assert!((1..=10_000).contains(&s), "序号越界: {}", s);
             }
         }
+    }
+
+    #[test]
+    fn redacts_secrets_before_formatting_for_user() {
+        let raw_detail = "connect failed: postgres://yunqi:supersecret123@10.0.0.1:5432/db";
+        let redacted = yq_redact::redact_secrets(raw_detail);
+        assert!(!redacted.contains("supersecret123"), "{redacted}");
+        assert!(redacted.contains("[REDACTED]"), "{redacted}");
     }
 }

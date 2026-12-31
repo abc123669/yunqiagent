@@ -9,7 +9,7 @@
 //! 本模块维护插件生命周期状态机，并**在卸载时确保资源回收**
 //! （进程关停 / wasm 实例丢弃），不留悬挂副作用。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use crate::capability::CapabilitySet;
@@ -93,10 +93,15 @@ impl PluginRegistry {
 
     /// 扫描插件目录，发现所有 `*/plugin.toml`。
     ///
-    /// 对应「插件变化时重新解析依赖」——可随时重扫，无需重启 agent。
-    /// 返回本次新发现的数量。
+    /// 对应「插件变化时重新解析依赖」——可随时重扫，无需重启 agent：
+    ///   · 新插件加入注册表
+    ///   · 清单或目录发生变更的插件刷新清单并重置为 `Discovered`
+    ///   · 目录中已删除的插件从注册表裁剪
+    ///
+    /// 返回本次新发现或更新的数量。
     pub fn scan(&mut self) -> usize {
         let mut found = 0usize;
+        let mut seen = BTreeSet::new();
 
         let Ok(read_dir) = std::fs::read_dir(&self.dir) else {
             tracing::debug!("插件目录不存在或不可读: {}", self.dir.display());
@@ -116,8 +121,22 @@ impl PluginRegistry {
             match PluginManifest::from_file(&manifest_path) {
                 Ok(manifest) => {
                     let name = manifest.name.clone();
-                    if self.entries.contains_key(&name) {
-                        continue; // 已发现过
+                    seen.insert(name.clone());
+                    if let Some(existing) = self.entries.get_mut(&name) {
+                        if !manifests_equal(&existing.manifest, &manifest) || existing.dir != path {
+                            tracing::info!(
+                                "检测到插件变更，重新加载清单: {} v{}（{}）",
+                                name,
+                                manifest.version,
+                                manifest.kind
+                            );
+                            existing.manifest = manifest;
+                            existing.dir = path;
+                            existing.state = PluginState::Discovered;
+                            existing.error = None;
+                            found += 1;
+                        }
+                        continue;
                     }
                     tracing::info!(
                         "发现插件: {} v{}（{}）",
@@ -140,6 +159,17 @@ impl PluginRegistry {
                     tracing::warn!("插件清单解析失败（{}）: {}", manifest_path.display(), e);
                 }
             }
+        }
+
+        let removed: Vec<String> = self
+            .entries
+            .keys()
+            .filter(|name| !seen.contains(*name))
+            .cloned()
+            .collect();
+        for name in removed {
+            self.entries.remove(&name);
+            tracing::info!("插件已从目录移除，已从注册表清理: {}", name);
         }
 
         found
@@ -226,6 +256,24 @@ impl PluginRegistry {
         }
         out
     }
+}
+
+fn manifests_equal(a: &PluginManifest, b: &PluginManifest) -> bool {
+    a.name == b.name
+        && a.version == b.version
+        && a.author == b.author
+        && a.license == b.license
+        && a.description == b.description
+        && a.kind == b.kind
+        && a.command == b.command
+        && a.wasm_path == b.wasm_path
+        && a.permissions.file_paths == b.permissions.file_paths
+        && a.permissions.network_domains == b.permissions.network_domains
+        && a.permissions.commands == b.permissions.commands
+        && a.tools.len() == b.tools.len()
+        && a.tools.iter().zip(&b.tools).all(|(x, y)| {
+            x.name == y.name && x.description == y.description && x.input_schema == y.input_schema
+        })
 }
 
 #[cfg(test)]
@@ -332,6 +380,36 @@ mod tests {
         assert_eq!(entry.state, PluginState::Failed);
         assert_eq!(entry.error.as_deref(), Some("进程启动失败"));
         assert_eq!(reg.loaded_count(), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scan_reloads_modified_manifest_and_prunes_removed_plugin() {
+        let dir = tmp_dir("hot_reload");
+        write_plugin(&dir, "alpha", "");
+        write_plugin(&dir, "beta", "");
+
+        let mut reg = PluginRegistry::new(&dir);
+        assert_eq!(reg.scan(), 2);
+        reg.mark_loaded("alpha");
+        assert_eq!(reg.get("alpha").unwrap().state, PluginState::Loaded);
+
+        // 修改 alpha 清单（版本与工具变更）
+        let updated = "name = \"alpha\"\nversion = \"2.0.0\"\nkind = \"process\"\ncommand = [\"echo\"]\n[[tools]]\nname = \"new_tool\"\ndescription = \"updated\"\n";
+        fs::write(dir.join("alpha").join("plugin.toml"), updated).unwrap();
+        // 删除 beta 目录
+        fs::remove_dir_all(dir.join("beta")).unwrap();
+
+        let changed = reg.scan();
+        assert_eq!(changed, 1);
+        assert!(reg.get("beta").is_none(), "已删除插件应被裁剪");
+        let alpha = reg.get("alpha").unwrap();
+        assert_eq!(alpha.manifest.version, "2.0.0");
+        assert_eq!(alpha.state, PluginState::Discovered);
+        assert_eq!(alpha.tool_names(), vec!["new_tool"]);
+
+        // 再次扫描无变更返回 0
+        assert_eq!(reg.scan(), 0);
         let _ = fs::remove_dir_all(&dir);
     }
 }
