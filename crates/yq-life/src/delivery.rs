@@ -243,14 +243,13 @@ pub(super) async fn retry_due_candidates(
 ) -> Result<(), StoreError> {
     let day = scheduler::local_day(now);
     for candidate in store.pending_candidates(20).await? {
-        if let Some(outcome) = store.notification_outcome(candidate.id).await? {
-            if outcome != share_delivery::NotificationOutcome::Failed {
-                // 已有占坑时不再跑门禁：门禁可能把还在发送的候选改成丢弃。
-                // 明确失败仍走下面的 defer 和门禁，通过后才重领。
-                deliver_candidate(store, candidate.id, candidate.draft_text.clone(), sink, day)
-                    .await?;
-                continue;
-            }
+        if let Some(outcome) = store.notification_outcome(candidate.id).await?
+            && outcome != share_delivery::NotificationOutcome::Failed
+        {
+            // 已有占坑时不再跑门禁：门禁可能把还在发送的候选改成丢弃。
+            // 明确失败仍走下面的 defer 和门禁，通过后才重领。
+            deliver_candidate(store, candidate.id, candidate.draft_text.clone(), sink, day).await?;
+            continue;
         }
         if candidate.defer_until.is_some_and(|until| until > now) {
             continue;

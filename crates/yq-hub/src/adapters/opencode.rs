@@ -287,11 +287,10 @@ impl OpenCodeAdapter {
                             // 只关本地流；远端 session 无 kill 语义（诚实标注）。
                             // 不把状态改成 Cancelled：本地断流不能证明远端已停。
                             let mut guard = runs.lock().await;
-                            if let Some(record) = guard.get_mut(&execution_id) {
-                                if record.cancel_requested {
+                            if let Some(record) = guard.get_mut(&execution_id)
+                                && record.cancel_requested {
                                     record.state = ExecutionState::Cancelled;
                                 }
-                            }
                             break 'pump;
                         }
                         chunk = stream.next() => {

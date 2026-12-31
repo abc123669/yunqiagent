@@ -685,32 +685,32 @@ impl LlmClient {
                             if ev.usage.is_some() {
                                 stream_usage = ev.usage.clone();
                             }
-                            if let Some(text) = ev.delta_text() {
-                                if !text.is_empty() {
-                                    sent_any = true;
-                                    if tx
-                                        .send(TokenChunk {
-                                            text: text.to_string(),
-                                            is_final: false,
-                                            error: None,
-                                            error_class: None,
-                                            usage: None,
-                                            tool_calls: Vec::new(),
-                                            finish_reason: None,
-                                        })
-                                        .await
-                                        .is_err()
-                                    {
-                                        return; // 接收端关闭
-                                    }
+                            if let Some(text) = ev.delta_text()
+                                && !text.is_empty()
+                            {
+                                sent_any = true;
+                                if tx
+                                    .send(TokenChunk {
+                                        text: text.to_string(),
+                                        is_final: false,
+                                        error: None,
+                                        error_class: None,
+                                        usage: None,
+                                        tool_calls: Vec::new(),
+                                        finish_reason: None,
+                                    })
+                                    .await
+                                    .is_err()
+                                {
+                                    return; // 接收端关闭
                                 }
                             }
                             // 推理模型可能只流 reasoning_content：只要出现过推理，
                             // 就不能把「正文为空」当成失败终止（否则会误报）。
-                            if let Some(reasoning) = ev.delta_reasoning() {
-                                if !reasoning.is_empty() {
-                                    sent_any = true;
-                                }
+                            if let Some(reasoning) = ev.delta_reasoning()
+                                && !reasoning.is_empty()
+                            {
+                                sent_any = true;
                             }
                             // 原生工具调用增量：按 index 聚合，终止片统一下发。
                             // 曾完全忽略 `delta.tool_calls`，

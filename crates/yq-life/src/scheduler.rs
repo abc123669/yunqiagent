@@ -229,10 +229,10 @@ pub fn gate(input: &GateInput) -> GateVerdict {
     if input.consecutive_failures >= input.fail_backoff_at {
         return GateVerdict::Skip(ActivityOutcome::SkippedBudget);
     }
-    if let Some(q) = input.quiet {
-        if q.contains(input.minute_of_day) {
-            return GateVerdict::Skip(ActivityOutcome::SkippedDnd);
-        }
+    if let Some(q) = input.quiet
+        && q.contains(input.minute_of_day)
+    {
+        return GateVerdict::Skip(ActivityOutcome::SkippedDnd);
     }
     GateVerdict::Proceed
 }

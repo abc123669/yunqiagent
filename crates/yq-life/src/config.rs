@@ -225,25 +225,25 @@ impl LifeConfig {
                 _ => {}
             }
         }
-        if let Ok(v) = std::env::var("YQ_LIFE_INTERVAL_MIN") {
-            if let Ok(n) = v.trim().parse::<u64>() {
-                self.interval_minutes = n;
-            }
+        if let Ok(v) = std::env::var("YQ_LIFE_INTERVAL_MIN")
+            && let Ok(n) = v.trim().parse::<u64>()
+        {
+            self.interval_minutes = n;
         }
-        if let Ok(v) = std::env::var("YQ_LIFE_MODE") {
-            if crate::types::LifeMode::parse(v.trim()).is_some() {
-                self.mode = v.trim().to_string();
-            }
+        if let Ok(v) = std::env::var("YQ_LIFE_MODE")
+            && crate::types::LifeMode::parse(v.trim()).is_some()
+        {
+            self.mode = v.trim().to_string();
         }
-        if let Ok(v) = std::env::var("YQ_LIFE_CAP_SHARES") {
-            if let Ok(n) = v.trim().parse::<i32>() {
-                self.caps.shares = n;
-            }
+        if let Ok(v) = std::env::var("YQ_LIFE_CAP_SHARES")
+            && let Ok(n) = v.trim().parse::<i32>()
+        {
+            self.caps.shares = n;
         }
-        if let Ok(v) = std::env::var("YQ_LIFE_CAP_TOKENS") {
-            if let Ok(n) = v.trim().parse::<i64>() {
-                self.caps.tokens = n;
-            }
+        if let Ok(v) = std::env::var("YQ_LIFE_CAP_TOKENS")
+            && let Ok(n) = v.trim().parse::<i64>()
+        {
+            self.caps.tokens = n;
         }
     }
 

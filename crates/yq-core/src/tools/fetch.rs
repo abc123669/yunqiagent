@@ -133,15 +133,14 @@ impl FetchTool {
         };
         let ttl = self.cache_ttl;
         guard.entries.retain(|_, e| e.at.elapsed() < ttl);
-        if guard.entries.len() >= self.cache_capacity {
-            if let Some(oldest) = guard
+        if guard.entries.len() >= self.cache_capacity
+            && let Some(oldest) = guard
                 .entries
                 .iter()
                 .min_by_key(|(_, e)| e.at)
                 .map(|(k, _)| k.clone())
-            {
-                guard.entries.remove(&oldest);
-            }
+        {
+            guard.entries.remove(&oldest);
         }
         guard.entries.insert(
             url.to_string(),

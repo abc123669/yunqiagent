@@ -133,10 +133,10 @@ pub fn effective_mode(rhythm: &[types::RhythmRow], cfg: &LifeConfig) -> LifeMode
             if is_user != want_user_set {
                 continue;
             }
-            if let Some(s) = row.value.as_str() {
-                if let Some(m) = LifeMode::parse(s) {
-                    return m;
-                }
+            if let Some(s) = row.value.as_str()
+                && let Some(m) = LifeMode::parse(s)
+            {
+                return m;
             }
         }
     }
@@ -876,7 +876,7 @@ async fn run_once_core(
                 cfg.fetch_max_bytes,
                 cfg.fetch_timeout_secs,
             )
-            .map_err(|e| LifeError::Explore(e))?;
+            .map_err(LifeError::Explore)?;
             let round = explorer.explore(&refs).await;
             sources = round.sources();
             if round.pages.is_empty() {

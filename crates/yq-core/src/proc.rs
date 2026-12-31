@@ -32,12 +32,12 @@ pub(crate) fn contain(command: &mut Command) {
 pub(crate) fn kill_group(pid: u32) {
     #[cfg(unix)]
     {
-        if let Ok(pid) = i32::try_from(pid) {
-            if pid > 0 {
-                // SAFETY: contain() made this child the leader of its own process group.
-                unsafe {
-                    libc::kill(-pid, libc::SIGKILL);
-                }
+        if let Ok(pid) = i32::try_from(pid)
+            && pid > 0
+        {
+            // SAFETY: contain() made this child the leader of its own process group.
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
             }
         }
     }

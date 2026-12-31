@@ -123,17 +123,17 @@ async fn forward_loop(
         .into_client_request()
         .with_context(|| format!("构造 WS 请求失败: {}", console_text(url)))?;
 
-    if let Some(token) = bearer_token.as_deref() {
-        if !token.trim().is_empty() {
-            let value = format!("Bearer {}", token.trim());
-            request.headers_mut().insert(
-                "Authorization",
-                value
-                    .parse()
-                    .context("Authorization 头构造失败（token 含非法字符？）")?,
-            );
-            tracing::debug!("正向 WS 已附加 Authorization 头");
-        }
+    if let Some(token) = bearer_token.as_deref()
+        && !token.trim().is_empty()
+    {
+        let value = format!("Bearer {}", token.trim());
+        request.headers_mut().insert(
+            "Authorization",
+            value
+                .parse()
+                .context("Authorization 头构造失败（token 含非法字符？）")?,
+        );
+        tracing::debug!("正向 WS 已附加 Authorization 头");
     }
 
     let (ws_stream, _) = tokio_tungstenite::connect_async(request)
@@ -148,10 +148,10 @@ async fn forward_loop(
         while let Some(msg) = read.next().await {
             match msg {
                 Ok(WsMessage::Text(text)) => {
-                    if let Ok(ev) = serde_json::from_str::<Event>(&text) {
-                        if event_tx.send(ev).await.is_err() {
-                            break;
-                        }
+                    if let Ok(ev) = serde_json::from_str::<Event>(&text)
+                        && event_tx.send(ev).await.is_err()
+                    {
+                        break;
                     }
                 }
                 Ok(WsMessage::Close(_)) | Err(_) => break,
@@ -224,11 +224,10 @@ async fn reverse_loop(
             tokio::select! {
                 frame = socket.next() => match frame {
                     Some(Ok(WsMessage::Text(text))) => {
-                        if let Ok(event) = serde_json::from_str::<Event>(&text) {
-                            if event_tx.send(event).await.is_err() {
+                        if let Ok(event) = serde_json::from_str::<Event>(&text)
+                            && event_tx.send(event).await.is_err() {
                                 return Ok(());
                             }
-                        }
                     }
                     Some(Ok(WsMessage::Ping(payload))) => {
                         if socket.send(WsMessage::Pong(payload)).await.is_err() {
