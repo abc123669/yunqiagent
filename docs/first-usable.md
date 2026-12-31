@@ -23,7 +23,7 @@
 - 本机 HTTP 接口 `serve-api` 存在，但不是这条线的前提：默认只监听回环地址、必须带 `YQ_API_TOKEN`（至少 16 个字符），给手机端或脚本「说一句、拿一句」用；远程访问要么自己套 SSH 隧道，要么配 `--tls-cert` / `--tls-key` 走 TLS（配了才允许监听非回环地址）；请求按 `session` 标签限速（默认每分钟 120 次、突发 20 次，超了回 `429` 并带 `Retry-After`），一个写错的死循环不会把模型配额烧光。`serve` 是 OneBot11 WebSocket。`serve-official` 是 QQ 开放平台机器人。Hub 里 OpenCode 标成 `http`，是去连外部已经启动的 `opencode serve`（默认 `http://127.0.0.1:4096`）。那个端口不属于 `yunqiagent`。
 - 二进制包只含上面两个程序、许可证和说明，没有 Linux 图形桌面，也没有 Windows 图形客户端。`desktop-stdio` 仍在 `yunqiagent` 里，给已经另有 Windows 桌面客户端的人做 NDJSON 桥。旧的 [v0.2.18](https://github.com/abc123669/yunqiagent/releases/tag/v0.2.18) AppImage / exe 是另一条桌面源码，不要和这个包混用。台账开头说的「完整包」是当时的源码归档，不是这个发布。
 - `systemd/install-official.sh` 不要跑。它写死了旧主机路径，会把 unit 装进系统目录并立刻重启。发布约束见 [release-rollback.md](release-rollback.md)。
-- `verify_phase1.sh` 不是这条入口。它假定特定磁盘、代理和本机容器用户。
+- `verify_phase1.sh` 不是这条入口。它只运行隔离的开发验收，默认验个人版；不会迁移你正在使用的数据库。
 - `scripts/release-cutover.sh` 是隔离环境的检查和打印脚本，不是安装器。见下文「和发布脚本的关系」。
 
 ## 二进制包
