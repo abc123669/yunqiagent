@@ -119,9 +119,22 @@ fn ask(
     input: &str,
     responder: impl FnOnce(Value) -> (&'static str, &'static str) + Send + 'static,
 ) -> Output {
+    ask_extra(db, profile, session, input, &[], responder)
+}
+
+fn ask_extra(
+    db: &Path,
+    profile: &str,
+    session: &str,
+    input: &str,
+    extra: &[&str],
+    responder: impl FnOnce(Value) -> (&'static str, &'static str) + Send + 'static,
+) -> Output {
     let (url, mock) = provider(responder);
     let result = command(db, profile)
-        .args(["chat", "--session", session, input])
+        .args(["chat", "--session", session])
+        .args(extra)
+        .arg(input)
         .env("YQ_LLM_BASE_URL", url)
         .env("YQ_LLM_API_KEY", "local-loopback-fixture")
         .env("YQ_LLM_MODEL", "local-loopback-model")
@@ -257,4 +270,170 @@ fn leaves_an_unrelated_sqlite_database_unchanged() {
             .success()
     );
     assert_eq!(before, fs::read(&db).unwrap());
+}
+
+#[test]
+fn durable_life_evidence_is_opt_in_and_withdrawal_invalidates_derived_chat() {
+    let sandbox = Sandbox::new();
+    let db = sandbox.db();
+    let life = |args: &[&str]| ok(run(&db, "alice", args));
+    life(&["mem", "add", "宁波码头草图-57"]);
+    life(&["mem", "add", "宁波码头草图-57"]);
+    assert!(life(&["life", "reflection", "step"]).contains("未开启"));
+    life(&["life", "reflection", "enable"]);
+    // Run a background-maintenance tick, then return from a different process.
+    assert!(life(&["life", "reflection", "step"]).contains("回顾 #1"));
+    assert!(life(&["life", "reflection", "step"]).contains("尚未到期"));
+    assert_eq!(life(&["life", "inbox"]).lines().count(), 1);
+    assert!(life(&["life", "inbox", "show", "1"]).contains("[1,2]"));
+    ok(ask(&db, "alice", "ordinary", "继续", |req| {
+        assert!(!req.to_string().contains("已选回顾"));
+        ("普通会话", "stop")
+    }));
+    ok(ask_extra(
+        &db,
+        "alice",
+        "reviewed",
+        "上次你做了什么？",
+        &["--reflection", "1"],
+        |req| {
+            let msg = req["messages"][1]["content"].as_str().unwrap();
+            assert!(
+                msg.contains("已选回顾") && msg.contains("2 条内容相同") && msg.contains("[1,2]")
+            );
+            ("已核对回顾内容", "stop")
+        },
+    ));
+    assert!(
+        !run(&db, "bob", &["life", "inbox", "show", "1"])
+            .status
+            .success()
+    );
+    life(&["life", "inbox", "withdraw", "1"]);
+    assert!(life(&["life", "inbox", "show", "1"]).contains("已撤回"));
+    assert!(life(&["life", "reflection", "history"]).is_empty());
+    ok(ask(&db, "alice", "reviewed", "继续", |req| {
+        assert_eq!(req["messages"].as_array().unwrap().len(), 2);
+        assert!(!req.to_string().contains("核对回顾内容"));
+        ("已从新上下文回答", "stop")
+    }));
+    ok(ask(&db, "alice", "ordinary", "继续", |req| {
+        assert_eq!(req["messages"][2]["content"], "普通会话");
+        ("普通历史不受影响", "stop")
+    }));
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute(
+        "UPDATE reflection_policy SET next_due=0 WHERE profile='alice'",
+        [],
+    )
+    .unwrap();
+    assert!(life(&["life", "reflection", "step"]).contains("没有新的"));
+    assert!(life(&["life", "inbox"]).contains("没有新的"));
+}
+
+#[test]
+fn feedback_changes_actual_background_strategy_under_the_same_corpus() {
+    fn evaluate(is_rated: bool) -> String {
+        let sandbox = Sandbox::new();
+        let db = sandbox.db();
+        let life = |args: &[&str]| ok(run(&db, "alice", args));
+        let due = |instant: i64| {
+            rusqlite::Connection::open(&db)
+                .unwrap()
+                .execute(
+                    "UPDATE reflection_policy SET next_due=?1 WHERE profile='alice'",
+                    [instant],
+                )
+                .unwrap();
+        };
+        for input in ["宁波旧码头", "宁波旧码头", "宁波市图书馆"] {
+            life(&["mem", "add", input]);
+        }
+        life(&["life", "reflection", "enable"]);
+        assert!(life(&["life", "reflection", "step"]).contains("回顾 #1"));
+        due(900);
+        assert!(life(&["life", "reflection", "step"]).contains("回顾 #2"));
+        if is_rated {
+            life(&["life", "reflection", "feedback", "1", "unhelpful"]);
+            life(&["life", "reflection", "feedback", "2", "helpful"]);
+        }
+        for input in ["宁波新码头", "宁波新码头", "宁波火车站"] {
+            life(&["mem", "add", input]);
+        }
+        due(901);
+        assert!(life(&["life", "reflection", "step"]).contains("回顾 #3"));
+        assert_eq!(life(&["life", "inbox"]).lines().count(), 3);
+        life(&["life", "reflection", "history"])
+            .lines()
+            .next()
+            .unwrap()
+            .to_owned()
+    }
+    assert!(evaluate(false).contains("duplicate_notes"));
+    assert!(evaluate(true).contains("shared_topic"));
+}
+
+#[test]
+fn provider_redirect_does_not_forward_private_context() {
+    let sandbox = Sandbox::new();
+    let db = sandbox.db();
+    ok(run(
+        &db,
+        "alice",
+        &["mem", "add", "宁波的私有备忘，不应跟随重定向"],
+    ));
+    let old = TcpListener::bind("127.0.0.1:0").unwrap();
+    let unintended = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1", old.local_addr().unwrap());
+    let target = unintended.local_addr().unwrap();
+    old.set_nonblocking(true).unwrap();
+    let redirect = thread::spawn(move || {
+        let end = std::time::Instant::now() + Duration::from_secs(10);
+        let tcp = loop {
+            match old.accept() {
+                Ok((tcp, _)) => break tcp,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        && std::time::Instant::now() < end =>
+                {
+                    thread::sleep(Duration::from_millis(5))
+                }
+                Err(e) => panic!("initial fixture did not connect: {e}"),
+            }
+        };
+        tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut reader = BufReader::new(tcp);
+        let mut n = None;
+        loop {
+            let mut line = String::new();
+            assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+            if line.trim().is_empty() {
+                break;
+            }
+            if let Some((k, v)) = line.split_once(':')
+                && k.eq_ignore_ascii_case("content-length")
+            {
+                n = Some(v.trim().parse().unwrap());
+            }
+        }
+        let mut bytes = vec![0; n.expect("content-length")];
+        reader.read_exact(&mut bytes).unwrap();
+        assert!(String::from_utf8_lossy(&bytes).contains("宁波的私有备忘"));
+        write!(reader.get_mut(), "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{target}/v1/chat/completions\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+    });
+    let response = command(&db, "alice")
+        .args(["chat", "宁波"])
+        .env("YQ_LLM_BASE_URL", url)
+        .env("YQ_LLM_API_KEY", "local-loopback-fixture")
+        .env("YQ_LLM_MODEL", "local-loopback-model")
+        .env("YQ_LLM_TIMEOUT_SECS", "2")
+        .output()
+        .unwrap();
+    redirect.join().unwrap();
+    unintended.set_nonblocking(true).unwrap();
+    assert_eq!(
+        unintended.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    assert!(!response.status.success() && response.stdout.is_empty());
 }

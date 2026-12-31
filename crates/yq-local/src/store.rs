@@ -10,7 +10,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, pa
 use serde_json::json;
 
 const APP_ID: i64 = 0x59514c43; // YQLC: YunqiAgent local companion
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 const MAX_MEMORY_CHARS: usize = 2000;
 const MAX_STORED_MESSAGES: i64 = 12;
 const MAX_MATCHES: i64 = 4;
@@ -45,7 +45,7 @@ CREATE TABLE turn (
 CREATE INDEX turn_scope ON turn(profile, session, id DESC);
 "#;
 
-pub(crate) struct Store(Connection);
+pub(crate) struct Store(pub(crate) Connection);
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Memory {
@@ -65,6 +65,7 @@ pub(crate) struct Snapshot {
     last_turn: Option<i64>,
     pub history: Vec<Turn>,
     pub memories: Vec<Memory>,
+    pub observation: Option<crate::reflection::Observation>,
 }
 
 impl Store {
@@ -98,10 +99,14 @@ impl Store {
             }
             Err(e) => return Err(e).context("create SQLite database"),
         }
-        let mut conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
-            .context("open SQLite database")?;
+        let mut conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .context("open SQLite database")?;
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.pragma_update(None, "trusted_schema", "OFF")?;
         // Validate lineage before altering the journal or settings stored in the file.
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let id: i64 = tx.pragma_query_value(None, "application_id", |r| r.get(0))?;
@@ -115,11 +120,14 @@ impl Store {
             );
             tx.execute_batch(SCHEMA)?;
             tx.pragma_update(None, "application_id", APP_ID)?;
-            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            install_v2(&tx)?;
         } else {
             ensure!(id == APP_ID, "refusing a database from another application");
+            if version == 1 {
+                install_v2(&tx)?;
+            }
             ensure!(
-                version == SCHEMA_VERSION,
+                version == 1 || version == SCHEMA_VERSION,
                 "unsupported YunqiAgent Local schema {version}"
             );
         }
@@ -183,12 +191,19 @@ impl Store {
         // Previous replies may paraphrase the memory, even in sessions that did not retrieve it.
         // Delete all chat history in this profile on an explicit forget; other profiles are untouched.
         let dropped = tx.execute("DELETE FROM turn WHERE profile=?1", [profile])?;
+        crate::reflection::clear_observations(&tx, profile)?;
         bump_generation(&tx, profile)?;
         tx.commit()?;
         Ok(Some(dropped))
     }
 
-    pub fn snapshot(&mut self, profile: &str, session: &str, input: &str) -> Result<Snapshot> {
+    pub fn snapshot(
+        &mut self,
+        profile: &str,
+        session: &str,
+        input: &str,
+        reflection_id: Option<i64>,
+    ) -> Result<Snapshot> {
         let tx = self.0.transaction()?;
         let generation = generation(&tx, profile)?;
         let mut history = {
@@ -207,12 +222,16 @@ impl Store {
         let last_turn = history.first().map(|(id, _)| *id);
         history.reverse();
         let memories = recall(&tx, profile, input)?;
+        let observation = reflection_id
+            .map(|id| crate::reflection::material(&tx, profile, id))
+            .transpose()?;
         tx.commit()?;
         Ok(Snapshot {
             generation,
             last_turn,
             history: history.into_iter().map(|(_, t)| t).collect(),
             memories,
+            observation,
         })
     }
 
@@ -238,15 +257,22 @@ impl Store {
         );
         ensure_profile(&tx, profile)?;
         tx.execute(
-            "INSERT INTO turn(profile, session, input, reply) VALUES (?1,?2,?3,?4)",
-            params![profile, session, input, reply],
+            "INSERT INTO turn(profile, session, input, reply, reflection_id) VALUES (?1,?2,?3,?4,?5)",
+            params![profile, session, input, reply, expected.observation.as_ref().map(|o| o.id)],
         )?;
         tx.commit()?;
         Ok(())
     }
 }
 
-fn ensure_profile(conn: &Connection, profile: &str) -> rusqlite::Result<()> {
+fn install_v2(conn: &Connection) -> rusqlite::Result<()> {
+    crate::life::install_schema(conn)?;
+    crate::reflection::install_schema(conn)?;
+    conn.execute_batch("ALTER TABLE turn ADD COLUMN reflection_id INTEGER;")?;
+    conn.pragma_update(None, "user_version", SCHEMA_VERSION)
+}
+
+pub(crate) fn ensure_profile(conn: &Connection, profile: &str) -> rusqlite::Result<()> {
     conn.execute(
         "INSERT INTO profile(name) VALUES (?1) ON CONFLICT(name) DO NOTHING",
         [profile],
@@ -265,7 +291,7 @@ fn generation(conn: &Connection, profile: &str) -> rusqlite::Result<i64> {
         .unwrap_or(0))
 }
 
-fn bump_generation(conn: &Connection, profile: &str) -> rusqlite::Result<()> {
+pub(crate) fn bump_generation(conn: &Connection, profile: &str) -> rusqlite::Result<()> {
     conn.execute(
         "UPDATE profile SET generation = generation + 1 WHERE name=?1",
         [profile],
@@ -303,7 +329,7 @@ fn recall(conn: &Connection, profile: &str, query: &str) -> Result<Vec<Memory>> 
     .collect::<rusqlite::Result<_>>()?)
 }
 
-fn terms(s: &str) -> BTreeSet<String> {
+pub(crate) fn terms(s: &str) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     let mut word = String::new();
     let mut prev_han = None;

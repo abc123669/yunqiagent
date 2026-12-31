@@ -1065,7 +1065,14 @@ impl SharedHttpClient {
     /// CA 信任链、连接池参数），所以共享不会改变任何网络行为。
     pub fn build(config: &LlmConfig) -> Result<Self, LlmError> {
         config.validate()?;
-        Ok(Self(build_http_client(config)?))
+        Ok(Self(build_http_client(config, false)?))
+    }
+
+    /// Keep data-bearing requests on the endpoint chosen by the caller.
+    /// A provider redirect is returned as an error instead of following it.
+    pub fn build_no_redirect(config: &LlmConfig) -> Result<Self, LlmError> {
+        config.validate()?;
+        Ok(Self(build_http_client(config, true)?))
     }
 }
 
@@ -1084,11 +1091,14 @@ pub struct LlmClient {
 /// 抽成独立函数是为了让「共享一个 `LlmClient`」与「自建一个 `LlmClient`」
 /// 走**完全相同**的构造路径 —— 连接池大小、超时、CA 信任链都一致，
 /// 不会因为共享而改变任何网络行为。
-fn build_http_client(config: &LlmConfig) -> Result<reqwest::Client, LlmError> {
+fn build_http_client(config: &LlmConfig, no_redirect: bool) -> Result<reqwest::Client, LlmError> {
     let mut builder = reqwest::Client::builder()
         // Connect deadline only. A total reqwest timeout would terminate a
         // healthy long stream even while tokens continue to arrive.
         .connect_timeout(config.timeout());
+    if no_redirect {
+        builder = builder.redirect(reqwest::redirect::Policy::none());
+    }
     if let Some(path) = &config.ca_bundle {
         let pem = fs::read(path).map_err(|error| {
             LlmError::Config(format!("无法读取 ca_bundle {}: {error}", path.display()))
@@ -1112,7 +1122,7 @@ impl LlmClient {
     /// 创建客户端（校验配置）。
     pub fn new(config: LlmConfig) -> Result<Self, LlmError> {
         config.validate()?;
-        let http = build_http_client(&config)?;
+        let http = build_http_client(&config, false)?;
         Ok(Self {
             http,
             config: Arc::new(RwLock::new(config)),

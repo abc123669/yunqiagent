@@ -15,8 +15,9 @@ path = "src/main.rs"
 anyhow.workspace = true
 clap.workspace = true
 serde_json.workspace = true
+sha2 = "0.10"
 # Keep libsqlite3-sys compatible with the workspace's sqlx lockfile.
 rusqlite = { version = "0.32", features = ["bundled"] }
-tokio = { version = "1", features = ["rt", "macros"] }
+tokio = { version = "1", features = ["rt", "macros", "time"] }
 url.workspace = true
 yq-llm.workspace = true

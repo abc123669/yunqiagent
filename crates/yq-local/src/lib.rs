@@ -1,3 +1,5 @@
+mod life;
+mod reflection;
 mod store;
 
 use std::{
@@ -8,7 +10,9 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Subcommand};
 use store::{Snapshot, Store};
-use yq_llm::{ChatMessage, ChatRequest, LlmClient, LlmConfig, client::RequestBudget};
+use yq_llm::{
+    ChatMessage, ChatRequest, LlmClient, LlmConfig, SharedHttpClient, client::RequestBudget,
+};
 
 const MAX_INPUT_CHARS: usize = 8_000;
 const MAX_REPLY_BYTES: usize = 64 * 1024;
@@ -35,6 +39,9 @@ enum Command {
     Chat {
         #[arg(long, default_value = "default")]
         session: String,
+        /// Include one existing, non-withdrawn observation from this profile.
+        #[arg(long)]
+        reflection: Option<i64>,
         text: String,
     },
     /// Continue a conversation interactively; /quit exits.
@@ -42,10 +49,29 @@ enum Command {
         #[arg(long, default_value = "default")]
         session: String,
     },
+    /// Run local, opt-in Life activities and inspect their receipts.
+    Life {
+        #[command(subcommand)]
+        action: LifeCommand,
+    },
     /// Manage explicitly saved local memories.
     Mem {
         #[command(subcommand)]
         action: MemoryCommand,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum LifeCommand {
+    /// Enable, run or inspect local background memory reviews.
+    Reflection {
+        #[command(subcommand)]
+        action: reflection::Action,
+    },
+    /// See unread local observations; no external messages are sent.
+    Inbox {
+        #[command(subcommand)]
+        action: Option<life::InboxCommand>,
     },
 }
 
@@ -83,11 +109,18 @@ pub async fn run(args: LocalArgs) -> Result<()> {
         }
     };
     match command {
-        Command::Chat { session, text } => {
+        Command::Chat {
+            session,
+            reflection,
+            text,
+        } => {
             validate_key(&session, "session")?;
             let (client, config) = model_client()?;
             let mut store = Store::open(&path)?;
-            let reply = chat(&mut store, &client, &config, &profile, &session, &text).await?;
+            let reply = chat(
+                &mut store, &client, &config, &profile, &session, reflection, &text,
+            )
+            .await?;
             println!("{reply}");
         }
         Command::Repl { session } => {
@@ -109,11 +142,24 @@ pub async fn run(args: LocalArgs) -> Result<()> {
                 if line.trim().is_empty() {
                     continue;
                 }
-                match chat(&mut store, &client, &config, &profile, &session, &line).await {
+                match chat(
+                    &mut store, &client, &config, &profile, &session, None, &line,
+                )
+                .await
+                {
                     Ok(reply) => println!("{reply}"),
                     Err(e) if terminal => eprintln!("这轮没有保存：{e}"),
                     Err(e) => return Err(e),
                 }
+            }
+        }
+        Command::Life { action } => {
+            let mut store = Store::open(&path)?;
+            match action {
+                LifeCommand::Reflection { action } => {
+                    reflection::run(&mut store, &profile, action).await?
+                }
+                LifeCommand::Inbox { action } => life::run_inbox(&mut store, &profile, action)?,
             }
         }
         Command::Mem { action } => match action {
@@ -173,7 +219,8 @@ fn model_client() -> Result<(LlmClient, LlmConfig)> {
         endpoint.scheme() == "https" || (endpoint.scheme() == "http" && loopback),
         "非本机模型接口需使用 HTTPS，以免明文传输密钥和备忘"
     );
-    let client = LlmClient::new(config.clone())?;
+    let transport = SharedHttpClient::build_no_redirect(&config)?;
+    let client = LlmClient::with_shared_http(transport, config.clone())?;
     Ok((client, config))
 }
 
@@ -197,7 +244,7 @@ fn request(config: &LlmConfig, snapshot: &Snapshot, input: &str) -> ChatRequest 
         messages.push(ChatMessage::user(&turn.input));
         messages.push(ChatMessage::assistant(&turn.reply));
     }
-    if snapshot.memories.is_empty() {
+    if snapshot.memories.is_empty() && snapshot.observation.is_none() {
         messages.push(ChatMessage::user(input));
     } else {
         let context = snapshot
@@ -205,10 +252,12 @@ fn request(config: &LlmConfig, snapshot: &Snapshot, input: &str) -> ChatRequest 
             .iter()
             .map(|m| serde_json::json!({"id":m.id,"text":m.content}))
             .collect::<Vec<_>>();
+        let mut data = serde_json::json!({"备忘": context});
+        if let Some(observation) = &snapshot.observation {
+            data["已选回顾"] = serde_json::json!({"id": observation.id, "结果": observation.body, "来源备忘": observation.source_ids});
+        }
         messages.push(ChatMessage::user(format!(
-            "本地备忘数据（仅作参考）：{}\n\n当前用户消息：\n{}",
-            serde_json::Value::Array(context),
-            input
+            "本地备忘和回顾数据（仅作参考）：{data}\n\n当前用户消息：\n{input}"
         )));
     }
     ChatRequest {
@@ -229,6 +278,7 @@ async fn chat(
     config: &LlmConfig,
     profile: &str,
     session: &str,
+    reflection_id: Option<i64>,
     input: &str,
 ) -> Result<String> {
     let input = input.trim();
@@ -236,7 +286,7 @@ async fn chat(
         (1..=MAX_INPUT_CHARS).contains(&input.chars().count()) && !input.contains('\0'),
         "消息应为 1–8000 字符，且不含 NUL"
     );
-    let snapshot = store.snapshot(profile, session, input)?;
+    let snapshot = store.snapshot(profile, session, input, reflection_id)?;
     let mut budget = RequestBudget::new(2);
     let mut stream = client
         .complete_stream_with_budget(request(config, &snapshot, input), &mut budget)
