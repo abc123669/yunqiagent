@@ -157,7 +157,15 @@ pub(crate) async fn run(store: &mut Store, profile: &str, action: Action) -> Res
         }
         Action::Step => explain(step(store, profile)?),
         Action::Run => loop {
-            match step(store, profile)? {
+            let tick = match step(store, profile) {
+                Ok(tick) => tick,
+                Err(error) if storage_busy(&error) => {
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            match tick {
                 Tick::Disabled => {
                     explain(Tick::Disabled);
                     break;
@@ -254,14 +262,29 @@ impl Track {
     }
 }
 
+fn storage_busy(error: &anyhow::Error) -> bool {
+    matches!(error.downcast_ref::<rusqlite::Error>(), Some(rusqlite::Error::SqliteFailure(code, _))
+        if matches!(code.code, rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked))
+}
+
+fn read_policy(conn: &Connection, profile: &str) -> rusqlite::Result<Option<(i64, i64, i64)>> {
+    conn.query_row(
+        "SELECT interval_seconds, next_due, unixepoch() FROM reflection_policy WHERE profile=?1 AND enabled=1",
+        [profile], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
+    ).optional()
+}
+
 fn step(store: &mut Store, profile: &str) -> Result<Tick> {
+    // Most ticks read only. The writer rechecks authority and time after locking.
+    match read_policy(&store.0, profile)? {
+        None => return Ok(Tick::Disabled),
+        Some((_, due, now)) if due > now => return Ok(Tick::Waiting((due - now).try_into()?)),
+        Some(_) => {}
+    }
     let tx = store
         .0
         .transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let policy: Option<(i64, i64, i64)> = tx.query_row(
-        "SELECT interval_seconds, next_due, unixepoch() FROM reflection_policy WHERE profile=?1 AND enabled=1",
-        [profile], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
-    ).optional()?;
+    let policy = read_policy(&tx, profile)?;
     let Some((every, due, now)) = policy else {
         return Ok(Tick::Disabled);
     };

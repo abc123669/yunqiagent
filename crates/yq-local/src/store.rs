@@ -107,32 +107,41 @@ impl Store {
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "trusted_schema", "OFF")?;
-        // Validate lineage before altering the journal or settings stored in the file.
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let id: i64 = tx.pragma_query_value(None, "application_id", |r| r.get(0))?;
-        let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        if (id, version) == (0, 0) {
-            let count: i64 =
-                tx.query_row("SELECT count(*) FROM sqlite_schema", [], |r| r.get(0))?;
+        // Validate lineage without obtaining a write lock for an already-ready database.
+        let previous = {
+            let read = conn.transaction()?;
+            let state = identity(&read)?;
+            read.commit()?;
+            state
+        };
+        if previous != (APP_ID, SCHEMA_VERSION) {
             ensure!(
-                count == 0,
-                "refusing an existing SQLite database not created by YunqiAgent Local"
+                matches!(previous, (0, 0) | (APP_ID, 1)),
+                "refusing unknown application or schema: {previous:?}"
             );
-            tx.execute_batch(SCHEMA)?;
-            tx.pragma_update(None, "application_id", APP_ID)?;
-            install_v2(&tx)?;
-        } else {
-            ensure!(id == APP_ID, "refusing a database from another application");
-            if version == 1 {
-                install_v2(&tx)?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            match identity(&tx)? {
+                (0, 0) => {
+                    let count: i64 =
+                        tx.query_row("SELECT count(*) FROM sqlite_schema", [], |r| r.get(0))?;
+                    ensure!(
+                        count == 0,
+                        "refusing an existing SQLite database not created by YunqiAgent Local"
+                    );
+                    tx.execute_batch(SCHEMA)?;
+                    tx.pragma_update(None, "application_id", APP_ID)?;
+                    install_v2(&tx)?;
+                }
+                (APP_ID, 1) => install_v2(&tx)?,
+                (APP_ID, SCHEMA_VERSION) => {} // Another process completed the migration.
+                other => anyhow::bail!("refusing unknown application or schema: {other:?}"),
             }
-            ensure!(
-                version == 1 || version == SCHEMA_VERSION,
-                "unsupported YunqiAgent Local schema {version}"
-            );
+            tx.commit()?;
         }
-        tx.commit()?;
-        let mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?;
+        let mut mode: String = conn.pragma_query_value(None, "journal_mode", |r| r.get(0))?;
+        if !mode.eq_ignore_ascii_case("wal") {
+            mode = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?;
+        }
         ensure!(
             mode.eq_ignore_ascii_case("wal"),
             "SQLite WAL is unavailable"
@@ -265,6 +274,13 @@ impl Store {
     }
 }
 
+fn identity(conn: &Connection) -> rusqlite::Result<(i64, i64)> {
+    Ok((
+        conn.pragma_query_value(None, "application_id", |r| r.get(0))?,
+        conn.pragma_query_value(None, "user_version", |r| r.get(0))?,
+    ))
+}
+
 fn install_v2(conn: &Connection) -> rusqlite::Result<()> {
     crate::life::install_schema(conn)?;
     crate::reflection::install_schema(conn)?;
@@ -374,5 +390,56 @@ mod tests {
                 .into_iter()
                 .collect()
         );
+    }
+}
+
+#[cfg(test)]
+mod schema_tests {
+    use super::*;
+
+    #[test]
+    fn upgrades_a_v1_local_database_without_resetting_transcripts_or_notes() {
+        let unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("yq-local-schema-{}-{unix}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        struct Clean(std::path::PathBuf);
+        impl Drop for Clean {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let root = Clean(root);
+        let db = root.0.join("from-v1");
+        {
+            let v1 = Connection::open(&db).unwrap();
+            v1.execute_batch(SCHEMA).unwrap();
+            v1.pragma_update(None, "application_id", APP_ID).unwrap();
+            v1.pragma_update(None, "user_version", 1).unwrap();
+            v1.execute_batch(r#"
+                INSERT INTO profile(name,generation) VALUES ('alice',1);
+                INSERT INTO memory(id,profile,content) VALUES (1,'alice','宁波台账');
+                INSERT INTO memory_term VALUES ('alice','宁波',1);
+                INSERT INTO turn(profile,session,input,reply) VALUES ('alice','home','回来了','欢迎回来');
+            "#).unwrap();
+        }
+        let mut upgraded = Store::open(&db).unwrap();
+        let snap = upgraded.snapshot("alice", "home", "宁波", None).unwrap();
+        assert_eq!(snap.generation, 1);
+        assert_eq!(snap.history[0].reply, "欢迎回来");
+        assert_eq!(snap.memories[0].content, "宁波台账");
+        assert_eq!(identity(&upgraded.0).unwrap(), (APP_ID, 2));
+        assert!(upgraded.0.prepare("SELECT * FROM local_life_inbox").is_ok());
+        assert!(
+            upgraded
+                .0
+                .prepare("SELECT * FROM reflection_policy")
+                .is_ok()
+        );
+        drop(upgraded);
+        assert_eq!(Store::open(&db).unwrap().list("alice").unwrap().len(), 1);
     }
 }

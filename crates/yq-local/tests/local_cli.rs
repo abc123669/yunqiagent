@@ -176,7 +176,7 @@ fn reopened_cli_recalls_short_chinese_notes_and_preserves_session_scope() {
                     .as_str()
                     .unwrap()
                     .split("当前用户消息：\n")
-                    .last(),
+                    .next_back(),
                 Some("宁波")
             );
             assert_eq!(req["messages"][2]["content"], "Alice 的回执");
