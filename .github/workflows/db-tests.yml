@@ -32,6 +32,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
+      - name: Ensure an actual PostgreSQL client is available
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends postgresql-client
+          for dir in /usr/lib/postgresql/*/bin; do
+            if [[ -x "$dir/createdb" && -x "$dir/dropdb" ]]; then
+              echo "PG_BINDIR=$dir" >> "$GITHUB_ENV"
+              exit 0
+            fi
+          done
+          echo "Missing native PostgreSQL clients after installation" >&2
+          exit 1
       - run: python3 scripts/postgres.py all
         env:
           PGHOST: 127.0.0.1

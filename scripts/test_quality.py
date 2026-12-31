@@ -11,7 +11,7 @@ from unittest.mock import patch
 from coverage_local import project_rows
 from migration_history import check as check_migration_history, git
 from mutation_local import MUTATIONS, verify_killed
-from postgres import CaseFailed, connection, fixture_path, plan, run_case, run as run_cases
+from postgres import CaseFailed, connection, fixture_path, pg_tools, plan, run_case, run as run_cases
 
 
 class Contracts(unittest.TestCase):
@@ -115,6 +115,17 @@ class Contracts(unittest.TestCase):
                 with self.assertRaises((ValueError, subprocess.CalledProcessError)):
                     run_cases("all")
                 self.assertEqual(run.call_count, expected)
+
+    def test_pg_wrapper_preserves_each_invocation_name(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wrapper = root / "pg_wrapper"
+            wrapper.write_text("#!/bin/sh\nexit 0\n")
+            wrapper.chmod(0o755)
+            for name in ("createdb", "dropdb"):
+                (root / name).symlink_to(wrapper)
+            self.assertEqual(pg_tools({"PG_BINDIR": tmp}),
+                             [str(root / "createdb"), str(root / "dropdb")])
 
     def test_every_crate_is_checked(self):
         workspace = tomllib.loads(Path("Cargo.toml").read_text())["workspace"]

@@ -74,7 +74,8 @@ pub(crate) struct Snapshot {
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         ensure!(!path.as_os_str().is_empty(), "SQLite path is empty");
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+        if let Some(parent) = parent {
             let mut builder = fs::DirBuilder::new();
             builder.recursive(true);
             #[cfg(unix)]
@@ -86,6 +87,31 @@ impl Store {
                 .create(parent)
                 .context("create local data directory")?;
         }
+
+        // SQLite NOFOLLOW rejects symlinks in all Unix path components,
+        // including macOS's standard /var -> /private/var alias. Resolve only
+        // the directory; never normalize away a final symlink. Leave the
+        // Windows path unchanged rather than introduce extended-path prefixes.
+        #[cfg(unix)]
+        let (parent, resolved_path, original_parent) = {
+            use std::os::unix::ffi::OsStrExt;
+            let filename = path.file_name().context("SQLite path has no filename")?;
+            ensure!(
+                path.as_os_str()
+                    .as_bytes()
+                    .rsplit(|byte| *byte == b'/')
+                    .next()
+                    == Some(filename.as_bytes()),
+                "SQLite path must end in a filename"
+            );
+            let parent = fs::canonicalize(parent.unwrap_or_else(|| Path::new(".")))
+                .context("resolve local data directory")?;
+            let resolved_path = parent.join(filename);
+            let metadata = fs::metadata(&parent)?;
+            (parent, resolved_path, metadata)
+        };
+        #[cfg(unix)]
+        let path = resolved_path.as_path();
         // A new main file must not be associated with journals left by another database.
         // Existing databases may legitimately have a WAL and must remain recoverable.
         if path
@@ -113,6 +139,20 @@ impl Store {
         };
         if created_here {
             ensure_no_sidecars(path)?;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            ensure!(
+                fs::canonicalize(&parent)? == parent,
+                "local data directory changed during open"
+            );
+            let current_parent = fs::metadata(&parent)?;
+            ensure!(
+                (current_parent.dev(), current_parent.ino())
+                    == (original_parent.dev(), original_parent.ino()),
+                "local data directory was replaced during open"
+            );
         }
         let mut conn = Connection::open_with_flags(
             path,

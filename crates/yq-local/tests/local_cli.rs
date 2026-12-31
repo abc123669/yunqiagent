@@ -700,3 +700,58 @@ fn a_future_local_schema_is_refused_without_changing_its_main_file() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("refusing unknown"));
     assert_eq!(fs::read(&db).unwrap(), before);
 }
+
+#[cfg(unix)]
+#[test]
+fn resolves_parent_alias_without_following_final_database_symlinks() {
+    use std::os::unix::fs::symlink;
+    let sandbox = Sandbox::new();
+    let real = sandbox.0.join("real-directory");
+    let alias = sandbox.0.join("directory-alias");
+    fs::create_dir(&real).unwrap();
+    symlink(&real, &alias).unwrap();
+
+    let through_alias = alias.join("local.sqlite");
+    let real_db = real.join("local.sqlite");
+    ok(run(
+        &through_alias,
+        "alice",
+        &["mem", "add", "安全的父目录别名"],
+    ));
+    assert!(ok(run(&real_db, "alice", &["mem", "list"])).contains("安全的父目录别名"));
+    assert!(ok(run(&through_alias, "alice", &["mem", "list"])).contains("安全的父目录别名"));
+
+    // A final symlink is not a directory alias. It cannot select any database.
+    let redirected_db = alias.join("redirected.sqlite");
+    symlink(&real_db, &redirected_db).unwrap();
+    let before = fs::read(&real_db).unwrap();
+    let out = run(
+        &redirected_db,
+        "alice",
+        &["mem", "add", "禁止通过末端链接写入"],
+    );
+    assert!(!out.status.success());
+    assert_eq!(fs::read(&real_db).unwrap(), before);
+    assert!(fs::symlink_metadata(&redirected_db).unwrap().is_symlink());
+
+    let dangling = alias.join("dangling.sqlite");
+    let missing = real.join("missing.sqlite");
+    symlink(&missing, &dangling).unwrap();
+    assert!(!run(&dangling, "alice", &["mem", "list"]).status.success());
+    assert!(!missing.exists());
+
+    // Orphan-sidecar protection also applies through the normalized directory.
+    let blocked = alias.join("blocked.sqlite");
+    let orphan = real.join("blocked.sqlite-wal");
+    fs::write(&orphan, b"unrelated WAL").unwrap();
+    let out = run(&blocked, "alice", &["mem", "list"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("orphan SQLite sidecar"));
+    assert!(!real.join("blocked.sqlite").exists());
+    assert_eq!(fs::read(orphan).unwrap(), b"unrelated WAL");
+
+    let directory_path = alias.join("not-a-file").join(".");
+    let out = run(&directory_path, "alice", &["mem", "list"]);
+    assert!(!out.status.success());
+    assert!(!real.join("not-a-file").exists());
+}

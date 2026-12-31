@@ -31,4 +31,8 @@ Linux 的原生完整 `scripts/quality.sh` 实际通过，独立 personal 15 项
 
 [结构化测量数据与冻结源码](benchmarks/quality-20270101-linux-x86_64.json)。这些测量仅针对记录的提交和试验条件，不代替产品的多端长时间驻留、正式模型回复质量、真实外部 Agent、正式服务或断电实测。Windows/macOS 的个人原生 CI 已接入标准流程，实际结果以对应 GitHub Actions job 为准；本机 Linux 测试不能替代它们。
 
-最终验证源码： [dcef0ab](https://github.com/abc123669/yunqiagent/commit/dcef0ab9870a384cf2763bd2e1a05adfee621782)；后续交付只添加记录。PG 测试中发现的 nullable provider 解码、旧 steer 措辞断言及 Hub 取消竞态均已修复，最终 49/49，未将早期失败轮算作通过。
+合并前第一轮全量 Linux 验证源码： [dcef0ab](https://github.com/abc123669/yunqiagent/commit/dcef0ab9870a384cf2763bd2e1a05adfee621782)；当时随源码继承全部真实通过记录。PG 测试中发现的 nullable provider 解码、旧 steer 措辞断言及 Hub 取消竞态均已修复，最终 49/49，未将早期失败轮算作通过。
+
+## 原生 CI 的真实可移植性修正
+
+[PR #219](https://github.com/abc123669/yunqiagent/pull/219) 第一轮已完成 Windows 原生个人版、LLVM coverage、mutation 与 Linux 全量质量/WASM，但 MacOS 真测试暴露系统临时目录的父路径别名被 SQLite NOFOLLOW 拒绝，Ubuntu 真库 runner 则缺少实际 PostgreSQL 客户端。Linux 上用真实父目录 symlink 复现旧错误后，Unix 只规范父路径、仍拒绝最终数据库 symlink、悬挂链接、无效尾部分隔符及孤儿日志；创建后重新核对父目录身份。Windows 路径保持原有逻辑。新增原生 CLI 回归，Linux 独立个人版最新 16/16、strict Clippy 均通过。CI 安装实际 PostgreSQL client；客户端选择保持命令的 argv0，新增符号链接 wrapper 回归（脚本契约 12 条）。最终各原生平台及实际 CI 结果以 PR 对当前 head 的检查为准。

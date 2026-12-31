@@ -93,7 +93,7 @@ def pg_tools(environ):
              for name in ("createdb", "dropdb")]
     if any(not path or not Path(path).is_file() or not os.access(path, os.X_OK) for path in paths):
         raise ValueError("requires createdb and dropdb (set PG_BINDIR if not on PATH)")
-    return [str(Path(path).resolve()) for path in paths]
+    return [str(Path(path).absolute()) for path in paths]
 
 
 # The hub CLI regressions discover executors on PATH. Expose only system tools

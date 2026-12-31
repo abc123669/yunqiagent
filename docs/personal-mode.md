@@ -12,7 +12,7 @@ cargo run --locked -- --profile yunqi mem add "宁波的展览安排在周六"
 cargo run --locked -- --profile yunqi mem list
 ```
 
-默认数据文件是 `~/.yunqiagent/local-agent.sqlite3`，也可以始终传 `--db <新的本地文件>`。把文件放在本机磁盘，不要放在 SMB/NFS 或同步盘上。不同 profile 隔离同一文件里的上下文，但不是不同 OS 用户之间的访问控制：能读取整个文件的人也能读取内容。SQLite 没有默认静态加密，设备加密、文件权限与备份保管仍然重要。
+默认数据文件是 `~/.yunqiagent/local-agent.sqlite3`，也可以始终传 `--db <新的本地文件>`。把文件放在本机磁盘，不要放在 SMB/NFS 或同步盘上。不同 profile 隔离同一文件里的上下文，但不是不同 OS 用户之间的访问控制：能读取整个文件的人也能读取内容。Unix 上允许系统自身的父目录路径别名（例如 macOS），但仍拒绝最终数据库文件 symlink；旧版失败留下的未标记空文件也不会自动接管。SQLite 没有默认静态加密，设备加密、文件权限与备份保管仍然重要。
 
 聊天要求明确设置 `YQ_LLM_BASE_URL`（带 /v1 的服务地址）、`YQ_LLM_MODEL`、服务要求时的 `YQ_LLM_API_KEY`。本机可以 HTTP，远程须使用 HTTPS。使用自己的已有模型配置，不要把密钥放在脚本、Git 或命令行历史里。备忘管理、回顾、收件及反馈不调用付费模型。
 
