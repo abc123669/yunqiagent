@@ -810,7 +810,7 @@ impl LifeLoop {
         planned_at: DateTime<Utc>,
         wake_id: Uuid,
     ) -> Result<WakeReport, LifeError> {
-        run_once_core(
+        run_scheduled_wake(
             &self.store,
             &self.llm,
             &self.cfg,
@@ -2216,12 +2216,17 @@ mod tests {
 
         let _db_test_guard = serialize_real_db_test().await;
 
+        let reply = crate::test_http::Reply::Http {
+            status: 200,
+            content_type: "application/json",
+            body: r#"{"choices":[{"message":{"role":"assistant","content":"{\"action\":\"none\"}"},"finish_reason":"stop"}]}"#.into(),
+        };
         let server = crate::test_http::ScriptedServer::start(vec![
-            crate::test_http::Reply::Http {
-                status: 200,
-                content_type: "application/json",
-                body: r#"{"choices":[{"message":{"role":"assistant","content":"{\"action\":\"none\"}"},"finish_reason":"stop"}]}"#.into(),
+            crate::test_http::Reply::Delayed {
+                delay: std::time::Duration::from_millis(300),
+                reply: Box::new(reply.clone()),
             },
+            reply,
         ]);
         let llm = Arc::new(
             LlmClient::new(LlmConfig {
@@ -2247,12 +2252,50 @@ mod tests {
         let planned = Utc.with_ymd_and_hms(2099, 1, 3, 3, 0, 0).unwrap();
         let wake_id = wake_id_for(planned);
 
-        let first = life.run_once_at(planned, wake_id).await.unwrap();
-        assert_eq!(first.decision.as_ref().unwrap().action, ActivityKind::None);
-        let replay = life.run_once_at(planned, wake_id).await.unwrap();
+        let restarted = LifeLoop::new(
+            yq_db::connect(&url).await.expect("second connection pool"),
+            Arc::clone(&life.llm),
+            life.cfg.clone(),
+        );
+        let (left, right) = tokio::join!(
+            life.run_once_at(planned, wake_id),
+            restarted.run_once_at(planned, wake_id),
+        );
+        let reports = [left.unwrap(), right.unwrap()];
+        assert_eq!(
+            reports.iter().map(|report| report.model_calls).sum::<u32>(),
+            1
+        );
+        let executed = reports
+            .iter()
+            .find(|report| report.skipped.is_none())
+            .unwrap();
+        assert_eq!(
+            executed.decision.as_ref().unwrap().action,
+            ActivityKind::None
+        );
+        let replay = reports
+            .iter()
+            .find(|report| report.skipped.is_some())
+            .unwrap();
         assert_eq!(replay.skipped, Some(ActivityOutcome::Ok));
         assert_eq!(replay.model_calls, 0);
-        assert_eq!(server.hits(), 1, "同一 wake 重放不得再次调用模型或危险执行");
+        let receipt: (String, String, i32) = sqlx::query_as(
+            "SELECT status,result_code,model_calls FROM cognitive_events WHERE id=$1",
+        )
+        .bind(wake_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            receipt,
+            ("completed".into(), "LIFE_WAKE_RECORDED".into(), 1)
+        );
+        let replay = restarted.run_once_at(planned, wake_id).await.unwrap();
+        assert_eq!(replay.skipped, Some(ActivityOutcome::Ok));
+        assert_eq!(replay.model_calls, 0);
+        assert_eq!(server.hits(), 1);
+        restarted.store().pool().close().await;
         pool.close().await;
     }
 
