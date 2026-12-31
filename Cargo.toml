@@ -113,3 +113,14 @@ lto       = "thin"
 codegen-units = 1
 panic     = "abort"
 strip     = true
+
+# The personal/development default keeps a single small set of build objects.
+# Use --profile diagnostics when debugging in a full symbolic debugger.
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.diagnostics]
+inherits = "dev"
+debug = 2
+incremental = true
