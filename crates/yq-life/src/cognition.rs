@@ -380,7 +380,20 @@ async fn decide(
     if !reserve_model_requests(pool, event, daily_cap(), MAX_HTTP_ATTEMPTS).await? {
         return Ok(());
     }
-    let memories = if let Some(session) = context.memory_session.as_deref() {
+    let previous = crate::experience::candidates(
+        pool,
+        &context.subject,
+        &context.predicate,
+        context.memory_session.as_deref(),
+    )
+    .await?;
+    let top = previous.first();
+    // A clean repeat may skip the optional memory lookup. A route whose human
+    // feedback fell below neutral must not suppress a fresh memory search.
+    let direct = top.is_some_and(|r| {
+        r.strategy == "current_observation" && r.positive_outcomes >= 2 && r.quality_score > 0.5
+    });
+    let memories = if let Some(session) = context.memory_session.as_deref().filter(|_| !direct) {
         Memories::new(pool.clone()).for_conversation(session)
             .retrieve(&context.title, 3).await?.into_iter()
             .map(|hit| json!({"kind":hit.prompt_kind(),"excerpt":hit.content.chars().take(100).collect::<String>()}))
@@ -388,15 +401,13 @@ async fn decide(
     } else {
         Vec::new()
     };
-    let prior: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM verified_experiences WHERE subject=$1 AND predicate=$2 AND expires_at>now())",
-    ).bind(&context.subject).bind(&context.predicate).fetch_one(pool).await?;
     let mut input = json!({
         "title": context.title,
         "completion_condition": context.completion_condition,
         "observed_fact": {"subject":context.subject,"predicate":context.predicate,"record":context.evidence},
         "memory_data": memories,
-        "previous_checks_verified": prior,
+        "previous_checks_verified": !previous.is_empty(),
+        "previous_verified_routes": previous.iter().map(|r| &r.strategy).collect::<Vec<_>>(),
     });
     let advanced = sqlx::query(
         "UPDATE cognitive_events SET phase='decide',model_calls=model_calls+1
@@ -432,6 +443,7 @@ async fn decide(
         }],
         tool_choice: Some("auto".into()),
     };
+    let mut used_memory = !memories.is_empty();
     let request_result = tokio::time::timeout(REQUEST_TIMEOUT, async {
         match llm.complete_with_budget(request.clone(), &mut budget).await {
             Err(error)
@@ -440,6 +452,7 @@ async fn decide(
                     && budget.remaining() > 0
                     && !memories.is_empty() =>
             {
+                used_memory = false;
                 input["memory_data"] = json!([]);
                 request.messages[1] = ChatMessage::user(input.to_string());
                 llm.complete_with_budget(request, &mut budget).await
@@ -480,13 +493,14 @@ async fn decide(
              prompt_tokens=CASE WHEN $4::bigint IS NULL THEN prompt_tokens ELSE COALESCE(prompt_tokens,0)+$4 END,
              completion_tokens=CASE WHEN $5::bigint IS NULL THEN completion_tokens ELSE COALESCE(completion_tokens,0)+$5 END,
              cached_tokens=CASE WHEN $6::bigint IS NULL THEN cached_tokens ELSE COALESCE(cached_tokens,0)+$6 END,
-             model_name=$7
+             model_name=$7, verification_route=$8,consulted_experience_id=$9
          WHERE id=$1 AND attempt=$2 AND status='running' AND lease_until>now()",
     ).bind(event.id).bind(event.attempt).bind(action.as_ref().ok().copied())
         .bind(usage.map(|u| i64::from(u.prompt_tokens)))
         .bind(usage.map(|u| i64::from(u.completion_tokens)))
         .bind(usage.and_then(|u| u.prompt_tokens_details.as_ref()).map(|d| i64::from(d.cached_tokens)))
         .bind((!response.model.is_empty()).then_some(response.model))
+        .bind(read_route(used_memory)).bind(top.map(|r|r.event_id))
         .execute(pool).await?;
     action?;
     Ok(())
@@ -544,8 +558,18 @@ impl ToolDecision {
     }
 }
 
+fn read_route(scoped_memory_was_supplied: bool) -> &'static str {
+    if scoped_memory_was_supplied {
+        "scoped_memory_then_observation"
+    } else {
+        "current_observation"
+    }
+}
+
 #[derive(Default)]
 struct RoundMetrics {
+    supplied_memory: bool,
+    consulted: Option<Uuid>,
     calls: i32,
     prompt: Option<i64>,
     completion: Option<i64>,
@@ -594,12 +618,13 @@ async fn decide_multi(
          prompt_tokens=CASE WHEN $6::bigint IS NULL THEN prompt_tokens ELSE COALESCE(prompt_tokens,0)+$6 END,
          completion_tokens=CASE WHEN $7::bigint IS NULL THEN completion_tokens ELSE COALESCE(completion_tokens,0)+$7 END,
          cached_tokens=CASE WHEN $8::bigint IS NULL THEN cached_tokens ELSE COALESCE(cached_tokens,0)+$8 END,
-         model_name=COALESCE($9,model_name),model_latency_ms=$10
+         model_name=COALESCE($9,model_name),model_latency_ms=$10,verification_route=$11,consulted_experience_id=$12
          WHERE id=$1 AND attempt=$2 AND status='running' AND lease_until>now()")
         .bind(event.id).bind(event.attempt).bind(result.as_ref().ok().and_then(ToolDecision::checkpoint))
         .bind(budget.used() as i32).bind(metrics.calls).bind(metrics.prompt).bind(metrics.completion)
         .bind(metrics.cached).bind(metrics.model)
-        .bind(i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX)).execute(pool).await?;
+        .bind(i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX))
+        .bind(read_route(metrics.supplied_memory)).bind(metrics.consulted).execute(pool).await?;
     match result? {
         ToolDecision::Propose(draft) => {
             persist_goal_proposal(pool, event, ctx, draft).await?;
@@ -766,12 +791,16 @@ async fn tool_session(
                     ctx.evidence.clone()
                 }
                 ("search_experience", Some(arg)) if arg == json!({}) => {
-                    let experience: Vec<Value> = sqlx::query_scalar(
-                        "SELECT jsonb_build_object('strategy',strategy,'revision',observed_revision,'quality_score',quality_score)
-                         FROM verified_experiences WHERE subject=$1 AND predicate=$2 AND expires_at>now()
-                         ORDER BY quality_score DESC, created_at DESC LIMIT 3",
-                    ).bind(&ctx.subject).bind(&ctx.predicate).fetch_all(pool).await?;
-                    json!({"previous_verified_strategies":experience})
+                    let experience = crate::experience::candidates(
+                        pool,
+                        &ctx.subject,
+                        &ctx.predicate,
+                        ctx.memory_session.as_deref(),
+                    )
+                    .await?;
+                    metrics.consulted = experience.first().map(|r| r.event_id);
+                    json!({"previous_verified_strategies":experience.iter().map(|r|
+                        json!({"strategy":r.strategy,"revision":r.observed_revision,"quality_score":r.quality_score})).collect::<Vec<_>>()})
                 }
                 ("search_memory", Some(arg)) => {
                     let query = arg
@@ -795,6 +824,7 @@ async fn tool_session(
                         .for_conversation(session)
                         .retrieve(query, 3)
                         .await?;
+                    metrics.supplied_memory = !hits.is_empty();
                     json!({"memory":hits.into_iter().map(|hit|json!({"kind":hit.prompt_kind(),
                         "excerpt":hit.content.chars().take(100).collect::<String>()})).collect::<Vec<_>>()})
                 }
@@ -1023,10 +1053,35 @@ async fn verify(pool: &PgPool, event: &Event, context: &Context) -> Result<(), C
         code = "VERIFICATION_NO_LONGER_MATCHES";
         if result.rows_affected() == 1 {
             sqlx::query(
-                "INSERT INTO verified_experiences(event_id,goal_id,subject,predicate,observed_revision,model,strategy)
-                 VALUES ($1,$2,$3,$4,$5,(SELECT COALESCE(model_name,'unreported') FROM cognitive_events WHERE id=$1),'authorized_fact_match')",
+                "INSERT INTO verified_experiences(event_id,goal_id,subject,predicate,observed_revision,model,strategy,quality_score)
+                 SELECT id,$2,$3,$4,$5,COALESCE(model_name,'unreported'),
+                        COALESCE(verification_route,'unattributed_legacy_checkpoint'),$6
+                 FROM cognitive_events WHERE id=$1",
             ).bind(event.id).bind(event.goal_id).bind(&context.subject).bind(&context.predicate)
-                .bind(event.fact_revision).execute(&mut *tx).await?;
+                .bind(event.fact_revision).bind(crate::experience::bayesian_quality_score(1,0))
+                .execute(&mut *tx).await?;
+            // Only credit the displayed route if it was actually followed and
+            // the independent verifier above committed a fresh match. This is
+            // in the same transaction as completion, including crash recovery.
+            sqlx::query(
+                "UPDATE verified_experiences old SET
+                 reuse_count=old.reuse_count+1, positive_outcomes=old.positive_outcomes+1,
+                 quality_score=((old.positive_outcomes::double precision+2) /
+                   (old.positive_outcomes::double precision+old.negative_outcomes+3))::real,
+                 last_used_at=now()
+                 FROM cognitive_events current,agent_goal_checks source
+                 WHERE current.id=$1 AND old.event_id=current.consulted_experience_id
+                   AND old.strategy=current.verification_route AND old.expires_at>now()
+                   AND source.goal_id=old.goal_id AND source.enabled
+                   AND source.subject=$2 AND source.predicate=$3
+                   AND source.memory_session IS NOT DISTINCT FROM $4",
+            )
+            .bind(event.id)
+            .bind(&context.subject)
+            .bind(&context.predicate)
+            .bind(context.memory_session.as_deref())
+            .execute(&mut *tx)
+            .await?;
             status = "completed";
             code = "VERIFIED_GOAL";
         }
@@ -1185,6 +1240,87 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires YQ_TEST_DATABASE_URL pointing at a fresh disposable PostgreSQL database"]
+    async fn scope_and_independent_outcome_govern_actual_route_reuse() {
+        let url = std::env::var("YQ_TEST_DATABASE_URL").unwrap();
+        let pool = yq_db::connect(&url).await.unwrap();
+        yq_db::run_migrations(&pool).await.unwrap();
+        let subject = "fixture:reading-route";
+        sqlx::query(
+            "INSERT INTO world_facts(subject,predicate,revision,value,evidence,source)
+            VALUES($1,'ready',1,'true','observed','local test instrument')",
+        )
+        .bind(subject)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let server = ScriptedServer::start(vec![
+            native_reply(Some("verify_goal")),
+            native_reply(Some("verify_goal")),
+            native_reply(Some("verify_goal")),
+            native_reply(Some("verify_goal")),
+        ]);
+        let client = LlmClient::new(yq_llm::LlmConfig {
+            base_url: server.base_url().into(),
+            api_key: "loopback".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let first = goal(&pool, "alpine", 75, subject, Some("owner")).await;
+        run_one(&pool, &client).await.unwrap().unwrap();
+        pool.close().await;
+        let pool = yq_db::connect(&url).await.unwrap();
+        let evidence = crate::experience::candidates(&pool, subject, "ready", Some("owner"))
+            .await
+            .unwrap();
+        assert_eq!(evidence.len(), 1);
+        assert_eq!(evidence[0].strategy, "current_observation");
+        assert!(
+            crate::experience::candidates(&pool, subject, "ready", Some("other"))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let original = evidence[0].event_id;
+        let second = goal(&pool, "alpine", 76, subject, Some("owner")).await;
+        run_one(&pool, &client).await.unwrap().unwrap();
+        let scored = sqlx::query_as::<_, (i32, i32)>(
+            "SELECT reuse_count,positive_outcomes FROM verified_experiences WHERE event_id=$1",
+        )
+        .bind(original)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(scored, (1, 2));
+        // A proven direct route may omit optional memory, never the live observation.
+        Memories::new(pool.clone())
+            .for_conversation("owner")
+            .remember(MemoryKind::Env, "alpine fixture blue marker", 0.9)
+            .await
+            .unwrap();
+        let third = goal(&pool, "alpine", 77, subject, Some("owner")).await;
+        run_one(&pool, &client).await.unwrap().unwrap();
+        assert!(!server.requests()[2].contains("blue marker"));
+        assert!(server.requests()[2].contains("current_observation"));
+        // Revoking all source authorizations removes the shortcut even after restart;
+        // the next equivalent request must retrieve the new scoped memory.
+        for g in [first, second, third] {
+            assert!(revoke(&pool, g).await.unwrap());
+        }
+        let fourth = goal(&pool, "alpine", 78, subject, Some("owner")).await;
+        run_one(&pool, &client).await.unwrap().unwrap();
+        assert!(server.requests()[3].contains("blue marker"));
+        let actual: String =
+            sqlx::query_scalar("SELECT strategy FROM verified_experiences WHERE goal_id=$1")
+                .bind(fourth)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(actual, "scoped_memory_then_observation");
+        assert_eq!(server.hits(), 4);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires YQ_TEST_DATABASE_URL pointing at a fresh disposable PostgreSQL database"]
     async fn durable_cognition_retrieves_scoped_context_completes_and_recovers() {
         let url = std::env::var("YQ_TEST_DATABASE_URL").unwrap();
         let pool = yq_db::connect(&url).await.unwrap();
@@ -1237,10 +1373,9 @@ mod tests {
                 .iter()
                 .any(|r| r.contains("unrelated private entry"))
         );
-        assert!(
-            requests[1].contains(r#""previous_checks_verified":true"#)
-                || requests[1].contains(r#"\"previous_checks_verified\":true"#)
-        );
+        // The first successful check consulted a private memory scope; the
+        // unscoped follow-up must not borrow that scope's strategy.
+        assert!(!requests[1].contains("scoped_memory_then_observation"));
 
         let rows = checkpoint_status(&pool, completed).await.unwrap();
         let finished = rows
