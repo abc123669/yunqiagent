@@ -645,8 +645,7 @@ fn report_scope_validation_and_revocation_survive_model_and_source_changes() {
         )
     };
     ok(propose_report(&db, "alice", good));
-    alice(&["task", "approve", "2"]);
-    alice(&["task", "run", "2"]);
+    assert!(alice(&["task", "approve", "2", "--run"]).contains("生成报告并核验原文"));
     ok(propose_report(&db, "bob", |_| {
         tool_events(
             "propose_note_report",

@@ -21,7 +21,12 @@ pub(crate) enum Action {
     /// Inspect exact proposed sources or a verified completed report.
     Show { id: i64 },
     /// Approve this precise source snapshot, after reviewing it with show.
-    Approve { id: i64 },
+    Approve {
+        id: i64,
+        /// Execute immediately after committing the approval; otherwise defer to task run.
+        #[arg(long)]
+        run: bool,
+    },
     /// Execute an approved local report; never calls the model or another process.
     Run { id: i64 },
     /// Revoke a proposal, approval or result and erase its contents.
@@ -273,7 +278,7 @@ async fn propose(store: &mut Store, profile: &str, input: &str) -> Result<()> {
     let id = tx.last_insert_rowid();
     tx.commit()?;
     println!(
-        "任务 #{id}：待人工批准。使用 task show {id} 查看来源；task approve {id} 批准。尚未生成报告。"
+        "任务 #{id}：待人工批准。使用 task show {id} 查看来源；task approve {id} --run 批准并执行（或不加 --run 暂缓执行）。尚未生成报告。"
     );
     Ok(())
 }
@@ -313,7 +318,7 @@ pub(crate) async fn run(store: &mut Store, profile: &str, action: Action) -> Res
                 }
             }
         }
-        Action::Approve { id } => {
+        Action::Approve { id, run } => {
             let tx = store
                 .0
                 .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -325,30 +330,14 @@ pub(crate) async fn run(store: &mut Store, profile: &str, action: Action) -> Res
                 params![profile, id],
             )?;
             tx.commit()?;
-            println!("任务 #{id}：已批准，使用 task run {id} 执行。");
-        }
-        Action::Run { id } => {
-            let tx = store
-                .0
-                .transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let task = load(&tx, profile, id)?;
-            if task.state == "completed" {
-                verify_report(&tx, profile, &task)?;
-                tx.commit()?;
-                println!("任务 #{id}：已完成并核验，未重复执行。");
-                return Ok(());
+            if run {
+                // Approval is durable first. If interrupted here, task run can resume safely.
+                execute(store, profile, id)?;
+            } else {
+                println!("任务 #{id}：已批准，尚未执行。可在本次或重启后使用 task run {id}。");
             }
-            ensure!(task.state == "approved", "任务没有有效人工批准");
-            let notes = checked_sources(&tx, profile, &task, true)?;
-            tx.execute("UPDATE local_note_report SET state='completed',report=?3 WHERE profile=?1 AND id=?2", params![profile,id,encoded_notes(&notes).to_string()])?;
-            // Both result and terminal state roll back on any verification failure.
-            verify_report(&tx, profile, &load(&tx, profile, id)?)?;
-            tx.commit()?;
-            println!(
-                "任务 #{id}：已从 {} 条实际备忘生成报告并核验原文。使用 task show {id} 查看。",
-                notes.len()
-            );
         }
+        Action::Run { id } => execute(store, profile, id)?,
         Action::Cancel { id } => {
             let tx = store
                 .0
@@ -361,5 +350,32 @@ pub(crate) async fn run(store: &mut Store, profile: &str, action: Action) -> Res
             println!("任务 #{id}：已撤销并清除任务内容。");
         }
     }
+    Ok(())
+}
+
+fn execute(store: &mut Store, profile: &str, id: i64) -> Result<()> {
+    let tx = store
+        .0
+        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let task = load(&tx, profile, id)?;
+    if task.state == "completed" {
+        verify_report(&tx, profile, &task)?;
+        tx.commit()?;
+        println!("任务 #{id}：已完成并核验，未重复执行。");
+        return Ok(());
+    }
+    ensure!(task.state == "approved", "任务没有有效人工批准");
+    let notes = checked_sources(&tx, profile, &task, true)?;
+    tx.execute(
+        "UPDATE local_note_report SET state='completed',report=?3 WHERE profile=?1 AND id=?2",
+        params![profile, id, encoded_notes(&notes).to_string()],
+    )?;
+    // Both result and terminal state roll back on any verification failure.
+    verify_report(&tx, profile, &load(&tx, profile, id)?)?;
+    tx.commit()?;
+    println!(
+        "任务 #{id}：已从 {} 条实际备忘生成报告并核验原文。使用 task show {id} 查看。",
+        notes.len()
+    );
     Ok(())
 }
