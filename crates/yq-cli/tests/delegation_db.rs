@@ -29,19 +29,14 @@ impl Drop for FixtureDir {
     }
 }
 
-fn approve_via_cli(database: &str, home: &Path, delegation_id: Uuid, file: &str) -> Uuid {
+fn state_cli(database: &str, home: &Path, args: &[&str]) -> Value {
     let output = Command::new(env!("CARGO_BIN_EXE_yunqiagent"))
         .current_dir(home)
         .env_clear()
         .env("HOME", home)
         .env("DATABASE_URL", database)
-        .args([
-            "state",
-            "approve-delegation",
-            &delegation_id.to_string(),
-            "--require-file",
-            file,
-        ])
+        .arg("state")
+        .args(args)
         .output()
         .unwrap();
     assert!(
@@ -49,7 +44,20 @@ fn approve_via_cli(database: &str, home: &Path, delegation_id: Uuid, file: &str)
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+fn approve_via_cli(database: &str, home: &Path, delegation_id: Uuid, file: &str) -> Uuid {
+    let result = state_cli(
+        database,
+        home,
+        &[
+            "approve-delegation",
+            &delegation_id.to_string(),
+            "--require-file",
+            file,
+        ],
+    );
     assert_eq!(result["status"], "approved");
     Uuid::parse_str(result["distributed_task_id"].as_str().unwrap()).unwrap()
 }
@@ -191,6 +199,28 @@ async fn delegation_cli_and_master_close_the_receipt_loop() {
             assert!(result.distributed_task_id.is_none());
             approve_via_cli(&database, &root.0, delegation, "proof.txt")
         };
+        // A task result is evidence only for this separate explicitly subscribed
+        // check. It must not complete or overwrite the goal that delegated it.
+        let verification_goal = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO agent_goals(id,title,completion_condition,priority,status)
+                     VALUES($1,'independent receipt','verified task outcome',1,'active')",
+        )
+        .bind(verification_goal)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let result = state_cli(
+            &database,
+            &root.0,
+            &[
+                "authorize-task-result",
+                &verification_goal.to_string(),
+                "--task",
+                &task.to_string(),
+            ],
+        );
+        assert_eq!(result["authorized"], true);
         let lease = store
             .lease_next(
                 worker,
@@ -299,6 +329,20 @@ async fn delegation_cli_and_master_close_the_receipt_loop() {
             .await
             .unwrap();
         assert_eq!(records[0]["execution_status"], expected);
+        let receipt = sqlx::query_scalar::<_, Value>(
+            "SELECT w.value
+             FROM agent_goal_checks c JOIN world_facts w ON (w.subject,w.predicate)=(c.subject,c.predicate)
+             JOIN cognitive_events e ON e.goal_id=c.goal_id AND e.fact_revision=w.revision
+             WHERE c.goal_id=$1 AND e.correlation_id=$2 AND w.source='distributed_master'",
+        ).bind(verification_goal).bind(task).fetch_one(&restarted_pool).await.unwrap();
+        assert_eq!(receipt, expected);
+        let source_status =
+            sqlx::query_scalar::<_, String>("SELECT status FROM agent_goals WHERE id=$1")
+                .bind(goal)
+                .fetch_one(&restarted_pool)
+                .await
+                .unwrap();
+        assert_eq!(source_status, "active");
         assert_eq!(
             records[0]["status"],
             if auto_submit {

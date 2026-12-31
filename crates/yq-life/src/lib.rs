@@ -855,7 +855,7 @@ impl LifeLoop {
                     format!("life_{}", e.kind.as_str()),
                     format!(
                         "{} {}{}{}",
-                        e.started_at.format("%H:%M"),
+                        e.started_at.with_timezone(&chrono::Local).format("%H:%M"),
                         if e.summary.is_empty() {
                             "(无摘要)"
                         } else {

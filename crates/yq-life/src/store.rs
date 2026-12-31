@@ -374,21 +374,11 @@ impl LifeStore {
 
     /// 当日活动（"今天做了什么"的结构化答案源）。显式列 SELECT。
     pub async fn activities_on_day(&self, day: NaiveDate) -> Result<Vec<ActivityEvent>> {
-        // 区间谓词（>= 次日界）走普通列比较，不 SELECT 表达式。
-        let day_start = day
-            .and_hms_opt(0, 0, 0)
-            .expect("00:00:00 恒有效")
-            .and_local_timezone(Utc)
-            .earliest()
-            .expect("UTC earliest 恒有值");
-        let day_end = day
-            .succ_opt()
-            .unwrap_or(day)
-            .and_hms_opt(0, 0, 0)
-            .expect("00:00:00 恒有效")
-            .and_local_timezone(Utc)
-            .earliest()
-            .expect("UTC earliest 恒有值");
+        // Compute local bounds before the query so the timestamp index stays usable.
+        let Some((day_start, day_end)) = crate::scheduler::local_day_bounds(&chrono::Local, day)
+        else {
+            return Ok(Vec::new());
+        };
         let rows = sqlx::query_as::<_, ActivityRecord>(
             r#"
             SELECT id, wake_id, kind, thread_id, tool_used, sources, summary, outcome,

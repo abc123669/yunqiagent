@@ -8,7 +8,7 @@
 
 #![allow(clippy::unnecessary_cast)]
 
-use chrono::{DateTime, Local, NaiveDate, Timelike, Utc, format::SecondsFormat};
+use chrono::{DateTime, Local, NaiveDate, TimeZone, Timelike, Utc, format::SecondsFormat};
 use uuid::Uuid;
 
 use crate::types::{ActivityOutcome, LifeMode, QuietHours};
@@ -92,6 +92,41 @@ fn jitter_hash(day: u32, seq: u32) -> f64 {
 /// 本地时区的"当日"（预算/幂等按本地日切分，跨时区部署不串日）。
 pub fn local_day(now_utc: DateTime<Utc>) -> NaiveDate {
     now_utc.with_timezone(&Local).date_naive()
+}
+
+/// Half-open UTC bounds for a local calendar day, including DST days.
+pub(crate) fn local_day_bounds<Tz: TimeZone>(
+    zone: &Tz,
+    day: NaiveDate,
+) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
+    fn first_in_day<Tz: TimeZone>(zone: &Tz, day: NaiveDate) -> Option<DateTime<Utc>> {
+        for minute in 0..1440 {
+            let local = day.and_hms_opt(minute / 60, minute % 60, 0)?;
+            if let Some(bound) = zone.from_local_datetime(&local).earliest() {
+                // Some historic offsets changed mid-minute.
+                if minute != 0 {
+                    for seconds in (1..60).rev() {
+                        let Some(earlier) =
+                            local.checked_sub_signed(chrono::Duration::seconds(seconds))
+                        else {
+                            break;
+                        };
+                        if let Some(first) = zone.from_local_datetime(&earlier).earliest() {
+                            return Some(first.with_timezone(&Utc));
+                        }
+                    }
+                }
+                return Some(bound.with_timezone(&Utc));
+            }
+        }
+        None
+    }
+
+    let start = first_in_day(zone, day)?;
+    let next = day.succ_opt()?;
+    // A civil-date transition can skip the next calendar day entirely.
+    let end = first_in_day(zone, next).or_else(|| first_in_day(zone, next.succ_opt()?))?;
+    Some((start, end))
 }
 
 /// 本地时区的当日分钟数（勿扰窗判断用）。
@@ -220,6 +255,24 @@ mod tests {
 
     fn utc(y: i32, mo: u32, d: u32, h: u32, mi: u32, s: u32) -> DateTime<Utc> {
         Utc.with_ymd_and_hms(y, mo, d, h, mi, s).unwrap()
+    }
+
+    #[test]
+    fn day_bounds_follow_local_midnight_and_dst() {
+        let day = |y, m, d| NaiveDate::from_ymd_opt(y, m, d).unwrap();
+        let shanghai = local_day_bounds(&chrono_tz::Asia::Shanghai, day(2026, 12, 30)).unwrap();
+        assert_eq!(shanghai.0, utc(2026, 12, 29, 16, 0, 0));
+        assert_eq!(shanghai.1, utc(2026, 12, 30, 16, 0, 0));
+        assert!(shanghai.0 <= utc(2026, 12, 29, 17, 0, 0));
+        assert!(utc(2026, 12, 29, 17, 0, 0) < shanghai.1);
+
+        let spring = local_day_bounds(&chrono_tz::America::New_York, day(2026, 3, 8)).unwrap();
+        assert_eq!((spring.1 - spring.0).num_hours(), 23);
+        let fall = local_day_bounds(&chrono_tz::America::New_York, day(2026, 11, 1)).unwrap();
+        assert_eq!((fall.1 - fall.0).num_hours(), 25);
+        assert!(local_day_bounds(&chrono_tz::Pacific::Apia, day(2011, 12, 30)).is_none());
+        let apia = local_day_bounds(&chrono_tz::Pacific::Apia, day(2011, 12, 29)).unwrap();
+        assert_eq!((apia.1 - apia.0).num_hours(), 24);
     }
 
     #[test]
