@@ -1,6 +1,6 @@
 //! OpenCode serve HTTP 适配器。
 //!
-//! 官方接口（https://opencode.ai/docs/server/，调研 §1 已核实）：
+//! 官方接口（<https://opencode.ai/docs/server/>）：
 //!   · `POST /session {directory}`           建会话
 //!   · `POST /session/:id/prompt_async`      204 立返（正合提交即返回不变量）
 //!   · `GET  /event`                          SSE 事件流
@@ -12,7 +12,6 @@
 //!   · OpenCode serve 没有 per-session kill 语义 → `cancel` 只标记状态并关闭
 //!     事件流，远端 session 继续跑完（capabilities.cancel = false 已如实声明）；
 //!   · SSE 事件 schema 官方未逐字段承诺 → 解析对未知事件类型保守映射（不 panic），
-//!     字段拿不准处标 TODO-实测，单测内置官方示例形态 JSON 样本 + 未知字段样本。
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -288,11 +287,10 @@ impl OpenCodeAdapter {
                             // 只关本地流；远端 session 无 kill 语义（诚实标注）。
                             // 不把状态改成 Cancelled：本地断流不能证明远端已停。
                             let mut guard = runs.lock().await;
-                            if let Some(record) = guard.get_mut(&execution_id) {
-                                if record.cancel_requested {
+                            if let Some(record) = guard.get_mut(&execution_id)
+                                && record.cancel_requested {
                                     record.state = ExecutionState::Cancelled;
                                 }
-                            }
                             break 'pump;
                         }
                         chunk = stream.next() => {

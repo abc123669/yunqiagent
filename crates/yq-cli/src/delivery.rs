@@ -31,8 +31,6 @@
 //! 投递次数超过上限 → 转 `abandoned`（保留片刻供排查，之后清理）。
 //! 台账本身**尽力而为**：任何台账故障都不得阻塞或延迟真正的发送。
 
-#![allow(clippy::unnecessary_cast)]
-
 use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
@@ -430,7 +428,7 @@ mod tests {
     fn boot_id_keeps_readable_seconds_and_outranks_legacy_rows() {
         let boot = compute_owner_boot();
         assert!(boot > 0, "boot id 必须为正（BIGINT 列）");
-        let secs = (boot >> 24) as i64;
+        let secs = boot >> 24;
         let now = chrono::Utc::now().timestamp();
         assert!(
             (secs - now).abs() <= 2,

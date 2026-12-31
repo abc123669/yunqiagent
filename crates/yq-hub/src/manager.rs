@@ -180,15 +180,12 @@ impl ProcessLiveness for SystemLiveness {
     fn alive(&self, pid: u32) -> bool {
         #[cfg(unix)]
         {
-            // kill(pid, 0)：不发送信号，仅校验存在性与权限。
-            // EPERM（存在但无权限）也算存活。
-            unsafe extern "C" {
-                fn kill(pid: i32, sig: i32) -> i32;
-            }
-            unsafe {
-                kill(pid as i32, 0) == 0
-                    || std::io::Error::last_os_error().raw_os_error() == Some(1)
-            }
+            let Ok(pid @ 1..) = libc::pid_t::try_from(pid) else {
+                return false;
+            };
+            // SAFETY: positive PID targets one process. Signal 0 only probes existence.
+            (unsafe { libc::kill(pid, 0) } == 0)
+                || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
         }
         #[cfg(windows)]
         {
@@ -483,13 +480,13 @@ impl Manager {
             if row.state == states::RECOVERED_UNKNOWN && options.process_dead_confirmed {
                 // 确认之后仍实测一次：本机还能探到那个 pid 就拒绝，
                 // 操作员的确认不能覆盖实测。
-                if let Some(pid) = row.pid.filter(|pid| *pid > 0) {
-                    if self.liveness.alive(pid as u32) {
-                        return Err(RetryRejected::LiveExecution {
-                            task_id,
-                            state: format!("{}（pid {pid} 仍存活，确认与实测矛盾）", row.state),
-                        });
-                    }
+                if let Some(pid) = row.pid.filter(|pid| *pid > 0)
+                    && self.liveness.alive(pid as u32)
+                {
+                    return Err(RetryRejected::LiveExecution {
+                        task_id,
+                        state: format!("{}（pid {pid} 仍存活，确认与实测矛盾）", row.state),
+                    });
                 }
                 replayed_recovered_unknown = true;
                 continue;
@@ -657,22 +654,10 @@ impl Manager {
         // 这样“本地断流但远端仍运行”的适配器不会把任务伪装成 cancelled。
         let active = self.active.lock().await.get(&task_id).cloned();
         let Some(run) = active else {
-            // 不在本机执行协程中：queued 可直接取消；终态幂等 false。
-            let status = self.store.task_status(task_id).await?;
-            return match status {
-                Some(TaskStatus::Queued) => {
-                    self.store
-                        .set_task_status(
-                            task_id,
-                            TaskStatus::Cancelled,
-                            None,
-                            Some("cancelled before start".into()),
-                        )
-                        .await?;
-                    Ok(true)
-                }
-                _ => Ok(false),
-            };
+            // A queued task may already be claimed by another Hub between
+            // reading its status and writing cancelled. Only cancel an untouched
+            // queue entry; the store serializes this with execution claims.
+            return self.store.cancel_unstarted_queued(task_id).await;
         };
         let Some(adapter) = self.adapter_for(&run.executor) else {
             tracing::warn!(
@@ -718,9 +703,9 @@ impl Manager {
             return Ok(false);
         }
         self.active.lock().await.remove(&task_id);
-        // 执行协程看到终态后也会尝试落 cancelled；这里的抢先写入是良性的
-        // （非法转移会被 store 状态机拒绝）。
-        let _ = self
+        // A supervisor may win the terminal write while the adapter stops.
+        // A successful or failed terminal is never reported as cancelled.
+        match self
             .store
             .set_task_status(
                 task_id,
@@ -728,8 +713,14 @@ impl Manager {
                 None,
                 Some("cancelled by hub client".into()),
             )
-            .await;
-        Ok(true)
+            .await
+        {
+            Ok(()) => Ok(true),
+            Err(StoreError::IllegalTransition { from, .. }) => {
+                Ok(from == TaskStatus::Cancelled.as_str())
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// seq 游标读事件（hub_task_events 真相源）。
@@ -1300,7 +1291,7 @@ async fn persist_event_until_durable(
             Ok(()) => return,
             Err(error) => {
                 attempts += 1;
-                if attempts == 3 || attempts % 20 == 0 {
+                if attempts == 3 || attempts.is_multiple_of(20) {
                     tracing::error!(
                         "hub task {task_id} 的 {kind} 事件第 {attempts} 次写库失败，继续重试: {error}"
                     );
@@ -1343,7 +1334,7 @@ async fn persist_status_until_durable(
             }
             Err(error) => {
                 attempts += 1;
-                if attempts == 3 || attempts % 20 == 0 {
+                if attempts == 3 || attempts.is_multiple_of(20) {
                     tracing::error!(
                         "hub task {task_id} 终态 {status:?} 第 {attempts} 次写库失败，继续重试: {error}"
                     );
@@ -1641,14 +1632,14 @@ async fn run_task(
         // 背压时本轮不 collect，但状态仍要看：adapter 已经终态就退出循环，
         // 循环后的 drain_remaining_adapter_events 会把 cursor 之后的事件收进
         // 同一条有序队列。若等到看门狗，完成的运行会被 cancel 改写成取消。
-        if let Ok(status) = adapter.get_status(execution_id).await {
-            if matches!(
+        if let Ok(status) = adapter.get_status(execution_id).await
+            && matches!(
                 status.state,
                 ExecutionState::Completed | ExecutionState::Failed | ExecutionState::Cancelled
-            ) {
-                exit_code = status.exit_code;
-                break;
-            }
+            )
+        {
+            exit_code = status.exit_code;
+            break;
         }
         if started.elapsed() > ceiling {
             // The watchdog owns the timeout boundary.  Ask the adapter to
@@ -1742,7 +1733,7 @@ async fn run_task(
     let mut flush_attempts = 0u32;
     while !flush_pending_events(&store, task_id, &mut pending).await {
         flush_attempts += 1;
-        if flush_attempts == 3 || flush_attempts % 20 == 0 {
+        if flush_attempts == 3 || flush_attempts.is_multiple_of(20) {
             tracing::error!(
                 "hub task {task_id} 仍有 {} 条事件未落库，继续按序重试",
                 pending.len()
@@ -2104,10 +2095,10 @@ mod tests {
 
     async fn wait_terminal(store: &Arc<InMemoryStore>, task_id: Uuid) -> TaskStatus {
         for _ in 0..400 {
-            if let Some(status) = store.task_status(task_id).await.unwrap() {
-                if status.is_terminal() {
-                    return status;
-                }
+            if let Some(status) = store.task_status(task_id).await.unwrap()
+                && status.is_terminal()
+            {
+                return status;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -4479,5 +4470,14 @@ mod tests {
         assert_eq!(disabled.limit, None);
         assert_eq!(disabled.free, None);
         assert_eq!(unassigned, 1);
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn liveness_requires_an_individual_process() {
+    assert!(SystemLiveness.alive(std::process::id()));
+    for pid in [0, i32::MAX as u32 + 1, u32::MAX] {
+        assert!(!SystemLiveness.alive(pid));
     }
 }

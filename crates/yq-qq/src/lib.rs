@@ -6,7 +6,7 @@
 //! 模块：
 //!   · `filter`   触发判定（群聊仅被 @ 或私聊触发）
 //!   · `router`   事件 → 会话路由（谁在哪个会话里说话）
-//!   · `format`   响应格式化（[心跳] 前缀、≤200 字分片）
+//!   · `format`   响应格式化（`[心跳]` 前缀、≤200 字分片）
 //!   · `markdown` Markdown → 纯文本（QQ 消息不支持 Markdown 渲染）
 //!   · `commands` 斜杠命令解析（/new /model /usage /compress）
 //!   · `session`  会话映射（群/私聊 → agent 会话 ID）

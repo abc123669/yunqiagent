@@ -1,7 +1,3 @@
-#![allow(clippy::too_many_arguments)]
-#![allow(clippy::useless_conversion)]
-#![allow(clippy::assertions_on_constants)]
-
 use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
@@ -168,6 +164,10 @@ async fn build_registration(config: &WorkerConfig) -> Result<WorkerRegistration>
     })
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit shared session state stays borrowed across reconnects"
+)]
 async fn connect_session(
     config: &WorkerConfig,
     registration: &WorkerRegistration,
@@ -189,7 +189,7 @@ async fn connect_session(
     }
     send_frame(
         &mut socket,
-        WsMessage::Text(token_frame.clone().into()),
+        WsMessage::Text(token_frame.clone()),
         active,
         verifying,
         false,
@@ -250,7 +250,7 @@ async fn connect_session(
                         active_task_ids: active.keys().chain(pending.keys()).copied().collect(),
                         last_acked_event_seq: last_acked,
                         load,
-                    }))?.into()),
+                    }))?),
                     active,
                     verifying,
                     true,
@@ -294,7 +294,7 @@ async fn connect_session(
                                     anyhow::bail!("Master offered more tasks than this Worker capacity");
                                 }
                                 pending.insert(task_id, leased);
-                                send_frame(&mut socket, WsMessage::Text(serde_json::to_string(&WorkerMessage::TaskAccepted { task_id, attempt_id, lease_epoch })?.into()), active, verifying, true).await?;
+                                send_frame(&mut socket, WsMessage::Text(serde_json::to_string(&WorkerMessage::TaskAccepted { task_id, attempt_id, lease_epoch })?), active, verifying, true).await?;
                             }
                             MasterMessage::StartTask { task_id, attempt_id, lease_epoch, lease_expires_at } => {
                                 let eligible = pending.get(&task_id).is_some_and(|offer| {
@@ -317,14 +317,18 @@ async fn connect_session(
                                 let std::collections::hash_map::Entry::Vacant(entry) =
                                     verifying.entry((task_id, attempt_id, lease_epoch)) else { continue; };
                                 let (cancel, mut cancelled) = oneshot::channel();
-                                let lease_expires_at = active
-                                    .get(&task_id)
+                                let matching_active = active.get(&task_id).filter(|task| {
+                                    task.attempt_id == attempt_id && task.lease_epoch == lease_epoch
+                                });
+                                let another_attempt_active =
+                                    active.contains_key(&task_id) && matching_active.is_none();
+                                let lease_expires_at = matching_active
                                     .map(|task| task.lease_expires_at)
                                     .unwrap_or_else(|| {
                                         Utc::now()
                                             + chrono::Duration::seconds(i64::from(LEASE_RENEWAL_SECONDS))
                                     });
-                                let contact_lost_at = active.get(&task_id).and_then(|task| task.contact_lost_at);
+                                let contact_lost_at = matching_active.and_then(|task| task.contact_lost_at);
                                 entry.insert(VerificationWatch {
                                     cancel: Some(cancel),
                                     lease_expires_at,
@@ -336,15 +340,25 @@ async fn connect_session(
                                 let notify = notify.clone();
                                 let worker_id = config.worker_id;
                                 let verification_policy = config.verification.clone();
-                                let executor_id = active.get(&task_id).map(|a| a.executor_id.clone()).unwrap_or_else(|| "codex-cli".into());
-                                let workdir = if workdir.is_empty() {
-                                    active.get(&task_id).and_then(|task| task.workdir.clone()).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()
-                                } else { workdir };
+                                let executor_id = matching_active.map(|a| a.executor_id.clone()).unwrap_or_else(|| "codex-cli".into());
+                                let local_workdir = matching_active.and_then(|task| task.workdir.clone());
+                                let state_directory = config.state_directory.clone();
                                 tokio::spawn(async move {
-                                    if workdir.is_empty() {
-                                        let _ = emit_verification_failure(&spool, &notify, worker_id, task_id, attempt_id, lease_epoch, executor_id).await;
-                                        return;
-                                    }
+                                    let scoped = if another_attempt_active {
+                                        Err(anyhow::anyhow!("another attempt is active"))
+                                    } else {
+                                        crate::verification_scope::resolve_verification_workdir(
+                                            &state_directory, task_id, attempt_id, &workdir, local_workdir.as_deref(),
+                                        )
+                                    };
+                                    let workdir = match scoped {
+                                        Ok(path) => path,
+                                        Err(_) => {
+                                            tracing::warn!(correlation_id=%task_id, trace_id=%attempt_id, "verification workdir is outside its local attempt scope or unavailable");
+                                            let _ = emit_verification_failure(&spool, &notify, worker_id, task_id, attempt_id, lease_epoch, executor_id).await;
+                                            return;
+                                        }
+                                    };
                                     let outcome = tokio::select! {
                                         biased;
                                         Ok(kind) = &mut cancelled => {
@@ -358,7 +372,7 @@ async fn connect_session(
                                                 ).await,
                                             }
                                         }
-                                        result = runner::verify_task(task_id, attempt_id, lease_epoch, PathBuf::from(workdir),
+                                        result = runner::verify_task(task_id, attempt_id, lease_epoch, workdir,
                                             spec, verification_policy, worker_id, executor_id.clone(),
                                             spool.clone(), notify.clone()) => {
                                             if result.is_err() {
@@ -399,14 +413,17 @@ async fn connect_session(
                                 );
                             }
                             MasterMessage::SteerTask { command_id, task_id, attempt_id, lease_epoch, instruction } => {
-                                let accepted = active.get(&task_id).is_some_and(|running| {
-                                    running.attempt_id == attempt_id && running.lease_epoch == lease_epoch
-                                        && running.executor_id == "claude-code"
-                                        && running.control.send(TaskControl::Steer(instruction)).is_ok()
-                                });
+                                let outcome = match active.get_mut(&task_id) {
+                                    Some(running) if running.attempt_id == attempt_id && running.lease_epoch == lease_epoch
+                                        && running.executor_id == "claude-code" => {
+                                        running.steer_ledger.dispatch(&running.control, command_id, instruction).await
+                                    }
+                                    _ => crate::steer::SteerOutcome::Unavailable,
+                                };
+                                let (accepted, code) = outcome.response();
                                 send_frame(&mut socket, WsMessage::Text(serde_json::to_string(&WorkerMessage::TaskCommandResult {
-                                    command_id, accepted, code: if accepted { "delivered" } else { "unsupported_or_stale" }.into()
-                                })?.into()), active, verifying, true).await?;
+                                    command_id, accepted, code: code.into()
+                                })?), active, verifying, true).await?;
                             }
                             MasterMessage::TaskFinalized { task_id, lease_epoch, .. } => {
                                 if active.get(&task_id).is_some_and(|task| task.lease_epoch == lease_epoch) {
@@ -558,7 +575,7 @@ async fn send_lease_renewals(
     for message in renewals {
         send_frame(
             socket,
-            WsMessage::Text(serde_json::to_string(&message)?.into()),
+            WsMessage::Text(serde_json::to_string(&message)?),
             active,
             verifying,
             connected,
@@ -589,7 +606,7 @@ async fn flush_outbox(
     let through = events.last().unwrap().worker_seq;
     send_frame(
         socket,
-        WsMessage::Text(serde_json::to_string(&WorkerMessage::Events(events))?.into()),
+        WsMessage::Text(serde_json::to_string(&WorkerMessage::Events(events))?),
         active,
         verifying,
         connected,
@@ -692,18 +709,18 @@ fn note_renewal_sent(
     else {
         return;
     };
-    if let Some(task) = active.get_mut(task_id) {
-        if task.attempt_id == *attempt_id
-            && task.lease_epoch == *lease_epoch
-            && task.renewal_sent_at.is_none()
-        {
-            task.renewal_sent_at = Some(now);
-        }
+    if let Some(task) = active.get_mut(task_id)
+        && task.attempt_id == *attempt_id
+        && task.lease_epoch == *lease_epoch
+        && task.renewal_sent_at.is_none()
+    {
+        task.renewal_sent_at = Some(now);
     }
-    if let Some(watch) = verifying.get_mut(&(*task_id, *attempt_id, *lease_epoch)) {
-        if !watch.fenced && watch.renewal_sent_at.is_none() {
-            watch.renewal_sent_at = Some(now);
-        }
+    if let Some(watch) = verifying.get_mut(&(*task_id, *attempt_id, *lease_epoch))
+        && !watch.fenced
+        && watch.renewal_sent_at.is_none()
+    {
+        watch.renewal_sent_at = Some(now);
     }
 }
 
@@ -716,21 +733,22 @@ fn authorize_lease(
     lease_expires_at: DateTime<Utc>,
 ) -> bool {
     let mut updated = false;
-    if let Some(task) = active.get_mut(&id.task_id) {
-        if task.attempt_id == id.attempt_id && task.lease_epoch == id.lease_epoch {
-            task.lease_expires_at = lease_expires_at;
-            task.contact_lost_at = None;
-            task.renewal_sent_at = None;
-            updated = true;
-        }
+    if let Some(task) = active.get_mut(&id.task_id)
+        && task.attempt_id == id.attempt_id
+        && task.lease_epoch == id.lease_epoch
+    {
+        task.lease_expires_at = lease_expires_at;
+        task.contact_lost_at = None;
+        task.renewal_sent_at = None;
+        updated = true;
     }
-    if let Some(watch) = verifying.get_mut(&(id.task_id, id.attempt_id, id.lease_epoch)) {
-        if !watch.fenced {
-            watch.lease_expires_at = lease_expires_at;
-            watch.contact_lost_at = None;
-            watch.renewal_sent_at = None;
-            updated = true;
-        }
+    if let Some(watch) = verifying.get_mut(&(id.task_id, id.attempt_id, id.lease_epoch))
+        && !watch.fenced
+    {
+        watch.lease_expires_at = lease_expires_at;
+        watch.contact_lost_at = None;
+        watch.renewal_sent_at = None;
+        updated = true;
     }
     updated
 }
@@ -743,13 +761,13 @@ fn signal_matching_lease(
     kind: StopKind,
 ) -> SignalEffect {
     let mut effect = SignalEffect::default();
-    if let Some(pending) = pending.as_mut() {
-        if pending.get(&id.task_id).is_some_and(|task| {
+    if let Some(pending) = pending.as_mut()
+        && pending.get(&id.task_id).is_some_and(|task| {
             task.attempt_id == id.attempt_id && task.lease_epoch == id.lease_epoch
-        }) {
-            pending.remove(&id.task_id);
-            effect.dropped_pending = true;
-        }
+        })
+    {
+        pending.remove(&id.task_id);
+        effect.dropped_pending = true;
     }
     if let Some(watch) = verifying.get_mut(&(id.task_id, id.attempt_id, id.lease_epoch)) {
         if let Some(cancel) = watch.cancel.take() {
@@ -761,15 +779,13 @@ fn signal_matching_lease(
     let matches = active.get(&id.task_id).is_some_and(|running| {
         running.attempt_id == id.attempt_id && running.lease_epoch == id.lease_epoch
     });
-    if matches {
-        if let Some(running) = active.remove(&id.task_id) {
-            let control = match kind {
-                StopKind::Cancel => TaskControl::Cancel,
-                StopKind::Fence => TaskControl::Fence,
-            };
-            let _ = running.control.send(control);
-            effect.signaled_executor = true;
-        }
+    if matches && let Some(running) = active.remove(&id.task_id) {
+        let control = match kind {
+            StopKind::Cancel => TaskControl::Cancel,
+            StopKind::Fence => TaskControl::Fence,
+        };
+        let _ = running.control.send(control);
+        effect.signaled_executor = true;
     }
     effect
 }
@@ -908,6 +924,7 @@ mod tests {
             lease_epoch,
             executor_id: "codex-cli".into(),
             control,
+            steer_ledger: Default::default(),
             workdir: None,
             lease_expires_at: Utc::now() + chrono::Duration::seconds(120),
             contact_lost_at: None,
@@ -946,15 +963,14 @@ mod tests {
         }
     }
 
-    #[test]
-    fn renewal_interval_stays_below_master_dispatch_ttl() {
+    const _: () = {
         // The Master dispatches with a 45s lease; renewals must arrive well
         // before that so a delayed heartbeat cannot expire a live lease.
         assert!(LEASE_RENEWAL_SECONDS < 45);
-        assert!(yq_distributed::OFFLINE_RUN_BUDGET.as_secs() < u64::from(LEASE_RENEWAL_SECONDS));
+        assert!(yq_distributed::OFFLINE_RUN_BUDGET.as_secs() < LEASE_RENEWAL_SECONDS as u64);
         assert!(yq_distributed::CONNECTED_UNANSWERED_BUDGET.as_secs() >= 45);
         assert!(yq_distributed::CONNECTED_UNANSWERED_BUDGET.as_secs() <= 60);
-    }
+    };
 
     #[test]
     fn registration_refuses_a_master_that_is_not_protocol_v3() {

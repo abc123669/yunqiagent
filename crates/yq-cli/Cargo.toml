@@ -11,6 +11,9 @@ authors.workspace      = true
 name = "yunqiagent"
 path = "src/main.rs"
 
+[features]
+sqlite = ["dep:yq-local"]
+
 [dependencies]
 tokio              = { workspace = true, features = ["net"] }
 sqlx               = { workspace = true }
@@ -28,6 +31,7 @@ futures-util       = "0.3"
 chrono             = { workspace = true }
 uuid               = { workspace = true }
 yq-db              = { workspace = true }
+yq-local           = { path = "../yq-local", optional = true }
 yq-memory          = { workspace = true }
 yq-core            = { workspace = true }
 yq-tui             = { workspace = true }

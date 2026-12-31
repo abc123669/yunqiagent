@@ -68,7 +68,11 @@ pub struct Plan {
 ///
 /// 先看 [`BACKEND_ENV`]：给了就照给，不再看 PATH（值不认识时如实报不支持）。
 pub fn detect() -> Backend {
-    if let Ok(forced) = std::env::var(BACKEND_ENV) {
+    select_backend(std::env::var(BACKEND_ENV).ok().as_deref())
+}
+
+fn select_backend(value: Option<&str>) -> Backend {
+    if let Some(forced) = value {
         return match forced.trim().to_ascii_lowercase().as_str() {
             "notify-send" => Backend::NotifySend,
             "osascript" => Backend::Osascript,
@@ -295,18 +299,14 @@ mod tests {
 
     #[test]
     fn backend_env_overrides_path_lookup() {
-        // 只在这一个测试里动环境变量，避免与其它测试交叉
-        unsafe { std::env::set_var(BACKEND_ENV, "none") };
-        let detected = detect();
-        assert!(
-            matches!(detected, Backend::Unsupported(_)),
-            "显式关掉后不应再探测 PATH：{detected:?}"
-        );
-        unsafe { std::env::set_var(BACKEND_ENV, "osascript") };
-        assert_eq!(detect(), Backend::Osascript);
-        unsafe { std::env::set_var(BACKEND_ENV, "not-a-backend") };
-        assert!(matches!(detect(), Backend::Unsupported(_)));
-        unsafe { std::env::remove_var(BACKEND_ENV) };
+        assert_eq!(select_backend(Some(" OsAsCrIpT ")), Backend::Osascript);
+        assert_eq!(select_backend(Some("notify-send")), Backend::NotifySend);
+        for value in ["none", "off", "stdout", "0", "not-a-backend"] {
+            assert!(matches!(
+                select_backend(Some(value)),
+                Backend::Unsupported(_)
+            ));
+        }
     }
 
     #[test]

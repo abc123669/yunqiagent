@@ -1,15 +1,4 @@
-//! yq-heartbeat —— 非阻塞心跳调度
-//!
-//! 硬性约束（SPEC 第九节）：
-//!   1. 心跳在**独立 tokio task** 中运行
-//!   2. 结果通过 **mpsc channel** 投递到主事件循环
-//!   3. **绝不阻塞消息处理**
-//!   4. 心跳触发时若有用户消息在处理 → **排队，不插队**
-//!
-//! 设计要点：
-//!   · 调度循环完全在 `tokio::spawn` 中，主循环只做 `try_recv`（非阻塞）
-//!   · 心跳消息加 `[心跳]` 前缀，单条 ≤ 200 字
-//!   · QQ 发送失败 → 落盘 `~/.yunqiagent/heartbeat/YYYY-MM-DD.md`
+//! 独立调度心跳，主循环通过非阻塞接收决定投递顺序。
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -35,9 +24,9 @@ pub enum Target {
 /// 心跳配置。
 #[derive(Debug, Clone)]
 pub struct HeartbeatConfig {
-    /// 间隔；`None` 表示禁用
+    /// 间隔为零或 `None` 时禁用
     pub every: Option<Duration>,
-    /// 活跃时段 [起始, 结束]，如 ("08:00", "23:00")
+    /// 活跃时段包含端点，可跨午夜。时间无效时不发送。
     pub active_hours: (String, String),
     /// 投递目标
     pub target: Target,
@@ -149,8 +138,8 @@ pub fn spawn(config: HeartbeatConfig) -> HeartbeatHandle {
     let (tx, rx) = mpsc::channel(8);
 
     let task = tokio::spawn(async move {
-        let Some(interval) = config.every else {
-            tracing::info!("心跳已禁用（every = None）");
+        let Some(interval) = config.every.filter(|d| !d.is_zero()) else {
+            tracing::info!("心跳已禁用");
             return;
         };
 
@@ -158,7 +147,10 @@ pub fn spawn(config: HeartbeatConfig) -> HeartbeatHandle {
 
         loop {
             // 睡眠在独立 task 中进行，绝不阻塞主循环
-            tokio::time::sleep(interval).await;
+            tokio::select! {
+                _ = tx.closed() => return,
+                _ = tokio::time::sleep(interval) => {}
+            }
 
             let now = Local::now();
             if !in_active_hours(&now, &config.active_hours) {
@@ -179,11 +171,14 @@ pub fn spawn(config: HeartbeatConfig) -> HeartbeatHandle {
 }
 
 /// 判断当前是否在活跃时段内。
-fn in_active_hours(now: &DateTime<Local>, hours: &(String, String)) -> bool {
+fn in_active_hours(now: &impl Timelike, hours: &(String, String)) -> bool {
     let parse = |s: &str| -> Option<u32> {
         let mut parts = s.split(':');
         let h: u32 = parts.next()?.trim().parse().ok()?;
         let m: u32 = parts.next()?.trim().parse().ok()?;
+        if h > 24 || (h == 24 && m != 0) || m >= 60 || parts.next().is_some() {
+            return None;
+        }
         Some(h * 60 + m)
     };
     match (parse(&hours.0), parse(&hours.1)) {
@@ -196,7 +191,7 @@ fn in_active_hours(now: &DateTime<Local>, hours: &(String, String)) -> bool {
                 cur >= start || cur <= end
             }
         }
-        _ => true,
+        _ => false,
     }
 }
 
@@ -234,23 +229,37 @@ async fn run_once(config: &HeartbeatConfig, now: DateTime<Local>) -> HeartbeatTi
 ///
 /// 若文件不存在则创建空模板。
 pub async fn read_checklist(path: &PathBuf) -> Result<Vec<String>, HeartbeatError> {
-    if !path.exists() {
-        if let Some(parent) = path.parent() {
-            tokio::fs::create_dir_all(parent).await?;
-        }
-        tokio::fs::write(
-            path,
-            "# HEARTBEAT 检查清单\n\n<!-- 每行一条待办；空行与 # 开头忽略 -->\n",
-        )
-        .await?;
-        return Ok(Vec::new());
-    }
+    use std::io::ErrorKind;
+    use tokio::io::AsyncWriteExt;
 
-    let text = tokio::fs::read_to_string(path).await?;
+    let text = match tokio::fs::read_to_string(path).await {
+        Ok(text) => text,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            if let Some(parent) = path.parent() {
+                tokio::fs::create_dir_all(parent).await?;
+            }
+            match tokio::fs::File::create_new(path).await {
+                Ok(mut file) => {
+                    file.write_all(
+                        "# HEARTBEAT 检查清单\n# 每行一条待办，空行与标题忽略\n".as_bytes(),
+                    )
+                    .await?;
+                    file.flush().await?;
+                    return Ok(Vec::new());
+                }
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                    tokio::fs::read_to_string(path).await?
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Err(e) => return Err(e.into()),
+    };
     let items: Vec<String> = text
         .lines()
         .map(|l| l.trim())
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .filter(|l| !(l.starts_with("<!--") && l.ends_with("-->")))
         .map(|l| l.to_string())
         .collect();
     Ok(items)
@@ -297,8 +306,9 @@ pub async fn archive_to_local(
     Ok(file)
 }
 
-/// 把长消息按 ≤200 字分片（QQ 风控）。
+/// 按 Unicode 字符分片，零上限按单字符处理。
 pub fn split_message(text: &str, max_chars: usize) -> Vec<String> {
+    let max_chars = max_chars.max(1);
     let chars: Vec<char> = text.chars().collect();
     if chars.len() <= max_chars {
         return vec![text.to_string()];
@@ -307,4 +317,87 @@ pub fn split_message(text: &str, max_chars: usize) -> Vec<String> {
         .chunks(max_chars)
         .map(|c| c.iter().collect::<String>())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quiet_hours_span_midnight_and_invalid_times_never_wake_the_user() {
+        let active = |h, m, start: &str, end: &str| {
+            let now = chrono::NaiveTime::from_hms_opt(h, m, 0).unwrap();
+            in_active_hours(&now, &(start.into(), end.into()))
+        };
+        assert!(active(22, 0, "22:00", "06:00"));
+        assert!(active(6, 0, "22:00", "06:00"));
+        assert!(!active(6, 1, "22:00", "06:00"));
+        assert!(active(23, 59, "08:00", "24:00"));
+        for invalid in ["4294967295:00", "24:01", "01:60", "08:00:01", ""] {
+            assert!(!active(12, 0, invalid, "18:00"));
+        }
+    }
+
+    #[tokio::test]
+    async fn template_stays_silent_and_only_real_tasks_reach_qq() {
+        let dir = std::env::temp_dir().join(format!(
+            "yq-heartbeat-{}-{}",
+            std::process::id(),
+            Local::now().timestamp_nanos_opt().unwrap()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let mut config = HeartbeatConfig {
+            checklist_path: dir.join("HEARTBEAT.md"),
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            let tick = run_once(&config, Local::now()).await;
+            assert_eq!(tick.status, HeartbeatStatus::Ok);
+            assert!(!tick.should_deliver);
+            assert_eq!(tick.message, None);
+        }
+        std::fs::write(
+            &config.checklist_path,
+            "# 清单\n<!-- 每行一条待办；空行与 # 开头忽略 -->\n检查备份\n",
+        )
+        .unwrap();
+        for (target, deliver) in [
+            (Target::Qq, true),
+            (Target::Both, true),
+            (Target::Local, false),
+        ] {
+            config.target = target;
+            let tick = run_once(&config, Local::now()).await;
+            assert_eq!(tick.message.as_deref(), Some("[心跳] 检查备份"));
+            assert_eq!(tick.should_deliver, deliver);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn zero_interval_disables_scheduling() {
+        let mut handle = spawn(HeartbeatConfig {
+            every: Some(Duration::ZERO),
+            ..Default::default()
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), handle.rx.recv())
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn reminder_and_chunks_preserve_unicode_boundaries() {
+        let text = "🌙云".repeat(101);
+        let reminder = compose_reminder(std::slice::from_ref(&text));
+        assert_eq!(reminder.chars().count(), MAX_MESSAGE_CHARS);
+        assert!(reminder.ends_with('…'));
+        for limit in [0, 1, 3, 200] {
+            let chunks = split_message(&text, limit);
+            assert_eq!(chunks.concat(), text);
+            assert!(chunks.iter().all(|s| s.chars().count() <= limit.max(1)));
+        }
+    }
 }

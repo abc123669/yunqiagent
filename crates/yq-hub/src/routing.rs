@@ -447,7 +447,7 @@ pub struct RoutePolicy {
     pub concurrency_http: usize,
     /// 每个命中的能力位需求加分。
     pub weight_capability: i64,
-    /// 代码类任务的「实现成熟度」亲和加分（出处见 [`AFFINITY_NOTE`]）。
+    /// 代码类任务的「实现成熟度」亲和加分（出处见 `AFFINITY_NOTE`）。
     pub weight_affinity: i64,
     /// 完全空闲加分。
     pub weight_idle: i64,

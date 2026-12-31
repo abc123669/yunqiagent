@@ -16,11 +16,5 @@ thiserror  = { workspace = true }
 tokio      = { workspace = true }
 tracing    = { workspace = true }
 
-# path 依赖：复用 yq-db 的连接池与迁移纪律（不另造池参数）。
-
 [dev-dependencies]
-# 真库集成测试（tests/db_real.rs，#[ignore] + YQ_TEST_DATABASE_URL）
-sqlx    = { workspace = true }
-tokio   = { workspace = true }
-chrono  = { workspace = true }
-yq-db   = { workspace = true }
+yq-db = { workspace = true }

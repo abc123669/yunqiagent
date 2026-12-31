@@ -17,7 +17,7 @@ use crate::BoxFuture;
 
 /// 提醒专用出口：`(正文, 当初设这条提醒的会话键)`。
 ///
-/// 与分享用的 [`NotifySinkResult`] 分成两个类型，是因为它会多带一个参数：
+/// 与分享用的 [`crate::NotifySinkResult`] 分成两个类型，是因为它会多带一个参数：
 /// 提醒到点该回哪个群 / 哪个私聊，只有「设它的那一刻」知道（`session_key` 列）。
 /// `None` = 终端入口设的、或旧数据 —— 由接线方决定落到哪儿（终端就是本地收件箱）。
 pub type ReminderSink = std::sync::Arc<

@@ -204,10 +204,10 @@ fn extract_agent_message(value: &Value) -> String {
     if let Some(content) = value.pointer("/item/content").and_then(Value::as_array) {
         let mut out = String::new();
         for block in content {
-            if block.get("type").and_then(Value::as_str) == Some("output_text") {
-                if let Some(text) = block.get("text").and_then(Value::as_str) {
-                    out.push_str(text);
-                }
+            if block.get("type").and_then(Value::as_str) == Some("output_text")
+                && let Some(text) = block.get("text").and_then(Value::as_str)
+            {
+                out.push_str(text);
             }
         }
         return out;
@@ -990,6 +990,7 @@ mod unix_cancel_tests {
         }
         #[cfg(not(target_os = "linux"))]
         {
+            // SAFETY: signal 0 probes existence without delivering a signal.
             unsafe { libc::kill(pid as i32, 0) == 0 }
         }
     }

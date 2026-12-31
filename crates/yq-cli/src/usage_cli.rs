@@ -71,7 +71,7 @@ pub enum UsageAction {
 /// `usage` 分发入口（照 `cmd_life` 的写法）。
 ///
 /// 连不上库 / 查询失败一律带原因上抛（`pool()` 的报错已含
-/// "请检查 config.toml 的 [database].url" 指引），不静默吞错。
+/// "请检查 config.toml 的 `[database].url`" 指引），不静默吞错。
 pub async fn cmd_usage(action: UsageAction) -> Result<()> {
     let store = usage_store().await?;
     match action {

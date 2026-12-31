@@ -63,7 +63,7 @@ scripts/rebuild-after-sync.sh
 ```
 
 `scripts/rebuild-after-sync.sh` 会刷新每个自研 crate 的 `Cargo.toml` / `src/lib.rs` /
-`src/main.rs` / `build.rs`，然后 `cargo build --release --locked`；`--debug`、`--dry-run`、
+`src/main.rs` / `build.rs`，然后 `cargo build --release --locked -p yq-cli -p yq-worker`；`--debug`、`--dry-run`、
 以及要透传给 cargo 的参数（如 `--jobs 1`）都支持。
 
 ## 三、编译

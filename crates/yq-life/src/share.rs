@@ -181,18 +181,18 @@ pub fn gate(c: &CandidateFacts, s: &GateSnapshot) -> ShareVerdict {
     }
 
     // 4. 勿扰窗 → defer 到窗尾（用户硬设置的生效值已由调用方合成传入）
-    if let Some(q) = s.quiet {
-        if q.contains(s.minute_of_day) {
-            let until = quiet_end_from(s.now, q, s.minute_of_day);
-            // defer 直接把候选拖过期 → 与其挂着不如 discard expired
-            if c.created_at + s.ttl <= until {
-                return ShareVerdict::Discard {
-                    reason: DiscardReason::Expired,
-                    dup_of: None,
-                };
-            }
-            return ShareVerdict::Defer { until };
+    if let Some(q) = s.quiet
+        && q.contains(s.minute_of_day)
+    {
+        let until = quiet_end_from(s.now, q, s.minute_of_day);
+        // defer 直接把候选拖过期 → 与其挂着不如 discard expired
+        if c.created_at + s.ttl <= until {
+            return ShareVerdict::Discard {
+                reason: DiscardReason::Expired,
+                dup_of: None,
+            };
         }
+        return ShareVerdict::Defer { until };
     }
 
     // 5. 日配额 → defer 到次日

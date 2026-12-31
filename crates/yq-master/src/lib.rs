@@ -2,9 +2,10 @@
 //! separate so leases, authentication, and event ACK rules can be tested and
 //! reviewed without a particular transport implementation.
 
-#![allow(clippy::manual_contains)]
-
+mod receipts;
 pub mod ws;
+
+use receipts::{TerminalReceipt, finish_requested_cancellation, settle_terminal_receipt};
 
 use std::time::Duration;
 
@@ -108,11 +109,7 @@ pub struct TaskSummary {
     pub updated_at: DateTime<Utc>,
 }
 
-/// 一条任务指令（目前是 `steer`）的回执状态。
-///
-/// 工具层只拿得到 `command_id`：到底送到没有，要看这一行最终停在
-/// `acknowledged` 还是 `failed`（`result.code='steer_delivery_timeout'` 就是
-/// 五分钟没等到 Worker 回执）。这是「入队不等于送达」的可查证据。
+/// Acknowledged means a Worker receipt, not that the agent acted on the instruction.
 #[derive(Debug, Clone)]
 pub struct TaskCommandSummary {
     pub command_id: Uuid,
@@ -388,7 +385,7 @@ impl MasterStore {
         let mut eligible = profile.eligible_workers.clone();
         eligible.sort();
         eligible.dedup();
-        if eligible.len() != profile.eligible_workers.len() || eligible.iter().any(Uuid::is_nil) {
+        if eligible.len() != profile.eligible_workers.len() || eligible.contains(&Uuid::nil()) {
             return Err(MasterError::InvalidTask(
                 "eligible worker IDs must be unique non-nil UUIDs".into(),
             ));
@@ -820,7 +817,7 @@ impl MasterStore {
         let row=sqlx::query("SELECT t.assigned_worker_id,t.lease_epoch,a.attempt_id,e.capabilities \
             FROM distributed_tasks t JOIN distributed_task_attempts a ON a.task_id=t.task_id AND a.worker_id=t.assigned_worker_id \
             JOIN distributed_executors e ON e.worker_id=t.assigned_worker_id AND e.executor_id=t.assigned_executor_id \
-            WHERE t.task_id=$1 AND t.status='running' AND e.health_state='healthy' ORDER BY a.attempt_number DESC LIMIT 1 FOR UPDATE OF t")
+            WHERE t.task_id=$1 AND t.status='running' AND t.cancel_requested_at IS NULL AND a.attempt_number=t.attempt_count AND e.health_state='healthy' ORDER BY a.attempt_number DESC LIMIT 1 FOR UPDATE OF t")
             .bind(task_id).fetch_optional(&mut *tx).await?.ok_or(MasterError::StaleLease)?;
         let capabilities: serde_json::Value = row.try_get("capabilities")?;
         if capabilities
@@ -842,51 +839,44 @@ impl MasterStore {
         Ok(command_id)
     }
 
-    /// 一次投递之后，多久允许把同一条 steer 再发一遍。
-    ///
-    /// Worker 的心跳默认 10 秒。以前 `pending_steers` 用
-    /// `status IN ('pending','dispatched')` 挑指令、`dispatched_at` 只记第一次
-    /// 投递时间，于是只要 `TaskCommandResult` 还没到，**每个心跳**都会把同一条
-    /// steer 再发一遍 —— 指令落进运行中的会话就会执行多次。15 秒窗口让「回执
-    /// 真的丢了」仍然能补投，但最多每 15 秒一次。
-    const STEER_REDELIVERY_WINDOW_SECONDS: i64 = 15;
-
-    /// steer 投递的硬上限：超过这个时间还没回执就判定投递失败。
-    ///
-    /// 没有上限的话，回执永远丢失的命令会在任务存续期间每 15 秒重投一次，
-    /// 等于把一条指令重复执行到底。失败关闭（`status='failed'` +
-    /// `result.code='steer_delivery_timeout'`）比静默重复执行诚实：操作员在
-    /// `distributed_task_commands` 里能直接看到这条指令没送到。
     const STEER_DELIVERY_DEADLINE_SECONDS: i64 = 5 * 60;
 
-    pub async fn pending_steers(
-        &self,
-        worker_id: WorkerId,
-    ) -> Result<Vec<SteerDispatch>, MasterError> {
-        // 1) 先让超过投递上限的命令失败关闭，避免它们继续参与重投。
+    async fn expire_steer_receipts(&self, worker_id: Option<WorkerId>) -> Result<(), MasterError> {
         sqlx::query(
-            "UPDATE distributed_task_commands \
-             SET status='failed', result=jsonb_build_object('code','steer_delivery_timeout'), acknowledged_at=now() \
-             WHERE worker_id=$1 AND command_type='steer' AND status='dispatched' \
-               AND created_at < now() - make_interval(secs => $2)",
+            "UPDATE distributed_task_commands
+             SET status='failed', acknowledged_at=now(),
+                 result=jsonb_build_object('code', CASE
+                     WHEN status='pending' THEN 'steer_not_dispatched'
+                     ELSE 'steer_delivery_unknown' END)
+             WHERE ($1::uuid IS NULL OR worker_id=$1) AND command_type='steer'
+               AND status IN ('pending','dispatched')
+               AND created_at <= now() - make_interval(secs => $2)",
         )
         .bind(worker_id)
         .bind(Self::STEER_DELIVERY_DEADLINE_SECONDS as f64)
         .execute(&self.pool)
         .await?;
-        // 2) 再挑可以投递的：待发的，或者已投递但超过重投窗口仍未回执的。
-        //    每次投递都把 dispatched_at 推到当前时刻，窗口从「上次投递」开始算。
-        let rows=sqlx::query("UPDATE distributed_task_commands c SET status='dispatched',dispatched_at=now() \
-            FROM distributed_tasks t, distributed_task_attempts a \
-            WHERE a.attempt_id=c.attempt_id AND a.task_id=t.task_id AND a.worker_id=c.worker_id \
-              AND c.worker_id=$1 AND c.command_type='steer' \
-              AND (c.status='pending' OR (c.status='dispatched' AND c.dispatched_at IS NOT NULL \
-                   AND c.dispatched_at < now() - make_interval(secs => $2))) \
-              AND t.task_id=c.task_id AND t.assigned_worker_id=c.worker_id AND t.lease_epoch=c.lease_epoch AND t.status='running' \
-              AND a.attempt_number=t.attempt_count \
+        Ok(())
+    }
+
+    pub async fn pending_steers(
+        &self,
+        worker_id: WorkerId,
+    ) -> Result<Vec<SteerDispatch>, MasterError> {
+        self.expire_steer_receipts(Some(worker_id)).await?;
+        // Claim exactly once before sending. A missing acknowledgement may
+        // mean the instruction was already written; never replay it automatically.
+        let rows=sqlx::query("UPDATE distributed_task_commands c SET status='dispatched',dispatched_at=now()
+            FROM distributed_tasks t, distributed_task_attempts a
+            WHERE a.attempt_id=c.attempt_id AND a.task_id=t.task_id AND a.worker_id=c.worker_id
+              AND c.worker_id=$1 AND c.command_type='steer' AND c.status='pending'
+              AND c.created_at > now() - make_interval(secs => $2)
+              AND t.task_id=c.task_id AND t.assigned_worker_id=c.worker_id AND t.lease_epoch=c.lease_epoch
+              AND t.status='running' AND t.cancel_requested_at IS NULL
+              AND a.attempt_number=t.attempt_count
             RETURNING c.command_id,c.task_id,c.attempt_id,c.lease_epoch,c.payload")
             .bind(worker_id)
-            .bind(Self::STEER_REDELIVERY_WINDOW_SECONDS as f64)
+            .bind(Self::STEER_DELIVERY_DEADLINE_SECONDS as f64)
             .fetch_all(&self.pool).await?;
         rows.into_iter()
             .map(|row| {
@@ -913,6 +903,13 @@ impl MasterStore {
         accepted: bool,
         code: &str,
     ) -> Result<(), MasterError> {
+        // Older protocol-v3 Workers said "delivered" after accepting a local
+        // queue entry. Do not upgrade that weak receipt into a proven write.
+        let code = if accepted && code == "delivered" {
+            "legacy_queue_acceptance"
+        } else {
+            code
+        };
         let status = if accepted { "acknowledged" } else { "failed" };
         sqlx::query("UPDATE distributed_task_commands SET status=$3, result=$4, acknowledged_at=now() WHERE command_id=$1 AND worker_id=$2 AND status='dispatched'")
             .bind(command_id).bind(worker_id).bind(status).bind(json!({"code": code})).execute(&self.pool).await?;
@@ -1115,6 +1112,7 @@ impl MasterStore {
     }
 
     pub async fn sweep_expired_leases(&self) -> Result<usize, MasterError> {
+        self.expire_steer_receipts(None).await?;
         let mut tx = self.pool.begin().await?;
         let rows = sqlx::query(
             "SELECT t.task_id,t.lease_epoch,t.attempt_count,t.max_attempts,t.status,t.assigned_worker_id,a.attempt_id,a.start_fenced \
@@ -1210,27 +1208,11 @@ impl MasterStore {
         let mut dependencies = request.depends_on.clone();
         dependencies.sort();
         dependencies.dedup();
-        if dependencies.len() != request.depends_on.len()
-            || dependencies
-                .iter()
-                .any(|dependency| *dependency == request.task_id)
+        if dependencies.len() != request.depends_on.len() || dependencies.contains(&request.task_id)
         {
             return Err(MasterError::InvalidTask(
                 "dependencies must be unique and must not include the task itself".into(),
             ));
-        }
-        if !dependencies.is_empty() {
-            let failed_dependency: Option<Uuid> = sqlx::query_scalar(
-                "SELECT task_id FROM distributed_tasks WHERE task_id=ANY($1) AND status IN ('failed','cancelled') LIMIT 1",
-            )
-            .bind(&dependencies)
-            .fetch_optional(&self.pool)
-            .await?;
-            if failed_dependency.is_some() {
-                return Err(MasterError::InvalidTask(
-                    "a dependency has already failed or been cancelled".into(),
-                ));
-            }
         }
         let workdir = request.workdir.trim();
         if workdir.starts_with('/')
@@ -1263,6 +1245,25 @@ impl MasterStore {
         .fetch_optional(&mut *tx)
         .await?;
         if let Some(task_id) = inserted {
+            // Serialize against a parent's terminal transition. If this enqueue
+            // wins, that transition must see the new edge; if the parent wins,
+            // reject immediately instead of creating an unleaseable child.
+            let parents: Vec<(TaskId, String)> = sqlx::query_as(
+                "SELECT task_id,status FROM distributed_tasks
+                 WHERE task_id=ANY($1) ORDER BY task_id FOR SHARE",
+            )
+            .bind(&dependencies)
+            .fetch_all(&mut *tx)
+            .await?;
+            if parents.len() != dependencies.len()
+                || parents.iter().any(|(_, status)| {
+                    matches!(status.as_str(), "failed" | "cancelled" | "needs_review")
+                })
+            {
+                return Err(MasterError::InvalidTask(
+                    "a dependency is missing, failed, cancelled or needs review".into(),
+                ));
+            }
             for dependency in &dependencies {
                 sqlx::query(
                     "INSERT INTO distributed_task_dependencies (task_id,depends_on) VALUES ($1,$2)",
@@ -1452,14 +1453,14 @@ impl MasterStore {
             tx.commit().await?;
             return Ok(None);
         }
-        if let Some(provider) = provider.as_ref() {
-            if let Some(limit) = provider.max_concurrency {
-                let active:i64=sqlx::query_scalar("SELECT count(*) FROM distributed_task_attempts WHERE provider_id=$1 AND state IN ('assigned','running','awaiting_approval','verifying')")
+        if let Some(provider) = provider.as_ref()
+            && let Some(limit) = provider.max_concurrency
+        {
+            let active:i64=sqlx::query_scalar("SELECT count(*) FROM distributed_task_attempts WHERE provider_id=$1 AND state IN ('assigned','running','awaiting_approval','verifying')")
                     .bind(&provider.provider_id).fetch_one(&mut *tx).await?;
-                if active >= limit as i64 {
-                    tx.commit().await?;
-                    return Ok(None);
-                }
+            if active >= limit as i64 {
+                tx.commit().await?;
+                return Ok(None);
             }
         }
         let routed_provider = provider.as_ref().map(|p| p.provider_id.clone());
@@ -1552,7 +1553,8 @@ impl MasterStore {
         let expires: Option<DateTime<Utc>> = sqlx::query_scalar(
             "UPDATE distributed_tasks t SET lease_expires_at=GREATEST(t.lease_expires_at, now()+make_interval(secs => $5::int)), updated_at=now() \
              FROM distributed_task_attempts a WHERE t.task_id=$1 AND t.assigned_worker_id=$2 AND t.lease_epoch=$3 \
-               AND a.attempt_id=$4 AND a.task_id=t.task_id AND t.lease_expires_at > now() \
+               AND a.attempt_id=$4 AND a.task_id=t.task_id AND a.worker_id=$2 \
+               AND a.attempt_number=t.attempt_count AND t.lease_expires_at > now() \
                AND t.status IN ('assigned','running','awaiting_approval','verifying','recovering') \
              RETURNING t.lease_expires_at",
         )
@@ -1637,7 +1639,7 @@ impl MasterStore {
             "UPDATE distributed_tasks SET status=$4, snapshot=$5, result_summary=$6, exit_code=$7, updated_at=now(), \
              completed_at=CASE WHEN $4='failed' THEN now() ELSE completed_at END, \
              lease_expires_at=CASE WHEN $4='verifying' THEN GREATEST(lease_expires_at,now()+interval '30 seconds') ELSE NULL END \
-             WHERE task_id=$1 AND assigned_worker_id=$2 AND lease_epoch=$3 AND status IN ('running','awaiting_approval','verifying')",
+             WHERE task_id=$1 AND assigned_worker_id=$2 AND lease_epoch=$3 AND status IN ('running','awaiting_approval','recovering')",
         )
         .bind(task_id).bind(worker_id).bind(lease_epoch as i64).bind(status).bind(&snapshot_json).bind(result).bind(exit_code).execute(&mut *tx).await?;
         if changed.rows_affected() == 0 {
@@ -1651,10 +1653,10 @@ impl MasterStore {
         sqlx::query("UPDATE distributed_task_attempts SET state=$2, finish_snapshot=$3, finished_at=now(), error_summary=$4 WHERE attempt_id=$1")
             .bind(attempt_id).bind(attempt_state).bind(snapshot_json).bind(if exit_code == 0 { None } else { Some(format!("exit code {exit_code}")) })
             .execute(&mut *tx).await?;
-        if exit_code == 0 {
-            if let Some(provider_id) = attempt_provider_id(&mut tx, attempt_id).await? {
-                record_provider_success_tx(&mut tx, &provider_id).await?;
-            }
+        if exit_code == 0
+            && let Some(provider_id) = attempt_provider_id(&mut tx, attempt_id).await?
+        {
+            record_provider_success_tx(&mut tx, &provider_id).await?;
         }
         if exit_code != 0 {
             fail_dependent_tasks(&mut tx, task_id).await?;
@@ -1745,18 +1747,15 @@ impl MasterStore {
         code: &str,
     ) -> Result<(), MasterError> {
         let mut tx = self.pool.begin().await?;
-        let changed = sqlx::query(
-            "UPDATE distributed_tasks SET status='failed', result_summary=$4, updated_at=now(), completed_at=now() \
-             WHERE task_id=$1 AND assigned_worker_id=$2 AND lease_epoch=$3 AND status IN ('assigned','running','awaiting_approval','recovering')",
+        settle_terminal_receipt(
+            &mut tx,
+            worker_id,
+            task_id,
+            attempt_id,
+            lease_epoch,
+            TerminalReceipt::Rejected(code),
         )
-        .bind(task_id).bind(worker_id).bind(lease_epoch as i64).bind(format!("executor rejected task ({})", safe_code(code)))
-        .execute(&mut *tx).await?;
-        if changed.rows_affected() == 0 {
-            return Err(MasterError::StaleLease);
-        }
-        sqlx::query("UPDATE distributed_task_attempts SET state='failed', error_class=$2, finished_at=now() WHERE attempt_id=$1 AND task_id=$3 AND worker_id=$4")
-            .bind(attempt_id).bind(safe_code(code)).bind(task_id).bind(worker_id).execute(&mut *tx).await?;
-        fail_dependent_tasks(&mut tx, task_id).await?;
+        .await?;
         tx.commit().await?;
         Ok(())
     }
@@ -1769,17 +1768,15 @@ impl MasterStore {
         lease_epoch: u64,
     ) -> Result<(), MasterError> {
         let mut tx = self.pool.begin().await?;
-        let changed = sqlx::query(
-            "UPDATE distributed_tasks SET status='cancelled', updated_at=now(), completed_at=now() \
-             WHERE task_id=$1 AND assigned_worker_id=$2 AND lease_epoch=$3 AND status IN ('assigned','running','awaiting_approval','verifying','recovering')",
+        settle_terminal_receipt(
+            &mut tx,
+            worker_id,
+            task_id,
+            attempt_id,
+            lease_epoch,
+            TerminalReceipt::Cancelled,
         )
-        .bind(task_id).bind(worker_id).bind(lease_epoch as i64).execute(&mut *tx).await?;
-        if changed.rows_affected() == 0 {
-            return Err(MasterError::StaleLease);
-        }
-        sqlx::query("UPDATE distributed_task_attempts SET state='cancelled', finished_at=now() WHERE attempt_id=$1 AND task_id=$2 AND worker_id=$3")
-            .bind(attempt_id).bind(task_id).bind(worker_id).execute(&mut *tx).await?;
-        fail_dependent_tasks(&mut tx, task_id).await?;
+        .await?;
         tx.commit().await?;
         Ok(())
     }
@@ -2051,7 +2048,9 @@ async fn apply_worker_event(
                 .and_then(serde_json::Value::as_i64)
                 .ok_or_else(|| {
                     MasterError::InvalidEvent("completion event missing integer exit_code".into())
-                })? as i32;
+                })?;
+            let exit_code = i32::try_from(exit_code)
+                .map_err(|_| MasterError::InvalidEvent("exit_code is out of range".into()))?;
             let snapshot = event
                 .data
                 .get("snapshot")
@@ -2126,10 +2125,10 @@ async fn apply_worker_event(
             sqlx::query("UPDATE distributed_task_attempts SET state=$2, finish_snapshot=$3, finished_at=now() WHERE attempt_id=$1 AND task_id=$4 AND worker_id=$5")
                 .bind(attempt_id).bind(attempt_state).bind(snapshot).bind(event.task_id).bind(event.worker_id).execute(&mut **tx).await?;
             // A clean agent exit is a Provider success signal: close the circuit.
-            if exit_code == 0 {
-                if let Some(provider_id) = attempt_provider_id(tx, attempt_id).await? {
-                    record_provider_success_tx(tx, &provider_id).await?;
-                }
+            if exit_code == 0
+                && let Some(provider_id) = attempt_provider_id(tx, attempt_id).await?
+            {
+                record_provider_success_tx(tx, &provider_id).await?;
             }
             if exit_code != 0 {
                 fail_dependent_tasks(tx, event.task_id).await?;
@@ -2164,16 +2163,15 @@ async fn apply_worker_event(
                 .get("code")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("executor_error");
-            let changed = sqlx::query("UPDATE distributed_tasks SET status='failed', result_summary=$4, updated_at=now(), completed_at=now() \
-                         WHERE task_id=$1 AND assigned_worker_id=$2 AND lease_epoch=$3 AND status IN ('assigned','running','recovering')")
-                .bind(event.task_id).bind(event.worker_id).bind(event.lease_epoch as i64).bind(format!("executor rejected task ({})", safe_code(code)))
-                .execute(&mut **tx).await?;
-            if changed.rows_affected() == 0 {
-                return Err(MasterError::StaleLease);
-            }
-            sqlx::query("UPDATE distributed_task_attempts SET state='failed', error_class=$2, finished_at=now() WHERE attempt_id=$1 AND task_id=$3 AND worker_id=$4")
-                .bind(attempt_id).bind(safe_code(code)).bind(event.task_id).bind(event.worker_id).execute(&mut **tx).await?;
-            fail_dependent_tasks(tx, event.task_id).await?;
+            settle_terminal_receipt(
+                tx,
+                event.worker_id,
+                event.task_id,
+                attempt_id,
+                event.lease_epoch,
+                TerminalReceipt::Rejected(code),
+            )
+            .await?;
         }
         yq_distributed::TaskEventKind::LeaseFenced => {
             let state = sqlx::query(
@@ -2255,27 +2253,15 @@ async fn apply_worker_event(
             }
         }
         yq_distributed::TaskEventKind::ExecutionCancelled => {
-            if finish_requested_cancellation(
+            settle_terminal_receipt(
                 tx,
                 event.worker_id,
                 event.task_id,
                 attempt_id,
                 event.lease_epoch,
-                "worker_cancellation_receipt",
+                TerminalReceipt::Cancelled,
             )
-            .await?
-            {
-                return Ok(());
-            }
-            let changed = sqlx::query("UPDATE distributed_tasks SET status='cancelled', updated_at=now(), completed_at=now() \
-                         WHERE task_id=$1 AND assigned_worker_id=$2 AND lease_epoch=$3 AND status IN ('assigned','running','awaiting_approval','verifying','recovering')")
-                .bind(event.task_id).bind(event.worker_id).bind(event.lease_epoch as i64).execute(&mut **tx).await?;
-            if changed.rows_affected() == 0 {
-                return Err(MasterError::StaleLease);
-            }
-            sqlx::query("UPDATE distributed_task_attempts SET state='cancelled', finished_at=now() WHERE attempt_id=$1 AND task_id=$2 AND worker_id=$3")
-                .bind(attempt_id).bind(event.task_id).bind(event.worker_id).execute(&mut **tx).await?;
-            fail_dependent_tasks(tx, event.task_id).await?;
+            .await?;
         }
         _ => {}
     }
@@ -2407,52 +2393,6 @@ fn verification_failure_summary(
     joined.chars().take(1500).collect()
 }
 
-/// Settles a pending stop only after a matching attempt's completion receipt.
-async fn finish_requested_cancellation(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    worker_id: WorkerId,
-    task_id: TaskId,
-    attempt_id: Uuid,
-    lease_epoch: u64,
-    receipt: &'static str,
-) -> Result<bool, MasterError> {
-    let requested: bool = sqlx::query_scalar(
-        "SELECT t.cancel_requested_at IS NOT NULL FROM distributed_tasks t
-         JOIN distributed_task_attempts a ON a.task_id=t.task_id AND a.attempt_number=t.attempt_count
-         WHERE t.task_id=$1 AND t.assigned_worker_id=$2 AND t.lease_epoch=$3
-           AND a.attempt_id=$4 AND a.worker_id=$2
-           AND t.status IN ('running','awaiting_approval','verifying','recovering')
-         FOR UPDATE OF t",
-    ).bind(task_id).bind(worker_id).bind(lease_epoch as i64).bind(attempt_id)
-        .fetch_optional(&mut **tx).await?.ok_or(MasterError::StaleLease)?;
-    if !requested {
-        return Ok(false);
-    }
-    use yq_distributed::diagnostic::{OperationDiagnostic, Recovery};
-    let summary =
-        "cancel requested before receipt was applied; execution may have produced effects";
-    sqlx::query(
-        "UPDATE distributed_tasks SET status='cancelled',result_summary=$2,updated_at=now(),
-        completed_at=now(),lease_expires_at=NULL WHERE task_id=$1",
-    )
-    .bind(task_id)
-    .bind(summary)
-    .execute(&mut **tx)
-    .await?;
-    sqlx::query("UPDATE distributed_task_attempts SET state='cancelled',finished_at=now() WHERE attempt_id=$1")
-        .bind(attempt_id).execute(&mut **tx).await?;
-    sqlx::query("INSERT INTO distributed_task_events (event_id,task_id,attempt_id,lease_epoch,occurred_at,event_type,data)
-         VALUES ($1,$2,$3,$4,now(),'TaskCancelled',$5)")
-        .bind(Uuid::new_v4()).bind(task_id).bind(attempt_id).bind(lease_epoch as i64)
-        .bind(json!(OperationDiagnostic {
-            error_code:"DISTRIBUTED_CANCELLED",category:"cancelled",correlation_id:task_id,trace_id:attempt_id,
-            root_cause:Some(receipt.into()),retryable:false,recovery:Recovery::Stop,user_message:summary,
-        }))
-        .execute(&mut **tx).await?;
-    fail_dependent_tasks(tx, task_id).await?;
-    Ok(true)
-}
-
 async fn verify_task_in_transaction(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     worker_id: WorkerId,
@@ -2498,8 +2438,8 @@ async fn verify_task_in_transaction(
         let evidence =
             serde_json::to_value(result).map_err(|e| MasterError::InvalidEvent(e.to_string()))?;
         validate_safe_value(&evidence).map_err(|e| MasterError::InvalidEvent(e.to_string()))?;
-        sqlx::query("UPDATE distributed_tasks SET status='needs_review', snapshot=jsonb_set(snapshot,'{verification}',$5,true), result_summary=$6, updated_at=now(), completed_at=now() WHERE task_id=$1 AND assigned_worker_id=$2 AND lease_epoch=$3")
-            .bind(task_id).bind(worker_id).bind(lease_epoch as i64).bind("needs_review").bind(evidence.clone()).bind(summary)
+        sqlx::query("UPDATE distributed_tasks SET status='needs_review', snapshot=jsonb_set(snapshot,'{verification}',$4,true), result_summary=$5, updated_at=now(), completed_at=now(), lease_expires_at=NULL WHERE task_id=$1 AND assigned_worker_id=$2 AND lease_epoch=$3")
+            .bind(task_id).bind(worker_id).bind(lease_epoch as i64).bind(evidence.clone()).bind(summary)
             .execute(&mut **tx).await?;
         sqlx::query("UPDATE distributed_task_attempts SET state='succeeded', finish_snapshot=$4, finished_at=now() WHERE attempt_id=$1 AND task_id=$2 AND worker_id=$3")
             .bind(attempt_id).bind(task_id).bind(worker_id).bind(json!({"terminal":true})).execute(&mut **tx).await?;
@@ -2511,13 +2451,16 @@ async fn verify_task_in_transaction(
     }
     let present: std::collections::HashSet<&str> =
         result.present_files.iter().map(String::as_str).collect();
-    let checks_pass = spec.commands.iter().all(|required| {
-        result.checks.iter().any(|actual| {
-            actual.program == required.program
-                && actual.args == required.args
-                && actual.exit_code == 0
-        })
-    });
+    let checks_pass = spec.commands.len() == result.checks.len()
+        && spec
+            .commands
+            .iter()
+            .zip(&result.checks)
+            .all(|(required, actual)| {
+                actual.program == required.program
+                    && actual.args == required.args
+                    && actual.exit_code == 0
+            });
     let files_pass = spec
         .required_files
         .iter()
@@ -2528,7 +2471,7 @@ async fn verify_task_in_transaction(
     let evidence =
         serde_json::to_value(result).map_err(|e| MasterError::InvalidEvent(e.to_string()))?;
     validate_safe_value(&evidence).map_err(|e| MasterError::InvalidEvent(e.to_string()))?;
-    sqlx::query("UPDATE distributed_tasks SET status=$4, snapshot=jsonb_set(snapshot,'{verification}',$5,true), result_summary=$6, updated_at=now(), completed_at=now() WHERE task_id=$1 AND assigned_worker_id=$2 AND lease_epoch=$3")
+    sqlx::query("UPDATE distributed_tasks SET status=$4, snapshot=jsonb_set(snapshot,'{verification}',$5,true), result_summary=$6, updated_at=now(), completed_at=now(), lease_expires_at=NULL WHERE task_id=$1 AND assigned_worker_id=$2 AND lease_epoch=$3")
         .bind(task_id).bind(worker_id).bind(lease_epoch as i64).bind(status).bind(evidence.clone()).bind(summary.clone()).execute(&mut **tx).await?;
     sqlx::query("UPDATE distributed_task_attempts SET state=$2, finish_snapshot=jsonb_set(COALESCE(finish_snapshot,'{}'::jsonb),'{verification}',$3,true), finished_at=now() WHERE attempt_id=$1")
         .bind(attempt_id).bind(if succeeded { "succeeded" } else { "failed" }).bind(evidence.clone()).execute(&mut **tx).await?;
@@ -2537,10 +2480,8 @@ async fn verify_task_in_transaction(
         .bind(if succeeded { "TaskSucceeded" } else { "TaskFailed" })
         .bind(json!({"summary":summary,"verification":evidence})).execute(&mut **tx).await?;
     // A verified success is the strongest Provider health signal.
-    if succeeded {
-        if let Some(provider_id) = attempt_provider_id(tx, attempt_id).await? {
-            record_provider_success_tx(tx, &provider_id).await?;
-        }
+    if succeeded && let Some(provider_id) = attempt_provider_id(tx, attempt_id).await? {
+        record_provider_success_tx(tx, &provider_id).await?;
     }
     Ok(succeeded)
 }
@@ -2862,12 +2803,14 @@ async fn attempt_provider_id(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     attempt_id: Uuid,
 ) -> Result<Option<String>, MasterError> {
-    let provider_id: Option<String> =
+    // The row can exist with NULL provider_id (local/legacy attempts). SQLx's
+    // fetch_optional only covers an absent row, so decode the nullable column too.
+    let provider_id: Option<Option<String>> =
         sqlx::query_scalar("SELECT provider_id FROM distributed_task_attempts WHERE attempt_id=$1")
             .bind(attempt_id)
             .fetch_optional(&mut **tx)
             .await?;
-    Ok(provider_id)
+    Ok(provider_id.flatten())
 }
 
 /// Runs the pure DAG cycle detector over a list of `(task, dependency)` edges.

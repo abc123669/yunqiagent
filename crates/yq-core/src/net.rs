@@ -19,7 +19,6 @@
 
 // 与 `yq-life::explore` 原来的放行一致：`extract_title` 的字节切片取自
 // `to_ascii_lowercase()` 的副本，偏移量与原文一致，这里刻意走字节切片再校验。
-#![allow(clippy::string_from_utf8_as_bytes)]
 
 /// 白名单判定结果（区分拒绝原因，日志可解释）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -175,7 +174,7 @@ pub fn extract_title(html: &str, fallback: &str) -> String {
     // to_ascii_lowercase 只改 ASCII 字节，非 ASCII 字节原样保留且数量不变，
     // 因此 [content_start..content_end) 在原 html 上的字节切片偏移一致；
     // 保险起见仍走 from_utf8 校验，非法则兜底，保证永不 panic。
-    let Ok(raw) = std::str::from_utf8(&html.as_bytes()[content_start..content_end]) else {
+    let Some(raw) = html.get(content_start..content_end) else {
         return fallback.to_string();
     };
     let t = raw.trim();

@@ -1,0 +1,2 @@
+crates/yq-db/migrations/*.sql -text
+*.sh text eol=lf

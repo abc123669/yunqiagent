@@ -1,6 +1,3 @@
-#![allow(clippy::too_many_arguments)]
-#![allow(unknown_lints, clippy::possible_missing_else)]
-
 use std::{
     collections::HashMap,
     io::Write,
@@ -41,6 +38,7 @@ pub struct ActiveTask {
     pub lease_epoch: u64,
     pub executor_id: String,
     pub control: mpsc::UnboundedSender<TaskControl>,
+    pub steer_ledger: crate::steer::SteerLedger,
     pub workdir: Option<PathBuf>,
     /// Last expiry the Master granted. The Worker fences at this instant even
     /// while the socket is still open.
@@ -52,13 +50,13 @@ pub struct ActiveTask {
     pub renewal_sent_at: Option<DateTime<Utc>>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum TaskControl {
     Cancel,
     /// Stop the child because the lease was revoked or the offline budget
     /// ended. The receipt must not be an operator cancellation.
     Fence,
-    Steer(String),
+    Steer(crate::steer::SteerCommand),
 }
 
 /// Why a running executor is being stopped.
@@ -199,6 +197,7 @@ pub async fn start_task(
         lease_epoch: epoch,
         executor_id: active_executor_id,
         control,
+        steer_ledger: Default::default(),
         workdir,
         lease_expires_at,
         contact_lost_at: None,
@@ -206,11 +205,15 @@ pub async fn start_task(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "receipt boundary carries explicit immutable attempt and event identity"
+)]
 pub async fn verify_task(
     task_id: Uuid,
     attempt_id: AttemptId,
     lease_epoch: u64,
-    workdir: PathBuf,
+    workdir: crate::verification_scope::VerificationWorkdir,
     spec: yq_distributed::VerificationSpec,
     policy: VerificationPolicy,
     worker_id: WorkerId,
@@ -218,7 +221,7 @@ pub async fn verify_task(
     spool: SharedSpool,
     notify: mpsc::UnboundedSender<RunnerSignal>,
 ) -> Result<()> {
-    let result = run_verification(&workdir, &spec, &policy).await?;
+    let result = run_verification(workdir.as_path(), &spec, &policy).await?;
     let event = TaskEvent {
         protocol_version: yq_distributed::PROTOCOL_VERSION,
         event_id: EventId::new_v4(),
@@ -281,6 +284,10 @@ pub async fn emit_verification_fence(
     .await
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "receipt boundary carries explicit immutable attempt and event identity"
+)]
 async fn emit_verification_stop(
     spool: &SharedSpool,
     notify: &mpsc::UnboundedSender<RunnerSignal>,
@@ -319,10 +326,10 @@ async fn run_verification(
         if relative_path.is_absolute() {
             continue;
         }
-        if let Ok(path) = yq_distributed::confine_path(&root, relative_path) {
-            if path.is_file() {
-                present_files.push(relative.clone());
-            }
+        if let Ok(path) = yq_distributed::confine_path(&root, relative_path)
+            && path.is_file()
+        {
+            present_files.push(relative.clone());
         }
     }
 
@@ -516,6 +523,10 @@ fn hex_digest(bytes: &[u8]) -> String {
         .collect()
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "adapter boundary carries attempt identity, runner state and control channels"
+)]
 pub(super) async fn run_codex(
     task: LeasedTask,
     worker_id: WorkerId,
@@ -684,7 +695,8 @@ pub(super) async fn run_codex(
                     let _ = child.kill().await;
                     break;
                 }
-                Some(TaskControl::Steer(_instruction)) => {
+                Some(TaskControl::Steer(command)) => {
+                    let _ = command.ack.send(crate::steer::SteerOutcome::Unavailable);
                     emit_simple_event(&spool,&notify,worker_id,task_id,&executor.executor_id,attempt_id,epoch,
                         TaskEventKind::AgentError,json!({"class":"steer_unsupported"})).await?;
                 }
@@ -776,6 +788,10 @@ pub(super) async fn run_codex(
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "adapter boundary carries attempt identity, runner state and control channels"
+)]
 pub(super) async fn run_hermes(
     task: LeasedTask,
     worker_id: WorkerId,
@@ -805,25 +821,24 @@ pub(super) async fn run_hermes(
         .await?;
         return Ok(());
     }
-    if let Some(provider) = task.provider.as_ref() {
-        if provider.protocol != ApiProtocol::OpenAiChatCompletions
-            || !provider.supported_executors.iter().any(|id| id == "hermes")
-        {
-            let _ = workdir_tx.send(None);
-            emit_executor_error_event(
-                &spool,
-                &notify,
-                worker_id,
-                task_id,
-                "hermes",
-                attempt_id,
-                epoch,
-                "unsupported",
-                "Provider protocol is not verified for Hermes".into(),
-            )
-            .await?;
-            return Ok(());
-        }
+    if let Some(provider) = task.provider.as_ref()
+        && (provider.protocol != ApiProtocol::OpenAiChatCompletions
+            || !provider.supported_executors.iter().any(|id| id == "hermes"))
+    {
+        let _ = workdir_tx.send(None);
+        emit_executor_error_event(
+            &spool,
+            &notify,
+            worker_id,
+            task_id,
+            "hermes",
+            attempt_id,
+            epoch,
+            "unsupported",
+            "Provider protocol is not verified for Hermes".into(),
+        )
+        .await?;
+        return Ok(());
     }
     let (cwd, workspace_id) = match create_isolated_worktree(&config, &task).await {
         Ok(workspace) => workspace,
@@ -960,7 +975,7 @@ pub(super) async fn run_hermes(
             control_event=control.recv()=>match control_event{
                 Some(TaskControl::Cancel)|None=>{stop=Some(StopKind::Cancel);let _=child.kill().await;break;}
                 Some(TaskControl::Fence)=>{stop=Some(StopKind::Fence);let _=child.kill().await;break;}
-                Some(TaskControl::Steer(_))=>{emit_simple_event(&spool,&notify,worker_id,task_id,"hermes",attempt_id,epoch,TaskEventKind::AgentError,json!({"class":"steer_unsupported"})).await?;}
+                Some(TaskControl::Steer(command))=>{let _ = command.ack.send(crate::steer::SteerOutcome::Unavailable);emit_simple_event(&spool,&notify,worker_id,task_id,"hermes",attempt_id,epoch,TaskEventKind::AgentError,json!({"class":"steer_unsupported"})).await?;}
             },
             line=lines.next_line()=>match line?{
                 Some(line) if !line.trim().is_empty()=>{
@@ -978,11 +993,10 @@ pub(super) async fn run_hermes(
                             if let Some(text) = value.get("text").and_then(Value::as_str) {
                                 final_text = text.to_string();
                             }
-                            if let Some(error) = value.get("error").and_then(Value::as_str) {
-                                if !error.is_empty() {
+                            if let Some(error) = value.get("error").and_then(Value::as_str)
+                                && !error.is_empty() {
                                     final_text.push_str(error);
                                 }
-                            }
                             structured_exit = value
                                 .get("exit_code")
                                 .and_then(Value::as_i64)
@@ -1069,6 +1083,10 @@ pub(super) async fn run_hermes(
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "adapter boundary carries attempt identity, runner state and control channels"
+)]
 pub(super) async fn run_claude(
     task: LeasedTask,
     worker_id: WorkerId,
@@ -1098,28 +1116,27 @@ pub(super) async fn run_claude(
         .await?;
         return Ok(());
     }
-    if let Some(provider) = task.provider.as_ref() {
-        if provider.protocol != ApiProtocol::AnthropicMessages
+    if let Some(provider) = task.provider.as_ref()
+        && (provider.protocol != ApiProtocol::AnthropicMessages
             || !provider
                 .supported_executors
                 .iter()
-                .any(|id| id == "claude-code")
-        {
-            let _ = workdir_tx.send(None);
-            emit_executor_error_event(
-                &spool,
-                &notify,
-                worker_id,
-                task_id,
-                "claude-code",
-                attempt_id,
-                epoch,
-                "unsupported",
-                "Provider protocol is not verified for Claude Code".into(),
-            )
-            .await?;
-            return Ok(());
-        }
+                .any(|id| id == "claude-code"))
+    {
+        let _ = workdir_tx.send(None);
+        emit_executor_error_event(
+            &spool,
+            &notify,
+            worker_id,
+            task_id,
+            "claude-code",
+            attempt_id,
+            epoch,
+            "unsupported",
+            "Provider protocol is not verified for Claude Code".into(),
+        )
+        .await?;
+        return Ok(());
     }
     let (cwd, workspace_id) = match create_isolated_worktree(&config, &task).await {
         Ok(workspace) => workspace,
@@ -1258,8 +1275,31 @@ pub(super) async fn run_claude(
             control_event=control.recv()=>match control_event{
                 Some(TaskControl::Cancel)|None=>{stop=Some(StopKind::Cancel);let _=child.kill().await;break;}
                 Some(TaskControl::Fence)=>{stop=Some(StopKind::Fence);let _=child.kill().await;break;}
-                Some(TaskControl::Steer(instruction))=>{if let Some(stdin)=stdin.as_mut(){write_claude_user_message(stdin,&instruction).await?;}
-                    emit_simple_event(&spool,&notify,worker_id,task_id,"claude-code",attempt_id,epoch,TaskEventKind::AgentProgress,json!({"phase":"steer_delivered"})).await?;}
+                Some(TaskControl::Steer(command)) => {
+                    // If the receipt waiter has gone away before we start, the
+                    // operator already has an unknown outcome; do not write late.
+                    if command.ack.is_closed() { continue; }
+                    let outcome = match stdin.as_mut() {
+                        Some(stdin) => {
+                            match timeout(Duration::from_secs(2), write_claude_user_message(stdin, &command.instruction)).await {
+                                Ok(Ok(())) => crate::steer::SteerOutcome::Written,
+                                _ => crate::steer::SteerOutcome::Unknown,
+                            }
+                        }
+                        None => crate::steer::SteerOutcome::Unavailable,
+                    };
+                    let _ = command.ack.send(outcome);
+                    if outcome == crate::steer::SteerOutcome::Written {
+                        emit_simple_event(&spool,&notify,worker_id,task_id,"claude-code",attempt_id,epoch,
+                            TaskEventKind::AgentProgress,json!({"phase":"steer_written_to_stdin","command_id":command.command_id})).await?;
+                    } else if outcome == crate::steer::SteerOutcome::Unknown {
+                        // A partial JSON frame may have been written. Do not
+                        // keep appending input to an unknown protocol state.
+                        protocol_error = true;
+                        let _ = child.kill().await;
+                        break;
+                    }
+                }
             },
             line=lines.next_line()=>match line?{
                 Some(line) if !line.trim().is_empty()=>{
@@ -1427,6 +1467,10 @@ fn parse_agy_json_output(raw: &str) -> Option<AgyJsonOutput> {
     })
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "adapter boundary carries attempt identity, runner state and control channels"
+)]
 pub(super) async fn run_agy(
     task: LeasedTask,
     worker_id: WorkerId,
@@ -1518,15 +1562,14 @@ pub(super) async fn run_agy(
 
     // agy 默认使用本机登录态，不强制依赖外部 provider；若 Master 配了凭据则按需注入。
     let mut provider_key: Option<Zeroizing<String>> = None;
-    if let Some(provider) = task.provider.as_ref() {
-        if matches!(
+    if let Some(provider) = task.provider.as_ref()
+        && matches!(
             provider.authentication,
             AuthenticationKind::ApiKey | AuthenticationKind::EnvironmentCredential
-        ) {
-            if let Some(reference) = provider.secret_ref.as_deref() {
-                provider_key = Some(resolve_secret(&config.secret_sources, reference)?);
-            }
-        }
+        )
+        && let Some(reference) = provider.secret_ref.as_deref()
+    {
+        provider_key = Some(resolve_secret(&config.secret_sources, reference)?);
     }
 
     command
@@ -1613,7 +1656,8 @@ pub(super) async fn run_agy(
                     let _ = child.kill().await;
                     break;
                 }
-                Some(TaskControl::Steer(_)) => {
+                Some(TaskControl::Steer(command)) => {
+                    let _ = command.ack.send(crate::steer::SteerOutcome::Unavailable);
                     emit_simple_event(
                         &spool,
                         &notify,
@@ -1663,10 +1707,10 @@ pub(super) async fn run_agy(
     let mut final_text = String::new();
     let mut status_failed = false;
     if let Some(out) = parsed {
-        if let Some(status_str) = out.status.as_deref() {
-            if !status_str.eq_ignore_ascii_case("SUCCESS") {
-                status_failed = true;
-            }
+        if let Some(status_str) = out.status.as_deref()
+            && !status_str.eq_ignore_ascii_case("SUCCESS")
+        {
+            status_failed = true;
         }
         if let Some(response) = out.response {
             final_text = response;
@@ -1845,10 +1889,11 @@ async fn create_isolated_worktree(
         .context("worker does not have the assigned workspace")?;
     let (repo_root, relative_dir) =
         resolve_workspace(&workspace.local_path, &task.request.workdir)?;
-    let worktree = config
-        .state_directory
-        .join("worktrees")
-        .join(format!("{}-{}", task.request.task_id, task.attempt_id));
+    let worktree = crate::verification_scope::attempt_worktree_path(
+        &config.state_directory,
+        task.request.task_id,
+        task.attempt_id,
+    );
     tokio::fs::create_dir_all(
         worktree
             .parent()
@@ -1936,10 +1981,10 @@ fn codex_event(
             if item_type == "agent_message" || item_type == "agentMessage" {
                 if let Some(content) = item.get("content").and_then(Value::as_array) {
                     for block in content {
-                        if block.get("type").and_then(Value::as_str) == Some("output_text") {
-                            if let Some(text) = block.get("text").and_then(Value::as_str) {
-                                final_text.push_str(text);
-                            }
+                        if block.get("type").and_then(Value::as_str) == Some("output_text")
+                            && let Some(text) = block.get("text").and_then(Value::as_str)
+                        {
+                            final_text.push_str(text);
                         }
                     }
                 }
@@ -1969,14 +2014,13 @@ fn codex_event(
             json!({"phase":"turn_completed"}),
         )),
         "turn.failed" | "error" => {
-            if final_text.is_empty() {
-                if let Some(message) = value
+            if final_text.is_empty()
+                && let Some(message) = value
                     .get("message")
                     .and_then(Value::as_str)
                     .or_else(|| value.pointer("/error/message").and_then(Value::as_str))
-                {
-                    final_text.push_str(message);
-                }
+            {
+                final_text.push_str(message);
             }
             Some(event(
                 worker_id,
@@ -2032,6 +2076,10 @@ fn event(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "receipt boundary carries explicit immutable attempt and event identity"
+)]
 pub async fn emit_error_event(
     spool: &SharedSpool,
     notify: &mpsc::UnboundedSender<RunnerSignal>,
@@ -2056,6 +2104,10 @@ pub async fn emit_error_event(
     .await
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "receipt boundary carries explicit immutable attempt and event identity"
+)]
 pub async fn emit_executor_error_event(
     spool: &SharedSpool,
     notify: &mpsc::UnboundedSender<RunnerSignal>,
@@ -2081,6 +2133,10 @@ pub async fn emit_executor_error_event(
     .await
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "receipt boundary carries explicit immutable attempt and event identity"
+)]
 async fn emit_simple_event(
     spool: &SharedSpool,
     notify: &mpsc::UnboundedSender<RunnerSignal>,
@@ -2228,17 +2284,17 @@ fn resolve_secret(sources: &[LocalSecretSource], reference: &str) -> Result<Zero
                     continue;
                 }
                 let line = line.strip_prefix("export ").unwrap_or(line);
-                if let Some((name, value)) = line.split_once('=') {
-                    if name.trim() == source.key {
-                        found = Some(
-                            value
-                                .trim()
-                                .trim_matches('"')
-                                .trim_matches('\'')
-                                .to_string(),
-                        );
-                        break;
-                    }
+                if let Some((name, value)) = line.split_once('=')
+                    && name.trim() == source.key
+                {
+                    found = Some(
+                        value
+                            .trim()
+                            .trim_matches('"')
+                            .trim_matches('\'')
+                            .to_string(),
+                    );
+                    break;
                 }
             }
             found

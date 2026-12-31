@@ -115,20 +115,20 @@ impl TokenManager {
         // 快路径：读锁命中未过期的令牌
         {
             let guard = self.cached.read().await;
-            if let Some(cached) = guard.as_ref() {
-                if cached.is_fresh() {
-                    return Ok(cached.value.clone());
-                }
+            if let Some(cached) = guard.as_ref()
+                && cached.is_fresh()
+            {
+                return Ok(cached.value.clone());
             }
         }
 
         // 慢路径：写锁内刷新（保证并发只刷一次）
         let mut guard = self.cached.write().await;
         // 双重检查：等锁期间可能已被别的任务刷新
-        if let Some(cached) = guard.as_ref() {
-            if cached.is_fresh() {
-                return Ok(cached.value.clone());
-            }
+        if let Some(cached) = guard.as_ref()
+            && cached.is_fresh()
+        {
+            return Ok(cached.value.clone());
         }
 
         let fresh = self.fetch_token().await?;

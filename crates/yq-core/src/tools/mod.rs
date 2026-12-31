@@ -11,9 +11,11 @@
 pub mod ask;
 pub mod bash;
 pub mod delegate;
+#[cfg(feature = "postgres-tools")]
 pub mod distributed_task;
 pub mod edit;
 pub mod fetch;
+#[cfg(feature = "postgres-tools")]
 pub mod memory;
 pub mod read;
 pub mod remind;
@@ -137,6 +139,7 @@ pub trait Tool: Send + Sync {
 /// 远程入口没有主机执行权，这里只放**会话内**能力：记忆、清单、时间换算、
 /// 向用户提问、记提醒。顺序即固定区里的索引顺序，只能往末尾追加（追加一次固定区
 /// 变长一次，属重启边界，会话内字节稳定）。
+#[cfg(feature = "postgres-tools")]
 pub const REMOTE_CHAT_DEFS: &[(&str, &str, &str)] = &[
     ("memory", "检索和维护当前会话记忆。", memory::MEMORY_SCHEMA),
     ("todo", "维护当前会话的任务清单。", todo::TODO_SCHEMA),
@@ -153,6 +156,7 @@ pub const REMOTE_CHAT_DEFS: &[(&str, &str, &str)] = &[
 ///
 /// `restrict_remote_tools` 直接用它 retain，避免「前缀列了、运行时没有」或
 /// 反过来「运行时有、模型看不见」的两处漂移。
+#[cfg(feature = "postgres-tools")]
 pub const REMOTE_CHAT_TOOLS: &[&str] = &["memory", "todo", "time", "ask", "remind"];
 
 pub struct ToolRegistry {
@@ -224,6 +228,7 @@ impl ToolRegistry {
     ///
     /// 五工具中的 `delegate` 在此路径为**未接线态**（None 委派器 → 诚实
     /// 占位失败）；需要真委派走 `with_memory_and_todo_and_delegator`。
+    #[cfg(feature = "postgres-tools")]
     pub fn with_memory(memories: yq_memory::Memories) -> Self {
         let mut reg = Self::new_default();
         reg.tools.push(Box::new(memory::MemoryTool::new(memories)));
@@ -242,6 +247,7 @@ impl ToolRegistry {
     /// 清单状态存在 `TodoTool` 实例内的 `Mutex` 里。`Agent` 持有唯一的
     /// `ToolRegistry` 并在每一轮复用，因此状态跨轮持久 ——
     /// **绝不能每轮重建注册表**，否则清单每轮被清空。
+    #[cfg(feature = "postgres-tools")]
     pub fn with_memory_and_todo(memories: yq_memory::Memories) -> Self {
         Self::with_memory_todo_and_master(memories, None, None)
     }
@@ -250,6 +256,7 @@ impl ToolRegistry {
     ///
     /// 与 `with_memory_and_todo` 完全同序，仅第 5 位 delegate 换为注入态；
     /// 注册顺序仍写死，前四个工具与追加工具的字节不受影响。
+    #[cfg(feature = "postgres-tools")]
     pub fn with_memory_and_todo_and_delegator(
         memories: yq_memory::Memories,
         delegator: delegate::DelegateFn,
@@ -261,6 +268,7 @@ impl ToolRegistry {
     /// 真提交到 Unified Agent Hub（回调注入，yq-core 不依赖 yq-hub）；
     /// `None` 时保持诚实占位失败。两态只改 delegate 自己的 description
     /// （运行时值，schema 常量不变），**工具顺序与其余工具定义字节完全不变**。
+    #[cfg(feature = "postgres-tools")]
     pub fn with_memory_todo_and_master(
         memories: yq_memory::Memories,
         master: Option<yq_master::MasterStore>,
@@ -271,6 +279,7 @@ impl ToolRegistry {
 
     /// 与 [`Self::with_memory_todo_and_master`] 同序，但 read/write/edit/bash
     /// 收进 `boundary`。交互操作员入口不要走这里。
+    #[cfg(feature = "postgres-tools")]
     pub fn with_memory_todo_master_and_boundary(
         memories: yq_memory::Memories,
         master: Option<yq_master::MasterStore>,
@@ -287,6 +296,7 @@ impl ToolRegistry {
     ///
     /// `fetch` 追加在**末尾**（索引 9），前九个工具的定义字节完全不变 ——
     /// 加它只让固定区变长一次，属重启边界，会话内稳定。
+    #[cfg(feature = "postgres-tools")]
     pub fn with_memory_todo_master_boundary_and_fetcher(
         memories: yq_memory::Memories,
         master: Option<yq_master::MasterStore>,
@@ -304,6 +314,7 @@ impl ToolRegistry {
     ///
     /// `remind` 追加在**末尾**（索引 13），前十三（0..=12）个工具的定义字节
     /// 完全不变 —— 加它只让固定区变长一次，属重启边界，会话内稳定。
+    #[cfg(feature = "postgres-tools")]
     pub fn with_memory_todo_master_boundary_fetcher_and_reminder(
         memories: yq_memory::Memories,
         master: Option<yq_master::MasterStore>,
@@ -450,6 +461,7 @@ impl ToolRegistry {
     /// 前缀里列出的工具和运行时真正 retain 的工具不可能对不上（此前是两处
     /// 手写：前缀只写 memory/todo，retain 也只留 memory/todo，加一个工具要
     /// 记得改两个地方）。前两个工具的字节与历史完全一致。
+    #[cfg(feature = "postgres-tools")]
     pub fn render_for_remote_chat() -> String {
         let mut out = String::new();
         for (idx, (name, description, schema)) in REMOTE_CHAT_DEFS.iter().enumerate() {
@@ -535,11 +547,13 @@ impl ToolRegistry {
     /// `delegate_active=true` 时第 5 位工具用**真委派文案**渲染 ——
     /// serve 启停 hub 会让本固定区变一次字节（重启边界，会话内稳定；
     /// 缺省的零参版本恒为占位态，字节恒定。
+    #[cfg(feature = "postgres-tools")]
     pub fn render_for_prefix_with_memory() -> String {
         Self::render_for_prefix_with_memory_state(false)
     }
 
     /// 两态版本：`delegate_active` 决定固定区里 delegate 的 description。
+    #[cfg(feature = "postgres-tools")]
     pub fn render_for_prefix_with_memory_state(delegate_active: bool) -> String {
         // 只为取 definition()：回调本身在渲染路径绝不执行，桩实现安全。
         let stub: delegate::DelegateFn =
@@ -639,7 +653,7 @@ impl ToolRegistry {
         out
     }
 }
-#[cfg(test)]
+#[cfg(all(test, feature = "postgres-tools"))]
 mod registry_tests {
     use super::*;
 

@@ -115,7 +115,7 @@ impl ActivityOutcome {
     }
 }
 
-/// 来源记录：只存链接与元信息，**不存正文**（隐私 + 膨胀控制，设计稿原则）。
+/// Source metadata. Full response bodies are not stored in activity records.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SourceRef {
     pub url: String,
@@ -283,6 +283,8 @@ pub struct Finding {
     #[serde(default)]
     pub confidence: f64,
     pub at: DateTime<Utc>,
+    #[serde(default)]
+    pub observed_from_fetch: bool,
 }
 
 // ───────────────────────────── 作息 / 预算 ─────────────────────────────
@@ -519,7 +521,7 @@ pub struct WakeReport {
 }
 
 impl WakeReport {
-    /// 门禁短路报告的便捷构造（验收：大部分心跳 0 模型成本）。
+    /// 门禁短路报告的便捷构造。
     pub fn short_circuit(
         wake_id: Uuid,
         planned_at: DateTime<Utc>,

@@ -345,43 +345,32 @@ async fn check_vector(pool: &sqlx::PgPool) -> Check {
     }
 }
 
-/// 迁移版本：库落后就提醒 `migrate`；库比二进制新则提醒「跑的是旧二进制」。
+/// Match the full applied ledger, not merely the highest successful number.
 async fn check_migrations(pool: &sqlx::PgPool) -> Check {
-    let embedded_max = yq_db::MIGRATOR.iter().map(|m| m.version).max();
-    let row: Result<Option<(Option<i64>,)>, _> =
-        sqlx::query_as("SELECT MAX(version)::bigint FROM _sqlx_migrations WHERE success")
-            .fetch_optional(pool)
-            .await;
-    let db_max = match row {
-        Ok(Some((max,))) => max,
-        Ok(None) => None,
-        Err(e) => {
-            return Check::warn(
-                "迁移版本",
-                format!(
-                    "读不到 _sqlx_migrations：{}",
-                    yq_redact::redact_secrets(&e.to_string())
-                ),
-            )
-            .hint("空库先跑一次 yunqiagent migrate");
-        }
-    };
-    match (db_max, embedded_max) {
-        (None, _) => {
-            Check::warn("迁移版本", "库里还没有迁移记录（空库）").hint("yunqiagent migrate")
-        }
-        (Some(db), Some(top)) if db == top => {
-            Check::ok("迁移版本", format!("{db} / {top}（已是最新）"))
-        }
-        (Some(db), Some(top)) if db < top => {
-            Check::warn("迁移版本", format!("{db} / {top}（落后）")).hint("yunqiagent migrate")
-        }
-        (Some(db), Some(top)) => Check::warn(
+    match yq_db::migration_status(pool).await {
+        Ok(status) if status.applied == status.total => Check::ok(
             "迁移版本",
-            format!("{db} / {top}（库比二进制新：这台机器跑的是旧二进制）"),
+            format!(
+                "{}/{}（已是最新，历史校验一致）",
+                status.applied, status.total
+            ),
+        ),
+        Ok(status) => Check::warn(
+            "迁移版本",
+            format!(
+                "{}/{}（迁移落后，已验证历史前缀）",
+                status.applied, status.total
+            ),
         )
-        .hint("换上同一份二进制，别让旧程序去连新库"),
-        (Some(db), None) => Check::warn("迁移版本", format!("{db}（二进制里没有内嵌迁移，异常）")),
+        .hint("备份后运行 yunqiagent migrate"),
+        Err(error) => Check::fail(
+            "迁移版本",
+            format!(
+                "校验失败：{}",
+                yq_redact::redact_secrets(&error.to_string())
+            ),
+        )
+        .hint("不要迁移或手改记录；先备份并核对该数据库对应的源码版本与迁移谱系"),
     }
 }
 

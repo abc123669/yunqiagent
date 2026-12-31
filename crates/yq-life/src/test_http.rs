@@ -8,7 +8,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 #[derive(Clone)]
 pub(crate) enum Reply {
     Drop,
+    Redirect(String),
     DelayedDrop(std::time::Duration),
+    Delayed {
+        delay: std::time::Duration,
+        reply: Box<Reply>,
+    },
     Http {
         status: u16,
         content_type: &'static str,
@@ -37,18 +42,7 @@ impl ScriptedServer {
                 };
                 observer.fetch_add(1, Ordering::SeqCst);
                 recorder.lock().unwrap().push(read_request(&mut stream));
-                match reply {
-                    Reply::Drop => drop(stream),
-                    Reply::DelayedDrop(delay) => {
-                        std::thread::sleep(delay);
-                        drop(stream);
-                    }
-                    Reply::Http {
-                        status,
-                        content_type,
-                        body,
-                    } => write_response(&mut stream, status, content_type, &body),
-                }
+                respond(&mut stream, reply);
             }
         });
         Self {
@@ -68,6 +62,29 @@ impl ScriptedServer {
 
     pub(crate) fn hits(&self) -> usize {
         self.hits.load(Ordering::SeqCst)
+    }
+}
+
+fn respond(stream: &mut TcpStream, reply: Reply) {
+    match reply {
+        Reply::Drop => {}
+        Reply::Redirect(location) => {
+            let _ = write!(
+                stream,
+                "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.flush();
+        }
+        Reply::DelayedDrop(delay) => std::thread::sleep(delay),
+        Reply::Delayed { delay, reply } => {
+            std::thread::sleep(delay);
+            respond(stream, *reply);
+        }
+        Reply::Http {
+            status,
+            content_type,
+            body,
+        } => write_response(stream, status, content_type, &body),
     }
 }
 

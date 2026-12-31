@@ -104,7 +104,7 @@ pub const TODO_SCHEMA: &str = r#"{"type":"object","properties":{"action":{"type"
 ///
 /// 清单状态存在 `Arc<Mutex<…>>` 里 —— 实例由 `ToolRegistry` 持有，
 /// agent 循环每轮复用同一个注册表，因此状态跨轮持久；注册表同时留一份
-/// 同锁句柄，会话收尾时只读地取一次「未收尾」快照（见 [`todo::unfinished_items`]）。
+/// 同锁句柄，会话收尾时只读地取一次「未收尾」快照（见 [`unfinished_items`]）。
 pub struct TodoTool {
     items: Arc<Mutex<Vec<TodoItem>>>,
 }

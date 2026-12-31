@@ -16,10 +16,6 @@
 //!     既有事实是"CLI 是一次性进程，spawn 的执行协程随进程退出而终止"，
 //!     接上只会静默丢任务。委派只在 serve 内接线。
 
-#![allow(clippy::needless_range_loop)]
-#![allow(clippy::print_literal)]
-#![allow(clippy::field_reassign_with_default)]
-
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -66,8 +62,8 @@ pub fn set_life_enabled_text(text: &str, on: bool) -> String {
 
     // 段范围 [start+1, end)：遇到下一个表头（忽略注释与空行）即止
     let mut end = lines.len();
-    for idx in (start + 1)..lines.len() {
-        let t = lines[idx].trim();
+    for (idx, line) in lines.iter().enumerate().skip(start + 1) {
+        let t = line.trim();
         if t.is_empty() || t.starts_with('#') {
             continue;
         }
@@ -141,10 +137,10 @@ pub enum LifeAction {
     /// 查看心迹状态：配置生效值 + 今日预算用量
     Status,
 
-    /// 开启心迹（改写 [life].enabled = true；重启 serve 后生效）
+    /// 开启心迹（改写 `[life].enabled` = true；重启 serve 后生效）
     Enable,
 
-    /// 关闭心迹（改写 [life].enabled = false；重启 serve 后生效）
+    /// 关闭心迹（改写 `[life].enabled` = false；重启 serve 后生效）
     Disable,
 
     /// 今天的活动日志（"今天做了什么"）
@@ -443,10 +439,10 @@ async fn cmd_life_status() -> Result<()> {
                 ),
                 Err(e) => println!("  今日活动    : 读取失败（{e}）"),
             }
-            if let Ok(n) = looped.store().consecutive_failures().await {
-                if n > 0 {
-                    println!("  连续失败    : {n} 次（达阈值后门禁会自动退避跳过）");
-                }
+            if let Ok(n) = looped.store().consecutive_failures().await
+                && n > 0
+            {
+                println!("  连续失败    : {n} 次（达阈值后门禁会自动退避跳过）");
             }
         }
         Err(e) => println!("  今日用量    : 数据库不可达（{e}）"),
@@ -470,8 +466,8 @@ async fn cmd_life_log(limit: usize) -> Result<()> {
         return Ok(());
     }
     println!(
-        "{:<7} {:<9} {:<9} {:>8}  {}",
-        "时刻", "类型", "结果", "token", "摘要"
+        "{:<7} {:<9} {:<9} {:>8}  摘要",
+        "时刻", "类型", "结果", "token"
     );
     println!("{}", "-".repeat(100));
     for e in events.iter().take(limit) {
@@ -624,12 +620,10 @@ async fn cmd_life_run_once(verbose: bool) -> Result<()> {
         return Ok(());
     }
 
-    if verbose {
-        if let Some(d) = &report.decision {
-            println!("决策：action={} 目标={}", d.action.as_str(), d.goal);
-            if let Some(s) = &d.share {
-                println!("      分享草稿：{s}");
-            }
+    if verbose && let Some(d) = &report.decision {
+        println!("决策：action={} 目标={}", d.action.as_str(), d.goal);
+        if let Some(s) = &d.share {
+            println!("      分享草稿：{s}");
         }
     }
     match &report.activity {
@@ -1230,14 +1224,16 @@ mod tests {
         // `life_cfg()` 与 yq-life 的 `load_from` 同口径：取出生效值后必须过
         // `normalize()`，越界值收敛。锁住"CLI 读到的"与"yq-life 内部读到的"
         // 一致这条契约（不碰环境变量：并行测试里改全局 env 会互相污染）。
-        let mut cfg = AppConfig::default();
-        cfg.life = Some(yq_life::LifeConfig {
-            enabled: true,
-            interval_minutes: 0, // 越界：1..=1440 之外
-            jitter_ratio: 9.0,   // 越界：0..=0.5 之外
-            mode: "huh".into(),  // 非法 mode
-            ..yq_life::LifeConfig::default()
-        });
+        let cfg = AppConfig {
+            life: Some(yq_life::LifeConfig {
+                enabled: true,
+                interval_minutes: 0, // 越界：1..=1440 之外
+                jitter_ratio: 9.0,   // 越界：0..=0.5 之外
+                mode: "huh".into(),  // 非法 mode
+                ..yq_life::LifeConfig::default()
+            }),
+            ..AppConfig::default()
+        };
         let eff = cfg.life_cfg();
         assert_eq!(
             eff.interval_minutes,
@@ -1646,12 +1642,14 @@ shares = 2
     async fn wire_returns_handle_when_enabled_boot_never_panics() {
         // 开启态：返回注入用的句柄，boot 协程对坏库只 warn 不 panic
         // （与 hub_boot_failure_only_warns_never_panics 同一验收方式）。
-        let mut cfg = AppConfig::default();
-        cfg.life = Some(yq_life::LifeConfig {
-            enabled: true,
-            interval_minutes: 90,
-            ..yq_life::LifeConfig::default()
-        });
+        let cfg = AppConfig {
+            life: Some(yq_life::LifeConfig {
+                enabled: true,
+                interval_minutes: 90,
+                ..yq_life::LifeConfig::default()
+            }),
+            ..AppConfig::default()
+        };
         let looped =
             wire_life_on_serve(&cfg, &lazy_pool(), None).expect("enabled=true 必须给出句柄");
         assert!(looped.config().enabled);
@@ -1695,11 +1693,13 @@ shares = 2
     async fn serve_loop_without_hub_wires_no_delegation_path() {
         // [hub] 未启用时绝不接委派出口：submit/queue_probe 保持未接线，
         // 重研究活动由 yq-life 自己降级为轻活动（保守，不抢算力）。
-        let mut cfg = AppConfig::default();
-        cfg.life = Some(yq_life::LifeConfig {
-            enabled: true,
-            ..yq_life::LifeConfig::default()
-        });
+        let cfg = AppConfig {
+            life: Some(yq_life::LifeConfig {
+                enabled: true,
+                ..yq_life::LifeConfig::default()
+            }),
+            ..AppConfig::default()
+        };
         assert!(!cfg.hub.enabled);
         let looped = build_serve_loop(&cfg, &lazy_pool(), None);
         // start() 只在 enabled=true 时返回句柄；这里只验证构造没炸
@@ -1889,8 +1889,10 @@ shares = 2
     #[tokio::test]
     async fn injection_gives_up_fast_on_unreachable_db() {
         // 库不可达必须"很快放弃"而不是把回复拖死（800ms 超时）。
-        let mut life_cfg = yq_life::LifeConfig::default();
-        life_cfg.enabled = true;
+        let life_cfg = yq_life::LifeConfig {
+            enabled: true,
+            ..Default::default()
+        };
         let cfg = AppConfig {
             life: Some(life_cfg),
             ..AppConfig::default()

@@ -1,22 +1,7 @@
-//! 009 七表（+life_wake_state）读写层。
+//! Persistence for Life activities, budget, threads, and delivery state.
 //!
-//! SQL 全部运行期 `sqlx::query` / `query_as`，**不用编译期宏**（无 DATABASE_URL
-//! 时编译会挂，对齐 yq-hub::store 现有做法）。
-//!
-//! ## 列选择纪律（arm pgvector SIGSEGV 教训，硬性）
-//!
-//! 所有 SELECT **只取显式普通列**，绝不 SELECT 表达式列 / 聚合表达式
-//! （MAX/COUNT/CAST/COALESCE 等）作为结果集返回列——aarch64 pgvector 镜像上
-//! numeric 返回路径有 SIGSEGV 缺陷。需要"最大值/计数"语义时用
-//! `ORDER BY 普通列 DESC LIMIT 1` 取回普通列，或由应用侧累加。
-//! INSERT/UPDATE 的 SET 表达式不受此约束影响（不返回结果集）。
-//!
-//! ## 幂等
-//!
-//! `life_activities` 崩溃重放幂等靠 009 的 UNIQUE 表达式索引
-//! `(wake_id, COALESCE(thread_id, 哨兵uuid), kind)`：写 activity 走
-//! `ON CONFLICT DO NOTHING`，返回 rows_affected=0 即"该 wake 已处理过"，
-//! 调度器据此跳过重放（`insert_activity` 返回 Option）。
+//! Activity writes use the persisted wake identity. Explicit result columns
+//! avoid decoding unsupported numeric aggregates on older arm64 PG images.
 
 use chrono::{DateTime, NaiveDate, Utc};
 use sqlx::PgPool;
@@ -374,21 +359,11 @@ impl LifeStore {
 
     /// 当日活动（"今天做了什么"的结构化答案源）。显式列 SELECT。
     pub async fn activities_on_day(&self, day: NaiveDate) -> Result<Vec<ActivityEvent>> {
-        // 区间谓词（>= 次日界）走普通列比较，不 SELECT 表达式。
-        let day_start = day
-            .and_hms_opt(0, 0, 0)
-            .expect("00:00:00 恒有效")
-            .and_local_timezone(Utc)
-            .earliest()
-            .expect("UTC earliest 恒有值");
-        let day_end = day
-            .succ_opt()
-            .unwrap_or(day)
-            .and_hms_opt(0, 0, 0)
-            .expect("00:00:00 恒有效")
-            .and_local_timezone(Utc)
-            .earliest()
-            .expect("UTC earliest 恒有值");
+        // Compute local bounds before the query so the timestamp index stays usable.
+        let Some((day_start, day_end)) = crate::scheduler::local_day_bounds(&chrono::Local, day)
+        else {
+            return Ok(Vec::new());
+        };
         let rows = sqlx::query_as::<_, ActivityRecord>(
             r#"
             SELECT id, wake_id, kind, thread_id, tool_used, sources, summary, outcome,
@@ -564,6 +539,64 @@ impl LifeStore {
         Ok(())
     }
 
+    /// Add only new source/excerpt pairs to an active thread, without replacing
+    /// another writer's findings or reopening a closed thread.
+    pub(crate) async fn record_thread_observations(
+        &self,
+        id: Uuid,
+        observations: Vec<crate::types::Finding>,
+    ) -> Result<usize> {
+        if observations.is_empty() {
+            return Ok(0);
+        }
+        let mut tx = self.pool.begin().await?;
+        let current = sqlx::query_scalar::<_, serde_json::Value>(
+            "SELECT known_findings FROM life_threads WHERE id=$1 AND status='active' FOR UPDATE",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(serde_json::Value::Array(mut current)) = current else {
+            return Ok(0);
+        };
+        let mut added = 0;
+        for item in observations {
+            if !current.iter().any(|saved| {
+                saved["source_url"].as_str() == Some(item.source_url.as_str())
+                    && saved["finding"].as_str() == Some(item.finding.as_str())
+            }) {
+                current.push(serde_json::json!(item));
+                added += 1;
+            }
+        }
+        if added != 0 {
+            // Bound the working notebook without removing historical/manual findings.
+            let generated =
+                |row: &serde_json::Value| row["observed_from_fetch"].as_bool() == Some(true);
+            let mut excess = current
+                .iter()
+                .filter(|row| generated(row))
+                .count()
+                .saturating_sub(12);
+            current.retain(|row| {
+                if excess > 0 && generated(row) {
+                    excess -= 1;
+                    return false;
+                }
+                true
+            });
+            sqlx::query(
+                "UPDATE life_threads SET known_findings=$2,last_active_at=now() WHERE id=$1",
+            )
+            .bind(id)
+            .bind(serde_json::Value::Array(current))
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(added)
+    }
+
     /// 更新线程（findings / open_questions / next_step / status / last_active_at）。
     pub async fn update_thread(&self, t: &ExplorationThread) -> Result<()> {
         sqlx::query(
@@ -584,6 +617,17 @@ impl LifeStore {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    pub(crate) async fn touch_active_thread(&self, id: Uuid) -> Result<bool> {
+        let affected = sqlx::query(
+            "UPDATE life_threads SET last_active_at=now() WHERE id=$1 AND status='active'",
+        )
+        .bind(id)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        Ok(affected == 1)
     }
 
     pub async fn set_thread_status(&self, id: Uuid, status: ThreadStatus) -> Result<()> {
@@ -1039,6 +1083,19 @@ impl LifeStore {
         .fetch_optional(&self.pool)
         .await?;
         Ok(n.unwrap_or(0))
+    }
+
+    /// Only recent failures can block a wake. The timestamp is persisted
+    /// with the count, using the database clock for both write and read.
+    pub(crate) async fn recent_failure_count(&self, cooldown_seconds: i32) -> Result<i32> {
+        let count = sqlx::query_scalar::<_, i32>(
+            "SELECT consecutive_failures FROM life_wake_state
+             WHERE key = 'global' AND updated_at > now() - make_interval(secs => $1::int)",
+        )
+        .bind(cooldown_seconds)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(count.unwrap_or(0))
     }
 
     /// 失败 +1（返回新值）。

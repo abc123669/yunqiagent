@@ -210,7 +210,7 @@ impl DistributedTaskTool {
                 let (task_id, instruction) = parse_steer(&args)?;
                 match store.request_steer(task_id, instruction).await {
                     Ok(command_id) => Ok(format!(
-                        "追加指令已入队 command_id={command_id}，task_id={task_id}；Worker 回执 delivered 才算送达，未回执会在五分钟后以 steer_delivery_timeout 失败关闭。"
+                        "追加指令已入队 command_id={command_id}，task_id={task_id}；仅 written_to_stdin 能证明已写入执行器标准输入，不代表任务完成。五分钟未领取为 steer_not_dispatched；已派发但无确认是 steer_delivery_unknown（可能已写，不可自动重试）。旧 Worker 仅提供 legacy_queue_acceptance。"
                     )),
                     Err(yq_master::MasterError::StaleLease) => Err(ToolError::Other(format!(
                         "task_id={task_id} 不在运行中（或任务已换执行机器），无法追加指令"

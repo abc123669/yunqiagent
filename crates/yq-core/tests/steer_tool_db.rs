@@ -6,6 +6,8 @@
 //! 接线之后最容易犯的错是把「入队」说成「送达」，所以这里不只断言成功，
 //! 也断言两类拒绝：任务不在运行中、执行器没声明能力。
 
+#![cfg(feature = "postgres-tools")]
+
 use serde_json::json;
 use uuid::Uuid;
 use yq_core::tools::Tool;
@@ -89,8 +91,14 @@ async fn steer_tool_enqueues_a_command_and_does_not_claim_delivery() {
         "回执要给 command_id，实际: {reply}"
     );
     assert!(
-        reply.contains("才算送达"),
-        "不能把入队说成送达，实际: {reply}"
+        reply.contains("已入队")
+            && reply.contains("written_to_stdin")
+            && reply.contains("不代表任务完成")
+            && reply.contains("steer_not_dispatched")
+            && reply.contains("steer_delivery_unknown")
+            && reply.contains("不可自动重试")
+            && reply.contains("legacy_queue_acceptance"),
+        "入队、证据强度及不确定回执必须如实区分，实际: {reply}"
     );
 
     let (status, instruction, attempt): (String, String, Uuid) = sqlx::query_as(

@@ -68,5 +68,17 @@ if [ "$mode" = "release" ]; then
     build_flags+=(--release)
 fi
 
+# This helper belongs to the existing service deployment runbook. A bare
+# workspace build now means personal mode; do not silently omit Master/Worker.
+selected=0
+for arg in "${cargo_args[@]}"; do
+    case "$arg" in
+        -p|-p?*|--package|--package=*|--workspace|--all|--manifest-path|--manifest-path=*) selected=1 ;;
+    esac
+done
+if [[ "$selected" == 0 ]]; then
+    cargo_args=(-p yq-cli -p yq-worker "${cargo_args[@]}")
+fi
+
 echo "+ cargo ${build_flags[*]} ${cargo_args[*]:-}"
 exec cargo "${build_flags[@]}" "${cargo_args[@]:-}"

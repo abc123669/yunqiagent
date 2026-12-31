@@ -1,21 +1,13 @@
-//! 唤醒调度：ticker（90min ± 20% 抖动，种子=当日+序号，可测）、
-//! wake_id 推导（计划时刻取整分钟 → 重启重放同键）、确定性门禁（纯函数）。
-//!
-//! 抖动不用 RNG：`hash(当日序号, 唤醒序号)` 的固定映射。同一天的第 n 拍
-//! 永远落在同一分钟——崩溃重启后 ticker 重算出的计划时刻与库中 wake_id
-//! 对得上，"重启不重放"验收条由此成立（对照 worker 教训：interval 一律
-//! `MissedTickBehavior::Delay`，积压不连发）。
+//! Deterministic wake policy and local-day budget boundaries.
 
-#![allow(clippy::unnecessary_cast)]
-
-use chrono::{DateTime, Local, NaiveDate, Timelike, Utc, format::SecondsFormat};
+use chrono::{DateTime, Local, NaiveDate, TimeZone, Timelike, Utc, format::SecondsFormat};
 use uuid::Uuid;
 
 use crate::types::{ActivityOutcome, LifeMode, QuietHours};
 
-/// 连续失败退避阈值：达到即 skip（skipped_budget 语义——门禁拒绝），
-/// 直至当轮成功清零（`life_wake_state` 持久化，重启不丢）。
+/// 连续失败触发冷却；冷却到期后允许正常调度再尝试。
 pub const DEFAULT_FAIL_BACKOFF_AT: i32 = 3;
+pub(crate) const FAILURE_COOLDOWN_SECS: i32 = 30 * 60;
 
 /// 计划时刻取整到分钟（wake_id 种子）。
 pub fn floor_minute(dt: DateTime<Utc>) -> DateTime<Utc> {
@@ -33,9 +25,7 @@ pub const LIFE_WAKE_NAMESPACE: Uuid = Uuid::from_bytes([
 
 /// wake_id = UUIDv5(LIFE_WAKE_NAMESPACE, 计划分钟 RFC3339)。
 /// 同一计划分钟 → 同键（幂等）；不同分钟 → 不同键。
-/// **手写 v5**（sha1 直接混合）：WSL 离线 vendor 环境无 uuid 的 v5 feature
-/// 依赖（sha1_smol 不在 vendor 清单），本 crate 用已 vendor 的 `sha1` 完成
-/// RFC-4122 v5 算法；输入全部 ASCII，与官方实现逐字节等价。
+/// Keep existing persisted wake IDs stable.
 pub fn wake_id_for(planned_at: DateTime<Utc>) -> Uuid {
     let floored = floor_minute(planned_at);
     uuid_v5(
@@ -94,10 +84,45 @@ pub fn local_day(now_utc: DateTime<Utc>) -> NaiveDate {
     now_utc.with_timezone(&Local).date_naive()
 }
 
+/// Half-open UTC bounds for a local calendar day, including DST days.
+pub(crate) fn local_day_bounds<Tz: TimeZone>(
+    zone: &Tz,
+    day: NaiveDate,
+) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
+    fn first_in_day<Tz: TimeZone>(zone: &Tz, day: NaiveDate) -> Option<DateTime<Utc>> {
+        for minute in 0..1440 {
+            let local = day.and_hms_opt(minute / 60, minute % 60, 0)?;
+            if let Some(bound) = zone.from_local_datetime(&local).earliest() {
+                // Some historic offsets changed mid-minute.
+                if minute != 0 {
+                    for seconds in (1..60).rev() {
+                        let Some(earlier) =
+                            local.checked_sub_signed(chrono::Duration::seconds(seconds))
+                        else {
+                            break;
+                        };
+                        if let Some(first) = zone.from_local_datetime(&earlier).earliest() {
+                            return Some(first.with_timezone(&Utc));
+                        }
+                    }
+                }
+                return Some(bound.with_timezone(&Utc));
+            }
+        }
+        None
+    }
+
+    let start = first_in_day(zone, day)?;
+    let next = day.succ_opt()?;
+    // A civil-date transition can skip the next calendar day entirely.
+    let end = first_in_day(zone, next).or_else(|| first_in_day(zone, next.succ_opt()?))?;
+    Some((start, end))
+}
+
 /// 本地时区的当日分钟数（勿扰窗判断用）。
 pub fn local_minute_of_day(now_utc: DateTime<Utc>) -> u32 {
     let lt = now_utc.with_timezone(&Local);
-    (lt.hour() * 60 + lt.minute()) as u32
+    lt.hour() * 60 + lt.minute()
 }
 
 // ───────────────────────────── 确定性门禁（纯函数） ─────────────────────────────
@@ -105,7 +130,7 @@ pub fn local_minute_of_day(now_utc: DateTime<Utc>) -> u32 {
 /// 门禁输入快照（全部来自 store/config 的确定性状态；**先过门禁再碰模型**）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct GateInput {
-    /// config [life].enabled
+    /// config `[life].enabled`
     pub enabled: bool,
     /// 生效模式（DB rhythm 'mode' 优先于 config）
     pub mode: LifeMode,
@@ -120,7 +145,7 @@ pub struct GateInput {
     /// 当日 token 已用 / cap_tokens
     pub tokens_used: i64,
     pub cap_tokens: i64,
-    /// 连续失败计数（life_wake_state）
+    /// 冷却仍生效时的连续失败计数；到期后不阻挡恢复尝试。
     pub consecutive_failures: i32,
     pub fail_backoff_at: i32,
     /// 勿扰窗（生效值：user_set > learned > config）
@@ -204,10 +229,10 @@ pub fn gate(input: &GateInput) -> GateVerdict {
     if input.consecutive_failures >= input.fail_backoff_at {
         return GateVerdict::Skip(ActivityOutcome::SkippedBudget);
     }
-    if let Some(q) = input.quiet {
-        if q.contains(input.minute_of_day) {
-            return GateVerdict::Skip(ActivityOutcome::SkippedDnd);
-        }
+    if let Some(q) = input.quiet
+        && q.contains(input.minute_of_day)
+    {
+        return GateVerdict::Skip(ActivityOutcome::SkippedDnd);
     }
     GateVerdict::Proceed
 }
@@ -220,6 +245,24 @@ mod tests {
 
     fn utc(y: i32, mo: u32, d: u32, h: u32, mi: u32, s: u32) -> DateTime<Utc> {
         Utc.with_ymd_and_hms(y, mo, d, h, mi, s).unwrap()
+    }
+
+    #[test]
+    fn day_bounds_follow_local_midnight_and_dst() {
+        let day = |y, m, d| NaiveDate::from_ymd_opt(y, m, d).unwrap();
+        let shanghai = local_day_bounds(&chrono_tz::Asia::Shanghai, day(2026, 12, 30)).unwrap();
+        assert_eq!(shanghai.0, utc(2026, 12, 29, 16, 0, 0));
+        assert_eq!(shanghai.1, utc(2026, 12, 30, 16, 0, 0));
+        assert!(shanghai.0 <= utc(2026, 12, 29, 17, 0, 0));
+        assert!(utc(2026, 12, 29, 17, 0, 0) < shanghai.1);
+
+        let spring = local_day_bounds(&chrono_tz::America::New_York, day(2026, 3, 8)).unwrap();
+        assert_eq!((spring.1 - spring.0).num_hours(), 23);
+        let fall = local_day_bounds(&chrono_tz::America::New_York, day(2026, 11, 1)).unwrap();
+        assert_eq!((fall.1 - fall.0).num_hours(), 25);
+        assert!(local_day_bounds(&chrono_tz::Pacific::Apia, day(2011, 12, 30)).is_none());
+        let apia = local_day_bounds(&chrono_tz::Pacific::Apia, day(2011, 12, 29)).unwrap();
+        assert_eq!((apia.1 - apia.0).num_hours(), 24);
     }
 
     #[test]

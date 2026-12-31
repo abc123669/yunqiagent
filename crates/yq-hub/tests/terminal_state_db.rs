@@ -110,4 +110,82 @@ async fn concurrent_terminal_writes_have_exactly_one_winner() {
             "第 {round} 轮：终态 result 与最终状态不一致"
         );
     }
+
+    // Cancellation from a separate Hub process cannot kill an execution that
+    // already owns the claim. Exactly one wins; the losing operation returns
+    // false/None instead of pretending a running process was stopped.
+    let manager = yq_hub::Manager::new(store.clone());
+    for _ in 0..20 {
+        let task = new_task();
+        store.insert_task(&task).await.unwrap();
+        let execution_id = Uuid::new_v4();
+        let (claimed, cancelled) = tokio::join!(
+            store.claim_unstarted_queued(task.id, execution_id),
+            manager.cancel_task(task.id),
+        );
+        let claimed = claimed.unwrap().is_some();
+        let cancelled = cancelled.unwrap();
+        assert_ne!(claimed, cancelled);
+        if claimed {
+            assert_eq!(
+                store.task_status(task.id).await.unwrap(),
+                Some(TaskStatus::Queued)
+            );
+            store
+                .set_task_status(
+                    task.id,
+                    TaskStatus::Failed,
+                    None,
+                    Some("executor unavailable".into()),
+                )
+                .await
+                .unwrap();
+            assert!(!manager.cancel_task(task.id).await.unwrap());
+            assert_eq!(
+                store.task_status(task.id).await.unwrap(),
+                Some(TaskStatus::Failed)
+            );
+        } else {
+            assert_eq!(
+                store.task_status(task.id).await.unwrap(),
+                Some(TaskStatus::Cancelled)
+            );
+            assert!(!manager.cancel_task(task.id).await.unwrap());
+            assert!(
+                store
+                    .claim_unstarted_queued(task.id, Uuid::new_v4())
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
+    // Completed or already claimed tasks have stable non-cancel results even
+    // when no runtime entry is visible in this process.
+    let task = new_task();
+    store.insert_task(&task).await.unwrap();
+    store
+        .claim_unstarted_queued(task.id, Uuid::new_v4())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!manager.cancel_task(task.id).await.unwrap());
+    store
+        .set_task_status(task.id, TaskStatus::Running, None, None)
+        .await
+        .unwrap();
+    store
+        .set_task_status(
+            task.id,
+            TaskStatus::Succeeded,
+            Some(json!({"receipt": "verified"})),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!manager.cancel_task(task.id).await.unwrap());
+    let completed = store.get_task(task.id).await.unwrap().unwrap();
+    assert_eq!(completed.status, TaskStatus::Succeeded);
+    assert_eq!(completed.result, Some(json!({"receipt": "verified"})));
 }

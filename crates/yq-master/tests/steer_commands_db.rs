@@ -1,16 +1,4 @@
-//! steer 指令的投递窗口与失败关闭（需要真实 PostgreSQL）。
-//!
-//! `pending_steers` 以前用 `status IN ('pending','dispatched')` 挑指令，
-//! 并且 `dispatched_at=COALESCE(dispatched_at,now())` 只记第一次投递时间。
-//! 结果是：只要 Worker 的 `TaskCommandResult` 还没到，每个心跳都会把同一条
-//! steer 再发一遍，指令落进运行中的会话就执行多次；回执真的丢了的话，
-//! 这条指令会在任务存续期间被无限重投。
-//!
-//! 现在：
-//!   · 只有 `pending`，或 `dispatched` 且距上次投递超过重投窗口（15 秒）的命令才投递；
-//!   · 每次投递都把 `dispatched_at` 推到当前时刻；
-//!   · 超过投递上限（5 分钟）仍未回执的命令失败关闭（`status='failed'`，
-//!     `result.code='steer_delivery_timeout'`），不再参与重投。
+//! Real PostgreSQL tests for at-most-once steering and honest receipt outcomes.
 
 use uuid::Uuid;
 use yq_distributed::PROTOCOL_VERSION;
@@ -66,7 +54,7 @@ async fn running_task_fixture(pool: &sqlx::PgPool) -> (Uuid, Uuid, Uuid) {
 
 #[tokio::test]
 #[ignore = "requires YQ_TEST_DATABASE_URL pointing at a disposable PostgreSQL database"]
-async fn steer_is_redelivered_only_inside_its_window_then_fails_closed() {
+async fn steer_is_never_replayed_and_timeout_stays_unknown() {
     let database_url = std::env::var("YQ_TEST_DATABASE_URL")
         .expect("set YQ_TEST_DATABASE_URL to an isolated test database");
     let pool = yq_db::connect(&database_url).await.unwrap();
@@ -87,15 +75,8 @@ async fn steer_is_redelivered_only_inside_its_window_then_fails_closed() {
     assert_eq!(first[0].attempt_id, attempt_id);
     assert_eq!(first[0].instruction, "顺便补一条回归用例");
 
-    // 紧接着再取：还在重投窗口里，不能重复投递（旧实现这里会再返回一次）。
-    let second = store.pending_steers(worker_id).await.unwrap();
-    assert!(
-        second.is_empty(),
-        "回执未到时不能在窗口内重复投递，实际返回 {} 条",
-        second.len()
-    );
-
-    // 把上次投递时间推到窗口之外：允许重投一次。
+    // A lost receipt is ambiguous, even after the old retry window expires.
+    assert!(store.pending_steers(worker_id).await.unwrap().is_empty());
     sqlx::query(
         "UPDATE distributed_task_commands SET dispatched_at=now()-make_interval(secs => 20) WHERE command_id=$1",
     )
@@ -103,28 +84,19 @@ async fn steer_is_redelivered_only_inside_its_window_then_fails_closed() {
     .execute(&pool)
     .await
     .unwrap();
-    let third = store.pending_steers(worker_id).await.unwrap();
-    assert_eq!(third.len(), 1, "超过重投窗口后必须能补投一次");
-    assert_eq!(third[0].command_id, command_id);
+    assert!(store.pending_steers(worker_id).await.unwrap().is_empty());
 
-    // 重投会把 dispatched_at 推到当前时刻：窗口重新开始计时。
-    assert!(
-        store.pending_steers(worker_id).await.unwrap().is_empty(),
-        "重投之后必须重新等一个窗口"
-    );
-
-    // 超过投递上限：失败关闭，不再重投，并在命令表里留下可读原因。
+    let not_dispatched = store.request_steer(task_id, "never sent").await.unwrap();
     sqlx::query(
-        "UPDATE distributed_task_commands SET dispatched_at=now()-make_interval(secs => 20), created_at=now()-make_interval(secs => 600) WHERE command_id=$1",
+        "UPDATE distributed_task_commands SET created_at=now()-make_interval(secs => 600) WHERE command_id=ANY($1)",
     )
-    .bind(command_id)
+    .bind(vec![command_id, not_dispatched])
     .execute(&pool)
     .await
     .unwrap();
-    assert!(
-        store.pending_steers(worker_id).await.unwrap().is_empty(),
-        "超过投递上限的 steer 不能再投递"
-    );
+    // The periodic Master sweep records expiry even for a disconnected Worker.
+    store.sweep_expired_leases().await.unwrap();
+    assert!(store.pending_steers(worker_id).await.unwrap().is_empty());
     let (status, code): (String, Option<String>) = sqlx::query_as(
         "SELECT status, result->>'code' FROM distributed_task_commands WHERE command_id=$1",
     )
@@ -136,7 +108,16 @@ async fn steer_is_redelivered_only_inside_its_window_then_fails_closed() {
         status, "failed",
         "投递超时必须失败关闭，不能停在 dispatched"
     );
-    assert_eq!(code.as_deref(), Some("steer_delivery_timeout"));
+    assert_eq!(code.as_deref(), Some("steer_delivery_unknown"));
+    let (status, code): (String, Option<String>) = sqlx::query_as(
+        "SELECT status, result->>'code' FROM distributed_task_commands WHERE command_id=$1",
+    )
+    .bind(not_dispatched)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(status, "failed");
+    assert_eq!(code.as_deref(), Some("steer_not_dispatched"));
 }
 
 /// 已回执（`acknowledged` / `failed`）的命令永远不再投递。
@@ -153,7 +134,7 @@ async fn acknowledged_steer_is_never_redelivered() {
     let command_id = store.request_steer(task_id, "只执行一次").await.unwrap();
     assert_eq!(store.pending_steers(worker_id).await.unwrap().len(), 1);
     store
-        .finish_command(worker_id, command_id, true, "delivered")
+        .finish_command(worker_id, command_id, true, "written_to_stdin")
         .await
         .unwrap();
     // 即使上一次投递已经过去很久，已回执的命令也不能再回来。
@@ -168,4 +149,21 @@ async fn acknowledged_steer_is_never_redelivered() {
         store.pending_steers(worker_id).await.unwrap().is_empty(),
         "已回执的 steer 不能再投递"
     );
+    let legacy = store
+        .request_steer(task_id, "legacy receipt")
+        .await
+        .unwrap();
+    assert_eq!(store.pending_steers(worker_id).await.unwrap().len(), 1);
+    store
+        .finish_command(worker_id, legacy, true, "delivered")
+        .await
+        .unwrap();
+    let code: String = sqlx::query_scalar(
+        "SELECT result->>'code' FROM distributed_task_commands WHERE command_id=$1",
+    )
+    .bind(legacy)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(code, "legacy_queue_acceptance");
 }

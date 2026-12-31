@@ -309,6 +309,9 @@ pub trait HubStore: Send + Sync {
         result: Option<Value>,
         error: Option<String>,
     ) -> Result<(), StoreError>;
+    /// Cancel a queued task only before any executor has claimed it. A competing
+    /// claim or terminal write is a normal false result, not an illegal transition.
+    async fn cancel_unstarted_queued(&self, id: Uuid) -> Result<bool, StoreError>;
     /// 路由回填：不改状态机，仅写 `executor` 列 + 把决策 JSON 合并进
     /// `payload.routing`（`hub_tasks` 无 reason/score 列且迁移不可改；
     /// 列存在 → 选中执行器直接填 executor，完整中文理由走 payload 与
@@ -584,6 +587,32 @@ impl HubStore for PgStore {
         })
     }
 
+    async fn cancel_unstarted_queued(&self, id: Uuid) -> Result<bool, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        // Use the same row lock as claim_unstarted_in_tx. Read the execution row
+        // after acquiring it, so a claim committed while we waited is visible.
+        let status: Option<String> =
+            sqlx::query_scalar("SELECT status FROM hub_tasks WHERE id=$1 FOR UPDATE")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if status.as_deref() != Some(TaskStatus::Queued.as_str()) {
+            return Ok(false);
+        }
+        let affected = sqlx::query(
+            "UPDATE hub_tasks SET status='cancelled', error='cancelled before start',
+                 updated_at=now(), finished_at=now()
+             WHERE id=$1 AND status='queued'
+               AND NOT EXISTS(SELECT 1 FROM hub_executions WHERE task_id=$1)",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        tx.commit().await?;
+        Ok(affected == 1)
+    }
+
     async fn append_event(
         &self,
         task_id: Uuid,
@@ -738,11 +767,10 @@ impl HubStore for PgStore {
             .await?
             .iter()
             .map(String::as_str),
-        ) {
-            if free == 0 {
-                // 满载：不领取、不写终态，任务原地等待。事务回滚释放 advisory 锁。
-                return Ok(None);
-            }
+        ) && free == 0
+        {
+            // 满载：不领取、不写终态，任务原地等待。事务回滚释放 advisory 锁。
+            return Ok(None);
         }
         let claimed = claim_unstarted_in_tx(&mut tx, task_id, execution_id).await?;
         tx.commit().await?;
@@ -1256,10 +1284,10 @@ impl InMemoryStore {
 impl HubStore for InMemoryStore {
     async fn insert_task(&self, task: &NewTask) -> Result<SubmitResult, StoreError> {
         let mut state = self.state.lock().expect("store lock");
-        if let Some(key) = task.idempotency_key.as_ref() {
-            if let Some(existing) = state.by_key.get(key) {
-                return Ok(SubmitResult::Existing(*existing));
-            }
+        if let Some(key) = task.idempotency_key.as_ref()
+            && let Some(existing) = state.by_key.get(key)
+        {
+            return Ok(SubmitResult::Existing(*existing));
         }
         let now = Utc::now();
         let row = TaskRow {
@@ -1336,6 +1364,25 @@ impl HubStore for InMemoryStore {
         }
         row.updated_at = now;
         Ok(())
+    }
+
+    async fn cancel_unstarted_queued(&self, id: Uuid) -> Result<bool, StoreError> {
+        let mut state = self.state.lock().expect("store lock");
+        if state.executions.values().any(|row| row.task_id == id) {
+            return Ok(false);
+        }
+        let Some(row) = state.tasks.get_mut(&id) else {
+            return Ok(false);
+        };
+        if row.status != TaskStatus::Queued {
+            return Ok(false);
+        }
+        let now = Utc::now();
+        row.status = TaskStatus::Cancelled;
+        row.error = Some("cancelled before start".into());
+        row.updated_at = now;
+        row.finished_at = Some(now);
+        Ok(true)
     }
 
     async fn append_event(
@@ -1492,10 +1539,10 @@ impl HubStore for InMemoryStore {
                 .iter()
                 .any(|state| row.state == *state)
         });
-        if let Some(free) = limits.free(active.map(|row| row.executor.as_str())) {
-            if free == 0 {
-                return Ok(None);
-            }
+        if let Some(free) = limits.free(active.map(|row| row.executor.as_str()))
+            && free == 0
+        {
+            return Ok(None);
         }
         let Some(task) = state.tasks.get(&task_id) else {
             return Ok(None);

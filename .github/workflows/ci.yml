@@ -1,75 +1,89 @@
-# ═══════════════════════════════════════════════════════════════
-#  yunqiagent 持续集成 —— 格式检查 / 静态检查 / 单元测试
-#
-#  触发时机：
-#    push / pull_request 到 main
-#
-#  关于 clippy 的 -D warnings：
-#    2026-10-07 已把存量 clippy 警告清零（曾经 50 条），因此这里**启用**
-#    -D warnings —— 它现在是一道真正的"回归红线"：任何新引入的警告都会
-#    让 CI 直接红掉，而不是像以前那样淹没在既有噪声里。
-#    极少数刻意为之的告警（如常量范围守卫断言）已在源码处用
-#    #[allow(...)] 显式放行，并附中文说明，不依赖 CI 的宽容。
-#
-#  关于构建目标：
-#    仓库里的 .cargo/config.toml 只针对 aarch64-unknown-linux-musl 指定了
-#    musl 链接器，本文件不传 --target，因此普通 x86_64 runner 会走原生
-#    x86_64-unknown-linux-gnu，不需要任何交叉编译工具链。
-# ═══════════════════════════════════════════════════════════════
-
 name: CI
-
 on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
+  workflow_dispatch:
+    inputs:
+      full_workspace_coverage:
+        type: boolean
+        default: false
+        description: Run the separately instrumented full native workspace
 
-# 同一分支连续推送时取消上一轮，避免排队浪费配额
+permissions:
+  contents: read
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   check:
-    name: fmt + clippy + test
+    name: Code and executable contracts
     runs-on: ubuntu-latest
-
+    timeout-minutes: 40
     steps:
-      - name: 检出代码
-        uses: actions/checkout@v4
-
-      # 用 stable 工具链拉齐本地与 CI 的编译器版本；
-      # components 里补上 clippy 与 rustfmt，dtolnay action 不会自带
-      - name: 安装 Rust 工具链
-        uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@v4
         with:
-          components: rustfmt, clippy
-
-      # 缓存 ~/.cargo 与 target/，由 Cargo.lock 哈希作为 key 自动失效，
-      # 省掉每次重编全部依赖的时间
-      - name: 依赖缓存
-        uses: Swatinem/rust-cache@v2
-
-      # 快速反馈：格式问题最先暴露，不必等编译。
-      # cargo fmt 不接受子命令后的 --locked，所以写在 fmt 前面；clippy 与 test 写在子命令后。
-      - name: 格式检查
-        run: cargo --locked fmt --check
-
-      # 静态检查：-D warnings 让任何新警告直接失败（存量已清零）
-      - name: 静态检查
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
-
-      - name: 单元测试
-        run: cargo test --locked --workspace
-
-      # WASM 轨由 `wasm` feature 控制、默认关闭，主 workspace 测试不编译它。
-      # wasmtime 升级这类改动如果没有这一步，CI 不会碰、也就永远没人验证。
-      # 根目录 rust-toolchain.toml 锁定 1.90.0，但 wasmtime / wiggle 51 要求 rustc >= 1.97，
-      # 在 1.90.0 上这一步会直接报「rustc 1.90.0 is not supported」。
-      # 只有这一步临时改用 1.97.0（RUSTUP_TOOLCHAIN 优先于 rust-toolchain.toml），
-      # 其余步骤仍走锁定的 1.90.0。
-      - name: WASM 轨（可选 feature）编译与运行时用例
+          fetch-depth: 0
+      - uses: Swatinem/rust-cache@v2
+      # The published baseline must not be taken from a file in the candidate.
+      - name: Preserve published migration history
+        env:
+          BASE_REV: ${{ github.event.pull_request.base.sha || github.event.before || 'origin/main' }}
+        run: |
+          if [[ "$BASE_REV" == 0000000000000000000000000000000000000000 ]]; then BASE_REV=origin/main; fi
+          python3 scripts/migration_history.py "$BASE_REV"
+      - run: bash scripts/quality.sh
+      - name: WASM opt-in
         run: |
           rustup toolchain install 1.97.0 --profile minimal
-          RUSTUP_TOOLCHAIN=1.97.0 cargo test --locked -p yq-plugin --features wasm
+          cargo +1.97.0 test --locked -p yq-plugin --features wasm
+  personal-native:
+    name: Personal native / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked -p yq-local
+      - run: cargo clippy --locked -p yq-local --all-targets -- -D warnings
+  local-mutations:
+    name: Approval and privacy mutation checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 -B scripts/mutation_local.py --jobs 3 --timeout 300
+  local-coverage:
+    name: Source-scoped LLVM coverage
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup component add llvm-tools-preview
+      - run: python3 -B scripts/coverage_local.py --output coverage.json --jobs 3 --min-local-line-percent 90
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: personal-source-coverage
+          path: coverage.json
+          if-no-files-found: error
+  workspace-coverage:
+    if: github.event_name == 'workflow_dispatch' && inputs.full_workspace_coverage
+    name: Full native workspace coverage (opt-in)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup component add llvm-tools-preview
+      - run: python3 -B scripts/coverage_local.py --workspace --output full-coverage.json --jobs 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: full-workspace-coverage
+          path: full-coverage.json
+          if-no-files-found: error

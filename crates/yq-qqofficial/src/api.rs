@@ -61,16 +61,16 @@ struct ApiResponse {
 impl ApiResponse {
     /// 检查业务错误。
     fn check(self) -> Result<Self, ApiError> {
-        if let Some(code) = self.code {
-            if code != 0 {
-                return Err(ApiError::Api {
-                    code: Some(code),
-                    message: self
-                        .message
-                        .clone()
-                        .unwrap_or_else(|| "(无错误信息)".to_string()),
-                });
-            }
+        if let Some(code) = self.code
+            && code != 0
+        {
+            return Err(ApiError::Api {
+                code: Some(code),
+                message: self
+                    .message
+                    .clone()
+                    .unwrap_or_else(|| "(无错误信息)".to_string()),
+            });
         }
         Ok(self)
     }
@@ -269,13 +269,13 @@ impl OfficialApi {
             .json::<GatewayResp>()
             .await?;
 
-        if let Some(code) = resp.code {
-            if code != 0 {
-                return Err(ApiError::Api {
-                    code: Some(code),
-                    message: resp.message.unwrap_or_default(),
-                });
-            }
+        if let Some(code) = resp.code
+            && code != 0
+        {
+            return Err(ApiError::Api {
+                code: Some(code),
+                message: resp.message.unwrap_or_default(),
+            });
         }
 
         if resp.url.trim().is_empty() {

@@ -14,7 +14,7 @@ use uuid::Uuid;
 pub const DECAY_TAU_DAYS: f64 = 30.0;
 
 /// 用于离线排序与评测的经验快照。
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, sqlx::FromRow)]
 pub struct ExperienceRecord {
     pub event_id: Uuid,
     pub subject: String,
@@ -54,6 +54,34 @@ pub fn rank_experiences(mut records: Vec<ExperienceRecord>, limit: usize) -> Vec
     });
     records.truncate(limit);
     records
+}
+
+/// Select a bounded set of recent, currently shareable evidence-reading routes.
+/// No memory text, free-form learned instructions or authority cross this boundary.
+pub(crate) async fn candidates(
+    pool: &PgPool,
+    subject: &str,
+    predicate: &str,
+    scope: Option<&str>,
+) -> Result<Vec<ExperienceRecord>, sqlx::Error> {
+    let records = sqlx::query_as::<_, ExperienceRecord>(
+        "SELECT e.event_id,e.subject,e.predicate,e.strategy,e.observed_revision,
+                e.reuse_count,e.positive_outcomes,e.negative_outcomes,e.quality_score,
+                EXTRACT(EPOCH FROM (now()-e.created_at))::double precision / 86400 AS age_days
+         FROM verified_experiences e JOIN agent_goal_checks c ON c.goal_id=e.goal_id
+         WHERE e.subject=$1 AND e.predicate=$2 AND e.expires_at>now()
+           AND c.enabled AND c.subject=e.subject AND c.predicate=e.predicate
+           AND c.memory_session IS NOT DISTINCT FROM $3
+           AND e.strategy IN ('current_observation','scoped_memory_then_observation')
+           AND (e.strategy='current_observation' OR $3::text IS NOT NULL)
+         ORDER BY e.created_at DESC,e.event_id LIMIT 64",
+    )
+    .bind(subject)
+    .bind(predicate)
+    .bind(scope)
+    .fetch_all(pool)
+    .await?;
+    Ok(rank_experiences(records, 3))
 }
 
 /// 记录一条经验的复用反馈，更新正/负计数与贝叶斯质量分。
