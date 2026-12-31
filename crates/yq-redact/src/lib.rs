@@ -15,6 +15,8 @@
 //! 检查点文件、工具证据（`[TOOL_TRACE]` 与 `op_audit`）和控制台诊断
 //! 也调用这里，不再另写一套规则。
 
+pub mod text;
+
 /// 键名是否属于敏感字段（调用方负责先剥掉引号/括号等包裹字符）。
 pub fn sensitive_key(key: &str) -> bool {
     let key = key.to_ascii_lowercase().replace('-', "_");

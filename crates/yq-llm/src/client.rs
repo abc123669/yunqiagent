@@ -41,7 +41,7 @@ use futures_util::StreamExt;
 use serde_json::Value;
 use tokio::{sync::mpsc, time::timeout};
 
-use yq_core::truncate_with_marker;
+use yq_redact::text::truncate_with_marker;
 
 use crate::config::LlmConfig;
 pub use crate::types::ProviderFailureClass;

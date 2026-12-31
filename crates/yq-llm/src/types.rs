@@ -296,6 +296,7 @@ pub struct ToolFunctionSpec {
 
 impl ToolFunctionSpec {
     /// 从 yq-core 的工具定义构造（零解析：schema 直接透传）。
+    #[cfg(feature = "core-assembly")]
     pub fn from_definition(def: &yq_core::tools::ToolDefinition) -> Self {
         Self {
             name: def.name.to_string(),
@@ -345,6 +346,7 @@ impl<'de> Deserialize<'de> for ToolFunctionSpec {
 /// 把工具定义列表渲染成原生协议的 `tools` 数组。
 ///
 /// 顺序严格按传入顺序（与固定区渲染顺序一致），schema 走字面量直通。
+#[cfg(feature = "core-assembly")]
 pub fn build_tools_array(defs: &[yq_core::tools::ToolDefinition]) -> Vec<ToolSpec> {
     defs.iter()
         .map(|d| ToolSpec {

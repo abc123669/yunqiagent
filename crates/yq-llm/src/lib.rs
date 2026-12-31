@@ -18,16 +18,20 @@
 //! ```
 //! **固定区必须整个塞进 `messages[0]` 且永不变化** —— 只要它不变，provider 就能命中缓存。
 
+#[cfg(feature = "core-assembly")]
 pub mod assemble;
 pub mod client;
 pub mod config;
 pub mod types;
 
+#[cfg(feature = "core-assembly")]
 pub use assemble::{AssembledRequest, build_chat_request, build_chat_request_with_context};
 pub use client::{LlmClient, SharedHttpClient};
 pub use config::LlmConfig;
+#[cfg(feature = "core-assembly")]
+pub use types::build_tools_array;
 pub use types::{
     ChatMessage, ChatRequest, ChatResponse, ChatToolCall, FunctionCallPayload, StreamEvent,
     StreamFunctionCall, StreamToolCall, TokenChunk, ToolCallAccumulator, ToolFunctionSpec,
-    ToolProtocol, ToolSpec, Usage, build_tools_array,
+    ToolProtocol, ToolSpec, Usage,
 };

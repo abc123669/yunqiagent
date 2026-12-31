@@ -20,4 +20,4 @@ sha2 = "0.10"
 rusqlite = { version = "0.32", features = ["bundled"] }
 tokio = { version = "1", features = ["rt", "macros", "time"] }
 url.workspace = true
-yq-llm.workspace = true
+yq-llm = { path = "../yq-llm", default-features = false }
