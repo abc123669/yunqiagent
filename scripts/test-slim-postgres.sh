@@ -41,3 +41,4 @@ run cognition -p yq-life --lib durable_cognition_retrieves_scoped_context_comple
 run delegation -p yq-cli --test delegation_db
 run memory -p yq-memory --test scoped_memory_db
 run upgrade -p yq-db --test upgrade_db
+run lineage -p yq-cli --test migration_lineage_db

@@ -28,7 +28,8 @@
 
 use std::time::Duration;
 
-use sqlx::postgres::{PgPool, PgPoolOptions};
+use sqlx::migrate::Migrate;
+use sqlx::postgres::{PgConnection, PgPool, PgPoolOptions};
 
 pub mod audit;
 
@@ -42,6 +43,10 @@ pub enum DbError {
     /// 迁移执行失败
     #[error("执行数据库迁移失败: {0}")]
     Migrate(#[from] sqlx::migrate::MigrateError),
+
+    /// Applied migration history does not match this binary. Never repair it implicitly.
+    #[error("数据库迁移谱系不匹配: {0}")]
+    MigrationLineage(String),
 
     /// 缺少 DATABASE_URL 环境变量
     #[error("未找到环境变量 DATABASE_URL，请检查 .env 或部署配置")]
@@ -116,12 +121,140 @@ pub async fn connect_from_env() -> Result<PgPool, DbError> {
     connect(&url).await
 }
 
-/// 运行内嵌的数据库迁移。
-///
-/// 迁移文件位于 `crates/yq-db/migrations/`，随二进制编译内嵌，
-/// 部署时无须携带 SQL 文件。
+/// A database may be empty, an exact prefix of the embedded migration history,
+/// or fully current; anything else is an error rather than an upgrade candidate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MigrationStatus {
+    pub applied: usize,
+    pub total: usize,
+    pub latest: Option<i64>,
+}
+
+type LedgerRow = (i64, bool, Vec<u8>);
+
+fn validate_migration_ledger(rows: &[LedgerRow]) -> Result<MigrationStatus, DbError> {
+    let embedded: Vec<_> = MIGRATOR
+        .iter()
+        .filter(|migration| !migration.migration_type.is_down_migration())
+        .collect();
+    for (index, (version, success, checksum)) in rows.iter().enumerate() {
+        if !success {
+            return Err(DbError::MigrationLineage(format!(
+                "dirty_version: {version} 的迁移未成功"
+            )));
+        }
+        let Some(expected) = embedded.get(index) else {
+            return Err(DbError::MigrationLineage(format!(
+                "unknown_version: {version} 不在内嵌迁移中"
+            )));
+        };
+        if *version != expected.version {
+            let reason = if embedded
+                .iter()
+                .any(|migration| migration.version == *version)
+            {
+                "version_gap"
+            } else {
+                "unknown_version"
+            };
+            return Err(DbError::MigrationLineage(format!(
+                "{reason}: 预期版本 {}，实际记录 {version}",
+                expected.version
+            )));
+        }
+        if checksum.as_slice() != expected.checksum.as_ref() {
+            return Err(DbError::MigrationLineage(format!(
+                "checksum_mismatch: 版本 {version} 与内嵌 SQL 内容不符"
+            )));
+        }
+    }
+    Ok(MigrationStatus {
+        applied: rows.len(),
+        total: embedded.len(),
+        latest: rows.last().map(|(version, _, _)| *version),
+    })
+}
+
+/// Examine the complete ledger without creating or updating anything.
+async fn read_migration_status(conn: &mut PgConnection) -> Result<MigrationStatus, DbError> {
+    // SQLx creates the ledger in current_schema(). Refuse to validate a ledger
+    // found in a different search-path schema before writing to the current one.
+    let ledger_in_target: Option<bool> = sqlx::query_scalar(
+        "SELECT n.nspname = current_schema()
+           FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+          WHERE c.oid = to_regclass('_sqlx_migrations')",
+    )
+    .fetch_optional(&mut *conn)
+    .await?;
+    let rows: Vec<LedgerRow> = match ledger_in_target {
+        Some(true) => {
+            sqlx::query_as(
+                "SELECT version, success, checksum FROM _sqlx_migrations ORDER BY version",
+            )
+            .fetch_all(&mut *conn)
+            .await?
+        }
+        Some(false) => {
+            return Err(DbError::MigrationLineage(
+                "schema_conflict: 迁移记录不在当前目标 schema".into(),
+            ));
+        }
+        None => Vec::new(),
+    };
+    if rows.is_empty() {
+        // Absence of history is only safe for a new application schema. Existing
+        // application objects may be an untracked backup or a damaged ledger.
+        // Extension-owned relations (e.g. PostGIS metadata) are not app tables.
+        let occupied: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                 WHERE n.nspname = current_schema()
+                   AND c.relkind IN ('r','p','v','m','f','S')
+                   AND c.relname <> '_sqlx_migrations'
+                   AND NOT EXISTS (
+                       SELECT 1 FROM pg_depend d
+                        WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid
+                          AND d.deptype = 'e'
+                   )
+            )",
+        )
+        .fetch_one(&mut *conn)
+        .await?;
+        if occupied {
+            return Err(DbError::MigrationLineage(
+                "missing_ledger: schema 已有用户对象，但没有迁移历史".into(),
+            ));
+        }
+    }
+    validate_migration_ledger(&rows)
+}
+
+/// Check whether the target is safely upgradeable without changing its schema.
+pub async fn migration_status(pool: &PgPool) -> Result<MigrationStatus, DbError> {
+    let mut conn = pool.acquire().await?;
+    read_migration_status(&mut conn).await
+}
+
+/// 运行内嵌的数据库迁移。先验证完整历史，再对已验证的前缀施加剩余迁移。
 pub async fn run_migrations(pool: &PgPool) -> Result<(), DbError> {
-    MIGRATOR.run(pool).await?;
+    let mut conn = pool.acquire().await?;
+    // SQLx uses a session-level advisory lock. Close this connection on *every*
+    // return path (including cancellation) so a rejected migration cannot
+    // accidentally leave a locked session in the ordinary application pool.
+    conn.close_on_drop();
+    conn.lock().await?;
+    // This is the same lock as SQLx's ordinary migrator. Keep it across both the
+    // read-only preflight and all SQL writes; no concurrent migrator may slip in.
+    let status = read_migration_status(&mut conn).await?;
+    conn.ensure_migrations_table().await?;
+    for migration in MIGRATOR
+        .iter()
+        .filter(|migration| !migration.migration_type.is_down_migration())
+        .skip(status.applied)
+    {
+        conn.apply(migration).await?;
+    }
+    conn.unlock().await?;
     tracing::info!("数据库迁移已执行完毕");
     Ok(())
 }

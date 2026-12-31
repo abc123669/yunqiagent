@@ -14,11 +14,29 @@ import time
 
 
 def descendants(root):
-    try:
-        children = Path(f"/proc/{root}/task/{root}/children").read_text().split()
-    except FileNotFoundError:
-        return []
-    return [root] + [item for child in children for item in descendants(int(child))]
+    # Some Linux sandboxes do not export /proc/PID/task/TID/children, even
+    # though status and parent IDs are present. Never turn missing data into zero.
+    if not Path(f"/proc/{root}/status").is_file():
+        raise RuntimeError("cannot observe benchmark process")
+    by_parent = {}
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdecimal():
+            continue
+        try:
+            raw = (entry / "status").read_text()
+        except (OSError, UnicodeDecodeError):
+            continue
+        match = next((line for line in raw.splitlines() if line.startswith("PPid:")), None)
+        if match:
+            by_parent.setdefault(int(match.split()[1]), []).append(int(entry.name))
+    result = {root}
+    stack = [root]
+    while stack:
+        for pid in by_parent.get(stack.pop(), []):
+            if pid not in result:
+                result.add(pid)
+                stack.append(pid)
+    return sorted(result)
 
 
 def memory(pids):
@@ -49,7 +67,12 @@ def sample(command, expected, env, cwd, pg_root=None):
         for _ in range(5):
             app = descendants(proc.pid)
             db = descendants(pg_root) if pg_root is not None else []
-            readings.append(memory(app + db))
+            if pg_root is not None and len(db) < 2:
+                raise RuntimeError("PostgreSQL process family is not visible")
+            reading = memory(app + db)
+            if not all(v > 0 for v in reading.values()):
+                raise RuntimeError("non-positive result; process memory is not observable")
+            readings.append(reading)
             time.sleep(0.2)
         return {k: statistics.median([r[k] for r in readings]) for k in readings[0]}
     finally:
