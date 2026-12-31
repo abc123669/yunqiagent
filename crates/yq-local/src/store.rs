@@ -91,14 +91,15 @@ impl Store {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        match options.open(path) {
-            Ok(_) => {}
+        let created_here = match options.open(path) {
+            Ok(_) => true,
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 let metadata = fs::symlink_metadata(path)?;
                 ensure!(metadata.is_file(), "SQLite path is not a regular file");
+                false
             }
             Err(e) => return Err(e).context("create SQLite database"),
-        }
+        };
         let mut conn = Connection::open_with_flags(
             path,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
@@ -125,8 +126,8 @@ impl Store {
                     let count: i64 =
                         tx.query_row("SELECT count(*) FROM sqlite_schema", [], |r| r.get(0))?;
                     ensure!(
-                        count == 0,
-                        "refusing an existing SQLite database not created by YunqiAgent Local"
+                        created_here && count == 0,
+                        "refusing to initialize an existing unmarked file; choose a new database path"
                     );
                     tx.execute_batch(SCHEMA)?;
                     tx.pragma_update(None, "application_id", APP_ID)?;

@@ -31,7 +31,8 @@ run() {
     local db="yq_$1"; shift
     createdb "$db"
     YQ_TEST_DATABASE_URL="postgres://$PGUSER:$PGPASSWORD@127.0.0.1:$PGPORT/$db" \
-        cargo test --locked "$@" -- --ignored --test-threads=1
+        cargo test --locked "$@" -- --ignored --test-threads=1 | tee "$tmp/result"
+    grep -Eq 'test result: ok\. [1-9][0-9]* passed;' "$tmp/result" || { echo "No executed tests for $db" >&2; return 1; }
 }
 run recovery -p yq-life --lib life_recovers_after_three_failed_wakes_and_restart_against_real_db
 run source -p yq-life --lib sourced_observation_reaches_next_wake_after_reconnect_against_real_db

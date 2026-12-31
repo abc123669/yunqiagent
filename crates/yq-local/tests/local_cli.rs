@@ -3,7 +3,7 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     net::TcpListener,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::{Command, Output, Stdio},
     sync::atomic::{AtomicU32, Ordering},
     thread,
     time::Duration,
@@ -175,8 +175,8 @@ fn reopened_cli_recalls_short_chinese_notes_and_preserves_session_scope() {
                 req["messages"][1]["content"]
                     .as_str()
                     .unwrap()
-                    .split("当前用户消息：\n")
-                    .next_back(),
+                    .rsplit_once("当前用户消息：\n")
+                    .map(|(_, input)| input),
                 Some("宁波")
             );
             assert_eq!(req["messages"][2]["content"], "Alice 的回执");
@@ -281,8 +281,37 @@ fn durable_life_evidence_is_opt_in_and_withdrawal_invalidates_derived_chat() {
     life(&["mem", "add", "宁波码头草图-57"]);
     assert!(life(&["life", "reflection", "step"]).contains("未开启"));
     life(&["life", "reflection", "enable"]);
-    // Run a background-maintenance tick, then return from a different process.
-    assert!(life(&["life", "reflection", "step"]).contains("回顾 #1"));
+    // Run the actual watch command without a chat turn or model environment.
+    let mut watcher = command(&db, "alice")
+        .args(["life", "reflection", "run"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let issued = {
+        let conn =
+            rusqlite::Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .unwrap();
+        (0..200).any(|_| {
+            let n: rusqlite::Result<i64> = conn.query_row(
+                "SELECT count(*) FROM local_life_inbox WHERE profile='alice'",
+                [],
+                |r| r.get(0),
+            );
+            if n.is_ok_and(|n| n == 1) {
+                true
+            } else {
+                thread::sleep(Duration::from_millis(15));
+                false
+            }
+        })
+    };
+    let _ = watcher.kill();
+    watcher.wait().unwrap();
+    assert!(
+        issued,
+        "the background Life process must publish a durable observation before any chat"
+    );
     assert!(life(&["life", "reflection", "step"]).contains("尚未到期"));
     assert_eq!(life(&["life", "inbox"]).lines().count(), 1);
     assert!(life(&["life", "inbox", "show", "1"]).contains("[1,2]"));
@@ -436,4 +465,19 @@ fn provider_redirect_does_not_forward_private_context() {
         std::io::ErrorKind::WouldBlock
     );
     assert!(!response.status.success() && response.stdout.is_empty());
+}
+
+#[test]
+fn leaves_an_existing_empty_file_unclaimed() {
+    let root = std::env::temp_dir().join(format!("yql-empty-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let file = root.join("reserved");
+    std::fs::write(&file, []).unwrap();
+    let result = std::process::Command::new(env!("CARGO_BIN_EXE_yunqiagent-local"))
+        .args(["--db", file.to_str().unwrap(), "mem", "list"])
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(std::fs::read(&file).unwrap().is_empty());
+    std::fs::remove_dir_all(root).unwrap();
 }
