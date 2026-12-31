@@ -10,7 +10,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, pa
 use serde_json::json;
 
 const APP_ID: i64 = 0x59514c43; // YQLC: YunqiAgent local companion
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 const MAX_MEMORY_CHARS: usize = 2000;
 const MAX_STORED_MESSAGES: i64 = 12;
 const MAX_MATCHES: i64 = 4;
@@ -117,7 +117,7 @@ impl Store {
         };
         if previous != (APP_ID, SCHEMA_VERSION) {
             ensure!(
-                matches!(previous, (0, 0) | (APP_ID, 1)),
+                matches!(previous, (0, 0) | (APP_ID, 1 | 2)),
                 "refusing unknown application or schema: {previous:?}"
             );
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -132,8 +132,13 @@ impl Store {
                     tx.execute_batch(SCHEMA)?;
                     tx.pragma_update(None, "application_id", APP_ID)?;
                     install_v2(&tx)?;
+                    install_v3(&tx)?;
                 }
-                (APP_ID, 1) => install_v2(&tx)?,
+                (APP_ID, 1) => {
+                    install_v2(&tx)?;
+                    install_v3(&tx)?;
+                }
+                (APP_ID, 2) => install_v3(&tx)?,
                 (APP_ID, SCHEMA_VERSION) => {} // Another process completed the migration.
                 other => anyhow::bail!("refusing unknown application or schema: {other:?}"),
             }
@@ -202,6 +207,7 @@ impl Store {
         // Delete all chat history in this profile on an explicit forget; other profiles are untouched.
         let dropped = tx.execute("DELETE FROM turn WHERE profile=?1", [profile])?;
         crate::reflection::clear_observations(&tx, profile)?;
+        crate::task::purge_profile(&tx, profile)?;
         bump_generation(&tx, profile)?;
         tx.commit()?;
         Ok(Some(dropped))
@@ -286,6 +292,11 @@ fn install_v2(conn: &Connection) -> rusqlite::Result<()> {
     crate::life::install_schema(conn)?;
     crate::reflection::install_schema(conn)?;
     conn.execute_batch("ALTER TABLE turn ADD COLUMN reflection_id INTEGER;")?;
+    conn.pragma_update(None, "user_version", 2)
+}
+
+fn install_v3(conn: &Connection) -> rusqlite::Result<()> {
+    crate::task::install_schema(conn)?;
     conn.pragma_update(None, "user_version", SCHEMA_VERSION)
 }
 
@@ -297,7 +308,7 @@ pub(crate) fn ensure_profile(conn: &Connection, profile: &str) -> rusqlite::Resu
     Ok(())
 }
 
-fn generation(conn: &Connection, profile: &str) -> rusqlite::Result<i64> {
+pub(crate) fn generation(conn: &Connection, profile: &str) -> rusqlite::Result<i64> {
     Ok(conn
         .query_row(
             "SELECT generation FROM profile WHERE name=?1",
@@ -323,7 +334,7 @@ fn memory_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Memory> {
     })
 }
 
-fn recall(conn: &Connection, profile: &str, query: &str) -> Result<Vec<Memory>> {
+pub(crate) fn recall(conn: &Connection, profile: &str, query: &str) -> Result<Vec<Memory>> {
     let keys: Vec<_> = terms(query).into_iter().collect();
     if keys.is_empty() {
         return Ok(Vec::new());
@@ -399,7 +410,7 @@ mod schema_tests {
     use super::*;
 
     #[test]
-    fn upgrades_a_v1_local_database_without_resetting_transcripts_or_notes() {
+    fn upgrades_v1_and_v2_local_databases_without_resetting_transcripts_or_notes() {
         let unix = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -414,33 +425,47 @@ mod schema_tests {
             }
         }
         let root = Clean(root);
-        let db = root.0.join("from-v1");
-        {
-            let v1 = Connection::open(&db).unwrap();
-            v1.execute_batch(SCHEMA).unwrap();
-            v1.pragma_update(None, "application_id", APP_ID).unwrap();
-            v1.pragma_update(None, "user_version", 1).unwrap();
-            v1.execute_batch(r#"
+        for previous in [1, 2] {
+            let db = root.0.join(format!("from-v{previous}"));
+            {
+                let v1 = Connection::open(&db).unwrap();
+                v1.execute_batch(SCHEMA).unwrap();
+                v1.pragma_update(None, "application_id", APP_ID).unwrap();
+                v1.pragma_update(None, "user_version", 1).unwrap();
+                v1.execute_batch(r#"
                 INSERT INTO profile(name,generation) VALUES ('alice',1);
                 INSERT INTO memory(id,profile,content) VALUES (1,'alice','宁波台账');
                 INSERT INTO memory_term VALUES ('alice','宁波',1);
                 INSERT INTO turn(profile,session,input,reply) VALUES ('alice','home','回来了','欢迎回来');
             "#).unwrap();
+                if previous == 2 {
+                    install_v2(&v1).unwrap();
+                    v1.execute("INSERT INTO local_life_inbox(profile,event_key,observed_at,body,source_ids) VALUES ('alice','fixture',42,'old review','[1]')", []).unwrap();
+                }
+            }
+            let mut upgraded = Store::open(&db).unwrap();
+            let snap = upgraded.snapshot("alice", "home", "宁波", None).unwrap();
+            assert_eq!(snap.generation, 1);
+            assert_eq!(snap.history[0].reply, "欢迎回来");
+            assert_eq!(snap.memories[0].content, "宁波台账");
+            assert_eq!(identity(&upgraded.0).unwrap(), (APP_ID, SCHEMA_VERSION));
+            assert!(upgraded.0.prepare("SELECT * FROM local_life_inbox").is_ok());
+            assert!(
+                upgraded
+                    .0
+                    .prepare("SELECT * FROM reflection_policy")
+                    .is_ok()
+            );
+            assert!(
+                upgraded
+                    .0
+                    .prepare("SELECT * FROM local_note_report")
+                    .is_ok()
+            );
+            let count: i64 = upgraded.0.query_row("SELECT count(*) FROM local_life_inbox WHERE profile='alice' AND body='old review'", [], |r| r.get(0)).unwrap();
+            assert_eq!(count, if previous == 2 { 1 } else { 0 });
+            drop(upgraded);
+            assert_eq!(Store::open(&db).unwrap().list("alice").unwrap().len(), 1);
         }
-        let mut upgraded = Store::open(&db).unwrap();
-        let snap = upgraded.snapshot("alice", "home", "宁波", None).unwrap();
-        assert_eq!(snap.generation, 1);
-        assert_eq!(snap.history[0].reply, "欢迎回来");
-        assert_eq!(snap.memories[0].content, "宁波台账");
-        assert_eq!(identity(&upgraded.0).unwrap(), (APP_ID, 2));
-        assert!(upgraded.0.prepare("SELECT * FROM local_life_inbox").is_ok());
-        assert!(
-            upgraded
-                .0
-                .prepare("SELECT * FROM reflection_policy")
-                .is_ok()
-        );
-        drop(upgraded);
-        assert_eq!(Store::open(&db).unwrap().list("alice").unwrap().len(), 1);
     }
 }

@@ -61,6 +61,18 @@ fn ok(output: Output) -> String {
 fn provider(
     serve: impl FnOnce(Value) -> (&'static str, &'static str) + Send + 'static,
 ) -> (String, thread::JoinHandle<()>) {
+    provider_events(move |req| {
+        let (reply, reason) = serve(req);
+        vec![
+            json!({"choices":[{"index":0,"delta":{"content":reply}}]}),
+            json!({"choices":[{"index":0,"delta":{},"finish_reason":reason}]}),
+        ]
+    })
+}
+
+fn provider_events(
+    serve: impl FnOnce(Value) -> Vec<Value> + Send + 'static,
+) -> (String, thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/v1", listener.local_addr().unwrap());
     listener.set_nonblocking(true).unwrap();
@@ -101,12 +113,11 @@ fn provider(
             reader.read_exact(&mut body).unwrap();
             serde_json::from_slice(&body).unwrap()
         };
-        let (reply, reason) = serve(req);
-        let body = format!(
-            "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
-            json!({"choices":[{"index":0,"delta":{"content":reply}}]}),
-            json!({"choices":[{"index":0,"delta":{},"finish_reason":reason}]}),
-        );
+        let mut body = String::new();
+        for event in serve(req) {
+            body.push_str(&format!("data: {event}\n\n"));
+        }
+        body.push_str("data: [DONE]\n\n");
         write!(tcp, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
     });
     (url, mock)
@@ -475,4 +486,177 @@ fn leaves_an_existing_empty_file_unclaimed() {
     assert!(!result.status.success());
     assert!(std::fs::read(&file).unwrap().is_empty());
     std::fs::remove_dir_all(root).unwrap();
+}
+
+fn propose_report(
+    db: &Path,
+    profile: &str,
+    respond: impl FnOnce(Value) -> Vec<Value> + Send + 'static,
+) -> Output {
+    let (url, mock) = provider_events(respond);
+    let out = command(db, profile)
+        .args(["task", "propose", "整理宁波的资料"])
+        .env("YQ_LLM_BASE_URL", url)
+        .env("YQ_LLM_API_KEY", "local-loopback-fixture")
+        .env("YQ_LLM_MODEL", "local-loopback-model")
+        .env("YQ_LLM_TIMEOUT_SECS", "5")
+        .output()
+        .unwrap();
+    mock.join().unwrap();
+    out
+}
+
+fn tool_events(name: &str, first: &str, last: &str, reason: &str) -> Vec<Value> {
+    vec![
+        json!({"choices":[{"index":0,"delta":{"content":"我已经完成了（一句不可信的自报结果）"}}]}),
+        json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_fixture","type":"function","function":{"name":name,"arguments":first}}]}}]}),
+        json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":last}}]}}]}),
+        json!({"choices":[{"index":0,"delta":{},"finish_reason":reason}]}),
+    ]
+}
+
+#[test]
+fn model_proposed_report_requires_human_approval_and_verifies_actual_sources_after_restart() {
+    let sandbox = Sandbox::new();
+    let db = sandbox.db();
+    let alice = |args: &[&str]| ok(run(&db, "alice", args));
+    alice(&["mem", "add", "宁波账本：青瓷-73"]);
+    alice(&["mem", "add", "宁波路线：西门-21"]);
+    ok(run(&db, "bob", &["mem", "add", "宁波私有：贝壳-404"]));
+    let proposed = ok(propose_report(&db, "alice", |req| {
+        assert_eq!(req["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(req["tools"][0]["function"]["name"], "propose_note_report");
+        assert!(req["tools"][0]["function"]["parameters"]["additionalProperties"] == false);
+        let context = req["messages"][1]["content"].as_str().unwrap();
+        assert!(context.contains("青瓷-73") && context.contains("西门-21"));
+        assert!(!context.contains("贝壳-404"));
+        tool_events(
+            "propose_note_report",
+            "{\"source_ids\":[2,",
+            "1]}",
+            "tool_calls",
+        )
+    }));
+    assert!(proposed.contains("待人工批准") && !proposed.contains("不可信的自报结果"));
+    let pending = alice(&["task", "show", "1"]);
+    assert!(
+        pending.contains("proposed") && pending.contains("青瓷-73") && pending.contains("西门-21")
+    );
+    assert!(!run(&db, "alice", &["task", "run", "1"]).status.success());
+    assert!(!run(&db, "bob", &["task", "approve", "1"]).status.success());
+    alice(&["task", "approve", "1"]);
+    assert!(alice(&["task", "list"]).contains("#1 approved"));
+    // Every command starts a fresh process; approved local execution has no provider credentials.
+    assert!(alice(&["task", "run", "1"]).contains("2 条实际备忘"));
+    let report = alice(&["task", "show", "1"]);
+    assert!(
+        report.contains("completed") && report.contains("青瓷-73") && report.contains("西门-21")
+    );
+    assert!(!report.contains("贝壳-404") && !report.contains("不可信的自报结果"));
+    assert!(alice(&["task", "run", "1"]).contains("未重复执行"));
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let result: String = conn
+        .query_row("SELECT report FROM local_note_report WHERE id=1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&result).unwrap(),
+        json!([{"id":1,"text":"宁波账本：青瓷-73"},{"id":2,"text":"宁波路线：西门-21"}])
+    );
+    // Independently detect an altered persisted result, rather than trusting 'completed'.
+    conn.execute("UPDATE local_note_report SET report='[]' WHERE id=1", [])
+        .unwrap();
+    assert!(!run(&db, "alice", &["task", "show", "1"]).status.success());
+    assert!(!run(&db, "alice", &["task", "run", "1"]).status.success());
+    alice(&["task", "cancel", "1"]);
+    let cancelled = alice(&["task", "show", "1"]);
+    assert!(cancelled.contains("cancelled") && !cancelled.contains("青瓷-73"));
+    let erased: bool = conn.query_row("SELECT request IS NULL AND report IS NULL AND digest IS NULL AND source_ids IS NULL FROM local_note_report WHERE id=1", [], |r| r.get(0)).unwrap();
+    assert!(erased);
+    assert!(!run(&db, "alice", &["task", "run", "1"]).status.success());
+    assert!(
+        !run(&db, "alice", &["task", "approve", "1"])
+            .status
+            .success()
+    );
+}
+
+#[test]
+fn report_scope_validation_and_revocation_survive_model_and_source_changes() {
+    let sandbox = Sandbox::new();
+    let db = sandbox.db();
+    let alice = |args: &[&str]| ok(run(&db, "alice", args));
+    alice(&["mem", "add", "宁波资料：河桥"]);
+    ok(run(&db, "bob", &["mem", "add", "宁波资料：私人"]));
+    for (tool, args, reason) in [
+        ("shell", "{\"source_ids\":[1]}", "tool_calls"),
+        ("propose_note_report", "{\"source_ids\":[2]}", "tool_calls"),
+        (
+            "propose_note_report",
+            "{\"source_ids\":[1],\"path\":\"/private\"}",
+            "tool_calls",
+        ),
+        ("propose_note_report", "{\"source_ids\":[1]}", "length"),
+    ] {
+        let out = propose_report(&db, "alice", move |_| tool_events(tool, args, "", reason));
+        assert!(!out.status.success() && out.stdout.is_empty());
+    }
+    assert!(alice(&["task", "list"]).is_empty());
+    let other = db.clone();
+    let stale = propose_report(&db, "alice", move |_| {
+        ok(run(&other, "alice", &["mem", "add", "宁波新资料"]));
+        tool_events(
+            "propose_note_report",
+            "{\"source_ids\":[1]}",
+            "",
+            "tool_calls",
+        )
+    });
+    assert!(!stale.status.success() && stale.stdout.is_empty());
+    assert!(alice(&["task", "list"]).is_empty());
+    let good = |req: Value| {
+        assert!(req.to_string().contains("河桥"));
+        tool_events(
+            "propose_note_report",
+            "{\"source_ids\":[1]}",
+            "",
+            "tool_calls",
+        )
+    };
+    ok(propose_report(&db, "alice", good));
+    alice(&["task", "approve", "1"]);
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute("UPDATE memory SET content='宁波资料：更正' WHERE id=1", [])
+        .unwrap();
+    assert!(!run(&db, "alice", &["task", "run", "1"]).status.success());
+    let state: String = conn
+        .query_row("SELECT state FROM local_note_report WHERE id=1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(state, "approved");
+    let good = |_| {
+        tool_events(
+            "propose_note_report",
+            "{\"source_ids\":[1]}",
+            "",
+            "tool_calls",
+        )
+    };
+    ok(propose_report(&db, "alice", good));
+    alice(&["task", "approve", "2"]);
+    alice(&["task", "run", "2"]);
+    ok(propose_report(&db, "bob", |_| {
+        tool_events(
+            "propose_note_report",
+            "{\"source_ids\":[2]}",
+            "",
+            "tool_calls",
+        )
+    }));
+    alice(&["mem", "forget", "1", "--clear-history"]);
+    assert!(alice(&["task", "list"]).is_empty());
+    assert!(ok(run(&db, "bob", &["task", "list"])).contains("#3 proposed"));
+    assert!(!run(&db, "alice", &["task", "show", "2"]).status.success());
 }

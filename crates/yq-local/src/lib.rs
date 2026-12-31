@@ -1,6 +1,7 @@
 mod life;
 mod reflection;
 mod store;
+mod task;
 
 use std::{
     io::{self, BufRead, IsTerminal, Write},
@@ -54,6 +55,11 @@ enum Command {
         #[command(subcommand)]
         action: LifeCommand,
     },
+    /// Propose and supervise local, read-only note reports.
+    Task {
+        #[command(subcommand)]
+        action: task::Action,
+    },
     /// Manage explicitly saved local memories.
     Mem {
         #[command(subcommand)]
@@ -81,7 +87,7 @@ enum MemoryCommand {
     Add { text: String },
     /// List the 100 most recent facts in this profile.
     List,
-    /// Remove one fact and clear this profile's chat history, including paraphrases.
+    /// Remove one fact and clear this profile's chat history and derived reports.
     Forget {
         id: i64,
         #[arg(long)]
@@ -162,6 +168,10 @@ pub async fn run(args: LocalArgs) -> Result<()> {
                 LifeCommand::Inbox { action } => life::run_inbox(&mut store, &profile, action)?,
             }
         }
+        Command::Task { action } => {
+            let mut store = Store::open(&path)?;
+            task::run(&mut store, &profile, action).await?;
+        }
         Command::Mem { action } => match action {
             MemoryCommand::Add { text } => {
                 let id = Store::open(&path)?.remember(&profile, &text)?;
@@ -176,7 +186,7 @@ pub async fn run(args: LocalArgs) -> Result<()> {
             MemoryCommand::Forget { id, clear_history } => {
                 ensure!(
                     clear_history,
-                    "此操作会同时清除此档案的聊天历史。确认后加 --clear-history。"
+                    "此操作会同时清除此档案的聊天历史和资料报告。确认后加 --clear-history。"
                 );
                 let n = Store::open(&path)?
                     .forget(&profile, id)?
