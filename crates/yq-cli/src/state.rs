@@ -114,7 +114,13 @@ pub enum StateAction {
     /// List constrained task delegations for a goal.
     Delegations { goal: Uuid },
     /// Approve a pending task delegation and enqueue it into distributed_tasks.
-    ApproveDelegation { delegation_id: Uuid },
+    ApproveDelegation {
+        delegation_id: Uuid,
+        /// Require this file in the task's isolated work directory (repeatable).
+        /// With no criteria, the result will require manual review.
+        #[arg(long = "require-file")]
+        required_files: Vec<String>,
+    },
     /// Reject a pending task delegation.
     RejectDelegation { delegation_id: Uuid },
     /// List verified experiences ordered by quality score and recency.
@@ -357,11 +363,14 @@ async fn execute(pool: &PgPool, action: StateAction) -> Result<Value> {
         StateAction::Delegations { goal } => Ok(Value::Array(
             yq_life::delegation::list_delegations(pool, goal).await?,
         )),
-        StateAction::ApproveDelegation { delegation_id } => {
-            let task_id = yq_life::delegation::approve_delegation(pool, delegation_id)
+        StateAction::ApproveDelegation {
+            delegation_id,
+            required_files,
+        } => {
+            let task_id = yq_life::delegation::approve_delegation(pool, delegation_id, &required_files)
                 .await?
                 .ok_or_else(|| {
-                    anyhow::anyhow!("delegation is missing, expired, or already reviewed")
+                    anyhow::anyhow!("delegation unavailable: check its review status, current goal authorization, evidence and workspace registration")
                 })?;
             Ok(
                 json!({"delegation_id": delegation_id, "distributed_task_id": task_id, "status": "approved"}),

@@ -2498,8 +2498,8 @@ async fn verify_task_in_transaction(
         let evidence =
             serde_json::to_value(result).map_err(|e| MasterError::InvalidEvent(e.to_string()))?;
         validate_safe_value(&evidence).map_err(|e| MasterError::InvalidEvent(e.to_string()))?;
-        sqlx::query("UPDATE distributed_tasks SET status='needs_review', snapshot=jsonb_set(snapshot,'{verification}',$5,true), result_summary=$6, updated_at=now(), completed_at=now() WHERE task_id=$1 AND assigned_worker_id=$2 AND lease_epoch=$3")
-            .bind(task_id).bind(worker_id).bind(lease_epoch as i64).bind("needs_review").bind(evidence.clone()).bind(summary)
+        sqlx::query("UPDATE distributed_tasks SET status='needs_review', snapshot=jsonb_set(snapshot,'{verification}',$4,true), result_summary=$5, updated_at=now(), completed_at=now() WHERE task_id=$1 AND assigned_worker_id=$2 AND lease_epoch=$3")
+            .bind(task_id).bind(worker_id).bind(lease_epoch as i64).bind(evidence.clone()).bind(summary)
             .execute(&mut **tx).await?;
         sqlx::query("UPDATE distributed_task_attempts SET state='succeeded', finish_snapshot=$4, finished_at=now() WHERE attempt_id=$1 AND task_id=$2 AND worker_id=$3")
             .bind(attempt_id).bind(task_id).bind(worker_id).bind(json!({"terminal":true})).execute(&mut **tx).await?;
