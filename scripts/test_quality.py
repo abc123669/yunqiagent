@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from migration_history import check as check_migration_history, git
+from mutation_local import MUTATIONS, verify_killed
 from postgres import connection, plan, run_case
 
 
@@ -61,6 +62,16 @@ class Contracts(unittest.TestCase):
                 run_case("/fixture-bin", name, "yq_case_abc_1", "5444", "secret",
                          "/isolated-home", ("/createdb", "/dropdb"))
             self.assertEqual(sp.call_args_list[-1].args[0][0], "/dropdb")
+
+    def test_mutation_evidence_requires_expected_assertion(self):
+        case = MUTATIONS[0]
+        expected = (f"test {case['test']} ... FAILED\n{case['failure']}\n"
+                    "test result: FAILED. 0 passed; 1 failed; 0 ignored;")
+        self.assertIsNone(verify_killed(101, expected, case))
+        for code, output in [(0, expected), (101, "error: could not compile"),
+                             (101, expected.replace(case["failure"], "other assertion"))]:
+            with self.subTest(code=code, output=output), self.assertRaises(ValueError):
+                verify_killed(code, output, case)
 
     def test_every_crate_is_checked(self):
         workspace = tomllib.loads(Path("Cargo.toml").read_text())["workspace"]
