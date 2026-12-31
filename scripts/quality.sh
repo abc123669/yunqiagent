@@ -3,6 +3,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 python3 -B scripts/test_quality.py
+python3 -B scripts/test_structure.py
+python3 -B scripts/test-measure-build.py
 cargo fmt --all --check
 lints=(-D warnings -D unsafe_op_in_unsafe_fn -D clippy::undocumented_unsafe_blocks
        -D clippy::dbg_macro -D clippy::todo -D clippy::unimplemented)
