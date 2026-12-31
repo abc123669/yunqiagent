@@ -935,7 +935,9 @@ async fn run_once_core(
     let mode = effective_mode(&rhythm, cfg);
     let quiet = effective_quiet(&rhythm, cfg);
     let budget = store.budget_for_day(day).await?;
-    let failures = store.consecutive_failures().await?;
+    let failures = store
+        .recent_failure_count(scheduler::FAILURE_COOLDOWN_SECS)
+        .await?;
     let already = store.activity_for_wake(wake_id).await?;
 
     let input = GateInput {
@@ -1917,7 +1919,7 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires YQ_TEST_DATABASE_URL pointing at a disposable PostgreSQL database"]
-    async fn three_model_errors_trigger_persistent_backoff_against_real_db() {
+    async fn life_recovers_after_three_failed_wakes_and_restart_against_real_db() {
         use yq_llm::LlmConfig;
 
         let _db_test_guard = serialize_real_db_test().await;
@@ -1927,8 +1929,13 @@ mod tests {
             content_type: "application/json",
             body: r#"{"error":{"type":"server_error","message":"outage"}}"#.into(),
         };
-        let server =
-            crate::test_http::ScriptedServer::start((0..6).map(|_| error_round()).collect());
+        let mut replies: Vec<_> = (0..6).map(|_| error_round()).collect();
+        replies.push(crate::test_http::Reply::Http {
+            status: 200,
+            content_type: "application/json",
+            body: r#"{"choices":[{"message":{"role":"assistant","content":"{\"action\":\"none\"}"},"finish_reason":"stop"}]}"#.into(),
+        });
+        let server = crate::test_http::ScriptedServer::start(replies);
         let llm = Arc::new(
             LlmClient::new(LlmConfig {
                 base_url: format!("{}/v1", server.base_url()),
@@ -1945,30 +1952,71 @@ mod tests {
             enabled: true,
             ..LifeConfig::default()
         };
-        let life = LifeLoop::new(pool.clone(), llm, cfg);
-        life.store().reset_failures().await.unwrap();
+        let store = LifeStore::new(pool.clone());
+        store.reset_failures().await.unwrap();
+        let scheduled = |minute| Utc.with_ymd_and_hms(2099, 1, 2, 2, minute, 0).unwrap();
 
         for minute in 0..3 {
-            let planned =
-                chrono::TimeZone::with_ymd_and_hms(&Utc, 2099, 1, 2, 2, minute, 0).unwrap();
-            let report = life
-                .run_once_at(planned, wake_id_for(planned))
+            let planned = scheduled(minute);
+            let id = wake_id_for(planned);
+            let report = run_scheduled_wake(&store, &llm, &cfg, None, None, None, planned, id)
                 .await
                 .unwrap();
-            assert_eq!(
-                report.activity.as_ref().unwrap().outcome,
-                ActivityOutcome::Error
-            );
+            assert_eq!(report.activity.unwrap().outcome, ActivityOutcome::Error);
+            let receipt: (String, String) =
+                sqlx::query_as("SELECT status,result_code FROM cognitive_events WHERE id=$1")
+                    .bind(id)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(receipt, ("failed".into(), "LIFE_ACTIVITY_FAILED".into()));
         }
-        assert_eq!(life.store().consecutive_failures().await.unwrap(), 3);
+        assert_eq!(store.consecutive_failures().await.unwrap(), 3);
 
-        let cooled = Utc.with_ymd_and_hms(2099, 1, 2, 2, 3, 0).unwrap();
-        let report = life.run_once_at(cooled, wake_id_for(cooled)).await.unwrap();
+        let held = scheduled(3);
+        let report = run_scheduled_wake(
+            &store,
+            &llm,
+            &cfg,
+            None,
+            None,
+            None,
+            held,
+            wake_id_for(held),
+        )
+        .await
+        .unwrap();
         assert_eq!(report.skipped, Some(ActivityOutcome::SkippedBudget));
         assert_eq!(report.model_calls, 0);
-        assert_eq!(server.hits(), 6, "退避后的心跳不得再调用模型");
-        life.store().reset_failures().await.unwrap();
+        assert_eq!(server.hits(), 6, "冷却内不得再请求模型");
+
+        sqlx::query(
+            "UPDATE life_wake_state SET updated_at=now()-interval '31 minutes' WHERE key='global'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
         pool.close().await;
+        let restarted = LifeStore::new(yq_db::connect(&url).await.expect("reconnect"));
+        assert_eq!(restarted.consecutive_failures().await.unwrap(), 3);
+
+        let cooled = scheduled(4);
+        let id = wake_id_for(cooled);
+        let report = run_scheduled_wake(&restarted, &llm, &cfg, None, None, None, cooled, id)
+            .await
+            .unwrap();
+        assert_eq!(report.skipped, None);
+        assert_eq!(report.activity.unwrap().outcome, ActivityOutcome::Ok);
+        let receipt: (String, String) =
+            sqlx::query_as("SELECT status,result_code FROM cognitive_events WHERE id=$1")
+                .bind(id)
+                .fetch_one(restarted.pool())
+                .await
+                .unwrap();
+        assert_eq!(receipt, ("completed".into(), "LIFE_WAKE_RECORDED".into()));
+        assert_eq!(restarted.consecutive_failures().await.unwrap(), 0);
+        assert_eq!(server.hits(), 7);
+        restarted.pool().close().await;
     }
 
     #[tokio::test]

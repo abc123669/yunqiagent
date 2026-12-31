@@ -28,7 +28,7 @@ pub const DEFAULT_CAP_TOKENS: i64 = 200_000;
 /// 默认日分享配额。
 pub const DEFAULT_CAP_SHARES: i32 = 1;
 
-/// 默认连续失败退避阈值：失败达到该数后 skip，直至次日（确定性门禁）。
+/// 默认连续失败退避阈值：达到阈值后暂停，冷却到期自动尝试。
 pub const DEFAULT_FAIL_BACKOFF_AFTER: i32 = 3;
 
 /// 默认探索白名单（只读公开页；config 可扩）。

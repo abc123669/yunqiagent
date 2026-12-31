@@ -1113,6 +1113,14 @@ pub(crate) async fn settle_life_tick(
 ) -> Result<(), CognitiveError> {
     let (status, code) = match report {
         Some(report) if report.skipped.is_some() => ("quiet", "LIFE_SKIPPED"),
+        Some(report)
+            if report
+                .activity
+                .as_ref()
+                .is_some_and(|activity| activity.outcome.counts_as_failure()) =>
+        {
+            ("failed", "LIFE_ACTIVITY_FAILED")
+        }
         Some(_) => ("completed", "LIFE_WAKE_RECORDED"),
         None => ("needs_review", "LIFE_OUTCOME_UNKNOWN"),
     };

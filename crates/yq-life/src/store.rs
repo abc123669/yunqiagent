@@ -1041,6 +1041,19 @@ impl LifeStore {
         Ok(n.unwrap_or(0))
     }
 
+    /// Only recent failures can block a wake. The timestamp is persisted
+    /// with the count, using the database clock for both write and read.
+    pub(crate) async fn recent_failure_count(&self, cooldown_seconds: i32) -> Result<i32> {
+        let count = sqlx::query_scalar::<_, i32>(
+            "SELECT consecutive_failures FROM life_wake_state
+             WHERE key = 'global' AND updated_at > now() - make_interval(secs => $1::int)",
+        )
+        .bind(cooldown_seconds)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(count.unwrap_or(0))
+    }
+
     /// 失败 +1（返回新值）。
     pub async fn bump_failures(&self) -> Result<i32> {
         let n: i32 = sqlx::query_scalar(

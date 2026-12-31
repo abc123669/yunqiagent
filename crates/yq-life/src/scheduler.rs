@@ -13,9 +13,9 @@ use uuid::Uuid;
 
 use crate::types::{ActivityOutcome, LifeMode, QuietHours};
 
-/// 连续失败退避阈值：达到即 skip（skipped_budget 语义——门禁拒绝），
-/// 直至当轮成功清零（`life_wake_state` 持久化，重启不丢）。
+/// 连续失败触发冷却；冷却到期后允许正常调度再尝试。
 pub const DEFAULT_FAIL_BACKOFF_AT: i32 = 3;
+pub(crate) const FAILURE_COOLDOWN_SECS: i32 = 30 * 60;
 
 /// 计划时刻取整到分钟（wake_id 种子）。
 pub fn floor_minute(dt: DateTime<Utc>) -> DateTime<Utc> {
@@ -120,7 +120,7 @@ pub struct GateInput {
     /// 当日 token 已用 / cap_tokens
     pub tokens_used: i64,
     pub cap_tokens: i64,
-    /// 连续失败计数（life_wake_state）
+    /// 冷却仍生效时的连续失败计数；到期后不阻挡恢复尝试。
     pub consecutive_failures: i32,
     pub fail_backoff_at: i32,
     /// 勿扰窗（生效值：user_set > learned > config）
