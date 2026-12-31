@@ -235,7 +235,6 @@ pub(super) async fn cmd_cancel_task(task_id: &str) -> Result<()> {
     clippy::too_many_arguments,
     reason = "Stable named CLI inputs are converted directly to a validated TaskRequest."
 )]
-
 pub(super) async fn cmd_enqueue_task(
     goal: String,
     workspace_id: String,

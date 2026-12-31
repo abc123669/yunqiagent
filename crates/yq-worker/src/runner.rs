@@ -326,10 +326,10 @@ async fn run_verification(
         if relative_path.is_absolute() {
             continue;
         }
-        if let Ok(path) = yq_distributed::confine_path(&root, relative_path) {
-            if path.is_file() {
-                present_files.push(relative.clone());
-            }
+        if let Ok(path) = yq_distributed::confine_path(&root, relative_path)
+            && path.is_file()
+        {
+            present_files.push(relative.clone());
         }
     }
 
@@ -821,25 +821,24 @@ pub(super) async fn run_hermes(
         .await?;
         return Ok(());
     }
-    if let Some(provider) = task.provider.as_ref() {
-        if provider.protocol != ApiProtocol::OpenAiChatCompletions
-            || !provider.supported_executors.iter().any(|id| id == "hermes")
-        {
-            let _ = workdir_tx.send(None);
-            emit_executor_error_event(
-                &spool,
-                &notify,
-                worker_id,
-                task_id,
-                "hermes",
-                attempt_id,
-                epoch,
-                "unsupported",
-                "Provider protocol is not verified for Hermes".into(),
-            )
-            .await?;
-            return Ok(());
-        }
+    if let Some(provider) = task.provider.as_ref()
+        && (provider.protocol != ApiProtocol::OpenAiChatCompletions
+            || !provider.supported_executors.iter().any(|id| id == "hermes"))
+    {
+        let _ = workdir_tx.send(None);
+        emit_executor_error_event(
+            &spool,
+            &notify,
+            worker_id,
+            task_id,
+            "hermes",
+            attempt_id,
+            epoch,
+            "unsupported",
+            "Provider protocol is not verified for Hermes".into(),
+        )
+        .await?;
+        return Ok(());
     }
     let (cwd, workspace_id) = match create_isolated_worktree(&config, &task).await {
         Ok(workspace) => workspace,
@@ -994,11 +993,10 @@ pub(super) async fn run_hermes(
                             if let Some(text) = value.get("text").and_then(Value::as_str) {
                                 final_text = text.to_string();
                             }
-                            if let Some(error) = value.get("error").and_then(Value::as_str) {
-                                if !error.is_empty() {
+                            if let Some(error) = value.get("error").and_then(Value::as_str)
+                                && !error.is_empty() {
                                     final_text.push_str(error);
                                 }
-                            }
                             structured_exit = value
                                 .get("exit_code")
                                 .and_then(Value::as_i64)
@@ -1118,28 +1116,27 @@ pub(super) async fn run_claude(
         .await?;
         return Ok(());
     }
-    if let Some(provider) = task.provider.as_ref() {
-        if provider.protocol != ApiProtocol::AnthropicMessages
+    if let Some(provider) = task.provider.as_ref()
+        && (provider.protocol != ApiProtocol::AnthropicMessages
             || !provider
                 .supported_executors
                 .iter()
-                .any(|id| id == "claude-code")
-        {
-            let _ = workdir_tx.send(None);
-            emit_executor_error_event(
-                &spool,
-                &notify,
-                worker_id,
-                task_id,
-                "claude-code",
-                attempt_id,
-                epoch,
-                "unsupported",
-                "Provider protocol is not verified for Claude Code".into(),
-            )
-            .await?;
-            return Ok(());
-        }
+                .any(|id| id == "claude-code"))
+    {
+        let _ = workdir_tx.send(None);
+        emit_executor_error_event(
+            &spool,
+            &notify,
+            worker_id,
+            task_id,
+            "claude-code",
+            attempt_id,
+            epoch,
+            "unsupported",
+            "Provider protocol is not verified for Claude Code".into(),
+        )
+        .await?;
+        return Ok(());
     }
     let (cwd, workspace_id) = match create_isolated_worktree(&config, &task).await {
         Ok(workspace) => workspace,
@@ -1565,15 +1562,14 @@ pub(super) async fn run_agy(
 
     // agy 默认使用本机登录态，不强制依赖外部 provider；若 Master 配了凭据则按需注入。
     let mut provider_key: Option<Zeroizing<String>> = None;
-    if let Some(provider) = task.provider.as_ref() {
-        if matches!(
+    if let Some(provider) = task.provider.as_ref()
+        && matches!(
             provider.authentication,
             AuthenticationKind::ApiKey | AuthenticationKind::EnvironmentCredential
-        ) {
-            if let Some(reference) = provider.secret_ref.as_deref() {
-                provider_key = Some(resolve_secret(&config.secret_sources, reference)?);
-            }
-        }
+        )
+        && let Some(reference) = provider.secret_ref.as_deref()
+    {
+        provider_key = Some(resolve_secret(&config.secret_sources, reference)?);
     }
 
     command
@@ -1711,10 +1707,10 @@ pub(super) async fn run_agy(
     let mut final_text = String::new();
     let mut status_failed = false;
     if let Some(out) = parsed {
-        if let Some(status_str) = out.status.as_deref() {
-            if !status_str.eq_ignore_ascii_case("SUCCESS") {
-                status_failed = true;
-            }
+        if let Some(status_str) = out.status.as_deref()
+            && !status_str.eq_ignore_ascii_case("SUCCESS")
+        {
+            status_failed = true;
         }
         if let Some(response) = out.response {
             final_text = response;
@@ -1985,10 +1981,10 @@ fn codex_event(
             if item_type == "agent_message" || item_type == "agentMessage" {
                 if let Some(content) = item.get("content").and_then(Value::as_array) {
                     for block in content {
-                        if block.get("type").and_then(Value::as_str) == Some("output_text") {
-                            if let Some(text) = block.get("text").and_then(Value::as_str) {
-                                final_text.push_str(text);
-                            }
+                        if block.get("type").and_then(Value::as_str) == Some("output_text")
+                            && let Some(text) = block.get("text").and_then(Value::as_str)
+                        {
+                            final_text.push_str(text);
                         }
                     }
                 }
@@ -2018,14 +2014,13 @@ fn codex_event(
             json!({"phase":"turn_completed"}),
         )),
         "turn.failed" | "error" => {
-            if final_text.is_empty() {
-                if let Some(message) = value
+            if final_text.is_empty()
+                && let Some(message) = value
                     .get("message")
                     .and_then(Value::as_str)
                     .or_else(|| value.pointer("/error/message").and_then(Value::as_str))
-                {
-                    final_text.push_str(message);
-                }
+            {
+                final_text.push_str(message);
             }
             Some(event(
                 worker_id,
@@ -2289,17 +2284,17 @@ fn resolve_secret(sources: &[LocalSecretSource], reference: &str) -> Result<Zero
                     continue;
                 }
                 let line = line.strip_prefix("export ").unwrap_or(line);
-                if let Some((name, value)) = line.split_once('=') {
-                    if name.trim() == source.key {
-                        found = Some(
-                            value
-                                .trim()
-                                .trim_matches('"')
-                                .trim_matches('\'')
-                                .to_string(),
-                        );
-                        break;
-                    }
+                if let Some((name, value)) = line.split_once('=')
+                    && name.trim() == source.key
+                {
+                    found = Some(
+                        value
+                            .trim()
+                            .trim_matches('"')
+                            .trim_matches('\'')
+                            .to_string(),
+                    );
+                    break;
                 }
             }
             found

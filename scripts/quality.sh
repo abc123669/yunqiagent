@@ -13,6 +13,7 @@ cargo clippy --locked -p yq-local --all-targets -- "${lints[@]}"
 RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps
 bash verify_phase1.sh personal
 cargo test --locked --workspace
+cargo build --locked -p yq-local --bin yunqiagent-local
 target=$(cargo metadata --locked --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
 python3 scripts/check-cli-surface.py --check "$target/debug"
-python3 scripts/measure-personal-recall.py "$target/debug/yunqiagent-local" --filler 64
+python3 scripts/measure-personal-recall.py "$target/debug/yunqiagent-local" --filler 64 | python3 scripts/check_resource_contracts.py "$target/debug"

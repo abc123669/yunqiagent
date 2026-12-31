@@ -49,6 +49,19 @@ def project_rows(report, root, workspace):
     return {"source_files": rows, "totals": totals}
 
 
+def enforce_local_lines(report, minimum):
+    if not 0 < minimum <= 100:
+        raise ValueError("minimum coverage must be in (0, 100]")
+    rows = [entry["lines"] for path, entry in report["source_files"].items()
+            if path.startswith("crates/yq-local/src/")]
+    if not rows or not (count := sum(row["count"] for row in rows)):
+        raise ValueError("local crate coverage is missing")
+    covered = sum(row["covered"] for row in rows)
+    if covered * 100 < minimum * count:
+        raise ValueError(f"local line coverage {covered}/{count} below {minimum}%")
+    return covered, count
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--workspace", action="store_true",
@@ -57,6 +70,7 @@ def main():
     parser.add_argument("--timeout", type=int, default=900, help="seconds per build/test command")
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--offline", action="store_true")
+    parser.add_argument("--min-local-line-percent", type=float, help="require a measured local-crate line-coverage floor")
     args = parser.parse_args()
     if args.timeout < 1:
         parser.error("timeout must be positive")
@@ -117,6 +131,9 @@ def main():
                   rustc=rust, profile_count=len(raw))
     args.output.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
     print(json.dumps(report["totals"], ensure_ascii=False))
+    if args.min_local_line_percent is not None:
+        covered, count = enforce_local_lines(report, args.min_local_line_percent)
+        print(f"local line coverage: {covered}/{count} ({100*covered/count:.2f}%)")
 
 
 if __name__ == "__main__":

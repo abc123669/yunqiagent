@@ -1208,10 +1208,7 @@ impl MasterStore {
         let mut dependencies = request.depends_on.clone();
         dependencies.sort();
         dependencies.dedup();
-        if dependencies.len() != request.depends_on.len()
-            || dependencies
-                .iter()
-                .any(|dependency| *dependency == request.task_id)
+        if dependencies.len() != request.depends_on.len() || dependencies.contains(&request.task_id)
         {
             return Err(MasterError::InvalidTask(
                 "dependencies must be unique and must not include the task itself".into(),
@@ -1456,14 +1453,14 @@ impl MasterStore {
             tx.commit().await?;
             return Ok(None);
         }
-        if let Some(provider) = provider.as_ref() {
-            if let Some(limit) = provider.max_concurrency {
-                let active:i64=sqlx::query_scalar("SELECT count(*) FROM distributed_task_attempts WHERE provider_id=$1 AND state IN ('assigned','running','awaiting_approval','verifying')")
+        if let Some(provider) = provider.as_ref()
+            && let Some(limit) = provider.max_concurrency
+        {
+            let active:i64=sqlx::query_scalar("SELECT count(*) FROM distributed_task_attempts WHERE provider_id=$1 AND state IN ('assigned','running','awaiting_approval','verifying')")
                     .bind(&provider.provider_id).fetch_one(&mut *tx).await?;
-                if active >= limit as i64 {
-                    tx.commit().await?;
-                    return Ok(None);
-                }
+            if active >= limit as i64 {
+                tx.commit().await?;
+                return Ok(None);
             }
         }
         let routed_provider = provider.as_ref().map(|p| p.provider_id.clone());
@@ -1656,10 +1653,10 @@ impl MasterStore {
         sqlx::query("UPDATE distributed_task_attempts SET state=$2, finish_snapshot=$3, finished_at=now(), error_summary=$4 WHERE attempt_id=$1")
             .bind(attempt_id).bind(attempt_state).bind(snapshot_json).bind(if exit_code == 0 { None } else { Some(format!("exit code {exit_code}")) })
             .execute(&mut *tx).await?;
-        if exit_code == 0 {
-            if let Some(provider_id) = attempt_provider_id(&mut tx, attempt_id).await? {
-                record_provider_success_tx(&mut tx, &provider_id).await?;
-            }
+        if exit_code == 0
+            && let Some(provider_id) = attempt_provider_id(&mut tx, attempt_id).await?
+        {
+            record_provider_success_tx(&mut tx, &provider_id).await?;
         }
         if exit_code != 0 {
             fail_dependent_tasks(&mut tx, task_id).await?;
@@ -2128,10 +2125,10 @@ async fn apply_worker_event(
             sqlx::query("UPDATE distributed_task_attempts SET state=$2, finish_snapshot=$3, finished_at=now() WHERE attempt_id=$1 AND task_id=$4 AND worker_id=$5")
                 .bind(attempt_id).bind(attempt_state).bind(snapshot).bind(event.task_id).bind(event.worker_id).execute(&mut **tx).await?;
             // A clean agent exit is a Provider success signal: close the circuit.
-            if exit_code == 0 {
-                if let Some(provider_id) = attempt_provider_id(tx, attempt_id).await? {
-                    record_provider_success_tx(tx, &provider_id).await?;
-                }
+            if exit_code == 0
+                && let Some(provider_id) = attempt_provider_id(tx, attempt_id).await?
+            {
+                record_provider_success_tx(tx, &provider_id).await?;
             }
             if exit_code != 0 {
                 fail_dependent_tasks(tx, event.task_id).await?;
@@ -2483,10 +2480,8 @@ async fn verify_task_in_transaction(
         .bind(if succeeded { "TaskSucceeded" } else { "TaskFailed" })
         .bind(json!({"summary":summary,"verification":evidence})).execute(&mut **tx).await?;
     // A verified success is the strongest Provider health signal.
-    if succeeded {
-        if let Some(provider_id) = attempt_provider_id(tx, attempt_id).await? {
-            record_provider_success_tx(tx, &provider_id).await?;
-        }
+    if succeeded && let Some(provider_id) = attempt_provider_id(tx, attempt_id).await? {
+        record_provider_success_tx(tx, &provider_id).await?;
     }
     Ok(succeeded)
 }
@@ -2808,12 +2803,14 @@ async fn attempt_provider_id(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     attempt_id: Uuid,
 ) -> Result<Option<String>, MasterError> {
-    let provider_id: Option<String> =
+    // The row can exist with NULL provider_id (local/legacy attempts). SQLx's
+    // fetch_optional only covers an absent row, so decode the nullable column too.
+    let provider_id: Option<Option<String>> =
         sqlx::query_scalar("SELECT provider_id FROM distributed_task_attempts WHERE attempt_id=$1")
             .bind(attempt_id)
             .fetch_optional(&mut **tx)
             .await?;
-    Ok(provider_id)
+    Ok(provider_id.flatten())
 }
 
 /// Runs the pure DAG cycle detector over a list of `(task, dependency)` edges.
