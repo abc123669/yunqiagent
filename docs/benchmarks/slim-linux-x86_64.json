@@ -164,5 +164,30 @@
     "bytes": 5728639,
     "sha256": "120668cb55b2c6d9f1f07770ce07b38846306542e49d070a86ab2f6a86386630",
     "binary_sha256": "75644cba86864cf2e00181757a0f3d99eb93af8c68acd00f49ae3588110bbde9"
+  },
+  "final_local_report": {
+    "github_revision": "79165ae82de03614dbb326320f37d59f84931b7f",
+    "git_tree": "46124161800b72e28f5d5033fb4f07b1ad4c4fe0",
+    "incremental_only": true,
+    "dependency_graph_packages": 154,
+    "internal_packages": 3,
+    "workspace": {
+      "passed": 1485,
+      "failed": 0,
+      "ignored": 49
+    },
+    "personal_standalone": {
+      "unit": 3,
+      "cli": 9
+    },
+    "full_clippy_and_standalone_clippy": "pass",
+    "v2_to_v3_and_v2_snapshot_reopen": "pass",
+    "full_optional_cli_to_local_roundtrip": "pass",
+    "linux_x86_64": {
+      "archive_bytes": 5773126,
+      "archive_sha256": "34639d3e26aefe003a05632eab677993af943450874f72ced29008f137ccf1f4",
+      "executable_bytes": 18863568,
+      "executable_sha256": "fe83da0d44ad808502e709f17145fd57dcc7725b4698185a0ee907acd99f1572"
+    }
   }
 }

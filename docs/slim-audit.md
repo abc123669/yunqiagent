@@ -2,7 +2,19 @@
 
 **建议：个人新安装从 SQLite 开始；现有 PostgreSQL 用户不换库、不迁移未完成任务。** 两个入口共用模型传输。个人版能记住明确保存的事实、延续会话、定时回顾并从反馈调整下一次选择；它不是另一个含分布式执行的全功能版本。完整服务版保留 QQ、Hub、Master/Worker 和授权验证。运行与备份命令见[个人版手册](personal-mode.md)。
 
-**基线**：main [1db5621](https://github.com/abc123669/yunqiagent/commit/1db5621689bdc1f7ab516f6a65c1c41364a2ece7)。**实测的最终运行时代码**：[d949119](https://github.com/abc123669/yunqiagent/commit/d9491196dbc7aea7c1473ab75375c074d7c2306e)，Git tree `953ff765b16272c2d0a08851c07925bdabc1456b`；后续只改验收、CI、部署辅助及说明。本报告不是 RC4.2、Apex 或 Autopilot 的合并声明，原主分支和生产数据没有改动。
+**基线**：main [1db5621](https://github.com/abc123669/yunqiagent/commit/1db5621689bdc1f7ab516f6a65c1c41364a2ece7)。**第一阶段冷构建实测源码**：[d949119](https://github.com/abc123669/yunqiagent/commit/d9491196dbc7aea7c1473ab75375c074d7c2306e)，Git tree `953ff765b16272c2d0a08851c07925bdabc1456b`。最终交付又增加了限权资料任务，见下节。本报告不是 RC4.2、Apex 或 Autopilot 的合并声明，原主分支和生产数据没有改动。
+
+## 最终增量：一项真实可执行的本地任务
+
+**最终运行时代码**：[79165ae](https://github.com/abc123669/yunqiagent/commit/79165ae82de03614dbb326320f37d59f84931b7f)，Git tree `46124161800b72e28f5d5033fb4f07b1ad4c4fe0`，仅改个人 crate，不增加任何 Cargo 包。普通对话不获得通用执行权限。
+
+实际 CLI 接收“整理宁波资料”。从 Alice 档案取出两条资料，loopback 模型实际收到“青瓷-73”和“西门-21”，未收到 Bob 的“贝壳-404”。接口只提供一个原生 function，参数经两个 SSE 分片返回；模型选择哪几条资料只是在**提案**。用户审阅后可 `task approve ID --run` 一步执行，也可只批准、重启后再 `task run ID`。执行端直接读取选定笔记，生成逐条注明来源的原文摘录，再检查持久化结果的原文、顺序和来源 ID；不采信模型自报成功。拒绝越权读取、非约定工具和额外文件路径。重复运行重新核验而不重做；取消清内容，过期来源不能执行；已改动的结果不能通过核验。
+
+最终源码 **1,485 passed / 0 failed / 49 ignored**，独立个人图 3 单测 + 9 CLI、两条 Python 在线备份用例、个人和 workspace 全 targets strict Clippy 都通过。另用旧包的二进制实际写 v2 笔记 → 新包打开升级 v3 并读回 → 旧包拒绝改写 v3 → 原快照可由旧包重新打开。带 sqlite 功能的完整 CLI 写同一新库，独立个人入口读回也通过。下面的 47 条 PostgreSQL 用例是在前一阶段隔离运行；最终增量没有改 PG 源码，不与普通单测重复累计。未调用正式模型或物理 Worker。
+
+**最终 Linux x86_64 归档**：5,773,126 B，SHA-256 `34639d3e26aefe003a05632eab677993af943450874f72ced29008f137ccf1f4`。可执行文件 18,863,568 B，SHA-256 `fe83da0d44ad808502e709f17145fd57dcc7725b4698185a0ee907acd99f1572`；依赖图仍为 154 个包/3 个内部包。已从实际归档解压，验证文件校验清单及 CLI。Linux 二进制需要 x86_64 glibc（链接到的最高 GLIBC 版本符号 2.34）；Windows/ARM 需本机另行构建。前版归档仍有效，但打开 v3 库前应先备份；不要用两代程序交替写同一文件。
+
+保留冷测对照的数据边界：下表末行是 **d949119**，并非在 **79165ae** 上再次清空重编。后者只增量构建和验证；不把前者的 77.054 秒、target 大小或 PSS 冒充后者的重测值。
 
 ## 为什么分开，而非把 PostgreSQL 换成一个连接串？
 
@@ -51,7 +63,7 @@ bash verify_phase1.sh personal
 PG_BINDIR=/path/to/postgresql/bin bash verify_phase1.sh full
 # 双档案、跨进程的观察；仅访问临时库及 loopback 合成模型
 python3 scripts/measure-personal-recall.py target/debug/yunqiagent-local
-# 先 cargo fetch --locked，指定本机全新专用目录
+# 基准专用：需已有所选目标的依赖缓存，指定本机空目录；不是普通安装步骤
 python3 scripts/measure-build.py --target-dir /tmp/yq-measure-new --package yq-local --bin yunqiagent-local --jobs 3
 ```
 

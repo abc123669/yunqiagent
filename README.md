@@ -21,7 +21,7 @@
 
 ## 先选运行方式
 
-**一个人用：** 源码目录执行 `cargo run --locked -- mem add '周六去宁波看展'` 即可写入本地 SQLite；不需要 Docker、PostgreSQL、向量服务或 Worker。聊天仍需你配置自己的模型端点。可选的 Life 定时回顾只读同一档案的笔记，有新结果才进本地收件箱。
+**一个人用：** 源码目录执行 `cargo run --locked -- mem add '周六去宁波看展'` 即可写入本地 SQLite；不需要 Docker、PostgreSQL、向量服务或 Worker。聊天仍需你配置自己的模型端点。可选的 Life 定时回顾只读同一档案的笔记，有新结果才进本地收件箱。也可显式让模型从自己的备忘中提议资料报告，人工批准后在本地生成并核对原文，不开放通用 shell。
 
 **已有部署或需要调度：** 保留原来的 `yunqiagent`、PostgreSQL、QQ、Hub、Master/Worker 和授权核验路径。源码构建显式用 `cargo build --locked -p yq-cli --bin yunqiagent`；`cargo build` 现在默认只构建个人入口 `yunqiagent-local`。两个入口不共享数据库，不会自动导入或执行旧任务。
 
