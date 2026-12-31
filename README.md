@@ -35,7 +35,9 @@ cargo run --locked -p yq-cli -- --help
 
 ## 实测与开发
 
-[轻量化实测](docs/slim-audit.md) 包含钉死的提交、原始构建数据、模型 loopback 和数据库验收。它是有版本的测量记录，并不宣称每个后续版本重新执行了其中的所有实验。实时能力以命令、测试和 CI 为准；历史 [升级台账](docs/upgrade-ledger.md) 保留当时的结果。
+[本轮工程治理与验收](docs/engineering-quality.md)列出已执行的质量契约和修复。
+
+[第一轮轻量化实测](docs/slim-audit.md) 包含钉死的提交、原始构建数据、模型 loopback 和数据库验收。它是有版本的测量记录，并不宣称每个后续版本重新执行了其中的所有实验。实时能力以命令、测试和 CI 为准；历史 [升级台账](docs/upgrade-ledger.md) 保留当时的结果。
 
 ```sh
 bash scripts/quality.sh

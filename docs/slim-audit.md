@@ -1,5 +1,8 @@
 # YunqiAgent 轻量化审查：结果与复验
 
+> 此页保留 2026-12-31 第一轮实测的确切源码与条件。2027-01-01 工程治理的新结果见 [engineering-quality.md](engineering-quality.md)。
+
+
 **建议：个人新安装从 SQLite 开始；现有 PostgreSQL 用户不换库、不迁移未完成任务。** 两个入口共用模型传输。个人版能记住明确保存的事实、延续会话、定时回顾并从反馈调整下一次选择；它不是另一个含分布式执行的全功能版本。完整服务版保留 QQ、Hub、Master/Worker 和授权验证。运行与备份命令见[个人版手册](personal-mode.md)。
 
 **基线**：main [1db5621](https://github.com/abc123669/yunqiagent/commit/1db5621689bdc1f7ab516f6a65c1c41364a2ece7)。**第一阶段冷构建实测源码**：[d949119](https://github.com/abc123669/yunqiagent/commit/d9491196dbc7aea7c1473ab75375c074d7c2306e)，Git tree `953ff765b16272c2d0a08851c07925bdabc1456b`。最终交付又增加了限权资料任务，见下节。本报告不是 RC4.2、Apex 或 Autopilot 的合并声明，原主分支和生产数据没有改动。
