@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
 """Compile the locked workspace test graph once; dispatch named binaries locally without rebuilding."""
+import argparse
 import json
-import re
 import os
+import re
+import secrets
+import shutil
 from pathlib import Path
 import subprocess
-import sys
+import tempfile
+from urllib.parse import quote
 
 
 def prepare():
@@ -70,25 +74,73 @@ def plan(cases, lines, suite):
     return selected
 
 
-def run(suite):
-    env = os.environ
-    if env.get("PGHOST") != "127.0.0.1" or env.get("PGUSER") != "yq_test":
-        raise SystemExit("requires disposable local PostgreSQL as yq_test")
-    lines = Path(__file__).with_suffix(".cases").read_text().splitlines()
-    tests = plan(inventory(prepare()), lines, suite)
-    for i, (binary, name) in enumerate(tests, 1):
-        db = f"yq_case_{i}"
-        print(f"[{i}/{len(tests)}] {name}", flush=True)
-        subprocess.run(["createdb", db], check=True, timeout=30)
-        url = f"postgres://yq_test:{env['PGPASSWORD']}@127.0.0.1:{env['PGPORT']}/{db}"
+def connection(environ):
+    if environ.get("PGHOST") != "127.0.0.1" or environ.get("PGUSER") != "yq_test":
+        raise ValueError("requires disposable local PostgreSQL as yq_test")
+    port = environ.get("PGPORT", "")
+    if not port.isascii() or not port.isdecimal() or len(port) > 5 or not 1 <= int(port) <= 65535:
+        raise ValueError("set PGPORT to the disposable PostgreSQL port")
+    password = environ.get("PGPASSWORD")
+    if not password:
+        raise ValueError("set PGPASSWORD for the disposable yq_test role")
+    return port, password
+
+
+def pg_tools(environ):
+    bindir = environ.get("PG_BINDIR")
+    paths = [Path(bindir, name) if bindir else shutil.which(name)
+             for name in ("createdb", "dropdb")]
+    if any(not path or not Path(path).is_file() or not os.access(path, os.X_OK) for path in paths):
+        raise ValueError("requires createdb and dropdb (set PG_BINDIR if not on PATH)")
+    return [str(Path(path).resolve()) for path in paths]
+
+
+def run_case(binary, name, db, port, password, scratch, tools):
+    createdb, dropdb = tools
+    common = ["--host=127.0.0.1", f"--port={port}", "--username=yq_test",
+              "--maintenance-db=postgres", "--no-password"]
+    fixture_env = {
+        "PATH": "/usr/bin:/bin",
+        "HOME": scratch,
+        "USERPROFILE": scratch,
+        "XDG_CONFIG_HOME": str(Path(scratch) / "config"),
+        "XDG_DATA_HOME": str(Path(scratch) / "data"),
+        "TMPDIR": scratch,
+    }
+    pg_env = dict(fixture_env, PGPASSWORD=password)
+    subprocess.run([createdb, *common, "--template=template0", db],
+                   env=pg_env, check=True, timeout=30)
+    try:
+        url = f"postgres://yq_test:{quote(password, safe='')}@127.0.0.1:{port}/{db}"
         result = subprocess.run(
             [binary, "--ignored", "--exact", name, "--test-threads=1"],
-            env=dict(env, YQ_TEST_DATABASE_URL=url, YQ_SOAK_SECONDS="12", PATH="/usr/bin:/bin"),
-            text=True, stdout=subprocess.PIPE, timeout=180)
-        if result.returncode or not re.search(r"^test result: ok\. 1 passed;", result.stdout, re.M):
-            raise SystemExit(f"{name} did not pass exactly once\n{result.stdout}")
+            env=dict(fixture_env, YQ_TEST_DATABASE_URL=url, YQ_SOAK_SECONDS="12"),
+            cwd=scratch, text=True, stdout=subprocess.PIPE, timeout=180)
+        if result.returncode or not re.search(
+                r"^test result: ok\. 1 passed; 0 failed; 0 ignored;", result.stdout, re.M):
+            raise ValueError(f"{name} did not pass exactly once\n{result.stdout}")
+    finally:
+        subprocess.run([dropdb, *common, "--force", db],
+                       env=pg_env, check=True, timeout=30)
+
+
+def run(suite):
+    port, password = connection(os.environ)
+    tools = pg_tools(os.environ)
+    lines = Path(__file__).with_suffix(".cases").read_text().splitlines()
+    tests = plan(inventory(prepare()), lines, suite)
+    prefix = f"yq_case_{secrets.token_hex(8)}"
+    for i, (binary, name) in enumerate(tests, 1):
+        print(f"[{i}/{len(tests)}] {name}", flush=True)
+        with tempfile.TemporaryDirectory(prefix=f"{prefix}_{i}_") as scratch:
+            run_case(binary, name, f"{prefix}_{i}", port, password, scratch, tools)
     print(f"{len(tests)} isolated PostgreSQL cases passed")
 
 
 if __name__ == "__main__":
-    run(sys.argv[1])
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("suite", help="all, legacy, extended, or a label from postgres.cases")
+    try:
+        run(parser.parse_args().suite)
+    except (ValueError, subprocess.SubprocessError) as exc:
+        parser.exit(1, f"PostgreSQL acceptance failed: {exc}\n")

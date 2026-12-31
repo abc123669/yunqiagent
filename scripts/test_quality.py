@@ -1,11 +1,14 @@
 import ast
 import hashlib
 import subprocess
+import tempfile
 import tomllib
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
-from postgres import plan
+from migration_history import check as check_migration_history, git
+from postgres import connection, plan, run_case
 
 
 class Contracts(unittest.TestCase):
@@ -17,6 +20,47 @@ class Contracts(unittest.TestCase):
                             ([case + "_removed"], "all"), ([case], "typo")]:
             with self.subTest(rows=rows, suite=suite), self.assertRaises(ValueError):
                 plan(cases, rows, suite)
+
+    def test_postgres_case_requires_isolation_and_cleans_up_on_error(self):
+        for env in ({}, {"PGHOST": "db.example", "PGUSER": "yq_test"},
+                    {"PGHOST": "127.0.0.1", "PGUSER": "yq_test", "PGPORT": "999999"}):
+            with self.assertRaises(ValueError):
+                connection(env)
+        self.assertEqual(connection({"PGHOST": "127.0.0.1", "PGUSER": "yq_test",
+                                     "PGPORT": "5444", "PGPASSWORD": "p@ss?"}),
+                         ("5444", "p@ss?"))
+
+        name = "tests::fixture"
+        sequence = [
+            subprocess.CompletedProcess([], 0),
+            subprocess.TimeoutExpired(["fixture-bin"], 180),
+            subprocess.CompletedProcess([], 0),
+        ]
+        with patch("postgres.subprocess.run", side_effect=sequence) as sp:
+            with self.assertRaises(subprocess.TimeoutExpired):
+                run_case("/fixture-bin", name, "yq_case_abc_1", "5444", "p@ss?",
+                         "/isolated-home", ("/createdb", "/dropdb"))
+        create, execute, drop = sp.call_args_list
+        self.assertEqual(create.args[0][0], "/createdb")
+        self.assertEqual(drop.args[0][0], "/dropdb")
+        self.assertEqual(create.args[0][-1], drop.args[0][-1])
+        self.assertEqual(drop.kwargs["check"], True)
+        self.assertEqual(execute.kwargs["cwd"], "/isolated-home")
+        self.assertEqual(execute.kwargs["env"]["YQ_TEST_DATABASE_URL"],
+                         "postgres://yq_test:p%40ss%3F@127.0.0.1:5444/yq_case_abc_1")
+        self.assertNotIn("PGPASSWORD", execute.kwargs["env"])
+        self.assertNotIn("YQ_LLM_API_KEY", execute.kwargs["env"])
+
+        for output in ("test result: ok. 0 passed; 0 failed; 0 ignored;",
+                       "test result: ok. 1 passed; 0 failed; 1 ignored;"):
+            with patch("postgres.subprocess.run", side_effect=[
+                subprocess.CompletedProcess([], 0),
+                subprocess.CompletedProcess([], 0, stdout=output),
+                subprocess.CompletedProcess([], 0),
+            ]) as sp, self.assertRaisesRegex(ValueError, "did not pass exactly once"):
+                run_case("/fixture-bin", name, "yq_case_abc_1", "5444", "secret",
+                         "/isolated-home", ("/createdb", "/dropdb"))
+            self.assertEqual(sp.call_args_list[-1].args[0][0], "/dropdb")
 
     def test_every_crate_is_checked(self):
         workspace = tomllib.loads(Path("Cargo.toml").read_text())["workspace"]
@@ -48,6 +92,42 @@ class Contracts(unittest.TestCase):
         self.assertEqual(set(frozen), set(files))
         for path, digest in frozen.items():
             self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), digest, str(path))
+
+    def test_git_migration_history_rejects_rebaselined_changes(self):
+        with tempfile.TemporaryDirectory(prefix="yunqi-migration-contract-") as directory:
+            root = Path(directory)
+            git("init", "-q", cwd=root)
+            folder = root / "crates/yq-db/migrations"
+            folder.mkdir(parents=True)
+            published = folder / "0010_bootstrap.sql"
+            published.write_bytes(b"SELECT 1;\n")
+            ledger = root / "migrations.sha256"
+            ledger.write_text(hashlib.sha256(published.read_bytes()).hexdigest())
+            git("add", ".", cwd=root)
+            git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                "commit", "-qm", "known baseline", cwd=root)
+            base = git("rev-parse", "HEAD", cwd=root).strip()
+            self.assertEqual(check_migration_history(base, root), 1)
+            (folder / "020_compatible.sql").write_bytes(b"SELECT 2;\n")
+            self.assertEqual(check_migration_history(base, root), 1)
+
+            backdated = folder / "009_backdated.sql"
+            backdated.write_bytes(b"SELECT 3;\n")
+            with self.assertRaisesRegex(ValueError, "below base"):
+                check_migration_history(base, root)
+            backdated.unlink()
+
+            published.write_bytes(b"SELECT 999;\n")
+            ledger.write_text(hashlib.sha256(published.read_bytes()).hexdigest())
+            git("add", ".", cwd=root)
+            git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                "commit", "-qm", "altered history and matching checksum", cwd=root)
+            with self.assertRaisesRegex(ValueError, "0010_bootstrap.sql"):
+                check_migration_history(base, root)
+
+            published.unlink()
+            with self.assertRaisesRegex(ValueError, "0010_bootstrap.sql"):
+                check_migration_history(base, root)
 
     def test_scripts_parse(self):
         for p in Path("scripts").glob("*.py"):
