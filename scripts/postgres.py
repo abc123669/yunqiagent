@@ -8,6 +8,7 @@ import secrets
 import shutil
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 from urllib.parse import quote
 
@@ -112,6 +113,10 @@ def fixture_path(scratch):
     return str(directory)
 
 
+class CaseFailed(ValueError):
+    """A test failed; its isolated database was successfully removed."""
+
+
 def run_case(binary, name, db, port, password, scratch, tools, path):
     createdb, dropdb = tools
     common = ["--host=127.0.0.1", f"--port={port}", "--username=yq_test",
@@ -136,7 +141,7 @@ def run_case(binary, name, db, port, password, scratch, tools, path):
             cwd=scratch, text=True, stdout=subprocess.PIPE, timeout=180)
         if result.returncode or not re.search(
                 r"^test result: ok\. 1 passed; 0 failed; 0 ignored;", result.stdout, re.M):
-            raise ValueError(f"{name} did not pass exactly once\n{result.stdout}")
+            raise CaseFailed(f"{name} did not pass exactly once\n{result.stdout}")
     finally:
         subprocess.run([dropdb, *common, "--force", db],
                        env=pg_env, check=True, timeout=30)
@@ -148,10 +153,19 @@ def run(suite):
     lines = Path(__file__).with_suffix(".cases").read_text().splitlines()
     tests = plan(inventory(prepare()), lines, suite)
     prefix = f"yq_case_{secrets.token_hex(8)}"
+    failed = []
     for i, (binary, name) in enumerate(tests, 1):
         print(f"[{i}/{len(tests)}] {name}", flush=True)
         with tempfile.TemporaryDirectory(prefix=f"{prefix}_{i}_") as scratch:
-            run_case(binary, name, f"{prefix}_{i}", port, password, scratch, tools, fixture_path(scratch))
+            try:
+                run_case(binary, name, f"{prefix}_{i}", port, password, scratch, tools, fixture_path(scratch))
+            except CaseFailed as error:
+                # Independent test failures need not hide later cases. Setup or
+                # cleanup errors still abort: do not continue on an unsafe host.
+                print(error, file=sys.stderr, flush=True)
+                failed.append(name)
+    if failed:
+        raise ValueError(f"{len(failed)}/{len(tests)} cases failed: {', '.join(failed)}")
     print(f"{len(tests)} isolated PostgreSQL cases passed")
 
 

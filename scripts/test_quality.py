@@ -11,7 +11,7 @@ from unittest.mock import patch
 from coverage_local import project_rows
 from migration_history import check as check_migration_history, git
 from mutation_local import MUTATIONS, verify_killed
-from postgres import connection, fixture_path, plan, run_case
+from postgres import CaseFailed, connection, fixture_path, plan, run_case, run as run_cases
 
 
 class Contracts(unittest.TestCase):
@@ -98,6 +98,23 @@ class Contracts(unittest.TestCase):
                              (101, expected.replace(case["failure"], "other assertion"))]:
             with self.subTest(code=code, output=output), self.assertRaises(ValueError):
                 verify_killed(code, output, case)
+
+    def test_isolated_assertion_failure_does_not_hide_later_cases(self):
+        import contextlib
+        import io
+        for error, expected in ((CaseFailed("fixture assertion"), 2),
+                                (subprocess.CalledProcessError(1, "dropdb"), 1)):
+            with patch("postgres.connection", return_value=("5444", "fixture")), \
+                 patch("postgres.pg_tools", return_value=("createdb", "dropdb")), \
+                 patch("postgres.prepare", return_value=[]), \
+                 patch("postgres.inventory", return_value={}), \
+                 patch("postgres.plan", return_value=[("fixture", "one"), ("fixture", "two")]), \
+                 patch("postgres.fixture_path", return_value="/fixture"), \
+                 patch("postgres.run_case", side_effect=[error, None]) as run, \
+                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises((ValueError, subprocess.CalledProcessError)):
+                    run_cases("all")
+                self.assertEqual(run.call_count, expected)
 
     def test_every_crate_is_checked(self):
         workspace = tomllib.loads(Path("Cargo.toml").read_text())["workspace"]
