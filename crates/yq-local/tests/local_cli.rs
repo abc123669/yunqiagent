@@ -171,14 +171,9 @@ fn reopened_cli_recalls_short_chinese_notes_and_preserves_session_scope() {
     );
     assert_eq!(
         ok(ask(&db, "alice", "home", "继续", |req| {
-            assert_eq!(
-                req["messages"][1]["content"]
-                    .as_str()
-                    .unwrap()
-                    .rsplit_once("当前用户消息：\n")
-                    .map(|(_, input)| input),
-                Some("宁波")
-            );
+            // The conversation stores the actual user turn, not a copy of private
+            // retrieval context. Only the current query may attach fresh context.
+            assert_eq!(req["messages"][1]["content"], "宁波");
             assert_eq!(req["messages"][2]["content"], "Alice 的回执");
             ("历史已恢复", "stop")
         }))
