@@ -41,7 +41,11 @@ def run(manifest, args):
     matched = [path for p, k, t, path in rows if p == pkg and k == kind and (name is None or t == name)]
     if len(matched) != 1:
         raise SystemExit(f"missing/ambiguous test binary: {pkg}:{kind}:{name}")
-    os.execv(matched[0], [matched[0], *rest, "--ignored", "--test-threads=1"])
+    binary = matched[0]
+    selected = subprocess.check_output([binary, *rest, "--ignored", "--list"], text=True)
+    if not any(line.endswith(": test") for line in selected.splitlines()):
+        raise SystemExit(f"no ignored cases match: {pkg}:{kind}:{name} {rest!r}")
+    os.execv(binary, [binary, *rest, "--ignored", "--test-threads=1"])
 
 
 if __name__ == "__main__":
