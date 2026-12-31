@@ -54,7 +54,7 @@ jobs:
       # 快速反馈：格式问题最先暴露，不必等编译。
       # cargo fmt 不接受子命令后的 --locked，所以写在 fmt 前面；clippy 与 test 写在子命令后。
       - name: 格式检查
-        run: cargo --locked fmt --check
+        run: cargo --locked fmt --all --check
 
       # 静态检查：-D warnings 让任何新警告直接失败（存量已清零）
       - name: 静态检查
@@ -62,6 +62,10 @@ jobs:
 
       - name: 单元测试
         run: cargo test --locked --workspace
+
+      # Workspace feature unification can hide an accidental server dependency.
+      - name: SQLite 独立入口与在线备份
+        run: bash verify_phase1.sh personal
 
       # WASM 轨由 `wasm` feature 控制、默认关闭，主 workspace 测试不编译它。
       # wasmtime 升级这类改动如果没有这一步，CI 不会碰、也就永远没人验证。
