@@ -50,6 +50,7 @@ pub mod cognition;
 pub mod config;
 pub mod delegation;
 pub mod eval;
+mod evidence;
 pub mod experience;
 pub mod explore;
 pub mod persona;
@@ -1031,11 +1032,14 @@ async fn run_once_core(
         persona: crate::persona::load_default(),
         relationship,
     };
+    let observation_only = planner::has_observation_context(&ctx);
     let outcome_plan = planner::plan_with_notification(
         llm,
         &ctx,
         cfg.planner_max_tokens,
-        notify_sink.is_some() && matches!(mode, LifeMode::Full | LifeMode::AlertsOnly),
+        !observation_only
+            && notify_sink.is_some()
+            && matches!(mode, LifeMode::Full | LifeMode::AlertsOnly),
     )
     .await;
     let tokens = outcome_plan.tokens_spent;
@@ -1083,7 +1087,16 @@ async fn run_once_core(
         max_goal_chars: 200,
         threads: &threads,
     };
-    let validated = match planner::validate(&outcome_plan.decision, &vin) {
+    let proposed = if observation_only
+        && matches!(
+            outcome_plan.decision.action,
+            ActivityKind::Delegate | ActivityKind::Create
+        ) {
+        WakeDecision::none()
+    } else {
+        outcome_plan.decision.clone()
+    };
+    let validated = match planner::validate(&proposed, &vin) {
         planner::Validated::Ok(d) => d,
         planner::Validated::DelegationBlocked => {
             // delegate 被禁 → 语义"降级为轻活动"：browse
@@ -1168,7 +1181,11 @@ async fn run_once_core(
         mut act_error,
     ) = (
         validated.action,
-        validated.goal.clone(),
+        if observation_only {
+            "复核已有探索".to_string()
+        } else {
+            validated.goal.clone()
+        },
         Vec::new(),
         None::<String>,
         validated.thread_id,
@@ -1178,7 +1195,13 @@ async fn run_once_core(
 
     match kind {
         ActivityKind::Browse | ActivityKind::Research => {
-            let mut urls = urls_from_text(&validated.goal);
+            // When the planner consumed external observations, it cannot
+            // turn their text into a new URL or attach private data to a GET.
+            let mut urls = if observation_only {
+                Vec::new()
+            } else {
+                urls_from_text(&validated.goal)
+            };
             if let Some(t) = threads.iter().find(|t| Some(t.id) == thread_id) {
                 // 线程已知来源优先复核
                 for f in t.known_findings.iter().rev().take(2) {
@@ -1211,6 +1234,11 @@ async fn run_once_core(
             }
             let titles: Vec<&str> = round.pages.iter().map(|p| p.title.as_str()).collect();
             summary = format!("{summary}｜读到: {}", titles.join(" / "));
+            let added =
+                record_exploration_observations(store, thread_id, &round, &validated.goal).await?;
+            if added != 0 {
+                summary.push_str(&format!("｜{added} 条带来源摘录"));
+            }
             summary.truncate_chars(500);
             tool_used = Some("web_fetch".into());
         }
@@ -1238,13 +1266,13 @@ async fn run_once_core(
             tool_used = Some("thread:create".into());
         }
         ActivityKind::Review => {
-            if let Some(tid) = thread_id {
-                if let Some(mut t) = store.get_thread(tid).await? {
-                    t.last_active_at = Utc::now();
-                    store.update_thread(&t).await?;
-                }
+            if let Some(tid) = thread_id
+                && store.touch_active_thread(tid).await?
+            {
+                tool_used = Some("thread:touch".into());
+            } else {
+                act_outcome = ActivityOutcome::Empty;
             }
-            tool_used = Some("thread:touch".into());
         }
         ActivityKind::Delegate => {
             // 让位用户任务：队列探针非空即降级 browse（硬约束）
@@ -1420,6 +1448,20 @@ async fn run_once_core(
         model_calls: outcome_plan.model_calls,
         tokens_spent: tokens,
     })
+}
+
+async fn record_exploration_observations(
+    store: &LifeStore,
+    thread_id: Option<Uuid>,
+    round: &explore::ExploreRound,
+    goal: &str,
+) -> Result<usize, LifeError> {
+    let Some(id) = thread_id else {
+        return Ok(0);
+    };
+    Ok(store
+        .record_thread_observations(id, evidence::from_pages(&round.pages, goal))
+        .await?)
 }
 
 /// chrono-safe 截断（按字符）。
@@ -2016,6 +2058,154 @@ mod tests {
         assert_eq!(receipt, ("completed".into(), "LIFE_WAKE_RECORDED".into()));
         assert_eq!(restarted.consecutive_failures().await.unwrap(), 0);
         assert_eq!(server.hits(), 7);
+        restarted.pool().close().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires YQ_TEST_DATABASE_URL pointing at a disposable PostgreSQL database"]
+    async fn sourced_observation_reaches_next_wake_after_reconnect_against_real_db() {
+        use crate::test_http::{Reply, ScriptedServer};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use yq_llm::LlmConfig;
+
+        let _db_test_guard = serialize_real_db_test().await;
+        let url = std::env::var("YQ_TEST_DATABASE_URL").expect("set YQ_TEST_DATABASE_URL");
+        let pool = yq_db::connect(&url).await.expect("connect");
+        yq_db::run_migrations(&pool).await.expect("migrations");
+        let store = LifeStore::new(pool.clone());
+        store.reset_failures().await.unwrap();
+
+        let now = Utc::now();
+        let thread = types::ExplorationThread {
+            id: Uuid::new_v4(),
+            topic_id: None,
+            why: "Read the fixture dew point".into(),
+            open_questions: vec!["What is the reported dew point?".into()],
+            known_findings: vec![],
+            next_step: None,
+            stop_condition: "Record one reading".into(),
+            status: types::ThreadStatus::Active,
+            created_at: now,
+            last_active_at: now,
+        };
+        store.insert_thread(&thread).await.unwrap();
+
+        let web = ScriptedServer::start(vec![Reply::Http {
+            status: 200,
+            content_type: "text/html",
+            body: "<title>Conditions</title><p>Fixture dew point is 17 degrees.</p>".into(),
+        }]);
+        let mut explorer = explore::Explorer::new(vec!["127.0.0.1".into()], 4096, 5).unwrap();
+        explorer.allow_fixture_port();
+        let page_url = format!("{}/observed", web.base_url());
+        let round = explorer.explore(&[&page_url]).await;
+        assert_eq!(web.hits(), 1);
+        assert_eq!(
+            record_exploration_observations(&store, Some(thread.id), &round, "dew point")
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            record_exploration_observations(&store, Some(thread.id), &round, "dew point")
+                .await
+                .unwrap(),
+            0
+        );
+        pool.close().await;
+
+        let restarted = LifeStore::new(yq_db::connect(&url).await.expect("reconnect"));
+        let saved = restarted.get_thread(thread.id).await.unwrap().unwrap();
+        assert_eq!(saved.known_findings.len(), 1);
+        assert_eq!(saved.known_findings[0].source_url, page_url);
+        assert_eq!(
+            saved.known_findings[0].finding,
+            "Fixture dew point is 17 degrees."
+        );
+        let model = ScriptedServer::start(vec![Reply::Http {
+            status: 200,
+            content_type: "application/json",
+            body: serde_json::json!({
+                "choices": [{
+                    "message": {"role": "assistant", "content": serde_json::json!({
+                        "action": "delegate",
+                        "goal": "must not issue external work",
+                        "thread_id": thread.id
+                    }).to_string()},
+                    "finish_reason": "stop"
+                }]
+            })
+            .to_string(),
+        }]);
+        let llm = Arc::new(
+            LlmClient::new(LlmConfig {
+                base_url: format!("{}/v1", model.base_url()),
+                api_key: "test-key".into(),
+                model: "test-model".into(),
+                ..LlmConfig::default()
+            })
+            .unwrap(),
+        );
+        let submissions = Arc::new(AtomicUsize::new(0));
+        let submit: SubmitFn = Arc::new({
+            let submissions = Arc::clone(&submissions);
+            move |_| {
+                submissions.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok("unexpected".into()) })
+            }
+        });
+        let idle: QueueProbe = Arc::new(|| Box::pin(async { true }));
+        let sends = Arc::new(AtomicUsize::new(0));
+        let notify: NotifySinkResult = Arc::new({
+            let sends = Arc::clone(&sends);
+            move |_| {
+                sends.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(()) })
+            }
+        });
+        let cfg = LifeConfig {
+            enabled: true,
+            ..LifeConfig::default()
+        };
+        let planned = Utc.with_ymd_and_hms(2099, 1, 4, 7, 0, 0).unwrap();
+        let report = run_scheduled_wake(
+            &restarted,
+            &llm,
+            &cfg,
+            Some(&submit),
+            Some(&idle),
+            Some(&notify),
+            planned,
+            wake_id_for(planned),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(report.decision.unwrap().action, ActivityKind::None);
+        assert_eq!(report.model_calls, 1);
+        assert_eq!(submissions.load(Ordering::SeqCst), 0);
+        assert_eq!(sends.load(Ordering::SeqCst), 0);
+        let requests = model.requests();
+        assert_eq!(requests.len(), 1);
+        let request: serde_json::Value = serde_json::from_str(&requests[0]).unwrap();
+        let prompt = request["messages"][1]["content"].as_str().unwrap();
+        assert!(prompt.contains("Fixture dew point is 17 degrees."));
+        assert!(prompt.contains(&page_url));
+        assert!(
+            request["tools"].is_null() || request["tools"].as_array().is_some_and(Vec::is_empty)
+        );
+
+        restarted
+            .set_thread_status(thread.id, types::ThreadStatus::Done)
+            .await
+            .unwrap();
+        assert!(!restarted.touch_active_thread(thread.id).await.unwrap());
+        assert_eq!(
+            record_exploration_observations(&restarted, Some(thread.id), &round, "dew point")
+                .await
+                .unwrap(),
+            0
+        );
         restarted.pool().close().await;
     }
 

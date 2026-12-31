@@ -283,6 +283,8 @@ pub struct Finding {
     #[serde(default)]
     pub confidence: f64,
     pub at: DateTime<Utc>,
+    #[serde(default)]
+    pub observed_from_fetch: bool,
 }
 
 // ───────────────────────────── 作息 / 预算 ─────────────────────────────

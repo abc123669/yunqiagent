@@ -564,6 +564,64 @@ impl LifeStore {
         Ok(())
     }
 
+    /// Add only new source/excerpt pairs to an active thread, without replacing
+    /// another writer's findings or reopening a closed thread.
+    pub(crate) async fn record_thread_observations(
+        &self,
+        id: Uuid,
+        observations: Vec<crate::types::Finding>,
+    ) -> Result<usize> {
+        if observations.is_empty() {
+            return Ok(0);
+        }
+        let mut tx = self.pool.begin().await?;
+        let current = sqlx::query_scalar::<_, serde_json::Value>(
+            "SELECT known_findings FROM life_threads WHERE id=$1 AND status='active' FOR UPDATE",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(serde_json::Value::Array(mut current)) = current else {
+            return Ok(0);
+        };
+        let mut added = 0;
+        for item in observations {
+            if !current.iter().any(|saved| {
+                saved["source_url"].as_str() == Some(item.source_url.as_str())
+                    && saved["finding"].as_str() == Some(item.finding.as_str())
+            }) {
+                current.push(serde_json::json!(item));
+                added += 1;
+            }
+        }
+        if added != 0 {
+            // Bound the working notebook without removing historical/manual findings.
+            let generated =
+                |row: &serde_json::Value| row["observed_from_fetch"].as_bool() == Some(true);
+            let mut excess = current
+                .iter()
+                .filter(|row| generated(row))
+                .count()
+                .saturating_sub(12);
+            current.retain(|row| {
+                if excess > 0 && generated(row) {
+                    excess -= 1;
+                    return false;
+                }
+                true
+            });
+            sqlx::query(
+                "UPDATE life_threads SET known_findings=$2,last_active_at=now() WHERE id=$1",
+            )
+            .bind(id)
+            .bind(serde_json::Value::Array(current))
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(added)
+    }
+
     /// 更新线程（findings / open_questions / next_step / status / last_active_at）。
     pub async fn update_thread(&self, t: &ExplorationThread) -> Result<()> {
         sqlx::query(
@@ -584,6 +642,17 @@ impl LifeStore {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    pub(crate) async fn touch_active_thread(&self, id: Uuid) -> Result<bool> {
+        let affected = sqlx::query(
+            "UPDATE life_threads SET last_active_at=now() WHERE id=$1 AND status='active'",
+        )
+        .bind(id)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        Ok(affected == 1)
     }
 
     pub async fn set_thread_status(&self, id: Uuid, status: ThreadStatus) -> Result<()> {

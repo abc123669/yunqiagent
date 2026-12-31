@@ -117,6 +117,11 @@ impl Explorer {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn allow_fixture_port(&mut self) {
+        self.allow_ephemeral_ports = true;
+    }
+
     fn check_fetch_url(&self, url: &str) -> UrlVerdict {
         #[cfg(test)]
         if self.allow_ephemeral_ports {
