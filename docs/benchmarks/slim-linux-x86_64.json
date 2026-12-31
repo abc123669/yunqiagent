@@ -1,0 +1,168 @@
+{
+  "host": "Linux x86_64, same VM, no production data or paid provider requests",
+  "builds": [
+    {
+      "machine": "x86_64",
+      "system": "Linux",
+      "rustc": "rustc 1.90.0 (1159e78c4 2025-09-14)",
+      "cargo": "cargo 1.90.0 (840b83a10 2025-07-30)",
+      "profile": "dev",
+      "cache": "empty-target/prefetched-registry",
+      "package": "yq-cli",
+      "binary": "yunqiagent",
+      "jobs": 3,
+      "command": [
+        "cargo",
+        "build",
+        "--offline",
+        "--locked",
+        "--jobs",
+        "3",
+        "--profile",
+        "dev",
+        "-p",
+        "yq-cli",
+        "--bin",
+        "yunqiagent"
+      ],
+      "seconds": 226.435,
+      "exit": 0,
+      "stopped": null,
+      "dependency_graph_packages": 264,
+      "target_before_bytes": 0,
+      "target_after_bytes": 2468809231,
+      "sampled_peak_target_bytes": 2468809231,
+      "binary_bytes": 287246816,
+      "build_overrides": {},
+      "local_commit_at_start": "1db5621689bdc1f7ab516f6a65c1c41364a2ece7",
+      "git_tree_at_start": "d30801483bee8f46af595bbe5ba5ab4285ba5d30",
+      "github_revision": "1db5621689bdc1f7ab516f6a65c1c41364a2ece7"
+    },
+    {
+      "machine": "x86_64",
+      "system": "Linux",
+      "rustc": "rustc 1.90.0 (1159e78c4 2025-09-14)",
+      "cargo": "cargo 1.90.0 (840b83a10 2025-07-30)",
+      "profile": "dev",
+      "cache": "empty-target/prefetched-registry",
+      "package": "yq-cli",
+      "binary": "yunqiagent",
+      "jobs": 3,
+      "command": [
+        "cargo",
+        "build",
+        "--offline",
+        "--locked",
+        "--jobs",
+        "3",
+        "--profile",
+        "dev",
+        "-p",
+        "yq-cli",
+        "--bin",
+        "yunqiagent"
+      ],
+      "seconds": 186.709,
+      "exit": 0,
+      "stopped": null,
+      "dependency_graph_packages": 264,
+      "target_before_bytes": 0,
+      "target_after_bytes": 850209445,
+      "sampled_peak_target_bytes": 850209445,
+      "binary_bytes": 65050880,
+      "build_overrides": {},
+      "local_commit_at_start": "3ea1a679ffaeb966bb4e08905a7a429b29b6e8f5",
+      "git_tree_at_start": "e2934a6a26ddc8a5a758424697317e9008092f88",
+      "github_revision": null,
+      "note": "Intermediate build, not frozen; source integration in progress. Diagnostic comparator only."
+    },
+    {
+      "machine": "x86_64",
+      "system": "Linux",
+      "rustc": "rustc 1.90.0 (1159e78c4 2025-09-14)",
+      "cargo": "cargo 1.90.0 (840b83a10 2025-07-30)",
+      "profile": "dev",
+      "cache": "empty-target/prefetched-registry",
+      "package": "yq-local",
+      "binary": "yunqiagent-local",
+      "jobs": 3,
+      "command": [
+        "cargo",
+        "build",
+        "--offline",
+        "--locked",
+        "--jobs",
+        "3",
+        "--profile",
+        "dev",
+        "-p",
+        "yq-local",
+        "--bin",
+        "yunqiagent-local"
+      ],
+      "seconds": 77.054,
+      "exit": 0,
+      "stopped": null,
+      "dependency_graph_packages": 154,
+      "target_before_bytes": 0,
+      "target_after_bytes": 391453227,
+      "sampled_peak_target_bytes": 391453227,
+      "binary_bytes": 18707472,
+      "build_overrides": {},
+      "local_commit_at_start": "88deeccff42e6125dd320df5d03a0a95463f942c",
+      "git_tree_at_start": "953ff765b16272c2d0a08851c07925bdabc1456b",
+      "github_revision": "d9491196dbc7aea7c1473ab75375c074d7c2306e"
+    }
+  ],
+  "rss_pss_idle_KiB_median_five": {
+    "baseline_REPL_plus_private_Postgres": {
+      "Pss_KiB": 67330,
+      "Rss_KiB": 119492
+    },
+    "local_REPL_embedded_SQLite": {
+      "Pss_KiB": 11116,
+      "Rss_KiB": 11872
+    }
+  },
+  "cli_surface": {
+    "before": 95,
+    "full": 95,
+    "personal": 19,
+    "new_on_full": [],
+    "removed_on_full": []
+  },
+  "memory_fixture": {
+    "persisted_memories": 2002,
+    "filler": 2000,
+    "profiles": 2,
+    "observed_requests": 4,
+    "two_char_recall": "2/2",
+    "missing_query_controls": "2/2",
+    "cross_profile_markers": 0,
+    "process_start_to_mock_reply_ms": [
+      117.29,
+      116.1,
+      115.44,
+      115.28
+    ],
+    "root_database_bytes_after_clean_close": 864256
+  },
+  "tests": {
+    "ordinary": 1483,
+    "database": 10,
+    "legacy": 28,
+    "extended": 9,
+    "personal": 10,
+    "transport": 107,
+    "redact": 19,
+    "workspace_ignored": 49,
+    "online_backup_python": 2
+  },
+  "package": {
+    "arch": "Linux x86_64",
+    "profile": "native dev (no debug symbols/incremental)",
+    "bytes": 5728639,
+    "sha256": "120668cb55b2c6d9f1f07770ce07b38846306542e49d070a86ab2f6a86386630",
+    "binary_sha256": "75644cba86864cf2e00181757a0f3d99eb93af8c68acd00f49ae3588110bbde9"
+  }
+}
