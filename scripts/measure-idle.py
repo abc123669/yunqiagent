@@ -86,6 +86,16 @@ def sample(command, expected, env, cwd, pg_root=None):
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--personal":
+        binary = str(Path(sys.argv[2]).resolve(strict=True))
+        with tempfile.TemporaryDirectory(prefix="yq-idle-personal-") as d:
+            env = {"PATH": os.environ["PATH"], "HOME": d, "USERPROFILE": d,
+                   "YQ_LLM_API_KEY": "fixture", "YQ_LLM_MODEL": "idle-fixture",
+                   "YQ_LLM_BASE_URL": "http://127.0.0.1:9/v1", "RUST_LOG": "error"}
+            print(json.dumps({"personal_idle": sample(
+                [binary, "--db", str(Path(d) / "local.db"), "repl"],
+                "你：".encode(), env, d)}, ensure_ascii=False))
+        raise SystemExit(0)
     before, after = [str(Path(x).resolve(strict=True)) for x in sys.argv[1:3]]
     pg_pid = int(sys.argv[3])
     with tempfile.TemporaryDirectory(prefix="yq-idle-") as d:
