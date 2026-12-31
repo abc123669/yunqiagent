@@ -61,6 +61,9 @@ pub(crate) struct Turn {
 
 #[derive(Debug)]
 pub(crate) struct Snapshot {
+    profile: String,
+    session: String,
+    input: String,
     generation: i64,
     last_turn: Option<i64>,
     pub history: Vec<Turn>,
@@ -243,6 +246,9 @@ impl Store {
             .transpose()?;
         tx.commit()?;
         Ok(Snapshot {
+            profile: profile.into(),
+            session: session.into(),
+            input: input.into(),
             generation,
             last_turn,
             history: history.into_iter().map(|(_, t)| t).collect(),
@@ -251,14 +257,9 @@ impl Store {
         })
     }
 
-    pub fn commit(
-        &mut self,
-        profile: &str,
-        session: &str,
-        expected: &Snapshot,
-        input: &str,
-        reply: &str,
-    ) -> Result<()> {
+    pub fn commit(&mut self, expected: Snapshot, reply: &str) -> Result<()> {
+        let profile = expected.profile.as_str();
+        let session = expected.session.as_str();
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -274,7 +275,7 @@ impl Store {
         ensure_profile(&tx, profile)?;
         tx.execute(
             "INSERT INTO turn(profile, session, input, reply, reflection_id) VALUES (?1,?2,?3,?4,?5)",
-            params![profile, session, input, reply, expected.observation.as_ref().map(|o| o.id)],
+            params![profile, session, expected.input, reply, expected.observation.as_ref().map(|o| o.id)],
         )?;
         tx.commit()?;
         Ok(())
@@ -392,6 +393,38 @@ pub(crate) fn terms(s: &str) -> BTreeSet<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_turns_only_conflict_in_the_same_session() -> Result<()> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(SCHEMA)?;
+        install_v2(&conn)?;
+        install_v3(&conn)?;
+        let mut store = Store(conn);
+        let first = store.snapshot("alice", "home", "first", None)?;
+        let stale = store.snapshot("alice", "home", "second", None)?;
+        let other = store.snapshot("alice", "work", "third", None)?;
+        let bob = store.snapshot("bob", "home", "fourth", None)?;
+        store.commit(first, "one")?;
+        assert!(store.commit(stale, "late").is_err());
+        store.commit(other, "three")?;
+        store.commit(bob, "four")?;
+        for (owner, session, input, reply) in [
+            ("alice", "home", "first", "one"),
+            ("alice", "work", "third", "three"),
+            ("bob", "home", "fourth", "four"),
+        ] {
+            let next = store.snapshot(owner, session, "next", None)?;
+            assert_eq!(
+                next.history,
+                [Turn {
+                    input: input.into(),
+                    reply: reply.into()
+                }]
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn terms_keep_two_han_characters_and_fold_other_words() {

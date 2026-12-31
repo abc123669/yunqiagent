@@ -1,0 +1,95 @@
+cancel-task
+checkpoint
+config
+desktop-stdio
+doctor
+enqueue-task
+hub
+hub cancel
+hub capacity
+hub events
+hub executors
+hub retry
+hub scan
+hub submit
+hub tasks
+life
+life candidates
+life clear
+life disable
+life enable
+life log
+life remind
+life remind add
+life remind cancel
+life remind flush
+life remind list
+life remind reschedule
+life run-once
+life status
+life threads
+master
+mem
+mem add
+mem correct
+mem history
+mem index
+mem list
+mem proposals
+mem resolve-proposal
+migrate
+notices
+persona
+persona add
+persona history
+persona preset
+persona remove
+persona set
+persona show
+provider-health
+provider-list
+provider-upsert
+provider-verify
+provision-worker
+reconcile-task
+repl
+serve
+serve-api
+serve-feishu
+serve-kenkin
+serve-official
+serve-telegram
+state
+state add-goal
+state allow-delegation
+state allow-goal-proposals
+state approve-delegation
+state approve-proposal
+state authorize-check
+state authorize-task-result
+state check-status
+state delegations
+state eval-report
+state experiences
+state goal-proposals
+state goals
+state observe
+state probe-provider
+state process-check
+state rate-experience
+state reject-delegation
+state reject-proposal
+state revoke-check
+state revoke-delegation
+state transition-goal
+state world
+task-events
+tasks
+tui
+usage
+usage by-agent
+usage by-model
+usage month
+usage quota
+usage today
+workers

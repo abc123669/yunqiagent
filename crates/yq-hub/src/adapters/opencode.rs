@@ -1,6 +1,6 @@
 //! OpenCode serve HTTP 适配器。
 //!
-//! 官方接口（https://opencode.ai/docs/server/，调研 §1 已核实）：
+//! 官方接口（<https://opencode.ai/docs/server/>）：
 //!   · `POST /session {directory}`           建会话
 //!   · `POST /session/:id/prompt_async`      204 立返（正合提交即返回不变量）
 //!   · `GET  /event`                          SSE 事件流
@@ -12,7 +12,6 @@
 //!   · OpenCode serve 没有 per-session kill 语义 → `cancel` 只标记状态并关闭
 //!     事件流，远端 session 继续跑完（capabilities.cancel = false 已如实声明）；
 //!   · SSE 事件 schema 官方未逐字段承诺 → 解析对未知事件类型保守映射（不 panic），
-//!     字段拿不准处标 TODO-实测，单测内置官方示例形态 JSON 样本 + 未知字段样本。
 
 use std::collections::HashMap;
 use std::sync::Arc;

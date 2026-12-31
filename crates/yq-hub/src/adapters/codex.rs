@@ -990,6 +990,7 @@ mod unix_cancel_tests {
         }
         #[cfg(not(target_os = "linux"))]
         {
+            // SAFETY: signal 0 probes existence without delivering a signal.
             unsafe { libc::kill(pid as i32, 0) == 0 }
         }
     }

@@ -180,15 +180,12 @@ impl ProcessLiveness for SystemLiveness {
     fn alive(&self, pid: u32) -> bool {
         #[cfg(unix)]
         {
-            // kill(pid, 0)：不发送信号，仅校验存在性与权限。
-            // EPERM（存在但无权限）也算存活。
-            unsafe extern "C" {
-                fn kill(pid: i32, sig: i32) -> i32;
-            }
-            unsafe {
-                kill(pid as i32, 0) == 0
-                    || std::io::Error::last_os_error().raw_os_error() == Some(1)
-            }
+            let Ok(pid @ 1..) = libc::pid_t::try_from(pid) else {
+                return false;
+            };
+            // SAFETY: positive PID targets one process. Signal 0 only probes existence.
+            (unsafe { libc::kill(pid, 0) } == 0)
+                || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
         }
         #[cfg(windows)]
         {
@@ -4479,5 +4476,14 @@ mod tests {
         assert_eq!(disabled.limit, None);
         assert_eq!(disabled.free, None);
         assert_eq!(unassigned, 1);
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn liveness_requires_an_individual_process() {
+    assert!(SystemLiveness.alive(std::process::id()));
+    for pid in [0, i32::MAX as u32 + 1, u32::MAX] {
+        assert!(!SystemLiveness.alive(pid));
     }
 }

@@ -87,7 +87,7 @@ pub const ACTOR_RULES: &str = r#"扮演纪律：
 ///
 /// ## 执行纪律节的出处（2026-10 调研）
 ///
-/// 「执行纪律」与 SYSTEM_PROMPT 中「声称跑过前须有 [TOOL_RESULT] 佐证」两条，
+/// 「执行纪律」与 SYSTEM_PROMPT 中「声称跑过前须有 `[TOOL_RESULT]` 佐证」两条，
 /// 针对一次真实事故：基准测试中模型对**从未执行**的测试编造了
 /// 「12 passed」输出（审计表 41 条工具调用中不存在该命令）。措辞参考：
 ///   · 忠实汇报三句式 ← Claude Code（"Report outcomes faithfully…"）

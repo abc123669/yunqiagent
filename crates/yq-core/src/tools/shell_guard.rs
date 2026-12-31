@@ -18,14 +18,14 @@
 //!   日常命令的代价更大。
 //! * 脚本**文件**的内容在文件已经存在时读一遍再查：`bash deploy.sh`、
 //!   `python3 run.py` 与直接执行的 `./run.sh`（shebang 决定语法），最多
-//!   [`MAX_SCRIPT_FILE_BYTES`]。文件还不存在时：解释器拿到的脚本文件、以及
+//!   `MAX_SCRIPT_FILE_BYTES`。文件还不存在时：解释器拿到的脚本文件、以及
 //!   `./x.sh` / `./gen.py` 这类名字认得出的脚本直接拒绝——同一条命令里刚
 //!   `printf … > s.sh` 生成再执行正是这样绕过边界的，检查时内容看不见；
 //!   `./target/debug/yq` 这种还没 build 的编译产物照原样放行。
 //!   运行时才拼出来的字符串（`eval "$cmd"`、
 //!   变量展开后的路径）同样算不出来。能静态看见的 `sh -c '…'` / `eval '…'`
 //!   脚本参数会递归检查
-//!   （见 [`check_embedded_script`]），最多 [`MAX_SCRIPT_DEPTH`] 层。
+//!   （见 `check_embedded_script`），最多 `MAX_SCRIPT_DEPTH` 层。
 //! * vim 的脚本文件同样逐条检查：`vim -S script.vim`（启动后逐条跑 ex 命令）、
 //!   `vim -u vimrc`（把文件当 vimrc）与 ex 自己的 `:source file` / `:so file`
 //!   都会执行文件里的命令，而命令根本不在命令行文本里。文件存在时按 ex 语法

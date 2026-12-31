@@ -230,7 +230,7 @@ pub fn quota_to_snapshots(q: &CodexQuota) -> Vec<NewQuotaSnapshot> {
 /// 先完成 JSON-RPC initialize 握手，再读配额；进程即起即退并受超时保护。
 ///
 /// 失败一律 Err 带原因（未安装 / 无响应 / 协议错误 / 解析失败）；
-/// 落 quota_snapshots 由调用方做（见 [`UsageStore::probe_and_persist_codex_quota`]）。
+/// 落 quota_snapshots 由调用方做（见 [`crate::usage::UsageStore::probe_and_persist_codex_quota`]）。
 pub async fn codex_quota_probe() -> Result<CodexQuota, QuotaProbeError> {
     codex_quota_probe_with(CODEX_BIN, DEFAULT_PROBE_TIMEOUT).await
 }

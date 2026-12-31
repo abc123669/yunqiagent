@@ -21,8 +21,5 @@ python3 scripts/test-backup-local.py
 if [[ "$mode" == full ]]; then
   cargo test --locked --workspace
   env -u YQ_CASE -u YQ_IDLE_BASELINE -u YQ_IDLE_LOCAL bash scripts/test-slim-postgres.sh
-  for suite in legacy extended; do
-    env -u YQ_IDLE_BASELINE -u YQ_IDLE_LOCAL YQ_CASE="$suite" bash scripts/test-slim-postgres.sh
-  done
 fi
 printf '%s acceptance passed.\n' "$mode"

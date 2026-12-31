@@ -1,20 +1,4 @@
-//! yq-cli —— yunqiagent 主二进制
-//!
-//! 命令：
-//!   migrate                    运行数据库迁移
-//!   repl                       交互式 REPL（已接入真实 LLM）
-//!   tui                        全屏 TUI（ratatui 流式界面）
-//!   serve                      启动 QQ 服务（OneBot11 正向/反向 WS + 心跳）
-//!   mem add <kind> <content>   写入一条记忆
-//!   mem list [--kind <k>]      列出记忆
-//!
-//! 全局开关：
-//!   --debug-cache-prefix       输出固定区前缀 SHA256，验证 KV-cache 命中
-//!
-//! 运行示例：
-//!   DATABASE_URL=postgres://yunqi:***@127.0.0.1:5432/yunqiagent \
-//!     YQ_LLM_BASE_URL=http://127.0.0.1:3000/v1 YQ_LLM_API_KEY=sk-xxx \
-//!     cargo run -p yq-cli -- --debug-cache-prefix repl
+//! YunqiAgent 完整服务入口。命令与参数见 `yunqiagent --help`。
 
 #![allow(clippy::too_many_arguments)]
 #![allow(clippy::print_literal)]
@@ -225,7 +209,7 @@ enum Command {
 
     /// 启动 **Kenkin Chat** 接入服务（好友自研聊天软件，OneBot v11）
     ///
-    /// 凭据从 ~/.yunqiagent/config.toml 的 [kenkin] 段读取。
+    /// 凭据从 ~/.yunqiagent/config.toml 的 `[kenkin]` 段读取。
     ServeKenkin {
         /// 心跳间隔（如 30m / 0m 禁用）；缺省读配置文件
         #[arg(long)]
@@ -265,7 +249,7 @@ enum Command {
         #[arg(long, value_name = "FILE")]
         token_file: Option<PathBuf>,
         /// 允许对话的 chat id，可重复给（群里是负数）。先给机器人发一句话，
-        /// 再用 `getUpdates` 或日志里的「拒绝未授权对话 <id>」拿到这个数字。
+        /// 再用 `getUpdates` 或日志里的「拒绝未授权对话 `<id>`」拿到这个数字。
         #[arg(long = "allow-chat", value_name = "ID")]
         allow_chat: Vec<i64>,
     },
@@ -1566,9 +1550,9 @@ async fn cmd_hub_capacity(pool: &sqlx::PgPool, json_output: bool) -> Result<()> 
     Ok(())
 }
 
-/// `hub submit` 的入队动作。默认只 [`Manager::enqueue_task`]；
+/// `hub submit` 的入队动作。默认只 [`yq_hub::manager::Manager::enqueue_task`]；
 /// `--wait` 才对这一条尚未开始的 queued 任务调用
-/// [`Manager::drive_unstarted_task`]。
+/// [`yq_hub::manager::Manager::drive_unstarted_task`]。
 async fn submit_hub_request(
     manager: &yq_hub::Manager,
     request: yq_hub::SubmitRequest,

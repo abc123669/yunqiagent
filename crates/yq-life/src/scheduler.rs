@@ -140,7 +140,7 @@ pub fn local_minute_of_day(now_utc: DateTime<Utc>) -> u32 {
 /// 门禁输入快照（全部来自 store/config 的确定性状态；**先过门禁再碰模型**）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct GateInput {
-    /// config [life].enabled
+    /// config `[life].enabled`
     pub enabled: bool,
     /// 生效模式（DB rhythm 'mode' 优先于 config）
     pub mode: LifeMode,

@@ -1,17 +1,3 @@
-# ═══════════════════════════════════════════════════════════════
-#  yunqiagent —— workspace 根清单
-#  阶段一成员：yq-db / yq-memory / yq-cli
-#  后续阶段（预留）：
-#    yq-core      Agent 循环、5 工具、子代理、自我审查
-#    yq-tui       ratatui 全屏界面
-#    yq-heartbeat 非阻塞心跳调度
-#    yq-onebot    OneBot11 协议层
-#    yq-qq        QQ 业务层（路由、权限、格式）
-#    yq-plugin    wasmtime + 外部进程宿主
-#    yq-mcp       MCP client（仅客户端）
-#    yq-llm       模型路由、流式、KV-cache 友好组装
-# ═══════════════════════════════════════════════════════════════
-
 [workspace]
 resolver = "3"
 default-members = ["crates/yq-local"]

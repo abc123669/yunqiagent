@@ -31,10 +31,9 @@ pub(crate) fn contain(command: &mut Command) {
 pub(crate) fn kill_group(pid: u32) {
     #[cfg(unix)]
     {
-        // SAFETY: 负 pid 表示「该进程组」；进程组由 contain() 在 spawn 前建立，
-        // 组长就是这个子进程，因此这个组只包含它和它的后代。
         if let Ok(pid) = i32::try_from(pid) {
             if pid > 0 {
+                // SAFETY: contain() made this child the leader of its own process group.
                 unsafe {
                     libc::kill(-pid, libc::SIGKILL);
                 }

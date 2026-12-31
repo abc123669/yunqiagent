@@ -1326,7 +1326,7 @@ impl LlmClient {
 
     /// 非流式补全（**同档重试 + 降级链**）。
     ///
-    /// 每一档先做有上限的瞬时错误重试（见 [`Self::send_with_retry`]），再按错误正文决定是否
+    /// 每一档先做有上限的瞬时错误重试（见 `Self::send_with_retry`），再按错误正文决定是否
     /// 切下一档。401 仅在后续候选使用不同 API key 时切换；权限与安全拒绝立即返回。
     pub async fn complete(&self, request: ChatRequest) -> Result<ChatResponse, LlmError> {
         let mut budget = RequestBudget::new(MAX_TOTAL_ATTEMPTS_PER_CALL);

@@ -1,23 +1,5 @@
-//! 系统健康监控 —— 长跑服务的地基
-//!
-//! 参考 Hermes 的 `gateway/memory_monitor.py` 与 `gateway/restart_loop_guard.py`。
-//!
-//! ## 为什么需要这两个
-//!
-//! **1. 内存监控**（[`MemoryMonitor`]）
-//!
-//! 长跑进程会随缓存累积而慢慢吃内存（agent 实例、会话记录、工具 schema、
-//! 向量缓存……）。单条日志看不出泄漏，**只有把 RSS 观测成时间序列才能发现**。
-//! 本模块定时打一条 grep 友好的 `[MEMORY]` 行，便于事后画曲线。
-//!
-//! **2. 启动循环守卫**（[`RestartGuard`]）
-//!
-//! systemd `Restart=always` 遇上"启动即崩"的逻辑会变成**每几秒重启一次的死循环**，
-//! 而且每轮都会重跑致崩的那段代码，人还没介入机器已经空转半天。
-//! 本模块持久化记录每次启动的时间戳，检测到短窗口内启动过于频繁时
-//! **判定为崩溃循环**，让调用方跳过「会致崩的恢复动作」，从而打破循环。
-//!
-//! 两者都遵循**fail-open** 原则：自身出错绝不影响主服务。
+//! [`spawn_memory_monitor`] 定期记录 RSS，[`RestartGuard`] 在短时间内反复重启时跳过恢复。
+//! 监控和启动记录失败时仍允许主服务运行。
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};

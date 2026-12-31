@@ -335,6 +335,6 @@ async fn chat(
         "未收到完整的非空模型回复"
     );
     // Buffer the reply until a recheck commits it; concurrent forget cannot resurrect the turn.
-    store.commit(profile, session, &snapshot, input, &result)?;
+    store.commit(snapshot, &result)?;
     Ok(result)
 }

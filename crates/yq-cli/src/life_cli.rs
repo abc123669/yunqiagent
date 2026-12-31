@@ -141,10 +141,10 @@ pub enum LifeAction {
     /// 查看心迹状态：配置生效值 + 今日预算用量
     Status,
 
-    /// 开启心迹（改写 [life].enabled = true；重启 serve 后生效）
+    /// 开启心迹（改写 `[life].enabled` = true；重启 serve 后生效）
     Enable,
 
-    /// 关闭心迹（改写 [life].enabled = false；重启 serve 后生效）
+    /// 关闭心迹（改写 `[life].enabled` = false；重启 serve 后生效）
     Disable,
 
     /// 今天的活动日志（"今天做了什么"）
