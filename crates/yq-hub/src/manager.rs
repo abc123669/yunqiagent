@@ -654,22 +654,10 @@ impl Manager {
         // 这样“本地断流但远端仍运行”的适配器不会把任务伪装成 cancelled。
         let active = self.active.lock().await.get(&task_id).cloned();
         let Some(run) = active else {
-            // 不在本机执行协程中：queued 可直接取消；终态幂等 false。
-            let status = self.store.task_status(task_id).await?;
-            return match status {
-                Some(TaskStatus::Queued) => {
-                    self.store
-                        .set_task_status(
-                            task_id,
-                            TaskStatus::Cancelled,
-                            None,
-                            Some("cancelled before start".into()),
-                        )
-                        .await?;
-                    Ok(true)
-                }
-                _ => Ok(false),
-            };
+            // A queued task may already be claimed by another Hub between
+            // reading its status and writing cancelled. Only cancel an untouched
+            // queue entry; the store serializes this with execution claims.
+            return self.store.cancel_unstarted_queued(task_id).await;
         };
         let Some(adapter) = self.adapter_for(&run.executor) else {
             tracing::warn!(
@@ -715,9 +703,9 @@ impl Manager {
             return Ok(false);
         }
         self.active.lock().await.remove(&task_id);
-        // 执行协程看到终态后也会尝试落 cancelled；这里的抢先写入是良性的
-        // （非法转移会被 store 状态机拒绝）。
-        let _ = self
+        // A supervisor may win the terminal write while the adapter stops.
+        // A successful or failed terminal is never reported as cancelled.
+        match self
             .store
             .set_task_status(
                 task_id,
@@ -725,8 +713,14 @@ impl Manager {
                 None,
                 Some("cancelled by hub client".into()),
             )
-            .await;
-        Ok(true)
+            .await
+        {
+            Ok(()) => Ok(true),
+            Err(StoreError::IllegalTransition { from, .. }) => {
+                Ok(from == TaskStatus::Cancelled.as_str())
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// seq 游标读事件（hub_task_events 真相源）。

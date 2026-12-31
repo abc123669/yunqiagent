@@ -1,0 +1,309 @@
+{
+  "native_personal_build": {
+    "commit": "ac44a02cdfe0368e2faefd25f0852dd1e0d1163d",
+    "machine": "x86_64",
+    "system": "Linux",
+    "rustc": "rustc 1.90.0 (1159e78c4 2025-09-14)",
+    "cargo": "cargo 1.90.0 (840b83a10 2025-07-30)",
+    "profile": "dev",
+    "target_triple": "x86_64-unknown-linux-gnu",
+    "tracked_dirty": false,
+    "untracked_dirty": false,
+    "cache": "empty-target/prefetched-registry",
+    "package": "yq-local",
+    "binary": "yunqiagent-local",
+    "jobs": 3,
+    "command": [
+      "cargo",
+      "build",
+      "--offline",
+      "--locked",
+      "--jobs",
+      "3",
+      "--profile",
+      "dev",
+      "-p",
+      "yq-local",
+      "--bin",
+      "yunqiagent-local",
+      "--target",
+      "x86_64-unknown-linux-gnu",
+      "--message-format=json-render-diagnostics"
+    ],
+    "seconds": 80.846,
+    "exit": 0,
+    "stopped": null,
+    "dependency_graph_packages": 154,
+    "target_before_bytes": 0,
+    "target_after_bytes": 392230494,
+    "sampled_peak_target_bytes": 392230494,
+    "target_measurement": "logical bytes, unique file IDs",
+    "artifact": "x86_64-unknown-linux-gnu/debug/yunqiagent-local",
+    "binary_bytes": 18867224,
+    "binary_sha256": "e89adf99ac5bf8b86d96dd3653d72cae8eafee5cf97a76e037d2eb99e4380106",
+    "build_overrides": {},
+    "github_revision": "5838a1c49ecfc04b57705cf994a0d29ae9a7e638"
+  },
+  "idle_personal": {
+    "personal_idle": {
+      "Rss_KiB": 12224,
+      "Pss_KiB": 11454
+    }
+  },
+  "recall_2002": {
+    "persisted_memories": 2002,
+    "filler": 2000,
+    "profiles": 2,
+    "observed_requests": 4,
+    "two_char_recall": "2/2",
+    "missing_query_controls": "2/2",
+    "cross_profile_markers": 0,
+    "process_start_to_mock_reply_ms": [
+      119.83,
+      117.13,
+      116.73,
+      119.92
+    ],
+    "root_database_bytes_after_clean_close": 880640
+  },
+  "personal_llvm_coverage": {
+    "source_files": {
+      "crates/yq-llm/src/client.rs": {
+        "lines": {
+          "count": 542,
+          "covered": 227
+        },
+        "functions": {
+          "count": 42,
+          "covered": 17
+        },
+        "regions": {
+          "count": 786,
+          "covered": 321
+        }
+      },
+      "crates/yq-llm/src/client/framing.rs": {
+        "lines": {
+          "count": 63,
+          "covered": 31
+        },
+        "functions": {
+          "count": 8,
+          "covered": 4
+        },
+        "regions": {
+          "count": 87,
+          "covered": 42
+        }
+      },
+      "crates/yq-llm/src/client/response.rs": {
+        "lines": {
+          "count": 128,
+          "covered": 40
+        },
+        "functions": {
+          "count": 22,
+          "covered": 10
+        },
+        "regions": {
+          "count": 185,
+          "covered": 54
+        }
+      },
+      "crates/yq-llm/src/client/retry.rs": {
+        "lines": {
+          "count": 439,
+          "covered": 245
+        },
+        "functions": {
+          "count": 34,
+          "covered": 13
+        },
+        "regions": {
+          "count": 399,
+          "covered": 141
+        }
+      },
+      "crates/yq-llm/src/config.rs": {
+        "lines": {
+          "count": 224,
+          "covered": 94
+        },
+        "functions": {
+          "count": 20,
+          "covered": 9
+        },
+        "regions": {
+          "count": 273,
+          "covered": 113
+        }
+      },
+      "crates/yq-llm/src/types.rs": {
+        "lines": {
+          "count": 333,
+          "covered": 145
+        },
+        "functions": {
+          "count": 46,
+          "covered": 24
+        },
+        "regions": {
+          "count": 472,
+          "covered": 196
+        }
+      },
+      "crates/yq-local/src/lib.rs": {
+        "lines": {
+          "count": 210,
+          "covered": 164
+        },
+        "functions": {
+          "count": 15,
+          "covered": 12
+        },
+        "regions": {
+          "count": 391,
+          "covered": 283
+        }
+      },
+      "crates/yq-local/src/life.rs": {
+        "lines": {
+          "count": 264,
+          "covered": 253
+        },
+        "functions": {
+          "count": 18,
+          "covered": 18
+        },
+        "regions": {
+          "count": 497,
+          "covered": 453
+        }
+      },
+      "crates/yq-local/src/main.rs": {
+        "lines": {
+          "count": 5,
+          "covered": 5
+        },
+        "functions": {
+          "count": 2,
+          "covered": 2
+        },
+        "regions": {
+          "count": 6,
+          "covered": 6
+        }
+      },
+      "crates/yq-local/src/reflection.rs": {
+        "lines": {
+          "count": 310,
+          "covered": 280
+        },
+        "functions": {
+          "count": 30,
+          "covered": 27
+        },
+        "regions": {
+          "count": 508,
+          "covered": 404
+        }
+      },
+      "crates/yq-local/src/store.rs": {
+        "lines": {
+          "count": 368,
+          "covered": 350
+        },
+        "functions": {
+          "count": 33,
+          "covered": 33
+        },
+        "regions": {
+          "count": 771,
+          "covered": 665
+        }
+      },
+      "crates/yq-local/src/task.rs": {
+        "lines": {
+          "count": 305,
+          "covered": 295
+        },
+        "functions": {
+          "count": 28,
+          "covered": 28
+        },
+        "regions": {
+          "count": 586,
+          "covered": 509
+        }
+      },
+      "crates/yq-redact/src/lib.rs": {
+        "lines": {
+          "count": 366,
+          "covered": 22
+        },
+        "functions": {
+          "count": 36,
+          "covered": 3
+        },
+        "regions": {
+          "count": 641,
+          "covered": 38
+        }
+      },
+      "crates/yq-redact/src/text.rs": {
+        "lines": {
+          "count": 17,
+          "covered": 4
+        },
+        "functions": {
+          "count": 3,
+          "covered": 1
+        },
+        "regions": {
+          "count": 33,
+          "covered": 6
+        }
+      }
+    },
+    "totals": {
+      "lines": {
+        "count": 3574,
+        "covered": 2155,
+        "percent": 60.3
+      },
+      "functions": {
+        "count": 337,
+        "covered": 201,
+        "percent": 59.64
+      },
+      "regions": {
+        "count": 5635,
+        "covered": 3231,
+        "percent": 57.34
+      }
+    },
+    "commit": "2e8f264889e1d98006e9b47fb2ca224404a37d45",
+    "scope": "personal-native-tests",
+    "rustc": "rustc 1.90.0 (1159e78c4 2025-09-14)\nbinary: rustc\ncommit-hash: 1159e78c4747b02ef996e55082b704c09b970588\ncommit-date: 2025-09-14\nhost: x86_64-unknown-linux-gnu\nrelease: 1.90.0\nLLVM version: 20.1.8\n",
+    "profile_count": 110,
+    "github_revision": "135eb1cdc79930deb01194f4cba74221b840a111"
+  },
+  "mutation_smoke": {
+    "commit": "2e8f264889e1d98006e9b47fb2ca224404a37d45",
+    "mutations": [
+      {
+        "mutation": "skip_report_approval",
+        "status": "killed",
+        "test": "model_proposed_report_requires_human_approval_and_verifies_actual_sources_after_restart"
+      },
+      {
+        "mutation": "skip_stale_generation_fence",
+        "status": "killed",
+        "test": "forget_during_model_request_rejects_stale_reply_and_invalid_finish_is_not_saved"
+      }
+    ],
+    "seconds": 142.51,
+    "scope": "two source mutants, not whole-project mutation coverage",
+    "github_revision": "135eb1cdc79930deb01194f4cba74221b840a111"
+  }
+}

@@ -309,6 +309,9 @@ pub trait HubStore: Send + Sync {
         result: Option<Value>,
         error: Option<String>,
     ) -> Result<(), StoreError>;
+    /// Cancel a queued task only before any executor has claimed it. A competing
+    /// claim or terminal write is a normal false result, not an illegal transition.
+    async fn cancel_unstarted_queued(&self, id: Uuid) -> Result<bool, StoreError>;
     /// 路由回填：不改状态机，仅写 `executor` 列 + 把决策 JSON 合并进
     /// `payload.routing`（`hub_tasks` 无 reason/score 列且迁移不可改；
     /// 列存在 → 选中执行器直接填 executor，完整中文理由走 payload 与
@@ -582,6 +585,32 @@ impl HubStore for PgStore {
             from: current.status.as_str().to_string(),
             to: status.as_str().to_string(),
         })
+    }
+
+    async fn cancel_unstarted_queued(&self, id: Uuid) -> Result<bool, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        // Use the same row lock as claim_unstarted_in_tx. Read the execution row
+        // after acquiring it, so a claim committed while we waited is visible.
+        let status: Option<String> =
+            sqlx::query_scalar("SELECT status FROM hub_tasks WHERE id=$1 FOR UPDATE")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if status.as_deref() != Some(TaskStatus::Queued.as_str()) {
+            return Ok(false);
+        }
+        let affected = sqlx::query(
+            "UPDATE hub_tasks SET status='cancelled', error='cancelled before start',
+                 updated_at=now(), finished_at=now()
+             WHERE id=$1 AND status='queued'
+               AND NOT EXISTS(SELECT 1 FROM hub_executions WHERE task_id=$1)",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        tx.commit().await?;
+        Ok(affected == 1)
     }
 
     async fn append_event(
@@ -1335,6 +1364,25 @@ impl HubStore for InMemoryStore {
         }
         row.updated_at = now;
         Ok(())
+    }
+
+    async fn cancel_unstarted_queued(&self, id: Uuid) -> Result<bool, StoreError> {
+        let mut state = self.state.lock().expect("store lock");
+        if state.executions.values().any(|row| row.task_id == id) {
+            return Ok(false);
+        }
+        let Some(row) = state.tasks.get_mut(&id) else {
+            return Ok(false);
+        };
+        if row.status != TaskStatus::Queued {
+            return Ok(false);
+        }
+        let now = Utc::now();
+        row.status = TaskStatus::Cancelled;
+        row.error = Some("cancelled before start".into());
+        row.updated_at = now;
+        row.finished_at = Some(now);
+        Ok(true)
     }
 
     async fn append_event(
