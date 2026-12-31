@@ -14,14 +14,43 @@ concurrency:
 
 jobs:
   check:
-    name: fmt + clippy + test
+    name: Code and executable contracts
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: Swatinem/rust-cache@v2
+      # The published baseline must not be taken from a file in the candidate.
+      - name: Preserve published migration history
+        env:
+          BASE_REV: ${{ github.event.pull_request.base.sha || github.event.before || 'origin/main' }}
+        run: |
+          if [[ "$BASE_REV" == 0000000000000000000000000000000000000000 ]]; then BASE_REV=origin/main; fi
+          python3 scripts/migration_history.py "$BASE_REV"
       - run: bash scripts/quality.sh
-      - name: WASM
+      - name: WASM opt-in
         run: |
           rustup toolchain install 1.97.0 --profile minimal
           cargo +1.97.0 test --locked -p yq-plugin --features wasm
+  personal-native:
+    name: Personal native / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked -p yq-local
+      - run: cargo clippy --locked -p yq-local --all-targets -- -D warnings
+  local-mutations:
+    name: Approval and privacy mutation checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 -B scripts/mutation_local.py --jobs 3 --timeout 300

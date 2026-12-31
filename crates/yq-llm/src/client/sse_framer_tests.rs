@@ -282,3 +282,30 @@ fn newline_scan_is_linear_not_quadratic() {
         ok_framer.scan_steps()
     );
 }
+
+#[test]
+fn one_large_chunk_does_not_shift_or_copy_every_line_into_pending_buffer() {
+    let complete = "data: 内容\r\n".repeat(5_000);
+    let mut framer = SseFramer::new(64, 64);
+    let chunk = format!("{complete}尾");
+    let lines = framer.push(chunk.as_bytes()).unwrap();
+    assert_eq!(lines.len(), 5_000);
+    assert!(lines.iter().all(|line| line == "data: 内容"));
+    assert_eq!(framer.copied_bytes(), "尾".len());
+    assert_eq!(framer.scan_steps(), chunk.len());
+    assert_eq!(framer.push("巴\n".as_bytes()).unwrap(), ["尾巴"]);
+    assert_eq!(framer.copied_bytes(), "尾巴".len());
+    assert_eq!(framer.pending_len(), 0);
+}
+
+#[test]
+fn oversized_partial_line_is_rejected_before_copying_it() {
+    let mut framer = SseFramer::new(64, 128);
+    framer.push(b"prefix").unwrap();
+    assert!(matches!(
+        framer.push(&[b'x'; 60]),
+        Err(SseFramingError::BufferOverflow { limit: 64 })
+    ));
+    assert_eq!(framer.copied_bytes(), 6);
+    assert_eq!(framer.pending_len(), 6);
+}

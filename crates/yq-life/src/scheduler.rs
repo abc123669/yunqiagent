@@ -1,12 +1,4 @@
-//! 唤醒调度：ticker（90min ± 20% 抖动，种子=当日+序号，可测）、
-//! wake_id 推导（计划时刻取整分钟 → 重启重放同键）、确定性门禁（纯函数）。
-//!
-//! 抖动不用 RNG：`hash(当日序号, 唤醒序号)` 的固定映射。同一天的第 n 拍
-//! 永远落在同一分钟——崩溃重启后 ticker 重算出的计划时刻与库中 wake_id
-//! 对得上，"重启不重放"验收条由此成立（对照 worker 教训：interval 一律
-//! `MissedTickBehavior::Delay`，积压不连发）。
-
-#![allow(clippy::unnecessary_cast)]
+//! Deterministic wake policy and local-day budget boundaries.
 
 use chrono::{DateTime, Local, NaiveDate, TimeZone, Timelike, Utc, format::SecondsFormat};
 use uuid::Uuid;
@@ -33,9 +25,7 @@ pub const LIFE_WAKE_NAMESPACE: Uuid = Uuid::from_bytes([
 
 /// wake_id = UUIDv5(LIFE_WAKE_NAMESPACE, 计划分钟 RFC3339)。
 /// 同一计划分钟 → 同键（幂等）；不同分钟 → 不同键。
-/// **手写 v5**（sha1 直接混合）：WSL 离线 vendor 环境无 uuid 的 v5 feature
-/// 依赖（sha1_smol 不在 vendor 清单），本 crate 用已 vendor 的 `sha1` 完成
-/// RFC-4122 v5 算法；输入全部 ASCII，与官方实现逐字节等价。
+/// Keep existing persisted wake IDs stable.
 pub fn wake_id_for(planned_at: DateTime<Utc>) -> Uuid {
     let floored = floor_minute(planned_at);
     uuid_v5(
@@ -132,7 +122,7 @@ pub(crate) fn local_day_bounds<Tz: TimeZone>(
 /// 本地时区的当日分钟数（勿扰窗判断用）。
 pub fn local_minute_of_day(now_utc: DateTime<Utc>) -> u32 {
     let lt = now_utc.with_timezone(&Local);
-    (lt.hour() * 60 + lt.minute()) as u32
+    lt.hour() * 60 + lt.minute()
 }
 
 // ───────────────────────────── 确定性门禁（纯函数） ─────────────────────────────

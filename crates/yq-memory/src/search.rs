@@ -1,44 +1,9 @@
-//! RRF 混合检索（SPEC 第七节）
+//! Hybrid memory retrieval by vector, full-text, recency, and CJK bigrams.
 //!
-//! 四路召回 → Reciprocal Rank Fusion 融合 → top-K：
-//!
-//! | 路 | 信号 | 说明 |
-//! |---|---|---|
-//! | 向量路 | pgvector HNSW 余弦距离 | embedding 为空时该路无贡献 |
-//! | 全文路 | tsvector + GIN | 官方镜像无 zhparser，用 `simple` 配置占位 |
-//! | 时间路 | 时间衰减 × importance | 让新鲜、重要的记忆优先 |
-//! | 子串路 | Rust 侧字符 bigram 重叠率 | **中文可用**，不依赖 PG 扩展（见下） |
-//!
-//! 融合公式（RRF，k 取 60）：
-//! ```text
-//! score(d) = Σ_over_rankers  weight_i / (k + rank_i(d))
-//! ```
-//!
-//! **设计要点**：打分是**纯函数**（`rrf_fuse` / `bigrams` /
-//! `substring_overlap_score`），不碰数据库，因此可完整单测；
-//! SQL 只负责取各路候选，融合在 Rust 侧完成，
-//! 从而避免把复杂加权写死在 SQL 里（难测、难改）。
-//!
-//! ## 中文全文检索为什么是坏的，以及第四路为什么存在
-//!
-//! 实测：官方 pgvector 镜像不含 zhparser / pg_trgm，`to_tsvector('simple',
-//! '用户偏好设置')` 把整句中文当作**一个词元**，于是
-//! `fts @@ plainto_tsquery('simple','用户')` 恒为 false —— 全文路对中文完全失效。
-//! 在向量路也没有 embedding 写入的现状下，检索实际退化为纯时间排序。
-//!
-//! 第四路（子串路）不依赖任何 PG 扩展：把最近 [`CJK_SUBSTRING_WINDOW`] 行
-//! 拉进 Rust，用字符 bigram 集合的重叠率打分并参与 RRF 融合。重叠率按词元
-//! **稀有度加权**（[`token_idf`]）：窗口里几乎每条都有的词元（「用户」「设置」）
-//! 权重低，只出现在少数几条上的词元（「暗色主题」）权重高 —— 否则泛泛而谈的
-//! 记录会把真正相关的那条挤下去。
-//!
-//! **上限与替换点**：`CJK_SUBSTRING_WINDOW = 500`（按 id 倒序的窗口扫描）
-//! 在个人记忆量级（< 1 万行）足够；更早/更冷的记录可能漏召。
-//! TODO(阶段四): 一旦镜像装上 zhparser 或 pg_trgm，应把本路替换为服务端
-//! `to_tsvector('chinese_zh', ...)` / `content %% $1` 索引查询，删掉
-//! [`substring_overlap_score`] 与 [`CJK_SUBSTRING_WINDOW`]（窗口扫描随数据量
-//! 增长会成为瓶颈）。切换点集中在 [`Searcher::search`] 里 `substring_ranks`
-//! 一处，其余融合逻辑无需改动。
+//! PostgreSQL's default text search tokenizer does not segment Chinese. The
+//! application scores a bounded recent window with IDF-weighted bigrams,
+//! avoiding a dependency on additional database extensions. Older memories
+//! outside the window may require a vector or full-text match.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -55,11 +20,7 @@ pub const PER_ROUTE_LIMIT: i64 = 50;
 /// 时间衰减半衰期（天）。
 pub const DECAY_HALF_LIFE_DAYS: f64 = 30.0;
 
-/// 子串路（第四路）扫描窗口：按 id 倒序拉最近这么多行进 Rust 打分。
-///
-/// 500 行在个人记忆量级（< 1 万）足够覆盖常用记录；上限之外更旧的记录
-/// 可能漏召 —— 装上 zhparser/pg_trgm 后应改用服务端索引查询替换本路
-/// （见模块头的 TODO(阶段四)）。
+/// Maximum recent-memory candidates for the CJK substring route.
 pub const CJK_SUBSTRING_WINDOW: i64 = 500;
 
 /// 四路权重（向量 / 全文 / 时间 / 子串）。
@@ -175,12 +136,7 @@ where
         .collect()
 }
 
-/// 一条 RRF 融合结果。
-///
-/// 四枚名次用 `Option` 表示「该路未命中此文档」——这是可解释性的关键：
-/// 排查「为什么这条排在前面」时，需要能看出它是多路通吃还是单路独中。
-/// 用结构体而非元组，是因为元组里多个同型 `Option<usize>` 一旦写错顺序
-/// 编译器抓不到，命名字段把这类错误变成编译错误。
+/// Fused score and per-route ranks; absent ranks indicate no match.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FusedDoc {
     /// 记忆 id
@@ -525,8 +481,7 @@ impl Searcher {
     ) -> Result<Vec<SearchRow>, MemoryError> {
         // 四路各自取 top-N，用 UNION ALL 合并成一次往返。
         // 每行带 route 标记（0=向量 1=全文 2=时间 3=子串窗口），Rust 侧分路排名。
-        // 注意：SELECT 列表里不出现 numeric 表达式（结果集只取原始列），
-        // 行号用窗口函数生成 int8 —— 规避 aarch64 pgvector 镜像的缺陷。
+        // Preserve the declared float and int8 result types for SQLx decoding.
         let rows = sqlx::query_as::<_, SearchRow>(
             r#"
             WITH vec AS (

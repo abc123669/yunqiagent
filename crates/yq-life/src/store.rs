@@ -1,22 +1,7 @@
-//! 009 七表（+life_wake_state）读写层。
+//! Persistence for Life activities, budget, threads, and delivery state.
 //!
-//! SQL 全部运行期 `sqlx::query` / `query_as`，**不用编译期宏**（无 DATABASE_URL
-//! 时编译会挂，对齐 yq-hub::store 现有做法）。
-//!
-//! ## 列选择纪律（arm pgvector SIGSEGV 教训，硬性）
-//!
-//! 所有 SELECT **只取显式普通列**，绝不 SELECT 表达式列 / 聚合表达式
-//! （MAX/COUNT/CAST/COALESCE 等）作为结果集返回列——aarch64 pgvector 镜像上
-//! numeric 返回路径有 SIGSEGV 缺陷。需要"最大值/计数"语义时用
-//! `ORDER BY 普通列 DESC LIMIT 1` 取回普通列，或由应用侧累加。
-//! INSERT/UPDATE 的 SET 表达式不受此约束影响（不返回结果集）。
-//!
-//! ## 幂等
-//!
-//! `life_activities` 崩溃重放幂等靠 009 的 UNIQUE 表达式索引
-//! `(wake_id, COALESCE(thread_id, 哨兵uuid), kind)`：写 activity 走
-//! `ON CONFLICT DO NOTHING`，返回 rows_affected=0 即"该 wake 已处理过"，
-//! 调度器据此跳过重放（`insert_activity` 返回 Option）。
+//! Activity writes use the persisted wake identity. Explicit result columns
+//! avoid decoding unsupported numeric aggregates on older arm64 PG images.
 
 use chrono::{DateTime, NaiveDate, Utc};
 use sqlx::PgPool;

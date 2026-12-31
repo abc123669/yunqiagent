@@ -10,8 +10,6 @@
 //! 无库无网可测：提示组装（`build_messages`）与解析（`parse_decision`）
 //! 与校验（`validate`）全是纯函数。
 
-#![allow(clippy::let_unit_value)]
-
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
@@ -110,17 +108,17 @@ pub fn build_user_prompt(ctx: &PlannerContext) -> String {
         );
     }
 
-    let _ = s.push_str("INTERESTS（按权重）：\n");
+    s.push_str("INTERESTS（按权重）：\n");
     if ctx.interests.is_empty() {
-        let _ = s.push_str("（无）\n");
+        s.push_str("（无）\n");
     }
     for i in ctx.interests.iter().take(8) {
         let _ = writeln!(s, "- {}（{}/{:.2}）", i.topic, i.kind.as_str(), i.weight);
     }
 
-    let _ = s.push_str("OPEN THREADS：\n");
+    s.push_str("OPEN THREADS：\n");
     if ctx.threads.is_empty() {
-        let _ = s.push_str("（无）\n");
+        s.push_str("（无）\n");
     }
     let mut observation_slots = 4usize;
     for t in ctx.threads.iter().take(8) {
@@ -143,9 +141,9 @@ pub fn build_user_prompt(ctx: &PlannerContext) -> String {
         }
     }
 
-    let _ = s.push_str("RECENT ACTIVITIES（新→旧）：\n");
+    s.push_str("RECENT ACTIVITIES（新→旧）：\n");
     if ctx.recent.is_empty() {
-        let _ = s.push_str("（无）\n");
+        s.push_str("（无）\n");
     }
     for a in ctx.recent.iter().rev().take(12) {
         let _ = writeln!(
