@@ -299,7 +299,7 @@ pub fn build_compaction_prompt(
     body.push_str(&format!("目标输出版本：Epoch {}\n\n", plan.next_epoch));
     if let Some(prev) = &plan.previous_summary {
         body.push_str("【既有滚动摘要（必须保留其中的持久结论、偏好与未完承诺）】\n");
-        body.push_str(&clip_chars(prev, 1800));
+        body.push_str(&clip_chars(prev, max_summary_chars.max(256)));
         body.push_str("\n\n");
     }
     body.push_str("【本次待归档对话片段】\n");
@@ -329,7 +329,10 @@ pub fn deterministic_fallback_compact(plan: &CompactionPlan, max_summary_chars: 
     let mut recent_tail = Vec::new();
 
     if let Some(prev) = &plan.previous_summary {
-        conclusions.push(format!("继承早期摘要：{}", clip_chars(prev, 420)));
+        conclusions.push(format!(
+            "继承早期摘要：{}",
+            clip_chars(prev, (max_summary_chars / 2).max(420))
+        ));
     }
 
     for msg in &plan.evicted_messages {
@@ -485,6 +488,74 @@ pub fn apply_compaction_result(
         after_tokens,
         used_llm,
     }
+}
+
+/// LLM 摘要请求应给的 max_tokens：与字数封顶对齐。
+///
+/// 中文约 0.70 token/字，但标题、路径、英文混排会更高；按 1 token/字
+/// 再加固定余量，避免 2800 字封顶却只给 900 token 必然截断。
+pub fn summary_max_tokens(max_summary_chars: usize) -> u32 {
+    (max_summary_chars.saturating_add(256)).clamp(512, 8192) as u32
+}
+
+/// 验收 LLM 摘要：截断（finish_reason=length）、过短、或缺结构小节的
+/// 半成品不得替换原文，应降级确定性摘要。
+pub fn validate_llm_summary(
+    text: &str,
+    finish_reason: Option<&str>,
+    _max_summary_chars: usize,
+) -> bool {
+    if matches!(finish_reason, Some("length") | Some("content_filter")) {
+        return false;
+    }
+    let trimmed = text.trim();
+    if trimmed.chars().count() < 100 {
+        return false;
+    }
+    let sections = [
+        "核心结论与决策",
+        "未完事项与承诺",
+        "用户偏好与情绪脉络",
+        "关键工具与验证证据",
+        "实体与上下文锚点",
+        "近期话题过渡",
+    ];
+    sections.iter().filter(|h| trimmed.contains(**h)).count() >= 3
+}
+
+/// 把历史裁到 `window` 条以内，但**不静默丢弃**被裁段：
+/// 被裁消息先经确定性摘要合并进滚动 Epoch 头，再保留尾部。
+/// 这修复了短消息永远达不到 token 压缩线、80 条窗口直接 drain 的问题。
+pub fn trim_history_to_window(history: &[Message], window: usize) -> Vec<Message> {
+    let window = window.max(4);
+    if history.len() <= window {
+        return history.to_vec();
+    }
+    let (prev_epoch, previous_summary, header_len) = match parse_existing_epoch(history) {
+        Some((ep, body, len)) => (ep, Some(body), len),
+        None => (0, None, 0),
+    };
+    let tail_keep = window.saturating_sub(2).max(2);
+    let raw_start = history.len().saturating_sub(tail_keep).max(header_len);
+    let start = repair_tool_group_boundary(history, raw_start);
+    if start <= header_len || start >= history.len() {
+        // 边界修复吃掉了全部尾部等极端情况：保留头部+最近两条，仍不静默全丢。
+        let mut out = history[..header_len].to_vec();
+        out.extend_from_slice(&history[history.len().saturating_sub(2)..]);
+        return out;
+    }
+    let plan = CompactionPlan {
+        next_epoch: prev_epoch.saturating_add(1),
+        previous_summary,
+        evicted_messages: history[header_len..start].to_vec(),
+        retained_tail: history[start..].to_vec(),
+        before_tokens: estimate_messages_tokens(history),
+        target_tokens: 0,
+        emergency: false,
+    };
+    let max_chars = CompactionConfig::default().max_summary_chars;
+    let summary = deterministic_fallback_compact(&plan, max_chars);
+    apply_compaction_result(plan, summary, 0, 0, max_chars, false).messages
 }
 
 fn clip_chars(text: &str, max_chars: usize) -> String {
@@ -676,5 +747,36 @@ mod tests {
         let emergency = plan_compaction(&hist, 20, 0, &cfg, true).expect("紧急模式应强制规划");
         assert!(emergency.emergency);
         assert!(emergency.retained_tail.len() <= 5);
+    }
+
+    #[test]
+    fn trim_window_summarizes_evicted_instead_of_silent_drain() {
+        let mut hist = vec![
+            Message::user("记住：我的猫叫年糕，以后别叫错。"),
+            Message::assistant("已记住，年糕。"),
+        ];
+        for i in 0..90 {
+            hist.push(Message::user(format!("闲聊 {i}")));
+            hist.push(Message::assistant(format!("回复 {i}")));
+        }
+        let trimmed = trim_history_to_window(&hist, 80);
+        assert!(trimmed.len() <= 80, "len={}", trimmed.len());
+        let (epoch, body, _) = parse_existing_epoch(&trimmed).expect("应生成滚动摘要头");
+        assert_eq!(epoch, 1);
+        assert!(body.contains("年糕"), "被裁事实应进摘要: {body}");
+    }
+
+    #[test]
+    fn summary_tokens_align_with_char_cap_and_validation_rejects_truncation() {
+        assert!(summary_max_tokens(2800) >= 2800);
+        let good = "### 核心结论与决策\n- 已决定用年糕这个名字，并保留全部路径与数字证据。\n### 未完事项与承诺\n- 明天继续检查记忆召回与压缩日志，确认没有静默裁剪。\n### 用户偏好与情绪脉络\n- 喜欢简短直接的汇报，不喜欢重复免责声明和仪式化开场。";
+        assert!(validate_llm_summary(good, Some("stop"), 2800));
+        assert!(!validate_llm_summary(good, Some("length"), 2800));
+        assert!(!validate_llm_summary("太短", Some("stop"), 2800));
+        assert!(!validate_llm_summary(
+            &"无结构".repeat(60),
+            Some("stop"),
+            2800
+        ));
     }
 }

@@ -21,7 +21,7 @@ pub const PER_ROUTE_LIMIT: i64 = 50;
 pub const DECAY_HALF_LIFE_DAYS: f64 = 30.0;
 
 /// Maximum recent-memory candidates for the CJK substring route.
-pub const CJK_SUBSTRING_WINDOW: i64 = 500;
+pub const CJK_SUBSTRING_WINDOW: i64 = 2000;
 
 /// 四路权重（向量 / 全文 / 时间 / 子串）。
 #[derive(Debug, Clone, Copy)]
@@ -300,6 +300,30 @@ pub fn bigrams(s: &str) -> Vec<String> {
     out
 }
 
+/// 子串路 SQL 预过滤的 LIKE 模式（纯函数）：任一查询 bigram 命中即可
+/// 进入候选窗口，老记忆不再因滑出最近 N 条而永久不可见。
+/// 转义 LIKE 元字符；去重并封顶 32 个模式，防长查询拖垮 SQL。
+pub fn substring_like_patterns(query: &str) -> Vec<String> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    for token in bigrams(query) {
+        if !token.chars().next().is_some_and(is_cjk) {
+            continue;
+        }
+        if seen.insert(token.clone()) {
+            let escaped = token
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_");
+            out.push(format!("%{escaped}%"));
+            if out.len() >= 32 {
+                break;
+            }
+        }
+    }
+    out
+}
+
 /// BM25-lite 长度惩罚的下限：命中一半词元时仍有 0.5 的归一。
 ///
 /// 分母用 `(|query| + |candidate|) / 2`（均值）而不是 candidate 全长：
@@ -471,7 +495,7 @@ impl Searcher {
     ///
     /// 说明：向量路需要查询向量；当 `query_vec` 为 `None` 时该路返回空，
     /// 融合自动退化（embedding 尚未写入时的正常状态）。
-    /// 子串路（route 3）只按 id 倒序取最近 [`CJK_SUBSTRING_WINDOW`] 行，
+    /// 子串路（route 3）先在 SQL 侧用 bigram LIKE 预过滤，再取最近 [`CJK_SUBSTRING_WINDOW`] 行，
     /// 真正的中文匹配打分在 Rust 侧完成（[`substring_overlap_score`]）。
     async fn fetch_candidates(
         &self,
@@ -491,7 +515,7 @@ impl Searcher {
                 FROM memories
                 WHERE CAST($2::text AS vector) IS NOT NULL AND embedding IS NOT NULL
                   AND (expires_at IS NULL OR expires_at > now())
-                  AND ($5::text IS NULL OR scope = $5)
+                  AND ($5::text IS NULL OR scope IS NULL OR scope = $5)
                   AND ($6::text IS NULL OR embedding_model=$6)
                   AND (embedding <=> CAST($2::text AS vector)) <= 0.60
                 ORDER BY embedding <=> CAST($2::text AS vector)
@@ -504,7 +528,7 @@ impl Searcher {
                 FROM memories
                 WHERE fts @@ plainto_tsquery('simple', $1)
                   AND (expires_at IS NULL OR expires_at > now())
-                  AND ($5::text IS NULL OR scope = $5)
+                  AND ($5::text IS NULL OR scope IS NULL OR scope = $5)
                 ORDER BY ts_rank(fts, plainto_tsquery('simple', $1)) DESC
                 LIMIT $3
             ),
@@ -514,7 +538,7 @@ impl Searcher {
                        row_number() OVER (ORDER BY created_at DESC, importance DESC) AS route_rank
                 FROM memories
                 WHERE (expires_at IS NULL OR expires_at > now())
-                  AND ($5::text IS NULL OR scope = $5)
+                  AND ($5::text IS NULL OR scope IS NULL OR scope = $5)
                 ORDER BY created_at DESC, importance DESC
                 LIMIT $3
             ),
@@ -527,7 +551,8 @@ impl Searcher {
                        row_number() OVER (ORDER BY id DESC) AS route_rank
                 FROM memories
                 WHERE (expires_at IS NULL OR expires_at > now())
-                  AND ($5::text IS NULL OR scope = $5)
+                  AND ($5::text IS NULL OR scope IS NULL OR scope = $5)
+                  AND (cardinality($7::text[]) = 0 OR content LIKE ANY($7::text[]))
                 ORDER BY id DESC
                 LIMIT $4
             )
@@ -549,6 +574,7 @@ impl Searcher {
         .bind(CJK_SUBSTRING_WINDOW)
         .bind(self.scope.as_deref())
         .bind(self.embedding_model.as_deref())
+        .bind(substring_like_patterns(query))
         .fetch_all(&self.pool)
         .await?;
 
@@ -1157,5 +1183,12 @@ mod tests {
             ranks.iter().enumerate().all(|(i, (_, r))| *r == i + 1),
             "名次必须从 1 开始且密集：{ranks:?}"
         );
+    }
+
+    #[test]
+    fn substring_like_patterns_prefilter_old_memories() {
+        let pats = substring_like_patterns("我的猫叫年糕");
+        assert!(pats.contains(&"%年糕%".to_string()), "{pats:?}");
+        assert!(substring_like_patterns("hello world").is_empty());
     }
 }
