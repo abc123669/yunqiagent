@@ -424,7 +424,7 @@ impl Memories {
         Ok(sqlx::query_as(
             "SELECT id, kind, scope, content, COALESCE(importance, 0.5) AS importance, created_at, \
                     COALESCE(updated_at, created_at) AS updated_at \
-             FROM memories WHERE ($1::text IS NULL OR scope = $1) \
+             FROM memories WHERE ($1::text IS NULL OR scope IS NULL OR scope = $1) \
                AND ($2::text IS NULL OR kind = $2) AND ($3::text IS NULL OR strpos(content, $3) > 0) \
                AND (expires_at IS NULL OR expires_at > now()) ORDER BY updated_at DESC, id DESC LIMIT $4",
         )
@@ -438,7 +438,7 @@ impl Memories {
 
     pub async fn count(&self) -> Result<i64, MemoryError> {
         let count = sqlx::query_scalar(
-            "SELECT count(*) FROM memories WHERE ($1::text IS NULL OR scope = $1) \
+            "SELECT count(*) FROM memories WHERE ($1::text IS NULL OR scope IS NULL OR scope = $1) \
              AND (expires_at IS NULL OR expires_at > now())",
         )
         .bind(self.scope.as_deref())

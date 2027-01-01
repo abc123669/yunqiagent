@@ -1387,22 +1387,26 @@ impl SessionStore {
         entry.push(Message::user(user));
         entry.push(assistant);
         if entry.len() > window {
-            if let Some((_, _, header_len)) = yq_core::compaction::parse_existing_epoch(&entry) {
-                let tail_keep = window.saturating_sub(header_len).max(2);
-                let raw_start = entry.len().saturating_sub(tail_keep).max(header_len);
-                let start = yq_core::compaction::repair_tool_group_boundary(&entry, raw_start);
-                if start > header_len && start < entry.len() {
-                    entry.drain(header_len..start);
-                }
-            } else {
-                let raw_cut = entry.len() - window;
-                let cut = yq_core::compaction::repair_tool_group_boundary(&entry, raw_cut);
-                if cut > 0 && cut < entry.len() {
-                    entry.drain(..cut);
-                }
-            }
+            tracing::info!(
+                "会话 {key} 历史窗口裁剪：{} 条 -> 上限 {window} 条，被裁段摘要保留",
+                entry.len()
+            );
+            entry = yq_core::compaction::trim_history_to_window(&entry, window);
         }
         self.histories.insert(key, entry);
+    }
+
+    /// 仅当内存无历史时种子回读结果（重启/LRU 逐出后恢复）；已有历史不覆盖。
+    fn seed_history_if_empty(&mut self, key: &str, history: Vec<Message>) -> Vec<Message> {
+        if let Some(existing) = self.histories.get(key)
+            && !existing.is_empty()
+        {
+            return existing.clone();
+        }
+        if !history.is_empty() {
+            self.histories.insert(key, history.clone());
+        }
+        history
     }
 
     /// 读某会话历史（克隆出去，锁内不做重活）。
@@ -2099,13 +2103,13 @@ where
 /// `sessions` 表里一条历史行：角色、正文、工具证据（JSON）。
 type HistoryRow = (String, String, Option<serde_json::Value>);
 
-/// 回读某个会话的最近 40 条历史。
+/// 回读某个会话的最近 80 条历史（与 history_window 对齐）。
 ///
-/// 查询与桌面桥（`desktop.rs`）逐字一致：先按 id 倒序取最近 40 条，再正序还原
+/// 查询与桌面桥（`desktop.rs`）逐字一致：先按 id 倒序取最近 80 条，再正序还原
 /// 对话顺序。回读失败只记日志并返回空历史 —— 续不上话不该让 REPL 起不来。
 async fn load_session_history(pool: &sqlx::PgPool, session_id: Uuid) -> Vec<Message> {
     let rows = sqlx::query_as::<_, HistoryRow>(
-        "SELECT role, COALESCE(content, ''), tool_calls FROM (SELECT id, role, content, tool_calls FROM sessions WHERE session_id=$1 ORDER BY id DESC LIMIT 40) recent ORDER BY id",
+        "SELECT role, COALESCE(content, ''), tool_calls FROM (SELECT id, role, content, tool_calls FROM sessions WHERE session_id=$1 ORDER BY id DESC LIMIT 80) recent ORDER BY id",
     )
     .bind(session_id)
     .fetch_all(pool)
@@ -2117,6 +2121,29 @@ async fn load_session_history(pool: &sqlx::PgPool, session_id: Uuid) -> Vec<Mess
             Vec::new()
         }
     }
+}
+
+/// QQ 两条路径取历史：内存优先；内存为空（重启/LRU 逐出）时回读 sessions 表并种子。
+/// /new 已 reset session_id，新会话回读不到旧历史，不会复活。
+async fn history_or_reload(
+    store: &Arc<tokio::sync::Mutex<SessionStore>>,
+    pool: &sqlx::PgPool,
+    key: &str,
+    session_id: Uuid,
+) -> Vec<Message> {
+    let existing = { store.lock().await.history_of(key) };
+    if !existing.is_empty() {
+        return existing;
+    }
+    let loaded = load_session_history(pool, session_id).await;
+    if loaded.is_empty() {
+        return loaded;
+    }
+    tracing::info!(
+        "会话 {key} 内存无历史，已从 sessions 表回读 {} 条",
+        loaded.len()
+    );
+    store.lock().await.seed_history_if_empty(key, loaded)
 }
 
 /// 最近一份会话归档（`session_summary`），排除当前会话自己写的那一条。
@@ -3138,7 +3165,7 @@ async fn cmd_serve(
                 };
 
                 // 5b) 取该会话历史（锁内只读，respond 在锁外跑）
-                let history = { store.lock().await.history_of(&key) };
+                let history = history_or_reload(&store, &pool, &key, session_id).await;
 
                 // 5c) 调 Agent（传入**该会话的** StopSignal，/stop 才能打断它）
                 let reply = match agent
@@ -3760,11 +3787,8 @@ async fn handle_official_message(
     );
 
     // 会话 + 历史（读）
-    let (session_id, history) = {
-        let mut sess = sessions.lock().await;
-        let s = store.lock().await;
-        (sess.get_or_create(&key), s.history_of(&key))
-    };
+    let session_id = { sessions.lock().await.get_or_create(&key) };
+    let history = history_or_reload(&store, &pool, &key, session_id).await;
     // 守卫确保随任务存活（即便上面提前 return 也随函数 Drop 解除保护）
     let _ = &active_guard;
 

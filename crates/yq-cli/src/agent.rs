@@ -895,7 +895,7 @@ impl Agent {
                     yq_llm::types::ChatMessage::user(user_prompt),
                 ],
                 temperature: Some(0.2),
-                max_tokens: Some(900),
+                max_tokens: Some(yq_core::compaction::summary_max_tokens(max_chars)),
                 stream: None,
                 stream_options: None,
                 tools: Vec::new(),
@@ -908,11 +908,21 @@ impl Agent {
             .await
             {
                 Ok(Ok(resp)) => {
+                    let finish = resp.finish_reason();
                     if let Some(text) = resp.first_text().map(|t| t.trim().to_string())
-                        && !text.is_empty()
+                        && yq_core::compaction::validate_llm_summary(
+                            &text,
+                            finish.as_deref(),
+                            max_chars,
+                        )
                     {
                         used_llm = true;
                         llm_summary = Some(text);
+                    } else {
+                        tracing::warn!(
+                            "长上下文语义压缩摘要未通过验收（finish_reason={:?}），降级为确定性压缩",
+                            finish
+                        );
                     }
                 }
                 Ok(Err(e)) => {
@@ -1054,27 +1064,17 @@ impl Agent {
         F: FnMut(&str),
         H: FnMut(&RoundProgress),
     {
-        // 滚动窗口：保留最近 N 条历史；若头部已有滚动摘要 Epoch 对，裁剪时予以保留
-        let mut prior_history: Vec<Message> = if history.len() > self.config.history_window {
-            let epoch_header = yq_core::compaction::parse_existing_epoch(history);
-            let keep = self.config.history_window;
-            if let Some((_, _, header_len)) = epoch_header {
-                let tail_keep = keep.saturating_sub(header_len).max(2);
-                let raw_start = history.len().saturating_sub(tail_keep).max(header_len);
-                let start = yq_core::compaction::repair_tool_group_boundary(history, raw_start);
-                let mut combined = history[..header_len].to_vec();
-                if start < history.len() {
-                    combined.extend_from_slice(&history[start..]);
-                }
-                combined
-            } else {
-                let raw_start = history.len() - keep;
-                let start = yq_core::compaction::repair_tool_group_boundary(history, raw_start);
-                history[start..].to_vec()
-            }
-        } else {
-            history.to_vec()
-        };
+        // 滚动窗口：超限时被裁段先摘要进滚动 Epoch 头，绝不静默 drain。
+        // 短消息达不到 token 压缩线时，这条路径是早期事实的唯一保留手段。
+        if history.len() > self.config.history_window {
+            tracing::info!(
+                "历史窗口裁剪：{} 条 -> 上限 {} 条，被裁段摘要保留",
+                history.len(),
+                self.config.history_window
+            );
+        }
+        let mut prior_history: Vec<Message> =
+            yq_core::compaction::trim_history_to_window(history, self.config.history_window);
 
         let mut provider_budget =
             yq_llm::client::RequestBudget::new(self.config.max_provider_attempts);
